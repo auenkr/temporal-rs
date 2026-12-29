@@ -1,0 +1,22 @@
+name: Retained FIFO row across idle Matching unload and reload
+on:
+  push:
+    branches: [wip/dec29-child-idle-reload]
+    paths: [.github/workflows/history-child-idle-reload.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: history_peer_sidecars
+      child_before_pickup: true
+      child_matching_pair: true
+      child_matching_swap: true
+      child_matching_crash: true
+      child_crash_cleanup: true
+      child_ack_control: true
+      child_ack_first: true
+      child_idle_reload: true
+      iterations: '1'

@@ -1005,8 +1005,14 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 						return err
 					}
 					if os.Getenv("CHILD_CRASH_CLEANUP") == "true" {
+						idleStart := time.Now()
 						if err := env.ObserveChildCleanup(ctx, dir); err != nil {
 							return err
+						}
+						if os.Getenv("CHILD_IDLE_RELOAD") == "true" {
+							if err := env.ChildIdleReload(ctx, dir, idleStart); err != nil {
+								return err
+							}
 						}
 						if os.Getenv("CHILD_SECOND_ACK") == "true" {
 							if err := env.ChildSecondAck(ctx, dir); err != nil {

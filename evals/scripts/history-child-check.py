@@ -48,12 +48,39 @@ def check_cleanup(folder, child):
         assert first['partition'] == physical
         assert f"child-route {name} {child['run']} {physical}" in history
         fresh = [line.split() for line in history if line.startswith(f'child-route probe-{name} ')]
-        assert len(fresh) == 1 and fresh[0][3] == probe, fresh
+        idle = os.getenv('CHILD_IDLE_RELOAD') == 'true'
+        if idle:
+            assert not fresh
+        else:
+            assert len(fresh) == 1 and fresh[0][3] == probe, fresh
         explicit = [line.split() for line in matching if line.startswith(f"child-ack {child['run']} ")]
         print('explicit task acknowledgement', explicit, 'fresh placement', fresh)
         assert len(explicit) == 1 and explicit[0][2:5] == [physical, str(first['task']), '1'], explicit
         if ack_first:
             assert explicit[0][5:] == ['1', 'false'], explicit
+            if idle:
+                assert acked is not None and deleted is None and rows[-1]['elapsed_ms'] >= 110000
+                routes = [line for line in history if line.startswith('child-route ') and name in line]
+                assert len(routes) == 1, routes
+                assert [line.split() for line in matching if line.startswith('child-ack ') and line.split()[2] == physical] == explicit
+                stops = []
+                for line in matching:
+                    if not line.startswith('{') or physical not in line:
+                        continue
+                    event = json.loads(line)
+                    if event.get('queue', event.get('task-queue-name')) == physical and event.get('msg') in (
+                            'stopped physical queue', 'Stopped physicalTaskQueueManager'):
+                        stops.append(event['cause'])
+                assert stops and stops[0] == 'Idle', stops
+                samples = read(folder, 'child-idle.jsonl')
+                assert all(r['partition'] == physical and r['run'] == child['run'] for r in samples)
+                assert samples[0]['phase'] == 'retained' and samples[1]['phase'] == 'unloaded'
+                assert samples[1]['elapsed_ms'] >= 330000
+                assert samples[-3]['phase'] == 'reloaded' and samples[-3]['lease'] > samples[1]['lease']
+                assert [r['phase'] for r in samples[-2:]] == ['after-poll', 'after-checkpoint']
+                assert all(r['ack'] >= first['task'] for r in samples)
+                print('idle reload', folder.name, stops, samples)
+                return
             if os.getenv('CHILD_SECOND_ACK') == 'true':
                 # Separate intervention. Require the original 110s miss as a precondition.
                 assert acked is not None and deleted is None and rows[-1]['elapsed_ms'] >= 110000
