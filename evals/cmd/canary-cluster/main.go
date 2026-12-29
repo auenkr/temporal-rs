@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,6 +37,19 @@ func run() error {
 		}
 	}
 	live := os.Getenv("CANARY_LIVE_ROLE")
+	swapHistory := os.Getenv("CANARY_SWAP_HISTORY") == "true"
+	crashCursor := os.Getenv("CANARY_CURSOR_CRASH") == "true"
+	if os.Getenv("CANARY_APPEND_FAULT") == "true" && !crashCursor {
+		return fmt.Errorf("append fixture requires cursor crash")
+	}
+	if crashCursor && !swapHistory {
+		return fmt.Errorf("cursor crash requires open History replacement")
+	}
+	if swapHistory && (os.Getenv("CANARY_OPEN_CURSOR") != "true" || os.Getenv("CANARY_RUST_HISTORY") == "true" ||
+		os.Getenv("CANARY_CRASH") == "true" || os.Getenv("CANARY_OPEN_SQL") == "true" ||
+		(live != "history" && (live != "" || arm != "gggg"))) {
+		return fmt.Errorf("invalid History cursor transfer")
+	}
 	if os.Getenv("CANARY_OPEN_CURSOR") == "true" && (os.Getenv("CANARY_APP_LOSS") == "true" ||
 		os.Getenv("CANARY_SOAK") == "true" || os.Getenv("CANARY_ACTIVITY_CRASH") == "true" || os.Getenv("CANARY_CURSOR") == "true") {
 		return fmt.Errorf("open cursor requires a separate graceful traversal")
@@ -76,6 +90,9 @@ func run() error {
 	}
 	if live != "" {
 		want := "gggg"
+		if crashCursor {
+			want = "rggg"
+		}
 		if os.Getenv("CANARY_RUST_HISTORY") == "true" {
 			if live != "frontend" || os.Getenv("CANARY_OPEN_CURSOR") != "true" {
 				return fmt.Errorf("Rust History transfer requires open Frontend cursor mode")
@@ -119,6 +136,14 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
 	defer cancel()
+	if live == "history" && os.Getenv("CANARY_APPEND_FAULT") == "true" {
+		listener, err := appendProxy()
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		env = append(env, fmt.Sprintf("DB_PORT=%d", listener.Addr().(*net.TCPAddr).Port))
+	}
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Impl: impl, Binaries: binaries, Env: env, LogDir: dir,
@@ -188,12 +213,22 @@ func run() error {
 		}
 	}
 	if os.Getenv("CANARY_OPEN_CURSOR") == "true" {
-		if (live != "frontend" && arm != "gggg") || os.Getenv("CANARY_CRASH") == "true" {
+		target := "frontend"
+		if os.Getenv("CANARY_SWAP_HISTORY") == "true" {
+			target = "history"
+		}
+		if (live != target && arm != "gggg") || os.Getenv("CANARY_CRASH") == "true" {
 			return fmt.Errorf("unsupported open cursor arm %s", arm)
 		}
 		cmd.Env = append(cmd.Env, "CANARY_LONG_HISTORY=true", "CANARY_OPEN_CURSOR=true")
-		if live == "frontend" {
+		if live == target {
 			cmd.Env = append(cmd.Env, "CANARY_CURSOR=true")
+			if os.Getenv("CANARY_CURSOR_CRASH") == "true" {
+				cmd.Env = append(cmd.Env, "CANARY_CURSOR_CRASH=true")
+				if os.Getenv("CANARY_APPEND_FAULT") == "true" {
+					cmd.Env = append(cmd.Env, "CANARY_APPEND_FAULT=true")
+				}
+			}
 		}
 	} else if os.Getenv("CANARY_CURSOR") == "true" {
 		if live != "frontend" || os.Getenv("CANARY_CRASH") == "true" || os.Getenv("CANARY_ACTIVITY_CRASH") == "true" {

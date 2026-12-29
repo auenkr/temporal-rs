@@ -92,7 +92,8 @@ func historyPages(ctx context.Context, c client.Client, dir, id, run string) err
 			req.NextPageToken = page.NextPageToken
 			if len(pages) == 2 || len(pages) == 5 {
 				transfer++
-				if growing {
+				fault := os.Getenv("CANARY_APPEND_FAULT") == "true"
+				if growing && !fault {
 					if err := c.SignalWorkflow(ctx, id, run, fmt.Sprintf("append-%d", transfer), id); err != nil {
 						return err
 					}
@@ -110,6 +111,11 @@ func historyPages(ctx context.Context, c client.Client, dir, id, run string) err
 				}
 				if err := os.Rename(filepath.Join(live, name+".pending"), filepath.Join(live, name+".ready")); err != nil {
 					return err
+				}
+				if fault {
+					if err := signalAttempt(ctx, c, live, name, id, run, transfer, false); err != nil {
+						return err
+					}
 				}
 				if err := poll(ctx, func() error {
 					_, err := os.Stat(filepath.Join(live, name+".resume"))
@@ -131,6 +137,39 @@ func historyPages(ctx context.Context, c client.Client, dir, id, run string) err
 					return nil
 				}); err != nil {
 					return err
+				}
+				if fault {
+					before := filepath.Join(path, fmt.Sprintf("before-retry-%d", transfer))
+					if err := os.Mkdir(before, 0700); err != nil {
+						return err
+					}
+					if _, err := collect(ctx, c, before, id, run); err != nil {
+						return err
+					}
+					if err := signalAttempt(ctx, c, live, name, id, run, transfer, true); err != nil {
+						return err
+					}
+					if err := prefix(ctx, c, path, id, run, transfer); err != nil {
+						return err
+					}
+					if err := os.WriteFile(filepath.Join(live, name+".settled"), nil, 0600); err != nil {
+						return err
+					}
+					if err := poll(ctx, func() error {
+						_, err := os.Stat(filepath.Join(live, name+"-accepted.json"))
+						return err
+					}); err != nil {
+						return err
+					}
+				}
+				if os.Getenv("CANARY_CURSOR_CRASH") == "true" {
+					recovered := filepath.Join(path, fmt.Sprintf("recovered-%d", transfer))
+					if err := os.Mkdir(recovered, 0700); err != nil {
+						return err
+					}
+					if _, err := collect(ctx, c, recovered, id, run); err != nil {
+						return err
+					}
 				}
 			}
 		}
