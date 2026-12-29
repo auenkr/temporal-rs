@@ -1,0 +1,51 @@
+name: Isolated executions scanner startup
+on:
+  workflow_dispatch:
+  push:
+    branches: [wip/dec29-scanner-execution-startup]
+    paths: [.github/workflows/worker-execution-startup.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Pinned scanner eligibility, shutdown and SDK options
+        working-directory: go
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          export GO_EXECUTION_OPTIONS="$RUNNER_TEMP/options.json"
+          echo "GO_EXECUTION_OPTIONS=$GO_EXECUTION_OPTIONS" >> "$GITHUB_ENV"
+          fixture="$GITHUB_WORKSPACE/evals/worker/testdata/execution_start_test.go"
+          test -z "$(gofmt -l "$fixture")"
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/service/worker/scanner/preview_test.go" "$fixture" > "$RUNNER_TEMP/overlay.json"
+          go test -tags disable_grpc_modules,test_dep -vet=off -overlay="$RUNNER_TEMP/overlay.json" -count=1 -v ./service/worker/scanner -run '^TestExportExecutionStart$|^TestScanner$/^TestScanner(Enabled|Shutdown)$' | tee "$RUNNER_TEMP/go.log"
+          grep -F -- '--- PASS: TestScanner/TestScannerEnabled (' "$RUNNER_TEMP/go.log"
+          grep -F -- '--- PASS: TestScanner/TestScannerShutdown (' "$RUNNER_TEMP/go.log"
+          test -s "$GO_EXECUTION_OPTIONS"
+          cat "$GO_EXECUTION_OPTIONS"
+      - name: Compare isolated registration and retry behavior
+        working-directory: rust
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-worker --lib -- scanner:: global:: | tee "$RUNNER_TEMP/rust.log"
+          grep -F 'execution_cron_matches_pinned_go ... ok' "$RUNNER_TEMP/rust.log"
+          grep -F 'scheduled_executions_require_enabled_non_sql_and_exclusive_binding ... ok' "$RUNNER_TEMP/rust.log"
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global.rs,global/scanners.rs,scanner.rs,scanner/executions.rs,scanner/tests.rs}

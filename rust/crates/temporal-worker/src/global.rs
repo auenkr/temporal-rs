@@ -59,6 +59,7 @@ pub struct Global {
     reclaim_visibility: Option<ReclaimVisibility>,
     history_scan: Option<HistoryScan>,
     bound_scanners: std::collections::BTreeMap<&'static str, Registry>,
+    executions_starter: Option<Arc<dyn WorkflowService>>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
     global_identity: Option<String>,
 }
@@ -108,6 +109,7 @@ impl Global {
             global_identity: None,
             history_scan: None,
             bound_scanners: Default::default(),
+            executions_starter: None,
         })
     }
 
@@ -365,31 +367,23 @@ impl NamespaceRuntime for Global {
             // Drain the startup RPC before winding down the queue workers.
             let group = CancellationToken::new();
             let startup = stop.child_token();
-            let starter = self.scanner.as_ref().map(|(_, client)| {
+            let mut starters = JoinSet::new();
+            let task_client = self.scanner.as_ref().map(|(_, client)| client);
+            let history_client = self.history_scan.as_ref().map(|h| &h.frontend);
+            for (client, make) in [
+                (task_client, scanner::start_request as scanner::StartRequest),
+                (history_client, scanner::history_request),
+                (self.executions_starter.as_ref(), scanner::executions_request),
+            ] {
+                let Some(client) = client else { continue };
                 let client = client.clone();
                 let namespace = self.namespace.clone();
                 let identity = plan.options.identity.clone();
                 let token = startup.clone();
-                tokio::spawn(async move {
-                    scanner::start_with_retry(client.as_ref(), &namespace, &identity, &token).await;
-                })
-            });
-            let history_starter = self.history_scan.as_ref().map(|h| {
-                let client = h.frontend.clone();
-                let namespace = self.namespace.clone();
-                let identity = plan.options.identity.clone();
-                let token = startup.clone();
-                tokio::spawn(async move {
-                    scanner::start_queue(
-                        client.as_ref(),
-                        &namespace,
-                        &identity,
-                        &token,
-                        scanner::history_request,
-                    )
-                    .await;
-                })
-            });
+                starters.spawn(async move {
+                    scanner::start_queue(client.as_ref(), &namespace, &identity, &token, make).await;
+                });
+            }
             let mut tasks = JoinSet::new();
             let leases = worker::HeartbeatGroup::new(&self.namespace, queues.len());
             for (queue, registry) in queues {
@@ -409,20 +403,15 @@ impl NamespaceRuntime for Global {
                 done=tasks.join_next()=>done,
             };
             startup.cancel();
-            let started = match starter {
-                Some(task) => task.await,
-                None => Ok(()),
-            };
-            let history_started = match history_starter {
-                Some(task) => task.await,
-                None => Ok(()),
-            };
+            let mut started = Ok(());
+            while let Some(result) = starters.join_next().await {
+                started = started.and(result);
+            }
             group.cancel();
             let mut results = completed.into_iter().collect::<Vec<_>>();
             while let Some(result) = tasks.join_next().await {
                 results.push(result);
             }
-            history_started.map_err(|e| RuntimeError::Start(e.to_string()))?;
             started.map_err(|e| RuntimeError::Start(e.to_string()))?;
             for result in results {
                 result

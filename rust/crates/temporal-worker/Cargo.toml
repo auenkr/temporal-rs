@@ -44,11 +44,12 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tracing.workspace = true
 tonic.workspace = true
 
+temporal-config = { path = "../temporal-config" }
+
 [dev-dependencies]
 temporal-workflow = { path = "../temporal-workflow", features = ["test-dispatch"] }
 temporal-client = { path = "../temporal-client" }
 flate2 = "1"
-temporal-config = { path = "../temporal-config" }
 temporal-rpc = { path = "../temporal-rpc" }
 tokio = { workspace = true, features = ["test-util"] }
 
