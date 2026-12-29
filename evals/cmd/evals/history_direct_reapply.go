@@ -63,22 +63,28 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 		return &historypb.HistoryEvent{EventId: 6, Version: version, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
 			Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{WorkflowExecutionSignaledEventAttributes: attrs}}
 	}
+	var original *historypb.HistoryEvent
 	check := func(count int64) (int64, int64, error) {
 		text, err := db.sql(ctx, fmt.Sprintf(`SELECT e.db_record_version,s.range_id,e.next_event_id,encode(e.data,'hex'),
-			(SELECT count(*) FROM signals_requested_sets WHERE run_id=e.run_id)
+			(SELECT count(*) FROM signals_requested_sets WHERE run_id=e.run_id),
+			(SELECT coalesce(string_agg(node_id::text,',' ORDER BY node_id),'-')
+			 FROM history_node WHERE tree_id=e.run_id AND node_id>=3)
 			FROM executions e JOIN shards s USING (shard_id) JOIN current_executions c USING (shard_id,namespace_id,workflow_id,run_id)
 			WHERE e.run_id=decode('%x','hex')`, run[:]))
 		if err != nil {
 			return 0, 0, err
 		}
 		var version, epoch, next, requested int64
-		var raw string
+		var raw, nodes string
 		fields := strings.Split(text, "|")
-		if len(fields) != 5 {
+		if len(fields) != 6 {
 			return 0, 0, fmt.Errorf("expected one current execution")
 		}
-		if _, err := fmt.Sscan(strings.Join(fields, " "), &version, &epoch, &next, &raw, &requested); err != nil {
+		if _, err := fmt.Sscan(strings.Join(fields, " "), &version, &epoch, &next, &raw, &requested, &nodes); err != nil {
 			return 0, 0, err
+		}
+		if nodes != []string{"-", "3", "3,4"}[count] {
+			return 0, 0, fmt.Errorf("unexpected physical signal nodes %s for count %d", nodes, count)
 		}
 		data, err := hex.DecodeString(raw)
 		if err != nil {
@@ -93,10 +99,18 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			return 0, 0, fmt.Errorf("unexpected history length %d: %v", len(got.GetEvents()), err)
 		}
 		for index, event := range got.Events[2:] {
+			if index == 0 {
+				if original == nil {
+					original = proto.Clone(event).(*historypb.HistoryEvent)
+				} else if !proto.Equal(original, event) {
+					return 0, 0, fmt.Errorf("first signal changed on redelivery")
+				}
+			}
 			if event.EventId != int64(index+3) || event.Version != 1 || !proto.Equal(event.GetWorkflowExecutionSignaledEventAttributes(), attrs) {
 				return 0, 0, fmt.Errorf("unexpected reapplied event %v", event)
 			}
 		}
+		fmt.Printf("durable signals=%d next=%d physical=%s\n", count, next, nodes)
 		fmt.Printf("run=%s source=%s signals=%d version=%d range=%d requested=%d\n", execution.RunId, source, count, version, epoch, requested)
 		return version, epoch, nil
 	}
@@ -108,7 +122,16 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 		return cmd.Run()
 	}
 	var lastVersion, lastEpoch int64
-	for phase, binary := range []string{active.peers[0].Path, os.Getenv("GO_SERVER")} {
+	successor, label := os.Getenv("GO_SERVER"), "Go"
+	switch os.Getenv("REAPPLY_SUCCESSOR") {
+	case "", "go":
+	case "rust":
+		successor, label = os.Getenv("RUST_SERVER"), "Rust"
+	default:
+		return fmt.Errorf("invalid ReapplyEvents successor")
+	}
+	initialPID := active.peers[0].Process.Pid
+	for phase, binary := range []string{active.peers[0].Path, successor} {
 		if phase == 1 {
 			if err := stopRestoreServer(active.peers[0]); err != nil {
 				return err
@@ -119,7 +142,10 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 				return err
 			}
 			active.peers[0] = replacement
-			if err := awaitRestore(ctx, "Go reads original history", func(ctx context.Context) error {
+			if replacement.Process.Pid == initialPID {
+				return fmt.Errorf("History PID unchanged after restart")
+			}
+			if err := awaitRestore(ctx, label+" reads original history", func(ctx context.Context) error {
 				_, err := fullLocalHistory(ctx, active.workflow, name, execution)
 				return err
 			}); err != nil {
@@ -128,7 +154,9 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 		}
 		for _, process := range []*exec.Cmd{active.frontend, active.peers[0], active.peers[1]} {
 			want := os.Getenv("GO_SERVER")
-			if process == active.peers[0] && mode == "sender" && phase == 0 {
+			if process == active.peers[0] && phase == 1 {
+				want = successor
+			} else if process == active.peers[0] && mode == "sender" {
 				want = os.Getenv("RUST_SERVER")
 			}
 			actual, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", process.Process.Pid))
