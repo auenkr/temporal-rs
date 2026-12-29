@@ -225,7 +225,7 @@ AND position(convert_to(e.workflow_id,'UTF8') in t.data)>0
 WHERE e.workflow_id IN ('archive-target','archive-control') ORDER BY 1`
 		if visibility {
 			db, name = "canary_visibility_"+arm, "closed"
-			query = `SELECT workflow_id,run_id::uuid FROM executions_visibility
+			query = `SELECT workflow_id,rtrim(run_id::text)::uuid FROM executions_visibility
 WHERE workflow_id IN ('archive-target','archive-control')
 AND close_time > (now() AT TIME ZONE 'UTC') - interval '60 seconds' ORDER BY 1`
 		}
