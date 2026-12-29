@@ -1,0 +1,8 @@
+dual replay temporal-sys-worker-deployment-version:live-ramp:build 7 closed histories
+dual replay temporal-sys-worker-deployment:live-ramp 9 closed histories
+settled two families routing=10 version=4 status=Current
+settled two families routing=11 version=6 status=Drained
+settled two families routing=7 version=4 status=Current
+settled two families routing=8 version=4 status=Current
+settled two families routing=9 version=4 status=Current
+verified external signal headers map[demote-version:1 propagation-complete:4 sync-version-summary:1] map[8:[live-a live-z] 9:[live-a live-z] 10:[live-a live-z]]

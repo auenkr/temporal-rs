@@ -40,6 +40,7 @@ import (
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/service/worker/restorenamespace"
 	"go.temporal.io/server/service/worker/scheduler"
@@ -74,6 +75,10 @@ type deploymentProbe struct {
 }
 
 func runTakeover(t *testing.T, probe func(context.Context, deploymentProbe)) {
+	auto := probe != nil && os.Getenv("DEPLOYMENT_AUTO_OWNER") != ""
+	if auto && (os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || !strings.HasPrefix(os.Getenv("DBNAME"), "temporal_auto_") || os.Getenv("DEPLOYMENT_FROM_POLL") != "1") {
+		t.Fatal("automatic deployment requires isolated Actions databases and poll registration")
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
 	serverEnv, err := serverEnvironment()
@@ -84,14 +89,44 @@ func runTakeover(t *testing.T, probe func(context.Context, deploymentProbe)) {
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go
 	}
+	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER")}
+	if probe != nil {
+		switch os.Getenv("DEPLOYMENT_MATCHING") {
+		case "", cluster.Go:
+		case cluster.Rust:
+			impl["matching"] = cluster.Rust
+			binaries[cluster.Rust] = os.Getenv("RUST_SERVER")
+		default:
+			t.Fatal("unknown deployment Matching implementation")
+		}
+	}
 	c, err := cluster.Start(ctx, cluster.Config{
-		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER")},
+		Binaries: binaries,
 		Impl:     impl, Env: serverEnv, LogDir: t.TempDir(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Kill()
+	if probe != nil {
+		for _, service := range cluster.Services {
+			binary := binaries[impl[service]]
+			pid := serviceProcess(t, c, service, binary)
+			if auto && service == "worker" {
+				// Stop the stock consumer before the namespace exists. Only the
+				// selected fixture worker may take its first registration.
+				if err := c.StopService(service); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			defer func() {
+				if serviceProcess(t, c, service, binary) != pid {
+					t.Fatalf("%s was replaced during handoff", service)
+				}
+			}()
+		}
+	}
 	env, err := scenarios.Setup(ctx, c)
 	if err != nil {
 		t.Fatal(err)
@@ -115,7 +150,14 @@ func runTakeover(t *testing.T, probe func(context.Context, deploymentProbe)) {
 	}
 	defer conn.Close()
 
-	const queue, targets, id = "takeover", "takeover-targets", "takeover-schedule"
+	const targets, id = "takeover-targets", "takeover-schedule"
+	queue := "takeover"
+	if auto {
+		if !strings.HasPrefix(env.Namespace, "evals-") || c.PIDs()["worker"] != 0 {
+			t.Fatal("expected private namespace without a background worker")
+		}
+		queue = primitives.PerNSWorkerTaskQueue
+	}
 	target := worker.New(cli, targets, worker.Options{})
 	target.RegisterWorkflow(takeoverTarget)
 	if err := target.Start(); err != nil {
@@ -138,7 +180,11 @@ func runTakeover(t *testing.T, probe func(context.Context, deploymentProbe)) {
 		w.RegisterWorkflowWithOptions(scheduler.SchedulerWorkflow, workflow.RegisterOptions{Name: scheduler.WorkflowType})
 		w.RegisterWorkflowWithOptions(evalDeployment, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentWorkflowType})
 		w.RegisterWorkflowWithOptions(evalDeploymentVersion, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentVersionWorkflowType})
-		w.RegisterActivity(workerdeployment.ParentForEval(env.Namespace, namespaceID, historyservice.NewHistoryServiceClient(conn)).SyncWorkerDeploymentVersion)
+		parent := workerdeployment.ParentForEval(env.Namespace, namespaceID, historyservice.NewHistoryServiceClient(conn))
+		w.RegisterActivity(parent.SyncWorkerDeploymentVersion)
+		if auto {
+			w.RegisterActivity(parent.RegisterWorkerInVersion)
+		}
 		w.RegisterActivity(versions.GetVersionDrainageStatus)
 		w.RegisterActivity(versions.CheckIfTaskQueuesHavePollers)
 		w.RegisterActivity(versions.SyncDeploymentVersionUserData)

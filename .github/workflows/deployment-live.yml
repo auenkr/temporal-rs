@@ -1,6 +1,11 @@
 name: Disposable deployment Matching handoff
 on:
   workflow_dispatch:
+    inputs:
+      matching:
+        type: choice
+        options: [go, rust, poll-pair, auto, concurrent]
+        default: go
 permissions:
   contents: read
 jobs:
@@ -29,6 +34,8 @@ jobs:
       VISIBILITY_DBNAME: temporal_worker_eval_visibility
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      DEPLOYMENT_MATCHING: ${{ inputs.matching }}
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
@@ -39,11 +46,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
-      - name: Build the SDK Core workflow worker and SDK activity worker
+      - name: Build the isolated Worker and selected Matching server
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
           cargo build -p temporal-worker --locked --features sdk --example scheduler
+          if [[ "$DEPLOYMENT_MATCHING" != go ]]; then
+            cargo build -p temporal-server --locked
+          fi
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
@@ -57,7 +67,9 @@ jobs:
         run: |
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
-          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          if [[ "$DEPLOYMENT_MATCHING" != auto && "$DEPLOYMENT_MATCHING" != concurrent ]]; then
+            ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          fi
       - name: Compare isolated ramps, signals and closed histories
         working-directory: evals
         shell: bash
@@ -66,7 +78,7 @@ jobs:
         run: |
           mkdir "$RESULTS"
           test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/{takeover,deployment_live}_test.go
+          gofmt -w worker/testdata/{takeover_test,deployment_live_test,drainage}.go
           git diff -- worker/testdata > "$RESULTS/format.patch"
           printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
             "$GITHUB_WORKSPACE/go/service/worker/scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
@@ -79,8 +91,71 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
           jq --arg path "$PWD/cmd/evals/deployment_live_test.go" --arg fixture "$PWD/worker/testdata/deployment_live_test.go" '.Replace[$path] = $fixture' "$RUNNER_TEMP/drainage.json" > "$RUNNER_TEMP/live.json"
-          go test -mod=mod -overlay "$RUNNER_TEMP/live.json" -v -count=1 -timeout 10m -run '^TestDeploymentLive$' ./cmd/evals | tee "$RESULTS/test.log"
-          grep -F 'verified external signal headers' "$RESULTS/test.log"
+          run_lifecycle() {
+            go test -mod=mod -overlay "$RUNNER_TEMP/live.json" -v -count=1 -timeout 10m -run '^TestDeploymentLive$' ./cmd/evals | tee "$RESULTS/test.log"
+            grep -F 'verified external signal headers' "$RESULTS/test.log"
+          }
+          if [[ "$DEPLOYMENT_MATCHING" == auto || "$DEPLOYMENT_MATCHING" == concurrent ]]; then
+            root=$RESULTS
+            export DEPLOYMENT_FROM_POLL=1
+            if [[ "$DEPLOYMENT_MATCHING" == concurrent ]]; then
+              export DEPLOYMENT_CONCURRENT=1
+            fi
+            for peer in go rust; do
+              for owner in go rust; do
+                case_id="${peer}_${owner}"
+                export DBNAME="temporal_auto_$case_id" VISIBILITY_DBNAME="temporal_auto_${case_id}_visibility"
+                export DEPLOYMENT_MATCHING=$peer DEPLOYMENT_AUTO_OWNER=$owner RESULTS="$root/$case_id"
+                mkdir "$RESULTS"
+                scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+                run_lifecycle
+                grep -F "automatic parent created by $owner-scheduler with request" "$RESULTS/test.log"
+                creator="s/^automatic parent created by $owner-scheduler /automatic parent created /"
+                lines=12
+                if [[ "${DEPLOYMENT_CONCURRENT:-}" == 1 ]]; then
+                  grep -F "admitted two updates on" "$RESULTS/test.log"
+                  grep -F "recovered both updates once" "$RESULTS/test.log"
+                  # Either verified registration can win. Retain its ID in the raw log.
+                  creator="s/^automatic parent created by $owner-scheduler with request .*/automatic parent created/"
+                  lines=13
+                fi
+                sed -nE 's/^ +deployment_live_test\.go:[0-9]+: ((automatic parent created|recovered both updates|registered two inactive|delivered by promoted|settled two families|dual replay|verified external signal headers).*)$/\1/p' "$RESULTS/test.log" |
+                  sed "$creator" | LC_ALL=C sort > "$root/$case_id.txt"
+                test "$(wc -l < "$root/$case_id.txt")" = "$lines"
+                diff -u "$root/go_go.txt" "$root/$case_id.txt"
+              done
+            done
+            exit 0
+          fi
+          if [[ "$DEPLOYMENT_MATCHING" != poll-pair ]]; then
+            run_lifecycle
+            exit 0
+          fi
+          root=$RESULTS
+          export DEPLOYMENT_FROM_POLL=1
+          scripts/setup-postgres.sh temporal_poll_rust temporal_poll_rust_visibility
+          for peer in go rust; do
+            if [[ "$peer" == rust ]]; then
+              export DBNAME=temporal_poll_rust VISIBILITY_DBNAME=temporal_poll_rust_visibility
+            fi
+            export DEPLOYMENT_MATCHING=$peer RESULTS="$root/$peer"
+            mkdir "$RESULTS"
+            run_lifecycle
+            sed -nE 's/^ +deployment_live_test\.go:[0-9]+: ((registered two inactive|delivered by promoted|settled two families|dual replay|verified external signal headers).*)$/\1/p' "$RESULTS/test.log" | LC_ALL=C sort > "$root/$peer.txt"
+            test "$(wc -l < "$root/$peer.txt")" = 11
+          done
+          diff -u "$root/go.txt" "$root/rust.txt"
+      - name: Compare Rust Matching with retained pinned Go results
+        if: env.DEPLOYMENT_MATCHING == 'rust'
+        shell: bash
+        run: |
+          project() {
+            sed -nE 's/^ +deployment_live_test\.go:[0-9]+: ((settled two families|dual replay|verified external signal headers).*)$/\1/p' "$1" | LC_ALL=C sort
+          }
+          cp evals/worker/testdata/deployment-live-go-52562735277.txt "$RESULTS/go.txt"
+          project "$RESULTS/test.log" > "$RESULTS/rust.txt"
+          test "$(wc -l < "$RESULTS/go.txt")" = 8
+          diff -u "$RESULTS/go.txt" "$RESULTS/rust.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
