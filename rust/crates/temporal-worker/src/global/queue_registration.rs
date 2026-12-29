@@ -58,7 +58,7 @@ pub(super) fn validate(
         let mut classic = Handlers::default();
         let mut sharded = Handlers::default();
         match binding.reads {
-            None => {
+            None if binding.metadata.is_none() => {
                 default.workflows.extend(classic_workflows);
                 sharded.workflows.extend(sharded_workflows);
                 classic.activities.extend(COMMON);
@@ -66,6 +66,7 @@ pub(super) fn validate(
                     .activities
                     .extend(sharded_names.iter().map(String::as_str));
             }
+            None => {}
             Some(reads) => {
                 if matches!(reads, Reads::Counts | Reads::CountsAndLists) {
                     classic.activities.insert("CountWorkflow");
@@ -76,6 +77,10 @@ pub(super) fn validate(
                     sharded.activities.insert("ShardedListWorkflows");
                 }
             }
+        }
+        if binding.metadata.is_some() {
+            classic.activities.insert("GetMetadata");
+            sharded.activities.insert("ShardedGetMetadata");
         }
         default
             .activities

@@ -227,6 +227,14 @@ async fn build_global(
             global.with_migration_reads(shared.clients.frontend(), Reads::CountsAndLists)?
         }
     };
+    let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_METADATA").as_deref() == Ok("1") {
+        global.with_migration_metadata(temporal_worker::global::migration::Metadata::new(
+            shared.namespaces.clone(),
+            shared.config.persistence.num_history_shards,
+        )?)?
+    } else {
+        global
+    };
     #[cfg(feature = "eval-migration-catchup")]
     let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_MOCK").as_deref() == Ok("1") {
         migration_fixture::bind(global, shared)?

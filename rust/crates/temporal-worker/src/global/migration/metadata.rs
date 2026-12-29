@@ -10,6 +10,7 @@ use temporal_workflow::{ActivityContext, Error, value};
 pub struct Metadata {
     namespaces: Arc<Registry>,
     history_shards: i32,
+    scoped: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -34,7 +35,13 @@ impl Metadata {
         Ok(Self {
             namespaces,
             history_shards,
+            scoped: false,
         })
+    }
+
+    pub(in crate::global) fn scoped(mut self) -> Self {
+        self.scoped = true;
+        self
     }
 }
 
@@ -43,7 +50,7 @@ impl Activities for Metadata {
     async fn execute(
         &self,
         name: &str,
-        _: ActivityContext,
+        ctx: ActivityContext,
         input: Option<Payloads>,
     ) -> Result<Option<Payloads>, Error> {
         if !matches!(name, "GetMetadata" | "ShardedGetMetadata") {
@@ -55,6 +62,17 @@ impl Activities for Metadata {
         }
         let request: Request = value::from_json(value::first(input.as_ref()))
             .map_err(|err| Error::application(err.to_string(), "", false))?;
+        if self.scoped
+            && (ctx.info.is_local
+                || request.namespace != ctx.info.namespace
+                || input.as_ref().is_none_or(|p| p.payloads.len() != 1))
+        {
+            return Err(Error::application(
+                "invalid migration metadata scope",
+                "InvalidArgument",
+                true,
+            ));
+        }
         let entry = self
             .namespaces
             .by_name(&request.namespace)
