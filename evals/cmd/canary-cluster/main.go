@@ -37,6 +37,10 @@ func run() error {
 	}
 	live := os.Getenv("CANARY_LIVE_ROLE")
 	batchCancel := os.Getenv("CANARY_BATCH_CANCEL") == "true"
+	batchQuery := os.Getenv("CANARY_BATCH_QUERY") == "true"
+	if batchQuery && !batchCancel {
+		return fmt.Errorf("query requires scoped cancellation mode")
+	}
 	if batchCancel && (live != "" || (arm != "gggg" && arm != "gggr") || os.Getenv("CANARY_APP_LOSS") == "true" || os.Getenv("CANARY_CRASH") == "true") {
 		return fmt.Errorf("batch cancellation requires a static Worker-only comparison")
 	}
@@ -79,6 +83,9 @@ func run() error {
 	}
 	if impl["worker"] == cluster.Rust || live == "worker" {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+ns)
+		if batchQuery {
+			env = append(env, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
 	defer cancel()
@@ -140,6 +147,9 @@ func run() error {
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
 	if batchCancel {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")
+		if batchQuery {
+			cmd.Env = append(cmd.Env, "CANARY_BATCH_QUERY=true")
+		}
 	}
 	if os.Getenv("CANARY_APP_LOSS") == "true" {
 		cmd.Env = append(cmd.Env, "CANARY_APP_LOSS=true")

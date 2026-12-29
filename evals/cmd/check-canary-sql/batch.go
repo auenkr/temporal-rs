@@ -30,10 +30,16 @@ func checkBatch(dir string) error {
 	if err := read(dir, "runs.json", &ids); err != nil {
 		return err
 	}
-	if len(ids) != 5 {
+	names := []string{"target-1", "target-2", "target-3", "control", "cancel-job"}
+	prefix := ""
+	if os.Getenv("CANARY_BATCH_QUERY") == "true" {
+		names = append(names, "targetX-1")
+		prefix = l.Namespace + "-"
+	}
+	if len(ids) != len(names) {
 		return fmt.Errorf("wrong batch ledger size")
 	}
-	for _, name := range []string{"target-1", "target-2", "target-3", "control", "cancel-job"} {
+	for _, name := range names {
 		id := ids[name]
 		if uuid.Validate(id) != nil || l.Runs[id].Workflow != "" {
 			return fmt.Errorf("invalid batch run %s", name)
@@ -42,11 +48,11 @@ func checkBatch(dir string) error {
 		if err := read(dir, id+".json", &h); err != nil {
 			return err
 		}
-		r := run{Workflow: name, Events: h.Events, Kind: "BatchTarget", Status: enum.WORKFLOW_EXECUTION_STATUS_CANCELED}
+		r := run{Workflow: prefix + name, Events: h.Events, Kind: "BatchTarget", Status: enum.WORKFLOW_EXECUTION_STATUS_CANCELED}
 		if name == "cancel-job" {
 			r.Kind = "temporal-sys-batch-workflow-protobuf"
 		}
-		if name == "cancel-job" || name == "control" {
+		if name == "cancel-job" || name == "control" || name == "targetX-1" {
 			r.Status = enum.WORKFLOW_EXECUTION_STATUS_COMPLETED
 		}
 		l.Runs[id] = r
@@ -58,14 +64,15 @@ func checkBatch(dir string) error {
 		return err
 	}
 	queue := func(r run) string {
-		if r.Workflow == "cancel-job" {
+		if r.Workflow == prefix+"cancel-job" {
 			return "temporal-sys-per-ns-tq"
 		}
 		return "sdk-canary"
 	}
-	if err := validateClosed(l, s, 5, queue, true); err != nil {
+	n := len(names)
+	if err := validateClosed(l, s, n, queue, true); err != nil {
 		return err
 	}
-	fmt.Printf("%s SQL verified executions=5 current=5 histories=5 visibility=5 canceled=3 completed=2\n", arm)
+	fmt.Printf("%s SQL verified executions=%d current=%d histories=%d visibility=%d canceled=3 completed=%d\n", arm, n, n, n, n, n-3)
 	return nil
 }
