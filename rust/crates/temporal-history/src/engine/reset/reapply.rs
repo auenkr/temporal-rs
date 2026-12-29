@@ -5,9 +5,9 @@ use crate::workflow::update::StoredUpdates;
 use temporal_persistence::serialization::deserialize_events;
 use temporal_proto::temporal::api::enums::v1::EncodingType;
 use temporal_proto::temporal::api::history::v1::{
-    WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionSignaledEventAttributes,
-    WorkflowExecutionTerminatedEventAttributes, WorkflowExecutionUpdateAcceptedEventAttributes,
-    WorkflowExecutionUpdateAdmittedEventAttributes,
+    WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionOptionsUpdatedEventAttributes,
+    WorkflowExecutionSignaledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
+    WorkflowExecutionUpdateAcceptedEventAttributes, WorkflowExecutionUpdateAdmittedEventAttributes,
 };
 use temporal_proto::temporal::api::workflowservice::v1::RequestCancelWorkflowExecutionRequest;
 
@@ -97,6 +97,21 @@ impl WorkflowApi {
             match kind {
                 EventType::WorkflowExecutionSignaled => {
                     WorkflowExecutionSignaledEventAttributes::of(&event)?;
+                }
+                EventType::WorkflowExecutionOptionsUpdated => {
+                    let options = WorkflowExecutionOptionsUpdatedEventAttributes::of(&event)?;
+                    // Reject unsupported attachments before applying any earlier batch member.
+                    if !options.attached_completion_callbacks.is_empty()
+                        || options
+                            .workflow_update_options
+                            .iter()
+                            .any(|update| !update.attached_completion_callbacks.is_empty())
+                    {
+                        return Err(Error::NotPorted("reapplication of completion callbacks"));
+                    }
+                    if options.time_skipping_config_updated {
+                        return Err(Error::NotPorted("time skipping"));
+                    }
                 }
                 EventType::WorkflowExecutionUpdateAdmitted
                 | EventType::WorkflowExecutionUpdateAccepted => {

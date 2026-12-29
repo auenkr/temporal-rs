@@ -2,9 +2,13 @@ name: History direct ReapplyEvents
 on:
   workflow_call:
   push:
-    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen, wip/dec30-6d9c48-reapply-options]
   workflow_dispatch:
     inputs:
+      remote_options:
+        type: boolean
+        description: Verify remote priority and request IDs on running and reset branches
+        default: false
       accepted_crash:
         type: boolean
         description: Replace the graceful SDK handoff with SIGKILL after durable acceptance
@@ -34,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: ${{ fromJSON((inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON(((inputs.remote_options || github.ref_name == 'wip/dec30-6d9c48-reapply-options') || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -54,11 +58,12 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: history_direct_reapply
+      REAPPLY_REMOTE_OPTIONS: ${{ (inputs.remote_options || github.ref_name == 'wip/dec30-6d9c48-reapply-options') && 'true' || 'false' }}
       REAPPLY_REMOTE_CLOSE: ${{ inputs.remote_close && 'true' || 'false' }}
       REAPPLY_ACCEPTED_CRASH: ${{ inputs.accepted_crash && 'true' || 'false' }}
       REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       REAPPLY_RESET_DELIVERY: ${{ (inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
-      REAPPLY_REMOTE_UPDATES: ${{ (inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
+      REAPPLY_REMOTE_UPDATES: ${{ (github.ref_name == 'wip/dec30-6d9c48-reapply-options' || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
       ACTIVE_REAPPLY_RESTART: 'true'
@@ -103,6 +108,12 @@ jobs:
             test "$(grep -c '^remote cancellation and termination verified$' "$RESULTS/reapply.trace")" = 2
             test "$(grep -c '^closure SQL ' "$RESULTS/reapply.trace")" = 12
           fi
+          if [[ "$REAPPLY_REMOTE_OPTIONS" == true ]]; then
+            expected=$((expected+13))
+            test "$(grep -c '^remote options verified$' "$RESULTS/reapply.trace")" = 2
+            test "$(grep -c '^options SQL ' "$RESULTS/reapply.trace")" = 14
+            test "$(grep -c '^ReapplyEvents peer=.* phase=0 events=2 code=Unimplemented ' "$RESULTS/reapply.trace")" = 1
+          fi
           if [[ "$REAPPLY_ACCEPTED_CRASH" == true ]]; then
             expected=$((expected+2))
             test "$(grep -c '^reset SIGKILL source=GO_SERVER ' "$RESULTS/reapply.trace")" = 1
@@ -129,9 +140,9 @@ jobs:
           fi
           test "$(grep -c '^ReapplyEvents peer=127.0.0.1:7234 ' "$RESULTS/reapply.trace")" -eq "$expected"
       - name: Check formatting of direct reapplication
-        if: env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
+        if: env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
         run: |
-          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_updates,reapply_delivery,reapply_sdk,replication_reapply}.go | tee results/format.patch
+          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_options,reapply_updates,reapply_delivery,reapply_sdk,replication_reapply}.go | tee results/format.patch
           (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/engine/reset/reapply.rs)
           test ! -s results/format.patch
       - if: always()
