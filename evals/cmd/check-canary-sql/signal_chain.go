@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
 	enum "go.temporal.io/api/enums/v1"
 	history "go.temporal.io/api/history/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func checkSignalChain(dir string) error {
@@ -35,6 +37,11 @@ func checkSignalChain(dir string) error {
 			return fmt.Errorf("incorrect parent")
 		}
 		l.Runs[rid] = run{[]string{"signal-parent", "signal-child"}[i], []string{"SignalParent", "SignalChild"}[i], enum.WORKFLOW_EXECUTION_STATUS_COMPLETED, h.Events}
+		if os.Getenv("CANARY_SIGNAL_HISTORY") == "true" && i == 0 {
+			r := l.Runs[rid]
+			r.Kind = "SignalHandoffParent"
+			l.Runs[rid] = r
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -45,6 +52,25 @@ func checkSignalChain(dir string) error {
 	validate := func() error { return validateClosed(l, s, 2, func(run) string { return "sdk-signals" }, false) }
 	if err := validate(); err != nil {
 		return err
+	}
+	if os.Getenv("CANARY_SIGNAL_HISTORY") == "true" {
+		for rid, r := range l.Runs {
+			var p openProof
+			if err := read(dir, "live/"+r.Workflow+"-after-sql.json", &p); err != nil {
+				return err
+			}
+			n := s.Nodes[rid][0]
+			if p.Run != rid || p.Namespace != s.Namespace || p.Branch != n.Branch || p.Shard != n.Shard || p.Next > int64(len(r.Events)) {
+				return fmt.Errorf("changed signal chain identity %s", rid)
+			}
+			var prefix history.History
+			if err := read(dir, "live/"+r.Workflow+"-before-open/"+rid+".json", &prefix); err != nil {
+				return err
+			}
+			if int64(len(prefix.Events))+1 != p.Next || !proto.Equal(&prefix, &history.History{Events: r.Events[:p.Next-1]}) {
+				return fmt.Errorf("changed signal prefix %s", rid)
+			}
+		}
 	}
 	controls := 0
 	for _, r := range l.Runs {

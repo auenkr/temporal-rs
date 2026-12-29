@@ -38,16 +38,24 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 	var info persistence.WorkflowExecutionInfo
 	var state persistence.WorkflowExecutionState
 	const running = enum.WORKFLOW_EXECUTION_STATUS_RUNNING
+	kind, queue := "Root", "sdk-canary"
+	signals := os.Getenv("CANARY_SIGNAL_HISTORY") == "true"
+	if signals {
+		kind, queue = "SignalHandoffParent", "sdk-signals"
+		if workflow == "signal-child" {
+			kind = "SignalChild"
+		}
+	}
 	if x.ID != id || x.Workflow != workflow || x.Shard <= 0 || x.Next != int64(len(sdk.Events)+1) ||
 		proto.Unmarshal(x.Data, &info) != nil || proto.Unmarshal(x.State, &state) != nil ||
-		info.NamespaceId != s.Namespace || info.WorkflowId != workflow || info.WorkflowTypeName != "Root" || info.TaskQueue != "sdk-canary" || info.CloseTime != nil ||
+		info.NamespaceId != s.Namespace || info.WorkflowId != workflow || info.WorkflowTypeName != kind || info.TaskQueue != queue || info.CloseTime != nil ||
 		state.RunId != id || state.Status != running || state.State != server.WORKFLOW_EXECUTION_STATE_RUNNING {
 		return p, fmt.Errorf("open execution")
 	}
 	if c.Shard != x.Shard || c.Workflow != workflow || c.ID != id || c.Status != int32(running) || c.State != int32(state.State) {
 		return p, fmt.Errorf("open current")
 	}
-	if v.ID != id || v.Workflow != workflow || v.Closed || v.Status != int32(running) || v.Queue != "sdk-canary" || v.Kind != "Root" {
+	if v.ID != id || v.Workflow != workflow || v.Closed || v.Status != int32(running) || v.Queue != queue || v.Kind != kind {
 		return p, fmt.Errorf("open visibility")
 	}
 	vh := info.VersionHistories
@@ -66,10 +74,18 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 	if len(stored.Events) < 4 || !proto.Equal(&stored, sdk) {
 		return p, fmt.Errorf("open history")
 	}
+	var received []string
 	for i, event := range stored.Events {
-		if event.EventId != int64(i+1) || (!heldActivity() && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED) {
+		if event.EventId != int64(i+1) || (!signals && !heldActivity() && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED) {
 			return p, fmt.Errorf("open sequence")
 		}
+		if a := event.GetWorkflowExecutionSignaledEventAttributes(); a != nil {
+			received = append(received, a.SignalName)
+		}
+	}
+	if signals && ((workflow == "signal-parent" && !reflect.DeepEqual(received, []string{"begin", "from-activity"})) ||
+		(workflow == "signal-child" && len(received) != 0)) {
+		return p, fmt.Errorf("premature or missing signals %v", received)
 	}
 	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(&stored)
 	if err != nil {
@@ -79,7 +95,11 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 }
 
 func checkOpen(dir, workflow, stage string) error {
-	if (workflow != "canary-01" && workflow != "canary-02") || (stage != "before" && stage != "after") {
+	valid := workflow == "canary-01" || workflow == "canary-02"
+	if os.Getenv("CANARY_SIGNAL_HISTORY") == "true" {
+		valid = workflow == "signal-parent" || workflow == "signal-child"
+	}
+	if !valid || (stage != "before" && stage != "after") {
 		return fmt.Errorf("unexpected open stage")
 	}
 	arm := filepath.Base(filepath.Dir(dir))

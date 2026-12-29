@@ -242,6 +242,9 @@ func run() error {
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
 	if mode != "" {
 		cmd.Env = append(cmd.Env, mode)
+		if mode == signalHistory {
+			cmd.Env = append(cmd.Env, "CANARY_SIGNAL_CHAIN=true")
+		}
 	}
 	if batchCancel {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")
@@ -295,6 +298,12 @@ func run() error {
 		}
 		cmd.Env = append(cmd.Env, "CANARY_SOAK=true")
 	}
+	if mode == signalHistory {
+		if err := replace(ctx, c, impl, "history", dir, cmd, check); err != nil {
+			return err
+		}
+		return check("after")
+	}
 	if live != "" {
 		if err := replace(ctx, c, impl, live, dir, cmd, check); err != nil {
 			return err
@@ -314,6 +323,8 @@ func main() {
 	}
 }
 
+const signalHistory = "CANARY_SIGNAL_HISTORY=true"
+
 // dedicatedMode validates isolated probes before any server starts. Other
 // scenarios keep their own option combinations and subprocess environment.
 func dedicatedMode(arm, live string, env []string) (string, error) {
@@ -323,7 +334,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	var mode string
 	for _, entry := range env {
 		switch entry {
-		case reset, search, local, "CANARY_SIGNAL_CHAIN=true":
+		case reset, search, local, "CANARY_SIGNAL_CHAIN=true", signalHistory:
 			mode = entry
 		}
 	}
@@ -331,7 +342,11 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 		return "", nil
 	}
 	mixed := mode == reset && (arm == "grgg" || arm == "rggg" || arm == "rrgg")
-	if live != "" || (arm != "gggg" && arm != "rrrr" && !mixed) {
+	valid := arm == "gggg" || arm == "rrrr" || mixed
+	if mode == signalHistory {
+		valid = arm == "gggg" || arm == "grgg"
+	}
+	if live != "" || !valid {
 		return "", fmt.Errorf("unsupported static arm %s for %s", arm, mode)
 	}
 	for _, entry := range env {
