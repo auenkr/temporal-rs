@@ -21,3 +21,18 @@ Execution IDs use business_id and run_id. The batcher's existing namespace divis
 [Initial run 52455115113](https://github.com/auenkr/temporal-rs/actions/runs/52455115113) exposed a comparison error. Independent PostgreSQL list calls stamp their tokens with different QueryTime values. The corrected fixture validates each snapshot against the test time window and compares every other cursor field and page field. Only the fixture inspects the token. The provider never rewrites it.
 
 The integration run used both read opt-ins and dedicated queues with Go History and Matching. Separate list-only startup, default queue listing and live CHASM records were not exercised. No migration or mutation activity was started.
+
+## List-only startup and default queue
+
+The follow-up starts the Rust Worker with TEMPORAL_WORKER_MIGRATION_LIST=1 and TEMPORAL_WORKER_MIGRATION_COUNTS absent. The disposable Go overlay redirects its default and two dedicated pollers to the same UUID-scoped namespace. Only the Go reference routing, test driver and Actions workflow changed. No production code changed.
+
+| Frontend | Tested commit and evidence | Result |
+| --- | --- | --- |
+| Rust | `0bc589883`, [job 162279682619](https://github.com/auenkr/temporal-rs/actions/runs/52457963386/job/162279682619), [artifact 18119340084](https://github.com/auenkr/temporal-rs/actions/runs/52457963386/artifacts/18119340084) | Rust lane passed. The job failed overall on the Go lane. |
+| Go | `c8402c09f`, [job 162282366850](https://github.com/auenkr/temporal-rs/actions/runs/52458785619/job/162282366850), [artifact 18118702288](https://github.com/auenkr/temporal-rs/actions/runs/52458785619/artifacts/18118702288) | Targeted Go rerun passed, including 22 Rust unit tests. |
+
+Each Frontend matched 12 Go reference pages across classic and sharded methods on their dedicated queues and default-worker-tq. Each route covered first, resumed and empty results. The fixture retained both cursor checks. Eight invalid requests per Frontend covered sizes -1, 0 and 1001 and a different namespace on dedicated and default routes.
+
+For both count names on default-worker-tq and each on its dedicated queue, the Rust Worker returned ActivityNotRegisteredError. The fixture verified the Worker identity, linked the failed event to the scheduled and started events, and checked that supported activities included the matching list method and excluded both counts. The driver still calls Frontend's public count API directly to check seed visibility. That RPC does not dispatch a count activity.
+
+The first Go lane returned retryable ResourceExhausted with namespace rate limit exceeded after six dedicated page comparisons. Pinned Go defaults frontend.namespaceRPS.visibility to 10. Spacing Go probes by 200 ms resolved the fixture burst without changing service limits, single-attempt policy or assertions. The Rust lane was not repeated. The final notes commit restores both Frontends for future runs. Live CHASM records remain outside this fixture.
