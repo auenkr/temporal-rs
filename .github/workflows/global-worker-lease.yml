@@ -1,12 +1,12 @@
 name: Global Worker lease aggregation
 on:
   push:
-    branches: [wip/dec29-global-crash]
+    branches: [wip/dec29-global-crash-clean]
     paths: ['rust/**', 'evals/**', '.github/workflows/global-worker-lease.yml']
   workflow_dispatch:
     inputs:
       peers:
-        description: Frontend and Matching (split runs both mixed pairs)
+        description: Frontend and Matching pair, split pairs, or six Worker crash cases with Go peers
         type: choice
         options: [go, rust, split, crash]
         default: go
