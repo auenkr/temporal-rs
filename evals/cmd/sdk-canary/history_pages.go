@@ -19,6 +19,7 @@ func historyPages(ctx context.Context, c client.Client, dir, id, run string) err
 	if err := os.Mkdir(path, 0700); err != nil {
 		return err
 	}
+	transfer := 0
 	for _, size := range []int32{3, 17} {
 		req := &api.GetWorkflowExecutionHistoryRequest{
 			Namespace: os.Args[1], Execution: &common.WorkflowExecution{WorkflowId: id, RunId: run},
@@ -49,6 +50,38 @@ func historyPages(ctx context.Context, c client.Client, dir, id, run string) err
 			}
 			seen[key] = true
 			req.NextPageToken = page.NextPageToken
+			if os.Getenv("CANARY_CURSOR") == "true" && (len(pages) == 2 || len(pages) == 5) {
+				transfer++
+				live := filepath.Join(dir, "live")
+				name := fmt.Sprintf("canary-%02d", transfer)
+				if err := write(live, name+".pending", []any{id, run, size, len(pages), req.NextPageToken}); err != nil {
+					return err
+				}
+				if err := os.Rename(filepath.Join(live, name+".pending"), filepath.Join(live, name+".ready")); err != nil {
+					return err
+				}
+				if err := poll(ctx, func() error {
+					_, err := os.Stat(filepath.Join(live, name+".resume"))
+					return err
+				}); err != nil {
+					return err
+				}
+				// The process can be healthy while the SDK channel is still
+				// reconnecting. Probe it without consuming the saved cursor.
+				if err := poll(ctx, func() error {
+					desc, err := c.DescribeWorkflowExecution(ctx, id, run)
+					if err != nil {
+						return err
+					}
+					info := desc.GetWorkflowExecutionInfo()
+					if info.GetExecution().GetRunId() != run || info.GetCloseTime() == nil {
+						return fmt.Errorf("expected closed predecessor %s", run)
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+			}
 		}
 		if err := write(path, fmt.Sprintf("%d.json", size), pages); err != nil {
 			return err

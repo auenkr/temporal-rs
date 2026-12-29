@@ -30,15 +30,31 @@ def verify(pages, size, ns, run, successor, expected):
     require(events == expected, "iterator mismatch")
 
 
+def verify_transfer(previous, before, after, proof, identity, target, used):
+    require(before == previous, "changed processes before handoff")
+    require(proof == identity and proof[-1], "wrong cursor at handoff")
+    pid = after["frontend"]["pid"]
+    require(type(pid) is int and pid > 0 and pid not in used, "reused frontend PID")
+    replacement = dict(before["frontend"], impl=target, pid=pid,
+                       path=os.environ[target.upper() + "_SERVER"])
+    require(after == dict(before, frontend=replacement), "wrong replacement or changed peer")
+
+
+cursor = os.getenv("CANARY_CURSOR") == "true"
+arms = ("frontend",) if cursor else ("gggg", "rrrr")
 root = Path(sys.argv[1])
 require(not os.path.samefile(os.environ["GO_SERVER"], os.environ["RUST_SERVER"]), "same binary")
-require({p.name for p in root.iterdir() if p.is_dir()} == {"gggg", "rrrr"}, "arm set")
+require({p.name for p in root.iterdir() if p.is_dir()} == set(arms), "arm set")
 ids, namespaces = set(), set()
-for arm in ("gggg", "rrrr"):
+for arm in arms:
     directory = root / arm
     data = sdk["read"](directory)
-    runs = sdk["validate"](data, arm, long_history=True)
-    sdk["controls"](data, arm, long_history=True)
+    args = ("gggg", "frontend") if cursor else (arm, None)
+    runs = sdk["validate"](data, *args, long_history=True)
+    sdk["controls"](data, *args, long_history=True)
+    previous = data["before.json"]
+    used = {row["pid"] for row in previous.values()}
+    transfer = 0
     ns = data["before.json"]["frontend"]["namespace"]
     require(ns.startswith("evals-canary-") and ns not in namespaces, "namespace reuse")
     namespaces.add(ns)
@@ -54,6 +70,37 @@ for arm in ("gggg", "rrrr"):
     for size in (3, 17):
         pages = sdk["load"](directory / "history-pages" / f"{size}.json")
         verify(pages, size, ns, run, successor, expected)
+        if cursor:
+            require(len(pages) > 5, "no rollback page")
+            for cut, target in ((2, "rust"), (5, "go")):
+                transfer += 1
+                name = f"canary-{transfer:02}"
+                live = directory / "live"
+                before = sdk["load"](live / (name + "-before.json"))
+                after = sdk["load"](live / (name + "-after.json"))
+                proof = sdk["load"](live / (name + ".resume"))
+                identity = ["canary-01", run, size, cut, pages[cut][0]["nextPageToken"]]
+                verify_transfer(previous, before, after, proof, identity, target, used)
+                for field in ("cursor", "pid", "peer", "impl"):
+                    bad, row = copy.deepcopy(after), proof.copy()
+                    if field == "cursor":
+                        row[-1] = ""
+                    elif field == "pid":
+                        bad["frontend"]["pid"] = before["frontend"]["pid"]
+                    elif field == "peer":
+                        bad["history"]["pid"] = -1
+                    else:
+                        bad["frontend"]["impl"] = before["frontend"]["impl"]
+                    try:
+                        verify_transfer(previous, before, bad, row, identity, target, used)
+                    except ValueError:
+                        continue
+                    raise ValueError("accepted incorrect " + field)
+                print(size, "page", cut, "frontend", before["frontend"]["pid"], "to",
+                      target, after["frontend"]["pid"], "resumed event",
+                      pages[cut][1]["history"]["events"][0]["eventId"])
+                previous = after
+                used.add(after["frontend"]["pid"])
         for change in ("drop", "duplicate", "reverse", "token", "repeat", "extra", "run", "link", "payload"):
             bad = copy.deepcopy(pages)
             batch = bad[1][1]["history"]["events"]
@@ -83,9 +130,11 @@ for arm in ("gggg", "rrrr"):
             raise ValueError("accepted " + change)
         print(arm, run, "requested", size, "pages", len(pages), "events", len(expected), "next", successor)
     outcomes = sdk["outcomes"](data, runs)
-    if arm == "gggg":
+    if cursor:
+        require(previous == data["after.json"] and len(used) == 8, "missing final owner")
+    elif arm == "gggg":
         baseline = outcomes
     else:
         require(outcomes == baseline, "application event order or results differ")
-require(len(ids) == 18, "wrong run count")
-print("18 closed runs and 64 public rejection controls passed")
+require(len(ids) == 9 * len(arms), "wrong run count")
+print(len(ids), "closed runs and", 48 if cursor else 64, "public rejection controls passed")
