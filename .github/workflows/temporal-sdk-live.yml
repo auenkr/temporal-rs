@@ -1,9 +1,6 @@
 name: Temporal live SDK rollback
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-sdk-canary-live]
-    paths: [.github/workflows/temporal-sdk-live.yml, 'evals/cmd/sdk-canary/**', 'evals/cmd/canary-cluster/**', evals/scripts/check-sdk-live.py]
 permissions:
   contents: read
 jobs:
