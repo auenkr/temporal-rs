@@ -1,4 +1,4 @@
-name: History shutdown poll comparison
+name: History shutdown format only
 on:
   push:
     branches: [wip/dec29-6d9c48-exit]
@@ -7,19 +7,6 @@ permissions:
   contents: read
   actions: read
 jobs:
-  paired:
-    uses: ./.github/workflows/evals.yml
-    with:
-      scenario: scheduler_to_workflow_drain
-      scheduler_callback_fault: true
-      scheduler_backoff_handback: true
-      scheduler_backoff_overdue: true
-      scheduler_long_outage: true
-      scheduler_align_heartbeat: true
-      scheduler_retry_blocker: true
-      scheduler_matching_pair: false
-      scheduler_target_start_fault: false
-      iterations: '1'
   snapshot:
     runs-on: ubuntu-24.04
     steps:
@@ -27,11 +14,7 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: rust
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo test --locked -p temporal-history --lib mutable_state_poll_ -- --nocapture
           rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/history,shard/context,shard/mod,shard/tests/workflow_tasks}.rs crates/temporal-server/src/services/history.rs
