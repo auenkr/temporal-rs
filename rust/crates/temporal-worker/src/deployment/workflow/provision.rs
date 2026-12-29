@@ -46,11 +46,21 @@ pub fn register_test_provisioning(
         let history = history.clone();
         let namespace = namespace.clone();
         let ns_id = ns_id.clone();
-        registry.activity(action,move|ctx,input|{
-            let history=history.clone();
-            let namespace=namespace.clone();
-            let ns_id=ns_id.clone();
-            async move{
+        registry.activity(action, move |ctx, input| {
+            dispatch(ctx,input,action,history.clone(),namespace.clone(),ns_id.clone())
+        });
+    }
+    Ok(())
+}
+
+async fn dispatch(
+    ctx:temporal_workflow::ActivityContext,
+    input:Option<Payloads>,
+    action:&'static str,
+    history:Arc<dyn HistoryService>,
+    namespace:String,
+    ns_id:String,
+)->Result<Option<Payloads>,Error>{
                 if ctx.info.namespace!=namespace{return Err(invalid("unexpected namespace"))}
                 let (version,identity,method,args)=if action==UPDATE{
                     let req=decode::<UpdateWorkerControllerInstanceInput>(input.as_ref()).map_err(invalid)?;
@@ -107,10 +117,6 @@ pub fn register_test_provisioning(
                         None=>Err(invalid("missing controller outcome")),
                     };
                 }
-            }
-        });
-    }
-    Ok(())
 }
 
 fn update_args(req: &UpdateWorkerControllerInstanceInput) -> Result<Json, Error> {
@@ -192,3 +198,42 @@ fn summary(payloads: &Payloads) -> Result<Option<Payloads>, Error> {
         .collect();
     Ok(Some(encode(&ComputeConfigSummary { scaling_groups })))
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use temporal_proto::temporal::api::compute::v1::{ComputeConfigScalingGroup, ComputeConfigScalingGroupUpdate,ComputeProvider,ComputeScaler};
+
+    fn input(provider:&str,endpoint:&str,scaler:&str)->UpdateWorkerControllerInstanceInput{
+        let group=ComputeConfigScalingGroup{
+            task_queue_types:vec![1],
+            provider:Some(ComputeProvider{r#type:provider.into(),nexus_endpoint:endpoint.into(),..Default::default()}),
+            scaler:Some(ComputeScaler{r#type:scaler.into(),..Default::default()}),
+            ..Default::default()
+        };
+        UpdateWorkerControllerInstanceInput{
+            upsert_scaling_groups:[("primary".into(),ComputeConfigScalingGroupUpdate{scaling_group:Some(group),update_mask:None})].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn local_provider_only(){
+        let request=input("test-invoke","","no-sync");
+        assert!(update_args(&request).is_ok());
+        for other in [input("other","","no-sync"),input("test-invoke","endpoint","no-sync"),input("test-invoke","","other")] {
+            assert!(update_args(&other).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_mutating_existing_groups(){
+        let mut request=input("test-invoke","","no-sync");
+        request.remove_scaling_groups.push("secondary".into());
+        assert!(update_args(&request).is_err());
+        request.remove_scaling_groups.clear();
+        request.upsert_scaling_groups.get_mut("primary").unwrap().update_mask=Some(Default::default());
+        assert!(update_args(&request).is_err());
+    }
+}
+

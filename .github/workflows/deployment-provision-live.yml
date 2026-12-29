@@ -6,7 +6,33 @@ on:
 permissions:
   contents: read
 jobs:
+  guards:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-worker/src/deployment/workflow/provision.rs
+          git diff -- crates > ../format.patch
+          cargo test --locked -p temporal-worker --lib deployment::workflow::provision::tests
+          cargo clippy --locked -p temporal-worker --lib -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: guards
+          path: format.patch
   lifecycle:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -27,7 +53,6 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
-      GO_ONLY: '1'
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results
@@ -53,16 +78,15 @@ jobs:
           cp worker/testdata/deployment_provision_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provision.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: env.GO_ONLY != '1'
         with:
           workspaces: rust
       - working-directory: rust
-        if: env.GO_ONLY != '1'
         run: |
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/{src/deployment/workflow,src/deployment/workflow/{creation,provision},tests/fixtures/provision_live}.rs
           git diff -- crates ../evals/worker/testdata > "$RESULTS/format.patch"
           cp crates/temporal-worker/{tests/fixtures,examples}/provision_live.rs
+          cargo test --locked -p temporal-worker --lib deployment::workflow::provision::tests
           cargo build --locked -p temporal-worker --features sdk --example provision_live
           cargo clippy --locked -p temporal-worker --lib -- -D warnings
       - working-directory: go
@@ -79,9 +103,9 @@ jobs:
       - working-directory: evals
         shell: bash
         run: |
-          ../bin/provision.test -test.run '^TestProvisionLive$/^go-' -test.v -test.timeout=7m | tee "$RESULTS/live.log"
-          test "$(grep -c 'verified created actions=' "$RESULTS/live.log")" = 1
-          test "$(grep -c 'verified rollback actions=' "$RESULTS/live.log")" = 1
+          ../bin/provision.test -test.run '^TestProvisionLive$' -test.v -test.timeout=7m | tee "$RESULTS/live.log"
+          test "$(grep -c 'verified created actions=' "$RESULTS/live.log")" = 2
+          test "$(grep -c 'verified rollback actions=' "$RESULTS/live.log")" = 2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

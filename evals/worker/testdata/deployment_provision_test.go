@@ -13,23 +13,23 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	common "go.temporal.io/api/common/v1"
-	tq "go.temporal.io/api/taskqueue/v1"
-	history "go.temporal.io/server/api/historyservice/v1"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	compute "go.temporal.io/api/compute/v1"
 	deployment "go.temporal.io/api/deployment/v1"
 	e "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	tq "go.temporal.io/api/taskqueue/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
 	wciclient "go.temporal.io/auto-scaled-workers/wci/client"
 	wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	d "go.temporal.io/server/api/deployment/v1"
+	history "go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/sdk"
 	wd "go.temporal.io/server/service/worker/workerdeployment"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -77,16 +77,14 @@ workercontroller.scaling_algorithms.enabled:
 	desc, err := cli.WorkflowService().DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: ns})
 	require.NoError(t, err)
 	nsID := desc.NamespaceInfo.Id
-	conn,err:=grpc.NewClient("127.0.0.1:7234",grpc.WithTransportCredentials(insecure.NewCredentials()))
-	require.NoError(t,err)
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
 	defer conn.Close()
-	if os.Getenv("GO_ONLY")!="1" {
 	cmd := exec.CommandContext(ctx, os.Getenv("PROVISION_WORKER"))
 	cmd.Env = append(os.Environ(), "PROVISION_NAMESPACE="+ns, "PROVISION_ID="+nsID)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	require.NoError(t, cmd.Start())
 	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
-	}
 	for _, owner := range []string{"go", "rust"} {
 		for _, build := range []string{"created", "rollback"} {
 			t.Run(owner+"-"+build, func(t *testing.T) {
@@ -106,18 +104,20 @@ workercontroller.scaling_algorithms.enabled:
 				if owner == "rust" {
 					queue = "eval-provision-parent"
 				}
-				args:=&d.WorkerDeploymentWorkflowArgs{NamespaceName: ns, NamespaceId: nsID, DeploymentName: name}
-				run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: parent, TaskQueue: queue}, wd.WorkerDeploymentWorkflowType,args)
-				if owner=="go" {
-					require.ErrorContains(t,err,"cannot use internal per-namespace task queue")
-					input,err:=sdk.PreferProtoDataConverter.ToPayloads(args)
-					require.NoError(t,err)
-					started,err:=history.NewHistoryServiceClient(conn).StartWorkflowExecution(ctx,&history.StartWorkflowExecutionRequest{NamespaceId:nsID,StartRequest:&ws.StartWorkflowExecutionRequest{
-						Namespace:ns,WorkflowId:parent,WorkflowType:&common.WorkflowType{Name:wd.WorkerDeploymentWorkflowType},TaskQueue:&tq.TaskQueue{Name:queue,Kind:e.TASK_QUEUE_KIND_NORMAL},Input:input,RequestId:uuid.NewString(),Identity:"fixture",WorkflowTaskTimeout:durationpb.New(10*time.Second),WorkflowExecutionTimeout:durationpb.New(4*time.Minute),WorkflowRunTimeout:durationpb.New(4*time.Minute),
+				args := &d.WorkerDeploymentWorkflowArgs{NamespaceName: ns, NamespaceId: nsID, DeploymentName: name}
+				run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: parent, TaskQueue: queue}, wd.WorkerDeploymentWorkflowType, args)
+				if owner == "go" {
+					require.ErrorContains(t, err, "cannot use internal per-namespace task queue")
+					input, err := sdk.PreferProtoDataConverter.ToPayloads(args)
+					require.NoError(t, err)
+					started, err := history.NewHistoryServiceClient(conn).StartWorkflowExecution(ctx, &history.StartWorkflowExecutionRequest{NamespaceId: nsID, StartRequest: &ws.StartWorkflowExecutionRequest{
+						Namespace: ns, WorkflowId: parent, WorkflowType: &common.WorkflowType{Name: wd.WorkerDeploymentWorkflowType}, TaskQueue: &tq.TaskQueue{Name: queue, Kind: e.TASK_QUEUE_KIND_NORMAL}, Input: input, RequestId: uuid.NewString(), Identity: "fixture", WorkflowTaskTimeout: durationpb.New(10 * time.Second), WorkflowExecutionTimeout: durationpb.New(4 * time.Minute), WorkflowRunTimeout: durationpb.New(4 * time.Minute),
 					}})
-					require.NoError(t,err)
-					run=cli.GetWorkflow(ctx,parent,started.RunId)
-				}else{require.NoError(t,err)}
+					require.NoError(t, err)
+					run = cli.GetWorkflow(ctx, parent, started.RunId)
+				} else {
+					require.NoError(t, err)
+				}
 				details, err := converter.GetDefaultDataConverter().ToPayload(map[string]any{"note": "eval-local"})
 				require.NoError(t, err)
 				types := []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW}
