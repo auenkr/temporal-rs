@@ -299,6 +299,83 @@ impl MutableState {
 }
 
 impl MutableState {
+    // During reset the root is staged until snapshot close. On an existing run
+    // retain the root and collection identities and publish only new children.
+    pub(super) fn attach_reapplied_callbacks(
+        &mut self,
+        request: &str,
+        time: Option<prost_types::Timestamp>,
+        callbacks: &[common::Callback],
+    ) -> Result<()> {
+        if !self.settings.chasm_callbacks || request.is_empty() {
+            return Err(Error::NotPorted(
+                "legacy or unidentified workflow callbacks",
+            ));
+        }
+        let added = StartCallbacks::new(self.namespace().id(), request, time, callbacks)?;
+        if self.new_chasm_root.is_some() {
+            if let Some(existing) = &mut self.start_callbacks {
+                let usage = existing.state.callback_metadata.get_or_insert_default();
+                let delta = added.state.callback_metadata.unwrap_or_default();
+                usage.total_callbacks_count += delta.total_callbacks_count;
+                usage.total_callbacks_size += delta.total_callbacks_size;
+                existing.children.extend(added.children);
+            } else {
+                self.start_callbacks = Some(added);
+            }
+            return Ok(());
+        }
+        if self.chasm_nodes.contains_key("Callbacks") {
+            self.checked_callbacks()?;
+        } else {
+            self.check_chasm_write()?;
+        }
+        let unsupported = || Error::NotPorted("unsupported workflow callback tree");
+        let root = self.chasm_nodes.get("").ok_or_else(unsupported)?;
+        let mut state = match &root.data {
+            Some(data) => Stored::<WorkflowState>::from_blob(data)
+                .map_err(|err| Error::internal(err.to_string()))?,
+            None => Stored::new(WorkflowState::default()),
+        };
+        if state.has_unknown_fields()
+            || added
+                .children
+                .iter()
+                .any(|(path, _)| self.chasm_nodes.contains_key(path))
+        {
+            return Err(unsupported());
+        }
+        let delta = added.state.callback_metadata.unwrap_or_default();
+        let usage = state.callback_metadata.get_or_insert_default();
+        usage.total_callbacks_count += delta.total_callbacks_count;
+        usage.total_callbacks_size += delta.total_callbacks_size;
+        let transition = Some(VersionedTransition {
+            namespace_failover_version: self.current_version(),
+            transition_count: self.next_transition_count(),
+        });
+        let root = self.chasm_nodes.get_mut("").ok_or_else(unsupported)?;
+        let data = state
+            .to_blob()
+            .map_err(|err| Error::internal(err.to_string()))?;
+        root.data = Some(data);
+        root.metadata.last_update_versioned_transition = transition;
+        self.chasm_updates.insert(String::new());
+        let metadata = ChasmNodeMetadata {
+            initial_versioned_transition: transition,
+            last_update_versioned_transition: transition,
+            ..Default::default()
+        };
+        let mut nodes = BTreeMap::new();
+        StartCallbacks::persist_children(added.children, &metadata, &mut nodes);
+        for (path, node) in nodes {
+            if !self.chasm_nodes.contains_key(&path) {
+                self.chasm_updates.insert(path.clone());
+                self.chasm_nodes.insert(path, node);
+            }
+        }
+        Ok(())
+    }
+
     /// The root is instantiated with the run but only serialized when the start transaction closes.
     pub(super) fn persist_new_chasm_root(&mut self) {
         let Some(initial) = self.new_chasm_root else {
@@ -406,6 +483,15 @@ impl StartCallbacks {
         root: &ChasmNodeMetadata,
         nodes: &mut BTreeMap<String, ChasmNode>,
     ) -> DataBlob {
+        Self::persist_children(self.children, root, nodes);
+        encode(&self.state)
+    }
+
+    fn persist_children(
+        children: Vec<(String, CallbackState)>,
+        root: &ChasmNodeMetadata,
+        nodes: &mut BTreeMap<String, ChasmNode>,
+    ) {
         let node = |attributes, data| ChasmNode {
             metadata: Stored::new(ChasmNodeMetadata {
                 attributes: Some(attributes),
@@ -418,7 +504,7 @@ impl StartCallbacks {
             "Callbacks".to_owned(),
             node(Attributes::CollectionAttributes(Default::default()), None),
         );
-        for (path, state) in self.children {
+        for (path, state) in children {
             let attrs = ChasmComponentAttributes {
                 type_id: generate_type_id("callback.callback"),
                 ..Default::default()
@@ -428,7 +514,6 @@ impl StartCallbacks {
                 node(Attributes::ComponentAttributes(attrs), Some(encode(&state))),
             );
         }
-        encode(&self.state)
     }
 }
 
