@@ -46,7 +46,7 @@ func checkTimer(dir string) error {
 		return err
 	}
 	s.Current[0].ID = uuid.Nil.String()
-	if err := validate(); err == nil || err.Error() != "current timer-timeout" {
+	if err := validate(); err == nil || err.Error() != "current "+uuid.Nil.String() {
 		return fmt.Errorf("stale pointer control: %v", err)
 	}
 	fmt.Printf("%s SQL run=%s events=%d current=1 visibility=1 stale=rejected\n", arm, p.Run, len(h.Events))
