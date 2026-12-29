@@ -1,6 +1,12 @@
 name: History activity starts across failover
 on:
   workflow_dispatch:
+    inputs:
+      probe:
+        description: Start directly on History, or retried attempts through Matching
+        type: choice
+        options: [matching, history]
+        default: matching
 permissions:
   contents: read
 concurrency:
@@ -32,7 +38,8 @@ jobs:
       WORKER_IMPL: go
       DYNAMIC_CONFIG: config/global-restore.yaml
       ACTIVITY_FAILOVER: 'true'
-      ACTIVITY_INACTIVE_START: 'true'
+      ACTIVITY_INACTIVE_START: ${{ inputs.probe == 'history' }}
+      ACTIVITY_MATCHING_START: ${{ inputs.probe != 'history' }}
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
@@ -71,6 +78,9 @@ jobs:
           PGPASSWORD: temporal
         run: |
           printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          if [[ "$ACTIVITY_MATCHING_START" == true ]]; then
+            printf 'matching.numTaskqueueWritePartitions:\n  - value: 1\nmatching.numTaskqueueReadPartitions:\n  - value: 1\n' >> "$DYNAMIC_CONFIG"
+          fi
           failed=0
           for peers in go sender receiver history; do
             export RESTORE_RUST_PEERS="$peers" RESULTS="$GITHUB_WORKSPACE/results/$peers"

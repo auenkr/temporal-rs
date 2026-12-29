@@ -15,7 +15,7 @@ mod starts;
 mod workflow_tasks;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -799,6 +799,8 @@ impl Random {
 struct Namespaces {
     bad_binary: Mutex<Option<String>>,
     archival: Mutex<Option<pb::NamespaceConfig>>,
+    /// `STANDBY_NS` moved to this cluster.
+    failed_over: AtomicBool,
 }
 
 #[async_trait]
@@ -810,6 +812,7 @@ impl NamespacePersistence for Namespaces {
         let (name, active_cluster) = match id {
             LOCAL_NS => ("local", ACTIVE),
             ACTIVE_NS => ("active-ns", ACTIVE),
+            STANDBY_NS if self.failed_over.load(Ordering::Relaxed) => ("standby-ns", ACTIVE),
             STANDBY_NS => ("standby-ns", STANDBY),
             _ => return Err(ServiceError::namespace_not_found(id)),
         };
@@ -856,7 +859,12 @@ impl NamespacePersistence for Namespaces {
     }
 
     async fn list_namespaces(&self, _: i32, _: Vec<u8>) -> Result<NamespacePage, ServiceError> {
-        unimplemented!()
+        let mut page = NamespacePage::default();
+        for id in [LOCAL_NS, ACTIVE_NS, STANDBY_NS] {
+            page.namespaces
+                .push(self.get_namespace(Lookup::Id(id)).await?);
+        }
+        Ok(page)
     }
 }
 

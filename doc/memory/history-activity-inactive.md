@@ -20,7 +20,7 @@ The next section covers a real failover.
 ## Start across a real failover: no divergence
 
 `ACTIVITY_INACTIVE_START=true` with `evals global-restore` (`activity_inactive_start.go`,
-workflow `history-activity-failover-start.yml`, manual) runs two clusters with their own
+workflow `history-activity-failover-start.yml`, manual, probe `history`) runs two clusters with their own
 databases and real replication. It calls `RecordActivityTaskStarted` directly on both
 History services, before and after a failover (version 1 to 2) and after failing back (11).
 The modes are all Go, Rust History on the first, on the second, and on both clusters.
@@ -43,8 +43,38 @@ check passed, and the version check at the end of the transaction failed
 gave the same answer in both failovers of the run below. Comparisons must allow for it.
 
 Limits: `history.enableTransitionHistory` is off, as in the other failover comparisons, so
-state-based replication is not covered. Neither are starts through Matching, standalone
-activities, retried attempts or a lost cluster.
+state-based replication is not covered. Neither are standalone activities or a lost cluster.
+The next section covers retried attempts through Matching.
+
+## Retried attempts through Matching: waiting tasks now run at once after a failover
+
+`ACTIVITY_MATCHING_START=true` (`activity_matching_start.go`, probe `matching` of the same
+workflow) polls Go Matching in both clusters while retried activities fail over and back.
+
+**Divergence, fixed.** A queue task of an inactive namespace waits with a growing backoff of up
+to 3 minutes. When a namespace becomes active, Go makes all its waiting tasks due
+(`registerNamespaceStateChangeCallback` calls `FailoverNamespace` on every queue). Rust had
+`Rescheduler::reschedule_namespace`, but nothing called it. An attempt that had been due for
+about 100 s reached Matching of the new owner 27 ms after the failover with Go History, and 36
+and 40 s after it with Rust. `QueueEngine` now registers the callback for the queues of a shard
+and removes it in `stop`. This applies to all History tasks that waited, not only to activities.
+
+Equal on both sides, and easy to mistake for a defect:
+
+- Matching of an inactive cluster answers polls only with queries (`PollForQuery`). It does not
+  call History, and keeps the task without storing it again. NamespaceNotActive from a start can
+  therefore only come from a poll that races with the failover;
+- heartbeat details, attempt, failure and scheduled time survive both moves. Tokens of older
+  attempts are NotFound, and history gets one start and one completion for each activity;
+- an attempt can start **before its backoff ends** after a failover, about 42 s early here. The
+  likely cause is the transfer task of attempt 1. It can still wait on the inactive cluster, and
+  both sides check only its version and stamp, not the attempt. It happened with Go and with
+  Rust as the new owner, but not in the run with Rust on both clusters, probably because it
+  depends on whether that task ran while attempt 1 was started. Comparisons must not require
+  the backoff after a failover.
+
+Limits: Matching and Frontend are Go, with one partition and unversioned workers. The delay is
+only checked for the first failover, where the attempt was long overdue.
 
 ## Timeout loop: no change
 
@@ -74,3 +104,11 @@ Real failover: run `52598321058` on `5b2dc4efc` passed except with Rust on the s
 cluster, where the probe did not yet allow the namespace ID described above. Run
 `52599919087` on `c2a2e1294` passed in all four modes, with 25 rejections checked in each. No
 Rust code changed for it, so the checks of `temporal-history` were not repeated.
+
+Matching: run `52602293505` on `34ea13c59` failed in all modes, also with Go only, because the
+probe expected the inactive Matching to store the task again. Run `52603544601` on the next probe
+passed with Go as the new owner and failed with Rust, by the delay above. Run `52607825187` on
+`833f9ce0a` has the fix and passed in all four modes, with 37 to 52 ms from failover to dispatch.
+Run `52607824893` on the same commit passed Clippy, 498 tests of `temporal-history` and all six
+one-cluster comparisons, but its format check failed on one line, corrected afterwards.
+Run `52611124102` on `24b8a225f` passed format, Clippy and the tests of `temporal-history`.
