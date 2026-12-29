@@ -178,6 +178,23 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 		if err != nil {
 			return err
 		}
+		// The namespace cap also applies to the final public visibility read.
+		seen := map[string]bool{}
+		for len(page.NextPageToken) != 0 {
+			token := string(page.NextPageToken)
+			if seen[token] || len(seen) >= len(names) {
+				return fmt.Errorf("invalid final visibility continuation")
+			}
+			seen[token] = true
+			next, err := c.ListWorkflow(ctx, &api.ListWorkflowExecutionsRequest{
+				Namespace: ns, PageSize: 100, NextPageToken: page.NextPageToken,
+			})
+			if err != nil {
+				return err
+			}
+			page.Executions = append(page.Executions, next.Executions...)
+			page.NextPageToken = next.NextPageToken
+		}
 		if len(page.Executions) != len(names) || len(page.NextPageToken) != 0 {
 			return fmt.Errorf("unexpected public visibility count %d", len(page.Executions))
 		}

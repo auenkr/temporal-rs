@@ -19,6 +19,9 @@ observe = r'''
         for _, row := range persistenceResp.Executions {
             pairs += row.GetExecution().GetWorkflowId()+"/"+row.GetExecution().GetRunId()+","
         }
+        if requestedPageSize == 1000 && req.PageSize == 2 {
+            fmt.Printf("batch-cap %s %x %d %d %x %x %s\n", request.GetNamespace(), request.GetQuery(), requestedPageSize, req.PageSize, request.GetNextPageToken(), persistenceResp.NextPageToken, pairs)
+        }
         fmt.Printf("batch-page %s %x %d %x %x %s\n", request.GetNamespace(), request.GetQuery(), requestedPageSize, request.GetNextPageToken(), persistenceResp.NextPageToken, pairs)
     }
 '''

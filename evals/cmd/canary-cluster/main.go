@@ -38,6 +38,10 @@ func run() error {
 	live := os.Getenv("CANARY_LIVE_ROLE")
 	batchCancel := os.Getenv("CANARY_BATCH_CANCEL") == "true"
 	batchQuery := os.Getenv("CANARY_BATCH_QUERY") == "true"
+	capped := os.Getenv("CANARY_BATCH_CAP") == "true"
+	if capped && !batchQuery {
+		return fmt.Errorf("visibility cap requires a scoped batch query")
+	}
 	if batchQuery && !batchCancel {
 		return fmt.Errorf("query requires scoped cancellation mode")
 	}
@@ -73,6 +77,16 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if capped {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		config = filepath.Join(dir, "visibility-cap.yaml")
+		settings := fmt.Sprintf("frontend.visibilityMaxPageSize:\n  - value: 2\n    constraints:\n      namespace: %s\n", ns)
+		if err := os.WriteFile(config, []byte(settings), 0600); err != nil {
+			return err
+		}
+	}
 	env := []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"),
 		"DB=postgres12", "POSTGRES_SEEDS=127.0.0.1", "DB_PORT=5432",
@@ -83,7 +97,7 @@ func run() error {
 	}
 	if impl["worker"] == cluster.Rust || live == "worker" {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+ns)
-		if batchQuery {
+		if batchQuery && !capped {
 			env = append(env, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
 		}
 	}
