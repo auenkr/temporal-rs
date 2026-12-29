@@ -109,8 +109,12 @@ func (p *repairProbe) snapshot(ctx context.Context, down grpc.ServerStream, g *c
 }
 
 func verifyMissingStandalone(ctx context.Context, a, b, c *restoreCluster, name, ns string, g *cleanupGate) error {
-	if a.peers[0].Path != os.Getenv("GO_SERVER") || g.repair == nil {
-		return fmt.Errorf("requires pinned Go sender and isolated repair relay")
+	want := os.Getenv("GO_SERVER")
+	if os.Getenv("RUST_VERIFY") == "true" {
+		want = os.Getenv("RUST_SERVER")
+	}
+	if a.peers[0].Path != want || g.repair == nil {
+		return fmt.Errorf("requires selected sender and isolated repair relay")
 	}
 	ctx = metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	r := smokeStartRequest(name)
