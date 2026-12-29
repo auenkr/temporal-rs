@@ -102,3 +102,41 @@ was changed. The samples do not establish when those rows will be
 removed, how often this ordering occurs, or the fresh write partition
 in the original uninstrumented failure. The caller was retired after
 the three isolated runs. The original strict totals remain unchanged.
+
+## A second durable FIFO acknowledgement clears the retained row
+
+[Actions 52501333329](https://github.com/auenkr/temporal-rs/actions/runs/52501333329/job/162423765105)
+at `c78bdacc2cde34373d44d736e673a43fbf5946c3`, artifact 18136863240,
+passed the **intervention** on both replacement implementations. Passive
+cleanup still **failed at 110 seconds** in both directions. All 111
+passive snapshots per side contained task 1 even after the stored level
+reached 100000. The original passive-only check and prior failed runs
+remain unchanged.
+
+The opt-in `child_second_ack` control runs after the timed delivery
+checks and the full passive observation. Each side used pinned Go
+History and the same acknowledgement-before-gap control as above.
+Before polling, a read-only snapshot on the original physical key
+showed both the original task with its pre-crash digest and the new
+workflow's allocated task 100001 above the stored level. This rules out
+a synchronous match. The worker polled partition 1 directly, verified
+the new workflow and run at started event 3 and completed it through
+Frontend. No SQL writes or runtime tuning were used.
+
+Each replacement reader logged exactly two FIFO acknowledgements on
+that partition. Task 1 advanced one task to level 1 with deletion
+inactive. Task 100001 advanced one task to level 100001 with deletion
+active. The second phase required two successive snapshots with the
+partition empty and the persisted level covering the new task.
+
+| Replacement | New durable run | First empty sample | First persisted 100001 |
+| --- | --- | ---: | ---: |
+| Rust | 01a2c16d-fcad-796a-aff8-f49eb0a7d987 | 40 ms | 7.338 s |
+| Go | 01a2c16f-ff43-7a5f-939f-75c7a25bd475 | 39 ms | 56.218 s |
+
+Times are observations since the second workflow completed. Both rows
+were already gone at the first sample. The measurements cannot establish
+exact deletion latency or a relative performance difference. This result
+covers one priority FIFO partition per implementation with a subsequent
+durable task. It gives no guarantee of cleanup on an idle queue. The
+temporary Actions caller was removed. No production change was needed.
