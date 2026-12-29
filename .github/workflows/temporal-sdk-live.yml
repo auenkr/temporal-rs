@@ -2,6 +2,10 @@ name: Temporal live SDK rollback
 on:
   workflow_dispatch:
     inputs:
+      crash_open_sql:
+        description: Check held signal-wait SQL snapshots before SIGKILL and after restart (requires crash)
+        type: boolean
+        default: false
       crash:
         type: boolean
         description: Kill and reap the selected service instead of graceful shutdown
@@ -22,6 +26,7 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_CRASH: ${{ inputs.crash && 'true' || 'false' }}
+      CANARY_OPEN_SQL: ${{ inputs.crash_open_sql && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -33,6 +38,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
+      - name: Require crash mode for signal-wait SQL
+        run: test "$CANARY_OPEN_SQL" != true || test "$CANARY_CRASH" = true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: true
@@ -80,10 +87,14 @@ jobs:
             echo "::group::$arm Go to Rust to Go"
             sha256sum -c results/binaries.sha256
             bash evals/scripts/setup-postgres.sh "canary_$arm" "canary_visibility_$arm"
-            (cd evals && CANARY_LIVE_ROLE="$arm" ../bin/canary-cluster gggg) || failed=1
+            (cd evals && DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm" CANARY_LIVE_ROLE="$arm" ../bin/canary-cluster gggg) || failed=1
             echo "::endgroup::"
           done
           exit "$failed"
+      - name: Link held SQL snapshots to SIGKILL evidence and SDK releases
+        if: always() && !cancelled() && env.CANARY_OPEN_SQL == 'true'
+        shell: bash
+        run: python3 evals/scripts/check-open-canary-sql.py "$RESULTS" | tee "$RESULTS/open-sql.txt"
       - name: Check each stopped database pair against its SDK ledger
         if: always() && !cancelled()
         shell: bash
