@@ -26,22 +26,27 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	children := os.Getenv("CANARY_CHILD_HISTORY") == "true"
 	policies := os.Getenv("CANARY_POLICY_HISTORY") == "true"
 	signals := os.Getenv("CANARY_SIGNAL_HISTORY") == "true"
+	retries := os.Getenv("CANARY_RETRY_HISTORY") == "true"
 	window := os.Getenv("CANARY_WINDOW_HISTORY") == "true"
 	crashWindow := os.Getenv("CANARY_WINDOW_CRASH") == "true"
 	submit := os.Getenv("CANARY_WINDOW_SUBMIT") == "true"
-	single := window || timer || signals || reset || local || search || children || policies
+	single := retries || window || timer || signals || reset || local || search || children || policies
 	if single {
 		targets = []string{cluster.Rust}
 		if impl[role] == cluster.Rust || os.Getenv("CANARY_SEARCH_CHANGE") == "control" {
 			targets[0] = cluster.Go
 		}
 	}
+	control := os.Getenv("CANARY_RETRY_CONTROL")
+	if retries && control == "same" {
+		targets[0] = impl[role]
+	}
 	if os.Getenv("CANARY_REVERSE_APPEND") == "true" {
 		targets = []string{cluster.Go, cluster.Rust}
 	}
 	if os.Getenv("CANARY_CURSOR") == "true" {
 		targets = append(targets, cluster.Rust, cluster.Go)
-	} else if !window && !timer && !reset && !search && os.Getenv("CANARY_OPEN_CURSOR") != "true" {
+	} else if !retries && !window && !timer && !reset && !search && os.Getenv("CANARY_OPEN_CURSOR") != "true" {
 		cmd.Env = append(cmd.Env, "CANARY_HANDOFF=true")
 	}
 	held := os.Getenv("CANARY_ACTIVITY_CRASH") == "true"
@@ -63,6 +68,8 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 			id = "reset-signals"
 		} else if timer {
 			id = "timer-timeout"
+		} else if retries {
+			id = "parallel-retries"
 		} else if window {
 			id = "activity-window"
 		} else if signals {
@@ -167,6 +174,9 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 			if err := os.WriteFile(filepath.Join(dir, id+"-death.json"), proof, 0600); err != nil {
 				return err
 			}
+		} else if retries && control == "none" {
+			// Match the approximate five-second membership handoff without stopping History.
+			time.Sleep(5 * time.Second)
 		} else if err := c.StopService(role); err != nil {
 			return err
 		}
@@ -188,7 +198,9 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 				return err
 			}
 		}
-		if crashCursor || crashWindow {
+		if retries && control == "none" {
+			fmt.Println("retry control retained History PID", c.PIDs()[role])
+		} else if crashCursor || crashWindow {
 			if err := c.RecoverHistory(ctx, next); err != nil {
 				return err
 			}
@@ -209,6 +221,11 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		}
 		if !expiry && !submit {
 			if err := openSQL(ctx, dir, id, "after"); err != nil {
+				return err
+			}
+		}
+		if retries && os.Getenv("CANARY_RETRY_STAMP") == "true" {
+			if err := injectOldTask(ctx, dir); err != nil {
 				return err
 			}
 		}

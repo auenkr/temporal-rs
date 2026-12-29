@@ -3,6 +3,15 @@ package main
 import "testing"
 
 func TestDedicatedMode(t *testing.T) {
+	for _, control := range []string{"none", "same", "swap"} {
+		option := "CANARY_RETRY_CONTROL=" + control
+		if mode, err := dedicatedMode("grgg", "", []string{retryHistory, option}); err != nil || mode != retryHistory {
+			t.Fatal(control, mode, err)
+		}
+		if _, err := dedicatedMode("gggg", "", []string{"CANARY_RETRY=true", option}); err == nil {
+			t.Fatal("accepted static retry control", control)
+		}
+	}
 	const count = "CANARY_POLICY_CHILDREN=11"
 	for _, flags := range [][]string{{count}, {childHistory, count}, {policyHistory, "CANARY_POLICY_CHILDREN=9"}} {
 		if _, err := dedicatedMode("gggg", "", flags); err == nil {
@@ -14,12 +23,12 @@ func TestDedicatedMode(t *testing.T) {
 			t.Fatalf("policy arm %s: %q %v", arm, mode, err)
 		}
 	}
-	flags := []string{"CANARY_RESET_SIGNALS=true", "CANARY_WINDOW=true", "CANARY_LOCAL_ACTIVITY=true", "CANARY_SEARCH_ATTRIBUTES=true", resetHandoff, timerHandoff, windowHistory, signalHistory, localHistory, "CANARY_TIMER_TIMEOUT=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_CHILD_CANCEL=true", childHistory, policyHistory}
+	flags := []string{"CANARY_RESET_SIGNALS=true", "CANARY_RETRY=true", "CANARY_WINDOW=true", "CANARY_LOCAL_ACTIVITY=true", "CANARY_SEARCH_ATTRIBUTES=true", resetHandoff, timerHandoff, retryHistory, windowHistory, signalHistory, localHistory, "CANARY_TIMER_TIMEOUT=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_CHILD_CANCEL=true", childHistory, policyHistory}
 	for _, flag := range flags {
 		for _, arm := range []string{"gggg", "rrrr", "grgg", "rggg", "rrgg", "gggr", "ggrg"} {
 			got, err := dedicatedMode(arm, "", []string{"GITHUB_ACTIONS=true", flag})
 			valid := arm == "gggg" || arm == "rrrr" || (flag == flags[0] && arm[2:] == "gg")
-			if flag == resetHandoff || flag == timerHandoff || flag == windowHistory || flag == signalHistory || flag == localHistory || flag == childHistory || flag == policyHistory {
+			if flag == resetHandoff || flag == timerHandoff || flag == retryHistory || flag == windowHistory || flag == signalHistory || flag == localHistory || flag == childHistory || flag == policyHistory {
 				valid = arm == "gggg" || arm == "grgg"
 			}
 			if valid && (err != nil || got != flag) || !valid && (err == nil || got != "") {

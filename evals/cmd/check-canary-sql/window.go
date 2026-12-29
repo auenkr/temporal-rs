@@ -16,22 +16,22 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func checkWindow(dir string) error {
+func checkActivities(dir, manifest, workflowID, kind string) error {
 	arm := filepath.Base(dir)
 	live := os.Getenv("CANARY_WINDOW_HISTORY") == "true"
 	alternate := "rrrr"
-	if live {
+	if live || kind == "RetryHandoff" {
 		alternate = "grgg"
 	}
 	if (arm != "gggg" && arm != alternate) || os.Getenv("DBNAME") != "canary_"+arm || os.Getenv("VISIBILITY_DBNAME") != "canary_visibility_"+arm {
-		return fmt.Errorf("wrong window database")
+		return fmt.Errorf("wrong activity database")
 	}
 	var peers map[string]struct{ Namespace string }
 	if err := read(dir, "before.json", &peers); err != nil {
 		return err
 	}
 	var p struct{ Run string }
-	if err := read(dir, "window.json", &p); err != nil {
+	if err := read(dir, manifest, &p); err != nil {
 		return err
 	}
 	if err := uuid.Validate(p.Run); err != nil {
@@ -41,7 +41,7 @@ func checkWindow(dir string) error {
 	if err := read(dir, p.Run+".json", &h); err != nil {
 		return err
 	}
-	l := &ledger{peers["frontend"].Namespace, map[string]run{p.Run: {"activity-window", "ActivityWindow", enum.WORKFLOW_EXECUTION_STATUS_COMPLETED, h.Events}}}
+	l := &ledger{peers["frontend"].Namespace, map[string]run{p.Run: {workflowID, kind, enum.WORKFLOW_EXECUTION_STATUS_COMPLETED, h.Events}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	s, err := collect(ctx, l)
@@ -76,6 +76,29 @@ func checkWindow(dir string) error {
 			return err
 		}
 		fmt.Printf("branch=%s pending=25/25/0\n", held.Branch)
+	}
+	if kind == "RetryHandoff" {
+		var held openProof
+		if err := read(dir, "live/parallel-retries-after-sql.json", &held); err != nil {
+			return err
+		}
+		if held.Run != p.Run || held.Namespace != s.Namespace || held.Shard != s.Current[0].Shard || held.Branch != s.Nodes[p.Run][0].Branch {
+			return fmt.Errorf("retry branch changed")
+		}
+	}
+	if kind == "ParallelRetries" || kind == "RetryHandoff" {
+		if err := inspect(ctx, os.Getenv("DBNAME"), func(tx pgx.Tx) error {
+			var count int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM activity_info_maps WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2 AND run_id=uuid_send($3::text::uuid)`, s.Namespace, workflowID, p.Run).Scan(&count); err != nil {
+				return err
+			}
+			if count != 0 {
+				return fmt.Errorf("remaining activities %d", count)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	s.Current[0].ID = uuid.Nil.String()
 	if err := validate(); err == nil || err.Error() != "current "+uuid.Nil.String() {

@@ -50,6 +50,8 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 		}
 	} else if workflow == "timer-timeout" && os.Getenv("CANARY_TIMER_HANDOFF") == "true" {
 		kind = "TimerHandoff"
+	} else if workflow == "parallel-retries" && os.Getenv("CANARY_RETRY_HISTORY") == "true" {
+		kind = "RetryHandoff"
 	} else if workflow == "activity-window" && os.Getenv("CANARY_WINDOW_HISTORY") == "true" {
 		kind = "ActivityWindow"
 	} else if workflow == "local-42" && os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
@@ -137,6 +139,8 @@ func checkOpen(dir, workflow, stage string) error {
 		valid = workflow == "signal-parent" || workflow == "signal-child"
 	} else if os.Getenv("CANARY_TIMER_HANDOFF") == "true" {
 		valid = workflow == "timer-timeout" && (filepath.Base(filepath.Dir(dir)) == "gggg" || filepath.Base(filepath.Dir(dir)) == "grgg")
+	} else if os.Getenv("CANARY_RETRY_HISTORY") == "true" {
+		valid = workflow == "parallel-retries"
 	} else if os.Getenv("CANARY_WINDOW_HISTORY") == "true" {
 		valid = workflow == "activity-window"
 	} else if os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
@@ -222,6 +226,14 @@ FROM current_executions WHERE namespace_id=uuid_send($1::text::uuid) AND workflo
 FROM activity_info_maps WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2
 AND run_id=uuid_send($3::text::uuid) LIMIT 2`, s.Namespace, workflow, id)
 			if err != nil {
+				return err
+			}
+		}
+		if workflow == "parallel-retries" {
+			if len(s.Executions) != 1 {
+				return fmt.Errorf("missing retry execution")
+			}
+			if err := retryRows(ctx, tx, dir, stage, s.Namespace, id, s.Executions[0].Shard, &sdk); err != nil {
 				return err
 			}
 		}

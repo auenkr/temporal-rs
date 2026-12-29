@@ -13,7 +13,7 @@ missing cases and the separate batch accounting failures.
 Check [archive coverage and recovery](sdk-canary-archive-coverage.md) before
 interpreting a completed traversal as a full census.
 
-* This guide covers 33 manual workflows at `02466d9b7`. The previous
+* This guide covers 35 manual workflows at `b3170d4d6`. The previous
   suite at `0cda125b3` lacks cold replay. The combined revision
   `bffe90552` has 12 and lacks cold replay, split append, reverse append and
   the six-page batch option. Check the selected ref before comparing runs.
@@ -53,6 +53,8 @@ artifacts starting with `sdk-`, whose files add the prefix `temporal-`.
 | [Temporal SDK reset across signals](temporal-sdk-reset-signals.md) | Two homogeneous arms, forked histories and SQL pointers | `temporal-sdk-reset-signals` |
 | [Temporal SDK reset after History replacement](temporal-sdk-reset-handoff.md) | Swap History in both directions after two signals and before reset | `temporal-sdk-reset-handoff` |
 | [SDK local marker History handoff](sdk-local-history-handoff.md) | Swap History after the marker and before the replacement application worker starts | `sdk-local-history` |
+| [SDK parallel retries with heartbeat progress](sdk-parallel-retries.md) | Failure recovery, heartbeat redelivery and terminal heartbeat details | `sdk-retry` |
+| [SDK retry progress across History replacement](sdk-retry-history.md) | Hold activity polls through SQL and Describe. Early starts remain unresolved. | `sdk-retry-history` |
 | [SDK sliding activity window and paginated replay](sdk-activity-window.md) | 25 outstanding activities, 250 results and two history traversals | `sdk-window` |
 | [SDK activity window across History handoff](sdk-activity-window.md) | Replace History with the first 25 callbacks held | `sdk-window-history` |
 | [Temporal SDK terminal timeout and timers](sdk-timer-timeout.md) | Typed terminal timeout, one fired and one canceled timer | `temporal-sdk-timer` |
