@@ -41,7 +41,7 @@ jobs:
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
       ACTIVE_REAPPLY_RESTART: 'true'
-      REAPPLY_SUCCESSOR: ${{ github.event_name == 'push' && github.ref_name == 'wip/dec29-f21668-reapply' && 'rust' || inputs.successor || 'go' }}
+      REAPPLY_SUCCESSOR: ${{ inputs.successor || 'go' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
