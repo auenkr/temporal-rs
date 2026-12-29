@@ -75,3 +75,61 @@ visibility, pointer and full history checks still apply.
 These four transitions cover both directions per role with one fixed peer
 per direction. They do not cover every peer combination, simultaneous
 replacement or abrupt process death.
+
+## Saved filtered visibility cursor
+
+[Actions 52516634404](https://github.com/auenkr/temporal-rs/actions/runs/52516634404/job/162475375069)
+passed both directions at `8eb7db6699ab358d6e2badd5e589a8b11bb22475`
+on 2026-12-29. Both traversals returned 1/1/0 rows. Each arm also passed
+12 list/count pairs, two filtered counts, six upserts and 33 events.
+SQL confirmed all six histories and final rows. The Go-created namespace
+retained Keyword06/Int02 and the Rust-created one retained Keyword01/Int01.
+[Artifact 18143800292](https://github.com/auenkr/temporal-rs/actions/runs/52516634404/artifacts/18143800292)
+has seven-day retention. The isolated push trigger was removed after verification.
+
+The [manual pagination probe](../../.github/workflows/temporal-sdk-search-pages.yml)
+uses only gggg → rggg and rrgg → grgg. The SDK starts red/1, blue/2
+and green/3 in order and verifies all three open rows individually.
+With page size one, `ProbeLabel IN ('red', 'green') AND ProbeScore >= 1`
+must count two on each side of the Frontend swap. Blue is the intervening
+nonmatch in descending start order.
+
+The [SDK](../../evals/cmd/sdk-canary/search_pages.go) writes the public
+ListWorkflow response before releasing the launcher. After replacement
+it reads that file and passes the opaque token directly to ListWorkflow.
+The checker compares each saved request with the preceding response,
+including token bytes, namespace, query and page size. It requires green
+then red with exact run IDs and typed values. Each full page supplies
+a distinct cursor. The final empty page must have no continuation.
+All three workflows stay open until the traversal finishes. Existing
+alias, history, PID, closed visibility and SQL checks apply to all three.
+This measures stable open results across a graceful restart. Concurrent
+writes, expired tokens and other visibility backends remain untested.
+
+## One newly matching execution between pages
+
+[Actions 52518403717](https://github.com/auenkr/temporal-rs/actions/runs/52518403717/job/162481352467)
+passed at `60be2826d3d9220df212a64fdff809eba53911e0` on 2026-12-29.
+The pinned Go control and both cross-language restarts returned green,
+red, completed done-blue and an empty terminal page. All observed the
+new match exactly once. Each passed 12 exact list/count pairs, six
+upserts and 33 events. Read-only SQL verified all nine histories,
+current pointers and final visibility rows.
+[Artifact 18144180895](https://github.com/auenkr/temporal-rs/actions/runs/52518403717/artifacts/18144180895)
+has seven-day retention. The branch-only push trigger was removed.
+
+The [membership workflow](../../.github/workflows/temporal-sdk-search-membership.yml)
+keeps History, Matching and Worker on pinned Go. The directory named
+`frontend` holds a Go → Go restart control, `gggg` holds Go → Rust and
+`rggg` holds Rust → Go. Each uses its own database pair and namespace.
+The public filter is `ProbeLabel IN ('red', 'green', 'done-blue') AND ProbeScore >= 1`.
+Page one returns green while blue is excluded. After the restart, the SDK
+rechecks the unchanged open rows, aliases and history prefixes. It signals
+only blue, waits for its done-blue/12 completion and requires the filtered
+count to advance from two to three before loading the saved token.
+
+The [pinned SQL store](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/common/persistence/visibility/store/sql/visibility_store.go#L273-L337)
+uses the token's query time and runs another selection. The probe checks
+one insertion into the remaining result set, ordered after the open rows.
+It does not test a removed match, a row moving ahead of the cursor,
+concurrent changes during a request or a general consistency guarantee.

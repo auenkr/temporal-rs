@@ -25,7 +25,11 @@ func checkSearch(dir string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	l := &ledger{Namespace: proof.Namespace, Runs: map[string]run{}}
-	for _, id := range []string{"red", "blue"} {
+	labels := []string{"red", "blue"}
+	if os.Getenv("CANARY_SEARCH_PAGES") == "true" {
+		labels = append(labels, "green")
+	}
+	for _, id := range labels {
 		rid := proof.Runs[id]
 		var h history.History
 		if err := read(dir, rid+".json", &h); err != nil {
@@ -84,11 +88,11 @@ func checkSearch(dir string) error {
 			}
 		}
 	}
-	if err := validateClosed(l, s, 2, func(run) string { return "sdk-canary" }, false); err != nil {
+	if err := validateClosed(l, s, len(labels), func(run) string { return "sdk-canary" }, false); err != nil {
 		return err
 	}
 	return inspect(ctx, os.Getenv("VISIBILITY_DBNAME"), func(tx pgx.Tx) error {
-		for i, id := range []string{"red", "blue"} {
+		for i, id := range labels {
 			var label string
 			var score int
 			err := tx.QueryRow(ctx, "SELECT search_attributes->>($3::text), (search_attributes->>($4::text))::int FROM executions_visibility WHERE namespace_id=$1 AND run_id=$2",

@@ -92,7 +92,12 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-archive", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true", "RUNNER_TEMP=" + os.Getenv("RUNNER_TEMP")}
-	if err := cmd.Run(); err != nil {
+	if os.Getenv("CANARY_ARCHIVE_SWAP") == "true" {
+		cmd.Env = append(cmd.Env, "CANARY_ARCHIVE_SWAP=true")
+		if err := replace(ctx, cmd, c, impl, dir, arm, ns, check); err != nil {
+			return err
+		}
+	} else if err := cmd.Run(); err != nil {
 		return err
 	}
 	return check("after")
@@ -103,4 +108,72 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func replace(ctx context.Context, cmd *exec.Cmd, c *cluster.Cluster, impl map[string]string, dir, arm, ns string, check func(string) error) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	defer cmd.Process.Kill()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for {
+		if b, err := os.ReadFile(filepath.Join(dir, "ready")); err == nil && string(b) == ns {
+			break
+		}
+		select {
+		case err := <-done:
+			return fmt.Errorf("SDK exited before replacement: %v", err)
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if err := check("drained-peers"); err != nil {
+		return err
+	}
+	counts := map[string]int{}
+	for _, table := range []string{"executions", "current_executions", "executions_visibility"} {
+		db := "canary_" + arm
+		if table == "executions_visibility" {
+			db = "canary_visibility_" + arm
+		}
+		query := "SELECT count(*) FROM " + table + " WHERE workflow_id IN ('archive-target','archive-control')"
+		sql := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", db, "-c", query)
+		out, err := sql.Output()
+		if err != nil || string(out) != "0\n" {
+			return fmt.Errorf("pre-swap %s count %q: %v", table, out, err)
+		}
+		counts[table] = 0
+	}
+	proof, err := json.Marshal(counts)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "deleted.json"), proof, 0600); err != nil {
+		return err
+	}
+	old := c.PIDs()["frontend"]
+	if err := c.StopService("frontend"); err != nil {
+		return err
+	}
+	if impl["frontend"] == cluster.Go {
+		impl["frontend"] = cluster.Rust
+	} else {
+		impl["frontend"] = cluster.Go
+	}
+	if err := c.StartService(ctx, "frontend"); err != nil {
+		return err
+	}
+	if c.PIDs()["frontend"] == old {
+		return fmt.Errorf("reused frontend PID")
+	}
+	if err := check("replacement"); err != nil {
+		return err
+	}
+	fmt.Printf("%s deleted=%s frontend=%d->%d\n", arm, proof, old, c.PIDs()["frontend"])
+	if err := os.WriteFile(filepath.Join(dir, "resume"), []byte(ns), 0600); err != nil {
+		return err
+	}
+	return <-done
 }

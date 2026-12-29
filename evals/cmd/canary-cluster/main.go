@@ -127,6 +127,10 @@ func run() error {
 		}
 		arm = live
 	}
+	change := os.Getenv("CANARY_SEARCH_CHANGE")
+	if change == "control" {
+		arm = "frontend"
+	}
 	dir := filepath.Join(os.Getenv("RESULTS"), arm)
 	ns := "evals-canary-" + uuid.NewString()
 	if cold {
@@ -256,7 +260,13 @@ func run() error {
 	}
 	if os.Getenv("CANARY_SEARCH_SWAP") == "true" {
 		cmd.Env = append(cmd.Env, searchSwap)
-		live = searchRole(arm)
+		live = searchRole(arm, change)
+		if os.Getenv("CANARY_SEARCH_PAGES") == "true" {
+			cmd.Env = append(cmd.Env, searchPages)
+			if change != "" {
+				cmd.Env = append(cmd.Env, "CANARY_SEARCH_CHANGE="+change)
+			}
+		}
 	}
 	if batchCancel {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")
@@ -335,9 +345,13 @@ const (
 	localHistory  = "CANARY_LOCAL_HISTORY=true"
 	resetHandoff  = "CANARY_RESET_HANDOFF=true"
 	searchSwap    = "CANARY_SEARCH_SWAP=true"
+	searchPages   = "CANARY_SEARCH_PAGES=true"
 )
 
-func searchRole(arm string) string {
+func searchRole(arm, change string) string {
+	if change != "" {
+		return "frontend"
+	}
 	switch arm {
 	case "gggg", "rrgg":
 		return "frontend"
@@ -353,16 +367,29 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	const reset = "CANARY_RESET_SIGNALS=true"
 	const search = "CANARY_SEARCH_ATTRIBUTES=true"
 	var mode string
-	var swap, loss bool
+	var swap, loss, pages bool
+	var change string
 	for _, entry := range env {
 		switch entry {
-		case "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, localHistory:
+		case "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, localHistory:
 			mode = entry
 		case searchSwap:
 			swap = true
+		case searchPages:
+			pages = true
 		case localLoss:
 			loss = true
 		}
+		if strings.HasPrefix(entry, "CANARY_SEARCH_CHANGE=") {
+			change = strings.TrimPrefix(entry, "CANARY_SEARCH_CHANGE=")
+		}
+	}
+	if change != "" && (!pages || (change != "control" && change != "swap") ||
+		(arm != "gggg" && (change != "swap" || arm != "rggg"))) {
+		return "", fmt.Errorf("invalid search membership arm")
+	}
+	if pages && (!swap || (change == "" && arm != "gggg" && arm != "rrgg")) {
+		return "", fmt.Errorf("search pages require Frontend replacement")
 	}
 	if (swap && mode != search) || (loss && mode != localActivity) {
 		return "", fmt.Errorf("search swap or local loss missing its dedicated mode")
@@ -376,13 +403,14 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 		valid = arm == "gggg" || arm == "grgg"
 	}
 	if swap {
-		valid = searchRole(arm) != ""
+		valid = searchRole(arm, change) != ""
 	}
 	if live != "" || !valid {
 		return "", fmt.Errorf("unsupported arm %s for %s", arm, mode)
 	}
 	for _, entry := range env {
-		if (swap && entry == searchSwap) || (loss && entry == localLoss) {
+		if (swap && entry == searchSwap) || (loss && entry == localLoss) ||
+			(pages && entry == searchPages) || (change != "" && entry == "CANARY_SEARCH_CHANGE="+change) {
 			continue
 		}
 		if entry != mode && strings.HasPrefix(entry, "CANARY_") && (mode == search || strings.HasSuffix(entry, "=true")) {

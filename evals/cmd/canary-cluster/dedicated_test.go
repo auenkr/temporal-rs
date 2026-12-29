@@ -3,7 +3,7 @@ package main
 import "testing"
 
 func TestDedicatedMode(t *testing.T) {
-	flags := []string{"CANARY_RESET_SIGNALS=true", "CANARY_LOCAL_ACTIVITY=true", "CANARY_SEARCH_ATTRIBUTES=true", resetHandoff, localHistory}
+	flags := []string{"CANARY_RESET_SIGNALS=true", "CANARY_LOCAL_ACTIVITY=true", "CANARY_SEARCH_ATTRIBUTES=true", resetHandoff, localHistory, "CANARY_TIMER_TIMEOUT=true", "CANARY_SIGNAL_CHAIN=true"}
 	for _, flag := range flags {
 		for _, arm := range []string{"gggg", "rrrr", "grgg", "rggg", "rrgg", "gggr", "ggrg"} {
 			got, err := dedicatedMode(arm, "", []string{"GITHUB_ACTIONS=true", flag})
@@ -35,7 +35,7 @@ func TestDedicatedModeOptions(t *testing.T) {
 	const search = "CANARY_SEARCH_ATTRIBUTES=true"
 	for arm, role := range map[string]string{"gggg": "frontend", "rrgg": "frontend", "grgg": "history", "rggg": "history"} {
 		got, err := dedicatedMode(arm, "", []string{searchSwap, search})
-		if got != search || err != nil || searchRole(arm) != role {
+		if got != search || err != nil || searchRole(arm, "") != role {
 			t.Fatalf("search swap %s: %s %v", arm, got, err)
 		}
 	}
@@ -58,6 +58,34 @@ func TestDedicatedModeOptions(t *testing.T) {
 	for _, arm := range []string{"rrrr", "gggr", "ggrg"} {
 		if _, err := dedicatedMode(arm, "", []string{search, searchSwap}); err == nil {
 			t.Fatal("accepted search replacement with wrong peers", arm)
+		}
+	}
+}
+
+func TestDedicatedModePages(t *testing.T) {
+	const search = "CANARY_SEARCH_ATTRIBUTES=true"
+	for _, arm := range []string{"gggg", "rggg", "grgg", "rrgg", "rrrr", "gggr"} {
+		for _, change := range []string{"", "control", "swap", "other"} {
+			flags := []string{search, searchSwap, searchPages}
+			want := arm == "gggg" || arm == "rrgg"
+			if change != "" {
+				flags = append(flags, "CANARY_SEARCH_CHANGE="+change)
+				want = (change == "control" && arm == "gggg") || (change == "swap" && (arm == "gggg" || arm == "rggg"))
+			}
+			mode, err := dedicatedMode(arm, "", flags)
+			if (err == nil) != want || (want && (mode != search || searchRole(arm, change) != "frontend")) {
+				t.Fatalf("pages %s %q: %s %v", arm, change, mode, err)
+			}
+		}
+	}
+	for _, flags := range [][]string{
+		{searchPages}, {search, searchPages}, {searchSwap, searchPages},
+		{search, searchSwap, "CANARY_SEARCH_CHANGE=swap"},
+		{search, searchSwap, searchPages, "CANARY_SIGNAL_CHAIN=true"},
+		{search, searchSwap, searchPages, "CANARY_TIMER_TIMEOUT=true"},
+	} {
+		if _, err := dedicatedMode("gggg", "", flags); err == nil {
+			t.Fatal("accepted invalid pages flags", flags)
 		}
 	}
 }

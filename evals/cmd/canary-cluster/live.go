@@ -24,7 +24,7 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	single := reset || local || search
 	if single {
 		targets = []string{cluster.Rust}
-		if impl[role] == cluster.Rust {
+		if impl[role] == cluster.Rust || os.Getenv("CANARY_SEARCH_CHANGE") == "control" {
 			targets[0] = cluster.Go
 		}
 	}
