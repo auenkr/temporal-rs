@@ -101,7 +101,7 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 	}
 	continuous := cluster.ContinuousNexusTLS()
 	if continuous {
-		if err := continuousSwap(ctx, env, to); err != nil {
+		if err := continuousSwap(ctx, env, from, to, cases[0]); err != nil {
 			return err
 		}
 	} else if err := env.Cluster.SwapHistory(ctx, to); err != nil {
@@ -200,6 +200,9 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 		if !once {
 			return fmt.Errorf("%s unexpected outbound requests", op.wire)
 		}
+		if index == 0 && os.Getenv("NEXUS_STOPPED_CALLBACK") == "true" {
+			fmt.Printf("Recovered callback %s->%s retry=200 duplicate=400 db=3->4 transition=2->3 cold=equal\n", from, to)
+		}
 		if successorTLS {
 			phase := "original"
 			if index >= 3 {
@@ -221,11 +224,23 @@ func (op *inboundOperation) unchanged(ctx context.Context) error {
 	return nil
 }
 
-func (op *inboundOperation) deliver(ctx context.Context, client *http.Client) error {
+func (op *inboundOperation) callbackRequest(ctx context.Context, url, token string) (*http.Request, error) {
 	body := string(op.want.GetSuccess().GetData())
 	if failure := op.want.GetFailure(); failure != nil {
 		body = fmt.Sprintf(`{"message":%q,"metadata":{"type":"temporal.api.failure.v1.Failure"},"details":{}}`, failure.Message)
 	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Nexus-Operation-State", op.wire)
+	req.Header.Set("Temporal-Callback-Token", token)
+	req.Header.Set("Nexus-Operation-Token", "async-token")
+	return req, nil
+}
+
+func (op *inboundOperation) deliver(ctx context.Context, client *http.Client) error {
 	for _, step := range []struct {
 		name, url, token string
 		code             int
@@ -236,14 +251,10 @@ func (op *inboundOperation) deliver(ctx context.Context, client *http.Client) er
 		{"duplicate", op.receiver.callback, op.token, 400},
 		{"alternate route", callbackFrontend() + "/nexus/callback", op.token, 400},
 	} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, step.url, strings.NewReader(body))
+		req, err := op.callbackRequest(ctx, step.url, step.token)
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Nexus-Operation-State", op.wire)
-		req.Header.Set("Temporal-Callback-Token", step.token)
-		req.Header.Set("Nexus-Operation-Token", "async-token")
 		resp, err := client.Do(req)
 		if err != nil {
 			return err
