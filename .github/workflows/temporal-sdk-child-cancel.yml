@@ -1,7 +1,5 @@
 name: SDK child cancellation propagation
 on:
-  push:
-    branches: [wip/dec29-sdk-child-cancel]
   workflow_dispatch:
 permissions:
   contents: read
