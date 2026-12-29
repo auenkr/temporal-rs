@@ -2,7 +2,7 @@ name: History direct ReapplyEvents
 on:
   workflow_call:
   push:
-    branches: [t3/history-direct-reapply, wip/m2-history-thirteen, wip/dec30-6d9c48-reset-sdk-swap]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
   workflow_dispatch:
     inputs:
       sdk_swap:
@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: ${{ fromJSON((inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || (inputs.sdk_swap || github.ref_name == 'wip/dec30-6d9c48-reset-sdk-swap')) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON((inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -51,9 +51,9 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: history_direct_reapply
       REAPPLY_REMOTE_CLOSE: ${{ inputs.remote_close && 'true' || 'false' }}
-      REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || github.ref_name == 'wip/dec30-6d9c48-reset-sdk-swap') && 'true' || 'false' }}
-      REAPPLY_RESET_DELIVERY: ${{ (inputs.reset_delivery || (inputs.sdk_swap || github.ref_name == 'wip/dec30-6d9c48-reset-sdk-swap')) && 'true' || 'false' }}
-      REAPPLY_REMOTE_UPDATES: ${{ (inputs.remote_updates || inputs.reset_delivery || (inputs.sdk_swap || github.ref_name == 'wip/dec30-6d9c48-reset-sdk-swap')) && 'true' || 'false' }}
+      REAPPLY_SDK_SWAP: ${{ inputs.sdk_swap && 'true' || 'false' }}
+      REAPPLY_RESET_DELIVERY: ${{ (inputs.reset_delivery || inputs.sdk_swap) && 'true' || 'false' }}
+      REAPPLY_REMOTE_UPDATES: ${{ (inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap) && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
       ACTIVE_REAPPLY_RESTART: 'true'
