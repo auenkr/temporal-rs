@@ -30,7 +30,15 @@ def instrument():
         if source.count(anchor) != 1:
             raise SystemExit("ambiguous Matching activity clock")
         start = source.index("taskInfo := &persistencespb.TaskInfo{", source.index(anchor))
-        matching.write_text(source[:start] + """println("M5_ADD", addRequest.GetExecution().GetRunId(),
+        if os.getenv("CANARY_RETRY_STAMP") == "true":
+            anchor = 'e.logger.Info("dropping obsolete activity task",'
+            if source.count(anchor) != 1:
+                raise SystemExit("missing obsolete drop")
+            source = source.replace(anchor, """println("STAMP_DROP", task.event.Data.GetRunId(), task.event.Data.GetScheduledEventId(),
+                task.event.Data.GetClock().GetClock(), task.event.Data.GetStamp(), time.Now().UnixNano(), err.Error())
+            """ + anchor)
+        matching.write_text(source[:start] + """println("STAMP_CLOCK", addRequest.GetExecution().GetRunId(), addRequest.GetScheduledEventId(), addRequest.GetClock().GetClusterId(), addRequest.GetClock().GetShardId(), addRequest.GetClock().GetClock())
+        println("M5_ADD", addRequest.GetExecution().GetRunId(),
             addRequest.GetScheduledEventId(), addRequest.GetClock().GetClock(), addRequest.GetStamp(),
             addRequest.GetClock().GetShardId(), now.UnixNano())
         """ + source[start:])

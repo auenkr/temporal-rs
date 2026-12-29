@@ -224,6 +224,11 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 				return err
 			}
 		}
+		if retries && os.Getenv("CANARY_RETRY_STAMP") == "true" {
+			if err := injectOldTask(ctx, dir); err != nil {
+				return err
+			}
+		}
 		if os.Getenv("CANARY_WINDOW_LOSS") == "true" {
 			if err := retryCommitted(ctx, dir, id); err != nil {
 				return err

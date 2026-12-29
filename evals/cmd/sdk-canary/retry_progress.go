@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	enum "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	api "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
@@ -21,11 +23,15 @@ import (
 type progressProbe struct {
 	client client.Client
 	dir    string
+	tokens sync.Map
 }
 
 func (p *progressProbe) RetryProgress(ctx context.Context, lane string) (string, error) {
 	info := activity.GetInfo(ctx)
 	n := info.Attempt
+	if n == 1 && os.Getenv("CANARY_RETRY_STAMP") == "true" {
+		p.tokens.Store(lane, append([]byte(nil), info.TaskToken...))
+	}
 	if n == 2 && os.Getenv("CANARY_RETRY_HISTORY") == "true" {
 		if err := write(p.dir, "start-"+lane+".json", []int64{info.ScheduledTime.UnixNano(), info.StartedTime.UnixNano(), time.Now().UnixNano()}); err != nil {
 			return "", err
@@ -100,7 +106,8 @@ func parallelRetries(ctx workflow.Context, interval time.Duration) ([]string, er
 
 func retryCanary(ctx context.Context, c client.Client, dir string, release chan struct{}) error {
 	w := worker.New(c, "sdk-canary", worker.Options{DisableEagerActivities: true})
-	w.RegisterActivity(&progressProbe{c, dir})
+	activities := &progressProbe{client: c, dir: dir}
+	w.RegisterActivity(activities)
 	live := os.Getenv("CANARY_RETRY_HISTORY") == "true"
 	probe, timeout := ParallelRetries, 90*time.Second
 	if live {
@@ -122,6 +129,19 @@ func retryCanary(ctx context.Context, c client.Client, dir string, release chan 
 	if live {
 		if err := awaitRetrySwap(ctx, c, dir, id, r.GetRunID()); err != nil {
 			return err
+		}
+		if os.Getenv("CANARY_RETRY_STAMP") == "true" {
+			for _, lane := range []string{"failure", "timeout", "exhaust"} {
+				token, ok := activities.tokens.Load(lane)
+				if !ok {
+					return fmt.Errorf("missing first token %s", lane)
+				}
+				var missing *serviceerror.NotFound
+				if err := c.CompleteActivity(ctx, token.([]byte), "stale", nil); !errors.As(err, &missing) {
+					return fmt.Errorf("unexpected old token response %s: %v", lane, err)
+				}
+				fmt.Printf("old token %s NotFound\n", lane)
+			}
 		}
 		if err := write(dir, "released.json", time.Now().UnixNano()); err != nil {
 			return err

@@ -1,6 +1,13 @@
 name: SDK retry clocks and dispatch attribution
 on:
   workflow_dispatch:
+    inputs:
+      stamp:
+        description: Enable retry stamp increments and inject obsolete work across both swaps
+        type: boolean
+        default: false
+  push:
+    branches: [wip/dec29-6d9c48-retry-stamp]
 permissions:
   contents: read
 jobs:
@@ -8,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        control: [none, same, swap]
+        control: ${{ fromJSON((inputs.stamp || github.event_name == 'push') && '["swap"]' || '["none","same","swap"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -22,6 +29,7 @@ jobs:
     env:
       CANARY_RETRY_HISTORY: 'true'
       CANARY_RETRY_CONTROL: ${{ matrix.control }}
+      CANARY_RETRY_STAMP: ${{ (inputs.stamp || github.event_name == 'push') && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -72,8 +80,13 @@ jobs:
       - name: Compare parallel retries, paginated history, replay and SQL
         run: |
           set -eo pipefail
+          if [[ "$CANARY_RETRY_STAMP" == true ]]; then
+            printf "\nsystem.enableActivityRetryStampIncrement:\n  - value: true\n" >> evals/config/dynamicconfig.yaml
+            cp evals/config/dynamicconfig.yaml results/used-config.yaml
+          fi
           failed=0
           for arm in gggg grgg; do
+            if [[ "$CANARY_RETRY_STAMP" == true ]]; then cmp evals/config/dynamicconfig.yaml results/used-config.yaml; fi
             sha256sum -c results/binaries.sha256
             export DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm"
             bash evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
@@ -96,7 +109,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sdk-retry-clock-${{ matrix.control }}
+          name: sdk-retry-clock-${{ matrix.control }}-${{ env.CANARY_RETRY_STAMP }}
           path: results
           if-no-files-found: error
           retention-days: 7

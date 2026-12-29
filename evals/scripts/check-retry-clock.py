@@ -20,9 +20,13 @@ def analyze(root, mode):
     logs = sorted(root.glob("*-history-*.log"))
     check(len(logs) == (1 if mode == "none" else 2), "History processes")
     dispatch, ingress, starts = [], [], {}
+    drops = []
     polls, accepted = {}, {}
     for path in logs + list(root.glob("*-matching-go.log")):
         for line in path.read_text(errors="replace").splitlines():
+            if line.startswith("STAMP_DROP "+run+" "):
+                print(path.name, line)
+                drops.append(line.split())
             if not line.startswith("M5_") or run not in line:
                 continue
             print(path.name, line)
@@ -69,6 +73,21 @@ def analyze(root, mode):
         check(len(kinds) == 1, "ambiguous task kind")
         kind, = kinds
         sources = sorted({file for _, file, sent in candidates if first_start < sent <= adds[-1]})
+        if os.getenv("CANARY_RETRY_STAMP") == "true":
+            tasks = read("live/before-retry-tasks")
+            check(tasks == read("live/after-retry-tasks") and len(tasks) == 3, "timer changed")
+            check(first[2] == "0" and key[2] == "1" and kind == "retry" and first[1] != key[1]
+                  and int(key[1]) == tasks[str(event)] and sources == [logs[-1].name], "wrong retry timer")
+            third, start3, due3 = starts[event, 3]
+            check(third[2] == "2" and start3 >= due3 and any(k == third and tag == "retry"
+                  and file == logs[-1].name and sent <= start3 for k, tag, file, sent in dispatch), "third stamp")
+            log = (root.parent / (root.name+".log")).read_text()
+            check(log.count("old token "+lane+" NotFound") == 1, "old token")
+            if event == 5:
+                check(any(d[2:5] == ["5", first[1], "0"] and release <= int(d[5]) < started
+                          for d in drops), "missing stale Matching drop")
+                check(f"injected stale Matching copy run={run} event=5 clock={first[1]} stamp=0" in log, "injection")
+            print("STAMP", lane, "first", first, "retry", key, "third", third)
         record = dict(mode=mode, arm=root.name, run=run, shard=shard, lane=lane,
                       event=event, first_clock=first[1], clock=key[1], stamp=key[2],
                       same_task=first == key, kind=kind, dispatch_after_start=sources,

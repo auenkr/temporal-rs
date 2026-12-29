@@ -255,6 +255,9 @@ func run() error {
 		live = "history"
 	}
 	if mode == retryHistory {
+		if os.Getenv("CANARY_RETRY_STAMP") == "true" {
+			cmd.Env = append(cmd.Env, "CANARY_RETRY_STAMP=true")
+		}
 		cmd.Env = append(cmd.Env, "CANARY_RETRY=true")
 		live = "history"
 	}
@@ -493,6 +496,9 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 		return "", fmt.Errorf("unsupported arm %s for %s", arm, mode)
 	}
 	for _, entry := range env {
+		if mode == retryHistory && control == "swap" && entry == "CANARY_RETRY_STAMP=true" {
+			continue
+		}
 		if (lostReply && entry == windowLoss) || (submit && entry == windowSubmit) || (crashWindow && entry == windowCrash) || (expiry && entry == timerExpiry) || (swap && entry == searchSwap) || (loss && entry == localLoss) ||
 			(pages && entry == searchPages) || (change != "" && entry == "CANARY_SEARCH_CHANGE="+change) {
 			continue
