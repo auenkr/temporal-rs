@@ -77,7 +77,7 @@ func TestRestoreTransport(t *testing.T) {
 	must(err)
 	id := desc.NamespaceInfo.Id
 	for _, c := range []*restoreCluster{a, b} {
-		db, err := pgx.Connect(ctx, "***127.0.0.1:5432/global_"+c.name+"?sslmode=disable")
+		db, err := pgx.Connect(ctx, "host=127.0.0.1 port=5432 user=temporal password=temporal sslmode=disable dbname=global_"+c.name)
 		must(err)
 		defer db.Close(ctx)
 		must(awaitRestore(ctx, c.name+" replicated SQL executions", func(ctx context.Context) error {
