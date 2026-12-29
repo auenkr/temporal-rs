@@ -10,8 +10,8 @@ use std::sync::Arc;
 use temporal_dynamicconfig::{Collection, keys};
 use temporal_persistence::manager::MetadataManager;
 use temporal_proto::temporal::api::common::v1::Payloads;
-use temporal_workflow::{Error, Registry, value};
 use temporal_worker_versioning::search_attributes::WorkflowCounter;
+use temporal_workflow::{Error, Registry, value};
 
 /// Local reads for a single disposable namespace. No workflow or remote activity.
 #[derive(Clone)]
@@ -22,13 +22,30 @@ pub struct ReclaimVisibility {
 }
 
 impl ReclaimVisibility {
-    pub fn new(namespace: &str, id: &str, counter: Arc<dyn WorkflowCounter>) -> Result<Self, String> {
+    pub fn new(
+        namespace: &str,
+        id: &str,
+        counter: Arc<dyn WorkflowCounter>,
+    ) -> Result<Self, String> {
         super::check_namespace(namespace)?;
-        if !namespace.strip_prefix("evals-reclaim-").is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-            || id.is_empty() || id.trim() != id {
+        if !namespace
+            .strip_prefix("evals-reclaim-")
+            .is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            || id.is_empty()
+            || id.trim() != id
+        {
             return Err("expected a dedicated reclaim eval namespace and ID".into());
         }
-        Ok(Self {namespace: namespace.into(), id: id.into(), counter})
+        Ok(Self {
+            namespace: namespace.into(),
+            id: id.into(),
+            counter,
+        })
     }
 
     pub fn register(&self, registry: &mut Registry) {
@@ -44,19 +61,26 @@ impl ReclaimVisibility {
             }
         });
         let reader = self.clone();
-        registry.activity("CountExecutionsAdvVisibilityActivity", move |context, input| {
-            let reader = reader.clone();
-            async move {
-                let [id, name] = arguments::<2>(context.info.is_local, input)?;
-                if id != reader.id || name != reader.namespace {
-                    return Err(invalid_scope());
+        registry.activity(
+            "CountExecutionsAdvVisibilityActivity",
+            move |context, input| {
+                let reader = reader.clone();
+                async move {
+                    let [id, name] = arguments::<2>(context.info.is_local, input)?;
+                    if id != reader.id || name != reader.namespace {
+                        return Err(invalid_scope());
+                    }
+                    let query =
+                        temporal_searchattribute::sadefs::query_with_any_namespace_division("");
+                    let count = reader
+                        .counter
+                        .count_workflows(&id, &name, &query)
+                        .await
+                        .map_err(|err| crate::service_error(&err))?;
+                    Ok(Some(value::single(value::json(&count))))
                 }
-                let query = temporal_searchattribute::sadefs::query_with_any_namespace_division("");
-                let count = reader.counter.count_workflows(&id, &name, &query).await
-                    .map_err(|err| crate::service_error(&err))?;
-                Ok(Some(value::single(value::json(&count))))
-            }
-        });
+            },
+        );
     }
 }
 

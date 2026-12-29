@@ -15,7 +15,12 @@ struct Offline;
 
 #[async_trait]
 impl temporal_worker_versioning::search_attributes::WorkflowCounter for Offline {
-    async fn count_workflows(&self, _: &str, _: &str, _: &str) -> Result<i64, temporal_common::error::ServiceError> {
+    async fn count_workflows(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<i64, temporal_common::error::ServiceError> {
         panic!("topology must not query visibility")
     }
 }
@@ -23,12 +28,21 @@ impl temporal_worker_versioning::search_attributes::WorkflowCounter for Offline 
 #[tokio::test]
 async fn reclaim_reads_are_opt_in_and_namespace_bound() {
     let name = "evals-reclaim-test";
-    for invalid in ["temporal-system", "evals-other", "evals-reclaim-", "evals-reclaim-a/b"] {
+    for invalid in [
+        "temporal-system",
+        "evals-other",
+        "evals-reclaim-",
+        "evals-reclaim-a/b",
+    ] {
         assert!(ReclaimVisibility::new(invalid, "id", Arc::new(Offline)).is_err());
     }
     assert!(ReclaimVisibility::new(name, "", Arc::new(Offline)).is_err());
     let reader = ReclaimVisibility::new(name, "id", Arc::new(Offline)).unwrap();
-    assert!(isolated("evals-reclaim-other").with_reclaim_visibility(reader.clone()).is_err());
+    assert!(
+        isolated("evals-reclaim-other")
+            .with_reclaim_visibility(reader.clone())
+            .is_err()
+    );
     let global = isolated(name);
     assert!(global.reclaim_visibility.is_none());
     let global = global.with_reclaim_visibility(reader.clone()).unwrap();
