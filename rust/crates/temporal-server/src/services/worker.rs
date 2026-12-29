@@ -408,6 +408,10 @@ impl Service for Worker {
         if let Err(error) = self.shared.monitor.evict_self().await {
             tracing::warn!(%error, "failed to leave worker membership");
         }
+        // Like Go's Worker.Stop, keep named health available as NOT_SERVING
+        // until the managers finish draining. Running closes gRPC after drain.
+        let mut tasks = self.tasks.lock().await;
+        Self::join(&mut tasks).await;
     }
 
     async fn stop(&self) {

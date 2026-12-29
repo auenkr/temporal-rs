@@ -1,0 +1,99 @@
+name: Scoped Worker graceful drain
+on:
+  push:
+    branches: [wip/dec29-worker-drain]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_PROBE: ${{ github.workspace }}/bin/worker-drain.test
+      DRAIN_RESULTS: ${{ github.workspace }}/results
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Format fixture sources on runner
+        working-directory: rust
+        run: |
+          mkdir -p ../bin "$RESULTS"
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-server/{src/services,tests/startup}/worker.rs
+          gofmt -w ../evals/scripts/worker-drain*.go.inc
+          git diff -- crates ../evals > "$RESULTS/format.patch"
+          git rev-parse HEAD > "$RESULTS/revision"
+          git -C ../go rev-parse HEAD > "$RESULTS/pin"
+          test "$(cat "$RESULTS/pin")" = 6f1263af4e13f70502187053004d4680d582e043
+      - name: Observe pinned Worker Stop during blocked SDK shutdown
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          cp ../evals/scripts/worker-drain.go.inc service/worker/eval_drain_test.go
+          cp ../evals/scripts/worker-drain-scanner.go.inc service/worker/scanner/eval_idle.go
+          go test -c -o "$GO_PROBE" -tags disable_grpc_modules,test_dep -vet=off ./service/worker
+          "$GO_PROBE" -test.v -test.run '^TestWorkerDrainOracle$'
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Compare watched and fresh health responses
+        working-directory: rust
+        run: |
+          cargo test --locked -p temporal-server --features worker-batch --test startup worker::worker_owns_system_namespace_and_drains_on_shutdown -- --exact --nocapture
+          jq -e 'length == 4' "$RESULTS/go.json"
+          cmp "$RESULTS/go.json" "$RESULTS/rust.json"
+          cargo build --locked -p temporal-server --features worker-batch
+      - name: Observe actual scoped process on SIGTERM
+        env:
+          DB: postgres12
+          DBNAME: temporal_drain
+          VISIBILITY_DBNAME: temporal_visibility_drain
+          POSTGRES_SEEDS: 127.0.0.1
+          DB_PORT: '5432'
+          POSTGRES_USER: temporal
+          POSTGRES_PWD: temporal
+          NUM_HISTORY_SHARDS: '4'
+          BIND_ON_IP: 127.0.0.1
+          TEMPORAL_BROADCAST_ADDRESS: 127.0.0.1
+          TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE: evals-drain
+          DYNAMIC_CONFIG_FILE_PATH: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
+          PGHOST: 127.0.0.1
+          PGUSER: temporal
+          PGPASSWORD: temporal
+          PGDATABASE: temporal_drain
+        run: |
+          evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          "$GO_PROBE" -test.v -test.run '^TestDrainProcess$'
+          test "$(psql -XAtq -v ON_ERROR_STOP=1 -c 'SELECT name FROM namespaces')" = temporal-system
+          test "$(psql -XAtq -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM executions')" = 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: worker-drain
+          path: results
