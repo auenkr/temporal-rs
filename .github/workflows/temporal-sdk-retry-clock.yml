@@ -1,8 +1,6 @@
 name: SDK retry clocks and dispatch attribution
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-6d9c48-retry-clock]
 permissions:
   contents: read
 jobs:
