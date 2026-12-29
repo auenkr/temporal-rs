@@ -2,9 +2,11 @@
 use super::*;
 use crate::tasks::{Task, TaskKind};
 use crate::workflow::activity::clear_started_state;
+use crate::workflow::activity_metrics::{self, Attempt, Outcome};
 use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::{ActivityStart, is_session_activity};
 use temporal_common::error::ErrorKind;
+use temporal_common::metrics::defs::names;
 use temporal_dynamicconfig::keys;
 use temporal_proto::temporal::api::common::v1::{RetryPolicy, WorkflowType};
 use temporal_proto::temporal::api::enums::v1::VersioningBehavior;
@@ -15,7 +17,7 @@ use temporal_proto::temporal::server::api::token::v1::Task as Token;
 use temporal_proto::temporal::server::api::persistence::v1::ActivityInfo;
 use temporal_proto::temporal::server::api::persistence::v1::activity_info::BuildIdInfo;
 use temporal_proto::temporal::server::api::taskqueue::v1::TaskVersionDirective;
-use temporal_validation::priorities;
+use temporal_validation::{priorities, size};
 use temporal_worker_versioning::{capabilities, version};
 
 fn build_directive(compatible: bool, assigned: &str, legacy: &str) -> Option<TaskVersionDirective> {
@@ -200,19 +202,23 @@ impl WorkflowApi {
         let poll = req
             .poll_request
             .ok_or_else(|| Error::invalid_argument("Missing activity poll"))?;
+        let id = req.scheduled_event_id;
+        let key = key(req.namespace_id, req.workflow_execution)?;
         let mut lease = self
-            .running(
+            .running_activity(
                 &shard,
-                key(req.namespace_id, req.workflow_execution)?,
+                key,
                 req.clock,
+                id,
+                names::HISTORY_RECORD_ACTIVITY_TASK_STARTED_SCOPE,
             )
             .await?;
         let state = lease.state().expect("loaded");
-        let id = req.scheduled_event_id;
-        let ai = state
-            .pending()
-            .activity(id)
-            .ok_or_else(|| Error::not_found("Activity task not found"))?;
+        let ai = state.pending().activity(id).ok_or_else(|| {
+            Error::not_found(
+                "invalid activityID or activity already timed out or invoking workflow is completed",
+            )
+        })?;
         let duplicate = ai.started_event_id != EMPTY_EVENT_ID;
         if duplicate && ai.request_id != req.request_id {
             return Err(ServiceError::task_already_started("Activity").into());
@@ -317,36 +323,42 @@ impl WorkflowApi {
             })?;
         }
         let ai = state.pending().activity(id).expect("activity started");
-        let response = api::RecordActivityTaskStartedResponse {
+        let mut response = api::RecordActivityTaskStartedResponse {
             scheduled_event: Some((*event).clone()),
             current_attempt_scheduled_time: ai.scheduled_time,
             started_time: ai.started_time,
             attempt: ai.attempt,
             clock: ai.started_clock,
-            heartbeat_details: ai.last_heartbeat_details.clone(),
-            version: ai.version,
-            start_version: ai.start_version,
-            workflow_type: Some(WorkflowType {
+            priority: priorities::merge(
+                state.execution_info().priority.as_ref(),
+                ai.priority.as_ref(),
+            ),
+            ..Default::default()
+        };
+        if duplicate {
+            if response.clock.is_none() {
+                response.clock = Some(shard.new_vector_clock()?);
+            }
+        } else {
+            response.heartbeat_details = ai.last_heartbeat_details.clone();
+            response.version = ai.version;
+            response.start_version = ai.start_version;
+            response.workflow_type = Some(WorkflowType {
                 name: state.execution_info().workflow_type_name.clone(),
-            }),
-            workflow_namespace: state.namespace().name().to_owned(),
-            priority: ai
-                .priority
-                .clone()
-                .or_else(|| state.execution_info().priority.clone()),
-            retry_policy: Some(RetryPolicy {
+            });
+            response.workflow_namespace = state.namespace().name().to_owned();
+            response.retry_policy = Some(RetryPolicy {
                 initial_interval: ai.retry_initial_interval,
                 backoff_coefficient: ai.retry_backoff_coefficient,
                 maximum_interval: ai.retry_maximum_interval,
                 maximum_attempts: ai.retry_maximum_attempts,
                 non_retryable_error_types: ai.retry_non_retryable_error_types.clone(),
-            }),
-            nexus_serialization_context: state
+            });
+            response.nexus_serialization_context = state
                 .execution_info()
                 .propagated_nexus_serialization_context
-                .clone(),
-            ..Default::default()
-        };
+                .clone();
+        }
         // Go commits the workflow update even on a same-request replay. The
         // activity itself retains its original clock, routing and start time.
         persist_active(lease, shard.as_ref()).await?.release()?;
@@ -367,7 +379,15 @@ impl WorkflowApi {
         let shard = self.shard()?;
         Self::active_namespace(&shard, &req.namespace_id).await?;
         let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
-        let mut lease = self.running(&shard, key, token.clock.take()).await?;
+        let mut lease = self
+            .running_activity(
+                &shard,
+                key,
+                token.clock.take(),
+                token.scheduled_event_id,
+                names::HISTORY_RECORD_ACTIVITY_TASK_HEARTBEAT_SCOPE,
+            )
+            .await?;
         let state = lease.state().expect("loaded");
         let ai = super::activity_failure::find(state, &token)?;
         let response = api::RecordActivityTaskHeartbeatResponse {
@@ -377,6 +397,11 @@ impl WorkflowApi {
         };
         let version = state.current_version();
         let now = crate::time::to_proto_timestamp(state.now());
+        activity_metrics::record_heartbeat(
+            &shard.services().metrics,
+            state.namespace().name(),
+            request.details.as_ref(),
+        );
         state.update_activity(ai.scheduled_event_id, |ai| {
             ai.version = version;
             ai.last_heartbeat_details = request.details;
@@ -406,21 +431,40 @@ impl WorkflowApi {
         let request = req
             .complete_request
             .ok_or_else(|| Error::invalid_argument("Missing activity completion"))?;
+        let operation = names::HISTORY_RESPOND_ACTIVITY_TASK_COMPLETED_SCOPE;
         let shard = self.shard()?;
         let mut lease = self
-            .activity_lease(&shard, &mut token, &req.namespace_id)
+            .activity_lease(&shard, &mut token, &req.namespace_id, operation)
             .await?;
         let state = lease.state().expect("loaded");
-        if token.scheduled_event_id >= state.next_event_id()
-            && state.pending().activity(token.scheduled_event_id).is_none()
-        {
-            return Err(
-                ServiceError::unknown("cached mutable state could potentially be stale").into(),
-            );
+        let ai = super::activity_failure::find_for_completion(state, &token)?;
+        let scheduled_event_id = ai.scheduled_event_id;
+        // Taken before the start is made up, so that it has no latency.
+        let attempt = Attempt::new(
+            state,
+            &ai,
+            &token.activity_type,
+            capabilities::deployment_version(request.deployment_options.as_ref()),
+        );
+        activity_metrics::record_payload(
+            &shard.services().metrics,
+            state.namespace().name(),
+            operation,
+            size::optional_payloads(request.result.as_ref()),
+        );
+        if ai.started_event_id == EMPTY_EVENT_ID {
+            state.add_activity_task_started(ActivityStart {
+                scheduled_event_id,
+                identity: request.identity.clone(),
+                ..Default::default()
+            })?;
         }
-        let ai = super::activity_failure::find(state, &token)?;
+        let ai = state
+            .pending()
+            .activity(scheduled_event_id)
+            .expect("activity started");
         let attributes = ActivityTaskCompletedEventAttributes {
-            scheduled_event_id: ai.scheduled_event_id,
+            scheduled_event_id,
             started_event_id: ai.started_event_id,
             result: request.result,
             identity: request.identity,
@@ -428,6 +472,7 @@ impl WorkflowApi {
         };
         state.add_activity_task_completed(attributes, request.worker_version)?;
         self.persist_activity(&shard, lease, true).await?;
+        self.record_attempt(&shard, &attempt, operation, Outcome::Succeeded, true);
         Ok(api::RespondActivityTaskCompletedResponse::default())
     }
 }
@@ -436,8 +481,7 @@ pub(super) fn valid_attempt(
     token: &Token,
     ai: &temporal_proto::temporal::server::api::persistence::v1::ActivityInfo,
 ) -> bool {
-    ai.started_event_id != EMPTY_EVENT_ID
-        && (token.scheduled_event_id == EMPTY_EVENT_ID || ai.attempt == token.attempt)
+    (token.scheduled_event_id == EMPTY_EVENT_ID || ai.attempt == token.attempt)
         && if token.start_version != 0 && ai.start_version != 0 {
             ai.start_version == token.start_version
         } else {

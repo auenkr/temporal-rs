@@ -1,6 +1,7 @@
 //! Mutable state of a workflow and its state machines (`go/service/history/workflow`).
 
 pub mod activity;
+pub(crate) mod activity_metrics;
 pub mod cache;
 pub mod checksum;
 pub(crate) mod completion_pages;

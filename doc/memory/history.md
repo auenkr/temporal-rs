@@ -334,7 +334,8 @@ Go uses `farm.Fingerprint32` in these places, all in later stages:
 
 - Workflow rules are not ported: an activity retry in a namespace that has any fails with
   `Error::NotPorted`.
-- Metrics are missing: activity payload size, notifier, everything in mutable state.
+- Metrics are missing: notifier, and mutable state except for activities
+  (`history-activity-metrics.md`).
 - Transactions leave out what needs CHASM, HSM or time skipping. Since Go's defaults give every new
   workflow a CHASM root node, Rust refuses to load records written by Go until M6.1c is done.
 - `encoded_len` in prost differs from Go's `proto.Size` for map entries whose key or value is empty.

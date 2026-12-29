@@ -177,7 +177,7 @@ func (c *Cluster) launch(service string) error {
 	if scenario := os.Getenv("EVALS_SCENARIO"); service == "matching" && os.Getenv("GITHUB_ACTIONS") == "true" && (scenario == "history_standalone_unsent_swap" || scenario == "history_standalone_lost_ack" || scenario == "history_standalone_lost_ack_partitions" || scenario == "history_standalone_lost_ack_cancel") {
 		cmd.Env = append(append([]string{}, cmd.Env...), "UNSENT_GATE="+os.Getenv("UNSENT_GATE"))
 	}
-	if service == "history" && os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("EVALS_SCENARIO") == "history_heartbeat_dispatch" {
+	if service == "history" && os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("EVALS_SCENARIO") == "history_heartbeat_dispatch" || os.Getenv("EVALS_SCENARIO") == "history_activity_metrics") {
 		cmd.Env = append(append([]string{}, cmd.Env...), "PROMETHEUS_ENDPOINT=127.0.0.1:9097")
 	}
 	if service == "history" && os.Getenv("GITHUB_ACTIONS") == "true" && (os.Getenv("EVALS_SCENARIO") == "history_reactivation_concurrent" || os.Getenv("EVALS_SCENARIO") == "history_options" && os.Getenv("OPTIONS_TRANSPORT") == "true") {

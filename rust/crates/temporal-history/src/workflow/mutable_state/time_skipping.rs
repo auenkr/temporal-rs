@@ -7,7 +7,7 @@ use temporal_proto::temporal::server::api::enums::v1::WorkflowBackoffType;
 use temporal_proto::temporal::server::api::persistence::v1::{FastForwardInfo, TimeSkippingInfo};
 
 impl MutableState {
-    pub(super) fn skipped(&self) -> Duration {
+    pub(crate) fn skipped(&self) -> Duration {
         from_proto_duration(
             self.execution_info
                 .time_skipping_info
