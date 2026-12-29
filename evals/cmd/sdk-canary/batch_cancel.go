@@ -120,7 +120,7 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 		return err
 	}
 	if chain {
-		if err := observeCanceled(ctx, c, ns, dir, query, count); err != nil {
+		if err := observeCanceled(ctx, c, ns, dir, query, count, runs); err != nil {
 			return err
 		}
 	}

@@ -80,7 +80,7 @@ func preflightBatch(ctx context.Context, c client.Client, ns, dir, query string,
 
 // Record when the public response was received. The Frontend and this
 // client share the same Actions host clock. Never block a Worker page.
-func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string, count int) error {
+func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string, count int, runs []client.WorkflowRun) error {
 	filter := "(" + query + ") AND ExecutionStatus = 'Canceled'"
 	var samples [][2]int64
 	pending := os.Getenv("CANARY_BATCH_SWAP") == "true"
@@ -98,6 +98,7 @@ func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string
 			if resp.Count < 1 || resp.Count >= int64(count) {
 				return fmt.Errorf("no partial cancellations at heartbeat")
 			}
+			point.Visible = resp.Count
 			if err := write(dir, "partial.json", point); err != nil {
 				return err
 			}
@@ -123,6 +124,14 @@ func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string
 			fmt.Printf("stopped owner=%s attempt=%d page=%d success=%d visible=%d total=%d token=%x\n", stopped.Owner, stopped.Attempt, stopped.CurrentPage, stopped.SuccessCount, stopped.Visible, stopped.TotalEstimate, stopped.PageToken)
 			if stopped.Visible < 1 || stopped.Visible >= int64(count) {
 				return fmt.Errorf("batch no longer partial")
+			}
+			if os.Getenv("CANARY_BATCH_ALIGNED") == "true" {
+				if point.SuccessCount != 2 || point.Visible != 2 || stopped.SuccessCount != 2 || stopped.Visible != 2 {
+					return fmt.Errorf("expected matched 2/2 checkpoint")
+				}
+				if err := stoppedLedger(ctx, c, dir, runs); err != nil {
+					return err
+				}
 			}
 			if err := write(dir, "stopped.json", stopped); err != nil {
 				return err
@@ -175,4 +184,50 @@ func readCheckpoint(ctx context.Context, c client.Client, ns string, count int) 
 		return p, fmt.Errorf("invalid partial progress %+v", p)
 	}
 	return p, nil
+}
+
+func stoppedLedger(ctx context.Context, c client.Client, dir string, runs []client.WorkflowRun) error {
+	if err := poll(ctx, func() error {
+		held, err := filepath.Glob(filepath.Join(dir, "held-*"))
+		if err != nil || len(held) == 0 {
+			return fmt.Errorf("missing held requests")
+		}
+		for i := range held {
+			key, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("held-%d", i+3)))
+			if err != nil || len(key) == 0 {
+				return fmt.Errorf("missing held request %d", i+3)
+			}
+			abort, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("aborted-%d", i+3)))
+			if err != nil || string(abort) != string(key) {
+				return fmt.Errorf("old request %s did not abort", key)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	out := filepath.Join(dir, "outage")
+	if err := os.Mkdir(out, 0700); err != nil {
+		return err
+	}
+	var requested []string
+	for i, r := range runs {
+		h, err := collect(ctx, c, out, r.GetID(), r.GetRunID())
+		if err != nil {
+			return err
+		}
+		for _, e := range h.Events {
+			if e.GetWorkflowExecutionCancelRequestedEventAttributes() != nil {
+				if i >= 11 {
+					return fmt.Errorf("control requested during outage")
+				}
+				requested = append(requested, r.GetID()+"/"+r.GetRunID())
+			}
+		}
+	}
+	if len(requested) != 2 || requested[0] == requested[1] {
+		return fmt.Errorf("unexpected stopped ledger %v", requested)
+	}
+	fmt.Printf("outage checked=%d requested=%v\n", len(runs), requested)
+	return write(dir, "requested.json", requested)
 }

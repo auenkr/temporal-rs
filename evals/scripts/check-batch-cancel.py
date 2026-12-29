@@ -13,6 +13,8 @@ require = sdk['require']
 chain = os.getenv('CANARY_BATCH_CHAIN') == 'true'
 swap = os.getenv('CANARY_BATCH_SWAP') == 'true'
 restart = os.getenv('CANARY_BATCH_RESTART') == 'true'
+aligned = os.getenv('CANARY_BATCH_ALIGNED') == 'true'
+require(not aligned or (swap and not restart), 'aligned requires cross-language swap')
 require(not restart or swap, 'restart requires swap')
 require(not swap or chain, 'swap requires chain')
 count = 11 if chain else 3
@@ -22,6 +24,32 @@ capped = os.getenv('CANARY_BATCH_CAP') == 'true'
 require(not chain or capped, 'chain requires cap')
 require(not capped or query_mode, 'cap requires query')
 controls = ['control', 'targetX-1'] if query_mode else ['control']
+
+
+def aligned_ledger(data, ns, rows, expected):
+    for p in (data['partial.json'], data['stopped.json']):
+        require((p['SuccessCount'], p['Visible']) == (2, 2), 'misaligned progress')
+    directory = root / arm
+    requested = set(data['requested.json'])
+    require(len(requested) == len(data['requested.json']) == 2 and requested == set(rows[0][3].rstrip(',').split(','))
+            and requested <= expected, 'outage page')
+    ledger = sdk['read'](directory / 'outage')
+    ids = data['runs.json']
+    require(set(ledger) == {ids[t]+'.json' for t in targets + controls}, 'outage ledger')
+    for t in targets + controls:
+        key = f'{ns}-{t}/{ids[t]}'
+        events = ledger[ids[t]+'.json']['events']
+        require(sum('workflowExecutionCancelRequestedEventAttributes' in e for e in events) == int(key in requested),
+                'outage requests')
+    held = {p.name[5:]: p.read_text() for p in directory.glob('held-*')}
+    aborted = {p.name[8:]: p.read_text() for p in directory.glob('aborted-*')}
+    require(held and held == aborted and set(held.values()) <= expected - requested, 'aborted requests')
+    forwarded = [line.split() for line in data['trace'] if line.startswith('batch-forward ')]
+    require(len(forwarded) == count and {key for _, _, _, key, _ in forwarded} == expected, 'forward ledger')
+    for _, scope, seq, key, ts in forwarded:
+        require(scope == ns and seq not in held and (int(seq) <= 2) == (key in requested)
+                and (int(ts) < data['stopped.json']['At']) == (key in requested), 'forward phase')
+    print(arm, 'outage=2 held_aborted=', len(held), 'forwarded=2+9 exclusions=2')
 
 
 def handoff(data, arm, hostname):
@@ -93,6 +121,8 @@ def handoff(data, arm, hostname):
         issued.extend(items.rstrip(',').split(','))
     expected = {f'{ns}-{t}/{data["runs.json"][t]}' for t in targets}
     require(len(set(issued)) == len(issued) and set(issued) <= expected, 'first selection')
+    if aligned:
+        aligned_ledger(data, ns, rows, expected)
     # Discard only speculative reads after the durable checkpoint. The
     # committed prefix plus retry must still account for all eleven targets.
     data['trace'] = [line for group in groups for line in group[:cut] + group[split:]]
@@ -231,7 +261,7 @@ for arm in ('gggg', 'gggr'):
     data = sdk['read'](root / arm)
     if query_mode:
         log, = (root / arm).glob('*-frontend-go.log')
-        data['trace'] = [line for line in log.read_text().splitlines() if line.startswith(('batch-page ', 'batch-cap ', 'batch-at '))]
+        data['trace'] = [line for line in log.read_text().splitlines() if line.startswith(('batch-page ', 'batch-cap ', 'batch-at ', 'batch-forward '))]
         if capped:
             namespace = data['before.json']['worker']['namespace']
             require((root / arm / 'visibility-cap.yaml').read_text() ==

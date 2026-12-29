@@ -44,6 +44,10 @@ func run() error {
 	if os.Getenv("CANARY_BATCH_RESTART") == "true" && !swap {
 		return fmt.Errorf("restart control requires batch handoff")
 	}
+	aligned := os.Getenv("CANARY_BATCH_ALIGNED") == "true"
+	if aligned && (!swap || os.Getenv("CANARY_BATCH_RESTART") == "true") {
+		return fmt.Errorf("aligned control requires cross-language handoff")
+	}
 	if swap && !chain {
 		return fmt.Errorf("handoff requires capped batch chain")
 	}
@@ -108,6 +112,9 @@ func run() error {
 		"DBNAME=canary_" + arm, "VISIBILITY_DBNAME=canary_visibility_" + arm,
 		"NUM_HISTORY_SHARDS=4", "BIND_ON_IP=127.0.0.1", "TEMPORAL_BROADCAST_ADDRESS=127.0.0.1",
 		"DYNAMIC_CONFIG_FILE_PATH=" + config, "LOG_LEVEL=info",
+	}
+	if aligned {
+		env = append(env, "BATCH_GATE_DIR="+dir, "BATCH_GATE_NS="+ns)
 	}
 	if impl["worker"] == cluster.Rust || live == "worker" || swap {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+ns)
@@ -193,6 +200,9 @@ func run() error {
 			return err
 		}
 		return check("after")
+	}
+	if aligned {
+		cmd.Env = append(cmd.Env, "CANARY_BATCH_ALIGNED=true")
 	}
 	if swap {
 		return swapBatch(ctx, c, impl, dir, cmd, check)

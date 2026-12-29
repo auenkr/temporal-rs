@@ -1,5 +1,6 @@
 """Observe successful ListWorkflowExecutions exchanges on the pinned Go Frontend."""
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -28,5 +29,33 @@ observe = r'''
 '''
 replacement = signature + '\n batchRequestAt := time.Now().UnixNano()\n requestedPageSize := request.GetPageSize()\n' + body.replace(marker, observe + marker)
 dest = tmp / 'batch-list.go'
-dest.write_text(text[:start] + replacement + text[end:])
+text = text[:start] + replacement + text[end:]
+if os.getenv('CANARY_BATCH_ALIGNED') == 'true':
+    text = text.replace('import (', 'import (\n "os"', 1)
+    gate = r'''
+    if dir := os.Getenv("BATCH_GATE_DIR"); dir != "" && request.Namespace == os.Getenv("BATCH_GATE_NS") &&
+        strings.HasPrefix(request.Namespace, "evals-canary-") && request.Identity == "batch-canceler" {
+        seq := batchCalls.Add(1)
+        key := request.WorkflowExecution.GetWorkflowId()+"/"+request.WorkflowExecution.GetRunId()
+        _, stopped := os.Stat(dir+"/stopped.json")
+        if seq > 2 && stopped != nil {
+            suffix := fmt.Sprint(seq)
+            if err := os.WriteFile(dir+"/held-"+suffix, []byte(key), 0600); err != nil { return nil, err }
+            // This path never falls through to History, even after replacement.
+            select {
+            case <-ctx.Done():
+                if err := os.WriteFile(dir+"/aborted-"+suffix, []byte(key), 0600); err != nil { return nil, err }
+                return nil, ctx.Err()
+            case <-time.After(30*time.Second):
+                return nil, serviceerror.NewUnavailable("batch gate timed out")
+            }
+        }
+        fmt.Printf("batch-forward %s %d %s %d\n", request.Namespace, seq, key, time.Now().UnixNano())
+    }
+'''
+    hook = '_, err = wh.historyClient.RequestCancelWorkflowExecution(ctx,'
+    if text.count(hook) != 1:
+        raise ValueError('unexpected cancellation handler')
+    text = text.replace(hook, gate + hook) + '\nvar batchCalls atomic.Int64\n'
+dest.write_text(text)
 (tmp / 'batch-list.json').write_text(json.dumps({'Replace': {str(source): str(dest)}}))
