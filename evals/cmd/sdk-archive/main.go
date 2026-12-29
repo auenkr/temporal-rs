@@ -78,7 +78,8 @@ func run() error {
 		VisibilityArchivalUri:            "file://" + filepath.Join(root, "visibility"),
 	}
 	prearchive := os.Getenv("CANARY_PREARCHIVE") == "true"
-	if prearchive {
+	postarchive := os.Getenv("CANARY_POSTARCHIVE") == "true"
+	if prearchive || postarchive {
 		req.WorkflowExecutionRetentionPeriod = durationpb.New(60 * time.Second)
 	}
 	if _, err := svc.RegisterNamespace(ctx, req); err != nil {
@@ -180,8 +181,13 @@ func run() error {
 	}); err != nil {
 		return err
 	}
-	if prearchive {
+	if prearchive || postarchive {
 		stop()
+		if postarchive {
+			if err := wait(ctx, func() error { return snapshot(root, dir, "published") }); err != nil {
+				return err
+			}
+		}
 		if err := os.WriteFile(filepath.Join(dir, "ready"), []byte(ns), 0600); err != nil {
 			return err
 		}
@@ -194,14 +200,20 @@ func run() error {
 		}); err != nil {
 			return err
 		}
-		for _, name := range []string{"history", "visibility"} {
-			path := filepath.Join(root, name)
-			fi, err := os.Lstat(path)
-			if err != nil || !fi.Mode().IsRegular() || fi.Size() != 0 {
-				return fmt.Errorf("archive barrier changed: %s", path)
-			}
-			if err := os.Remove(path); err != nil {
+		if postarchive {
+			if err := snapshot(root, dir, "outage"); err != nil {
 				return err
+			}
+		} else {
+			for _, name := range []string{"history", "visibility"} {
+				path := filepath.Join(root, name)
+				fi, err := os.Lstat(path)
+				if err != nil || !fi.Mode().IsRegular() || fi.Size() != 0 {
+					return fmt.Errorf("archive barrier changed: %s", path)
+				}
+				if err := os.Remove(path); err != nil {
+					return err
+				}
 			}
 		}
 		if err := os.WriteFile(filepath.Join(dir, "released"), []byte(ns), 0600); err != nil {
@@ -323,7 +335,19 @@ func run() error {
 		}
 		fmt.Println("archive filters wrong-status=0 crossed-run=0 running=InvalidArgument")
 	}
-	if prearchive {
+	if postarchive {
+		if err := snapshot(root, dir, "retained"); err != nil {
+			return err
+		}
+		page, err := listArchive(ctx, c, &api.ListArchivedWorkflowExecutionsRequest{Namespace: ns, PageSize: 3, Query: "ExecutionStatus = 'Completed'"})
+		if err != nil || len(page.GetExecutions()) != 2 || len(page.NextPageToken) != 0 {
+			return fmt.Errorf("archive census %v: %v", page, err)
+		}
+		if err := save("census", page); err != nil {
+			return err
+		}
+	}
+	if prearchive || postarchive {
 		for _, pattern := range []string{"history/*.history", "visibility/*/*.visibility"} {
 			files, err := filepath.Glob(filepath.Join(root, pattern))
 			if err != nil || len(files) != len(ids) {
@@ -463,4 +487,30 @@ func historyTransfer(ctx context.Context, c client.Client, ns, dir, stage string
 		req.NextPageToken = resp.NextPageToken
 	}
 	return fmt.Errorf("archive history page bound for %s", id)
+}
+
+// Copy only the disposable fixture records. The checker compares the
+// contents across publication, the stopped interval and final deletion.
+func snapshot(root, dir, stage string) error {
+	out := filepath.Join(dir, stage)
+	if err := os.MkdirAll(out, 0700); err != nil {
+		return err
+	}
+	for _, pattern := range []string{"history/*.history", "visibility/*/*.visibility"} {
+		files, err := filepath.Glob(filepath.Join(root, pattern))
+		if err != nil || len(files) != 2 {
+			return fmt.Errorf("%s %s files=%d: %v", stage, pattern, len(files), err)
+		}
+		for _, path := range files {
+			b, err := os.ReadFile(path)
+			if err != nil || len(b) == 0 {
+				return fmt.Errorf("%s empty %s: %v", stage, path, err)
+			}
+			if err := os.WriteFile(filepath.Join(out, filepath.Base(path)), b, 0600); err != nil {
+				return err
+			}
+		}
+	}
+	fmt.Printf("snapshot=%s history=2 visibility=2\n", stage)
+	return nil
 }

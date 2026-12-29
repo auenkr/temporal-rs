@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,6 +14,9 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	enum "go.temporal.io/server/api/enums/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func run() error {
@@ -105,11 +109,19 @@ func run() error {
 		}
 		cmd.Env = append(cmd.Env, "CANARY_ARCHIVE_CURSOR=true")
 	}
-	if os.Getenv("CANARY_PREARCHIVE") == "true" {
-		if os.Getenv("CANARY_ARCHIVE_SWAP") == "true" {
-			return fmt.Errorf("pre-publication swap requires fixed Frontend")
+	pre, post := os.Getenv("CANARY_PREARCHIVE") == "true", os.Getenv("CANARY_POSTARCHIVE") == "true"
+	if pre || post {
+		if pre && post {
+			return fmt.Errorf("choose one History replacement boundary")
 		}
-		cmd.Env = append(cmd.Env, "CANARY_PREARCHIVE=true")
+		if os.Getenv("CANARY_ARCHIVE_SWAP") == "true" {
+			return fmt.Errorf("History swap requires fixed Frontend")
+		}
+		if post {
+			cmd.Env = append(cmd.Env, "CANARY_POSTARCHIVE=true")
+		} else {
+			cmd.Env = append(cmd.Env, "CANARY_PREARCHIVE=true")
+		}
 		if err := replace(ctx, cmd, c, impl, dir, arm, ns, check); err != nil {
 			return err
 		}
@@ -150,7 +162,7 @@ func replace(ctx context.Context, cmd *exec.Cmd, c *cluster.Cluster, impl map[st
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	if os.Getenv("CANARY_PREARCHIVE") == "true" {
+	if os.Getenv("CANARY_PREARCHIVE") == "true" || os.Getenv("CANARY_POSTARCHIVE") == "true" {
 		if err := replaceWriter(ctx, c, impl, dir, arm, ns, check); err != nil {
 			return err
 		}
@@ -209,6 +221,24 @@ func replaceWriter(ctx context.Context, c *cluster.Cluster, impl map[string]stri
 	if err := check("completed-peers"); err != nil {
 		return err
 	}
+	phase := "prearchive"
+	if os.Getenv("CANARY_POSTARCHIVE") == "true" {
+		phase = "postarchive"
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			rows, err := retentionRows(ctx, arm)
+			if err != nil {
+				return err
+			}
+			if len(rows) == 2 {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("expected two committed retention timers: %v", rows)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
 	pid, err := c.CrashCanaryService("history")
 	if err != nil {
 		return err
@@ -223,6 +253,16 @@ JOIN history_scheduled_tasks t ON t.shard_id=e.shard_id AND t.category_id=5
 AND position(convert_to(encode(e.run_id,'hex')::uuid::text,'UTF8') in t.data)>0
 AND position(convert_to(e.workflow_id,'UTF8') in t.data)>0
 WHERE e.workflow_id IN ('archive-target','archive-control') ORDER BY 1`
+		if phase == "postarchive" && !visibility {
+			rows, err := retentionRows(ctx, arm)
+			if err != nil || len(rows) != 2 {
+				return fmt.Errorf("stopped retention rows %v: %v", rows, err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "pending.txt"), []byte(strings.Join(rows, "\n")+"\n"), 0600); err != nil {
+				return err
+			}
+			continue
+		}
 		if visibility {
 			db, name = "canary_visibility_"+arm, "closed"
 			query = `SELECT workflow_id,rtrim(run_id::text)::uuid FROM executions_visibility
@@ -264,6 +304,36 @@ AND close_time > (now() AT TIME ZONE 'UTC') - interval '60 seconds' ORDER BY 1`
 	if err := check("replacement"); err != nil {
 		return err
 	}
-	fmt.Printf("%s prearchive history=%d->%d pending=2 closed=2\n", arm, pid, c.PIDs()["history"])
+	fmt.Printf("%s %s history=%d->%d pending=2 closed=2\n", arm, phase, pid, c.PIDs()["history"])
 	return os.WriteFile(filepath.Join(dir, "resume"), []byte(ns), 0600)
+}
+
+func retentionRows(ctx context.Context, arm string) ([]string, error) {
+	const query = `SELECT e.workflow_id,encode(e.run_id,'hex')::uuid,encode(t.data,'hex')
+FROM executions e JOIN current_executions c USING (shard_id, namespace_id, workflow_id, run_id)
+JOIN timer_tasks t ON t.shard_id=e.shard_id
+AND position(convert_to(encode(e.run_id,'hex')::uuid::text,'UTF8') in t.data)>0
+WHERE e.workflow_id IN ('archive-target','archive-control')
+AND t.visibility_timestamp > now() AT TIME ZONE 'UTC' ORDER BY 1`
+	sql := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", "canary_"+arm, "-c", query)
+	b, err := sql.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("retention query %s: %w", b, err)
+	}
+	var rows []string
+	for _, line := range strings.Fields(string(b)) {
+		fields := strings.Split(line, "|")
+		if len(fields) != 3 {
+			return nil, fmt.Errorf("unexpected timer row")
+		}
+		raw, err := hex.DecodeString(fields[2])
+		var task persistence.TimerTaskInfo
+		if err != nil || proto.Unmarshal(raw, &task) != nil || task.WorkflowId != fields[0] || task.RunId != fields[1] {
+			return nil, fmt.Errorf("timer identity mismatch for %s", fields[0])
+		}
+		if task.TaskType == enum.TASK_TYPE_DELETE_HISTORY_EVENT {
+			rows = append(rows, fields[0]+"|"+fields[1])
+		}
+	}
+	return rows, nil
 }

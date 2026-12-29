@@ -1,6 +1,7 @@
 """Compare isolated SDK filestore producers after live deletion."""
 import base64
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,8 @@ require = sdk['require']
 swap = os.getenv('CANARY_ARCHIVE_SWAP') == 'true'
 cursor = os.getenv('CANARY_ARCHIVE_CURSOR') == 'true'
 transfer = os.getenv('CANARY_ARCHIVE_HISTORY') == 'true'
-writer = os.getenv('CANARY_PREARCHIVE') == 'true'
+post = os.getenv('CANARY_POSTARCHIVE') == 'true'
+writer = post or os.getenv('CANARY_PREARCHIVE') == 'true'
 require(not writer or not swap, 'fixed Frontend required')
 require(not transfer or swap, 'event transfer requires replacement')
 require(not cursor or swap, 'cursor requires replacement')
@@ -123,6 +125,15 @@ def verify(data, arm):
         require(data['pending'] == data['closed'] == expected, 'pending runs')
         require(data['markers'] == [ns]*4, 'release order')
         require(config['workflowExecutionRetentionTtl'] == '60s', 'retention')
+    if post:
+        files = data['published']
+        require(len(files) == 4 and all(sum(k.endswith(ext) for k in files) == 2
+                for ext in ('.history', '.visibility')), 'publication')
+        require(files == data['outage'] == data['retained'], 'archive contents')
+        census = data['census.json']
+        require(not census.get('nextPageToken') and len(census['executions']) == 2 and
+                sorted(census['executions'], key=lambda r: r['execution']['workflowId']) ==
+                [data[n+'-visibility.json']['executions'][0] for n in sorted(names)], 'archive census')
     if swap:
         after = data['after.json']
         replacement = after['frontend']
@@ -164,6 +175,10 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
             for key in ('pending', 'closed'):
                 data[key] = (root / arm / (key+'.txt')).read_text().splitlines()
             data['markers'] = [(root / arm / key).read_text() for key in ('ready', 'reaped', 'released', 'resume')]
+        if post:
+            for key in ('published', 'outage', 'retained'):
+                data[key] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                             for p in (root / arm / key).iterdir()}
         ns, runs = verify(data, arm)
         require(ns not in namespaces and runs.isdisjoint(seen), 'shared evidence')
         namespaces.add(ns)
@@ -177,6 +192,8 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
             controls.extend(['saved event token', 'event scope', 'event input', 'archived page', 'event sequence join'])
         if writer:
             controls.extend(['writer identity', 'pending runs', 'release order'])
+        if post:
+            controls.extend(['publication', 'archive contents', 'archive census'])
         for reason in controls:
             bad = copy.deepcopy(data)
             if reason == 'archive mismatch':
@@ -223,6 +240,12 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
                 bad['pending'].pop()
             elif reason == 'release order':
                 bad['markers'].pop()
+            elif reason == 'publication':
+                bad['published'].popitem()
+            elif reason == 'archive contents':
+                bad['retained'][next(iter(bad['retained']))] = 'changed'
+            elif reason == 'archive census':
+                bad['census.json']['executions'][1] = bad['census.json']['executions'][0]
             else:
                 bad['after.json']['history']['pid'] = 0
             try:
@@ -235,6 +258,8 @@ for arm in ('gggg', 'rggg', 'grgg', 'rrgg'):
             print(arm, 'archive cursor matched reference=1+1+0 replacement=1+0 unique=2')
         if transfer:
             print(arm, 'archive event tokens matched=2 joined=2 terminal=2')
+        if post:
+            print(arm, 'postarchive timers=2 files_unchanged=4 unique_records=2')
         print(arm, f'archival.history=2 archival.visibility=2 completed=2 primary=0 controls={len(controls)} readers={1+int(swap)}')
     except (KeyError, ValueError, TypeError, OSError) as err:
         print(arm, 'archive evidence failed', err)
