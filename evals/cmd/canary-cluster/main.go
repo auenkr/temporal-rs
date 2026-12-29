@@ -394,7 +394,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	var change string
 	for _, entry := range env {
 		switch entry {
-		case "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, signalHistory, localHistory, childHistory, policyHistory:
+		case "CANARY_WINDOW=true", "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, signalHistory, localHistory, childHistory, policyHistory:
 			mode = entry
 		case timerExpiry:
 			expiry = true

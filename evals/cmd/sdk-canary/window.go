@@ -1,0 +1,137 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+)
+
+const (
+	windowWidth = 25
+	windowTotal = 250
+)
+
+// Hold the initial callbacks until all 25 have entered. Pace completions
+// so a single workflow builds enough history to require pagination.
+type windowGate struct {
+	mu     sync.Mutex
+	seen   [windowTotal]bool
+	count  int
+	ready  chan struct{}
+	permit <-chan time.Time
+}
+
+func (g *windowGate) WindowEcho(ctx context.Context, index int) (int, error) {
+	info := activity.GetInfo(ctx)
+	g.mu.Lock()
+	if index < 0 || index >= windowTotal || g.seen[index] || info.Attempt != 1 ||
+		info.ActivityID != fmt.Sprintf("echo-%03d", index) {
+		g.mu.Unlock()
+		return 0, fmt.Errorf("invalid or repeated activity %d", index)
+	}
+	g.seen[index] = true
+	g.count++
+	if g.count == windowWidth {
+		close(g.ready)
+	}
+	g.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-g.ready:
+	}
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-g.permit:
+		return index + 1, nil
+	}
+}
+
+func ActivityWindow(ctx workflow.Context) ([]int, error) {
+	selector := workflow.NewSelector(ctx)
+	results := make([]int, windowTotal)
+	var failure error
+	schedule := func(index int) {
+		opts := workflow.ActivityOptions{
+			ActivityID:          fmt.Sprintf("echo-%03d", index),
+			StartToCloseTimeout: time.Minute,
+			RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
+		}
+		f := workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, opts), "WindowEcho", index)
+		selector.AddFuture(f, func(done workflow.Future) {
+			if err := done.Get(ctx, &results[index]); err != nil {
+				failure = err
+			} else if results[index] != index+1 {
+				failure = fmt.Errorf("wrong result at %d", index)
+			}
+		})
+	}
+	for i := 0; i < windowWidth; i++ {
+		schedule(i)
+	}
+	for completed := 0; completed < windowTotal; completed++ {
+		selector.Select(ctx)
+		if failure != nil {
+			return nil, failure
+		}
+		if next := completed + windowWidth; next < windowTotal {
+			schedule(next)
+		}
+	}
+	return results, nil
+}
+
+func windowCanary(ctx context.Context, c client.Client, dir string) error {
+	const id = "activity-window"
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	gate := &windowGate{ready: make(chan struct{}), permit: ticker.C}
+	w := worker.New(c, "sdk-canary", worker.Options{DisableEagerActivities: true})
+	w.RegisterActivity(gate)
+	w.RegisterWorkflow(ActivityWindow)
+	if err := w.Start(); err != nil {
+		return err
+	}
+	defer w.Stop()
+	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: id, TaskQueue: "sdk-canary", WorkflowExecutionTimeout: 3 * time.Minute,
+	}, ActivityWindow)
+	if err != nil {
+		return err
+	}
+	var results []int
+	err = r.Get(ctx, &results)
+	h, e := collect(ctx, c, dir, id, r.GetRunID())
+	if e != nil {
+		return e
+	}
+	if err != nil || len(results) != windowTotal {
+		return fmt.Errorf("window results=%d: %v", len(results), err)
+	}
+	for i, value := range results {
+		if value != i+1 {
+			return fmt.Errorf("mismatched callback %d", i)
+		}
+	}
+	if err := historyPages(ctx, c, dir, id, r.GetRunID()); err != nil {
+		return err
+	}
+	replay := worker.NewWorkflowReplayer()
+	replay.RegisterWorkflow(ActivityWindow)
+	if err := replay.ReplayWorkflowHistory(nil, h); err != nil {
+		return err
+	}
+	fmt.Printf("window run=%s width=25 results=250 events=%d replay passed\n", r.GetRunID(), len(h.Events))
+	if err := write(dir, "window.json", map[string]string{"run": r.GetRunID()}); err != nil {
+		return err
+	}
+	return write(dir, "outcomes.json", results)
+}

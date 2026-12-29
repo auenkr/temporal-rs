@@ -1,0 +1,109 @@
+"""Reconcile the public SDK iterator, two cursor traversals and the closed SQL receipt."""
+import base64
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+import uuid
+
+sdk = runpy.run_path(str(Path(__file__).with_name("check-sdk-canary.py")))
+require = sdk["require"]
+
+
+def value(payloads):
+    payload, = payloads["payloads"]
+    return json.loads(base64.b64decode(payload["data"], validate=True))
+
+
+def window(events):
+    require(len(events) > 1000 and events[0]["workflowExecutionStartedEventAttributes"]
+            ["workflowType"]["name"] == "ActivityWindow", "history")
+    pending = {}
+    scheduled = completed = 0
+    for n, e in enumerate(events, 1):
+        require(int(e["eventId"]) == n, "sequence")
+        kind = e["eventType"].removeprefix("EVENT_TYPE_")
+        if kind == "ACTIVITY_TASK_SCHEDULED":
+            a = e["activityTaskScheduledEventAttributes"]
+            require(a["activityId"] == f"echo-{scheduled:03d}" and a["activityType"]["name"] == "WindowEcho"
+                    and value(a["input"]) == scheduled and a["retryPolicy"]["maximumAttempts"] == 1, "schedule")
+            pending[n] = (scheduled, None)
+            scheduled += 1
+            require(len(pending) <= 25 and scheduled <= 250, "width")
+        elif kind == "ACTIVITY_TASK_STARTED":
+            a = e["activityTaskStartedEventAttributes"]
+            key = int(a["scheduledEventId"])
+            require(key in pending and pending[key][1] is None and a["attempt"] == 1, "attempt")
+            pending[key] = (pending[key][0], n)
+        elif kind == "ACTIVITY_TASK_COMPLETED":
+            a = e["activityTaskCompletedEventAttributes"]
+            key = int(a["scheduledEventId"])
+            require(key in pending and pending[key][1] == int(a["startedEventId"]), "completion link")
+            index, _ = pending.pop(key)
+            require(scheduled >= 25 and value(a["result"]) == index+1, "activity result")
+            completed += 1
+        else:
+            require((n == 1 and kind == "WORKFLOW_EXECUTION_STARTED") or
+                    (n == len(events) and kind == "WORKFLOW_EXECUTION_COMPLETED") or
+                    kind in {"WORKFLOW_TASK_SCHEDULED", "WORKFLOW_TASK_STARTED", "WORKFLOW_TASK_COMPLETED"},
+                    "unexpected event")
+    require(scheduled == completed == 250 and not pending, "drain")
+    require(value(events[-1]["workflowExecutionCompletedEventAttributes"]["result"]) == list(range(1, 251)), "result")
+
+
+def traversal(pages, size, events, ns, run):
+    token = ""
+    seen = set()
+    merged = []
+    require(len(pages) > 1, "single page")
+    for i, (request, response) in enumerate(pages):
+        require(request["namespace"] == ns and request["maximumPageSize"] == size and
+                request["execution"] == {"workflowId": "activity-window", "runId": run} and
+                request.get("nextPageToken", "") == token, "cursor")
+        token = response.get("nextPageToken", "")
+        require(token not in seen and bool(token) == (i+1 < len(pages)), "token chain")
+        seen.add(token)
+        merged.extend(response.get("history", {}).get("events", []))
+    require(merged == events, "page history")
+
+
+def reject(fn, reason, obj, key, wrong):
+    old = obj[key]
+    obj[key] = wrong
+    try:
+        fn()
+    except ValueError as exc:
+        require(str(exc) == reason, "wrong control")
+    else:
+        raise ValueError("accepted " + reason)
+    finally:
+        obj[key] = old
+
+
+root = Path(sys.argv[1])
+runs = set()
+for arm, impl in (("gggg", "go"), ("rrrr", "rust")):
+    def read(name):
+        return json.loads((root / arm / (name+".json")).read_text())
+
+    peers = read("before")
+    ns = peers["frontend"]["namespace"]
+    require(peers == read("after") and set(peers) == set(sdk["ROLES"]) and
+            len({p["pid"] for p in peers.values()}) == 4 and
+            all(p["impl"] == impl and p["namespace"] == ns and p["path"] == os.environ[impl.upper()+"_SERVER"]
+                for p in peers.values()), "peers")
+    run = read("window")["run"]
+    require(uuid.UUID(run).int and run not in runs and read("outcomes") == list(range(1, 251)), "run")
+    runs.add(run)
+    events = read(run)["events"]
+    window(events)
+    first = next(e["activityTaskCompletedEventAttributes"] for e in events if "activityTaskCompletedEventAttributes" in e)
+    reject(lambda: window(events), "completion link", first, "startedEventId", "0")
+    require(f"{arm} SQL run={run} events={len(events)} current=1 visibility=1 stale=rejected" in
+            (root / arm / "sql.txt").read_text().splitlines(), "SQL")
+    for size in (31, 127):
+        pages = read(f"history-pages/{size}")
+        traversal(pages, size, events, ns, run)
+        reject(lambda: traversal(pages, size, events, ns, run), "cursor", pages[1][0], "nextPageToken", "")
+        print(arm, run, "events", len(events), "page size", size, "pages", len(pages), "results=250 width=25")
