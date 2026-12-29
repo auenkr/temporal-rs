@@ -229,9 +229,10 @@ func schedulerRetry(ctx context.Context, env *Env, from, to string, limit bool) 
 
 // retryWarm lets History start one workflow. Without a connection from before, a call of Go to a stopped
 // Frontend waits for an address and does not fail, so that no attempt is counted.
+// Rust creates no schedule with a shorter interval.
 func retryWarm(ctx context.Context, env *Env, ns string) error {
 	id := "warm-" + uuid.NewString()
-	if err := retrySchedule(ctx, env, id, time.Second, 1); err != nil {
+	if err := retrySchedule(ctx, env, id, 5*time.Second, 1); err != nil {
 		return err
 	}
 	return eventually(ctx, 15*time.Second, func() error {
