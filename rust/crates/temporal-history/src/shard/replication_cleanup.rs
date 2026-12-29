@@ -87,7 +87,10 @@ impl ShardImpl {
         };
 
         // Reader updates may still be throttled. Never remove a task needed after restart.
-        let load = self.services.shard_manager.get_or_create_shard(self.id, None);
+        let load = self
+            .services
+            .shard_manager
+            .get_or_create_shard(self.id, None);
         let durable = self.shard_io(load).await?;
         if durable.range_id != range || durable.owner != self.owner {
             return Ok(completed);
@@ -142,7 +145,10 @@ mod tests {
         let limit = |info: &pb::ShardInfo| boundary("local", &clusters, 2, info, 100);
         assert_eq!(limit(&info), None);
         let set = |info: &mut pb::ShardInfo, cluster, shard, id| {
-            let queue = info.queue_states.entry(Category::REPLICATION.id).or_default();
+            let queue = info
+                .queue_states
+                .entry(Category::REPLICATION.id)
+                .or_default();
             let reader = replication_reader_id(cluster, shard);
             queue.reader_states.entry(reader).or_default().scopes = vec![pb::QueueSliceScope {
                 range: Some(pb::QueueSliceRange {

@@ -43,6 +43,7 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 		replay = relay.buffered
 		replay.mu.Lock()
 		replay.run = run.RunId
+		replay.lag = os.Getenv("BUFFERED_CLEANUP") == "true" && os.Getenv("BUFFERED_SENDER_KILL") == "true"
 		replay.mu.Unlock()
 	}
 	id := uuid.MustParse(run.RunId)
