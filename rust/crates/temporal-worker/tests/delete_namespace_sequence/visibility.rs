@@ -59,7 +59,7 @@ async fn registered_visibility() {
             .unwrap()
             .register(&mut registry);
         registry.workflow("ValidatedSequence", move |ctx, _| {
-            let args = args.iter().map(|s| value::json(s)).collect::<Vec<_>>();
+            let args = args.iter().map(value::json).collect::<Vec<_>>();
             async move {
                 let options = LocalActivityOptions {
                     start_to_close: Duration::from_secs(30),
