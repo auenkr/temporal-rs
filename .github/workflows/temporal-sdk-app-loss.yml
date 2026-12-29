@@ -1,8 +1,5 @@
 name: SDK application worker crash recovery
 on:
-  push:
-    branches: [wip/dec29-acb703-sdk-worker-loss]
-    paths: [.github/workflows/temporal-sdk-app-loss.yml]
   workflow_dispatch:
 permissions:
   contents: read
