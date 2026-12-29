@@ -187,3 +187,50 @@ Each ended with one OK. All subsequent 225 tokens per arm succeeded
 on the first send. The nine-event difference came from 233 versus 236
 completed workflow task triplets. These are observations for this run,
 not fixed retry counts. Integrate the net change from `caf31a3a8`.
+
+## Lost successful completion response after commit
+
+[Earlier eager evidence](history-eager-completion-loss.md) uses a raw
+client and explicit replays. The manual `lose_reply` option here exercises
+a non-eager public SDK activity and lets the SDK decide when to retry.
+It implies crash and excludes `submit_offline`. This models response
+loss at the SDK interceptor boundary. No server or network fault hook
+changes the actual completion.
+
+Only echo-000 may return after the first 25 callbacks enter. The
+interceptor waits for real success from RespondActivityTaskCompleted,
+records the token fingerprint and withholds that success. The workflow
+receives the activity result and schedules echo-025, which fills the
+vacated slot. The client holds indices 1 through 25. The first SQL check
+must show the completed activity linked to schedule 5 and start 30,
+completion 31, refill schedule 35 and next ID 36 with 25 pending starts.
+
+The launcher kills History and reads SQL while it is down and again
+after the replacement joins. Only then does the interceptor deliver
+synthetic Unavailable instead of the prior OK. The fixture issues no
+manual retry. It requires one additional outbound payload for the same
+token and NotFound on that automatic retry. A fourth SQL snapshot must
+match the first three before any held callback can return. The checker
+also requires the same SDK prefix and no extra completion or application
+attempt. A negative control substitutes a successful retry response.
+
+[Actions 52539114751](https://github.com/auenkr/temporal-rs/actions/runs/52539114751/job/162551983937)
+passed at `c5a4421f2` with [artifact 18151758337](https://github.com/auenkr/temporal-rs/actions/runs/52539114751/artifacts/18151758337).
+In each arm the SDK retried exactly once, received NotFound, and
+continued without a second callback or durable result. All four SQL
+snapshots preserved next ID 36 and the 25 remaining starts. Each run
+had 250 callbacks, 250 durable completions, zero remaining pending
+activities, two matching page traversals and successful SDK replay.
+
+| History | Run | Old → new PID | Events | Pages at 31 / 127 |
+|---|---|---|---:|---|
+| Go → Rust | `01a2c22d-3dc5-77cc-82f6-c631b74708b3` | 24340 → 24518 | 1469 | 24 / 6 |
+| Rust → Go | `b42f1c2c-51ec-4f23-9cda-c57ac13e7039` | 25004 → 25183 | 1502 | 25 / 6 |
+
+[Retained verification 52540704428](https://github.com/auenkr/temporal-rs/actions/runs/52540704428/job/162557461038)
+checked the five artifact digests and producer revisions, reran the
+window checker on all ten arms and matched the ordered loss outcomes
+to the crash baseline. The difference of 33 events is 11 workflow task
+triplets, with 239 and 250 completed tasks. The earlier manual eager
+comparison remains independent. Integrate the net change from
+`e47be710a` and exclude the temporary verification workflows.
