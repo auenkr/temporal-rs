@@ -25,7 +25,7 @@ def check(events):
     if fallback:
         expected = types[:13] + ["WORKFLOW_TASK_SCHEDULED", "WORKFLOW_TASK_TIMED_OUT"] + types[13:]
     require([(int(e["eventId"]), e["eventType"]) for e in events] ==
-            [(i, "EVENT_TYPE_" + t) for i, t in enumerate(types, 1)], "sequence")
+            [(i, "EVENT_TYPE_" + t) for i, t in enumerate(expected, 1)], "sequence")
     if fallback:
         sticky = events[13]["workflowTaskScheduledEventAttributes"]
         timeout = events[14]["workflowTaskTimedOutEventAttributes"]

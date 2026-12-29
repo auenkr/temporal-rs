@@ -67,8 +67,20 @@ The launcher saves three Unix nanosecond timestamps in `live/outage.json`
 before invoking StartStoppedHistory. The checker requires
 `stopped < short deadline < sample <= checked < long deadline`.
 It rejects three invalid boundaries per arm. The SDK requires event 13
-to be a fire after the stopped SQL check and replays all 18 events.
+to be a fire after the stopped SQL check and replays the full history.
 The history checker binds that single fire to event 12 and cancellation
 to event 11. The closed SQL reader checks the original branch and zero
 remaining timer rows. This exercises a single graceful outage on one
 runner clock. It does not measure a recovery latency guarantee.
+
+[First outage run](https://github.com/auenkr/temporal-rs/actions/runs/52524892041/job/162503353428)
+failed the fixture's 18-event assumption. [Retained inspection](https://github.com/auenkr/temporal-rs/actions/runs/52526607938)
+showed one fire at event 13 on both stacks. Both scheduled a sticky task
+at 14, observed ScheduleToStart timeout at 15 and completed a normal
+queue task at 16–18. The long timer was canceled at 19 and the workflow
+closed at 20. The SDK returned the expected result but the early count
+check prevented replay and closed SQL verification.
+
+The offline checker accepts the direct 18-event path or that exact
+20-event fallback, including task queue kinds, timeout type and event
+references. The default and static cases still require 18 events.
