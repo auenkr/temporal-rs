@@ -19,7 +19,7 @@ use prost_reflect::{
 };
 use serde_json::{Value as Json, json};
 use std::{sync::Arc, time::Duration};
-use temporal_common::headers;
+use temporal_common::{go::strconv, headers};
 use temporal_dynamicconfig::keys;
 use temporal_membership::ServiceName;
 use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
@@ -259,10 +259,14 @@ fn parameter(
     }
     let parse = |raw: &str| -> Result<Json, Status> {
         Ok(match field.kind() {
-            Kind::Bool => Json::Bool(
-                raw.parse()
-                    .map_err(|_| Status::invalid_argument("invalid boolean"))?,
-            ),
+            Kind::Bool => Json::Bool(strconv::parse_bool(raw).ok_or_else(|| {
+                let kind = if field.is_list() { "list" } else { "field" };
+                Status::invalid_argument(format!(
+                    "parsing {kind} {:?}: strconv.ParseBool: parsing {}: invalid syntax",
+                    field.name(),
+                    strconv::quote(raw)
+                ))
+            })?),
             Kind::Enum(_) => raw
                 .parse::<i32>()
                 .map_or_else(|_| Json::String(raw.into()), Json::from),

@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -20,6 +22,7 @@ type gatewayObservation struct {
 	Code    int
 	Message string
 	Name    string
+	Queue   bool
 }
 
 func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string) error {
@@ -64,14 +67,15 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 		}
 		defer response.Body.Close()
 		var body struct {
-			Code          int
-			Message       string
-			NamespaceInfo struct{ Name string }
+			Code            int
+			Message         string
+			NamespaceInfo   struct{ Name string }
+			TaskQueueStatus *json.RawMessage
 		}
 		if err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&body); err != nil {
 			return fmt.Errorf("%s %s: %w", label, response.Status, err)
 		}
-		observed[label] = gatewayObservation{response.StatusCode, response.Header.Get("Content-Type"), body.Code, body.Message, body.NamespaceInfo.Name}
+		observed[label] = gatewayObservation{response.StatusCode, response.Header.Get("Content-Type"), body.Code, body.Message, body.NamespaceInfo.Name, body.TaskQueueStatus != nil}
 		fmt.Printf("gateway %s %s %+v\n", impl, label, observed[label])
 		return nil
 	}
@@ -88,6 +92,41 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 		if err := probe(test.label, test.method, test.path, test.host, ""); err != nil {
 			return err
 		}
+	}
+	// Legacy DescribeTaskQueue exposes the parsed value through status presence.
+	for i, raw := range []string{"1", "t", "T", "true", "TRUE", "True", "0", "f", "F", "false", "FALSE", "False"} {
+		path := namespace + "/task-queues/gateway-bool?includeTaskQueueStatus="
+		if i%2 == 1 {
+			path = "/namespaces/temporal-system/task-queues/gateway-bool?include_task_queue_status="
+		}
+		label := "bool-" + raw
+		if err := probe(label, "GET", path+raw, "", ""); err != nil {
+			return err
+		}
+		want, err := strconv.ParseBool(raw)
+		if got := observed[label]; err != nil || got.Status != 200 || got.Queue != want {
+			return fmt.Errorf("%s: expected queue status presence %t, got %+v", label, want, got)
+		}
+	}
+	for i, raw := range []string{"yes", "TrUe", "", " true", "0\n", "\"false\""} {
+		label := fmt.Sprintf("invalid-bool-%d", i)
+		if err := probe(label, "GET", namespace+"?weakConsistency="+url.QueryEscape(raw), "", ""); err != nil {
+			return err
+		}
+		_, err := strconv.ParseBool(raw)
+		want := fmt.Sprintf("parsing field %q: %v", "weak_consistency", err)
+		if got := observed[label]; err == nil || got.Status != 400 || got.Code != 3 || got.Message != want {
+			return fmt.Errorf("%s: expected InvalidArgument %q, got %+v", label, want, got)
+		}
+	}
+	if err := probe("nested-bool", "GET", "/api/v1/namespaces?namespaceFilter.includeDeleted=1", "", ""); err != nil {
+		return err
+	}
+	if err := probe("duplicate-bool", "GET", namespace+"?weakConsistency=true&weakConsistency=false", "", ""); err != nil {
+		return err
+	}
+	if observed["nested-bool"].Status != 200 || observed["duplicate-bool"].Status != 400 || observed["duplicate-bool"].Code != 3 {
+		return fmt.Errorf("unexpected nested or duplicate boolean response")
 	}
 	if err := start("frontend-gateway", true); err != nil {
 		return err
