@@ -21,13 +21,14 @@ func appLoss() bool { return os.Getenv("CANARY_APP_LOSS") == "true" }
 
 func appIdentity(pid int) string { return fmt.Sprintf("sdk-app-%d", pid) }
 
-// Only the child polls. Disable sticky routing so the fresh process can
-// replay the workflow without waiting for a dead sticky queue to expire.
+// Only the child polls. Keep the original disabled control available.
 func runApp(c client.Client) error {
-	worker.SetStickyWorkflowCacheSize(0)
-	w := worker.New(c, "sdk-canary", worker.Options{
-		Identity: appIdentity(os.Getpid()), DisableEagerActivities: true,
-	})
+	options := worker.Options{Identity: appIdentity(os.Getpid())}
+	if !appDefaults() {
+		worker.SetStickyWorkflowCacheSize(0)
+		options.DisableEagerActivities = true
+	}
+	w := worker.New(c, "sdk-canary", options)
 	w.RegisterWorkflow(Root)
 	w.RegisterWorkflow(Child)
 	w.RegisterActivity(Retry)
@@ -50,6 +51,9 @@ func lostWorkerActivity(ctx context.Context, info activity.Info, value string) (
 		return "", fmt.Errorf("wrong application pickup for %s attempt %d", value, info.Attempt)
 	}
 	p := pickup{info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.ActivityID, appIdentity(os.Getpid()), info.Attempt, os.Getpid()}
+	if appDefaults() {
+		dispatchRecord(map[string]any{"kind": "callback", "token": fingerprint(info.TaskToken), "pickup": p})
+	}
 	dir := filepath.Join(os.Args[2], "application")
 	name := fmt.Sprintf("%s-%d.json", value, info.Attempt)
 	if err := write(dir, name, p); err != nil {
