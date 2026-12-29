@@ -21,6 +21,7 @@ import (
 // One loopback receiver per replacement. No workflow worker polls these endpoints.
 type historyNexusLoopback struct {
 	id, callback string
+	control      string
 	server       *httptest.Server
 	tokens       chan string
 	canceled     chan struct{}
@@ -34,12 +35,19 @@ func newExternalNexus(ctx context.Context, env *Env) (*historyNexusLoopback, err
 	if err != nil {
 		return nil, err
 	}
+	return startNexusLoopback(ctx, env, "http://127.0.0.1:7243/callback/"+env.Namespace+"/"+desc.GetNamespaceInfo().GetId(), true)
+}
+
+func startNexusLoopback(ctx context.Context, env *Env, callback string, cancelHeader bool) (*historyNexusLoopback, error) {
 	f := &historyNexusLoopback{
-		id: uuid.NewString(), callback: "http://127.0.0.1:7243/callback/" + env.Namespace + "/" + desc.GetNamespaceInfo().GetId(),
+		id: uuid.NewString(), callback: callback,
 		tokens: make(chan string, 1), canceled: make(chan struct{}, 1), hits: make(map[string]int),
 	}
+	if cancelHeader {
+		f.control = f.id
+	}
 	f.server = httptest.NewServer(http.HandlerFunc(f.handle))
-	_, err = env.Client.OperatorService().CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
+	_, err := env.Client.OperatorService().CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
 		Spec: &nexus.EndpointSpec{Name: "standalone-" + f.id, Target: &nexus.EndpointTarget{
 			Variant: &nexus.EndpointTarget_External_{External: &nexus.EndpointTarget_External{Url: f.server.URL + "/fixture"}},
 		}},
@@ -84,7 +92,7 @@ func (f *historyNexusLoopback) handle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch path {
 	case externalPath + "capture":
-		if r.Header.Get("X-Cancel-Control") != f.id || r.Header.Get("Operation-Timeout") == "" {
+		if r.Header.Get("X-Cancel-Control") != f.control || r.Header.Get("Operation-Timeout") == "" {
 			reject("start headers")
 			return
 		}
