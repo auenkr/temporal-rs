@@ -31,6 +31,16 @@ pub struct PageToken {
 
 struct PageTokenVisitor;
 
+// Go's time.Time accepts a comma before fractional seconds and a single-digit hour.
+fn optional_time<'de, M: MapAccess<'de>>(map: &mut M) -> Result<Option<Time>, M::Error> {
+    map.next_value::<Option<String>>()?
+        .map(|text| {
+            crate::query::datetime(&text)
+                .ok_or_else(|| serde::de::Error::custom("invalid visibility cursor timestamp"))
+        })
+        .transpose()
+}
+
 impl<'de> Visitor<'de> for PageTokenVisitor {
     type Value = PageToken;
 
@@ -45,12 +55,12 @@ impl<'de> Visitor<'de> for PageTokenVisitor {
             field.make_ascii_lowercase();
             match field.as_str() {
                 "closetime" => {
-                    if let Some(value) = map.next_value()? {
+                    if let Some(value) = optional_time(&mut map)? {
                         token.close_time = value;
                     }
                 }
                 "starttime" => {
-                    if let Some(value) = map.next_value()? {
+                    if let Some(value) = optional_time(&mut map)? {
                         token.start_time = value;
                     }
                 }
@@ -59,7 +69,7 @@ impl<'de> Visitor<'de> for PageTokenVisitor {
                         token.run_id = value;
                     }
                 }
-                "querytime" => token.query_time = map.next_value()?,
+                "querytime" => token.query_time = optional_time(&mut map)?,
                 _ => map.next_value::<IgnoredAny>().map(|_| ())?,
             }
         }
@@ -158,6 +168,20 @@ fn serialize_option<S: serde::Serializer>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_times_follow_go_rfc3339_parsing() {
+        let data = br#"{"StartTime":"2025-03-01T9:00:00,123456789Z"}"#;
+        let token = PageToken::parse(data).unwrap().unwrap();
+        assert_eq!(
+            time::to_rfc3339_nano(token.start_time),
+            "2025-03-01T09:00:00.123456789Z"
+        );
+        for invalid in ["2025-03-01 09:00:00Z", "2025-03-01T09:00:60Z"] {
+            let data = format!(r#"{{"QueryTime":"{invalid}"}}"#);
+            assert!(PageToken::parse(data.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn reads_and_writes_tokens_of_go() {

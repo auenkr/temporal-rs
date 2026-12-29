@@ -85,12 +85,16 @@ func (s *rustVisibilitySuite) compareCursorPages(t *testing.T, namespaceID names
 		seen[runID] = true
 		require.NotEmpty(t, want.NextPageToken)
 		token := string(want.NextPageToken)
+		// Only timestamp fractions contain dots in these UUID-keyed fixtures.
+		// Exercise both open and closed rows, including equal start times.
+		token = strings.ReplaceAll(token, ".", ",")
 		switch page {
 		case 0:
 			token = strings.NewReplacer(
 				`"CloseTime"`, `"closeTime"`, `"StartTime"`, `"startTime"`,
 				`"RunID"`, `"runId"`, `"QueryTime"`, `"queryTime"`,
 			).Replace(token)
+			token = strings.TrimSuffix(token, "}") + `,"queryTime":"2025-03-01T9:00:00,123456789Z"}`
 		case 1:
 			token = strings.NewReplacer(
 				`"CloseTime"`, `"cLoſEtImE"`, `"StartTime"`, `"STARTTIME"`,
