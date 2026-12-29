@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,7 +19,7 @@ func checkChildCancel(dir string) error {
 		return err
 	}
 	var ids map[string]string
-	if err := read(dir, "children.json", &ids); err != nil || len(ids) != 5 {
+	if err := read(dir, "children.json", &ids); err != nil {
 		return fmt.Errorf("invalid child ledger %v: %v", ids, err)
 	}
 	l := &ledger{peers["frontend"].Namespace, make(map[string]run)}
@@ -26,8 +27,11 @@ func checkChildCancel(dir string) error {
 	queue := "sdk-cancel"
 	policies := os.Getenv("CANARY_POLICY_HISTORY") == "true"
 	if policies {
-		names = []string{"policy-parent", "policy-default", "policy-terminate", "policy-cancel", "policy-abandon"}
+		names = policyNames()
 		queue = "sdk-policy"
+	}
+	if len(ids) != len(names) {
+		return fmt.Errorf("wrong family size %d", len(ids))
 	}
 	for _, id := range names {
 		rid := ids[id]
@@ -47,11 +51,14 @@ func checkChildCancel(dir string) error {
 		}
 		if id == "policy-parent" {
 			r.Kind = "ClosePolicyParent"
+			if len(names) == 12 {
+				r.Kind = "CloseProcessorParent"
+			}
 		}
 		if id == "policy-default" || id == "policy-terminate" {
 			r.Status = enum.WORKFLOW_EXECUTION_STATUS_TERMINATED
 		}
-		if id == "cancel-parent" || id == "cancel-control" || id == "policy-parent" || id == "policy-abandon" {
+		if id == "cancel-parent" || id == "cancel-control" || id == "policy-parent" || strings.HasPrefix(id, "policy-abandon") {
 			r.Status = enum.WORKFLOW_EXECUTION_STATUS_COMPLETED
 		}
 		l.Runs[rid] = r
@@ -62,7 +69,7 @@ func checkChildCancel(dir string) error {
 	if err != nil {
 		return err
 	}
-	validate := func() error { return validateClosed(l, s, 5, func(run) string { return queue }, true) }
+	validate := func() error { return validateClosed(l, s, len(names), func(run) string { return queue }, true) }
 	if err := validate(); err != nil {
 		return err
 	}
@@ -93,6 +100,13 @@ func checkChildCancel(dir string) error {
 		}
 		s.Current[i].Status = old
 	}
-	fmt.Println("child SQL verified five executions, histories, current and visibility rows, five rejected stale pointers")
+	if policies && len(names) == 12 {
+		if err := verifyProcessor(ctx, ids, l.Namespace, s.Namespace); err != nil {
+			return err
+		}
+		fmt.Println("child SQL verified 12 executions, histories, current and visibility rows, 12 rejected stale pointers")
+	} else {
+		fmt.Println("child SQL verified five executions, histories, current and visibility rows, five rejected stale pointers")
+	}
 	return validate()
 }

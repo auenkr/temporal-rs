@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	enum "go.temporal.io/api/enums/v1"
@@ -14,16 +15,34 @@ import (
 )
 
 func ClosePolicyParent(ctx workflow.Context) (map[string]string, error) {
-	ready := map[string]string{}
-	if err := workflow.SetQueryHandler(ctx, "ready-runs", func() (map[string]string, error) { return ready, nil }); err != nil {
-		return nil, err
-	}
-	for _, opt := range []workflow.ChildWorkflowOptions{
+	return closePolicy(ctx, false)
+}
+
+func CloseProcessorParent(ctx workflow.Context) (map[string]string, error) {
+	return closePolicy(ctx, true)
+}
+
+func policyTargets(above bool) []workflow.ChildWorkflowOptions {
+	opts := []workflow.ChildWorkflowOptions{
 		{WorkflowID: "policy-default"},
 		{WorkflowID: "policy-terminate", ParentClosePolicy: enum.PARENT_CLOSE_POLICY_TERMINATE},
 		{WorkflowID: "policy-cancel", ParentClosePolicy: enum.PARENT_CLOSE_POLICY_REQUEST_CANCEL},
 		{WorkflowID: "policy-abandon", ParentClosePolicy: enum.PARENT_CLOSE_POLICY_ABANDON},
-	} {
+	}
+	if above {
+		for i := 2; i <= 8; i++ {
+			opts = append(opts, workflow.ChildWorkflowOptions{WorkflowID: fmt.Sprintf("policy-abandon-%d", i), ParentClosePolicy: enum.PARENT_CLOSE_POLICY_ABANDON})
+		}
+	}
+	return opts
+}
+
+func closePolicy(ctx workflow.Context, above bool) (map[string]string, error) {
+	ready := map[string]string{}
+	if err := workflow.SetQueryHandler(ctx, "ready-runs", func() (map[string]string, error) { return ready, nil }); err != nil {
+		return nil, err
+	}
+	for _, opt := range policyTargets(above) {
 		child := workflow.ExecuteChildWorkflow(workflow.WithChildOptions(ctx, opt), CancelTarget)
 		var ex workflow.Execution
 		if err := child.GetChildWorkflowExecution().Get(ctx, &ex); err != nil {
@@ -41,21 +60,31 @@ func ClosePolicyParent(ctx workflow.Context) (map[string]string, error) {
 	if resume != workflow.GetInfo(ctx).WorkflowExecution.RunID {
 		return nil, fmt.Errorf("wrong parent run")
 	}
-	// Complete normally with all four children pending. History owns enforcement.
+	// Complete normally with every child pending. History owns dispatch.
 	return ready, nil
 }
 
 func policyCanary(ctx context.Context, c client.Client, ns, dir string) error {
 	const parent = "policy-parent"
-	const survivor = "policy-abandon"
+	above := os.Getenv("CANARY_POLICY_CHILDREN") == "11"
+	parentFn := ClosePolicyParent
+	owner := "history-service"
+	if above {
+		parentFn = CloseProcessorParent
+		owner = "temporal-sys-parent-close-policy-workflow"
+	}
+	names := []string{parent}
+	for _, opt := range policyTargets(above) {
+		names = append(names, opt.WorkflowID)
+	}
 	w := worker.New(c, "sdk-policy", worker.Options{})
-	w.RegisterWorkflow(ClosePolicyParent)
+	w.RegisterWorkflow(parentFn)
 	w.RegisterWorkflow(CancelTarget)
 	if err := w.Start(); err != nil {
 		return err
 	}
 	defer w.Stop()
-	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: parent, TaskQueue: "sdk-policy", WorkflowExecutionTimeout: 120 * time.Second}, ClosePolicyParent)
+	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: parent, TaskQueue: "sdk-policy", WorkflowExecutionTimeout: 120 * time.Second}, parentFn)
 	if err != nil {
 		return err
 	}
@@ -63,15 +92,15 @@ func policyCanary(ctx context.Context, c client.Client, ns, dir string) error {
 		return err
 	}
 	var ids map[string]string
-	if err := r.Get(ctx, &ids); err != nil || len(ids) != 4 {
+	if err := r.Get(ctx, &ids); err != nil || len(ids) != len(names)-1 {
 		return fmt.Errorf("parent result %v: %v", ids, err)
 	}
 	ids[parent] = r.GetRunID()
 	replay := worker.NewWorkflowReplayer()
-	replay.RegisterWorkflow(ClosePolicyParent)
+	replay.RegisterWorkflow(parentFn)
 	replay.RegisterWorkflow(CancelTarget)
 	statuses := map[string]enum.WorkflowExecutionStatus{}
-	for _, id := range []string{parent, "policy-default", "policy-terminate", "policy-cancel", survivor} {
+	for _, id := range names {
 		run := ids[id]
 		if run == "" {
 			return fmt.Errorf("missing run %s", id)
@@ -91,7 +120,9 @@ func policyCanary(ctx context.Context, c client.Client, ns, dir string) error {
 			}
 			status = enum.WORKFLOW_EXECUTION_STATUS_CANCELED
 			terminal = enum.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED
-		case survivor:
+		case parent:
+			// The parent already completed above.
+		default:
 			desc, err := c.DescribeWorkflowExecution(ctx, id, run)
 			if err != nil || desc.GetWorkflowExecutionInfo().GetStatus() != enum.WORKFLOW_EXECUTION_STATUS_RUNNING || desc.GetWorkflowExecutionInfo().GetExecution().GetRunId() != run {
 				return fmt.Errorf("abandoned run did not survive: %v", err)
@@ -118,10 +149,10 @@ func policyCanary(ctx context.Context, c client.Client, ns, dir string) error {
 		counts := map[enum.EventType]int{}
 		for _, e := range h.Events {
 			counts[e.EventType]++
-			if a := e.GetWorkflowExecutionTerminatedEventAttributes(); a != nil && (a.Reason != "by parent close policy" || a.Identity != "history-service") {
+			if a := e.GetWorkflowExecutionTerminatedEventAttributes(); a != nil && (a.Reason != "by parent close policy" || a.Identity != owner) {
 				return fmt.Errorf("wrong termination %v", a)
 			}
-			if a := e.GetWorkflowExecutionCancelRequestedEventAttributes(); a != nil && (a.Identity != "history-service" || a.ExternalWorkflowExecution.GetRunId() != ids[parent] || a.ExternalWorkflowExecution.GetWorkflowId() != parent) {
+			if a := e.GetWorkflowExecutionCancelRequestedEventAttributes(); a != nil && (a.Identity != owner || a.ExternalWorkflowExecution.GetRunId() != ids[parent] || a.ExternalWorkflowExecution.GetWorkflowId() != parent) {
 				return fmt.Errorf("wrong cancellation source %v", a)
 			}
 		}
@@ -151,7 +182,7 @@ func policyCanary(ctx context.Context, c client.Client, ns, dir string) error {
 			}
 			seen[id] = true
 		}
-		if len(seen) != 5 || len(page.NextPageToken) != 0 {
+		if len(seen) != len(names) || len(page.NextPageToken) != 0 {
 			return fmt.Errorf("waiting for policy visibility")
 		}
 		return nil

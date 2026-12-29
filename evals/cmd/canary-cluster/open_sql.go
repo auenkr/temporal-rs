@@ -12,7 +12,13 @@ import (
 // environment independent of the SQL checker.
 func openSQL(ctx context.Context, dir, id, stage string) error {
 	if os.Getenv("CANARY_POLICY_HISTORY") == "true" {
-		for _, name := range []string{"policy-parent", "policy-default", "policy-terminate", "policy-cancel", "policy-abandon"} {
+		names := []string{"policy-parent", "policy-default", "policy-terminate", "policy-cancel", "policy-abandon"}
+		if os.Getenv("CANARY_POLICY_CHILDREN") == "11" {
+			for i := 2; i <= 8; i++ {
+				names = append(names, fmt.Sprintf("policy-abandon-%d", i))
+			}
+		}
+		for _, name := range names {
 			if err := runOpenSQL(ctx, dir, name, stage); err != nil {
 				return err
 			}

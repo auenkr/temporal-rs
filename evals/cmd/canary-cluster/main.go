@@ -263,6 +263,9 @@ func run() error {
 		live = "history"
 	}
 	if mode == policyHistory {
+		if os.Getenv("CANARY_POLICY_CHILDREN") == "11" {
+			cmd.Env = append(cmd.Env, "CANARY_POLICY_CHILDREN=11")
+		}
 		live = "history"
 	}
 	if os.Getenv("CANARY_SEARCH_SWAP") == "true" {
@@ -376,9 +379,15 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	const reset = "CANARY_RESET_SIGNALS=true"
 	const search = "CANARY_SEARCH_ATTRIBUTES=true"
 	var mode string
-	var swap, loss, pages bool
+	var swap, loss, pages, above bool
 	var change string
 	for _, entry := range env {
+		if strings.HasPrefix(entry, "CANARY_POLICY_CHILDREN=") {
+			if entry != "CANARY_POLICY_CHILDREN=11" {
+				return "", fmt.Errorf("unsupported policy count")
+			}
+			above = true
+		}
 		switch entry {
 		case "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, localHistory, childHistory, policyHistory:
 			mode = entry
@@ -392,6 +401,9 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 		if strings.HasPrefix(entry, "CANARY_SEARCH_CHANGE=") {
 			change = strings.TrimPrefix(entry, "CANARY_SEARCH_CHANGE=")
 		}
+	}
+	if above && mode != policyHistory {
+		return "", fmt.Errorf("policy count requires the dedicated policy handoff")
 	}
 	if change != "" && (!pages || (change != "control" && change != "swap") ||
 		(arm != "gggg" && (change != "swap" || arm != "rggg"))) {

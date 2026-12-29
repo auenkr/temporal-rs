@@ -21,7 +21,11 @@ func childCheckpoint(ctx context.Context, c client.Client, ns, dir, rid string) 
 	names := []string{"cancel-control", "cancel-context", "cancel-external", "cancel-activity", parent}
 	if os.Getenv("CANARY_POLICY_HISTORY") == "true" {
 		parent = "policy-parent"
-		names = []string{"policy-default", "policy-terminate", "policy-cancel", "policy-abandon", parent}
+		names = nil
+		for _, opt := range policyTargets(os.Getenv("CANARY_POLICY_CHILDREN") == "11") {
+			names = append(names, opt.WorkflowID)
+		}
+		names = append(names, parent)
 	}
 	var first map[string]string
 	prefix := map[string]*history.History{}
@@ -41,8 +45,8 @@ func childCheckpoint(ctx context.Context, c client.Client, ns, dir, rid string) 
 				return err
 			}
 			var ready map[string]string
-			if err := v.Get(&ready); err != nil || len(ready) != 4 {
-				return fmt.Errorf("waiting for four child signals: %v %v", ready, err)
+			if err := v.Get(&ready); err != nil || len(ready) != len(names)-1 {
+				return fmt.Errorf("waiting for %d child signals: %v %v", len(names)-1, ready, err)
 			}
 			desc, err := c.DescribeWorkflowExecution(ctx, parent, rid)
 			if err != nil {
@@ -52,7 +56,7 @@ func childCheckpoint(ctx context.Context, c client.Client, ns, dir, rid string) 
 			for _, child := range desc.PendingChildren {
 				pending[child.WorkflowId] = child.RunId
 			}
-			if len(desc.PendingChildren) != 4 || !reflect.DeepEqual(pending, ready) {
+			if len(desc.PendingChildren) != len(names)-1 || !reflect.DeepEqual(pending, ready) {
 				return fmt.Errorf("pending children %v ready %v", pending, ready)
 			}
 			ready[parent] = rid
@@ -67,7 +71,7 @@ func childCheckpoint(ctx context.Context, c client.Client, ns, dir, rid string) 
 				}
 				listed[v.Execution.WorkflowId] = v.Execution.RunId
 			}
-			if len(page.Executions) != 5 || len(page.NextPageToken) != 0 || !reflect.DeepEqual(listed, ready) {
+			if len(page.Executions) != len(names) || len(page.NextPageToken) != 0 || !reflect.DeepEqual(listed, ready) {
 				return fmt.Errorf("waiting for open family %v", listed)
 			}
 			runs = ready
