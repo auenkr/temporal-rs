@@ -33,6 +33,7 @@ branches or validation triggers. No production service files changed.
 | Temporal SDK open cursor with Rust History | none | Compare pinned Go with Frontend replacement and a fixed Rust History owner |
 | Public workflow batch cancellation | none | Cancel three explicit workflow runs with Go or Rust system Worker and preserve the untargeted control |
 | Public workflow batch cancellation | visibility_query | Select three of five application workflows and trace the system Worker listing pages |
+| Public workflow batch cancellation | capped_query | Apply a namespace page cap of two and verify both system Workers follow the cursor |
 
 Long history and baseline application loss each use static all-Go and all-Rust
 server arms. The [history change](temporal-sdk-long-history.md) from
@@ -358,7 +359,7 @@ were performed. Query selection is separate from this revision.
 
 ## Optional visibility query follow-up
 
-On 28c4aef1a take **1bd9c4fd1**, **527b32266** and this note. These
+On 28c4aef1a take **1bd9c4fd1**, **527b32266** and **ed29bd780**. These
 integrate f6b970303 and dd5727aa5 while keeping the launcher exclusions.
 The visibility_query input defaults to false. Its [source run](worker-batch-public-query.md)
 was 52479929192 at feaedc36e, artifact 18128585729. Retain the Go
@@ -381,3 +382,38 @@ access. Each retained query SQL summary covered six executions, current
 pointers, histories and visibility rows, with three canceled and three
 completed. No services or databases ran in this replay. The later
 Frontend page-cap experiment is separate.
+
+## Namespace-capped query integration
+
+On ed29bd780 take **f85436bcc**, **b835b6a88** and this note. These
+include 4840830ea and 9a9a17790 once. The original explicit-target
+mode remains the default. visibility_query selects the uncapped query
+with a Rust Worker page-size override. capped_query implies query mode
+and takes precedence when both inputs are true. It leaves both Workers
+at their default request size and limits the Go Frontend to two rows
+in the disposable namespace. Keep visibility-cap.yaml and the observed
+Frontend log alongside the application evidence.
+
+The [source run](worker-batch-public-pages.md) was 52481579821 at
+3a33775c5, artifact 18128795583. The two other inputs were the explicit
+and query artifacts above. Only the system Worker changes implementation
+in each comparison. This evidence does not cover Rust Frontend pagination.
+
+[Actions 52483060193, job 162362203029](https://github.com/auenkr/temporal-rs/actions/runs/52483060193/job/162362203029)
+passed at 31ed1d55e, adding only the temporary replay workflow to
+b835b6a88. It built the evaluation tools and both servers with the
+Go Frontend observer, checked all nine manual triggers and both false
+input defaults, and verified archive digests, revisions and Go pins.
+All three comparisons reproduced the retained results and six SQL
+summaries. In capped mode both Workers requested 1000, received two
+rows and followed the exact cursor for one more row. Both rejected a
+removed continuation.
+
+All three public comparisons and six SQL ledger checks rejected the
+opposite target selection. Additional controls rejected cap without
+query, capped evidence read as uncapped, a cap from another namespace
+and missing effective-size observations. Eleven launcher invocations
+rejected invalid configurations before startup, including the prior
+mode exclusions and a non-Worker service mix. The replay ran no
+services and queried no databases. The original jobs supplied SQL
+evidence. Exclude the temporary replay branch from integration.
