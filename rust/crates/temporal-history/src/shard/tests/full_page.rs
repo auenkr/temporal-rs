@@ -120,11 +120,14 @@ async fn reverse_pages(size: i32, lengths: &[usize]) {
     };
     let mut offset = 0;
     for (index, &len) in lengths.iter().enumerate() {
-        let response = Box::pin(run.api.get_workflow_execution_history_reverse(request.clone()))
-            .await
-            .unwrap()
-            .response
-            .unwrap();
+        let response = Box::pin(
+            run.api
+                .get_workflow_execution_history_reverse(request.clone()),
+        )
+        .await
+        .unwrap()
+        .response
+        .unwrap();
         assert_eq!(
             response.history.unwrap().events,
             expected[offset..offset + len]
