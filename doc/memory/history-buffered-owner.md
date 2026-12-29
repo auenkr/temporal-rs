@@ -91,3 +91,38 @@ buffer, advanced winner or live Update registry was tested. The run
 does not attribute which load staged the promoted task failure. The
 final commit applies the Actions rustfmt output and restores a manual
 owner selector. That selector was not separately dispatched.
+
+## Forced duplicate on the replacement stream
+
+[Paired run 52569019442](https://github.com/auenkr/temporal-rs/actions/runs/52569019442)
+at 493c162bc on f6a2e7452 passed in one build on two disposable PostgreSQL
+instances. Go 6f1263af4e13f70502187053004d4680d582e043 sent the original
+signal flush to promoted Go and Rust History. No service edits. The
+buffered-owner artifact contains go/control.log and receiver/control.log.
+
+The forward relay forwarded all batches unchanged and withheld the first
+ACK covering task 1048597. Both clusters had already converged. Before
+and after stopping the promoted process the SQL shard 1 reader for
+cluster 2 still had inclusive minimum 1048576. Stream 2 delivered the
+same task ID and protobuf HistoryTaskAttributes as stream 1, including
+the original events 4–7. The payload digest matched within each run.
+
+| Promoted History | Run | PIDs | Withheld | Forwarded after restart | Persisted after restart |
+| --- | --- | --- | --- | --- | --- |
+| Go | 01a2c2c0-ef57-7afc-a072-0483d4b679eb | 25815 → 26041 | 1048598 | 1048606 | 1048606 |
+| Rust | 01a2c2c1-3ab2-75c2-b69a-db1e3edcf4b1 | 26599 → 26837 | 1048598 | 1048606 | 1048598 |
+
+The durable cursor must pass the task. Its sampled value may trail the
+wire ACK. The reverse stream's task 1048586 is a separate observation.
+After the checkpoint passed, all history_node rows in both trees matched
+the pre-restart snapshots, including branch, node, transaction, xmin,
+ctid and data. Public replay still matched all seven events. SQL showed
+an empty buffer, the two branch tips, schedule 5 and two signals. The
+winner kept buffer-one then buffer-two at 6 and 7, the old branch at
+5 and 6. No history rewrites or duplicate signals were observed.
+
+This tests a graceful cold restart after commit with an ACK withheld.
+It does not exercise a Rust sender, process death during the commit,
+or a changed duplicate payload. The manual selector adds duplicate
+alongside the two earlier modes. The tested push trigger was removed
+without another dispatch.

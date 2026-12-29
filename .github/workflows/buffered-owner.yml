@@ -1,8 +1,12 @@
 name: Buffered signals from former History owner
 on:
-  push:
-    branches: [wip/dec29-8fbc44-buffered-duplicate]
-    paths-ignore: ['doc/**']
+  workflow_dispatch:
+    inputs:
+      promoted:
+        description: Promoted History with both former owners, or duplicate with Go sender and both promoted owners
+        type: choice
+        options: [rust, go, duplicate]
+        default: rust
 permissions:
   contents: read
 jobs:
@@ -38,7 +42,7 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      BUFFERED_DUPLICATE: 'true'
+      BUFFERED_DUPLICATE: ${{ inputs.promoted == 'duplicate' && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -74,26 +78,34 @@ jobs:
           rustfmt --check --edition 2024 --config skip_children=true crates/temporal-history/src/{engine/replication.rs,engine/replication/buffered.rs}
           cargo build --locked -p temporal-server --bin temporal-server
       - name: Compare retained and reapplied signals after cold restart
+        env:
+          PROMOTED: ${{ inputs.promoted }}
         run: |
           set -eo pipefail
           cd evals
           printf '\nhistory.shardUpdateMinInterval:\n  - value: 2s\nhistory.shardFirstUpdateInterval:\n  - value: 1s\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
           failed=0
-          owners=(go receiver)
+          owners=(receiver sender-rust)
+          if [[ "$PROMOTED" == go ]]; then owners=(go sender); fi
+          if [[ "$PROMOTED" == duplicate ]]; then owners=(go receiver); fi
           for owner in "${owners[@]}"; do
             export RESTORE_RUST_PEERS="$owner" RESULTS="$GITHUB_WORKSPACE/results/$owner"
-            if [[ "$owner" == receiver ]]; then export SQL_PORT=5433; fi
+            if [[ "$owner" == "${owners[1]}" ]]; then export SQL_PORT=5433; fi
             mkdir -p "$RESULTS"
             scripts/setup-postgres.sh global_active visibility_active
             scripts/setup-postgres.sh global_standby visibility_standby
             ../bin/evals global-restore | tee "$RESULTS/control.log" || failed=1
-            if [[ "$owner" == receiver ]]; then
+            if [[ "$owner" == receiver || "$owner" == sender-rust ]]; then
               grep -F "buffered restart cell=standby binary=$RUST_SERVER " "$RESULTS/control.log" || failed=1
-            else
+            elif [[ "$PROMOTED" == duplicate ]]; then
               grep -F "buffered restart cell=standby binary=$GO_SERVER " "$RESULTS/control.log" || failed=1
+            else
+              grep -F "buffered restart cell=active " "$RESULTS/control.log" || failed=1
             fi
             grep 'buffered cold restart verified' "$RESULTS/control.log" || failed=1
-            grep 'buffered duplicate verified both history trees unchanged' "$RESULTS/control.log" || failed=1
+            if [[ "$PROMOTED" == duplicate ]]; then
+              grep 'buffered duplicate verified both history trees unchanged' "$RESULTS/control.log" || failed=1
+            fi
           done
           test "$failed" = 0
           test ! -s "$GITHUB_WORKSPACE/results/format.patch"
