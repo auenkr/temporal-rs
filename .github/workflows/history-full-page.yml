@@ -1,0 +1,41 @@
+name: Focused History page regression
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        working-directory: rust
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - run: rustup toolchain install --no-self-update
+      - name: Check forward History API boundaries
+        run: |
+          cargo test --locked -p temporal-history --lib shard::tests::full_page:: | tee "$RUNNER_TEMP/pages.log"
+          grep -F 'test result: ok. 4 passed; 0 failed' "$RUNNER_TEMP/pages.log"
+      - name: Confirm the old single-read implementation fails the regression
+        run: |
+          source_file=crates/temporal-history/src/engine/history.rs
+          sed -i 's/read_full_page_events(\&mut ReadHistoryBranchRequest/read_history_branch(\&ReadHistoryBranchRequest/' "$source_file"
+          if cargo test --locked -p temporal-history --lib shard::tests::full_page:: > "$RUNNER_TEMP/old.log" 2>&1; then
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/old.log"
+          grep -F 'skips_consecutive_superseded_pages ... FAILED' "$RUNNER_TEMP/old.log"
+          grep -F 'fills_short_reads_without_splitting_batches ... FAILED' "$RUNNER_TEMP/old.log"
+          git restore "$source_file"
+      - run: rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/shard/tests{.rs,/full_page.rs}
