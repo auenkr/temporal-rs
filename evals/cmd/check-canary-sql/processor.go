@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	common "go.temporal.io/api/common/v1"
 	enum "go.temporal.io/api/enums/v1"
@@ -55,6 +57,7 @@ AND (SELECT count(*) FROM executions WHERE workflow_id LIKE 'parent-close-policy
 		if os.Getenv("CANARY_SCOPED_PROCESSOR") == "true" {
 			var runs []string
 			var peers map[string]struct {
+				Impl  string
 				PID   int
 				Scope string
 			}
@@ -65,12 +68,18 @@ AND (SELECT count(*) FROM executions WHERE workflow_id LIKE 'parent-close-policy
 			if err := read(dir, "processor.json", &runs); err != nil || len(runs) != 3 || runs[0] != rid || runs[2] != w.Scope || w.Scope == "temporal-system" || w.PID <= 0 {
 				return fmt.Errorf("invalid processor ledger %v", runs)
 			}
-			owner = fmt.Sprintf("temporal-system@rust-global-%d@%s", w.PID, w.Scope)
+			suffix, scoped := strings.CutPrefix(w.Scope, "evals-processor-")
+			if !scoped || uuid.Validate(suffix) != nil || w.Impl != "rust" || runs[1] == rid {
+				return fmt.Errorf("invalid scoped processor owner or run %v %v", w, runs)
+			}
+			owner = "temporal-system@127.0.0.1:7239"
 			var source history.History
 			if err := read(dir, rid+".json", &source); err != nil {
 				return err
 			}
-			if len(source.Events) != 3 || source.Events[2].EventType != enum.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED {
+			if len(source.Events) != 3 || source.Events[0].EventType != enum.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED ||
+				source.Events[1].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "ParentClosePolicyProcessorChannelName" ||
+				source.Events[2].EventType != enum.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED {
 				return fmt.Errorf("source was not pending")
 			}
 			original = source.Events[1].GetWorkflowExecutionSignaledEventAttributes().GetInput()
@@ -99,7 +108,7 @@ WHERE n.name=$1 AND e.run_id=uuid_send($2::text::uuid)`, scope, runs[i]).Scan(&n
 					return fmt.Errorf("processor history changed %s", scope)
 				}
 			}
-			fmt.Printf("unconsumed system run=%s scoped owner=%s\n", rid, owner)
+			fmt.Printf("unconsumed system run=%s scoped owner=%s scope=%s pid=%d\n", rid, owner, w.Scope, w.PID)
 			rid = runs[1]
 		}
 		nodes, err := query[node](ctx, tx, historyNodesSQL, rid)
@@ -122,6 +131,9 @@ WHERE n.name=$1 AND e.run_id=uuid_send($2::text::uuid)`, scope, runs[i]).Scan(&n
 				if owner != "" {
 					if a := e.GetWorkflowTaskStartedEventAttributes(); a != nil && a.Identity != owner {
 						return fmt.Errorf("wrong workflow owner %q", a.Identity)
+					}
+					if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil && a.Identity != owner {
+						return fmt.Errorf("wrong workflow completion owner %q", a.Identity)
 					}
 					if a := e.GetActivityTaskStartedEventAttributes(); a != nil && (a.Identity != owner || a.Attempt != 1) {
 						return fmt.Errorf("wrong activity owner or attempt %v", a)
