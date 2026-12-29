@@ -566,7 +566,8 @@ jobs:
           done
       - name: Compare watcher history at equal persisted heartbeat ages
         if: ${{ !cancelled() && inputs.scheduler_long_outage && steps.selection.outcome != 'skipped' }}
-        run: python3 evals/scripts/watcher-ages.py >> "$GITHUB_STEP_SUMMARY" && cat "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        run: python3 evals/scripts/watcher-ages.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Verify failed start and redelivery on both Matching implementations
         if: ${{ !cancelled() && inputs.scheduler_target_start_fault && steps.selection.outcome != 'skipped' }}
         run: python3 evals/scripts/check-target-start.py
