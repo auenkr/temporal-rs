@@ -61,6 +61,9 @@ func activityFailover(ctx context.Context, active, standby *restoreCluster, name
 	if os.Getenv("ACTIVITY_INACTIVE_START") == "true" {
 		return activityInactiveStart(ctx, active, standby, name, ns, clients, read)
 	}
+	if os.Getenv("ACTIVITY_MATCHING_START") == "true" {
+		return activityMatchingStart(ctx, active, standby, name, ns, clients, read)
+	}
 	if os.Getenv("ACTIVITY_FAILBACK") == "true" {
 		return activityFailback(ctx, active, standby, name, ns, clients, read)
 	}
