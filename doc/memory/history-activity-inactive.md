@@ -33,3 +33,10 @@ which keeps the task. Read from both sources, neither can get an error there:
 So there is nothing to compare from outside, and no divergence to correct. Dropping the
 timer on an unexpected error could leave an activity without a timeout, so Rust keeps the
 stricter behaviour. An error of adding the timed-out event is returned on both sides.
+
+## Evidence
+
+Run `52595241205` on `df0326e94` passed: format, Clippy and tests of `temporal-history`,
+and the `history_activity_start` and `history_activity_inactive` comparisons. All six
+answers while inactive matched on all-Go and with Rust History. The force, metrics, by-ID
+and terminal comparisons were not repeated; they last passed in `52592487896`.
