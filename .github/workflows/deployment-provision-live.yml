@@ -21,6 +21,7 @@ jobs:
           test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           src=$(go mod download -json go.temporal.io/auto-scaled-workers | jq -er .Dir)
           cd "$src/wci"
-          ls client workflow/iface
-          grep -h -A140 '^func .* UpdateWorkerControllerInstance(' client/*.go
-          grep -h -A18 -E '(UpdateWorkerControllerInstance|ScalingGroupSpecUpdate|WorkerControllerInstanceWorkflowArgs|ScalingGroupSpec |ComputeProviderSpec |ScalingAlgorithmSpec |UpdateRequest |UpdateResponse )' workflow/iface/*.go
+          cat client/{fx,config,workflow_interaction}.go
+          grep -A65 -E '^func (New|.* (checkInstanceCount|checkWorkerControllerEnabled|DeleteWorkerControllerInstance))' client/client.go
+          grep -E 'WorkflowType|QueueName' workflow/iface/workflow.go
+          grep -nE 'Enabled|TestInvoke|Validate|UpdateWorkerControllerInstance' workflow/*.go | grep -v test.go | head -80
