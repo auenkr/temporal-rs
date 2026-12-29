@@ -314,6 +314,9 @@ func runCheck() error {
 	if len(os.Args) == 2 && os.Getenv("CANARY_RESET_SIGNALS") == "true" {
 		return checkReset(os.Args[1])
 	}
+	if len(os.Args) == 2 && os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
+		return checkLocal(os.Args[1])
+	}
 	if len(os.Args) == 4 {
 		if os.Getenv("CANARY_BATCH_CANCEL") == "true" {
 			return fmt.Errorf("batch cancellation requires a stopped ledger")

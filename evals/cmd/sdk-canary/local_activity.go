@@ -10,12 +10,16 @@ import (
 	"time"
 
 	enum "go.temporal.io/api/enums/v1"
+	history "go.temporal.io/api/history/v1"
+	api "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 type localChoice struct {
@@ -94,10 +98,30 @@ func localCanary(ctx context.Context, c client.Client, dir string) error {
 	if err := os.Mkdir(filepath.Join(dir, "application"), 0700); err != nil {
 		return err
 	}
+	if os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
+		return localRound(ctx, c, dir, localChoice{42, true, 2})
+	}
 	for _, want := range []localChoice{{41, false, 1}, {42, true, 2}} {
 		if err := localRound(ctx, c, dir, want); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func verifyLocalPrefix(path string, h *history.History) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var open history.History
+	if err := protojson.Unmarshal(raw, &open); err != nil {
+		return err
+	}
+	n := len(open.Events)
+	if n == 0 || n >= len(h.Events) || open.Events[n-1].GetMarkerRecordedEventAttributes().GetMarkerName() != "LocalActivity" ||
+		!proto.Equal(&open, &history.History{Events: h.Events[:n]}) {
+		return fmt.Errorf("changed local marker prefix %s", path)
 	}
 	return nil
 }
@@ -132,6 +156,11 @@ func localRound(ctx context.Context, c client.Client, dir string, want localChoi
 	first.stop()
 	if !first.cmd.ProcessState.Success() {
 		return fmt.Errorf("first worker failed: %v", first.cmd.ProcessState)
+	}
+	if os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
+		if err := handoff(ctx, c, dir, id, rid, ""); err != nil {
+			return err
+		}
 	}
 	second, err := startApp(ctx, id, 2)
 	if err != nil {
@@ -190,6 +219,26 @@ func localRound(ctx context.Context, c client.Client, dir string, want localChoi
 	}
 	if trace != "marker resume remote echo closed" {
 		return fmt.Errorf("unexpected trace %q", trace)
+	}
+	if os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
+		if err := poll(ctx, func() error {
+			page, err := c.ListWorkflow(ctx, &api.ListWorkflowExecutionsRequest{Namespace: os.Args[1], Query: "WorkflowId = '" + id + "'"})
+			if err != nil {
+				return err
+			}
+			if len(page.Executions) != 1 || page.Executions[0].Execution.GetRunId() != rid || page.Executions[0].Status != enum.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+				return errors.New("waiting for closed local visibility")
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, phase := range []string{"before", "after"} {
+			path := filepath.Join(dir, "live", id+"-"+phase+"-open", rid+".json")
+			if err := verifyLocalPrefix(path, h); err != nil {
+				return err
+			}
+		}
 	}
 	replayer := worker.NewWorkflowReplayer()
 	replayer.RegisterWorkflow(LocalDecision)
