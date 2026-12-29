@@ -90,6 +90,7 @@ pub(super) async fn visibility(
 }
 
 struct Background {
+    authorizer: Arc<dyn temporal_common::authorization::Authorizer>,
     shard: Weak<dyn ShardContext>,
     matching: Arc<dyn MatchingClient>,
     visibility: Arc<dyn VisibilityManager>,
@@ -187,8 +188,9 @@ impl Background {
                         self.matching.as_ref(),
                         &self.endpoints,
                         &self.config,
-                        namespace.name(),
-                        &task.workflow_key.namespace_id,
+                        namespace.as_ref(),
+                        shard.as_ref(),
+                        self.authorizer.as_ref(),
                         delivery,
                     )
                     .await?;
@@ -265,6 +267,7 @@ pub(super) fn queues(
     endpoints: temporal_persistence::manager::NexusEndpointManager,
 ) -> BTreeMap<Category, QueueOptions> {
     let background: Arc<dyn Executor> = Arc::new(Background {
+        authorizer: host.authorizer.clone(),
         shard: Arc::downgrade(shard),
         matching,
         visibility,

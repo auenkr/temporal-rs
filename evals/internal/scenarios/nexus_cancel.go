@@ -26,6 +26,10 @@ func cancelAttempt(ctx context.Context, env *Env, id string, attempt int) error 
 }
 
 func answerCancel(ctx context.Context, env *Env, id string, attempt int, retry bool) error {
+	return answerCancelEndpoint(ctx, env, id, attempt, retry, "")
+}
+
+func answerCancelEndpoint(ctx context.Context, env *Env, id string, attempt int, retry bool, endpoint string) error {
 	call, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	queue := "standalone-" + id
@@ -35,6 +39,9 @@ func answerCancel(ctx context.Context, env *Env, id string, attempt int, retry b
 	})
 	if err != nil {
 		return fmt.Errorf("cancel attempt %d: %w", attempt, err)
+	}
+	if endpoint != "" && task.GetRequest().GetEndpoint() != endpoint {
+		return fmt.Errorf("cancel endpoint got %q want %q", task.GetRequest().GetEndpoint(), endpoint)
 	}
 	input := task.GetRequest().GetCancelOperation()
 	if input.GetOperationToken() != "async-token" || input.GetService() != "completion" || input.GetOperation() != "capture" || task.GetRequest().GetHeader()["x-cancel-control"] != id {

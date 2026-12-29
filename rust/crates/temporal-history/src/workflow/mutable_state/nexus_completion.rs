@@ -493,7 +493,6 @@ impl MutableState {
                 let start_to_close = operation.start_to_close_timeout.as_ref();
                 Ok(Delivery {
                     endpoint_id: operation.endpoint_id.clone(),
-                    endpoint: operation.endpoint.clone(),
                     variant,
                     header: data.nexus_header.clone(),
                     start_to_close: if starting {

@@ -6,8 +6,10 @@ import (
 	"os"
 	"time"
 
+	"github.com/google/uuid"
 	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/operatorservice/v1"
+	"go.temporal.io/api/serviceerror"
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	h "go.temporal.io/server/api/historyservice/v1"
@@ -22,17 +24,26 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
 
-func NexusCancelSwap(owner string) Scenario {
-	return Scenario{Name: "nexus_cancel_swap", Once: true, Run: func(ctx context.Context, env *Env) error {
+func NexusCancelSwap(owner, scenario string) Scenario {
+	return Scenario{Name: scenario, Once: true, Run: func(ctx context.Context, env *Env) error {
 		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_baseline" && os.Getenv("DBNAME") != "temporal_rust_history" {
 			return fmt.Errorf("requires disposable History databases")
+		}
+		target := env
+		if scenario == "nexus_cross_namespace" {
+			other, err := setupNamespace(ctx, env.Cluster, "evals-target-"+uuid.NewString(), false)
+			if err != nil {
+				return err
+			}
+			defer other.Close()
+			target = other
 		}
 		pairs := [][2]string{{owner, cluster.Go}}
 		if owner == cluster.Rust {
 			pairs = append(pairs, [2]string{owner, owner}, [2]string{cluster.Go, owner})
 		}
 		for _, pair := range pairs {
-			if err := cancelSwapRound(ctx, env, pair[0], pair[1]); err != nil {
+			if err := cancelSwapRound(ctx, env, target, pair[0], pair[1]); err != nil {
 				return fmt.Errorf("cancel swap %s->%s: %w", pair[0], pair[1], err)
 			}
 		}
@@ -40,12 +51,28 @@ func NexusCancelSwap(owner string) Scenario {
 	}}
 }
 
-func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
+func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) error {
 	if err := env.Cluster.SwapHistory(ctx, from); err != nil {
 		return err
 	}
 	const canceled = enums.NEXUS_OPERATION_EXECUTION_STATUS_CANCELED
-	completion, err := standaloneRequest(ctx, env, canceled, nil, nil, true)
+	var controlKey nexusSyncKey
+	var before nexusSyncRow
+	if target != env {
+		sibling, err := standaloneRequest(ctx, target, canceled, nil, nil, true)
+		if err != nil {
+			return fmt.Errorf("same-namespace control: %w", err)
+		}
+		controlKey.ns, controlKey.id, controlKey.run, err = commonnexus.CompletionTarget(sibling.Completion)
+		if err != nil {
+			return err
+		}
+		before, err = controlKey.read(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	completion, err := standaloneTarget(ctx, env, target, canceled, nil, nil, true)
 	if err != nil {
 		return err
 	}
@@ -53,10 +80,34 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	if err != nil {
 		return err
 	}
+	if target != env {
+		source, err := env.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: env.Namespace})
+		if err != nil || ns != source.GetNamespaceInfo().GetId() || ns == controlKey.ns {
+			return fmt.Errorf("completion namespace source=%s token=%s target=%s: %v", source.GetNamespaceInfo().GetId(), ns, controlKey.ns, err)
+		}
+	}
 	queue := "standalone-" + id
 	list, err := env.Client.OperatorService().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{Name: queue})
 	if err != nil || len(list.GetEndpoints()) != 1 {
 		return fmt.Errorf("endpoint lookup: %v", err)
+	}
+	var renamed string
+	if target != env {
+		entry := list.Endpoints[0]
+		if entry.GetSpec().GetTarget().GetWorker().GetNamespace() != target.Namespace || entry.Spec.Target.GetWorker().TaskQueue != queue {
+			return fmt.Errorf("unexpected worker target for %s", queue)
+		}
+		renamed = "renamed-" + id
+		entry.Spec.Name = renamed
+		operator := env.Client.OperatorService()
+		update := &operatorservice.UpdateNexusEndpointRequest{Id: entry.Id, Version: entry.Version, Spec: entry.Spec}
+		updated, err := operator.UpdateNexusEndpoint(ctx, update)
+		if err != nil || updated.GetEndpoint().GetId() != entry.Id || updated.GetEndpoint().GetVersion() != entry.Version+1 || !proto.Equal(updated.Endpoint.Spec, entry.Spec) {
+			return fmt.Errorf("rename endpoint: %v", err)
+		}
+		if _, err := operator.UpdateNexusEndpoint(ctx, update); serviceerror.ToStatus(err).Code() != codes.FailedPrecondition {
+			return fmt.Errorf("stale endpoint update: %v", err)
+		}
 	}
 	key := nexusSyncKey{ns: ns, id: id, run: run}
 	started, err := key.read(ctx)
@@ -74,7 +125,7 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	if _, err := op.NewNexusOperationServiceClient(first).RequestCancelNexusOperation(ctx, request); err != nil {
 		return err
 	}
-	if err := answerCancel(ctx, env, id, 1, false); err != nil {
+	if err := answerCancelEndpoint(ctx, target, id, 1, false, renamed); err != nil {
 		return err
 	}
 	if err := persistedCancellation(ctx, ns, id, run, list.Endpoints[0].Id); err != nil {
@@ -149,7 +200,7 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	defer window.Stop()
 	defer stop()
 	task, err := wf.NewWorkflowServiceClient(frontend).PollNexusTaskQueue(poll, &wf.PollNexusTaskQueueRequest{
-		Namespace: env.Namespace, Identity: "cancel-replay-probe", TaskQueue: &tq.TaskQueue{Name: queue},
+		Namespace: target.Namespace, Identity: "cancel-replay-probe", TaskQueue: &tq.TaskQueue{Name: queue},
 	})
 	if ctx.Err() != nil || status.Code(err) != codes.Canceled || poll.Err() != context.Canceled || task.GetRequest() != nil {
 		return fmt.Errorf("expected idle cancellation queue, task=%t err=%T %v poll=%v parent=%v", task.GetRequest() != nil, err, err, poll.Err(), ctx.Err())
@@ -232,6 +283,17 @@ func cancelSwapRound(ctx context.Context, env *Env, from, to string) error {
 	final, err := key.read(ctx)
 	if err != nil || final.raw != end.raw {
 		return fmt.Errorf("terminal row changed after Go reload: %v", err)
+	}
+	if target != env {
+		after, err := controlKey.read(ctx)
+		if err != nil || after.raw != before.raw {
+			return fmt.Errorf("unrelated same-namespace operation changed: %v", err)
+		}
+		count, err := executionRows(ctx, controlKey.ns, id, run, "SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid';")
+		if err != nil || count != "0" {
+			return fmt.Errorf("unexpected target execution count %q: %v", count, err)
+		}
+		fmt.Printf("Nexus cross %s->%s start=target cancel=target name=updated completion=source target_rows=0 control=unchanged\n", from, to)
 	}
 	fmt.Printf("Nexus cancel swap %s->%s pid=%d->%d db=%d->%d->%d->%d transitions=%d->%d->%d->%d attempts=1 canceled\n", from, to, old, next, started.Version, accepted.Version, replayed.Version, end.Version, started.transition.TransitionCount, accepted.transition.TransitionCount, replayed.transition.TransitionCount, end.transition.TransitionCount)
 	return nil
