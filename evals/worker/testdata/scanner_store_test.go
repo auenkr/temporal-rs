@@ -376,9 +376,12 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 					if checkpoint.CurrentPage == 1 && bytes.Equal(checkpoint.NextPageToken, page.NextPageToken) {
 						if transient {
 							fault.mu.Lock()
-							ready := fault.reads[0] == [2]int{1, 1}
+							reads := fault.reads[0]
 							fault.mu.Unlock()
-							if !ready {
+							if reads != [2]int{1, 1} {
+								if time.Now().After(deadline) || reads[0] > 1 || reads[1] > 1 {
+									t.Fatalf("unexpected pre-crash probe counts %v", reads)
+								}
 								continue
 							}
 							issuer = a.LastWorkerIdentity
