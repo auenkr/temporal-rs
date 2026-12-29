@@ -5,6 +5,9 @@ on:
     paths: [.github/workflows/history-rpc-evidence.yml, evals/scripts/history-rpc-evidence.py]
   workflow_dispatch:
     inputs:
+      format_lookup:
+        type: boolean
+        default: false
       supplemental:
         description: Run only the seven supplemental History comparisons on this ref
         type: boolean
@@ -29,11 +32,30 @@ permissions:
   contents: read
   actions: read
 jobs:
+  lookup:
+    if: github.event_name == 'workflow_dispatch' && inputs.format_lookup
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - working-directory: evals
+        run: |
+          gofmt -w worker/testdata/lookup_{replay,replay_test,takeover_test}.go
+          git diff -- worker/testdata
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test ./...
   supplemental:
     if: github.event_name == 'workflow_dispatch' && inputs.supplemental
     uses: ./.github/workflows/history-seven-supplemental.yml
   evidence:
-    if: ${{ !inputs.supplemental }}
+    if: ${{ !inputs.supplemental && !inputs.format_lookup }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
