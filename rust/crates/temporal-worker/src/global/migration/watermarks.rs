@@ -19,16 +19,19 @@ pub fn registries(
     namespace: &str,
     history: Arc<dyn HistoryService>,
 ) -> Result<[(&'static str, Registry); 3], String> {
-    let reader = Arc::new(Reader(history));
+    read_registries(namespace,Arc::new(Reader(history)),CLASSIC,SHARDED)
+}
+
+pub(super) fn read_registries(namespace:&str,reader:Arc<dyn Activities>,classic_name:&'static str,sharded_name:&'static str)->Result<[(&'static str,Registry);3],String>{
     let bindings = Bindings::new(namespace, reader.clone(), reader)?;
     let mut default = Registry::new();
     let dedicated = [
-        (MIGRATION_ACTIVITY_TASK_QUEUE, CLASSIC),
-        (MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE, SHARDED),
+        (MIGRATION_ACTIVITY_TASK_QUEUE, classic_name),
+        (MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE, sharded_name),
     ]
     .map(|(queue, name)| {
         let mut registry = Registry::new();
-        let provider = if name == CLASSIC {
+        let provider = if name == classic_name {
             &bindings.classic
         } else {
             &bindings.sharded
