@@ -41,6 +41,20 @@ def verify_transfer(previous, before, after, proof, identity, target, used):
     require(after == dict(before, frontend=replacement), "wrong replacement or changed peer")
 
 
+def event_sequence(events):
+    # Compare every position, including workflow tasks. IDs of separate
+    # executions, worker identities and wall-clock timestamps differ.
+    result = []
+    for event in events:
+        attrs = next(v for k, v in event.items() if k.endswith("EventAttributes"))
+        links = {k: v for k, v in attrs.items()
+                 if k.endswith("EventId") or k in ("timerId", "signalName", "activityId", "attempt")}
+        if "signalName" in attrs:
+            links["input"] = attrs["input"]
+        result.append((event["eventId"], event["eventType"], links))
+    return result
+
+
 def open_window(directory, run, final, pages):
     prefixes = [sdk["load"](directory / "history-pages" / f"prefix-{i}" / f"{run}.json")["events"]
                 for i in range(3)]
@@ -58,6 +72,8 @@ def open_window(directory, run, final, pages):
 
 
 growing = os.getenv("CANARY_OPEN_CURSOR") == "true"
+rust_history = os.getenv("CANARY_RUST_HISTORY") == "true"
+require(not rust_history or growing, "Rust History requires open cursor comparison")
 closed_transfer = os.getenv("CANARY_CURSOR") == "true"
 arms = ("gggg", "frontend") if growing else (("frontend",) if closed_transfer else ("gggg", "rrrr"))
 root = Path(sys.argv[1])
@@ -68,7 +84,7 @@ for arm in arms:
     cursor = arm == "frontend"
     directory = root / arm
     data = sdk["read"](directory)
-    args = ("gggg", "frontend") if cursor else (arm, None)
+    args = ("grgg" if rust_history else "gggg", "frontend") if cursor else (arm, None)
     runs = sdk["validate"](data, *args, long_history=True, growing=growing)
     sdk["controls"](data, *args, long_history=True, growing=growing)
     previous = data["before.json"]
@@ -89,6 +105,15 @@ for arm in arms:
     for size in ((17,) if growing else (3, 17)):
         pages = sdk["load"](directory / "history-pages" / f"{size}.json")
         if growing:
+            if rust_history:
+                sequence = event_sequence(expected)
+                boundaries = [len(r["history"]["events"]) for _, r in pages]
+                if arm == "gggg":
+                    go_sequence, go_boundaries = sequence, boundaries
+                else:
+                    require(sequence == go_sequence, "different Go event sequence or links")
+                    require(boundaries == go_boundaries, "different Go page lengths")
+                print(arm, "history PID", previous["history"]["pid"], "page lengths", boundaries)
             expected, window = open_window(directory, run, expected, pages)
             if arm == "gggg":
                 reference = window

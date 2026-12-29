@@ -36,7 +36,14 @@ func run() error {
 	}
 	live := os.Getenv("CANARY_LIVE_ROLE")
 	if live != "" {
-		if arm != "gggg" || impl[live] != cluster.Go {
+		want := "gggg"
+		if os.Getenv("CANARY_RUST_HISTORY") == "true" {
+			if live != "frontend" || os.Getenv("CANARY_OPEN_CURSOR") != "true" {
+				return fmt.Errorf("Rust History transfer requires open Frontend cursor mode")
+			}
+			want = "grgg"
+		}
+		if arm != want || impl[live] != cluster.Go {
 			return fmt.Errorf("invalid live replacement %q on %s", live, arm)
 		}
 		arm = live
