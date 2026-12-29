@@ -498,7 +498,7 @@ pub struct StartRequest<'a> {
     pub callback_url: &'a str,
     pub callback_token: &'a str,
     /// The event that scheduled the operation.
-    pub link: &'a WorkflowEvent,
+    pub link: Option<&'a WorkflowEvent>,
     pub header: &'a BTreeMap<String, String>,
     pub timeout: Duration,
 }
@@ -547,7 +547,7 @@ impl Service {
             "nexus-callback-temporal-callback-token",
             request.callback_token,
         )?;
-        if let Some(link) = NexusLink::from_workflow_event(request.link) {
+        if let Some(link) = request.link.and_then(NexusLink::from_workflow_event) {
             let link = link.encode().map_err(|error| {
                 CallError::Other(format!("failed to serialize links into header: {error}"))
             })?;

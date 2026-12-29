@@ -132,12 +132,11 @@ impl WorkflowApi {
             .spec
             .as_ref()
             .and_then(|spec| spec.target.as_ref());
-        let Some(Variant::Worker(worker)) = target.and_then(|target| target.variant.as_ref())
-        else {
-            return Err(Error::NotPorted("external Nexus start"));
-        };
-        if worker.namespace_id.is_empty() || worker.task_queue.is_empty() {
-            return Err(Error::invalid_argument("invalid Nexus worker target"));
+        match target.and_then(|target| target.variant.as_ref()) {
+            Some(Variant::Worker(worker))
+                if !worker.namespace_id.is_empty() && !worker.task_queue.is_empty() => {}
+            Some(Variant::External(external)) if !external.url.is_empty() => {}
+            _ => return Err(Error::invalid_argument("invalid Nexus endpoint target")),
         }
         if !start.completion_callbacks.is_empty() {
             use temporal_dynamicconfig::{converters::CallbackKind, keys::nexus_operation};
