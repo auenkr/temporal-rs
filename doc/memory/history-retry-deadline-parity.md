@@ -44,3 +44,20 @@ earliness across arms without equating IDs across databases. The recorded
 baseline should exit nonzero for twelve deadline violations with no
 Go/Rust mismatch. A future on-time fresh retry in every lane should pass.
 This is a consumer of existing evidence, independent of shared CI.
+
+## Retained comparison verified
+
+[Job 162700478456](https://github.com/auenkr/temporal-rs/actions/runs/52581841859/job/162700478456)
+passed at d371cfbe0. The [manual workflow](../../.github/workflows/history-retry-deadline-evidence.yml)
+pins the four archive IDs and SHA-256 digests. It reads only clocks.json
+from each verified archive. It does not repeat service runs or reconstruct
+the original log joins. Reruns require the producer artifacts to remain available.
+
+The comparator exited 1 as expected. The 24 records yielded exactly 12
+early reused transfers (default same and swap), 12 on-time fresh retries
+(default none and stamped swap) and zero Go/Rust outcome mismatches.
+The job passed because it reproduced the failures, not because default
+deadlines were met. In a separate copy of the stamped swap, moving only
+grgg failure to due minus one nanosecond and updating its delta produced
+exactly two additional diagnostics, the deadline violation and the paired
+outcome mismatch. The temporary branch push trigger was removed after verification.

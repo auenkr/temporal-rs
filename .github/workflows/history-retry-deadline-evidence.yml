@@ -1,8 +1,5 @@
 name: History retained retry deadline comparison
 on:
-  push:
-    branches: [t3/history-activity-retry-deadlines]
-    paths: [.github/workflows/history-retry-deadline-evidence.yml]
   workflow_dispatch:
 permissions:
   actions: read
