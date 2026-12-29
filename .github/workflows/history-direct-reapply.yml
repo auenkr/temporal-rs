@@ -17,6 +17,10 @@ on:
         type: boolean
         description: Compare disabled and cleared time-skipping options with pinned Go History
         default: false
+      public_reset:
+        type: boolean
+        description: Repeat public reset requests before and after both History swaps
+        default: false
       reset_ids:
         type: boolean
         description: Compare default and disabled reset request ID deduplication
@@ -58,8 +62,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        reset_id: ${{ fromJSON(inputs.reset_ids && '["default","rollback"]' || '[""]') }}
-        history: ${{ fromJSON((inputs.reset_ids || inputs.update_delivery || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        reset_id: ${{ fromJSON((inputs.reset_ids || inputs.public_reset) && '["default","rollback"]' || '[""]') }}
+        history: ${{ fromJSON((inputs.public_reset || inputs.reset_ids || inputs.update_delivery || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -89,6 +93,7 @@ jobs:
       REAPPLY_SDK_SWAP: ${{ (inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       REAPPLY_RESET_DELIVERY: ${{ (inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       REAPPLY_RESET_ID: ${{ matrix.reset_id }}
+      REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_REMOTE_UPDATES: ${{ (inputs.reset_ids || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
@@ -192,7 +197,10 @@ jobs:
             test "$(grep -c '^SDK reset swap RUST_SERVER -> GO_SERVER ' "$RESULTS/reapply.trace")" = 1
             test "$(grep -c '^SDK reset replay verified ' "$RESULTS/reapply.trace")" = 2
           fi
-          if [[ -n "$REAPPLY_RESET_ID" ]]; then
+          if [[ "$REAPPLY_PUBLIC_RESET" == true ]]; then
+            test "$(grep -c "^public reset mode=$REAPPLY_RESET_ID " "$RESULTS/reapply.trace")" = 6
+          fi
+          if [[ -n "$REAPPLY_RESET_ID" && "$REAPPLY_REMOTE_UPDATES" == true ]]; then
             test "$(grep -c "^reset ID mode=$REAPPLY_RESET_ID " "$RESULTS/reapply.trace")" -eq $((2*owners))
           fi
           if [[ "$REAPPLY_REMOTE_UPDATES" == true ]]; then
@@ -207,10 +215,10 @@ jobs:
           fi
           test "$(grep -c '^ReapplyEvents peer=127.0.0.1:7234 ' "$RESULTS/reapply.trace")" -eq "$expected"
       - name: Check formatting of direct reapplication
-        if: env.REAPPLY_UPDATE_CALLBACKS == 'true' || env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
+        if: env.REAPPLY_PUBLIC_RESET == 'true' || env.REAPPLY_UPDATE_CALLBACKS == 'true' || env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
         run: |
           set -eo pipefail
-          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_options,reapply_clock,reapply_callbacks,reapply_update_callbacks,reapply_update_delivery,reapply_updates,reapply_delivery,reapply_sdk}.go evals/cmd/evals/replication_reapply.go | tee results/format.patch
+          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close,reapply_options,reapply_clock,reapply_callbacks,reapply_update_callbacks,reapply_update_delivery,reapply_updates,reapply_delivery,reapply_public,reapply_sdk}.go evals/cmd/evals/replication_reapply.go | tee results/format.patch
           (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/{engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,callbacks/update,chasm,options,reset,time_skipping}}.rs)
           (cd rust && rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/reset,workflow/mutable_state/mod}.rs)
           test ! -s results/format.patch

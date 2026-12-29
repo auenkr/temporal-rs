@@ -24,6 +24,7 @@ import (
 type resetSwap struct {
 	target string
 	crash  bool
+	nextID int
 	args   *common.Payloads
 }
 
@@ -40,6 +41,9 @@ func newResetSwap(target string) (*resetSwap, error) {
 func (s *resetSwap) replace(ctx context.Context, active *restoreCluster, db *workerCluster, start *wf.StartWorkflowExecutionRequest, reset string, version int64) error {
 	key := uuid.MustParse(reset)
 	nextID := 7
+	if s.nextID != 0 {
+		nextID = s.nextID
+	}
 	if s.crash {
 		nextID = 10
 	}
@@ -93,7 +97,7 @@ WHERE e.run_id=decode('%x','hex') AND c.status=1 AND e.next_event_id=%d AND e.db
 	}
 	active.peers[0] = next
 	run := &common.WorkflowExecution{WorkflowId: start.WorkflowId, RunId: reset}
-	if err := awaitRestore(ctx, "replacement reads reset admission", func(ctx context.Context) error {
+	if err := awaitRestore(ctx, "replacement reads reset history", func(ctx context.Context) error {
 		_, err := fullLocalHistory(ctx, active.workflow, start.Namespace, run)
 		return err
 	}); err != nil {
@@ -106,7 +110,11 @@ WHERE e.run_id=decode('%x','hex') AND c.status=1 AND e.next_event_id=%d AND e.db
 	if err != nil || after <= before || current != original || old.Process.Pid == next.Process.Pid {
 		return fmt.Errorf("reset swap range %d -> %d unchanged=%t: %v", before, after, current == original, err)
 	}
-	fmt.Printf("SDK reset swap %s -> %s run=%s pid=%d->%d epoch=%d->%d version=%d\n", source, s.target, reset, old.Process.Pid, next.Process.Pid, before, after, version)
+	prefix := "SDK"
+	if s.nextID != 0 {
+		prefix = "public"
+	}
+	fmt.Printf("%s reset swap %s -> %s run=%s pid=%d->%d epoch=%d->%d version=%d\n", prefix, source, s.target, reset, old.Process.Pid, next.Process.Pid, before, after, version)
 	return nil
 }
 
