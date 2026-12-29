@@ -19,9 +19,9 @@ import (
 )
 
 type restoreHosts struct {
-	pids map[string]int
+	pids    map[string]int
 	refresh [2]string
-	seen map[string]map[string]bool
+	seen    map[string]map[string]bool
 }
 
 func (h *restoreHosts) record(t *testing.T, kind, id string) {
@@ -63,7 +63,7 @@ func (h *restoreHosts) compete(t *testing.T, ctx context.Context, cl client.Clie
 	require.Len(t, h.pids, 2)
 	for _, check := range []struct {
 		queue string
-		kind enums.TaskQueueType
+		kind  enums.TaskQueueType
 	}{
 		{primitives.DefaultWorkerTaskQueue, enums.TASK_QUEUE_TYPE_WORKFLOW},
 		{primitives.DefaultWorkerTaskQueue, enums.TASK_QUEUE_TYPE_ACTIVITY},

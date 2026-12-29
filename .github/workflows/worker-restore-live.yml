@@ -1,7 +1,5 @@
 name: Scoped restore heartbeat recovery
 on:
-  push:
-    branches: [wip/dec29-restore-compete]
   workflow_dispatch:
     inputs:
       path:
@@ -55,8 +53,6 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/restore_{live,routing,overlap,shared,compete}_test.go
-          git diff -- worker/testdata
           cp worker/testdata/restore_{live,routing,overlap,shared,compete}_test.go cmd/evals/
           cp cmd/evals/restore_{live,routing,overlap,shared,compete}_test.go "$RESULTS/"
           test -z "$(gofmt -l cmd/evals/restore_{live,routing,overlap,shared,compete}_test.go)"
