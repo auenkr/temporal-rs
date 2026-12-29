@@ -153,17 +153,17 @@ impl Engine {
         let exclusive_worker = single_session && p.sticky_name().is_some();
         let meta = Arc::new(meta);
         let worker = &meta.worker_instance_key;
-        let _worker_poll = if worker.is_empty() {
-            None
-        } else {
-            let Some(poll) = self.worker_polls.register(worker, &call.canceled) else {
-                return Ok(None);
-            };
-            Some(poll)
-        };
-        let _poll = (!meta.poller_id.is_empty())
-            .then(|| self.polls.register_latest(&meta.poller_id, &call.canceled));
         loop {
+            let worker_poll = if worker.is_empty() {
+                None
+            } else {
+                let Some(poll) = self.worker_polls.register(worker, &call.canceled) else {
+                    return Ok(None);
+                };
+                Some(poll)
+            };
+            let poll_id = (!meta.poller_id.is_empty())
+                .then(|| self.polls.register_latest(&meta.poller_id, &call.canceled));
             if call.canceled.is_cancelled() {
                 // The worker does not want the poll any more.
                 return Ok(None);
@@ -225,6 +225,9 @@ impl Engine {
             if !call.canceled.is_cancelled() {
                 update_poller();
             }
+            // Go's pollTask unregisters when the partition returns. A matched
+            // task waiting on History is no longer an outstanding worker poll.
+            drop((poll_id, worker_poll));
             let mut matched = match polled? {
                 None => return Ok(None),
                 Some(PollMatch::Started(mut response)) => {
