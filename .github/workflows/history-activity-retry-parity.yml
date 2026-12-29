@@ -94,6 +94,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: evals
         run: bash scripts/history-activity-combined.sh history_activity_start
+      - name: Start in an inactive namespace
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-combined.sh history_activity_inactive
       - name: Forced completion, backoff and stale tokens
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: evals

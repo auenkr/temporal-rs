@@ -203,6 +203,7 @@ impl WorkflowApi {
             .poll_request
             .ok_or_else(|| Error::invalid_argument("Missing activity poll"))?;
         let id = req.scheduled_event_id;
+        let namespace_id = req.namespace_id.clone();
         let key = key(req.namespace_id, req.workflow_execution)?;
         let mut lease = self
             .running_activity(
@@ -235,12 +236,8 @@ impl WorkflowApi {
             )
             .into());
         }
-        if !state
-            .namespace()
-            .is_active_in(shard.services().clusters.current_cluster_name())
-        {
-            return Err(Error::unavailable("standby activity poll"));
-        }
+        // Matching drops obsolete tasks, so these errors come first whichever cluster is active.
+        Self::active_namespace(&shard, &namespace_id).await?;
         // The rules are applied to later attempts when these are scheduled.
         if !duplicate && ai.attempt <= 1 && state.pause_activity_by_rules(id)? {
             state.update_activity(id, clear_started_state)?;

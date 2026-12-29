@@ -61,7 +61,8 @@ impl MutableState {
     /// Times out the attempts whose deadline has passed and retries the activities that allow it.
     /// `timeout_type` and `event_id` are those of the timer that fired at `fire_time`, but it wakes
     /// the whole sequence. Returns whether anything changed, and the attempts that timed out. Go
-    /// ignores errors of a retry; here they keep the task.
+    /// ignores errors of a retry and here they keep the task, but a pending activity of a running
+    /// workflow gives neither a reason for one.
     pub(crate) fn time_out_due_activities(
         &mut self,
         timeout_type: TimeoutType,
