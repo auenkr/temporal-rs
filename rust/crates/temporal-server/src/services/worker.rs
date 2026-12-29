@@ -206,6 +206,11 @@ async fn build_global(
     let global = schedule_invariants::bind(shared, global).await?;
     let global = build_id_scan::bind(shared, global).await?;
     let global = executions_scan::bind(shared, global)?;
+    let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_COUNTS").as_deref() == Ok("1") {
+        global.with_migration_counts(shared.clients.frontend())?
+    } else {
+        global
+    };
     #[cfg(feature = "eval-migration-catchup")]
     let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_MOCK").as_deref() == Ok("1") {
         migration_fixture::bind(global, shared)?

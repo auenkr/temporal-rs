@@ -1,5 +1,6 @@
 //! Opt-in migration queues for a dedicated test namespace.
 mod catchup;
+mod count;
 pub use catchup::Catchup;
 mod metadata;
 pub use metadata::{Metadata, TargetCluster};
@@ -24,6 +25,7 @@ pub trait Activities: Send + Sync {
 }
 
 pub struct Bindings {
+    counts_only: bool,
     namespace: String,
     classic: Arc<dyn Activities>,
     sharded: Arc<dyn Activities>,
@@ -62,6 +64,7 @@ impl Bindings {
             return Err("migration requires a dedicated evals-migration- namespace".into());
         }
         Ok(Self {
+            counts_only: false,
             namespace: namespace.into(),
             classic,
             sharded,
@@ -71,6 +74,9 @@ impl Bindings {
     /// Add the compatibility registrations to the default worker and return
     /// both dedicated queues. Rust polls each task kind separately.
     pub fn bind(&self, default: &mut Registry) -> [(&'static str, Registry); 2] {
+        if self.counts_only {
+            return self.count_queues(default);
+        }
         register_catchup(default);
         classic::register(default);
         classic::register_v2(default);

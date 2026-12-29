@@ -1,7 +1,7 @@
 name: Isolated deployment and restore dispatch
 on:
   push:
-    branches: [t3/worker-provider-scope]
+    branches: [wip/dec29-8fbc44]
     paths: ['rust/**', 'evals/worker/testdata/deployment*.go', 'evals/worker/testdata/restore_dispatch_test.go', '.github/workflows/deployment-dispatch.yml']
   workflow_dispatch:
 permissions:

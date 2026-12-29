@@ -111,7 +111,22 @@ impl Global {
         classic: Arc<dyn migration::Activities>,
         sharded: Arc<dyn migration::Activities>,
     ) -> Result<Self, String> {
+        if self.migration.is_some() {
+            return Err("migration already configured".into());
+        }
         self.migration = Some(migration::Bindings::new(&self.namespace, classic, sharded)?);
+        Ok(self)
+    }
+
+    /// Read counts from this isolated namespace without registering migration workflows.
+    pub fn with_migration_counts(
+        mut self,
+        frontend: Arc<dyn WorkflowService>,
+    ) -> Result<Self, String> {
+        if self.migration.is_some() {
+            return Err("migration already configured".into());
+        }
+        self.migration = Some(migration::Bindings::counts(&self.namespace, frontend)?);
         Ok(self)
     }
 

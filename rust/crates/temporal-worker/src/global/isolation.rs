@@ -17,6 +17,26 @@ struct Offline;
 impl HistoryService for Offline {}
 
 #[async_trait]
+impl WorkflowService for Offline {}
+
+#[tokio::test]
+async fn counts_require_an_exclusive_migration_binding() {
+    let mock = Arc::new(Offline);
+    for name in ["evals-other", "evals-migration-", "evals-migration-a/b"] {
+        assert!(isolated(name).with_migration_counts(mock.clone()).is_err());
+    }
+    let global = isolated("evals-migration-test")
+        .with_migration_counts(mock.clone())
+        .unwrap();
+    assert_eq!(global.queues(false).len(), 4);
+    assert!(global.with_migration(mock.clone(), mock.clone()).is_err());
+    let full = isolated("evals-migration-test")
+        .with_migration(mock.clone(), mock.clone())
+        .unwrap();
+    assert!(full.with_migration_counts(mock).is_err());
+}
+
+#[async_trait]
 impl migration::Activities for Offline {
     async fn execute(
         &self,
