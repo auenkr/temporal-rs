@@ -1,7 +1,5 @@
 name: Temporal SDK cold split replay
 on:
-  push:
-    branches: [wip/dec29-sdk-split-cold]
   workflow_dispatch:
 permissions:
   contents: read
