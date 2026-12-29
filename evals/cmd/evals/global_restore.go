@@ -446,6 +446,9 @@ func globalRestore() (err error) {
 	}
 	if multi {
 		relay = &gapRelay{source: active.conn, cleanup: &cleanupGate{}}
+		if mappedRepair() {
+			relay.cleanup.repair = &repairProbe{source: active, receiver: standby}
+		}
 		address, stop, e := relay.listen()
 		if e != nil {
 			return e

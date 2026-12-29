@@ -23,6 +23,7 @@ import (
 
 // Only standby uses this relay. Replica receives an independent direct stream.
 type cleanupGate struct {
+	repair                       *repairProbe
 	prefix, target, held, passed atomic.Int64
 	released                     atomic.Bool
 	wrong                        atomic.Bool
@@ -158,7 +159,7 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 		if cell == a || unequalCleanup() {
 			want = binary
 		}
-		if liveMapped() && (cell == a) == (os.Getenv("RESTORE_RUST_PEERS") == "sender") {
+		if liveMapped() && os.Getenv("RESTORE_RUST_PEERS") != "go" && (cell == a) == (os.Getenv("RESTORE_RUST_PEERS") == "sender") {
 			want = os.Getenv("RUST_SERVER")
 		}
 		if len(cell.peers) != 2 || cell.peers[0].Path != want {
@@ -182,6 +183,9 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 		return nil
 	}); err != nil {
 		return err
+	}
+	if mappedRepair() {
+		return verifyMissingStandalone(ctx, a, b, c, ns, d.NamespaceInfo.Id, g)
 	}
 	var runs []*common.WorkflowExecution
 	labels := []string{"prefix", "target"}
