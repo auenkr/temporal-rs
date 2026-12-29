@@ -172,6 +172,11 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			}
 			return nil
 		}
+		if os.Getenv("REAPPLY_REMOTE_UPDATES") == "true" {
+			if err := reapplyRemoteUpdates(ctx, active, db, name, send); err != nil {
+				return fmt.Errorf("phase %d updates: %w", phase, err)
+			}
+		}
 		if os.Getenv("REAPPLY_REMOTE_CLOSE") == "true" {
 			if err := reapplyRemoteClose(ctx, active, db, name, send); err != nil {
 				return fmt.Errorf("phase %d: %w", phase, err)

@@ -80,7 +80,7 @@ func compareReapplication(ctx context.Context, active *restoreCluster, name stri
 			return fmt.Errorf("%s local signal changed history: %v %v", kind, got, err)
 		}
 		if kind == "running" && (os.Getenv("RESTORE_RUST_PEERS") == "sender" || os.Getenv("RESTORE_RUST_PEERS") == "sender-rust") {
-			if err := send(req.WorkflowId, signal(7, 2), &historypb.HistoryEvent{EventId: 8, Version: 2, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED}); status.Code(err) != codes.Unimplemented {
+			if err := send(req.WorkflowId, signal(7, 2), &historypb.HistoryEvent{EventId: 8, Version: 2, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED}); status.Code(err) != codes.Unimplemented {
 				return fmt.Errorf("mixed batch guard: %v", err)
 			}
 		}
