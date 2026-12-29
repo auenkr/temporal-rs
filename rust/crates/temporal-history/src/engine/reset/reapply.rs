@@ -226,7 +226,14 @@ impl WorkflowApi {
                 },
                 base,
                 workflow,
-                request_id: Uuid::new_v4().to_string(),
+                request_id: if keys::ENABLE_RESET_WORKFLOW_REQUEST_ID_DEDUPLICATION
+                    .get(&self.dynamic)
+                    .value(namespace.name())
+                {
+                    Uuid::new_v4().to_string()
+                } else {
+                    start_request_id(state)
+                },
                 excluded: BTreeSet::new(),
                 updates: Vec::new(),
                 extra_events: selected,
