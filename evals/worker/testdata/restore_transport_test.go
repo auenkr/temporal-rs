@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +26,8 @@ import (
 	admin "go.temporal.io/server/api/adminservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	restore "go.temporal.io/server/service/worker/restorenamespace"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -135,8 +139,58 @@ func transferRestore(t *testing.T, ctx context.Context, a *restoreCluster, owner
 	return nextID, schedule, hb.RefreshStartTime
 }
 
+// Retire all HTTP/2 connections along with the old address, including cached clients.
+func restoreRelay(t *testing.T, destination string) (string, context.CancelFunc) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	context.AfterFunc(ctx, func() { listener.Close() })
+	go func() {
+		for {
+			in, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer in.Close()
+				out, err := (&net.Dialer{}).DialContext(ctx, "tcp", destination)
+				if err != nil {
+					return
+				}
+				defer out.Close()
+				stop := context.AfterFunc(ctx, func() { in.Close(); out.Close() })
+				defer stop()
+				go func() { io.Copy(out, in); out.Close() }()
+				io.Copy(in, out)
+			}()
+		}
+	}()
+	return listener.Addr().String(), cancel
+}
+
+func cycleReplica(t *testing.T, ctx context.Context, a, b *restoreCluster, job restore.RestoreJobInput) {
+	const target = "evals-restore-target"
+	_, err := a.operator.RemoveRemoteCluster(ctx, &op.RemoveRemoteClusterRequest{ClusterName: b.name})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, target)
+	t.Logf("referenced peer removal refused: %v", err)
+	clusters := []*replication.ClusterReplicationConfig{{ClusterName: a.name}, {ClusterName: b.name}}
+	for _, n := range []int{1, 2} {
+		_, err := a.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: target, ReplicationConfig: &replication.NamespaceReplicationConfig{Clusters: clusters[:n]}})
+		require.NoError(t, err)
+		for _, c := range []*restoreCluster{a, b} {
+			require.Eventually(t, func() bool {
+				ns, err := admin.NewAdminServiceClient(c.conn).GetNamespace(ctx, &admin.GetNamespaceRequest{Attributes: &admin.GetNamespaceRequest_Namespace{Namespace: target}})
+				return err == nil && ns.Info.Id == job.NamespaceID && ns.GetRestoreInfo().GetRestoreId() == job.RestoreID && ns.RestoreInfo.State == enums.NAMESPACE_RESTORE_STATE_RUNNING && len(ns.ReplicationConfig.Clusters) == n && ns.ReplicationConfig.ActiveClusterName == a.name
+			}, 30*time.Second, 250*time.Millisecond)
+		}
+		t.Logf("running restore %s replicated membership count=%d", job.RestoreID, n)
+	}
+}
+
 // Stop only the standby Frontend. Keep the same Worker, History stores and activity attempt.
-func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side, owner, runID string, job restore.RestoreJobInput, runs map[string]string) time.Time {
+func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side, owner, runID string, job restore.RestoreJobInput, runs map[string]string, retire context.CancelFunc) time.Time {
 	t.Helper()
 	must := func(err error) { t.Helper(); require.NoError(t, err) }
 	dir := os.Getenv("RESULTS")
@@ -174,9 +228,14 @@ func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side
 		require.Equal(t, 1, strings.Count(logs(name), "RESTORE_RECEIVED "))
 	}
 	old := b.frontend.Process.Pid
-	must(b.frontend.Process.Kill())
-	require.Error(t, b.frontend.Wait())
-	b.frontend = nil
+	if retire != nil {
+		cycleReplica(t, ctx, a, b, job)
+		retire()
+	} else {
+		must(b.frontend.Process.Kill())
+		require.Error(t, b.frontend.Wait())
+		b.frontend = nil
+	}
 	must(os.WriteFile(filepath.Join(dir, "evals-restore-target.release"), nil, 0600))
 	// Require two failed application-level refresh attempts to the same peer.
 	var failed []string
@@ -220,7 +279,13 @@ func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side
 	must(err)
 	require.Equal(t, job.RestoreID, ns.RestoreInfo.RestoreId)
 	require.Equal(t, enums.NAMESPACE_RESTORE_STATE_RUNNING, ns.RestoreInfo.State)
-	t.Logf("standby pid=%d down owner=%s schedule=%d checkpoint=1/3 token=%d bytes fresh heartbeat, repeated %s", old, owner, sid, len(hb.PageToken), failed[0])
+	t.Logf("standby pid=%d route down owner=%s schedule=%d checkpoint=1/3 token=%d bytes fresh heartbeat, repeated %s", old, owner, sid, len(hb.PageToken), failed[0])
+	if retire != nil {
+		_, err = a.operator.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{FrontendAddress: b.address, EnableRemoteClusterConnection: true, EnableReplication: true})
+		must(err)
+		t.Logf("rotated standby to %s pid=%d", b.address, old)
+		return saved.RefreshStartTime
+	}
 	b.frontend, err = b.launch(ctx, os.Getenv("GO_SERVER"), "recovered", "frontend")
 	must(err)
 	require.NotEqual(t, old, b.frontend.Process.Pid)
@@ -317,8 +382,14 @@ func TestRestoreTransport(t *testing.T) {
 		require.Equal(t, a.name, initial.ReplicationConfig.Clusters[0].ClusterName)
 		t.Logf("before remote registration pid=%d owner=%s target=%s only active known", owner.Process.Pid, want, originalID)
 	}
+	var retire context.CancelFunc
 	for _, pair := range [][2]*restoreCluster{{a, b}, {b, a}} {
-		_, err := pair[0].operator.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{FrontendAddress: pair[1].address, EnableRemoteClusterConnection: true, EnableReplication: true})
+		address := pair[1].address
+		if pair[0] == a && os.Getenv("RESTORE_ROTATE") == "true" {
+			address, retire = restoreRelay(t, address)
+			t.Logf("initial standby route %s", address)
+		}
+		_, err := pair[0].operator.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{FrontendAddress: address, EnableRemoteClusterConnection: true, EnableReplication: true})
 		must(err)
 	}
 	must(awaitRestore(ctx, "global registered", func(ctx context.Context) error {
@@ -408,7 +479,9 @@ func TestRestoreTransport(t *testing.T) {
 	if outage {
 		require.False(t, ring)
 		a.env = append(a.env, "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "RESTORE_OVERLAP=1")
-		if side == "rust" {
+		if side == "rust" && retire != nil {
+			a.env = append(a.env, "TEMPORAL_WORKER_RESTORE_EVAL_TARGET="+target, "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVER_PEERS=true")
+		} else if side == "rust" {
 			a.env = append(a.env, "TEMPORAL_WORKER_RESTORE_EVAL_TARGET="+target, "TEMPORAL_WORKER_RESTORE_EVAL_PEER=standby")
 		} else {
 			must(os.WriteFile(filepath.Join(dir, "target.id"), []byte(id), 0600))
@@ -540,7 +613,7 @@ func TestRestoreTransport(t *testing.T) {
 	if transfer {
 		identity, schedule, start = transferRestore(t, ctx, a, owner, selected, successor, controlID, first, run.GetRunID())
 	} else if outage {
-		start = outageRestore(t, ctx, a, b, side, identity, run.GetRunID(), job, runs)
+		start = outageRestore(t, ctx, a, b, side, identity, run.GetRunID(), job, runs, retire)
 	}
 	var result restore.RefreshStats
 	must(run.Get(ctx, &result))
@@ -596,7 +669,7 @@ func TestRestoreTransport(t *testing.T) {
 		}))
 		data, err := os.ReadFile(filepath.Join(dir, "namespace-logs", c.name+"-go.log"))
 		must(err)
-		if outage && c == b {
+		if outage && retire == nil && c == b {
 			recovered, err := os.ReadFile(filepath.Join(dir, "namespace-logs", "standby-recovered.log"))
 			must(err)
 			require.Equal(t, 2, strings.Count(string(recovered), "RESTORE_RECEIVED "))
