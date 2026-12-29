@@ -85,7 +85,7 @@ async fn startup_lookup() {
             Err(PersistenceError::DeadlineExceeded("timeout".into())),
             FAILED,
         ),
-        ("invalid", row(DataBlob::proto3(&[0xff])), FAILED),
+        ("invalid", row(DataBlob::proto3([0xff])), FAILED),
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let manager = MetadataManager::new(

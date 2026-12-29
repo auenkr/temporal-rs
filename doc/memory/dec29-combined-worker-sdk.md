@@ -7,4 +7,8 @@ This candidate starts at `wip/dec29-combined-matching` (`6e5c15197`). Neither th
 - `1dce034e4` adds the [registration checks](worker-parent-registration.md) and [host-based parent identity](worker-parent-identity.md) through `f274236e1`. Other queues retain their prior identity. The parent turnover experiment and relay-specific SQL changes stay separate.
 - `a6443cbbf` takes `7d982c3fc..e0c5c43e5` with manual triggers only. It preserves migration count and list bindings. [WaitHandover](worker-wait-handover.md) used a recording History provider. [Startup](worker-preflight.md) checks the system namespace before managers start. [Drain](worker-drain.md) keeps named health observable while joining managers. The [live comparison](worker-drain-live.md) exercised four activity handoffs with simulated lag.
 
-No per-host builder, stock queue activation or live cross-cluster handover is included. The combined branch requires its own validation.
+No per-host builder, stock queue activation or live cross-cluster handover is included.
+
+## First combined check
+
+[Job 162564117587](https://github.com/auenkr/temporal-rs/actions/runs/52542635601/job/162564117587) on `cf1f2520d` failed Clippy at system_namespace/tests.rs line 88. The invalid protobuf test borrowed an array that already implements the required trait. Formatting, build, Rust tests, Go harness, cleanup parity and protobuf comparison passed. Evaluations were skipped. The separate correction removes only the needless borrow and retains the malformed byte and expected failure.
