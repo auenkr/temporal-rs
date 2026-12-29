@@ -1,0 +1,53 @@
+name: Verify offline expiry and prior timer evidence
+on:
+  push:
+    branches: [wip/dec29-6d9c48-timer-expiry]
+    paths: [.github/workflows/timer-retained.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    env:
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ruby -ryaml -e 'abort unless YAML.load_file(ARGV.first).fetch(true).keys==["workflow_dispatch"]' .github/workflows/temporal-sdk-timer-handoff.yml
+          while read -r dir run id sha name; do
+            api="repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+            gh api "$api" > meta.json
+            jq -e --argjson id "$id" --argjson run "$run" --arg sha "$sha" --arg name "$name" '
+              .id==$id and .name==$name and .expired==false and .workflow_run.id==$run and .workflow_run.head_sha==$sha' meta.json
+            gh api "$api/zip" > saved.zip
+            echo "$(jq -r '.digest|split(":")[1]' meta.json)  saved.zip" | sha256sum -c
+            unzip -q saved.zip -d "$dir"
+            test "$(cat "$dir/revision")" = "$sha"
+            test "$(cat "$dir/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
+          done <<'PAIRS'
+          static 52520383717 18144039595 3cf1be701c6a04269ae79396d4374fdf2743a811 temporal-sdk-timer
+          live 52522949283 18146217196 215ff150a3808144bac6badb4de9fe88ac7c6acb temporal-sdk-timer-handoff
+          offline 52526727130 18147891307 2e789161c8b1f1abba43ecb11c84d6ec540294a8 temporal-sdk-timer-expiry
+          PAIRS
+          python3 evals/scripts/check-sdk-timer.py static
+          export CANARY_TIMER_HANDOFF=true
+          python3 evals/scripts/check-sdk-timer.py live
+          export CANARY_TIMER_EXPIRY=true
+          python3 evals/scripts/check-sdk-timer.py offline
+          for arm in gggg grgg; do
+            file="offline/$arm/$(jq -r .run offline/$arm/timer.json).json"
+            cp "$file" original.json
+            jq '.events[12].eventType="EVENT_TYPE_TIMER_CANCELED"' original.json > "$file"
+            if python3 evals/scripts/check-sdk-timer.py offline >bad 2>&1; then exit 1; fi
+            grep -F "ValueError: sequence" bad
+            jq '.events[-2].eventType="EVENT_TYPE_TIMER_FIRED"' original.json > "$file"
+            if python3 evals/scripts/check-sdk-timer.py offline >bad 2>&1; then exit 1; fi
+            grep -F "ValueError: sequence" bad
+            mv original.json "$file"
+          done
