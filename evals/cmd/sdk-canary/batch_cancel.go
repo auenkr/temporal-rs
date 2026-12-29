@@ -48,17 +48,23 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 	var runs []client.WorkflowRun
 	var targets []*common.Execution
 	ids := map[string]string{}
-	for _, name := range []string{"target-1", "target-2", "target-3", "control"} {
+	prefix := ""
+	names := []string{"target-1", "target-2", "target-3", "control"}
+	if os.Getenv("CANARY_BATCH_QUERY") == "true" {
+		prefix = ns + "-"
+		names = append(names, "targetX-1")
+	}
+	for _, name := range names {
 		run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-			ID: name, TaskQueue: "sdk-canary", WorkflowExecutionTimeout: 4 * time.Minute,
+			ID: prefix + name, TaskQueue: "sdk-canary", WorkflowExecutionTimeout: 4 * time.Minute,
 		}, BatchTarget)
 		if err != nil {
 			return err
 		}
 		runs = append(runs, run)
 		ids[name] = run.GetRunID()
-		if name != "control" {
-			targets = append(targets, &common.Execution{BusinessId: name, RunId: run.GetRunID(), Type: enum.EXECUTION_TYPE_WORKFLOW})
+		if strings.HasPrefix(name, "target-") {
+			targets = append(targets, &common.Execution{BusinessId: run.GetID(), RunId: run.GetRunID(), Type: enum.EXECUTION_TYPE_WORKFLOW})
 		}
 	}
 	waiting := func(r client.WorkflowRun) error {
@@ -77,10 +83,19 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 			return err
 		}
 	}
-	const job, identity, reason = "cancel-job", "batch-canceler", "scoped cancellation"
+	const identity, reason = "batch-canceler", "scoped cancellation"
+	job := prefix + "cancel-job"
+	query := ""
+	if prefix != "" {
+		query = fmt.Sprintf("WorkflowId STARTS_WITH '%starget-' AND WorkflowType = 'BatchTarget'", prefix)
+		if err := preflightBatch(ctx, c, ns, dir, query, runs); err != nil {
+			return err
+		}
+		targets = nil
+	}
 	svc := c.WorkflowService()
 	_, err := svc.StartBatchOperation(ctx, &api.StartBatchOperationRequest{
-		Namespace: ns, JobId: job, Reason: reason, TargetExecutions: targets,
+		Namespace: ns, JobId: job, Reason: reason, TargetExecutions: targets, VisibilityQuery: query,
 		Operation: &api.StartBatchOperationRequest_CancellationOperation{
 			CancellationOperation: &batch.BatchOperationCancellation{Identity: identity},
 		},
@@ -96,7 +111,7 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 		return err
 	}
 	if desc.JobId != job || desc.State != enum.BATCH_OPERATION_STATE_COMPLETED || desc.OperationType != enum.BATCH_OPERATION_TYPE_CANCEL_WORKFLOW ||
-		desc.Identity != identity || desc.Reason != reason || desc.Query != "" || desc.CompleteOperationCount != 3 || desc.FailureOperationCount != 0 || len(desc.Executions) != 3 {
+		desc.Identity != identity || desc.Reason != reason || desc.Query != query || desc.CompleteOperationCount != 3 || desc.FailureOperationCount != 0 || len(desc.Executions) != len(targets) {
 		return fmt.Errorf("unexpected batch result %v", desc)
 	}
 	for i, target := range targets {
@@ -118,31 +133,33 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 	if err != nil {
 		return err
 	}
-	ids[job] = jobInfo.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+	ids["cancel-job"] = jobInfo.GetWorkflowExecutionInfo().GetExecution().GetRunId()
 	for _, r := range runs[:3] {
 		if err := r.Get(ctx, nil); !temporal.IsCanceledError(err) {
 			return fmt.Errorf("expected canceled %s: %v", r.GetID(), err)
 		}
 	}
-	if err := waiting(runs[3]); err != nil {
-		return err
-	}
-	control, err := c.DescribeWorkflowExecution(ctx, "control", ids["control"])
-	if err != nil || control.GetWorkflowExecutionInfo().GetStatus() != enum.WORKFLOW_EXECUTION_STATUS_RUNNING {
-		return fmt.Errorf("control no longer running: %v", err)
-	}
-	if err := save("control-open", control); err != nil {
-		return err
-	}
-	if err := c.SignalWorkflow(ctx, "control", ids["control"], "finish", "untouched"); err != nil {
-		return err
-	}
-	var result string
-	if err := runs[3].Get(ctx, &result); err != nil || result != "untouched" {
-		return fmt.Errorf("control %q: %v", result, err)
+	for i, r := range runs[3:] {
+		if err := waiting(r); err != nil {
+			return err
+		}
+		control, err := c.DescribeWorkflowExecution(ctx, r.GetID(), r.GetRunID())
+		if err != nil || control.GetWorkflowExecutionInfo().GetStatus() != enum.WORKFLOW_EXECUTION_STATUS_RUNNING {
+			return fmt.Errorf("control no longer running: %v", err)
+		}
+		if err := save(names[i+3]+"-open", control); err != nil {
+			return err
+		}
+		if err := c.SignalWorkflow(ctx, r.GetID(), r.GetRunID(), "finish", "untouched"); err != nil {
+			return err
+		}
+		var result string
+		if err := r.Get(ctx, &result); err != nil || result != "untouched" {
+			return fmt.Errorf("control %q: %v", result, err)
+		}
 	}
 	for name, id := range ids {
-		if _, err := collect(ctx, c, dir, name, id); err != nil {
+		if _, err := collect(ctx, c, dir, prefix+name, id); err != nil {
 			return err
 		}
 	}
@@ -161,7 +178,7 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 		if err != nil {
 			return err
 		}
-		if len(page.Executions) != 4 || len(page.NextPageToken) != 0 {
+		if len(page.Executions) != len(names) || len(page.NextPageToken) != 0 {
 			return fmt.Errorf("unexpected public visibility count %d", len(page.Executions))
 		}
 		for _, row := range page.Executions {

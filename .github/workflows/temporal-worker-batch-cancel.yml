@@ -1,6 +1,11 @@
 name: Public workflow batch cancellation
 on:
   workflow_dispatch:
+    inputs:
+      visibility_query:
+        type: boolean
+        description: Preflight five runs and cancel three by scoped visibility query
+        default: false
 permissions:
   contents: read
 jobs:
@@ -17,6 +22,7 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_BATCH_CANCEL: 'true'
+      CANARY_BATCH_QUERY: ${{ inputs.visibility_query && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -52,7 +58,12 @@ jobs:
           go -C evals build -mod=readonly -o ../bin/canary-cluster ./cmd/canary-cluster
           gofmt -d evals/cmd/check-canary-sql/*.go >> results/format.patch
           go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
-          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          overlay=()
+          if [[ "$CANARY_BATCH_QUERY" == true ]]; then
+            python3 evals/scripts/batch-query-overlay.py "$RUNNER_TEMP"
+            overlay=(-overlay="$RUNNER_TEMP/batch-list.json")
+          fi
+          CGO_ENABLED=0 go -C go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
           sha256sum bin/sdk-canary bin/canary-cluster bin/check-canary-sql "$GO_SERVER" > results/binaries.sha256
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -83,14 +94,18 @@ jobs:
         shell: bash
         run: |
           python3 evals/scripts/check-batch-cancel.py "$RESULTS" | tee "$RESULTS/summary.txt"
+          counts='executions=5 current=5 histories=5 visibility=5 canceled=3 completed=2'
+          if [[ "$CANARY_BATCH_QUERY" == true ]]; then
+            counts='executions=6 current=6 histories=6 visibility=6 canceled=3 completed=3'
+          fi
           for arm in gggg gggr; do
-            grep -Fx "$arm SQL verified executions=5 current=5 histories=5 visibility=5 canceled=3 completed=2" "$RESULTS/sql-$arm.txt"
+            grep -Fx "$arm SQL verified $counts" "$RESULTS/sql-$arm.txt"
           done
           test ! -s "$RESULTS/format.patch"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: temporal-worker-batch-cancel
+          name: ${{ env.CANARY_BATCH_QUERY == 'true' && 'temporal-worker-batch-query' || 'temporal-worker-batch-cancel' }}
           path: results
           if-no-files-found: error
           retention-days: 7
