@@ -12,7 +12,7 @@ route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
 1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
-contains eighteen workflows with workflow_dispatch only. It includes the
+contains twenty-one workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
 branches or validation triggers. The cold replay adds one History runtime
 change after the thirteen-workflow suite.
@@ -22,6 +22,10 @@ change after the thirteen-workflow suite.
 | Temporal public SDK canary | none | 16 static service combinations with stopped SQL |
 | Temporal SDK reset across signals | none or mixed | Two homogeneous arms, optionally three additional Frontend and History pairs |
 | SDK local activity restart and replay | none | Odd and even decisions, retry and replay after graceful worker replacement |
+| SDK local activity restart and replay | loss | Kill the first callback before marker persistence |
+| SDK local marker History handoff | none | Hand off after the first application worker exits cleanly |
+| Temporal SDK reset after History replacement | none | Preserve both committed signals across a History handoff before reset |
+| Temporal SDK search across service replacement | none | Verify open membership and alias persistence across both Frontend and History directions |
 | Temporal SDK search attributes | none | Typed aliases, open and closed filters, SQL mapping |
 | Public SDK history and visibility archival | none | Filestore reads after primary deletion across four pairs |
 | Temporal live SDK rollback | none | Graceful signal wait with stopped SQL |
@@ -632,3 +636,45 @@ SQL queries were repeated. The integrated checks do not establish a
 fresh eighteen-workflow pass. Mid-attempt local loss and live search
 and archive replacements are separate work. The [batch accounting
 failures](cadence-canary-coverage.md#proof-and-limits) remain open.
+
+## Combined live probes on 902d20460
+
+Take **c7a49e537**, **9e045fa88**, **fe471f2c8** and this note in order.
+If the live reset is already present through 9e045fa88, start at
+fe471f2c8. The latter reconciles the local loss delta through d7974388a,
+local History handoff through 7a80c18c2 and search replacement through
+e3e1b654e. Do not also apply the source picks or temporary verification
+triggers. The search cursor follow-up and archive replacement are separate.
+
+| Mode | Original run | Retained artifact |
+|---|---|---|
+| [Live reset](temporal-sdk-reset-handoff.md) | [52516042085](https://github.com/auenkr/temporal-rs/actions/runs/52516042085/job/162473382122) | 18142522332 |
+| [Local worker loss](sdk-local-loss.md) | [52513836138](https://github.com/auenkr/temporal-rs/actions/runs/52513836138/job/162465939794) | 18140824188 |
+| [Local marker handoff](sdk-local-history-handoff.md) | [52515866332](https://github.com/auenkr/temporal-rs/actions/runs/52515866332/job/162472831777) | 18141904976 |
+| [Search replacement](sdk-canary-search.md) | [52514745036](https://github.com/auenkr/temporal-rs/actions/runs/52514745036/job/162469012575) | 18143150525 |
+
+The launcher rejects CANARY_LOCAL_LOSS without CANARY_LOCAL_ACTIVITY.
+CANARY_LOCAL_HISTORY requires a clean application worker exit after the
+marker and before replacing History. It cannot combine with loss.
+CANARY_RESET_HANDOFF and CANARY_LOCAL_HISTORY each allow only gggg and
+grgg. Both use held SQL checks but require distinct task queues, workflow
+types and signal boundaries. CANARY_SEARCH_SWAP requires
+CANARY_SEARCH_ATTRIBUTES and selects Frontend for gggg and rrgg, History
+for grgg and rggg. Static and multi-step cursor flags remain separate.
+
+[Actions 52518092326, job 162480298208](https://github.com/auenkr/temporal-rs/actions/runs/52518092326/job/162480298208)
+passed at 7931f6ef9, adding only the temporary verification workflow.
+It checked 21 manual triggers, formatting, both launchers and public
+clients, SDK dependencies and the SQL reader build. TestDedicatedMode
+and TestDedicatedModeOptions passed along with three pre-start flag
+rejections. The verifier checked identities, revisions, Go pins and
+digests of the four archives above and the preceding five sources.
+
+The SDK replayed ten local histories (four graceful, four loss, two
+marker handoffs) and matched both held marker prefixes per handoff.
+Loss records showed no marker before reaping. Both reset directions
+passed the public and held identity checks. All four search replacements
+passed nine queries per arm with unchanged aliases. The job matched
+retained SQL outputs without starting servers or querying databases.
+It did not repeat the full service suite. The separate strict batch
+accounting failures remain open.

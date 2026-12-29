@@ -1,6 +1,6 @@
 # Temporal manual canaries against the Cadence case list
 
-**2026-12-29.** The 18 manual workflows cover all 15 reference
+**2026-12-29.** The 21 manual workflows cover all 15 reference
 families to some degree. Six have equivalent observable checks and nine
 have partial coverage. Batch accounting after Worker loss remains failed.
 
@@ -13,8 +13,8 @@ open that implementation. Its checker needs at least one completion per
 enabled type, permits continued predecessors and rejects other required
 closes. Expected cancellation or termination of nested targets is separate.
 
-The Temporal snapshot is [64f92e99f](https://github.com/auenkr/temporal-rs/tree/64f92e99fa0bca16a8fa72ba9e88b573ed353ce9/evals/cmd/sdk-canary)
-with [18 manual workflows](sdk-canary-runbook.md), Go server
+The Temporal snapshot is [fe471f2c8](https://github.com/auenkr/temporal-rs/tree/fe471f2c855a52bd314412d60f09564de58a32e3/evals/cmd/sdk-canary)
+with [21 manual workflows](sdk-canary-runbook.md), Go server
 `6f1263af4e13f70502187053004d4680d582e043`, Go SDK v1.51.0 and disposable
 PostgreSQL. The [root](../../evals/cmd/sdk-canary/main.go) combines
 several behaviors. The [checker](../../evals/scripts/check-sdk-canary.py)
@@ -25,6 +25,8 @@ checked manual triggers and retained evidence. Live comparisons below
 come from their own revisions. No single run exercised this entire snapshot.
 The [combined launcher check](https://github.com/auenkr/temporal-rs/actions/runs/52515228576/job/162470642261)
 verified the 18 manual triggers and replayed five retained archives.
+The [live consolidation check](https://github.com/auenkr/temporal-rs/actions/runs/52518092326/job/162480298208)
+verified 21 manual triggers and nine archives without new service runs.
 See [integration details](sdk-canary-manual-candidate.md#consolidated-public-sdk-coverage-on-91ec31a0e).
 
 **Equivalent** means the main observable behavior was checked with the
@@ -43,16 +45,16 @@ Other repository tests and Cadence's completion totals do not count here.
 | [concurrent-execution](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/concurrentExec.go) | Partial · [Soak][soak] reached three open Go roots and four Rust roots. [Cold replay][cold] reconstructed 361 events with matching public pages. | These are separate tests. No sliding window of concurrent activities within one paginated workflow. |
 | [query](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/query.go) | Equivalent · [Reset][reset] queries ready, ready/A and ready/A/B on one open run, then ready/A/B on its successor. | The client issues the queries directly. Cadence uses activities. |
 | [timeout](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/timeout.go) | Partial · [Application loss][loss] forces StartToClose expiry and a successful second attempt. | The workflow never has to catch a terminal activity timeout and reject a spurious success. |
-| [localactivity](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/localactivity.go) | Equivalent · [Local decisions][local] select odd and even remote echoes. The even case retries locally. The replacement worker and offline replay reuse persisted markers. | Graceful application restart after marker persistence only. |
+| [localactivity](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/localactivity.go) | Equivalent · [Local decisions][local] select odd and even remote echoes. The even case retries locally. The replacement worker and offline replay reuse persisted markers. | [Loss before persistence](sdk-local-loss.md) repeats local work. [History replacement](sdk-local-history-handoff.md) preserves the stored marker. These are separate windows. |
 | [cancellation](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/cancellation.go) | Partial · [Explicit cancellation][cancel] checks targeted workflow cancellation and an untouched control. | No child context cancellation, activity-issued cancellation or external cancel with a typed cancellation observed by the parent. |
 | [retry](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/retry.go) | Partial · [Static matrix][static] forces failure then attempt two. [Application loss][loss] covers timeout recovery across 16 mixes in two source runs. | No parallel failure and heartbeat-timeout retries carrying durable progress through multiple attempts. |
-| [reset](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/reset.go) | Partial · [Reset][reset] and [mixed reset][mixed] verify the saved task, shared prefix, reapplied signal, new current ID and terminal histories. | The probe resets an open top-level run. The Cadence child and pending-activity sequence remains open. |
+| [reset](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/reset.go) | Partial · [Reset][reset] and [mixed reset][mixed] verify the saved task, shared prefix, reapplied signal, new current ID and terminal histories. | [History replacement](temporal-sdk-reset-handoff.md) also passed on an open top-level run. The Cadence child and pending-activity sequence remains open. |
 
 ## Advanced cases
 
 | Pinned case | Temporal evidence | Remaining difference |
 |---|---|---|
-| [searchAttributes](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/searchAttributes.go) | Equivalent · [Typed search][search] checks keyword and integer aliases, four upserts per arm, filtered membership, counts and persisted values. | PostgreSQL only. No Elasticsearch or Cadence time-window predicate. |
+| [searchAttributes](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/searchAttributes.go) | Equivalent · [Typed search][search] checks keyword and integer aliases, four upserts per arm, filtered membership, counts and persisted values. | Four [service swaps](sdk-canary-search.md) retained aliases on PostgreSQL. No Elasticsearch or Cadence time-window predicate. |
 | [batch](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/batch.go) | Partial · [Explicit cancellation][cancel] and [six-page selection][chain] exercised Go and Rust system Workers with Go Frontend, History and Matching. Eleven selected targets and two exclusions were checked in the chain. | Cadence terminates a nested population and checks counts. Cancellation of independent roots has different terminal and parent effects. Recovery failures remain below. |
 | [archival.history](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/historyArchival.go) | Equivalent · [Filestore][archive] returned eight archived histories identical to the live originals after primary deletion. | Short histories and local files only. No large-result stress or remote provider. |
 | [archival.visibility](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/visibilityArchival.go) | Equivalent · [Filestore][archive] checks filtered identities, memo, status and length after live visibility drained and SQL rows disappeared. | One matching row per filter. No multi-page archive traversal. |

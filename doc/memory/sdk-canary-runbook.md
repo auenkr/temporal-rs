@@ -10,7 +10,7 @@ missing cases and the separate batch accounting failures.
 
 ## Before you run
 
-* This guide covers the 18 manual workflows at `64f92e99f`. The previous
+* This guide covers the 21 manual workflows at `fe471f2c8`. The previous
   suite at `0cda125b3` lacks cold replay. The combined revision
   `bffe90552` has 12 and lacks cold replay, split append, reverse append and
   the six-page batch option. Check the selected ref before comparing runs.
@@ -31,9 +31,6 @@ missing cases and the separate batch accounting failures.
   No external cluster, database or production credentials are needed.
 
 ## Choose a baseline and artifact
-The [History replacement reset follow-up](temporal-sdk-reset-handoff.md)
-adds a separate no-input workflow on `c7a49e537`. Its artifact is
-`temporal-sdk-reset-handoff`. Both directions keep Go peers fixed.
 
 Arm letters are **Frontend, History, Matching, system Worker** in that
 order. `g` means Go and `r` means Rust. Compare with `gggg` in the same
@@ -45,12 +42,15 @@ application worker crash exercise different processes.
 All inputs are booleans, initially false. Leave unlisted inputs off.
 Each workflow file is under [workflows](../../.github/workflows/) and
 uses its default artifact name plus `.yml` as the filename, except for
-`temporal-sdk-local-activity.yml`.
+`temporal-sdk-local-activity.yml` and `temporal-sdk-local-history.yml`.
 
 | GitHub Actions workflow | Default comparison | Default artifact |
 |---|---|---|
 | Temporal public SDK canary | 16 static mixes, three roots each | `temporal-sdk-canary` |
 | [Temporal SDK reset across signals](temporal-sdk-reset-signals.md) | Two homogeneous arms, forked histories and SQL pointers | `temporal-sdk-reset-signals` |
+| [Temporal SDK reset after History replacement](temporal-sdk-reset-handoff.md) | Swap History in both directions after two signals and before reset | `temporal-sdk-reset-handoff` |
+| [SDK local marker History handoff](sdk-local-history-handoff.md) | Swap History after the marker and before the replacement application worker starts | `sdk-local-history` |
+| [Temporal SDK search across service replacement](sdk-canary-search.md) | Four Frontend or History changes with stable typed aliases | `temporal-sdk-search-swap` |
 | [SDK local activity restart and replay](sdk-local-activity.md) | Local choices, retry markers, remote echo and offline replay | `sdk-local-activity` |
 | [Temporal SDK search attributes](sdk-canary-search.md) | Typed aliases, filtered membership, counts and SQL | `temporal-sdk-search-attributes` |
 | [Public SDK history and visibility archival](sdk-archive-canary.md) | Four Frontend and History pairs, local filestore after primary deletion | `temporal-sdk-archive` |
@@ -70,12 +70,13 @@ uses its default artifact name plus `.yml` as the filename, except for
 
 ## Optional inputs
 
-Only the following five workflows take inputs. For each row enable the
+Only the following six workflows take inputs. For each row enable the
 named option unless the row calls for a combination.
 
 | Workflow | Input | Effect and artifact |
 |---|---|---|
 | Reset across signals | `mixed` | Add grgg, rggg and rrgg to gggg and rrrr, `temporal-sdk-reset-mixed` |
+| Local activity restart | `loss` | Kill the first worker before the marker is durable, same `sdk-local-activity` artifact |
 | Live rollback | `open_sql` | Graceful held snapshots, same default artifact |
 | Live rollback | `crash` | SIGKILL during signal wait, `temporal-sdk-crash` |
 | Live rollback | `activity_crash` | SIGKILL during attempt two, implies crash, `temporal-sdk-activity-crash` |
@@ -107,7 +108,8 @@ implies `visibility_query`. Only the most specific artifact is uploaded.
    `sql-cold-rrrr.txt`. The separate control uses `sql-gggg.txt`.
    PostgreSQL stays running. For held reads inspect
    `live/`. Local activity uses per-arm logs, callback files and result files
-   without SQL. Archive SQL reports contain three zero counts per arm.
+   without SQL for both restart options. The separate local History handoff
+   adds open snapshots and `<arm>/closed-sql.txt`. Archive SQL reports contain three zero counts per arm.
    A passed rejection control means the checker rejected altered
    evidence. Artifact replay cannot repeat the original database reads.
 3. Record public outcomes, SQL results and strict gate failures separately.
