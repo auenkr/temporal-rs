@@ -66,6 +66,21 @@ func historyPages(ctx context.Context, c client.Client, dir, id, run string) err
 				}); err != nil {
 					return err
 				}
+				// The process can be healthy while the SDK channel is still
+				// reconnecting. Probe it without consuming the saved cursor.
+				if err := poll(ctx, func() error {
+					desc, err := c.DescribeWorkflowExecution(ctx, id, run)
+					if err != nil {
+						return err
+					}
+					info := desc.GetWorkflowExecutionInfo()
+					if info.GetExecution().GetRunId() != run || info.GetCloseTime() == nil {
+						return fmt.Errorf("expected closed predecessor %s", run)
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
 			}
 		}
 		if err := write(path, fmt.Sprintf("%d.json", size), pages); err != nil {
