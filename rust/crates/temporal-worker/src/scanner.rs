@@ -162,7 +162,18 @@ pub(crate) fn history_request(namespace: &str, identity: &str) -> StartWorkflowE
     request
 }
 
-type StartRequest = fn(&str, &str) -> StartWorkflowExecutionRequest;
+pub(crate) fn executions_request(namespace: &str, identity: &str) -> StartWorkflowExecutionRequest {
+    let mut request = start_request(namespace, identity);
+    request.workflow_id = executions::WORKFLOW_ID.into();
+    request.workflow_type = Some(WorkflowType {
+        name: executions::WORKFLOW_TYPE.into(),
+    });
+    request.task_queue.as_mut().unwrap().name = executions::TASK_QUEUE.into();
+    request.workflow_run_timeout = Some(Default::default());
+    request
+}
+
+pub(crate) type StartRequest = fn(&str, &str) -> StartWorkflowExecutionRequest;
 pub(crate) async fn start_queue(
     frontend: &dyn WorkflowService,
     namespace: &str,

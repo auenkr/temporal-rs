@@ -30,6 +30,45 @@ impl WorkflowService for Frontend {
 }
 
 #[tokio::test(start_paused = true)]
+async fn execution_cron_matches_pinned_go() {
+    let running = ServiceError::workflow_execution_already_started(
+        "running",
+        WorkflowExecutionAlreadyStartedFailure::default(),
+    );
+    let frontend = Frontend {
+        errors: Mutex::new(vec![running.into(), Status::unavailable("retry")]),
+        ..Default::default()
+    };
+    let stop = CancellationToken::new();
+    start_queue(&frontend, "evals-cron", "worker", &stop, executions_request).await;
+    stop.cancel();
+    start_queue(&frontend, "evals-cron", "worker", &stop, executions_request).await;
+    let requests = frontend.requests.into_inner().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_ne!(requests[0].request_id, requests[1].request_id);
+    for r in requests {
+        assert_eq!(r.namespace, "evals-cron");
+        assert_eq!(r.identity, "worker");
+        assert!(r.input.is_none());
+        let options = serde_json::json!([
+            r.workflow_id,
+            r.workflow_type.unwrap().name,
+            r.task_queue.unwrap().name,
+            r.cron_schedule,
+            r.workflow_id_reuse_policy,
+            r.workflow_run_timeout.unwrap().seconds,
+        ]);
+        if let Ok(path) = std::env::var("GO_EXECUTION_OPTIONS") {
+            let bytes = std::fs::read(path).unwrap();
+            let expected: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(options, expected);
+        }
+        assert_eq!(options[0], "temporal-sys-executions-scanner");
+        assert_eq!(options[5], 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn starts_until_the_workflow_runs() {
     let running = ServiceError::workflow_execution_already_started(
         "running",

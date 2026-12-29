@@ -59,6 +59,7 @@ pub fn validate(
 
 pub mod dry_run;
 
+pub const WORKFLOW_ID: &str = "temporal-sys-executions-scanner";
 pub const WORKFLOW_TYPE: &str = "temporal-sys-executions-scanner-workflow";
 pub const TASK_QUEUE: &str = "temporal-sys-executions-scanner-taskqueue-0";
 pub const ACTIVITY: &str = "temporal-sys-executions-scanner-scvg-activity";

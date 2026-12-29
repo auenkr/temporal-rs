@@ -59,6 +59,7 @@ pub struct Global {
     reclaim_visibility: Option<ReclaimVisibility>,
     history_scan: Option<HistoryScan>,
     bound_scanners: std::collections::BTreeMap<&'static str, Registry>,
+    executions_starter: Option<Arc<dyn WorkflowService>>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
     global_identity: Option<String>,
 }
@@ -108,6 +109,7 @@ impl Global {
             global_identity: None,
             history_scan: None,
             bound_scanners: Default::default(),
+            executions_starter: None,
         })
     }
 
@@ -250,15 +252,14 @@ impl Global {
         if let Some(queues) = migration {
             result.extend(queues);
         }
+        // Go's scanner.Start registers the same handlers on its SQL scanner
+        // queues. Include only dependencies admitted by the startup guards.
+        let mut scan = Registry::new();
         if let Some((tasks, _)) = &self.scanner {
-            let mut scan = Registry::new();
             scanner::register_workflow(&mut scan);
             scanner::register_activities(&mut scan, tasks.clone(), self.metrics.clone());
-            scan.run_activities_as(scanner::activity_caller());
-            result.push((scanner::TASK_QUEUE, scan));
         }
         if let Some(history) = &self.history_scan {
-            let mut scan = Registry::new();
             scanner::history::register_workflow(&mut scan);
             let qps = keys::SCANNER_PERSISTENCE_MAX_QPS.get(&self.config);
             scanner::history::register_limited(
@@ -271,7 +272,12 @@ impl Global {
                     .to_std(),
                 move || qps.get(),
             );
-            scan.run_activities_as(scanner::activity_caller());
+        }
+        scan.run_activities_as(scanner::activity_caller());
+        if self.scanner.is_some() {
+            result.push((scanner::TASK_QUEUE, scan.clone()));
+        }
+        if self.history_scan.is_some() {
             result.push((scanner::history::TASK_QUEUE, scan));
         }
         result.extend(self.bound_scanners());
@@ -306,8 +312,13 @@ impl Global {
         };
         options.client_name = client_name::SERVER;
         options.client_version = SERVER_VERSION;
-        // Go injects os.Hostname into workerManager. The standalone
-        // parent-close processor instead receives the advertised address.
+        // Service.initScanner and parent-close receive the membership address.
+        // workerManager receives os.Hostname. Keep ring placement unchanged.
+        if self.global_identity.is_some()
+            && matches!(queue, scanner::TASK_QUEUE | scanner::history::TASK_QUEUE)
+        {
+            options.identity.clone_from(&self.parent_identity);
+        }
         if let Some(owner) = &self.global_identity
             && matches!(
                 queue,
@@ -361,31 +372,27 @@ impl NamespaceRuntime for Global {
             // Drain the startup RPC before winding down the queue workers.
             let group = CancellationToken::new();
             let startup = stop.child_token();
-            let starter = self.scanner.as_ref().map(|(_, client)| {
+            let mut starters = JoinSet::new();
+            let task_client = self.scanner.as_ref().map(|(_, client)| client);
+            let history_client = self.history_scan.as_ref().map(|h| &h.frontend);
+            for (client, make) in [
+                (task_client, scanner::start_request as scanner::StartRequest),
+                (history_client, scanner::history_request),
+                (
+                    self.executions_starter.as_ref(),
+                    scanner::executions_request,
+                ),
+            ] {
+                let Some(client) = client else { continue };
                 let client = client.clone();
                 let namespace = self.namespace.clone();
                 let identity = plan.options.identity.clone();
                 let token = startup.clone();
-                tokio::spawn(async move {
-                    scanner::start_with_retry(client.as_ref(), &namespace, &identity, &token).await;
-                })
-            });
-            let history_starter = self.history_scan.as_ref().map(|h| {
-                let client = h.frontend.clone();
-                let namespace = self.namespace.clone();
-                let identity = plan.options.identity.clone();
-                let token = startup.clone();
-                tokio::spawn(async move {
-                    scanner::start_queue(
-                        client.as_ref(),
-                        &namespace,
-                        &identity,
-                        &token,
-                        scanner::history_request,
-                    )
-                    .await;
-                })
-            });
+                starters.spawn(async move {
+                    scanner::start_queue(client.as_ref(), &namespace, &identity, &token, make)
+                        .await;
+                });
+            }
             let mut tasks = JoinSet::new();
             let leases = worker::HeartbeatGroup::new(&self.namespace, queues.len());
             for (queue, registry) in queues {
@@ -405,20 +412,15 @@ impl NamespaceRuntime for Global {
                 done=tasks.join_next()=>done,
             };
             startup.cancel();
-            let started = match starter {
-                Some(task) => task.await,
-                None => Ok(()),
-            };
-            let history_started = match history_starter {
-                Some(task) => task.await,
-                None => Ok(()),
-            };
+            let mut started = Ok(());
+            while let Some(result) = starters.join_next().await {
+                started = started.and(result);
+            }
             group.cancel();
             let mut results = completed.into_iter().collect::<Vec<_>>();
             while let Some(result) = tasks.join_next().await {
                 results.push(result);
             }
-            history_started.map_err(|e| RuntimeError::Start(e.to_string()))?;
             started.map_err(|e| RuntimeError::Start(e.to_string()))?;
             for result in results {
                 result

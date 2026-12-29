@@ -1,0 +1,111 @@
+name: Guarded Worker scanner registration
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      SQL_PLUGIN: postgres12
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_scanner_eval
+      VISIBILITY_DBNAME: temporal_scanner_eval_visibility
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      SCANNER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scanner
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scanner.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Build the Rust worker
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global.rs,global/isolation.rs}
+          cargo build -p temporal-server --locked --features worker-batch
+          cargo build -p temporal-worker --locked --features sdk --example scanner
+          cargo test --locked -p temporal-worker --lib global::
+          cargo test --locked -p temporal-server --features worker-batch --lib scanner_target::
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Check pinned Go scanner worker identity with a membership address
+        working-directory: go
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          src="$PWD/service/worker/scanner/scanner_test.go"
+          sed -e '/"go.temporal.io\/sdk\/client"/a\ sdkworker "go.temporal.io/sdk/worker"' \
+              -e 's/NewHostInfoFromAddress("localhost")/NewHostInfoFromAddress("127.0.0.1:7239")/' \
+              -e 's/sc.TaskQueueName, gomock.Any()/sc.TaskQueueName, gomock.Cond(func(o sdkworker.Options) bool { return o.Identity == "temporal-system@127.0.0.1:7239" })/' \
+              "$src" > "$RUNNER_TEMP/check_test.go"
+          grep -F 'gomock.Cond' "$RUNNER_TEMP/check_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$src" "$RUNNER_TEMP/check_test.go" > "$RUNNER_TEMP/identity.json"
+          go test -tags disable_grpc_modules,test_dep -vet=off -overlay="$RUNNER_TEMP/identity.json" -count=1 -v ./service/worker/scanner -run '^TestScanner$/^TestScannerEnabled$/^(HistoryScannerSQL|TaskQueueScannerSQL|AllScannersSQL)$' | tee "$RUNNER_TEMP/go.log"
+          test "$(grep -c -- '--- PASS: TestScanner/TestScannerEnabled/' "$RUNNER_TEMP/go.log")" = 3
+      - name: Build the Go cluster and install its schema
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          db=temporal_history_inventory_eval
+          "$SQL_TOOL" --db "$db" create
+          "$SQL_TOOL" --db "$db" setup-schema -v 0.0
+          "$SQL_TOOL" --db "$db" update-schema -d "$PWD/schema/postgresql/v12/temporal/versioned"
+      - name: Exercise CLI with both dependencies disabled and enabled
+        working-directory: evals
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          sed '/^worker.taskQueueScannerEnabled:/{n;s/value: false/value: true/;}' config/history-scanner.yaml > "$RUNNER_TEMP/scanners.yaml"
+          export DYNAMIC_CONFIG="$RUNNER_TEMP/scanners.yaml"
+          scanner="$GITHUB_WORKSPACE/go/service/worker/scanner"
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/scanner_execution_test.go" "$PWD/worker/testdata/scanner_execution_test.go" \
+            "$scanner/executions/eval_execution.go" "$PWD/worker/testdata/scanner_executions.go" \
+            "$PWD/cmd/evals/scanner_store_test.go" "$PWD/worker/testdata/scanner_store_test.go" \
+            "$PWD/cmd/evals/scanner_test.go" "$PWD/worker/testdata/scanner_test.go" \
+            "$scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
+            "$scanner/taskqueue/eval_scavenger.go" "$PWD/worker/testdata/scanner_taskqueue.go" > "$RUNNER_TEMP/scanner.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/scanner.json" -c -o "$RUNNER_TEMP/scanner.test" ./cmd/evals
+          cd cmd/evals
+          for SCENARIO in history-disabled history-cross history-host; do
+            export SCENARIO
+            "$RUNNER_TEMP/scanner.test" -test.v -test.timeout=5m -test.run "^TestTaskQueueScanner\$/^$SCENARIO\$" | tee "$RUNNER_TEMP/$SCENARIO.log"
+            grep -F -- "--- PASS: TestTaskQueueScanner/$SCENARIO (" "$RUNNER_TEMP/$SCENARIO.log"
+          done
+          test "$(grep -c 'verified cross workflow=' "$RUNNER_TEMP/history-cross.log")" = 2
+          test "$(grep -c 'verified cross workflow=.*owner=temporal-system@127.0.0.1:7239' "$RUNNER_TEMP/history-host.log")" = 2
