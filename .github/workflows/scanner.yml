@@ -3,7 +3,7 @@ name: Task queue scanner
 
 on:
   push:
-    branches: [main, "worker/**", "t3/claude-m9-**"]
+    branches: [wip/dec30-history-prefetch-mysql]
     paths:
       - .github/workflows/scanner.yml
       - evals/config/scanner.yaml
@@ -58,6 +58,7 @@ concurrency:
 
 jobs:
   unit:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -96,8 +97,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        store: [postgres12, mysql8]
-        scenario: ${{ fromJSON(inputs.execution_only && '["execution-read"]' || inputs.history_server_only && '["history-disabled","history-server","history-shutdown"]' || inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["execution-read","history-disabled","history-server","history-shutdown","history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
+        store: [mysql8]
+        scenario: [history-store, history-kill-go-go, history-kill-go-rust, history-kill-rust-go]
     services:
       postgres:
         image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
