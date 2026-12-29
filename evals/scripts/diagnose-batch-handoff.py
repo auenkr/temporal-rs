@@ -103,21 +103,37 @@ def replay(root, mode, meta):
         result = subprocess.run([sys.executable, HERE / 'check-batch-cancel.py', tmp], env=env,
                                 text=True, capture_output=True)
     (OUT / (mode + '-strict.txt')).write_text(result.stdout + result.stderr)
-    failed = {arm for arm in ('gggg', 'gggr') if f'{arm} handoff failed job result' in result.stdout.splitlines()}
+    original = (root / 'summary.txt').read_text().splitlines()
+    failed = {}
+    for arm in ('gggg', 'gggr'):
+        prefix = arm + ' handoff failed '
+        reasons = [line[len(prefix):] for line in result.stdout.splitlines() if line.startswith(prefix)]
+        require(reasons == [line[len(prefix):] for line in original if line.startswith(prefix)],
+                'source and replay errors differ')
+        if reasons:
+            require(reasons in (['job result'], ["'after.json'"]), 'unexpected strict failure')
+            failed[arm] = reasons[0]
+        else:
+            require(any(line.startswith(arm + ' ') and 'chain_rejections=9' in line for line in original),
+                    'missing original success evidence')
     require((result.returncode == 0 and not failed) or
             (result.returncode == 1 and failed and
              result.stderr.rstrip().endswith(f"ValueError: failed arms {sorted(failed)}")),
             f'{mode} incomplete or unexpected strict result, inspect strict log')
-    original = (root / 'summary.txt').read_text().splitlines()
-    for arm in ('gggg', 'gggr'):
-        require((f'{arm} handoff failed job result' in original) == (arm in failed),
-                'original strict result differs')
     require(meta['conclusion'] == ('failure' if failed else 'success'), 'source/replay mismatch')
     for arm in ('gggg', 'gggr'):
+        source = dict(mode=mode, source=meta['id'], revision=meta['head_sha'], artifact=meta['artifact'],
+                      conclusion=meta['conclusion'], arm=arm)
+        if failed.get(arm) == "'after.json'":
+            require(not (root / arm / 'after.json').exists(), 'unexpected replacement manifest')
+            owner = load(root / arm / 'before.json')['worker']['impl']
+            yield dict(**source, direction=owner + ' → unverified', strict='FAIL — incomplete after.json',
+                       saved=None, visible=None, retry_pages=None, retried=None, reported=None,
+                       canceled=None, gap=None)
+            continue
         row = measure(root, arm, mode == 'restart')
         require((row['reported'] != 11) == (arm in failed), 'strict result mismatch')
-        yield dict(mode=mode, source=meta['id'], revision=meta['head_sha'], artifact=meta['artifact'],
-                   strict='FAIL — job result' if arm in failed else 'PASS', **row)
+        yield dict(**source, strict='FAIL — job result' if arm in failed else 'PASS', **row)
 
 
 if __name__ == '__main__':
@@ -128,14 +144,16 @@ if __name__ == '__main__':
     for mode in ('handoff', 'restart', 'aligned'):
         meta = load(BASE / (mode + '.json'))
         for row in replay(BASE / mode, mode, meta):
-            require(row['namespace'] not in namespaces and seen.isdisjoint(row['runs']), 'reused evidence')
-            namespaces.add(row.pop('namespace'))
-            seen.update(row.pop('runs'))
+            if row['retry_pages'] is not None:
+                require(row['namespace'] not in namespaces and seen.isdisjoint(row['runs']), 'reused evidence')
+                namespaces.add(row.pop('namespace'))
+                seen.update(row.pop('runs'))
             rows.append(row)
     (OUT / 'counts.json').write_text(json.dumps(rows, indent=2) + '\n')
     print('| Source | Worker | Saved | Visible | Retry pages | Retried | Reported | Canceled | Shortfall | Strict |')
     print('|---|---|---:|---:|---|---:|---:|---:|---:|---|')
     for r in rows:
-        pages = '+'.join(map(str, r['retry_pages']))
-        print(f"| {r['mode']} {r['source']} | {r['direction']} | {r['saved']} | {r['visible']} | "
+        pages = '+'.join(map(str, r['retry_pages'] or [])) or '—'
+        r = {k: '—' if v is None else v for k, v in r.items()}
+        print(f"| {r['mode']} {r['source']} ({r['conclusion']}) | {r['direction']} | {r['saved']} | {r['visible']} | "
               f"{pages} | {r['retried']} | {r['reported']} | {r['canceled']} | {r['gap']} | {r['strict']} |")
