@@ -115,9 +115,9 @@ func (s *controllerSwitch) advance(next string) {
 		}
 		return false
 	}
-	for deadline := time.Now().Add(30*time.Second); !ready(); {
+	for deadline := time.Now().Add(30 * time.Second); !ready(); {
 		require.True(t, time.Now().Before(deadline), "waiting for continued workflow task by %s", s.identity)
-		time.Sleep(200*time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 	}
 	hist := s.history(s.run)
 	data, err := proto.Marshal(hist)
@@ -179,7 +179,7 @@ func (s *controllerSwitch) advance(next string) {
 	if goErr != nil || rustErr != nil {
 		t.Errorf("closed run %s replay errors Go %v Rust %v", s.run, goErr, rustErr)
 	} else {
-	t.Logf("verified dual replay %s %s", old, s.run)
+		t.Logf("verified dual replay %s %s", old, s.run)
 	}
 	s.run = rid
 }
