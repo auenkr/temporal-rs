@@ -222,13 +222,20 @@ async fn handlers(ctx: &Context, handle: &Handle) {
     .await;
 }
 
+#[derive(PartialEq)]
+pub(super) enum Mode {
+    Standard,
+    Legacy,
+    TestScaling,
+}
+
 #[allow(deprecated)]
 pub(super) async fn run(
     ctx: Context,
     input: Option<Payloads>,
     get: fn() -> i64,
     settings: DrainageSettings,
-    legacy_start: bool,
+    mode: Mode,
 ) -> WorkflowResult {
     let mut args: WorkerDeploymentVersionWorkflowArgs =
         decode(input.as_ref()).map_err(|e| Error::application(e.to_string(), "", false))?;
@@ -238,7 +245,7 @@ pub(super) async fn run(
         return Err(Error::application("version cannot be nil on start", "", false).into());
     }
     let needs_parent = version < 2 && !data.started_deployment_workflow;
-    if needs_parent && !legacy_start {
+    if needs_parent && mode != Mode::Legacy {
         return Err(unsupported("legacy deployment startup").into());
     }
     if version < 2 && (data.compute_config.is_some() || lifecycle::draining(&data)) {
@@ -261,6 +268,9 @@ pub(super) async fn run(
         lifecycle::refresh(&ctx, &handle, settings);
     }
     handlers(&ctx, &handle).await;
+    if mode == Mode::TestScaling {
+        compute::install_scaling(&ctx, &handle).await;
+    }
     if needs_parent {
         start_parent(&ctx, &handle).await?;
         // Revisions 0 and 1 persist this bit across continue-as-new.

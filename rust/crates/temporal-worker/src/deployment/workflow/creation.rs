@@ -193,23 +193,7 @@ async fn create(ctx: &Context, state: &Shared, name: &str, args: Create) -> Resu
             .get()
             .await
             .map_err(controller_error)?;
-        match value::first(result.as_ref()) {
-            None => None,
-            Some(payload)
-                if payload
-                    .metadata
-                    .get(temporal_common::payload::ENCODING)
-                    .is_some_and(|encoding| {
-                        &encoding[..] == temporal_common::payload::encoding::NIL.as_bytes()
-                    }) =>
-            {
-                None
-            }
-            Some(payload) => Some(
-                value::to_message::<ComputeConfigSummary>(Some(payload))
-                    .map_err(|e| Error::application(e.to_string(), "Internal", false))?,
-            ),
-        }
+        compute_summary(result.as_ref())?
     } else {
         None
     };
@@ -261,7 +245,29 @@ async fn create(ctx: &Context, state: &Shared, name: &str, args: Create) -> Resu
     Ok(())
 }
 
-fn controller_error(error: Error) -> Error {
+pub(super) fn compute_summary(
+    result: Option<&Payloads>,
+) -> Result<Option<ComputeConfigSummary>, Error> {
+    Ok(match value::first(result) {
+        None => None,
+        Some(payload)
+            if payload
+                .metadata
+                .get(temporal_common::payload::ENCODING)
+                .is_some_and(|encoding| {
+                    &encoding[..] == temporal_common::payload::encoding::NIL.as_bytes()
+                }) =>
+        {
+            None
+        }
+        Some(payload) => Some(
+            value::to_message::<ComputeConfigSummary>(Some(payload))
+                .map_err(|e| Error::application(e.to_string(), "Internal", false))?,
+        ),
+    })
+}
+
+pub(super) fn controller_error(error: Error) -> Error {
     use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;
     let mut current = Some(error.failure());
     while let Some(failure) = current {

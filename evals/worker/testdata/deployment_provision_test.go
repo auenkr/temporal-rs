@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
 func TestProvisionLive(t *testing.T) {
@@ -87,6 +88,9 @@ workercontroller.scaling_algorithms.enabled:
 	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 	for _, owner := range []string{"go", "rust"} {
 		for _, build := range []string{"created", "rollback"} {
+			if os.Getenv("PROVISION_SCALING") == "1" && build == "rollback" {
+				continue
+			}
 			t.Run(owner+"-"+build, func(t *testing.T) {
 				name := "eval-" + owner + "-" + build
 				key := name + "." + build
@@ -204,10 +208,134 @@ workercontroller.scaling_algorithms.enabled:
 					require.NoError(t, create())
 					require.Equal(t, vid, first(version))
 					require.Equal(t, cid, first(controller))
+					if os.Getenv("PROVISION_SCALING") == "1" {
+						verifyScaling(t, ctx, cli, owner, ns, name, build, parent, version, controller, expected, req.RequestId)
+						require.Equal(t, vid, first(version))
+						require.Equal(t, cid, first(controller))
+					}
 				}
 				t.Logf("verified %s actions=%v completed=%d failed=%d", build, actions, completions, failures)
 			})
 		}
 	}
 	require.Equal(t, initial, servers.PIDs())
+}
+
+func verifyScaling(t *testing.T, ctx context.Context, cli client.Client, owner, ns, name, build, parent, version, controller string, expected *compute.ComputeConfigSummary, createID string) {
+	t.Helper()
+	key := name + "." + build
+	current := func() string {
+		info, err := cli.DescribeWorkflowExecution(ctx, version, "")
+		require.NoError(t, err)
+		return info.WorkflowExecutionInfo.Execution.RunId
+	}
+	for _, step := range []string{"add", "patch", "remove"} {
+		prior := proto.Clone(expected).(*compute.ComputeConfigSummary)
+		before := current()
+		identity := "scaling-" + step
+		req := &ws.UpdateWorkerDeploymentVersionComputeConfigRequest{Namespace: ns, DeploymentVersion: &deployment.WorkerDeploymentVersion{DeploymentName: name, BuildId: build}, Identity: identity, RequestId: uuid.NewString()}
+		details, err := converter.GetDefaultDataConverter().ToPayload(map[string]any{"note": identity})
+		require.NoError(t, err)
+		types := []e.TaskQueueType{e.TASK_QUEUE_TYPE_ACTIVITY}
+		if step == "remove" {
+			req.RemoveComputeConfigScalingGroups = []string{"secondary"}
+			delete(expected.ScalingGroups, "secondary")
+		} else {
+			change := &compute.ComputeConfigScalingGroupUpdate{ScalingGroup: &compute.ComputeConfigScalingGroup{Provider: &compute.ComputeProvider{Type: "test-invoke", Details: details}, Scaler: &compute.ComputeScaler{Type: "no-sync"}, TaskQueueTypes: types}}
+			if step == "patch" {
+				change.UpdateMask = &fieldmaskpb.FieldMask{Paths: []string{"provider.details"}}
+			}
+			req.ComputeConfigScalingGroups = map[string]*compute.ComputeConfigScalingGroupUpdate{"secondary": change}
+			expected.ScalingGroups["secondary"] = &compute.ComputeConfigScalingGroupSummary{TaskQueueTypes: types, ProviderType: "test-invoke"}
+		}
+		_, err = cli.WorkflowService().UpdateWorkerDeploymentVersionComputeConfig(ctx, req)
+		require.NoError(t, err, step)
+		for deadline := time.Now().Add(40 * time.Second); ; {
+			r, err := cli.QueryWorkflow(ctx, version, "", wd.QueryDescribeVersion)
+			require.NoError(t, err)
+			var v d.QueryDescribeVersionResponse
+			require.NoError(t, r.Get(&v))
+			r, err = cli.QueryWorkflow(ctx, parent, "", wd.QueryDescribeDeployment)
+			require.NoError(t, err)
+			var p d.QueryDescribeWorkerDeploymentResponse
+			require.NoError(t, r.Get(&p))
+			summary := p.State.Versions[key]
+			if current() != before && v.VersionState.LastModifierIdentity == identity && proto.Equal(expected, v.VersionState.ComputeConfig) && proto.Equal(expected, summary.GetComputeConfig()) && summary.GetCreateRequestId() == createID {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s version %v parent %v", step, v.VersionState, summary)
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		r, err := cli.QueryWorkflow(ctx, controller, "", wci.QueryDescribeWorkerControllerInstance)
+		require.NoError(t, err)
+		var live wci.QueryDescribeWorkerControllerInstanceResponse
+		require.NoError(t, r.Get(&live))
+		groups := live.Spec.ScalingGroupSpecs
+		require.Len(t, groups, len(expected.ScalingGroups))
+		require.Contains(t, groups, "primary")
+		if step == "remove" {
+			require.NotContains(t, groups, "secondary")
+		} else {
+			secondary := groups["secondary"]
+			require.Equal(t, types, secondary.TaskTypes)
+			require.Equal(t, "test-invoke", string(secondary.Compute.ProviderType))
+			require.Equal(t, "no-sync", string(secondary.Scaling.ScalingAlgorithm))
+			require.True(t, proto.Equal(details, secondary.Compute.Config), "%s provider details %v", step, secondary.Compute.Config)
+		}
+		it := cli.GetWorkflowHistory(ctx, version, before, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		var scheduled, bootstrap int64
+		var completed, signals, validation, after int
+		for it.HasNext() {
+			ev, err := it.Next()
+			require.NoError(t, err)
+			require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
+			require.Nil(t, ev.GetActivityTaskFailedEventAttributes())
+			// A validation signal and a successful initial status pull each
+			// independently publish a summary, even before scaling completes.
+			if a := ev.GetWorkflowExecutionSignaledEventAttributes(); a.GetSignalName() == "sync-validation-status" {
+				validation++
+			}
+			if a := ev.GetActivityTaskScheduledEventAttributes(); a.GetActivityType().GetName() == "DescribeWorkerControllerInstanceStatus" {
+				bootstrap = ev.EventId
+			}
+			if a := ev.GetActivityTaskCompletedEventAttributes(); a != nil && a.ScheduledEventId == bootstrap && len(a.GetResult().GetPayloads()) > 0 {
+				var status deployment.ComputeStatus
+				require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Result, &status))
+				if status.ProviderValidation != nil {
+					validation++
+				}
+			}
+			if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil && a.ActivityType.Name == "UpdateWorkerControllerInstance" {
+				require.Zero(t, scheduled)
+				scheduled = ev.EventId
+				var input d.UpdateWorkerControllerInstanceInput
+				require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &input))
+				require.True(t, proto.Equal(&input, &d.UpdateWorkerControllerInstanceInput{Version: req.DeploymentVersion, Identity: identity, UpsertScalingGroups: req.ComputeConfigScalingGroups, RemoveScalingGroups: req.RemoveComputeConfigScalingGroups}))
+			}
+			if a := ev.GetActivityTaskCompletedEventAttributes(); a != nil && a.ScheduledEventId == scheduled {
+				require.NotEmpty(t, a.Identity)
+				require.Equal(t, owner == "rust", a.Identity == "rust-provision")
+				completed++
+			}
+			if a := ev.GetSignalExternalWorkflowExecutionInitiatedEventAttributes(); a != nil && a.SignalName == wd.SyncVersionSummarySignal {
+				require.Equal(t, parent, a.WorkflowExecution.WorkflowId)
+				var published d.WorkerDeploymentVersionSummary
+				require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &published))
+				want := prior
+				if completed == 1 {
+					want = expected
+					after++
+				}
+				require.True(t, proto.Equal(want, published.ComputeConfig), "%s event=%d want=%v got=%v", step, ev.EventId, want, published.ComputeConfig)
+				signals++
+			}
+		}
+		require.Equal(t, 1, completed)
+		require.Positive(t, after)
+		require.Equal(t, validation+1, signals)
+		t.Logf("summary counts step=%s total=%d validation=%d", step, signals, validation)
+		t.Logf("verified scaling %s groups=%d completions=%d signals=%d", step, len(expected.ScalingGroups), completed, signals-validation)
+	}
 }
