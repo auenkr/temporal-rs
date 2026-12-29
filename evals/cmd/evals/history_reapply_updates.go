@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/google/uuid"
@@ -127,6 +128,13 @@ WHERE e.run_id=decode('%x','hex') AND c.status=1`, id[:]))
 	}
 	if _, err := check(reset, 6, 7, map[int64]*update.Request{5: b}); err != nil {
 		return err
+	}
+	if os.Getenv("REAPPLY_RESET_DELIVERY") == "true" {
+		if err := verifyResetDelivery(ctx, active, db, start, reset, b, func(n int64) error {
+			return send(start.WorkflowId, codes.OK, accept(n, "accepted", b))
+		}); err != nil {
+			return err
+		}
 	}
 	if after, err := fullLocalHistory(ctx, active.workflow, name, base); err != nil || !proto.Equal(before, after) {
 		return fmt.Errorf("changed reset base %v: %v", after, err)
