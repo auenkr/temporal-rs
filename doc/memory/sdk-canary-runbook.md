@@ -10,7 +10,7 @@ missing cases and the separate batch accounting failures.
 
 ## Before you run
 
-* This guide covers the 21 manual workflows at `fe471f2c8`. The previous
+* This guide covers the 25 manual workflows at `715b89130`. The previous
   suite at `0cda125b3` lacks cold replay. The combined revision
   `bffe90552` has 12 and lacks cold replay, split append, reverse append and
   the six-page batch option. Check the selected ref before comparing runs.
@@ -50,10 +50,14 @@ uses its default artifact name plus `.yml` as the filename, except for
 | [Temporal SDK reset across signals](temporal-sdk-reset-signals.md) | Two homogeneous arms, forked histories and SQL pointers | `temporal-sdk-reset-signals` |
 | [Temporal SDK reset after History replacement](temporal-sdk-reset-handoff.md) | Swap History in both directions after two signals and before reset | `temporal-sdk-reset-handoff` |
 | [SDK local marker History handoff](sdk-local-history-handoff.md) | Swap History after the marker and before the replacement application worker starts | `sdk-local-history` |
+| [Temporal SDK terminal timeout and timers](sdk-timer-timeout.md) | Typed terminal timeout, one fired and one canceled timer | `temporal-sdk-timer` |
+| [SDK parent and child signals](sdk-signal-chain.md) | Three signal routes, structured echo and two query phases | `sdk-signal-chain` |
+| [Temporal SDK filtered visibility cursor across Frontend replacement](sdk-canary-search.md) | Stable membership across both Frontend swaps | `temporal-sdk-search-pages` |
+| [Temporal SDK visibility membership changes across Frontend replacement](sdk-canary-search.md) | One new match after page one, with Go restart control | `temporal-sdk-search-membership` |
 | [Temporal SDK search across service replacement](sdk-canary-search.md) | Four Frontend or History changes with stable typed aliases | `temporal-sdk-search-swap` |
 | [SDK local activity restart and replay](sdk-local-activity.md) | Local choices, retry markers, remote echo and offline replay | `sdk-local-activity` |
 | [Temporal SDK search attributes](sdk-canary-search.md) | Typed aliases, filtered membership, counts and SQL | `temporal-sdk-search-attributes` |
-| [Public SDK history and visibility archival](sdk-archive-canary.md) | Four Frontend and History pairs, local filestore after primary deletion | `temporal-sdk-archive` |
+| [Public SDK history and visibility archival](sdk-archive-canary.md) | Four Frontend and History pairs, local filestore after primary deletion | `temporal-sdk-archive` or [replace_frontend](sdk-archive-frontend-swap.md) for `temporal-sdk-archive-swap` |
 | Temporal live SDK rollback | Graceful Go → Rust → Go for each role during signal wait | `temporal-sdk-live` |
 | Temporal bounded SDK soak | 120 roots per homogeneous arm, visibility pages and backlog samples | `temporal-sdk-soak` |
 | SDK application worker crash recovery | Kill attempt one, recover on a fresh application PID with sticky and eager disabled | `temporal-sdk-app-loss` |

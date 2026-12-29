@@ -678,3 +678,38 @@ passed nine queries per arm with unchanged aliases. The job matched
 retained SQL outputs without starting servers or querying databases.
 It did not repeat the full service suite. The separate strict batch
 accounting failures remain open.
+
+## Expanded manual suite on 71d1cc65a
+
+The combined code at `715b89130` adds the following five sources to the
+previous nine. Use the net change from `71d1cc65a` when integrating.
+From `8d9adeaa1` the timer is already present. Keep the temporary
+verification workflow and intermediate push triggers out of integration.
+
+| Source | Retained artifact | Evidence used |
+|---|---|---|
+| [Terminal timeout](sdk-timer-timeout.md) 52520383717 | 18144039595 | Two SDK histories, timer links, results, SQL receipts and negative controls |
+| [Signal chain](sdk-signal-chain.md) 52519081839 | 18145010189 | Two parents, two children, structured payloads, signal links, SDK replay and SQL receipts |
+| [Stable search](sdk-canary-search.md) 52516634404 | 18143800292 | Two Frontend transfers with three unchanged rows each |
+| [Changing membership](sdk-canary-search.md) 52518403717 | 18144180895 | Go restart and both Frontend transfers with one newly matching closed row each |
+| [Archive replacement](sdk-archive-frontend-swap.md) 52518267516 | 18143946725 | Two readers on each of four arms and three zero primary counts per arm |
+
+Timer and signal chain each require an isolated homogeneous stack.
+Search pages require typed search and search swap. Stable pages use
+gggg and rrgg. Membership control uses gggg and writes to the frontend
+database pair and directory. Membership swaps use gggg and rggg. In
+particular rggg replaces Frontend for membership and History for an
+ordinary search swap. The archive launcher keeps its own optional
+`replace_frontend` input. Existing reset, local loss and local handoff
+guards remain in place.
+
+[Combined Actions check 52522067997](https://github.com/auenkr/temporal-rs/actions/runs/52522067997/job/162493732892)
+passed at `a6dcb534e`, which adds only a temporary verifier to `715b89130`.
+Actions checked 25 manual triggers, formatting, the five Go binaries,
+public SDK dependencies, all three dedicated-mode tests and five
+pre-start conflict rejections. It verified the producer run, commit,
+name, digest, revision file and Go pin for 14 artifacts. The SDK replayed
+ten local histories, four signal histories and two timer histories.
+SQL evidence came from retained producer receipts. No server or database
+ran in this check. The earlier strict batch accounting failures remain
+open. Archive cursor transfer and live signal handoff are separate work.
