@@ -24,12 +24,38 @@ The buffered start stores all retry state: `Attempt` and `BackoffTime`.
 * The time limit `startWorkflowDeadline` does not apply here, see
   [schedule-catchup-window.md](schedule-catchup-window.md).
 
+### Several starts
+
+* The generator buffers every due boundary, whatever is still waiting. An
+  action is missed only if `now - time` exceeds the window when the generator
+  looks at it, so the time that a start then spends in the buffer does not
+  count.
+* All starts of one generator run get the same conflict token, from which the
+  request IDs are made.
+* A full buffer (`scheduler.maxBufferSize`, 1000, waiting starts included)
+  drops the later actions of the run. `Info.BufferDropped` counts them.
+* `processBuffer` takes a remaining action and advances the token for each
+  start that it readies. Starts beyond the remaining actions disappear without
+  a count.
+* `processBuffer` moves `LastProcessedTime` for all, so a new boundary also
+  readies older starts whose backoff has just ended.
+* `Execute` calls up to `scheduler.maxActionsPerExecution` (5) eligible starts
+  at once and writes all outcomes together. If more are eligible it adds
+  itself again.
+* The generator runs after `Execute` only if something started.
+
 ## In Rust
 
 `scheduler/retry.rs` has the rules, `process_scheduler_outbound` in
-`engine/scheduler.rs` makes the call and records a failure with
-`fail_scheduler_start`. After the call it reads the attempt again under a new
-lease and records nothing if another worker has moved it.
+`engine/scheduler.rs` makes the calls and records all outcomes with
+`record_scheduler_outcomes`. After the calls it reads the attempts again under
+a new lease and skips each start that another worker has moved.
+
+`generate` in `scheduler/active.rs` does the work of Go's generator and of the
+`processBuffer` that follows it in one transaction. `active::pending` guards
+every use of the buffer: each start must be an untracked ALLOW_ALL start of a
+boundary of the current spec that the generator has passed, with an ID that
+this schedule can have.
 
 Two traps:
 
@@ -37,8 +63,8 @@ Two traps:
   queue. `generate` must therefore move `last_processed_task_time` on every
   path, also when it does nothing because a start is waiting.
 * A conflict token no longer equals the action count plus one: a dropped start
-  and a retry both write without an action. The dispatch searches the last 100
-  tokens for schedules created before the update format.
+  and a retry both write without an action. The dispatch searches the last
+  2000 tokens, since a start keeps its token while others are taken.
 
 ## Comparisons
 
@@ -86,12 +112,9 @@ maximum of 20 seconds from `config/scheduler-update.yaml`.
 
 ## Limits
 
-* Rust holds one pending start at a time. While one waits, its generator does
-  not buffer the next boundary but runs again after the backoff. Go buffers
-  each boundary as it comes. The later actions are made up afterwards, unless
-  their catch-up window has passed by then: Rust counts those as missed and Go
-  runs them.
-* Rust refuses a schedule that Go left with more than one pending start.
+* When a limited schedule uses its last action, Go moves the generator mark to
+  now and Rust leaves it at the last boundary. Nothing reads it afterwards
+  unless the schedule is updated, which has its own mark.
 * A call cancelled by a stopping server is not recorded. The transfer task
   repeats it with the same attempt and request ID.
 * Rust neither arms nor keeps Go's idle task, as before.

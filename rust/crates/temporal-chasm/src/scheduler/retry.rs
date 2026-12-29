@@ -596,7 +596,7 @@ mod tests {
              {dropped} dropped, {most_waiting} waiting, {most_sent} sent together"
         );
         assert!(rows > 2000 && started > 100 && retried > 1000 && dropped > 100);
-        assert!(expired > 50 && most_waiting >= 25 && most_sent == 5);
+        assert!(expired > 20 && most_waiting >= 25 && most_sent == 5);
         assert!(most_buffered == 1000 && overruns > 0);
     }
 }
