@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
@@ -24,6 +25,13 @@ import (
 type remoteAttachment = history.WorkflowExecutionOptionsUpdatedEventAttributes_WorkflowUpdateOptionsUpdate
 
 func reapplyUpdateCallbacks(ctx context.Context, active *restoreCluster, db *workerCluster, name string, send func(string, codes.Code, ...*history.HistoryEvent) error, rust bool) error {
+	if os.Getenv("REAPPLY_UPDATE_DELIVERY") == "true" {
+		for _, direct := range []bool{false, true} {
+			if err := warmUpdateControl(ctx, active, name, send, direct); err != nil {
+				return fmt.Errorf("warm control direct=%t: %w", direct, err)
+			}
+		}
+	}
 	for _, closed := range []bool{false, true} {
 		start := smokeStartRequest(name)
 		resp, err := active.workflow.StartWorkflowExecution(ctx, start)
@@ -181,4 +189,105 @@ WHERE e.run_id=decode('%x','hex') AND e.next_event_id=%d AND c.status=1`, run[:]
 	}
 	fmt.Printf("pending callback SQL run=%s version=%d task=%d count=%d bytes=%d\n", run, version, task, count, size)
 	return version, nil
+}
+
+// Compare public admission with a single bare remote event. Neither control
+// attaches callbacks, sends an unsupported request or replaces History.
+func warmUpdateControl(ctx context.Context, active *restoreCluster, name string, send func(string, codes.Code, ...*history.HistoryEvent) error, direct bool) error {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	c, err := client.Dial(client.Options{HostPort: active.address, Namespace: name})
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	start := smokeStartRequest(name)
+	opts := workflow.RegisterOptions{Name: start.WorkflowType.Name}
+	w := worker.New(c, start.TaskQueue.Name, worker.Options{DisableRegistrationAliasing: true})
+	w.RegisterWorkflowWithOptions(reappliedCallbackWorkflow, opts)
+	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: start.WorkflowId, TaskQueue: start.TaskQueue.Name, WorkflowExecutionTimeout: 2 * time.Minute}, opts.Name)
+	if err != nil {
+		return err
+	}
+	key := &common.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
+	id := uuid.NewString()
+	if direct {
+		req := &update.Request{Meta: &update.Meta{UpdateId: id}, Input: &update.Input{Name: "pending"}}
+		event := &history.HistoryEvent{EventId: 30, Version: 2, EventType: enums.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+			Attributes: &history.HistoryEvent_WorkflowExecutionUpdateAdmittedEventAttributes{WorkflowExecutionUpdateAdmittedEventAttributes: &history.WorkflowExecutionUpdateAdmittedEventAttributes{Request: req}}}
+		if err := send(key.WorkflowId, codes.OK, event); err != nil {
+			return err
+		}
+	}
+	if err := w.Start(); err != nil {
+		return err
+	}
+	defer w.Stop()
+	read := func(ctx context.Context) (*history.History, error) {
+		return fullLocalHistory(ctx, active.workflow, name, key)
+	}
+	end := 9
+	if direct {
+		end = 10
+	} else if err := awaitRestoreFor(ctx, 15*time.Second, "initial workflow task committed", func(ctx context.Context) error {
+		h, err := read(ctx)
+		if err != nil || len(h.GetEvents()) != 4 || h.Events[3].GetWorkflowTaskCompletedEventAttributes() == nil {
+			return fmt.Errorf("initial history %v: %v", h, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	submit := func() error {
+		handle, err := c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: key.WorkflowId, RunID: key.RunId, UpdateID: id, UpdateName: "pending", WaitForStage: client.WorkflowUpdateStageCompleted})
+		if err != nil {
+			return err
+		}
+		var result string
+		if err := handle.Get(ctx, &result); err != nil || result != key.RunId+"/1" {
+			return fmt.Errorf("update result %q: %v", result, err)
+		}
+		return nil
+	}
+	if !direct {
+		if err := submit(); err != nil {
+			return err
+		}
+	}
+	var before *history.History
+	if err := awaitRestoreFor(ctx, 15*time.Second, "control completion", func(ctx context.Context) error {
+		h, err := read(ctx)
+		if err != nil || len(h.GetEvents()) != end || h.Events[end-1].GetWorkflowExecutionUpdateCompletedEventAttributes().GetMeta().GetUpdateId() != id {
+			return fmt.Errorf("control history %v: %v", h, err)
+		}
+		before = h
+		return nil
+	}); err != nil {
+		return err
+	}
+	e := before.Events
+	if direct {
+		f := e[4].GetWorkflowTaskFailedEventAttributes()
+		if e[2].GetWorkflowExecutionUpdateAdmittedEventAttributes().GetRequest().GetMeta().GetUpdateId() != id || f.GetCause() != enums.WORKFLOW_TASK_FAILED_CAUSE_BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE || !strings.Contains(f.GetFailure().GetMessage(), "state Completed") || e[5].GetWorkflowTaskScheduledEventAttributes().GetAttempt() != 2 {
+			return fmt.Errorf("bare admission retry %v", before)
+		}
+	} else if e[4].GetWorkflowTaskScheduledEventAttributes().GetAttempt() != 1 || e[5].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 5 {
+		return fmt.Errorf("SDK update task %v", before)
+	}
+	if e[end-3].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != int64(end-3) || e[end-2].GetWorkflowExecutionUpdateAcceptedEventAttributes().GetProtocolInstanceId() != id || e[end-1].GetWorkflowExecutionUpdateCompletedEventAttributes().GetAcceptedEventId() != int64(end-1) {
+		return fmt.Errorf("completion sequence %v", before)
+	}
+	if err := submit(); err != nil {
+		return err
+	}
+	if after, err := read(ctx); err != nil || !proto.Equal(before, after) {
+		return fmt.Errorf("duplicate history %v: %v", after, err)
+	}
+	replay := worker.NewWorkflowReplayer()
+	replay.RegisterWorkflowWithOptions(reappliedCallbackWorkflow, opts)
+	if err := replay.ReplayWorkflowHistory(nil, before); err != nil {
+		return err
+	}
+	fmt.Printf("warm control verified direct=%t run=%s events=%d attempt=%d\n", direct, key.RunId, end, e[end-5].GetWorkflowTaskScheduledEventAttributes().GetAttempt())
+	return nil
 }
