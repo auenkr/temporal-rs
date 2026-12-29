@@ -8,6 +8,7 @@ mod legacy_dlq;
 mod namespace_mutation;
 mod nexus;
 mod replication;
+pub use replication::ActivityProgress;
 mod replication_poll;
 mod replication_sync;
 mod scheduler;
@@ -121,6 +122,7 @@ impl Engine for WorkflowEngine {
 }
 
 pub struct HistoryHandler {
+    pub activity_progress: Arc<ActivityProgress>,
     pub deep: health::DeepHealth,
     pub grpc_health: Box<dyn Fn() -> tonic::codegen::BoxFuture<&'static str, Status> + Send + Sync>,
     pub visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,

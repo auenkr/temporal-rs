@@ -9,6 +9,7 @@ use std::time::Duration;
 use stream_workflow_replication_messages_request::Attributes::SyncReplicationState;
 use stream_workflow_replication_messages_response::Attributes::Messages;
 use temporal_client::history::decode_cluster_shards;
+use temporal_common::cache::{Lru, Options};
 use temporal_common::shard::{compatible, verify_shard_mapping, workflow_shard};
 use temporal_persistence::manager::history::ReadHistoryBranchRequest;
 use temporal_persistence::types::{WorkflowKeyRequest, workflow_archetype_id};
@@ -22,6 +23,42 @@ use temporal_proto::temporal::server::api::{
     },
 };
 use tonic::{Streaming, codegen::BoxStream};
+
+/// Sent state survives stream replacement, never shard checkpoints. A hit
+/// asks the reader to verify or repair, and cannot acknowledge any task.
+pub struct ActivityProgress {
+    sent: Lru<(i64, crate::tasks::WorkflowKey), Vec<pb::VersionedTransition>>,
+}
+
+impl ActivityProgress {
+    pub fn new(config: &Arc<temporal_dynamicconfig::Collection>) -> Self {
+        use temporal_dynamicconfig::keys;
+        let bytes = keys::REPLICATION_PROGRESS_CACHE_MAX_SIZE.get(config).get();
+        let ttl = keys::REPLICATION_PROGRESS_CACHE_TTL.get(config).get();
+        let options = Options {
+            ttl,
+            size: |history: &Vec<pb::VersionedTransition>| {
+                let bytes: usize = history.iter().map(prost::Message::encoded_len).sum();
+                bytes as i64 + 8
+            },
+            ..Default::default()
+        };
+        Self {
+            sent: Lru::new(bytes.max(0), options),
+        }
+    }
+
+    fn covers(
+        &self,
+        key: &(i64, crate::tasks::WorkflowKey),
+        transition: &pb::VersionedTransition,
+    ) -> bool {
+        transition.transition_count > 0
+            && self.sent.get(key).is_some_and(|history| {
+                temporal_chasm::transition_history::check_staleness(&history, transition).is_ok()
+            })
+    }
+}
 
 pub(super) fn end(shard: &dyn ShardContext) -> i64 {
     shard
@@ -108,6 +145,7 @@ impl HistoryHandler {
             .map_err(|e| self.status(e))?
             .unwrap_or_else(|| end(shard.as_ref()));
         let sender = Sender {
+            progress: self.activity_progress.clone(),
             shard,
             target_count,
             target_shard: client.shard_id,
@@ -168,6 +206,7 @@ pub(super) fn checkpoint(id: i64) -> pb::QueueReaderState {
 }
 
 struct Sender {
+    progress: Arc<ActivityProgress>,
     // Frames on this stream are ordered. Like Go's conversion progress, a
     // prior send can supply a mutation base before the reader acknowledges it.
     // Reconnects and eviction still fall back to a persisted snapshot.
@@ -319,6 +358,40 @@ impl Sender {
                 return Ok(None);
             }
             if sync.archetype_id == crate::workflow::mutable_state::standalone::archetype() {
+                let track = self.target_count != services.config.shard_count
+                    && !sync.is_force_replication
+                    && sync.first_event_id == 0
+                    && sync.next_event_id == 0
+                    && sync.new_run_id.is_empty()
+                    && sync.last_version_history_item.is_none()
+                    && sync
+                        .current_version_history
+                        .as_ref()
+                        .is_none_or(|h| h.items.is_empty());
+                let progress_key = (self.reader, key.clone());
+                if track
+                    && let Some(reference) = sync.versioned_transition
+                    && self.progress.covers(&progress_key, &reference)
+                {
+                    let verify = rep::VerifyVersionedTransitionTaskAttributes {
+                        namespace_id: key.namespace_id,
+                        workflow_id: key.workflow_id,
+                        run_id: key.run_id,
+                        archetype_id: sync.archetype_id,
+                        ..Default::default()
+                    };
+                    return Ok(Some(ReplicationTask {
+                        task_type: ReplicationTaskType::VerifyVersionedTransitionTask as i32,
+                        source_task_id: task.task_id,
+                        priority: sync.priority as i32,
+                        versioned_transition: Some(reference),
+                        visibility_time: Some(to_proto_timestamp(task.visibility_time)),
+                        attributes: Some(Attributes::VerifyVersionedTransitionTaskAttributes(
+                            verify,
+                        )),
+                        ..Default::default()
+                    }));
+                }
                 let record = self
                     .shard
                     .get_workflow_execution(WorkflowKeyRequest {
@@ -350,6 +423,15 @@ impl Sender {
                                     crate::engine::sync_source::can_mutate(info, t)
                                 })
                         });
+                if track {
+                    let info = snapshot
+                        .execution_info
+                        .as_ref()
+                        .expect("checked transition");
+                    self.progress
+                        .sent
+                        .put(progress_key, info.transition_history.clone());
+                }
                 let artifact = rep::VersionedTransitionArtifact {
                     state_attributes: Some(crate::engine::sync_source::state_attributes(
                         snapshot, base,
@@ -620,6 +702,30 @@ fn validate_ack(prior: i64, sent: i64, id: i64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_progress_is_scoped_to_reader_run_and_branch() {
+        let progress = ActivityProgress::new(&temporal_dynamicconfig::Collection::noop());
+        let run = crate::tasks::WorkflowKey::new("ns", "activity", "run");
+        let key = (replication_reader_id(2, 5), run.clone());
+        let transition = |version, count| pb::VersionedTransition {
+            namespace_failover_version: version,
+            transition_count: count,
+        };
+        let sent = transition(1, 2);
+        assert!(!progress.covers(&key, &sent));
+        progress.sent.put(key.clone(), vec![sent]);
+        assert!(progress.covers(&key, &sent));
+        assert!(progress.covers(&key, &transition(1, 1)));
+        assert!(!progress.covers(&key, &transition(1, 3)));
+        assert!(!progress.covers(&key, &transition(2, 2)));
+        assert!(!progress.covers(&(replication_reader_id(3, 5), run.clone()), &sent));
+        assert!(!progress.covers(&(replication_reader_id(2, 1), run), &sent));
+        let other = crate::tasks::WorkflowKey::new("ns", "activity", "other");
+        assert!(!progress.covers(&(key.0, other), &sent));
+        progress.sent.delete(&key);
+        assert!(!progress.covers(&key, &sent));
+    }
 
     #[test]
     fn only_mapped_replication_shards_can_open_readers() {

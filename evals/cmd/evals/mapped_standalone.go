@@ -64,7 +64,7 @@ func (g *cleanupGate) standaloneRoute(task *rep.ReplicationTask, source, target 
 			g.target.CompareAndSwap(0, task.SourceTaskId)
 		}
 		if old := g.disconnected.Load(); old > 0 && stream > old && g.target.Load() == task.SourceTaskId {
-			if (verify != nil) != (os.Getenv("RESTORE_RUST_PEERS") == "receiver") {
+			if verify == nil {
 				g.wrong.Store(true)
 			}
 			g.replayed.Store(stream)

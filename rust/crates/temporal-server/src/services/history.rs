@@ -97,7 +97,7 @@ mod transfer;
 mod worker_commands;
 use async_trait::async_trait;
 use temporal_history::engine::WorkflowApi;
-use temporal_history::handler::{HistoryHandler, WorkflowEngineFactory};
+use temporal_history::handler::{ActivityProgress, HistoryHandler, WorkflowEngineFactory};
 use temporal_history::workflow::cache::Cache;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryServiceServer;
 use tonic::service::Routes;
@@ -292,6 +292,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         shared.metrics.clone(),
     );
     let handler = HistoryHandler {
+        activity_progress: Arc::new(ActivityProgress::new(&shared.dynamic_config)),
         deep,
         grpc_health: Box::new(move || {
             let mut client = tonic_health::pb::health_client::HealthClient::new(probe.clone());

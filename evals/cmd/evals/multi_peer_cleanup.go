@@ -162,6 +162,9 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 		if liveMapped() && os.Getenv("RESTORE_RUST_PEERS") != "go" && (cell == a) == (os.Getenv("RESTORE_RUST_PEERS") == "sender") {
 			want = os.Getenv("RUST_SERVER")
 		}
+		if liveMapped() && os.Getenv("RESTORE_RUST_PEERS") == "sender-rust" {
+			want = os.Getenv("RUST_SERVER")
+		}
 		if len(cell.peers) != 2 || cell.peers[0].Path != want {
 			return fmt.Errorf("unexpected History on %s", cell.name)
 		}
