@@ -1,0 +1,26 @@
+name: Inspect retained offline timer histories
+on:
+  push:
+    branches: [wip/dec29-6d9c48-timer-expiry]
+    paths: [.github/workflows/timer-inspect.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts/18146672177"
+          gh api "$api" > meta.json
+          jq -e '.workflow_run.id==52524892041 and .name=="temporal-sdk-timer-expiry"' meta.json
+          gh api "$api/zip" > saved.zip
+          echo "$(jq -r '.digest|split(":")[1]' meta.json)  saved.zip" | sha256sum -c
+          unzip -q saved.zip -d results
+          cat results/revision
+          for arm in gggg grgg; do
+            cat results/$arm/live/outage.json
+            jq -r '.events[]|[.eventId,.eventType,.eventTime,.timerFiredEventAttributes.timerId,.workflowTaskTimedOutEventAttributes.timeoutType,.workflowTaskScheduledEventAttributes.taskQueue.kind,.workflowTaskFailedEventAttributes.cause]|@tsv' results/$arm/????????-????-????-????-????????????.json
+          done
