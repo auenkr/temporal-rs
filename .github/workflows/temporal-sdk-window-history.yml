@@ -1,7 +1,5 @@
 name: SDK activity window across History handoff
 on:
-  push:
-    branches: [wip/dec29-6d9c48-window-loss]
   workflow_dispatch:
     inputs:
       lose_reply:
@@ -33,9 +31,9 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_WINDOW_HISTORY: 'true'
-      CANARY_WINDOW_CRASH: ${{ (inputs.crash_history || inputs.submit_offline || (github.event_name == 'push' || inputs.lose_reply)) && 'true' || 'false' }}
+      CANARY_WINDOW_CRASH: ${{ (inputs.crash_history || inputs.submit_offline || inputs.lose_reply) && 'true' || 'false' }}
       CANARY_WINDOW_SUBMIT: ${{ inputs.submit_offline && 'true' || 'false' }}
-      CANARY_WINDOW_LOSS: ${{ (github.event_name == 'push' || inputs.lose_reply) && 'true' || 'false' }}
+      CANARY_WINDOW_LOSS: ${{ inputs.lose_reply && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
