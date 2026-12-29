@@ -21,6 +21,7 @@ use crate::backend::{PhysicalTask, SideEffectCategory, WorkflowBackend};
 use crate::component::{ComponentField, ComponentMap, DataField, LifecycleState};
 use crate::component_ref::ExecutionKey;
 use crate::registry::Library;
+use crate::scheduler::Tweakables;
 use crate::search_attribute::{SearchAttribute, SearchAttributeKey};
 use crate::task::{PureTaskHandler, SideEffectTaskHandler, Singleton, TaskInvocation, TaskType};
 use crate::visibility::{self, Visibility};
@@ -310,6 +311,7 @@ pub(crate) struct Backend {
     namespace: Namespace,
     metrics: Handler,
     pub now: DateTime<Utc>,
+    pub scheduler: Tweakables,
     skip_persistence: bool,
     version: i64,
     transition: i64,
@@ -327,6 +329,7 @@ impl Backend {
             namespace: Namespace::default(),
             metrics: Handler::noop(),
             now: base(),
+            scheduler: Tweakables::default(),
             skip_persistence,
             version: 1,
             transition: 0,
@@ -398,6 +401,10 @@ impl NodeBackend for Backend {
 
     fn dlq_pure_task_on_validation(&self) -> bool {
         false
+    }
+
+    fn scheduler_tweakables(&self) -> Tweakables {
+        self.scheduler
     }
 
     fn update_state_status(&mut self, state: ExecutionState, status: Status) -> Result<bool> {
