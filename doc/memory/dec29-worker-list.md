@@ -145,3 +145,36 @@ Pinned Go queue_base.go runs range completion before updating queue state. Shard
 LIST_RESTART_AFTER_CLEANUP=1 samples the two exact shard/task pairs every 250 ms after the first replay check. The second kill requires both rows absent and at least one persisted queue state still unacknowledged according to pinned Go IsTaskAcked. A second read with the process reaped confirmed that condition for all seven qualifying tasks. Three other tasks had already checkpointed. No timing guess, queue tuning, synthetic writes, triggers, deletes or backfill were used.
 
 The third PID verified the original running, canceled and terminated outcomes through DescribeActivityExecution and ListActivityExecutions and retained all three CHASM root IDs. The full visibility snapshots including xmin and ctid matched across both crashes and at the final checkpoint. No third-process success markers appeared for the tracked terminal tasks. All ten tasks remained absent and durably acknowledged at final observation. No lost or duplicate visibility changes were observed. The times above are one-second samples from the start of final checkpoint observation after recovery checks. A single run per case cannot establish timing equivalence or rule out unobserved failed attempts.
+
+## Why durable visibility acknowledgement appeared at 22s or 5m25s
+
+**Finding.** The observed variation is consistent with the default shard save cadence shared by pinned Go and Rust. Neither retained run shows a Rust-specific failure to acknowledge, extra visibility changes or a five-minute replay delay. The exact first writer on each shard was not captured. The timing mechanism below is supported by the code and observations, not a trace of that writer.
+
+### Aligning the clocks
+
+[Second-crash run 52478846657](https://github.com/auenkr/temporal-rs/actions/runs/52478846657) used d4b9efa14 and Go 6f1263af4e13f70502187053004d4680d582e043. The retained test.log files time the final SQL observation loop, which starts after History readiness, Describe and list checks. The queue tasks were already gone before this restart. The timer measures when persisted state satisfied pinned Go queues.IsTaskAcked. The fixture reports high=0 for an absent queue state or missing watermark as well as a zero one. It does not expose the in-memory cursor.
+
+The following UTC times pair the third process's Acquired shard log in 05-history-*.log with timestamped Actions output for checkpoint elapsed=0s and the first positive sample. Each example starts with a removed, unacknowledged task and ends at exclusive high watermark 3145728. Times are rounded to milliseconds.
+
+| Final History / Frontend / shard | Acquired | Observation began | First positive sample | Since acquisition |
+| --- | --- | --- | --- | --- |
+| Go control / Go / 3 | 08:13:48.400 | 08:13:53.745 | 08:14:15.746 | 27.35s |
+| Rust / Go / 2 | 08:15:36.402 | 08:15:41.821 | 08:16:04.822 | 28.42s |
+| Rust / Rust / 1 | 08:16:55.257 | 08:17:00.452 | 08:22:24.453 | 329.20s |
+| Rust / Rust / 2 | 08:16:55.238 | 08:17:00.452 | 08:22:25.452 | 330.21s |
+
+Sources are [Go control](https://github.com/auenkr/temporal-rs/actions/runs/52478846657/job/162348112521) artifact 18126198305 and [Rust successor](https://github.com/auenkr/temporal-rs/actions/runs/52478846657/job/162348112565) artifact 18126803109. The [Go successor](https://github.com/auenkr/temporal-rs/actions/runs/52478846657/job/162348111973) artifact 18127721611 also shows 22s and 23s with different Frontends. Sampling is once per second. Acquisition approximates queue startup and Actions output timestamps include log transport. Neither Rust final-process log reports a checkpoint failure. Some Go startup logs report transient reader errors with shard status unknown, including transfer and outbound on control shard 1. These do not establish a visibility checkpoint failure on the slow Rust shards.
+
+Two observations from [the prior run at 49fe8f7bf](https://github.com/auenkr/temporal-rs/actions/runs/52475592256) help distinguish language from cadence. Service sources and fixture configuration were unchanged, but this run did not crash the replaying owner a second time.
+
+- [Go control](https://github.com/auenkr/temporal-rs/actions/runs/52475592256/job/162337418417), artifact 18126635684, removed both rows at 21s and first exposed durable acknowledgement at 5m27s.
+- [One Rust owner with Go Frontend](https://github.com/auenkr/temporal-rs/actions/runs/52475592256/job/162337417954), artifact 18126139146, showed both patterns. Shard 3 was clean and acknowledged at 16s. Shard 1 was clean at 19s and acknowledged at 5m18s. The same process and Frontend therefore supported both timings.
+
+### Checkpoint versus shard persistence
+
+1. Go common/dynamicconfig/constants.go and service/history/visibility_queue_factory.go and Rust crates/temporal-dynamicconfig/src/keys.rs and crates/temporal-server/src/services/history/queues.rs select 30s with 0.15 jitter. Go common/backoff/jitter.go and Rust crates/temporal-common/src/backoff.rs sample about 25.5–34.5s. The first SQL sample began about 5.2–5.4s after acquisition, so 22–23s on that clock fits the first checkpoint.
+2. Go service/history/queues/queue_base.go (checkpoint, updateQueueState) and Rust crates/temporal-history/src/queues/queue.rs (checkpoint) shrink reader scopes, range-complete eligible rows, then set queue state. Cleanup can precede database persistence of the cursor. Rust queues/service.rs can checkpoint earlier under a full queue, while Go has queue monitor actions. No evidence implicates either pressure path in this small fixture.
+3. Go service/history/shard/context_impl.go (SetQueueState, updateShardInfo and lastUpdated initialization) and Rust crates/temporal-history/src/shard/context.rs (last_updated and set_queue_state) and shard/info.rs (update_info) mutate in-memory state before checking the shared per-shard save threshold. Both initialize the last-save clock to now minus five minutes plus ten seconds. A first save is eligible after ten seconds, without a guaranteed write at ten seconds. Thereafter a call can save once five minutes have passed or 1,000 tasks have completed across queues. The saving call snapshots the shard's queue states together.
+4. If visibility provides the first eligible update, its cursor can appear immediately. If another queue saves first, that snapshot can lack the new visibility cursor. Subsequent visibility checkpoints can succeed in memory until a later eligible shard save includes the cursor. A first save near 30s plus 300s fits the 329–330s observations. This is an eligibility rule, not a 330s upper bound. The logs omit per-category save order, lastUpdated and completed-task counts. They cannot prove which category won, or the exact time of the first in-memory acknowledgement.
+
+No discrepancy in the relevant defaults, ordering or persistence threshold warrants a service change here. To distinguish a future missed checkpoint from routine deferral, capture per-shard save timestamps, queue category, cursor and completion count at the skip/write decision alongside the existing SQL samples. This investigation used retained artifacts and source inspection only. No new workloads, tuning or service changes.
