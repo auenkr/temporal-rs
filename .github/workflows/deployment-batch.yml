@@ -1,7 +1,5 @@
 name: Offline deployment ramp batches
 on:
-  push:
-    branches: [wip/dec29-deployment-async]
   workflow_dispatch:
     inputs:
       asynchronous:
@@ -9,12 +7,11 @@ on:
         default: false
 permissions:
   contents: read
-  actions: read
 jobs:
   compare:
     env:
       DEPLOY_BATCH: '1'
-      DEPLOY_ASYNC: ${{ (github.event_name == 'push' || inputs.asynchronous) && '1' || '0' }}
+      DEPLOY_ASYNC: ${{ inputs.asynchronous && '1' || '0' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -22,16 +19,25 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
-      - name: Reuse retained pinned histories and Go replies
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Capture Go commands against a mock WorkflowService and replay synthetic histories
         run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           export DEPLOY_DIR="$RUNNER_TEMP/deployment"
-          gh run download 52557898641 -n deployment-batch-mock -D "$DEPLOY_DIR"
+          mkdir "$DEPLOY_DIR"
           echo "DEPLOY_DIR=$DEPLOY_DIR" >> "$GITHUB_ENV"
+          gofmt -w evals/scripts/deployment-parent.go.inc
+          cp evals/scripts/deployment-version.go.inc go/service/worker/workerdeployment/version_helpers_test.go
+          cp evals/scripts/deployment-parent.go.inc go/service/worker/workerdeployment/deployment_parity_test.go
+          git diff -- evals > "$DEPLOY_DIR/go.patch"
+          cd go
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -timeout 3m -run '^TestParentCommands$' ./service/worker/workerdeployment
       - name: Rust command comparison and cold replay
         working-directory: rust
         run: |
