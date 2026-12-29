@@ -195,7 +195,13 @@ FROM queue_metadata JOIN queue USING (queue_type) WHERE queue_type = -1 ORDER BY
 		{"purge", [3]string{"go", "rust", "go"}},
 		{"merge", [3]string{"rust", "go", "rust"}},
 		{"purge", [3]string{"rust", "go", "rust"}},
+		{"prior", [3]string{"go", "go", "go"}},
+		{"prior", [3]string{"go", "rust", "go"}},
+		{"prior", [3]string{"rust", "go", "rust"}},
 	} {
+		if test.operation == "prior" && os.Getenv("DLQ_PRIOR_ACK") != "true" {
+			continue
+		}
 		ids, ack, err := fixture.stored(ctx)
 		if err != nil || ids != "" || ack != noAck {
 			return fmt.Errorf("expected fresh DLQ, rows=%q ack=%d: %v", ids, ack, err)
@@ -219,10 +225,27 @@ FROM queue_metadata JOIN queue USING (queue_type) WHERE queue_type = -1 ORDER BY
 			}
 			client := admin.NewAdminServiceClient(fixture.conn)
 			if index == 0 {
-				if err := fixture.seed(ctx, 2, ""); err != nil {
+				count := 2
+				if test.operation == "prior" {
+					count = 3
+				}
+				if err := fixture.seed(ctx, count, ""); err != nil {
 					return err
 				}
-				if test.operation == "purge" {
+				if test.operation == "prior" {
+					if _, err := client.PurgeDLQMessages(ctx, &admin.PurgeDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 1}); err != nil {
+						return err
+					}
+					rows, prior, err := fixture.stored(ctx)
+					if err != nil || rows != "2" || prior != 1 {
+						return fmt.Errorf("%s before merge rows=%q ack=%d: %v", label, rows, prior, err)
+					}
+					ack = prior
+					merged, err := client.MergeDLQMessages(ctx, &admin.MergeDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 2, MaximumPageSize: 10})
+					if err != nil || len(merged.GetNextPageToken()) != 0 {
+						return fmt.Errorf("%s merge: %v, %v", label, merged, err)
+					}
+				} else if test.operation == "purge" {
 					_, err = client.PurgeDLQMessages(ctx, &admin.PurgeDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 1})
 				} else {
 					_, err = client.MergeDLQMessages(ctx, &admin.MergeDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 1, MaximumPageSize: 10})
@@ -236,6 +259,9 @@ FROM queue_metadata JOIN queue USING (queue_type) WHERE queue_type = -1 ORDER BY
 				rows, storedAck, err := fixture.stored(ctx)
 				if err != nil || rows != "" || storedAck != ack {
 					return fmt.Errorf("%s after drain rows=%q ack=%d: %v", label, rows, storedAck, err)
+				}
+				if test.operation == "prior" {
+					fmt.Printf("Admin %s before_merge=2 prior_ack=1 after_merge=empty ack=%d\n", label, storedAck)
 				}
 				if err := fixture.seed(ctx, 3, marker); err != nil {
 					return err

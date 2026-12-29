@@ -208,6 +208,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RESULTS: ${{ github.workspace }}/results
+      DLQ_PRIOR_ACK: ${{ inputs.fixture == 'dlq-prior-ack' }}
       STREAM_PROOF: ${{ (inputs.fixture == 'native-stream-rust-go' || inputs.fixture == 'native-stream-go-rust' || inputs.fixture == 'native-stream-evidence' || inputs.fixture == 'native-stream-receiver') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -1,0 +1,12 @@
+name: Frontend namespace DLQ refill with prior acknowledgment
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      remote_namespace: true
+      fixture: dlq-prior-ack

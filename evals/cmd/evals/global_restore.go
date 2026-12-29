@@ -379,7 +379,7 @@ func (c *restoreCluster) waitState(ctx context.Context, name string, state enums
 
 func globalRestore() (err error) {
 	limit := 10 * time.Minute
-	if os.Getenv("NATIVE_STANDBY") == "true" {
+	if os.Getenv("NATIVE_STANDBY") == "true" || os.Getenv("DLQ_PRIOR_ACK") == "true" {
 		limit = 18 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
