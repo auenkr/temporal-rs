@@ -238,3 +238,14 @@ All four import jobs passed, including the Go/Go crate formatting step. [verify-
 LIST_PAUSED_PENDING requires abrupt loss, GitHub Actions, the disposable database names and the existing ordinary paused fixture. A temporary fixture trigger rejected every visibility insert or update with SQLSTATE 55P03. A sequence proved at least one write attempt per fixture despite rollback. After killing and reaping History, each fixture had zero visibility rows and durable scheduler.scheduler core.visTask records matching all three original runs. The fixture removed the trigger before starting the other History binary. Public counts reached three and SQL showed one open row per original schedule and run.
 
 All twelve roots stayed paused with token 1 and zero targets. Describe remained stable apart from physical size, identical Create replay preserved the token and a new request ID returned the expected AlreadyExists. This covers loss after Create succeeds while publication is blocked. It does not cover loss during Create or establish the number of internal retries. No activation, synthetic rows, backfill or production changes. The isolated workflow trigger is branch-specific.
+
+## Paused schedule replay after visibility commit and before acknowledgement
+
+[Run 52508452974](https://github.com/auenkr/temporal-rs/actions/runs/52508452974) passed on a412bf08190af6c7878810df74187badf586cbfa with pinned Go 6f1263af4e13f70502187053004d4680d582e043. Both Frontends passed each direction with unchanged Go Matching.
+
+- [Go to Rust](https://github.com/auenkr/temporal-rs/actions/runs/52508452974/job/162447814487), artifact 18139257745.
+- [Rust to Go](https://github.com/auenkr/temporal-rs/actions/runs/52508452974/job/162447814823), artifact 18139911977.
+
+LIST_PAUSED_PREACK uses an Actions-only Go overlay and Rust checkout instrumentation to hold the source after the CHASM visibility upsert returns success. The observer matched each open row's version to its scheduler visibility task and a PID, run and task marker. With History killed and reaped, all twelve tasks remained present with no persisted acknowledgement (reported high watermark 0). The other binary returned success for the same tasks under its own PID. Task IDs repeat across shards, so run identity matters.
+
+All four fixtures retained exactly three rows with identical complete contents, xmin and ctid after replay and again after the public API checks. No duplicate publication or physical rewrite was observed. All twelve schedules remained paused with token 1, stable Describe, successful same-request replay, exact AlreadyExists conflicts and zero targets. Both database observers were read-only. No triggers, activation, production hooks or backfill. This checks replay through the final API assertions, without measuring eventual queue cleanup or counting internal attempts.
