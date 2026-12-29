@@ -77,7 +77,7 @@ func (f *fake) PollActivityTaskQueue(ctx context.Context, _ *workflowservice.Pol
 	heartbeat := time.Second
 	if f.name == "refusal" {
 		heartbeat = 5 * time.Second
-	} else if strings.HasPrefix(f.name, "stop-") {
+	} else if strings.HasPrefix(f.name, "stop-") || strings.HasPrefix(f.name, "grace-") {
 		heartbeat = 10 * time.Second
 	}
 	now := timestamppb.Now()
@@ -102,6 +102,10 @@ func (f *fake) RecordActivityTaskHeartbeat(ctx context.Context, request *workflo
 	var number int
 	if err := converter.GetDefaultDataConverter().FromPayloads(request.Details, &number); err != nil {
 		panic(err)
+	}
+	if f.name == "gone" {
+		f.add("refused 1")
+		return nil, status.Error(codes.NotFound, "eval")
 	}
 	if f.name == "refusal" && number == 1 {
 		f.add("refused 1")
@@ -148,13 +152,27 @@ func (f *fake) probe(ctx context.Context) error {
 		f.waitFor("stored 2")
 		return nil
 	}
-	if strings.HasPrefix(f.name, "stop-") {
-		if f.name == "stop-held" {
+	if f.name == "grace-held" {
+		f.waitFor("stored 1")
+		activity.RecordHeartbeat(ctx, 2)
+		start = time.Now()
+		f.add("held 2")
+		f.waitFor("stored 2")
+		activity.RecordHeartbeat(ctx, 3)
+		f.waitFor("stored 3")
+		f.add(fmt.Sprintf("prompt %t", time.Since(start) < 3*time.Second))
+		return nil
+	}
+	if f.name == "gone" || f.name == "grace-expired" || strings.HasPrefix(f.name, "stop-") {
+		if f.name == "stop-held" || f.name == "grace-expired" {
 			f.waitFor("stored 1")
 			activity.RecordHeartbeat(ctx, 2)
 			f.add("held 2")
 		}
 		<-ctx.Done()
+		if f.name == "gone" {
+			f.add("canceled")
+		}
 		return ctx.Err()
 	}
 	if f.name == "refusal" {
@@ -184,7 +202,7 @@ func (f *fake) probe(ctx context.Context) error {
 }
 
 func main() {
-	names := []string{"first-failure", "first-completion", "failure", "completion", "buffered-failure", "buffered-completion", "refusal", "silence", "outage", "stop-sent"}
+	names := []string{"first-failure", "first-completion", "failure", "completion", "buffered-failure", "buffered-completion", "refusal", "silence", "outage", "gone", "stop-sent", "grace-held", "grace-expired"}
 	for range 20 {
 		// The SDK sends what it held back and cancels that at the same time.
 		names = append(names, "stop-held")
@@ -202,20 +220,21 @@ func main() {
 		if err != nil {
 			panic(err)
 		}
-		w := worker.New(cli, "queue", worker.Options{DisableWorkflowWorker: true})
+		grace := map[string]time.Duration{"grace-held": 5 * time.Second, "grace-expired": time.Second}[name]
+		w := worker.New(cli, "queue", worker.Options{DisableWorkflowWorker: true, WorkerStopTimeout: grace})
 		w.RegisterActivityWithOptions(f.probe, activity.RegisterOptions{Name: "probe"})
 		if err := w.Start(); err != nil {
 			panic(err)
 		}
 		end := "ended completed"
-		if strings.HasSuffix(name, "failure") || strings.HasPrefix(name, "stop-") {
+		if strings.HasSuffix(name, "failure") || strings.HasPrefix(name, "stop-") || name == "gone" || name == "grace-expired" {
 			end = "ended failed"
 		}
 		switch name {
 		case "stop-sent":
 			f.waitFor("arrived 1")
 			w.Stop()
-		case "stop-held":
+		case "stop-held", "grace-held", "grace-expired":
 			f.waitFor("held 2")
 			w.Stop()
 		}

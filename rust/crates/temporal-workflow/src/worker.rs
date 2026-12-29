@@ -155,6 +155,9 @@ struct Shared {
     /// Tells the server which polls end when the worker stops.
     instance_key: String,
     heartbeat: Option<heartbeat::Reporter>,
+    /// Cancelled when the worker stops and running activities still have time. From then on their
+    /// heartbeats are not held back, because the worker may be gone before the next one is due.
+    stopping: CancellationToken,
     /// Cancelled when running activities have to end.
     end_activities: CancellationToken,
 }
@@ -226,6 +229,7 @@ pub async fn run(
         balance: Mutex::default(),
         instance_key,
         heartbeat,
+        stopping: CancellationToken::new(),
         end_activities: CancellationToken::new(),
     });
     // Of its own, because an error stops all pollers.
@@ -316,6 +320,10 @@ impl Shared {
             }
         }
         let timeout = self.config.stop_timeout.to_std();
+        // Without a timeout they end at once, and send what they held back with their result.
+        if !timeout.is_zero() {
+            self.stopping.cancel();
+        }
         let finished = self.finish_all(&mut tasks, &mut eager);
         if tokio::time::timeout(timeout, finished).await.is_err() {
             // The activities get a moment to report that they were interrupted, so that the server

@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use temporal_common::go;
 use temporal_proto::temporal::api::{
     common::v1::{ActivityType, Payloads, WorkflowExecution, WorkflowType},
     workflowservice::v1::{
@@ -54,6 +55,12 @@ enum Case {
     StopSent,
     /// The worker stops while it holds a heartbeat back.
     StopHeld,
+    /// The same, but the activity may go on for longer than it needs.
+    GraceHeld,
+    /// The same, but the activity goes on until that time is over.
+    GraceExpired,
+    /// The server has given up on the activity.
+    Gone,
 }
 
 /// A server with one activity task.
@@ -118,6 +125,10 @@ impl WorkflowService for Service {
     ) -> Result<Response<RecordActivityTaskHeartbeatResponse>, Status> {
         let details = request.into_inner().details;
         let number: u32 = value::from_json(value::first(details.as_ref())).unwrap();
+        if self.0.case == Case::Gone {
+            self.0.add("refused 1");
+            return Err(Status::not_found("eval"));
+        }
         if self.0.case == Case::Refusal && number == 1 {
             self.0.add("refused 1");
             return Err(Status::failed_precondition("eval"));
@@ -187,7 +198,7 @@ fn task(case: Case) -> PollActivityTaskQueueResponse {
         // Heartbeats are 0.8, 4 or 8 seconds apart.
         heartbeat_timeout: seconds(match case {
             Case::Refusal => 5,
-            Case::StopSent | Case::StopHeld => 10,
+            Case::StopSent | Case::StopHeld | Case::GraceHeld | Case::GraceExpired => 10,
             _ => 1,
         }),
         ..Default::default()
@@ -222,8 +233,27 @@ async fn run(name: &str, case: Case) -> String {
                 service.wait_for("stored 2").await;
                 return Ok(None);
             }
-            if matches!(case, Case::StopSent | Case::StopHeld) {
-                if case == Case::StopHeld {
+            if case == Case::GraceHeld {
+                service.wait_for("stored 1").await;
+                // Until the worker knows.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                context.heartbeat(progress(2));
+                let start = Instant::now();
+                service.add("held 2");
+                service.wait_for("stored 2").await;
+                context.heartbeat(progress(3));
+                service.wait_for("stored 3").await;
+                let prompt = start.elapsed() < Duration::from_secs(3);
+                service.add(format!("prompt {prompt}"));
+                return Ok(None);
+            }
+            if case == Case::Gone {
+                context.cancel.cancelled().await;
+                service.add("canceled");
+                return Err(Error::canceled(None));
+            }
+            if matches!(case, Case::StopSent | Case::StopHeld | Case::GraceExpired) {
+                if case != Case::StopSent {
                     service.wait_for("stored 1").await;
                     // Until the worker knows.
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -265,7 +295,12 @@ async fn run(name: &str, case: Case) -> String {
     let target = Target::Host(address.to_string());
     let frontend = Frontend::new(Connection::new(target, Default::default()).unwrap());
     let stop = CancellationToken::new();
-    let config = WorkerConfig::new("test", "queue", "me");
+    let mut config = WorkerConfig::new("test", "queue", "me");
+    config.stop_timeout = go::Duration::from_secs(match case {
+        Case::GraceHeld => 5,
+        Case::GraceExpired => 1,
+        _ => 0,
+    });
     let worker = tokio::spawn(worker::run(
         frontend,
         config,
@@ -274,15 +309,18 @@ async fn run(name: &str, case: Case) -> String {
     ));
     match case {
         Case::StopSent => fake.wait_for("arrived 1").await,
-        Case::StopHeld => fake.wait_for("held 2").await,
+        Case::StopHeld | Case::GraceHeld | Case::GraceExpired => fake.wait_for("held 2").await,
         _ => {}
     }
-    if matches!(case, Case::StopSent | Case::StopHeld) {
+    if matches!(
+        case,
+        Case::StopSent | Case::StopHeld | Case::GraceHeld | Case::GraceExpired
+    ) {
         stop.cancel();
     }
     let end = match case {
         Case::FirstFailure | Case::Failure | Case::BufferedFailure => "ended failed",
-        Case::StopSent | Case::StopHeld => "ended failed",
+        Case::StopSent | Case::StopHeld | Case::GraceExpired | Case::Gone => "ended failed",
         _ => "ended completed",
     };
     fake.wait_for(end).await;
@@ -343,4 +381,19 @@ async fn a_stopping_worker_sends_what_it_held_back() {
     assert_eq!(events, "arrived 1, ended failed");
     let events = run("stop-held", Case::StopHeld).await;
     assert_eq!(events, "stored 1, held 2, stored 2, ended failed");
+}
+
+#[tokio::test]
+async fn a_worker_with_time_to_stop_holds_nothing_back() {
+    let events = run("grace-held", Case::GraceHeld).await;
+    let expected = "stored 1, held 2, stored 2, stored 3, prompt true, ended completed";
+    assert_eq!(events, expected);
+    let events = run("grace-expired", Case::GraceExpired).await;
+    assert_eq!(events, "stored 1, held 2, stored 2, ended failed");
+}
+
+#[tokio::test]
+async fn an_activity_ends_once_the_server_gave_up_on_it() {
+    let events = run("gone", Case::Gone).await;
+    assert_eq!(events, "refused 1, canceled, ended failed");
 }
