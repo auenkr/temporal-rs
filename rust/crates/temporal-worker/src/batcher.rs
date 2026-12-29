@@ -54,11 +54,19 @@ pub const PAGE_SIZE: i32 = 1000;
 #[serde(rename_all = "PascalCase", default)]
 pub(crate) struct Progress {
     /// Of the first page that is not complete.
-    #[serde(serialize_with = "write_bytes", deserialize_with = "read_bytes")]
+    #[serde(
+        alias = "pageToken",
+        serialize_with = "write_bytes",
+        deserialize_with = "read_bytes"
+    )]
     pub page_token: Bytes,
+    #[serde(alias = "currentPage")]
     pub current_page: i64,
+    #[serde(alias = "totalEstimate")]
     pub total_estimate: i64,
+    #[serde(alias = "successCount")]
     pub success_count: i64,
+    #[serde(alias = "errorCount")]
     pub error_count: i64,
 }
 
@@ -68,9 +76,24 @@ fn write_bytes<S: Serializer>(bytes: &Bytes, serializer: S) -> Result<S::Ok, S::
 }
 
 fn read_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
-    let encoded = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
-    let bytes = STANDARD.decode(encoded).map_err(de::Error::custom)?;
-    Ok(bytes.into())
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Token {
+        Encoded(String),
+        Array(Vec<u8>),
+    }
+
+    match Option::<Token>::deserialize(deserializer)? {
+        None => Ok(Bytes::new()),
+        Some(Token::Array(bytes)) => Ok(bytes.into()),
+        Some(Token::Encoded(mut encoded)) => {
+            encoded.retain(|ch| ch != '\r' && ch != '\n');
+            STANDARD
+                .decode(encoded)
+                .map(Bytes::from)
+                .map_err(de::Error::custom)
+        }
+    }
 }
 
 /// `BatchOperationStats`

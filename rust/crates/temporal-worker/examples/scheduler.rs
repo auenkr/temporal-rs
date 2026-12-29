@@ -202,11 +202,22 @@ async fn main() -> anyhow::Result<()> {
         return serve(frontend, &namespace, restore).await;
     }
     let history = HistoryServiceClient::connect(env::var("HISTORY_ADDRESS")?).await?;
+    // Keep workflow polling on the cluster while exercising local activity failures.
+    let activity_frontend = match env::var("EVAL_SCHEDULE_START_ADDR") {
+        Ok(address) => {
+            let addr: std::net::SocketAddrV4 = address.parse()?;
+            anyhow::ensure!(addr.ip().is_loopback(), "expected loopback schedule target");
+            let target = Connection::new(Target::Host(address), Options::default());
+            worker::Frontend::new(target.map_err(anyhow::Error::msg)?)
+        }
+        Err(env::VarError::NotPresent) => frontend.clone(),
+        Err(error) => return Err(error.into()),
+    };
     let activities = Activities {
         namespace_id: env::var("TEMPORAL_NAMESPACE_ID")?,
         settings,
         start_limiter: Arc::new(SimpleRateLimiter::new(30.0, 30)),
-        frontend: frontend.clone(),
+        frontend: activity_frontend,
         history: Arc::new(FlakyHistory {
             client: history,
             fail: AtomicBool::new(true),

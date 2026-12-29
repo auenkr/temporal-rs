@@ -26,6 +26,14 @@ use temporal_workflow::{
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+mod deletion;
+#[cfg(test)]
+mod isolation;
+pub mod migration;
+mod scanners;
+pub use deletion::register_namespace_lookup;
+pub use scanners::Scanner;
+
 struct HistoryScan {
     branches: Arc<dyn scanner::history::Branches>,
     shards: std::num::NonZeroU32,
@@ -39,7 +47,11 @@ pub struct Global {
     metrics: Handler,
     dlq: Arc<Dlq>,
     forwarding: parent_close::Forwarding,
+    restore: Option<Arc<dyn crate::restore_namespace::RestoreActivities>>,
+    migration: Option<migration::Bindings>,
+    deletion: Option<deletion::Activities>,
     history_scan: Option<HistoryScan>,
+    bound_scanners: std::collections::BTreeMap<&'static str, Registry>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
 }
 
@@ -48,6 +60,14 @@ fn check_namespace(name: &str) -> Result<(), String> {
         return Err("global worker requires a dedicated evals- namespace".into());
     }
     Ok(())
+}
+
+fn check_restore_namespace(name: &str) -> Result<(), String> {
+    check_namespace(name)?;
+    match name.strip_prefix("evals-restore-") {
+        Some(id) if !id.trim().is_empty() => Ok(()),
+        _ => Err("restore requires a dedicated evals-restore- namespace".into()),
+    }
 }
 
 impl Global {
@@ -67,9 +87,59 @@ impl Global {
             metrics,
             dlq,
             forwarding,
+            restore: None,
+            migration: None,
+            deletion: None,
             scanner: None,
             history_scan: None,
+            bound_scanners: Default::default(),
         })
+    }
+
+    /// Never attach a restore implementation to an ordinary global worker.
+    pub fn with_restore(
+        mut self,
+        activities: Arc<dyn crate::restore_namespace::RestoreActivities>,
+    ) -> Result<Self, String> {
+        check_restore_namespace(&self.namespace)?;
+        self.restore = Some(activities);
+        Ok(self)
+    }
+
+    pub fn with_migration(
+        mut self,
+        classic: Arc<dyn migration::Activities>,
+        sharded: Arc<dyn migration::Activities>,
+    ) -> Result<Self, String> {
+        if self.migration.is_some() {
+            return Err("migration already configured".into());
+        }
+        self.migration = Some(migration::Bindings::new(&self.namespace, classic, sharded)?);
+        Ok(self)
+    }
+
+    /// Read counts from this isolated namespace without registering migration workflows.
+    pub fn with_migration_counts(
+        mut self,
+        frontend: Arc<dyn WorkflowService>,
+    ) -> Result<Self, String> {
+        if self.migration.is_some() {
+            return Err("migration already configured".into());
+        }
+        self.migration = Some(migration::Bindings::counts(&self.namespace, frontend)?);
+        Ok(self)
+    }
+
+    pub fn with_deletion_metadata(
+        mut self,
+        metadata: temporal_persistence::manager::MetadataManager,
+        current_cluster: &str,
+    ) -> Self {
+        self.deletion = Some(deletion::Activities {
+            metadata,
+            current_cluster: current_cluster.to_owned(),
+        });
+        self
     }
 
     pub fn with_scanner(mut self, tasks: TaskManager, client: Arc<dyn WorkflowService>) -> Self {
@@ -93,8 +163,18 @@ impl Global {
 
     fn queues(&self, parent_enabled: bool) -> Vec<(&'static str, Registry)> {
         let mut default = Registry::new();
+        if let Some(activities) = &self.restore {
+            crate::restore_namespace::register(&mut default, activities.clone());
+        }
         dlq::register_workflow(&mut default);
         dlq::register_activities(&mut default, self.dlq.clone());
+        if let Some(activities) = &self.deletion {
+            deletion::register(&mut default, activities);
+        }
+        let migration = self
+            .migration
+            .as_ref()
+            .map(|bindings| bindings.bind(&mut default));
         default.run_activities_as(CallerInfo::new("", caller_type::BACKGROUND_HIGH, ""));
         let mut activities = Registry::new();
         dlq::register_activities(&mut activities, self.dlq.clone());
@@ -103,6 +183,9 @@ impl Global {
             (DEFAULT_WORKER_TASK_QUEUE, default),
             (DLQ_ACTIVITY_TASK_QUEUE, activities),
         ];
+        if let Some(queues) = migration {
+            result.extend(queues);
+        }
         if let Some((tasks, _)) = &self.scanner {
             let mut scan = Registry::new();
             scanner::register_workflow(&mut scan);
@@ -127,6 +210,7 @@ impl Global {
             scan.run_activities_as(scanner::activity_caller());
             result.push((scanner::history::TASK_QUEUE, scan));
         }
+        result.extend(self.bound_scanners());
         if parent_enabled {
             let mut parent = Registry::new();
             parent_close::register_workflow(&mut parent);
@@ -142,7 +226,10 @@ impl Global {
     }
 
     fn options(&self, queue: &str, identity: &str) -> WorkerConfig {
-        let mut options = if queue == scanner::TASK_QUEUE || queue == scanner::history::TASK_QUEUE {
+        let mut options = if queue == scanner::TASK_QUEUE
+            || queue == scanner::history::TASK_QUEUE
+            || self.bound_scanners.contains_key(queue)
+        {
             let mut options = scanner::worker_config(&self.namespace, identity, &self.config);
             options.task_queue = queue.to_owned();
             options
@@ -232,10 +319,14 @@ impl NamespaceRuntime for Global {
                 })
             });
             let mut tasks = JoinSet::new();
-            for (queue, registry) in self.queues(enabled.get()) {
+            let queues = self.queues(enabled.get());
+            let leases = worker::HeartbeatGroup::new(&self.namespace, queues.len());
+            for (queue, registry) in queues {
+                let mut options = self.options(queue, &plan.options.identity);
+                options.heartbeat_group = Some(leases.clone());
                 tasks.spawn(worker::run(
                     self.frontend.clone(),
-                    self.options(queue, &plan.options.identity),
+                    options,
                     Arc::new(registry),
                     group.clone(),
                 ));
@@ -274,6 +365,19 @@ impl NamespaceRuntime for Global {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restore_requires_a_dedicated_namespace() {
+        for name in [
+            "temporal-system",
+            "evals-other",
+            "evals-restore-",
+            "evals-restore- ",
+        ] {
+            assert!(super::check_restore_namespace(name).is_err());
+        }
+        assert!(super::check_restore_namespace("evals-restore-test").is_ok());
+    }
+
     #[test]
     fn shared_namespaces_are_not_enabled() {
         for name in [

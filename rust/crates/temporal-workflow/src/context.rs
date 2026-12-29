@@ -676,9 +676,6 @@ impl Context {
             // Go asks for this flag even if there is no memo.
             env.try_use(flags::MEMO_USER_CONVERTER);
             let info = &env.info;
-            let time = |own: Duration, default: Duration| {
-                Some(to_proto_duration(if own.is_zero() { default } else { own }))
-            };
             #[allow(deprecated)]
             let attributes = StartChildWorkflowExecutionCommandAttributes {
                 namespace: or(&options.namespace, &info.namespace),
@@ -690,9 +687,10 @@ impl Context {
                     || options.task_queue == info.task_queue,
                 task_queue: queue(or(&options.task_queue, &info.task_queue)),
                 input,
-                workflow_execution_timeout: time(options.execution_timeout, info.execution_timeout),
-                workflow_run_timeout: time(options.run_timeout, info.run_timeout),
-                workflow_task_timeout: time(options.task_timeout, info.task_timeout),
+                workflow_execution_timeout: Some(to_proto_duration(options.execution_timeout)),
+                workflow_run_timeout: Some(to_proto_duration(options.run_timeout)),
+                workflow_task_timeout: Some(to_proto_duration(options.task_timeout)),
+                header: Some(Default::default()),
                 parent_close_policy: options.parent_close_policy as i32,
                 workflow_id_reuse_policy: options.id_reuse_policy as i32,
                 retry_policy: options.retry_policy,
@@ -790,6 +788,19 @@ impl Context {
         &self,
         query_type: &str,
         handler: impl Fn(Option<&Payloads>) -> Result<Payloads, String> + Send + Sync + 'static,
+    ) {
+        self.set_timed_query_handler(query_type, move |args, _| handler(args));
+    }
+
+    /// Query callbacks run with the environment locked. Supply workflow time directly
+    /// so a handler never needs to re-enter the context to read its clock.
+    pub fn set_timed_query_handler(
+        &self,
+        query_type: &str,
+        handler: impl Fn(Option<&Payloads>, DateTime<Utc>) -> Result<Payloads, String>
+        + Send
+        + Sync
+        + 'static,
     ) {
         lock(&self.env)
             .queries

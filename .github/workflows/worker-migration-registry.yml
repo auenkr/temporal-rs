@@ -1,0 +1,18 @@
+name: Worker migration guarded registry
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  catchup:
+    uses: ./.github/workflows/worker-migration-catchup.yml
+  classic:
+    uses: ./.github/workflows/worker-migration-classic.yml
+  handover:
+    uses: ./.github/workflows/worker-migration-handover.yml
+  parent:
+    uses: ./.github/workflows/worker-migration-parent.yml
+  sharded:
+    uses: ./.github/workflows/worker-migration-sharded.yml
+  user-data:
+    uses: ./.github/workflows/worker-migration-user-data.yml

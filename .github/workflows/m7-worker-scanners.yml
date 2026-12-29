@@ -1,0 +1,12 @@
+name: Consolidated Worker PostgreSQL scanners
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-ids:
+    uses: ./.github/workflows/build-id-dry-run.yml
+  executions:
+    uses: ./.github/workflows/execution-dry-run.yml
+  schedules:
+    uses: ./.github/workflows/schedule-unknown.yml

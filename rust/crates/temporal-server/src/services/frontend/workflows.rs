@@ -132,7 +132,7 @@ use temporal_persistence_visibility::query::{ChasmMapper, scheduler_archetype_id
 use temporal_proto::temporal::api::enums::v1::IndexedValueType;
 use temporal_searchattribute::TypeMap;
 
-struct StandaloneRegistry(Arc<dyn ChasmRegistry>);
+pub(crate) struct StandaloneRegistry(pub(crate) Arc<dyn ChasmRegistry>);
 
 struct Fields {
     mapping: &'static [(&'static str, &'static str)],

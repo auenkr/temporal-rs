@@ -1,0 +1,39 @@
+name: System Worker batch checkpoint comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checkpoint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Decode and re-encode with pinned Go batcher
+        working-directory: go
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          probe=../evals/worker/testdata/batchprogress/main.go
+          test -z "$(gofmt -l "$probe")"
+          go run "$probe" < ../rust/crates/temporal-worker/src/batcher/progress.jsonl | tee "$RUNNER_TEMP/go.progress"
+          test "$(grep -c '^checkpoint ' "$RUNNER_TEMP/go.progress")" = 6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Compare checkpoint recovery and run batcher tests
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-worker --lib batcher:: -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/batcher.log"
+          grep -oE 'checkpoint [0-5] .*' "$RUNNER_TEMP/batcher.log" > "$RUNNER_TEMP/rust.progress"
+          diff -u "$RUNNER_TEMP/go.progress" "$RUNNER_TEMP/rust.progress"
+          cargo fmt -p temporal-worker -- --check

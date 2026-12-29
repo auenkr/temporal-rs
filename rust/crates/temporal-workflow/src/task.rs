@@ -408,8 +408,18 @@ impl Run {
                     });
                     continue;
                 }
-                // Too long to wait in this workflow task. The workflow starts a timer.
-                backoff.unwrap_or(Duration::ZERO)
+                // Go records -1 ns for a non-retryable application failure under a retry
+                // policy. Only positive marker backoffs schedule a workflow timer.
+                let permanent = result
+                    .as_ref()
+                    .err()
+                    .and_then(Error::application_info)
+                    .is_some_and(|info| info.non_retryable);
+                match backoff {
+                    Some(delay) => delay,
+                    None if permanent && task.options.retry_policy.is_some() => Duration(-1),
+                    None => Duration::ZERO,
+                }
             };
             execution.finish_local_activity(&id, result, backoff)?;
             if let Some(End::Broken(error)) = &execution.ended {
@@ -786,7 +796,7 @@ fn is_local_activity(event: &temporal_proto::temporal::api::history::v1::History
 
 fn run_query(env: &Env, query: &WorkflowQuery) -> Result<Payloads, String> {
     if let Some(handler) = env.queries.get(&query.query_type) {
-        return handler(query.query_args.as_ref());
+        return handler(query.query_args.as_ref(), env.replay_time);
     }
     let own = [
         "__stack_trace",
@@ -884,6 +894,7 @@ fn next_run(env: &Env, next: &ContinueAsNew) -> ContinueAsNewWorkflowExecutionCo
             name: or(&next.workflow_type, &info.workflow_type),
         }),
         input: next.input.clone(),
+        header: Some(Default::default()),
         inherit_build_id: task_queue == info.task_queue,
         task_queue: Some(TaskQueue {
             name: task_queue,

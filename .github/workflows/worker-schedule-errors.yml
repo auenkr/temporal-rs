@@ -1,0 +1,48 @@
+name: Worker schedule activity errors
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SCHEDULE_ERRORS: ${{ github.workspace }}/schedule-errors.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Export pinned scheduler application errors and wire details
+        working-directory: go
+        run: |
+          git rev-parse HEAD
+          source="$GITHUB_WORKSPACE/evals/worker/testdata/schedule_errors_test.go"
+          test -z "$(gofmt -l "$source")"
+          target="$PWD/service/worker/scheduler/rust_schedule_errors_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -run '^TestExportScheduleErrors$' ./service/worker/scheduler
+          test -s "$SCHEDULE_ERRORS"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Compare SDK activity error identities and retry decisions
+        working-directory: rust
+        run: |
+          set -o pipefail
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-worker --features sdk --lib sdk::schedule::tests -- --include-ignored --nocapture | tee "$RUNNER_TEMP/schedule.log"
+          grep -F 'test result: ok. 2 passed' "$RUNNER_TEMP/schedule.log"
+          rustfmt --edition 2024 --check crates/temporal-worker/src/sdk/schedule.rs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: schedule-errors
+          path: schedule-errors.json

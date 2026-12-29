@@ -1,0 +1,9 @@
+# Read-only deployment version discovery
+
+Branch t3/worker-version-discovery extends 2fa851240. Ordered changes: 2c05c7fa (namespace-bound discovery), 472b56011 (fixture and branch selector), 299e5d921 (runner formatting). Preserve the destination push selector on integration. Actions 52282536424 job 161686090783 artifact 18046265596 passed at 299e5d921df13e48cccf9c052dfff53cd6278a7d. Earlier run 52280554977 passed dispatch but failed the final formatting check.
+
+VersionDiscovery validates version fields, builds the v32 workflow ID, and sends describe-version through History with the selected namespace ID and name. It projects the family/type map into the task queue list used by DescribeVersionFromWorkerDeployment. No Matching stats or deployment writes. Only the opt-in fixture binds the query to the activity; default polling remains unchanged.
+
+The disposable cluster ran Go 6f1263af4e13f70502187053004d4680d582e043 Frontend, Matching and History. Query-only synthetic workflows stored fixture state under generated version IDs. The Go DescribeWorkerDeploymentVersion RPC and the Rust activity read the same state independently. PID 38618 used probe.read.<uuid>; after Worker restart PID 38760 used probe:read.<uuid> against the same workflow. Both produced workflow and activity entries for probe-queue and an activity entry for a randomized family. Empty families produced no entries. Compare sorted name/type pairs because Go maps do not preserve order.
+
+Eight activity reads and four startup probes passed across restart, plus four component tests, formatting and Clippy. Twelve excluded histories stayed pending with both poller lists empty. IsVersionMissingTaskQueues still uses fixed decisions. This does not cover Matching backlog, the optional controller lookup or its errors, live deployments, or query failure/retry timing.

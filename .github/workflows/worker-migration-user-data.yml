@@ -1,0 +1,52 @@
+name: Worker migration user_data replay
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  user_data:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      RESULTS: ${{ github.workspace }}/user_data
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Compare pinned Go against synthetic histories
+        working-directory: go
+        run: |
+          set -o pipefail
+          mkdir -p "$RESULTS"
+          git rev-parse HEAD | grep -x 6f1263af4e13f70502187053004d4680d582e043
+          gofmt ../evals/scripts/migration-user-data.go.inc > service/worker/migration/eval_user_data_test.go
+          cp service/worker/migration/eval_user_data_test.go "$RESULTS/"
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -timeout 3m -v -run '^TestUserDataCommands$' ./service/worker/migration | tee "$RESULTS/go.log"
+          test "$(grep -c 'Go replay ' "$RESULTS/go.log")" = 6
+      - name: Replay identical histories with isolated Rust registry
+        working-directory: rust
+        run: |
+          set -o pipefail
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-worker/{src/global/migration,src/migration/user_data,tests/migration_user_data}.rs
+          git diff > "$RESULTS/format.patch"
+          cargo test --locked -p temporal-worker --test migration_user_data -- --ignored --nocapture | tee "$RESULTS/rust.log"
+          test "$(grep -c 'Rust replay ' "$RESULTS/rust.log")" = 6
+          test "$(grep -c 'paired command ' "$RESULTS/rust.log")" = 18
+          for n in 28 13 15; do grep -F "guarded dispatch $n" "$RESULTS/rust.log"; done
+          cargo clippy --locked -p temporal-worker --test migration_user_data -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: user_data-replays
+          path: user_data
