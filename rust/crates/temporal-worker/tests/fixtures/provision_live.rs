@@ -1,0 +1,74 @@
+//! Disposable Actions driver. Only the parent queue is owned by Rust.
+use std::{env, sync::Arc};
+use temporal_proto::temporal::server::api::historyservice::v1::{
+    ExecuteMultiOperationRequest, ExecuteMultiOperationResponse, StartWorkflowExecutionRequest,
+    StartWorkflowExecutionResponse, UpdateWorkflowExecutionRequest,
+    UpdateWorkflowExecutionResponse, history_service_client::HistoryServiceClient,
+    history_service_server::HistoryService,
+};
+use temporal_rpc::client::{Connection, Options, Target};
+use temporal_workflow::{Registry, worker};
+use tokio_util::sync::CancellationToken;
+use tonic::{Request, Response, Status, transport::Channel};
+
+struct History(HistoryServiceClient<Channel>);
+
+#[tonic::async_trait]
+impl HistoryService for History {
+    async fn execute_multi_operation(
+        &self,
+        request: Request<ExecuteMultiOperationRequest>,
+    ) -> Result<Response<ExecuteMultiOperationResponse>, Status> {
+        self.0.clone().execute_multi_operation(request).await
+    }
+    async fn update_workflow_execution(
+        &self,
+        request: Request<UpdateWorkflowExecutionRequest>,
+    ) -> Result<Response<UpdateWorkflowExecutionResponse>, Status> {
+        self.0.clone().update_workflow_execution(request).await
+    }
+    async fn start_workflow_execution(
+        &self,
+        request: Request<StartWorkflowExecutionRequest>,
+    ) -> Result<Response<StartWorkflowExecutionResponse>, Status> {
+        if request
+            .get_ref()
+            .start_request
+            .as_ref()
+            .is_some_and(|r| r.workflow_id.ends_with(":rollback"))
+        {
+            return Err(Status::invalid_argument("fixture version start refused"));
+        }
+        self.0.clone().start_workflow_execution(request).await
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        env::var("GITHUB_ACTIONS")? == "true"
+            && env::var("DBNAME")? == "temporal_provision_eval"
+            && env::var("SQL_HOST")? == "127.0.0.1"
+    );
+    let namespace = env::var("PROVISION_NAMESPACE")?;
+    let history = History(HistoryServiceClient::connect("http://127.0.0.1:7234").await?);
+    let mut registry = Registry::new();
+    temporal_worker::deployment::workflow::register_test_provisioning(
+        &mut registry,
+        Arc::new(history),
+        namespace.clone(),
+        env::var("PROVISION_ID")?,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let conn = Connection::new(Target::Host("127.0.0.1:7233".into()), Options::default())
+        .map_err(anyhow::Error::msg)?;
+    let config = worker::WorkerConfig::new(&namespace, "eval-provision-parent", "rust-provision");
+    worker::run(
+        worker::Frontend::new(conn),
+        config,
+        Arc::new(registry),
+        CancellationToken::new(),
+    )
+    .await?;
+    Ok(())
+}

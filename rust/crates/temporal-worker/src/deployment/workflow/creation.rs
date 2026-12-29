@@ -37,6 +37,15 @@ pub fn register_start(
         namespace_id.clone(),
         max_id_length,
     );
+    register_version_start(registry, history, namespace_id, max_id_length);
+}
+
+pub(super) fn register_version_start(
+    registry: &mut Registry,
+    history: Arc<dyn HistoryService>,
+    namespace_id: String,
+    max_id_length: i64,
+) {
     registry.activity(START, move |ctx, input| {
         let history = history.clone();
         let namespace_id = namespace_id.clone();
