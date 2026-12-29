@@ -103,6 +103,10 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		return &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: res.RunId}, nil
 	}
 	divergent := os.Getenv("DIVERGENT_RESET") == "true"
+	losing := os.Getenv("LOSING_INPUTS") == "true"
+	if losing && (divergent || mode != "stream" || os.Getenv("STREAM_COMMIT") != "cold" || os.Getenv("GITHUB_ACTIONS") != "true") {
+		return fmt.Errorf("losing inputs require isolated cold stream")
+	}
 	completion := os.Getenv("DELAYED_COMPLETION") == "true"
 	markers := []string{"delayed-marker"}
 	if os.Getenv("DELAYED_MARKERS") == "true" {
@@ -113,6 +117,17 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 	var prefix, committed, beforeDisconnect, partial *historypb.History
 	exact := func(ctx context.Context, run *commonpb.WorkflowExecution, count int) error {
 		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+		if losing && prefix != nil && run.WorkflowId == delayed.WorkflowId {
+			h, err := checkLosingInputs(local, a, name, run, prefix, committed)
+			if err != nil {
+				return err
+			}
+			if beforeDisconnect != nil && !proto.Equal(beforeDisconnect, h) {
+				return fmt.Errorf("winner changed on replay")
+			}
+			beforeDisconnect = h
+			return nil
+		}
 		if winner != nil && run.RunId == winner.RunId {
 			current, err := a.workflow.DescribeWorkflowExecution(local, &wf.DescribeWorkflowExecutionRequest{Namespace: name, Execution: &commonpb.WorkflowExecution{WorkflowId: winner.WorkflowId}})
 			if err != nil || !proto.Equal(current.GetWorkflowExecutionInfo().GetExecution(), winner) {
@@ -219,7 +234,12 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 				return err
 			}
 		}
-		if divergent {
+		if losing {
+			committed, err = acceptLosingUpdate(local, b, name, d.NamespaceInfo.Id, first, delayed)
+			if err != nil {
+				return err
+			}
+		} else if divergent {
 			committed, err = fullLocalHistory(local, b.workflow, name, first)
 			if err != nil || len(committed.GetEvents()) != 7 || committed.Events[4].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "first-delayed" || committed.Events[5].GetWorkflowTaskScheduledEventAttributes() == nil || committed.Events[6].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "second-delayed" {
 				return fmt.Errorf("wrong divergent source %v: %v", committed, err)
@@ -295,6 +315,17 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 	}
 	cut := os.Getenv("RESET_CUT") == "true"
 	baseID := first.RunId
+	if losing {
+		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+		_, err = a.workflow.SignalWorkflowExecution(local, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: first, SignalName: "winner", RequestId: uuid.NewString()})
+		if err != nil {
+			return err
+		}
+		prefix, err = fullLocalHistory(local, a.workflow, name, first)
+		if err != nil || len(prefix.GetEvents()) != 3 || prefix.Events[2].Version != 11 || prefix.Events[2].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "winner" {
+			return fmt.Errorf("bad winner %v: %v", prefix, err)
+		}
+	}
 	if divergent {
 		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 		reset, err := a.workflow.ResetWorkflowExecution(local, &wf.ResetWorkflowExecutionRequest{Namespace: name, WorkflowExecution: first, WorkflowTaskFinishEventId: 4, RequestId: uuid.NewString(), Reason: "divergent reset"})
