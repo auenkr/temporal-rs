@@ -173,7 +173,7 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			return nil
 		}
 		if os.Getenv("REAPPLY_CHILD_REDIRECT") == "true" {
-			if err := resetChildRedirect(ctx, active, db, name, ns); err != nil {
+			if err := resetChildRedirect(ctx, active, db, name, ns, "", os.Getenv("REAPPLY_CHILD_RETENTION") == "true"); err != nil {
 				return fmt.Errorf("phase %d child redirect: %w", phase, err)
 			}
 		}
@@ -242,6 +242,18 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 		if phase == 0 {
 			if err := proof("after"); err != nil {
 				return err
+			}
+		}
+	}
+	if os.Getenv("REAPPLY_CHILD_SWAP") == "true" {
+		if mode != "sender" || active.address != "127.0.0.1:7233" {
+			return fmt.Errorf("child swap requires isolated Rust and Go peers")
+		}
+		for _, deleted := range []bool{false, true} {
+			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+				if err := resetChildRedirect(ctx, active, db, name, ns, target, deleted); err != nil {
+					return fmt.Errorf("child swap target=%s deleted=%t: %w", target, deleted, err)
+				}
 			}
 		}
 	}
