@@ -1,0 +1,10 @@
+name: Inbound standalone Nexus callbacks across History replacement
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: nexus_inbound

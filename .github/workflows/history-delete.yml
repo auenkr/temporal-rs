@@ -85,6 +85,17 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Send callbacks through the disposable Go Frontend
+        if: inputs.scenario == 'nexus_inbound'
+        run: |
+          test "$DYNAMIC_CONFIG" = config/matrix.yaml
+          cat >> evals/config/matrix.yaml <<'EOF'
+
+          nexusoperation.callback.endpoint.template:
+            - value: "http://127.0.0.1:7243/namespaces/{{.NamespaceName}}/nexus/callback"
+          system.forceNexusEndpointRefreshOnRead:
+            - value: true
+          EOF
       - name: Set the external callback template on this disposable runner
         if: inputs.scenario == 'nexus_external'
         run: |
@@ -329,6 +340,17 @@ jobs:
                   test "$(grep -Ec "^ramp mode=$mode id=routing-$mode-[0-9]+ build=$build stamp=[0-9]+ old=obsolete start=9 completion=10 terminal=14$" "$trace")" = 1
                 done ;;
             esac
+          done
+      - name: Verify inbound Nexus callbacks across History replacement
+        if: inputs.scenario == 'nexus_inbound'
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          for pair in go:go rust:go rust:rust go:rust; do
+            trace=results/rust.trace
+            if [[ $pair == go:go ]]; then trace=results/go.trace; fi
+            for state in succeeded failed canceled; do
+              test "$(grep -Fxc "Nexus inbound ${pair%:*}->${pair#*:} $state wrong=400 malformed=400 accepted=200 duplicate=400 alternate=400 db=3->4 transition=2->3 cold=equal" "$trace")" = 1
+            done
           done
       - name: Verify standalone Nexus Describe across History replacement
         if: inputs.scenario == 'nexus_cancel_swap' || inputs.scenario == 'nexus_cross_namespace' || inputs.scenario == 'nexus_external'
