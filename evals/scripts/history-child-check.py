@@ -54,6 +54,25 @@ def check_cleanup(folder, child):
         assert len(explicit) == 1 and explicit[0][2:5] == [physical, str(first['task']), '1'], explicit
         if ack_first:
             assert explicit[0][5:] == ['1', 'false'], explicit
+            if os.getenv('CHILD_SECOND_ACK') == 'true':
+                # Separate intervention. Require the original 110s miss as a precondition.
+                assert acked is not None and deleted is None and rows[-1]['elapsed_ms'] >= 110000
+                follow = read(folder, 'second-ack.jsonl')
+                assert len(follow) >= 2
+                run, task = follow[0]['run'], follow[0]['task']
+                assert run != child['run'] and task > rows[-1]['ack']
+                assert all(r['partition'] == physical and r['key'] == first['key'] and
+                           r['child'] == child['run'] and r['run'] == run and r['task'] == task for r in follow)
+                assert f'child-route durable-{name} {run} {physical}' in history
+                acks = [line.split() for line in matching if line.startswith('child-ack ') and line.split()[2] == physical]
+                assert len(acks) == 2 and acks[0] == explicit[0], acks
+                assert acks[1][1:5] == [run, physical, str(task), '1'], acks
+                assert int(acks[1][5]) >= task and acks[1][6] == 'true', acks
+                assert all(r['ack'] >= task and r['rows'] == 0 for r in follow[-2:])
+                print('passive 110s FAILED, durable follow-up', folder.name, acks[1],
+                      'empty_ms', next(r['elapsed_ms'] for r in follow if r['rows'] == 0),
+                      'persisted_ms', next(r['elapsed_ms'] for r in follow if r['ack'] >= task))
+                return
     assert acked is not None and deleted is not None and max(acked, deleted) <= rows[-2]['elapsed_ms'], rows[-1]
 
 

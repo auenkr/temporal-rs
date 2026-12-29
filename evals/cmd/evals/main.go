@@ -1008,6 +1008,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 						if err := env.ObserveChildCleanup(ctx, dir); err != nil {
 							return err
 						}
+						if os.Getenv("CHILD_SECOND_ACK") == "true" {
+							if err := env.ChildSecondAck(ctx, dir); err != nil {
+								return err
+							}
+						}
 						if err := historyPeerProof(ctx, dir, proofName, impl["history"], "after", c.PIDs()); err != nil {
 							return err
 						}
