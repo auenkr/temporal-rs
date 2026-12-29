@@ -1,0 +1,47 @@
+name: Inspect retained window event counts and replay graceful checks
+on:
+  push:
+    branches: [wip/dec29-6d9c48-window-crash]
+    paths: [.github/workflows/window-inspect.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  retained:
+    runs-on: ubuntu-24.04
+    env:
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ruby -ryaml -e 'abort unless YAML.load_file(ARGV.first).fetch(true).keys==["workflow_dispatch"]' .github/workflows/temporal-sdk-window-history.yml
+          while read -r dir run id sha; do
+            api="repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+            gh api "$api" > meta.json
+            jq -e --argjson run "$run" --arg sha "$sha" '.workflow_run.id==$run and .workflow_run.head_sha==$sha' meta.json
+            gh api "$api/zip" > saved.zip
+            echo "$(jq -r '.digest|split(":")[1]' meta.json)  saved.zip" | sha256sum -c
+            unzip -q saved.zip -d "$dir"
+            test "$(cat "$dir/revision")" = "$sha"
+            test "$(cat "$dir/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
+          done <<'PAIRS'
+          static 52530420321 18148569371 5e8434654f98ffb4ea4eda58d5bb7647df845cfa
+          graceful 52532273593 18149214061 247fb481fdc4bc4bcd6d79b5a22fc647e53782d7
+          crash 52534517891 18148689663 e70b29b75a3c44627043357bc7684615bf205773
+          PAIRS
+          python3 evals/scripts/check-sdk-window.py static
+          export CANARY_WINDOW_HISTORY=true
+          python3 evals/scripts/check-sdk-window.py graceful
+          CANARY_WINDOW_CRASH=true python3 evals/scripts/check-sdk-window.py crash
+          for arm in gggg grgg; do
+            file="crash/$arm/$(jq -r .run crash/$arm/window.json).json"
+            jq -r '.events[].eventType' "$file" | sort | uniq -c | tee "$arm.count"
+            grep -v WORKFLOW_TASK "$arm.count" > "$arm.other"
+            cmp "graceful/$arm/outcomes.json" "crash/$arm/outcomes.json"
+          done
+          diff -u gggg.other grgg.other
