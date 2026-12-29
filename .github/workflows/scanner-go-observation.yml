@@ -1,0 +1,60 @@
+name: Observe pinned Go scanner shutdown
+on:
+  push:
+    branches: [wip/dec29-sql-scanner-handoff]
+    paths: [.github/workflows/scanner-go-observation.yml]
+permissions:
+  contents: read
+jobs:
+  observe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_PLUGIN: postgres12
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_scanner_eval
+      VISIBILITY_DBNAME: temporal_scanner_eval_visibility
+      CGO_ENABLED: '0'
+      SCANNER_HOSTS: go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - shell: bash
+        run: |
+          export GO_SERVER="$RUNNER_TEMP/temporal-server-go" SQL_TOOL="$RUNNER_TEMP/sql"
+          export SCANNER_RESULTS="$RUNNER_TEMP/hosts" DYNAMIC_CONFIG="$RUNNER_TEMP/scanners.yaml"
+          cd go
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          cd ../evals
+          sed '/^worker.taskQueueScannerEnabled:/{n;s/value: false/value: true/;}' config/history-scanner.yaml > "$DYNAMIC_CONFIG"
+          go test -mod=mod -count=1 -timeout=7m -v -run '^TestScannerHosts$' ./cmd/evals | tee "$RUNNER_TEMP/go.log"
+          test "$(grep -c 'verified survivor ' "$RUNNER_TEMP/go.log")" = 2
+          test "$(grep -c 'unchanged cron ' "$RUNNER_TEMP/go.log")" = 2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: go-scanner-hosts
+          path: ${{ runner.temp }}/hosts
+          retention-days: 7
