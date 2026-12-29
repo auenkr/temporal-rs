@@ -29,6 +29,10 @@ Temporal API. **Partial** identifies a tested subset and its missing
 assertion. **Missing** means no corresponding case in these workflows.
 Other repository tests and Cadence's completion totals do not count here.
 
+**Follow-up after this snapshot.** [Reset across signals](temporal-sdk-reset-signals.md)
+verified the open top-level workflow boundary on both implementations.
+The Cadence child and pending-activity variants remain open.
+
 ## Basic cases
 
 | Pinned case | Temporal evidence | Remaining difference |

@@ -31,6 +31,11 @@ missing cases and the separate batch accounting failures.
 
 ## Choose a baseline and artifact
 
+The [reset across signals follow-up](temporal-sdk-reset-signals.md) adds
+**Temporal SDK reset across signals** on `1ea79c47c`. It has no inputs
+and produces `temporal-sdk-reset-signals` with both forked histories.
+
+
 Arm letters are **Frontend, History, Matching, system Worker** in that
 order. `g` means Go and `r` means Rust. Compare with `gggg` in the same
 run when available. For mixed application loss, pair the two eight-arm
