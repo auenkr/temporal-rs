@@ -1,0 +1,44 @@
+name: Check retained migration signal headers
+on:
+  push:
+    branches: [wip/dec29-landing-signal-verify]
+    paths: [.github/workflows/dec29-signal-check.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52266663308
+          artifact-ids: 18038161791,18038132228
+          path: captures
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-worker --test migration_sharded --test migration_user_data --no-run
+          for suite in sharded user_data; do
+            export RESULTS="$GITHUB_WORKSPACE/captures/$suite-replays"
+            cargo test --locked -p temporal-worker --test migration_$suite -- --ignored --nocapture | tee "$RUNNER_TEMP/$suite.log"
+            grep -F 'paired signal header ' "$RUNNER_TEMP/$suite.log"
+          done
+          test "$(grep -c 'Rust replay ' "$RUNNER_TEMP/sharded.log")" = 8
+          test "$(grep -c 'paired command ' "$RUNNER_TEMP/sharded.log")" = 39
+          test "$(grep -c 'Rust replay ' "$RUNNER_TEMP/user_data.log")" = 6
+          test "$(grep -c 'paired command ' "$RUNNER_TEMP/user_data.log")" = 18
+          for n in 28 13 15; do grep -F "guarded dispatch $n" "$RUNNER_TEMP/user_data.log"; done
