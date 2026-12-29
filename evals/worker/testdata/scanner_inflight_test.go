@@ -1,0 +1,104 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	enums "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/client"
+)
+
+func TestScannerInFlight(t *testing.T) {
+	exerciseScannerHosts(t, func(ctx context.Context, cli client.Client, owner string) (func(), func(string)) {
+		seed, state := scannerInventory(ctx, scannerTasks(t))
+		id := uuid.NewString()
+		expired := scannerQueueFixture{name: "inflight-expired", idle: 49, expiries: hours(-1, 48), firstID: lockedTasks}
+		live := scannerQueueFixture{name: "inflight-live", idle: 49, expiries: []int{0}}
+		seed(t, id, expired)
+		seed(t, id, live)
+		control := scannerQueueState{Exists: true, RangeID: 7, Tasks: []int64{1}}
+		before := scannerQueueState{Exists: true, RangeID: 7}
+		for i := range 48 {
+			before.Tasks = append(before.Tasks, lockedTasks+int64(i))
+		}
+		require.Equal(t, before, state(t, id, expired))
+		require.Equal(t, control, state(t, id, live))
+		dsn := fmt.Sprintf("postgres://%s:%s@127.0.0.1:5432/temporal_scanner_eval?sslmode=disable", os.Getenv("SQL_USER"), os.Getenv("SQL_PASSWORD"))
+		db, err := sql.Open("pgx", dsn)
+		require.NoError(t, err)
+		t.Cleanup(func() { db.Close() })
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { tx.Rollback() })
+		var locker int
+		require.NoError(t, tx.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&locker))
+		result, err := tx.ExecContext(ctx, "SELECT task_id FROM tasks WHERE task_id BETWEEN $1 AND $2 FOR UPDATE", lockedTasks, lockedTasks+47)
+		require.NoError(t, err)
+		count, err := result.RowsAffected()
+		require.NoError(t, err)
+		require.EqualValues(t, 48, count)
+		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "inflight-" + id, TaskQueue: scannerQueue}, scannerWorkflow)
+		require.NoError(t, err)
+		blocked := func() {
+			t.Helper()
+			require.Eventually(t, func() bool {
+				var waiting bool
+				err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query ILIKE 'DELETE FROM tasks %')", locker).Scan(&waiting)
+				if err != nil || !waiting {
+					return false
+				}
+				d, err := cli.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
+				if err != nil || len(d.PendingActivities) != 1 {
+					return false
+				}
+				a := d.PendingActivities[0]
+				return a.LastHeartbeatTime != nil && a.Attempt == 1 && a.LastWorkerIdentity == owner
+			}, time.Minute, 100*time.Millisecond)
+			t.Logf("blocked run=%s attempt=1 owner=%s locker=%d", run.GetRunID(), owner, locker)
+		}
+		blocked()
+		return blocked, func(survivor string) {
+			require.NotEqual(t, owner, survivor)
+			require.Equal(t, before, state(t, id, expired))
+			require.Equal(t, control, state(t, id, live))
+			require.NoError(t, tx.Rollback())
+			wait, cancel := context.WithTimeout(ctx, 8*time.Minute)
+			defer cancel()
+			require.NoError(t, run.Get(wait, nil))
+			it := cli.GetWorkflowHistory(wait, run.GetID(), run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			var scheduled, started, completed, closed int
+			for it.HasNext() {
+				e, err := it.Next()
+				require.NoError(t, err)
+				if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
+					require.Equal(t, 5*time.Minute, a.HeartbeatTimeout.AsDuration())
+					require.Equal(t, scannerQueue, a.TaskQueue.Name)
+					scheduled++
+				}
+				if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
+					require.EqualValues(t, 2, a.Attempt)
+					require.Equal(t, survivor, a.Identity)
+					require.NotNil(t, a.LastFailure)
+					t.Logf("retry run=%s attempt=%d owner=%s previous=%v", run.GetRunID(), a.Attempt, survivor, a.LastFailure)
+					started++
+				}
+				if e.GetActivityTaskCompletedEventAttributes() != nil {
+					completed++
+				}
+				if e.GetWorkflowExecutionCompletedEventAttributes() != nil {
+					closed++
+				}
+			}
+			require.Equal(t, []int{1, 1, 1, 1}, []int{scheduled, started, completed, closed})
+			require.Equal(t, scannerQueueState{}, state(t, id, expired))
+			require.Equal(t, control, state(t, id, live))
+			t.Logf("verified recovery run=%s removed=48 retained=1 range=7", run.GetRunID())
+		}
+	})
+}

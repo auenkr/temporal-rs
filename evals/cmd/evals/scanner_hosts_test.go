@@ -42,6 +42,13 @@ func scannerRingOwner(id string, addresses []string) int {
 }
 
 func TestScannerHosts(t *testing.T) {
+	exerciseScannerHosts(t, nil)
+}
+
+// The SQL overlay can hold a real activity across Worker shutdown.
+type scannerInterruption func(context.Context, client.Client, string) (checkBlocked func(), recoverRun func(string))
+
+func exerciseScannerHosts(t *testing.T, interrupt scannerInterruption) {
 	mode := os.Getenv("SCANNER_HOSTS")
 	if mode == "" {
 		t.Skip("disposable SQL scanner comparison")
@@ -53,7 +60,11 @@ func TestScannerHosts(t *testing.T) {
 	require.Equal(t, "5432", os.Getenv("SQL_PORT"))
 	require.Equal(t, "temporal_scanner_eval", os.Getenv("DBNAME"))
 	require.Equal(t, "temporal_scanner_eval_visibility", os.Getenv("VISIBILITY_DBNAME"))
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	timeout := 6 * time.Minute
+	if interrupt != nil {
+		timeout = 11 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	env, err := serverEnvironment()
 	require.NoError(t, err)
@@ -230,13 +241,20 @@ func TestScannerHosts(t *testing.T) {
 		t.Logf("verified %s %s run=%s owner=%s", phase, scan, run.GetRunID(), owner)
 	}
 	runs := map[string]string{}
+	var checkBlocked func()
+	var recoverRun func(string)
 	if mode != "ring" {
 		members(addresses[0])
 		_, err = verifiedExecutable(pids[0], kind)
 		require.NoError(t, err)
 		for _, scan := range scans {
 			runs[scan] = cron(scan)
-			probe(scan, "first", owners[0])
+			if interrupt == nil {
+				probe(scan, "first", owners[0])
+			}
+		}
+		if interrupt != nil {
+			checkBlocked, recoverRun = interrupt(ctx, cli, owners[0])
 		}
 		startSecond()
 		pids[1] = cmd.Process.Pid
@@ -251,10 +269,18 @@ func TestScannerHosts(t *testing.T) {
 	for _, scan := range scans {
 		if mode == "ring" {
 			runs[scan] = cron(scan)
-			probe(scan, "elected", owners[leaving])
+			if interrupt == nil {
+				probe(scan, "elected", owners[leaving])
+			}
 		} else {
 			require.Equal(t, runs[scan], cron(scan))
 		}
+	}
+	if interrupt != nil {
+		if mode == "ring" {
+			checkBlocked, recoverRun = interrupt(ctx, cli, owners[leaving])
+		}
+		checkBlocked()
 	}
 	if leaving == 0 {
 		require.NoError(t, c.StopService("worker"))
@@ -265,9 +291,14 @@ func TestScannerHosts(t *testing.T) {
 	members(addresses[remaining])
 	_, err = verifiedExecutable(pids[remaining], kind)
 	require.NoError(t, err)
+	if recoverRun != nil {
+		recoverRun(owners[remaining])
+	}
 	pollers(true)
 	for _, scan := range scans {
-		probe(scan, "survivor", owners[remaining])
+		if interrupt == nil || scan != scans[0] {
+			probe(scan, "survivor", owners[remaining])
+		}
 		require.Equal(t, runs[scan], cron(scan))
 		t.Logf("unchanged cron %s %s", scan, runs[scan])
 	}

@@ -1,6 +1,9 @@
 name: Guarded Worker scanner registration
 on:
   workflow_dispatch:
+  push:
+    branches: [wip/dec29-scanner-inflight]
+    paths: [.github/workflows/scanner-registration.yml]
 permissions:
   contents: read
 jobs:
@@ -48,6 +51,7 @@ jobs:
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global.rs,global/isolation.rs}
           cargo build -p temporal-server --locked --features worker-batch
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then exit 0; fi
           cargo build -p temporal-worker --locked --features sdk --example scanner
           cargo test --locked -p temporal-worker --lib global::
           cargo test --locked -p temporal-server --features worker-batch --lib scanner_target::
@@ -58,6 +62,7 @@ jobs:
             go/go.sum
             evals/go.sum
       - name: Check pinned Go scanner worker identity with a membership address
+        if: github.event_name == 'workflow_dispatch'
         working-directory: go
         shell: bash
         run: |
@@ -93,7 +98,8 @@ jobs:
           sed '/^worker.taskQueueScannerEnabled:/{n;s/value: false/value: true/;}' config/history-scanner.yaml > "$RUNNER_TEMP/scanners.yaml"
           export DYNAMIC_CONFIG="$RUNNER_TEMP/scanners.yaml"
           scanner="$GITHUB_WORKSPACE/go/service/worker/scanner"
-          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/scanner_inflight_test.go" "$PWD/worker/testdata/scanner_inflight_test.go" \
             "$PWD/cmd/evals/scanner_execution_test.go" "$PWD/worker/testdata/scanner_execution_test.go" \
             "$scanner/executions/eval_execution.go" "$PWD/worker/testdata/scanner_executions.go" \
             "$PWD/cmd/evals/scanner_store_test.go" "$PWD/worker/testdata/scanner_store_test.go" \
@@ -101,6 +107,7 @@ jobs:
             "$scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
             "$scanner/taskqueue/eval_scavenger.go" "$PWD/worker/testdata/scanner_taskqueue.go" > "$RUNNER_TEMP/scanner.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/scanner.json" -c -o "$RUNNER_TEMP/scanner.test" ./cmd/evals
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then exit 0; fi
           cd cmd/evals
           for SCENARIO in history-disabled history-cross history-host; do
             export SCENARIO
@@ -110,6 +117,7 @@ jobs:
           test "$(grep -c 'verified cross workflow=' "$RUNNER_TEMP/history-cross.log")" = 2
           test "$(grep -c 'verified cross workflow=.*owner=temporal-system@127.0.0.1:7239' "$RUNNER_TEMP/history-host.log")" = 2
       - name: Check two live scanner Workers and owner shutdown
+        if: github.event_name == 'workflow_dispatch'
         working-directory: evals
         shell: bash
         run: |
@@ -124,6 +132,23 @@ jobs:
             "$RUNNER_TEMP/scanner.test" -test.v -test.timeout=7m -test.run '^TestScannerHosts$' | tee "$log"
             grep -F -- '--- PASS: TestScannerHosts (' "$log"
             test "$(grep -c 'verified survivor ' "$log")" = 2
+            test "$(grep -c 'unchanged cron ' "$log")" = 2
+          done
+      - name: Recover a blocked SQL scan on the surviving Worker
+        working-directory: evals
+        shell: bash
+        run: |
+          test -z "$(gofmt -l cmd/evals/scanner_hosts_test.go worker/testdata/scanner_inflight_test.go)"
+          export DYNAMIC_CONFIG="$RUNNER_TEMP/scanners.yaml"
+          export SCANNER_RESULTS="$RUNNER_TEMP/scanner-hosts/inflight"
+          mkdir -p "$SCANNER_RESULTS"
+          cd cmd/evals
+          for SCANNER_HOSTS in rust ring go; do
+            export SCANNER_HOSTS
+            log="$SCANNER_RESULTS/$SCANNER_HOSTS.log"
+            "$RUNNER_TEMP/scanner.test" -test.v -test.timeout=12m -test.run '^TestScannerInFlight$' | tee "$log"
+            grep -F -- '--- PASS: TestScannerInFlight (' "$log"
+            grep -F 'verified recovery run=' "$log"
             test "$(grep -c 'unchanged cron ' "$log")" = 2
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
