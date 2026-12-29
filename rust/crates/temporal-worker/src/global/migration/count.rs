@@ -23,7 +23,10 @@ impl Bindings {
     pub(super) fn count_queues(&self, default: &mut Registry) -> [(&'static str, Registry); 2] {
         [
             (MIGRATION_ACTIVITY_TASK_QUEUE, "CountWorkflow"),
-            (MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE, "ShardedCountWorkflow"),
+            (
+                MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
+                "ShardedCountWorkflow",
+            ),
         ]
         .map(|(queue, name)| {
             let mut registry = Registry::new();
@@ -43,13 +46,15 @@ impl Activities for Counts {
         ctx: ActivityContext,
         input: Option<Payloads>,
     ) -> Result<Option<Payloads>, Error> {
-        let invalid = || Error::application("invalid migration count scope", "InvalidArgument", true);
+        let invalid =
+            || Error::application("invalid migration count scope", "InvalidArgument", true);
         let [arg] = input.as_ref().map_or(&[][..], |p| p.payloads.as_slice()) else {
             return Err(invalid());
         };
         let body: CountWorkflowExecutionsRequest =
             value::to_message(Some(arg)).map_err(|_| invalid())?;
-        if ctx.info.is_local || !matches!(name, "CountWorkflow" | "ShardedCountWorkflow")
+        if ctx.info.is_local
+            || !matches!(name, "CountWorkflow" | "ShardedCountWorkflow")
             || body.namespace != ctx.info.namespace
         {
             return Err(invalid());
@@ -57,7 +62,10 @@ impl Activities for Counts {
         let caller = CallerInfo::background(&body.namespace, caller_type::PREEMPTABLE);
         let mut request = Request::new(body);
         caller.apply(request.metadata_mut());
-        let response = self.0.count_workflow_executions(request).await
+        let response = self
+            .0
+            .count_workflow_executions(request)
+            .await
             .map_err(|status| crate::service_error(&status.into()))?
             .into_inner();
         Ok(Some(value::single(value::json(&serde_json::json!({

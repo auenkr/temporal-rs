@@ -3,9 +3,9 @@ mod catchup;
 mod count;
 pub use catchup::Catchup;
 mod metadata;
-pub use metadata::{Metadata, TargetCluster};
 use crate::migration::{classic, handover, register_catchup, sharded, user_data};
 use async_trait::async_trait;
+pub use metadata::{Metadata, TargetCluster};
 use std::sync::Arc;
 use temporal_common::{
     headers::{CallerInfo, caller_type},
