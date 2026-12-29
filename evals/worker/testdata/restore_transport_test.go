@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dgryski/go-farm"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
+	"github.com/temporalio/ringpop-go/hashring"
 	enums "go.temporal.io/api/enums/v1"
 	op "go.temporal.io/api/operatorservice/v1"
 	replication "go.temporal.io/api/replication/v1"
@@ -23,11 +25,26 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+type restoreRingHost string
+
+func (h restoreRingHost) GetAddress() string         { return string(h) }
+func (h restoreRingHost) Identity() string           { return string(h) }
+func (h restoreRingHost) Label(string) (string, bool) { return "", false }
+
+// Match pinned Go's serviceResolver with default replica points and worker count.
+func restoreOwnerFor(id string, port int) string {
+	ring := hashring.New(farm.Fingerprint32, 100)
+	ring.AddMembers(restoreRingHost("127.0.0.1:7239"), restoreRingHost(fmt.Sprintf("127.0.0.1:%d", port)))
+	return ring.LookupN(id, 1)[0]
+}
+
 // Only the scoped restore owner changes. Bootstrap Workers keep namespace replication live.
 func TestRestoreTransport(t *testing.T) {
 	const target = "evals-restore-target"
 	const control = "evals-restore-control"
-	for key, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "RESTORE_CASE": "transport", "EVALS_SCENARIO": "restore_live"} {
+	ring := os.Getenv("RESTORE_CASE") == "ring"
+	require.Contains(t, []string{"transport", "ring"}, os.Getenv("RESTORE_CASE"))
+	for key, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "EVALS_SCENARIO": "restore_live"} {
 		require.Equal(t, want, os.Getenv(key), key)
 	}
 	side := os.Getenv("RESTORE_PATH")
@@ -120,7 +137,26 @@ func TestRestoreTransport(t *testing.T) {
 	pending()
 	must(os.WriteFile(filepath.Join(dir, "target.id"), []byte(id), 0600))
 	a.env = append(a.env, "WORKER_GRPC_PORT=9239", "WORKER_MEMBERSHIP_PORT=8939", "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
-	if side == "rust" {
+	var ringEvidence string
+	if ring {
+		require.Equal(t, "rust", side)
+		const previous = "cfc74345-164e-48a2-b5dc-0716377ce845"
+		oldOwner := restoreOwnerFor(previous, 9239)
+		t.Logf("52592925705 control=%s pinned Go owner=%s", previous, oldOwner)
+		ns, err := a.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: control})
+		must(err)
+		key := ns.NamespaceInfo.Id
+		for port := 9239; port < 9439; port++ {
+			address := fmt.Sprintf("127.0.0.1:%d", port)
+			if restoreOwnerFor(key, port) == address {
+				a.env = append(a.env, fmt.Sprintf("WORKER_GRPC_PORT=%d", port))
+				ringEvidence = fmt.Sprintf("RESTORE_RING previous=%s control=%s local=%s count=1 allocation=1", oldOwner, key, address)
+				break
+			}
+		}
+		require.NotEmpty(t, ringEvidence)
+		t.Logf("expected %s", ringEvidence)
+	} else if side == "rust" {
 		// The bootstrap Go host serves replication but never polls the control queue.
 		a.env = append(a.env, "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1")
 	}
@@ -132,6 +168,9 @@ func TestRestoreTransport(t *testing.T) {
 		host, err := os.Hostname()
 		must(err)
 		identity = "temporal-system@" + host
+		if ring {
+			identity = fmt.Sprintf("temporal-system@rust-global-%d@%s", owner.Process.Pid, control)
+		}
 		_, err = verifiedExecutable(owner.Process.Pid, side)
 		must(err)
 		for _, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY} {
@@ -141,6 +180,13 @@ func TestRestoreTransport(t *testing.T) {
 			}, 40*time.Second, 200*time.Millisecond, kind)
 			t.Logf("scoped poller pid=%d kind=%s identity=%s", owner.Process.Pid, kind, identity)
 		}
+	}
+	if ring {
+		log, err := os.ReadFile(filepath.Join(dir, "namespace-logs", "active-scoped-rust.log"))
+		must(err)
+		require.Contains(t, string(log), ringEvidence)
+		require.Contains(t, string(log), "127.0.0.1:7239")
+		t.Logf("confirmed Rust %s", ringEvidence)
 	}
 	run, err := scoped.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "restore-transport", TaskQueue: "default-worker-tq", WorkflowExecutionTimeout: 90 * time.Second}, restore.WorkflowName, job)
 	must(err)

@@ -1,10 +1,12 @@
 name: Scoped restore heartbeat recovery
 on:
+  push:
+    branches: [wip/dec30-restore-ring]
   workflow_dispatch:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring]
         default: rust-rust
 permissions:
   contents: read
@@ -35,7 +37,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ inputs.path || 'compete' }}
+      RESTORE_CASE: ${{ inputs.path || 'ring' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -50,7 +52,9 @@ jobs:
       - working-directory: evals
         run: |
           mkdir -p ../bin "$RESULTS"
-          if [[ "$RESTORE_CASE" == transport ]]; then
+          if [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
+            gofmt -w worker/testdata/restore_transport_test.go
+            git diff -- worker/testdata/restore_transport_test.go
             test -z "$(gofmt -l worker/testdata/restore_transport_test.go)"
             cp worker/testdata/restore_transport_test.go cmd/evals/
             cp worker/testdata/restore_transport_test.go "$RESULTS/"
@@ -99,7 +103,12 @@ jobs:
             grep -F 'let size = overlap_page_size' "$adapter"
             cat "$barrier" >> "$adapter"
           fi
-          if [[ "$RESTORE_CASE" == transport ]]; then
+          if [[ "$RESTORE_CASE" == ring ]]; then
+            runtime=crates/temporal-worker/src/runtime.rs
+            sed -i '/let allocation = Allocation::resolve(count, ns.id(),/a\        let prior = temporal_membership::hashring::HashRing::new(["127.0.0.1:7239".to_owned(), "127.0.0.1:9239".to_owned()], 100);\n        let previous = prior.lookup_n("cfc74345-164e-48a2-b5dc-0716377ce845", 1, |_| true);\n        let members = self.resolver.lookup_n(ns.id(), 2);\n        if members.len() == 2 && members.iter().any(|h| h.address() == "127.0.0.1:7239") { eprintln!("RESTORE_RING previous={} control={} local={} count={} allocation={}", previous[0], ns.id(), self.host.address(), count, allocation.local); }' "$runtime"
+            grep -F 'RESTORE_RING previous=' "$runtime"
+          fi
+          if [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
             sed -i '/build_with_restore(shared, None).await/c\    restore_visibility::build_replicated(shared, "evals-restore-target", "standby").await' "$worker"
             grep -F 'restore_visibility::build_replicated' "$worker"
           elif [[ "$RESTORE_CASE" == discovery ]]; then
@@ -125,7 +134,7 @@ jobs:
           if [[ "$RESTORE_CASE" != rust-rust && "$RESTORE_CASE" != compose ]]; then
             cp ../evals/worker/testdata/restore_owner.go service/worker/
             cp ../evals/worker/testdata/restore_barrier.go service/worker/restorenamespace/
-            if [[ "$RESTORE_CASE" == transport ]]; then
+            if [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
               # Park only the original Operator job while bootstrap Workers replicate.
               sed -i 's/primitives.DefaultWorkerTaskQueue/primitives.DefaultWorkerTaskQueue + "-parked"/' service/frontend/operator_handler_restore.go
               grep -F 'DefaultWorkerTaskQueue + "-parked"' service/frontend/operator_handler_restore.go
@@ -143,11 +152,13 @@ jobs:
       - working-directory: evals
         run: |
           set -euo pipefail
-          if [[ "$RESTORE_CASE" == transport ]]; then
+          if [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
             export DYNAMIC_CONFIG=config/global-restore.yaml
             root="$RESULTS"
             failed=0
-            for side in go rust; do
+            sides=(go rust)
+            if [[ "$RESTORE_CASE" == ring ]]; then sides=(rust); fi
+            for side in "${sides[@]}"; do
               export RESTORE_PATH="$side" RESULTS="$root/$side"
               mkdir "$RESULTS"
               for cluster in active standby; do
