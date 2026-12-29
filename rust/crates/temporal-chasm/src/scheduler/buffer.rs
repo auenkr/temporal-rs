@@ -54,12 +54,13 @@ pub(super) fn schedule(
     ctx: &mut MutableContext<'_>,
     inv: Handle<Invoker>,
 ) -> Result<(), ServiceError> {
-    ctx.add_task::<Process>(
+    ctx.add_task::<retry::Process>(
         inv,
         TaskAttributes::immediate(),
         InvokerProcessBufferTask::default(),
     )
 }
+/// `retry::Process` is registered, and calls this for manual starts.
 pub(super) struct Process;
 impl TaskHandler for Process {
     type Component = Invoker;

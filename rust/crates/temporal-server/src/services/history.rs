@@ -169,6 +169,8 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let initial = keys::callback::RETRY_POLICY_INITIAL_INTERVAL.get(dynamic);
     let maximum = keys::callback::RETRY_POLICY_MAXIMUM_INTERVAL.get(dynamic);
     let tweakables = keys::scheduler::CURRENT_TWEAKABLES.get(dynamic);
+    let schedule_retry_initial = keys::scheduler::RETRY_POLICY_INITIAL_INTERVAL.get(dynamic);
+    let schedule_retry_maximum = keys::scheduler::RETRY_POLICY_MAXIMUM_INTERVAL.get(dynamic);
     let update_config = shared.dynamic_config.clone();
     let history_provider =
         temporal_persistence::archival::HistoryProvider::register(&shared.config.archival.history)
@@ -240,6 +242,8 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             let initial = initial.clone();
             let maximum = maximum.clone();
             let tweakables = tweakables.clone();
+            let schedule_retry_initial = schedule_retry_initial.clone();
+            let schedule_retry_maximum = schedule_retry_maximum.clone();
             WorkflowApi::new(shard, cache, update_config.clone(), move |id| {
                 let entry = namespaces.cached(temporal_namespace::Lookup::Id(id));
                 let name = entry.as_ref().map_or("", |ns| ns.name());
@@ -269,6 +273,8 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                     max_skip: max_skip.get(),
                     schedule_default_catchup_window: tweakables.default_catchup_window,
                     schedule_min_catchup_window: tweakables.min_catchup_window,
+                    schedule_retry_initial_interval: schedule_retry_initial.get(),
+                    schedule_retry_maximum_interval: schedule_retry_maximum.get(),
                     enable_transition_history: transitions.value(name),
                     ..Default::default()
                 }

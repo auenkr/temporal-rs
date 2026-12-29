@@ -10,7 +10,9 @@ use temporal_common::go::strconv;
 use temporal_proto::temporal::{
     api::{
         enums::v1::ScheduleOverlapPolicy,
-        schedule::v1::{Schedule, SchedulePolicies, ScheduleSpec, schedule_action::Action},
+        schedule::v1::{
+            Schedule, ScheduleInfo, SchedulePolicies, ScheduleSpec, schedule_action::Action,
+        },
         workflowservice::v1::StartWorkflowExecutionRequest,
     },
     server::{
@@ -42,7 +44,7 @@ impl SideEffectTaskHandler for Execute {
                 .any(|b| b.attempt > 0 && b.run_id.is_empty()));
         }
         Ok(
-            matches!(i.buffered_starts.as_slice(), [b] if b.attempt > 0 && b.run_id.is_empty() && b.completed.is_some() == b.has_callback),
+            matches!(i.buffered_starts.as_slice(), [b] if retry::eligible(i, b) && b.completed.is_some() == b.has_callback),
         )
     }
 }
@@ -138,15 +140,19 @@ fn boundary(after: i64, period: i64) -> Result<chrono::DateTime<chrono::Utc>, Se
     chrono::DateTime::from_timestamp(seconds, 0).ok_or_else(invalid)
 }
 
-// The action count advances only after a durable start acknowledgement.
-// Derive the same boundary both before dispatch and when replaying a transfer.
+fn updated(info: &ScheduleInfo) -> Option<prost_types::Timestamp> {
+    info.update_time.filter(|t| t.seconds > 0)
+}
+
+// The first boundary for a generator without a mark. The action count advances
+// only after a durable start acknowledgement, and never for a dropped start.
 fn next_fire(
     s: &SchedulerState,
     period: i64,
 ) -> Result<chrono::DateTime<chrono::Utc>, ServiceError> {
     let info = s.info.as_ref().ok_or_else(invalid)?;
     let created = info.create_time.ok_or_else(invalid)?;
-    if let Some(updated) = info.update_time.filter(|t| t.seconds > 0) {
+    if let Some(updated) = updated(info) {
         // Counts include earlier specs. Use the update and most recent scheduled
         // action as the lower bound for the current spec.
         let after = info
@@ -231,33 +237,30 @@ fn start(
     })
 }
 
-// Before any update only a finite budget advances the token.
+// The token of the next start or, for `pending`, the latest one that the pending start can have.
+// Before any update only a finite budget advances it, also for an action whose start was dropped.
 fn token(s: &SchedulerState, pending: bool) -> Result<i64, ServiceError> {
     let state = s
         .schedule
         .as_ref()
         .and_then(|v| v.state.as_ref())
         .ok_or_else(invalid)?;
-    let count = s.info.as_ref().ok_or_else(invalid)?.action_count;
-    if count < 0 {
+    let info = s.info.as_ref().ok_or_else(invalid)?;
+    let token = s
+        .conflict_token
+        .checked_sub(i64::from(pending && state.limited_actions))
+        .ok_or_else(invalid)?;
+    let valid = if updated(info).is_some() {
+        token > 0
+    } else if state.limited_actions {
+        token > info.action_count
+    } else {
+        token == 1
+    };
+    if info.action_count < 0 || !valid {
         return Err(invalid());
     }
-    if s.info
-        .as_ref()
-        .and_then(|i| i.update_time)
-        .is_some_and(|t| t.seconds > 0)
-    {
-        return s
-            .conflict_token
-            .checked_sub(i64::from(pending && state.limited_actions))
-            .filter(|v| *v > 0)
-            .ok_or_else(invalid);
-    }
-    if state.limited_actions {
-        count.checked_add(1).ok_or_else(invalid)
-    } else {
-        Ok(1)
-    }
+    Ok(token)
 }
 
 /// `catchupWindow` of `spec_processor.go`. Unlike the V1 workflow, which raises zero and negative
@@ -286,6 +289,9 @@ pub(super) fn generate(
     g: Handle<Generator>,
     inv: Handle<Invoker>,
 ) -> Result<(), ServiceError> {
+    // Ends the timer of this task, whether or not an action is due.
+    let now = ctx.now();
+    ctx.data_mut(g)?.last_processed_task_time = Some(to_proto_timestamp(now));
     let s = ctx.data(root)?;
     let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
     let period = period(schedule).ok_or_else(invalid)?;
@@ -297,26 +303,23 @@ pub(super) fn generate(
     }
     let i = ctx.data(inv)?;
     let count = s.info.as_ref().ok_or_else(invalid)?.action_count;
-    if s.conflict_token != token(s, false)?
-        || !i.buffered_starts.is_empty()
-        || !i.cancel_workflows.is_empty()
-        || !i.terminate_workflows.is_empty()
-    {
+    if !i.buffered_starts.is_empty() {
+        // Go buffers more actions while a start is tried again. Here they wait for its outcome.
+        request(&ctx.as_context(), root)?;
+        let backoff = from_proto_timestamp(i.buffered_starts[0].backoff_time.as_ref());
+        return generate_after(ctx, g, backoff);
+    }
+    if !i.cancel_workflows.is_empty() || !i.terminate_workflows.is_empty() {
         return Err(invalid());
     }
-    let first = next_fire(s, period)?;
-    let first = if s
-        .info
-        .as_ref()
-        .and_then(|i| i.update_time)
-        .is_some_and(|t| t.seconds > 0)
-    {
-        let mark = ctx.data(g)?.last_processed_time.ok_or_else(invalid)?;
-        first.max(boundary(mark.seconds, period)?)
-    } else {
-        first
+    token(s, false)?;
+    let updated = updated(s.info.as_ref().ok_or_else(invalid)?).is_some();
+    let first = match ctx.data(g)?.last_processed_time {
+        Some(mark) if updated => boundary(mark.seconds, period)?.max(next_fire(s, period)?),
+        Some(mark) => boundary(mark.seconds, period)?,
+        None if updated => return Err(invalid()),
+        None => next_fire(s, period)?,
     };
-    let now = ctx.now();
     // This path only supports integral UTC boundaries.
     let policy = schedule.policies.as_ref().ok_or_else(invalid)?;
     let window = catchup_window(policy, ctx.scheduler_tweakables());
@@ -370,9 +373,26 @@ pub(super) fn generate(
         inv,
         TaskAttributes::immediate(),
         InvokerExecuteTask::default(),
-    )
+    )?;
+    // Go does not wake the generator when it drops a start, but relies on this timer.
+    let more = ctx.data(root)?.schedule.as_ref().is_some_and(fresh);
+    if more {
+        generate_after(ctx, g, fire + chrono::Duration::seconds(period))?;
+    }
+    Ok(())
 }
 
+// A timer that is not later than the generator's mark would be dropped.
+fn generate_after(
+    ctx: &mut MutableContext<'_>,
+    g: Handle<Generator>,
+    time: chrono::DateTime<chrono::Utc>,
+) -> Result<(), ServiceError> {
+    let at = time.max(ctx.now() + chrono::Duration::seconds(1));
+    ctx.add_task::<Generate>(g, TaskAttributes::at(at), GeneratorTask::default())
+}
+
+/// The request of the only pending start. Go may have buffered it, and may have tried it before.
 pub fn request(
     ctx: &Context<'_>,
     root: Handle<Scheduler>,
@@ -380,46 +400,48 @@ pub fn request(
     let s = ctx.data(root)?;
     let schedule = s.schedule.as_ref().ok_or_else(invalid)?;
     let period = period(schedule).ok_or_else(invalid)?;
-    let i = ctx.data(ctx.component(root, INVOKER)?.ok_or_else(invalid)?)?;
+    let (generator, i) = super::listing::components(ctx, root)?;
     let [b] = i.buffered_starts.as_slice() else {
         return Err(invalid());
     };
-    let fire = next_fire(s, period)?;
-    let fire = if s
-        .info
-        .as_ref()
-        .and_then(|i| i.update_time)
-        .is_some_and(|t| t.seconds > 0)
-    {
-        let mark = super::listing::components(ctx, root)?
-            .0
-            .last_processed_time
-            .ok_or_else(invalid)?;
-        let at = from_proto_timestamp(Some(&mark));
-        if at < fire || mark.nanos != 0 || mark.seconds.rem_euclid(period) != 0 {
-            return Err(invalid());
-        }
-        at
-    } else {
-        fire
-    };
-    let limited = schedule.state.as_ref().ok_or_else(invalid)?.limited_actions;
-    let expected = token(s, true)?
-        .checked_add(i64::from(limited))
-        .ok_or_else(invalid)?;
-    if s.closed
+    let info = s.info.as_ref().ok_or_else(invalid)?;
+    let time = b.actual_time.ok_or_else(invalid)?;
+    let fire = from_proto_timestamp(Some(&time));
+    // An action of the current spec that the generator has passed. Go leaves the desired time empty.
+    if time.nanos != 0
+        || time.seconds.rem_euclid(period) != 0
+        || fire <= from_proto_timestamp(Some(&info.create_time.ok_or_else(invalid)?))
+        || updated(info).is_some_and(|t| fire <= from_proto_timestamp(Some(&t)))
+        || fire > from_proto_timestamp(generator.last_processed_time.as_ref())
+        || s.closed
         || s.sentinel
         || s.workflow_migration.is_some()
-        || s.conflict_token != expected
         || s.namespace_id != ctx.execution_key().namespace_id
         || s.schedule_id != ctx.execution_key().business_id
         || !i.cancel_workflows.is_empty()
         || !i.terminate_workflows.is_empty()
-        || *b != start(s, token(s, true)?, fire)?
+        || b.attempt < 1
+        || b.desired_time.is_some_and(|t| t != time)
     {
         return Err(invalid());
     }
-    start_request(s, b, Vec::new()).map_err(|e| ServiceError::internal(e.to_string()))
+    // Actions that Go buffered later, and that have started already, also advanced the token.
+    let latest = token(s, true)?;
+    let limited = schedule.state.as_ref().ok_or_else(invalid)?.limited_actions;
+    let others = if limited { 100 } else { 0 };
+    for token in ((latest - others).max(1)..=latest).rev() {
+        let expected = BufferedStart {
+            desired_time: b.desired_time,
+            attempt: b.attempt,
+            backoff_time: b.backoff_time,
+            ..start(s, token, fire)?
+        };
+        if *b == expected {
+            return start_request(s, b, Vec::new())
+                .map_err(|e| ServiceError::internal(e.to_string()));
+        }
+    }
+    Err(invalid())
 }
 
 #[cfg(test)]
@@ -436,7 +458,7 @@ pub(super) mod tests {
     use temporal_proto::temporal::{
         api::{
             common::v1::WorkflowType,
-            schedule::v1::{IntervalSpec, ScheduleAction, ScheduleInfo, ScheduleState},
+            schedule::v1::{IntervalSpec, ScheduleAction, ScheduleState},
             taskqueue::v1::TaskQueue,
             workflow::v1::NewWorkflowExecutionInfo,
         },
@@ -620,12 +642,7 @@ pub(super) mod tests {
                 assert_eq!(after.buffered_starts, starts, "{row}");
                 assert_eq!(info.missed_catchup_window, 0, "{row}");
                 assert!(valid, "{row}");
-                // A retry that Go counted is not taken over.
-                assert_eq!(
-                    request.ok().map(|r| r.request_id),
-                    (start.attempt == 1).then(|| start.request_id.clone()),
-                    "{row}"
-                );
+                assert_eq!(request.unwrap().request_id, start.request_id, "{row}");
             } else {
                 // The only starts that expire in Go. They are refused here, and never sent.
                 let window = catchup_window(&policies, configured).max(Duration::from_secs(5));

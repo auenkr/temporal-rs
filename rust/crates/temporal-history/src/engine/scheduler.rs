@@ -338,6 +338,7 @@ impl WorkflowApi {
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
         let pending = state.scheduler_request(c, &shard.services().metrics)?;
+        let attempt = state.scheduler_attempt()?;
         lease.release()?;
         let Some(request) = pending else {
             return Ok(());
@@ -347,19 +348,32 @@ impl WorkflowApi {
             let frontend =
                 frontend.ok_or(Error::NotPorted("scheduler transfer requires Frontend"))?;
             shard.assert_ownership().await?;
-            let run = frontend
-                .start_workflow_execution(tonic::Request::new(request.clone()))
-                .await
-                .map_err(ServiceError::from)?
-                .into_inner();
+            let run = if attempt.exhausted() {
+                Err(None)
+            } else {
+                match frontend
+                    .start_workflow_execution(tonic::Request::new(request.clone()))
+                    .await
+                    .map_err(ServiceError::from)
+                {
+                    Ok(run) => Ok(run.into_inner()),
+                    // The call was abandoned here, which says nothing about the start.
+                    Err(err)
+                        if matches!(err.kind(), temporal_common::error::ErrorKind::Cancelled) =>
+                    {
+                        return Err(err.into());
+                    }
+                    Err(err) => Err(attempt.retry_at(&err)),
+                }
+            };
             shard.assert_ownership().await?;
-            BufferedStart {
+            run.map(|run| BufferedStart {
                 request_id: request.request_id.clone(),
                 workflow_id: request.workflow_id.clone(),
                 run_id: run.run_id,
                 start_time: Some(temporal_common::timestamp::to_proto_timestamp(shard.now())),
                 ..Default::default()
-            }
+            })
         } else {
             #[cfg(not(feature = "eval-scheduler-chain"))]
             return Err(Error::NotPorted("tracked scheduler transfer"));
@@ -413,7 +427,7 @@ impl WorkflowApi {
                     }
                     return Err(err);
                 }
-                result
+                Ok(result)
             }
         };
         let mut lease = self
@@ -427,7 +441,21 @@ impl WorkflowApi {
         if current != request {
             return Err(Error::unavailable("scheduler request changed"));
         }
-        state.acknowledge_scheduler_start(result, &shard.services().metrics)?;
+        match result {
+            Ok(start) => state.acknowledge_scheduler_start(start, &shard.services().metrics)?,
+            Err(retry_at) => {
+                // Another delivery of this task has recorded a failure already.
+                if state.scheduler_attempt()?.number != attempt.number {
+                    return lease.release();
+                }
+                state.fail_scheduler_start(
+                    &request.request_id,
+                    attempt.number,
+                    retry_at,
+                    &shard.services().metrics,
+                )?;
+            }
+        }
         lease
             .persist(
                 shard.as_ref(),

@@ -7,3 +7,6 @@ scheduler.tweakables:
   - value:
       DefaultCatchupWindow: 2h
       MinCatchupWindow: 11500ms
+# Go's default of one minute would not reach the last of its ten attempts within a scenario.
+scheduler.retryPolicy.maxInterval:
+  - value: 20s
