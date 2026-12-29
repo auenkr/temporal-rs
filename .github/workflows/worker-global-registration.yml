@@ -1,5 +1,8 @@
 name: Scoped global queue registration
 on:
+  push:
+    branches: [wip/dec29-landing-worker-verify]
+    paths: ['.github/workflows/worker-global-registration.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -31,9 +34,7 @@ jobs:
           git -C ../go rev-parse HEAD > "$REGISTRATION_RESULTS/pin"
           test "$(cat "$REGISTRATION_RESULTS/pin")" = 6f1263af4e13f70502187053004d4680d582e043
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{dlq.rs,global.rs,global/isolation.rs,global/migration.rs,global/queue_registration.rs}
-          gofmt -w ../evals/scripts/worker-registration*.go.inc
-          git diff -- crates ../evals > "$REGISTRATION_RESULTS/format.patch"
+          rustfmt --check --edition 2024 --config skip_children=true crates/temporal-worker/src/{dlq.rs,global.rs,global/isolation.rs,global/migration.rs,global/parent_registration.rs,global/queue_registration.rs}
       - name: Record pinned Go manager registrations without starting SDK pollers
         working-directory: go
         env:
@@ -49,7 +50,11 @@ jobs:
         run: |
           cargo test --locked -p temporal-worker --lib -- global::isolation:: global::tests::shared_namespaces_are_not_enabled | tee "$REGISTRATION_RESULTS/tests.log"
           grep -F 'global_queue_manifest_and_negative_controls ... ok' "$REGISTRATION_RESULTS/tests.log"
+          grep -F 'per_host_placement_preserves_parent_registration_and_migration_queues ... ok' "$REGISTRATION_RESULTS/tests.log"
+          grep -F 'parent_identity_follows_membership_only ... ok' "$REGISTRATION_RESULTS/tests.log"
+          grep -F 'parent_registration_requires_exact_handlers_by_poll_kind ... ok' "$REGISTRATION_RESULTS/tests.log"
           diff -u "$REGISTRATION_RESULTS/go.txt" "$REGISTRATION_RESULTS/rust.txt"
+          cargo check --locked -p temporal-server --features eval-migration-catchup
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
