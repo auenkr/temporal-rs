@@ -1,5 +1,8 @@
 name: SDK application worker crash recovery
 on:
+  push:
+    branches: [wip/dec29-acb703-sdk-rust-worker]
+    paths: [.github/workflows/temporal-sdk-app-loss.yml]
   workflow_dispatch:
     inputs:
       rust_worker:
@@ -16,6 +19,7 @@ on:
         default: false
 permissions:
   contents: read
+  actions: read
 jobs:
   paired:
     runs-on: ubuntu-24.04
@@ -30,9 +34,9 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_APP_LOSS: 'true'
-      CANARY_APP_RUST_WORKER: ${{ inputs.rust_worker && 'true' || 'false' }}
-      CANARY_APP_MIXED: ${{ (inputs.mixed || inputs.rust_worker) && 'true' || 'false' }}
-      CANARY_APP_DEFAULTS: ${{ (inputs.sdk_defaults || inputs.mixed || inputs.rust_worker) && 'true' || 'false' }}
+      CANARY_APP_RUST_WORKER: 'true'
+      CANARY_APP_MIXED: 'true'
+      CANARY_APP_DEFAULTS: 'true'
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -143,6 +147,22 @@ jobs:
           fi
           grep -Fx "$expected" "$RESULTS/summary.txt" >> "$GITHUB_STEP_SUMMARY"
           test ! -s "$RESULTS/format.patch"
+      - name: Pair with verified retained Go Worker evidence
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifact=18124404732
+          sha=5c07e37eb0c9867572e73459e208c46bd89ae521
+          meta="$RESULTS/go-worker-source.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact" > "$meta"
+          jq -e --arg sha "$sha" '.id == 18124404732 and .name == "temporal-sdk-app-mixed" and .expired == false and .workflow_run.id == 52472788340 and .workflow_run.head_sha == $sha' "$meta"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > source.zip
+          echo "$(jq -r .digest "$meta" | cut -d: -f2)  source.zip" | sha256sum -c
+          dir="$RUNNER_TEMP/go-worker"
+          unzip -q source.zip -d "$dir"
+          test "$(cat "$dir/revision")" = "$sha"
+          python3 evals/scripts/compare-sdk-workers.py "$dir" "$RESULTS" | tee "$RESULTS/comparison.txt"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
