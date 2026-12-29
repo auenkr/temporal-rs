@@ -1,7 +1,5 @@
 name: Temporal SDK terminal timeout and timers
 on:
-  push:
-    branches: [wip/dec29-6d9c48-sdk-timer]
   workflow_dispatch: {}
 permissions:
   contents: read
