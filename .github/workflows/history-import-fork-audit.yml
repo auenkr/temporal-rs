@@ -32,7 +32,7 @@ jobs:
               echo "$name job=$job"
               dir="$RUNNER_TEMP/$job"
               mkdir "$dir"
-              gh api "$api/jobs/$job/logs" > "$dir/job.log"
+              gh api "$api/jobs/$job/logs" --allow-escape-sequences > "$dir/job.log"
               python3 evals/scripts/history-import-forks.py "$dir/job.log"
               sed -E 's/^[^ ]+Z //' "$dir/job.log" | awk -v dir="$dir" '
                 BEGIN { split("third-fork stale-third sibling nested divergent mixed", names) }
