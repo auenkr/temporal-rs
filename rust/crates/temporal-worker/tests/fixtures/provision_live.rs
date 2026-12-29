@@ -130,6 +130,63 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         anyhow::ensure!(identity.starts_with("rust-switch-"));
+        if env::var("CONTROLLER_INTERRUPT").as_deref() == Ok("1") {
+            let mut inner = Registry::new();
+            temporal_worker::deployment::workflow::register_test_controller(
+                &mut inner,
+                namespace.clone(),
+                env::var("PROVISION_ID")?,
+            )
+            .map_err(anyhow::Error::msg)?;
+            let inner = Arc::new(inner);
+            let sender = identity.clone();
+            registry.activity("InvokeWorkersToRegisterTaskQueues", move |ctx, input| {
+                let inner = inner.clone();
+                let sender = sender.clone();
+                async move {
+                    use base64::{Engine, engine::general_purpose::STANDARD};
+                    use temporal_workflow::{Error, value};
+                    let invalid = |s: &str| Error::application(s, "ProviderFixture", true);
+                    let run = ctx.info.workflow_execution.run_id.clone();
+                    let groups: serde_json::Value = value::from_json(value::first(input.as_ref()))
+                        .map_err(|_| invalid("invalid groups"))?;
+                    let receipt = inner
+                        .dispatch_for_test(ctx, input)
+                        .await
+                        .map_err(|_| invalid("missing registration"))??;
+                    if let Some(group) = groups.get("secondary") {
+                        let data = group["compute"]["config"]["data"]
+                            .as_str()
+                            .ok_or_else(|| invalid("missing provider details"))?;
+                        let raw = STANDARD
+                            .decode(data)
+                            .map_err(|_| invalid("invalid provider details"))?;
+                        let note: serde_json::Value = serde_json::from_slice(&raw)
+                            .map_err(|_| invalid("invalid provider payload"))?;
+                        let message =
+                            serde_json::json!({"identity":sender,"run":run,"note":note["note"]});
+                        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                            use std::io::{Read, Write};
+                            let path = std::path::PathBuf::from(env::var_os("RESULTS").unwrap())
+                                .join("provider.sock");
+                            let mut conn = std::os::unix::net::UnixStream::connect(path)?;
+                            conn.set_read_timeout(Some(std::time::Duration::from_secs(25)))?;
+                            writeln!(conn, "{message}")?;
+                            let mut ack = [0];
+                            conn.read_exact(&mut ack)?;
+                            if ack != [1] {
+                                return Err(std::io::Error::other("bad receipt"));
+                            }
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|_| invalid("provider task failed"))?
+                        .map_err(|_| invalid("provider receipt failed"))?;
+                    }
+                    Ok(receipt)
+                }
+            });
+        }
         let conn = Connection::new(Target::Host("127.0.0.1:7233".into()), Options::default())
             .map_err(anyhow::Error::msg)?;
         let config = worker::WorkerConfig::new(&namespace, "eval-controller-switch", &identity);

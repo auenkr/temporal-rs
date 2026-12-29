@@ -2,6 +2,10 @@ name: Isolated controller provisioning
 on:
   workflow_dispatch:
     inputs:
+      controller_interrupt:
+        description: Kill each private controller after provider commit and before acknowledgment
+        type: boolean
+        default: false
       controller_switch:
         description: Alternate private controller workers and replay each continued run
         type: boolean
@@ -38,9 +42,10 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
-      CONTROLLER_SWITCH: ${{ inputs.controller_switch && '1' || '0' }}
-      PROVISION_SCALING: ${{ (inputs.controller_switch || inputs.scaling) && '1' || '0' }}
-      PROVISION_RUST_CONTROLLER: ${{ (inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
+      CONTROLLER_INTERRUPT: ${{ inputs.controller_interrupt && '1' || '0' }}
+      CONTROLLER_SWITCH: ${{ (inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
+      PROVISION_SCALING: ${{ (inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
+      PROVISION_RUST_CONTROLLER: ${{ (inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results
@@ -61,9 +66,9 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/{deployment_provision,controller_switch}_test.go
+          gofmt -w worker/testdata/{deployment_provision,controller_switch,controller_interrupt}_test.go
           git diff -- worker/testdata > "$RESULTS/go-format.patch"
-          cp worker/testdata/{deployment_provision,controller_switch}_test.go cmd/evals/
+          cp worker/testdata/{deployment_provision,controller_switch,controller_interrupt}_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provision.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -95,7 +100,13 @@ jobs:
           ../bin/provision.test -test.run '^TestProvisionLive$' -test.v -test.timeout=7m | tee "$RESULTS/live.log"
           if [[ "$CONTROLLER_SWITCH" == 1 ]]; then
             test "$(grep -c 'verified switch ' "$RESULTS/live.log")" = 4
-            test "$(grep -c 'verified dual replay ' "$RESULTS/live.log")" = 4
+            expected=4
+            if [[ "$CONTROLLER_INTERRUPT" == 1 ]]; then
+              expected=6
+              test "$(grep -c 'verified interrupted ' "$RESULTS/live.log")" = 2
+              test "$(grep -c 'provider delivery ' "$RESULTS/live.log")" = 4
+            fi
+            test "$(grep -c 'verified dual replay ' "$RESULTS/live.log")" = "$expected"
             test "$(grep -c 'verified scaling ' "$RESULTS/live.log")" = 3
             exit 0
           fi

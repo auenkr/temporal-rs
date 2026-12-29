@@ -52,18 +52,25 @@ type controllerSwitch struct {
 	env               []string
 	stop              func()
 	identity, run, id string
+	provider          *fixtureProvider
 }
 
 func (s *controllerSwitch) start(identity string) {
 	s.identity = identity
-	if strings.HasPrefix(identity, "rust-") {
+	if strings.HasPrefix(identity, "rust-") || s.provider != nil {
 		cmd := exec.CommandContext(s.ctx, os.Getenv("PROVISION_WORKER"))
+		if strings.HasPrefix(identity, "go-") {
+			cmd = exec.CommandContext(s.ctx, os.Args[0], "-test.run=^TestControllerProcess$", "-test.v")
+		}
 		cmd.Env = append(s.env, "SWITCH_WORKER="+identity)
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		require.NoError(s.t, cmd.Start())
 		s.stop = func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }
 		return
 	}
+	s.runGo(identity)
+}
+func (s *controllerSwitch) runGo(identity string) {
 	w := worker.New(s.cli, switchQueue, worker.Options{Identity: identity, DisableRegistrationAliasing: true})
 	w.RegisterWorkflowWithOptions(switchWorkflow, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
 	w.RegisterActivityWithOptions(func(ctx context.Context, r *instance.ValidateSpecRequest) error {
@@ -71,7 +78,11 @@ func (s *controllerSwitch) start(identity string) {
 		return err
 	}, activity.RegisterOptions{Name: "ValidateSpec"})
 	w.RegisterActivityWithOptions(func(ctx context.Context, r *instance.InvokeWorkersToRegisterTaskQueuesRequest) (map[string][]e.TaskQueueType, error) {
-		return assignments(r.WorkerControllerInstanceSpec)
+		receipt, err := assignments(r.WorkerControllerInstanceSpec)
+		if g, ok := r.WorkerControllerInstanceSpec.ScalingGroupSpecs["secondary"]; ok && err == nil && os.Getenv("CONTROLLER_INTERRUPT") == "1" {
+			err = callProvider(identity, activity.GetInfo(ctx).WorkflowExecution.RunID, g.Compute.Config.GetData())
+		}
+		return receipt, err
 	}, activity.RegisterOptions{Name: "InvokeWorkersToRegisterTaskQueues"})
 	require.NoError(s.t, w.Start())
 	s.stop = w.Stop
@@ -167,6 +178,11 @@ func (s *controllerSwitch) advance(next string) {
 	require.NoError(t, err)
 	require.Equal(t, rid, desc.WorkflowExecutionInfo.Execution.RunId)
 	t.Logf("verified switch %s to %s on run %s after %s", old, next, rid, s.run)
+	s.replay(hist, data, old)
+	s.run = rid
+}
+func (s *controllerSwitch) replay(hist *h.History, data []byte, old string) {
+	t := s.t
 	replayer, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{DataConverter: sdk.PreferProtoDataConverter})
 	require.NoError(t, err)
 	replayer.RegisterWorkflowWithOptions(switchWorkflow, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
@@ -181,5 +197,4 @@ func (s *controllerSwitch) advance(next string) {
 	} else {
 		t.Logf("verified dual replay %s %s", old, s.run)
 	}
-	s.run = rid
 }
