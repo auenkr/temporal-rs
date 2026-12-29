@@ -252,19 +252,90 @@ func TestRestoreTransport(t *testing.T) {
 	streamEpoch := time.Now()
 	must(a.startWithPeers(ctx, 0, "go"))
 	must(b.startWithPeers(ctx, 1000, "go"))
+	discover := os.Getenv("RESTORE_DISCOVER_PEERS") == "true"
+	var owner *exec.Cmd
+	var originalID string
+	clusters := []*replication.ClusterReplicationConfig{{ClusterName: a.name}, {ClusterName: b.name}}
+	if discover {
+		require.False(t, ring)
+		_, err := a.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: control, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+		must(err)
+		_, err = a.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: target, IsGlobalNamespace: true, ActiveClusterName: a.name, Clusters: clusters[:1], WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour)})
+		must(err)
+		initial, err := a.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: target})
+		must(err)
+		require.True(t, initial.IsGlobalNamespace)
+		originalID = initial.NamespaceInfo.Id
+		a.env = append(a.env, "WORKER_GRPC_PORT=9239", "WORKER_MEMBERSHIP_PORT=8939", "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
+		const single = "TEMPORAL_WORKER_RESTORE_EVAL_TARGET=" + target
+		const flag = "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVER_PEERS=true"
+		if side == "rust" {
+			for _, settings := range [][]string{
+				{flag},
+				{flag, single, "TEMPORAL_WORKER_RESTORE_EVAL_PEER=standby"},
+				{flag, "TEMPORAL_WORKER_RESTORE_EVAL_TARGETS=" + target},
+				{single, "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVER_PEERS=*"},
+			} {
+				attempt, stop := context.WithTimeout(ctx, 20*time.Second)
+				cmd := exec.CommandContext(attempt, os.Getenv("RUST_SERVER"), "--config-file", a.config, "--allow-no-auth", "start", "--service", "worker")
+				cmd.Env = append(append([]string{}, a.env...), settings...)
+				out, err := cmd.CombinedOutput()
+				require.NoError(t, attempt.Err())
+				stop()
+				require.Error(t, err)
+				require.Contains(t, string(out), flag+" requires only")
+				t.Logf("rejected %v", settings)
+			}
+			a.env = append(a.env, single, flag, "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1")
+		} else {
+			must(os.WriteFile(filepath.Join(dir, "target.id"), []byte(originalID), 0600))
+			a.env = append(a.env, "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir)
+		}
+		owner, err = a.launch(ctx, os.Getenv(strings.ToUpper(side)+"_SERVER"), "scoped-"+side, "worker")
+		must(err)
+		defer stopRestoreServer(owner)
+		_, err = verifiedExecutable(owner.Process.Pid, side)
+		must(err)
+		want := fmt.Sprintf("restore-go-%d@%s", owner.Process.Pid, control)
+		if side == "rust" {
+			host, err := os.Hostname()
+			must(err)
+			want = "temporal-system@" + host
+		}
+		for _, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY} {
+			require.Eventually(t, func() bool {
+				r, err := a.workflow.DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{Namespace: control, TaskQueue: &tq.TaskQueue{Name: "default-worker-tq"}, TaskQueueType: kind})
+				return err == nil && len(r.Pollers) == 1 && r.Pollers[0].Identity == want
+			}, 40*time.Second, 200*time.Millisecond)
+		}
+		known, err := a.operator.ListClusters(ctx, &op.ListClustersRequest{})
+		must(err)
+		require.Len(t, known.Clusters, 1)
+		initial, err = a.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: target})
+		must(err)
+		require.Len(t, initial.ReplicationConfig.Clusters, 1)
+		require.Equal(t, a.name, initial.ReplicationConfig.Clusters[0].ClusterName)
+		t.Logf("before remote registration pid=%d owner=%s target=%s only active known", owner.Process.Pid, want, originalID)
+	}
 	for _, pair := range [][2]*restoreCluster{{a, b}, {b, a}} {
 		_, err := pair[0].operator.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{FrontendAddress: pair[1].address, EnableRemoteClusterConnection: true, EnableReplication: true})
 		must(err)
 	}
 	must(awaitRestore(ctx, "global registered", func(ctx context.Context) error {
-		_, err := a.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: target, IsGlobalNamespace: true, ActiveClusterName: a.name, Clusters: []*replication.ClusterReplicationConfig{{ClusterName: a.name}, {ClusterName: b.name}}, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour)})
+		if discover {
+			_, err := a.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: target, ReplicationConfig: &replication.NamespaceReplicationConfig{Clusters: clusters}})
+			return err
+		}
+		_, err := a.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: target, IsGlobalNamespace: true, ActiveClusterName: a.name, Clusters: clusters, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour)})
 		return err
 	}))
 	must(b.waitState(ctx, target, enums.NAMESPACE_STATE_REGISTERED, ""))
 	// Namespace replication can finish before the History streams are open.
 	must(waitForReplicationAcks(ctx, b.name, streamEpoch, time.Time{}))
-	_, err := a.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: control, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
-	must(err)
+	if !discover {
+		_, err := a.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: control, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+		must(err)
+	}
 	dial := func(ns string) client.Client {
 		cl, err := client.DialContext(ctx, client.Options{HostPort: a.address, Namespace: ns})
 		must(err)
@@ -285,6 +356,11 @@ func TestRestoreTransport(t *testing.T) {
 	desc, err := a.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: target})
 	must(err)
 	id := desc.NamespaceInfo.Id
+	if discover {
+		require.Equal(t, originalID, id)
+		require.Len(t, desc.ReplicationConfig.Clusters, 2)
+		t.Logf("after registration pid=%d target=%s replicas=%v", owner.Process.Pid, id, desc.ReplicationConfig.Clusters)
+	}
 	for _, c := range []*restoreCluster{a, b} {
 		db, err := pgx.Connect(ctx, "host=127.0.0.1 port=5432 user=temporal password=temporal sslmode=disable dbname=global_"+c.name)
 		must(err)
@@ -337,7 +413,7 @@ func TestRestoreTransport(t *testing.T) {
 		} else {
 			must(os.WriteFile(filepath.Join(dir, "target.id"), []byte(id), 0600))
 		}
-	} else if startup {
+	} else if startup && !discover {
 		require.Equal(t, "rust", side)
 		require.False(t, ring)
 		const single = "TEMPORAL_WORKER_RESTORE_EVAL_TARGET=" + target
@@ -371,7 +447,7 @@ func TestRestoreTransport(t *testing.T) {
 		}
 		pending()
 		a.env = append(a.env, single, named)
-	} else {
+	} else if !discover {
 		must(os.WriteFile(filepath.Join(dir, "target.id"), []byte(id), 0600))
 		a.env = append(a.env, "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir)
 	}
@@ -418,9 +494,11 @@ func TestRestoreTransport(t *testing.T) {
 		// The bootstrap Go host serves replication but never polls the control queue.
 		a.env = append(a.env, "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1")
 	}
-	owner, err := a.launch(ctx, os.Getenv(strings.ToUpper(side)+"_SERVER"), "scoped-"+side, "worker")
-	must(err)
-	defer stopRestoreServer(owner)
+	if !discover {
+		owner, err = a.launch(ctx, os.Getenv(strings.ToUpper(side)+"_SERVER"), "scoped-"+side, "worker")
+		must(err)
+		defer stopRestoreServer(owner)
+	}
 	identity := fmt.Sprintf("restore-go-%d@%s", owner.Process.Pid, control)
 	if side == "rust" || mixed {
 		host, err := os.Hostname()

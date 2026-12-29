@@ -95,13 +95,20 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     const TARGETS: &str = "TEMPORAL_WORKER_RESTORE_EVAL_TARGETS";
     const DISCOVERY: &str = "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVERY_TARGETS";
     const PEER: &str = "TEMPORAL_WORKER_RESTORE_EVAL_PEER";
+    const DISCOVER_PEERS: &str = "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVER_PEERS";
     let peer = std::env::var_os(PEER);
+    let discover_peers = std::env::var_os(DISCOVER_PEERS);
     let mut selectors = [TARGET, TARGETS, DISCOVERY]
         .into_iter()
         .filter_map(|key| std::env::var_os(key).map(|value| (key, value)));
     let selected = selectors.next();
     if peer.is_some() && !matches!(&selected, Some((TARGET, _))) {
         return Err(format!("{PEER} requires {TARGET}"));
+    }
+    if let Some(flag) = &discover_peers
+        && (flag != "true" || peer.is_some() || !matches!(&selected, Some((TARGET, _))))
+    {
+        return Err(format!("{DISCOVER_PEERS}=true requires only {TARGET}"));
     }
     if let Some((key, value)) = selected {
         if selectors.next().is_some() {
@@ -110,7 +117,12 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         let value = value
             .to_str()
             .ok_or_else(|| format!("{key} must be valid UTF-8"))?;
-        let result = if let Some(peer) = peer {
+        let result = if discover_peers.is_some() {
+            if !shared.cluster.is_global_namespace_enabled() {
+                return Err(format!("{DISCOVER_PEERS} requires global namespaces"));
+            }
+            restore_visibility::build_with_replica_discovery(shared, value).await
+        } else if let Some(peer) = peer {
             if !shared.cluster.is_global_namespace_enabled() {
                 return Err(format!("{PEER} requires global namespaces"));
             }
