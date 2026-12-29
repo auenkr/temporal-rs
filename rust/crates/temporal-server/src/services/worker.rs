@@ -5,6 +5,8 @@ mod build_id_scan;
 #[cfg(feature = "worker-batch")]
 mod executions_scan;
 #[cfg(feature = "worker-batch")]
+pub mod restore_visibility;
+#[cfg(feature = "worker-batch")]
 mod scanner_target;
 #[cfg(feature = "worker-batch")]
 mod schedule_invariants;
