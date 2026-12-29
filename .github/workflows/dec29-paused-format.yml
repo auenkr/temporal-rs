@@ -1,0 +1,21 @@
+name: Recheck History formatting after paused creation
+on:
+  push:
+    branches: [wip/dec29-8fbc44-paused-fmt]
+    paths: [.github/workflows/dec29-paused-format.yml]
+permissions:
+  contents: read
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          submodules: true
+      - working-directory: rust
+        run: |
+          test "$(git rev-parse HEAD:rust)" = 1ec552f7e1c754a594f3cf5ec953e6de55fb5c2d
+          rustup toolchain install --no-self-update
+          cargo fmt -p temporal-history --check
