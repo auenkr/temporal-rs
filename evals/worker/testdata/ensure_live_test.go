@@ -86,14 +86,20 @@ func TestEnsureLiveRetry(t *testing.T) {
 	cluster.Services = []string{"matching", "history", "frontend"}
 	defer func() { cluster.Services = original }()
 	dir := os.Getenv("RESULTS")
-	impl := map[string]string{"matching": cluster.Go, "history": cluster.Go, "frontend": cluster.Go}
-	c, err := cluster.Start(ctx, cluster.Config{Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER")}, Impl: impl, Env: env, LogDir: filepath.Join(dir, "cluster")})
+	history := os.Getenv("ENSURE_HISTORY")
+	if history == "" {
+		history = cluster.Go
+	}
+	require.Contains(t, []string{cluster.Go, cluster.Rust}, history)
+	impl := map[string]string{"matching": cluster.Go, "history": history, "frontend": cluster.Go}
+	c, err := cluster.Start(ctx, cluster.Config{Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}, Impl: impl, Env: env, LogDir: filepath.Join(dir, "cluster")})
 	require.NoError(t, err)
 	defer c.Kill()
 	require.Len(t, c.PIDs(), 3)
-	for svc := range impl {
-		_, err := verifiedExecutable(c.PIDs()[svc], cluster.Go)
+	for svc, kind := range impl {
+		path, err := verifiedExecutable(c.PIDs()[svc], kind)
 		require.NoError(t, err)
+		t.Logf("verified %s=%s pid=%d binary=%s", svc, kind, c.PIDs()[svc], path)
 	}
 	cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ensureNS})
 	require.NoError(t, err)

@@ -1,9 +1,15 @@
 name: Ensure durable retry readback
 on:
   push:
-    branches: [wip/dec29-ensure-live]
+    branches: [wip/dec29-ensure-live, wip/dec29-ensure-rust-history]
   workflow_dispatch:
+    inputs:
+      history:
+        type: choice
+        options: [rust, go]
+        default: rust
 permissions:
+  actions: read
   contents: read
 jobs:
   lookup:
@@ -25,6 +31,8 @@ jobs:
       DBNAME: temporal_ensure_eval
       VISIBILITY_DBNAME: temporal_visibility_ensure_eval
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      ENSURE_HISTORY: ${{ inputs.history || (github.ref_name == 'wip/dec29-ensure-rust-history' && 'rust' || 'go') }}
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_PROBE: ${{ github.workspace }}/bin/ensure-go.test
       PGHOST: 127.0.0.1
@@ -52,6 +60,19 @@ jobs:
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/tests/delete_namespace_sequence/ensure_sql.rs
           gofmt -w ../evals/scripts/worker-ensure-live.go.inc ../evals/worker/testdata/ensure_live_test.go
           git diff -- crates ../evals > "$RESULTS/format.patch"
+      - name: Fetch retained pinned Go History results
+        if: env.ENSURE_HISTORY == 'rust'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh run view 52511507357 --json headSha,conclusion --jq '.headSha + " " + .conclusion')" = '841d9cf944644edc40d6dfe676be1df80145e737 success'
+          gh run download 52511507357 -n ensure-live -D "$RUNNER_TEMP/go-history"
+          cmp "$RUNNER_TEMP/go-history/go.json" "$RUNNER_TEMP/go-history/rust.json"
+          cp "$RUNNER_TEMP/go-history/go.json" "$RESULTS/baseline.json"
+      - name: Build Rust History
+        if: env.ENSURE_HISTORY == 'rust'
+        working-directory: rust
+        run: cargo build --locked -p temporal-server
       - name: Build pinned services, count Worker and workflow driver
         env:
           CGO_ENABLED: '0'
@@ -107,6 +128,11 @@ jobs:
           jq -e 'length == 8' go.json
           diff -u <(jq . go.json) <(jq . rust.json)
           cmp go.json rust.json
+          if [[ "$ENSURE_HISTORY" == rust ]]; then
+            grep -F 'verified history=rust ' live.log
+            cmp baseline.json go.json
+            cmp baseline.json rust.json
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
