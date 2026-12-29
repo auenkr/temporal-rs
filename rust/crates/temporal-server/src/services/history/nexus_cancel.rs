@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use temporal_client::MatchingClient;
+use temporal_common::authorization::{Authorizer, CallTarget, Decision};
 use temporal_dynamicconfig::{Collection, keys::nexus_operation};
 use temporal_history::engine::nexus_cancel::{CancelResult, Delivery, InvocationResult, Outcome};
 use temporal_history::error::Error;
@@ -85,8 +86,9 @@ pub(super) async fn dispatch(
     matching: &dyn MatchingClient,
     endpoints: &NexusEndpointManager,
     config: &Arc<Collection>,
-    namespace: &str,
-    namespace_id: &str,
+    source: &temporal_namespace::Namespace,
+    shard: &dyn temporal_history::shard::ShardContext,
+    authorizer: &dyn Authorizer,
     mut delivery: Delivery,
 ) -> Result<Outcome, TaskError> {
     let starting = matches!(delivery.variant, request::Variant::StartOperation(_));
@@ -110,12 +112,20 @@ pub(super) async fn dispatch(
     let Some(Variant::Worker(worker)) = target.and_then(|target| target.variant.as_ref()) else {
         return Err(Error::NotPorted("external Nexus delivery").into());
     };
-    if worker.namespace_id != namespace_id {
-        return Err(Error::NotPorted("cross-namespace Nexus delivery").into());
+    if worker.namespace_id.is_empty() || worker.task_queue.is_empty() {
+        return failed(CallError::endpoint_not_registered());
+    }
+    // Re-resolve on every attempt. The endpoint can change after the operation starts.
+    let services = shard.services();
+    let target = services.namespaces.by_id(&worker.namespace_id).await?;
+    if target.state() != temporal_proto::temporal::api::enums::v1::NamespaceState::Registered
+        || !target.is_active_in(services.clusters.current_cluster_name())
+    {
+        return failed(CallError::Other("Nexus target namespace unavailable".into()));
     }
     let minimum = nexus_operation::MIN_OUTBOUND_REQUEST_TIMEOUT
         .get(config)
-        .value(namespace);
+        .value(source.name());
     let limit = Duration::from_secs(10);
     let timeout = if starting {
         add_operation_timeout(
@@ -142,7 +152,7 @@ pub(super) async fn dispatch(
         Err(error) => return failed(error),
     };
     let mut request = tonic::Request::new(DispatchNexusTaskRequest {
-        namespace_id: namespace_id.into(),
+        namespace_id: worker.namespace_id.clone(),
         task_queue: Some(TaskQueue {
             name: worker.task_queue.clone(),
             kind: 1,
@@ -150,7 +160,7 @@ pub(super) async fn dispatch(
         }),
         request: Some(Request {
             header: delivery.header,
-            endpoint: delivery.endpoint,
+            endpoint: delivery.endpoint.clone(),
             scheduled_time: Some(time::to_proto(time::now())),
             capabilities: Some(request::Capabilities {
                 temporal_failure_responses: true,
@@ -159,6 +169,21 @@ pub(super) async fn dispatch(
         }),
         ..Default::default()
     });
+    if target.id() != source.id() {
+        // Direct Matching dispatch has no caller credentials. Fail closed on the
+        // same endpoint authorization decision as the Frontend HTTP route.
+        let call = CallTarget {
+            api: "/temporal.api.nexusservice.v1.NexusService/DispatchByEndpoint",
+            namespace: target.name(),
+            nexus_endpoint: &delivery.endpoint,
+            request: Some(request.get_ref()),
+        };
+        match authorizer.authorize(None, &call).await {
+            Ok(Decision::Allow(_)) => {}
+            Ok(Decision::Deny(_)) => return failed(CallError::dispatch_denied()),
+            Err(_) => return Err(TaskError::Retry),
+        }
+    }
     request.set_timeout(timeout);
     let answer = match tokio::time::timeout(timeout, matching.dispatch_nexus_task(request)).await {
         Ok(Ok(reply)) => reply.into_inner().outcome,

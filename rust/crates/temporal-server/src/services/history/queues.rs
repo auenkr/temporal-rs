@@ -27,6 +27,7 @@ use crate::startup::Shared;
 
 /// What the shards of this host share.
 pub struct Host {
+    pub(super) authorizer: Arc<dyn temporal_common::authorization::Authorizer>,
     pub schedulers: Arc<Schedulers>,
     pub(super) config: Arc<Collection>,
     throttle: Arc<ThrottleState>,
@@ -52,6 +53,7 @@ impl Host {
             shared.metrics.clone(),
         ));
         Ok(Self {
+            authorizer: shared.authorizer.clone(),
             schedulers: Arc::new(Schedulers::new(shared)?),
             rules: Arc::new(DlqErrorRules::new(&config)),
             config,

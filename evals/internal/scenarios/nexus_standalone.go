@@ -36,9 +36,13 @@ func StartStandaloneHTTP(ctx context.Context, env *Env, state enumspb.NexusOpera
 }
 
 func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperationExecutionStatus, callback *string, callbacks []*commonpb.Callback, checkStart bool) (*historyservice.CompleteNexusOperationChasmRequest, error) {
+	return standaloneTarget(ctx, env, env, state, callback, callbacks, checkStart)
+}
+
+func standaloneTarget(ctx context.Context, env, target *Env, state enumspb.NexusOperationExecutionStatus, callback *string, callbacks []*commonpb.Callback, checkStart bool) (*historyservice.CompleteNexusOperationChasmRequest, error) {
 	id := uuid.NewString()
 	queue := "standalone-" + id
-	w, op, err := completionWorker(ctx, env.Client, env.Namespace, queue, false)
+	w, op, err := completionWorker(ctx, target.Client, target.Namespace, queue, false)
 	if err != nil {
 		return nil, err
 	}
