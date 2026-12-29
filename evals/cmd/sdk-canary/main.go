@@ -316,6 +316,9 @@ func run() error {
 	}); err != nil {
 		return err
 	}
+	if os.Getenv("CANARY_POLICY_HISTORY") == "true" {
+		return policyCanary(ctx, c, ns, dir)
+	}
 	if os.Getenv("CANARY_CHILD_CANCEL") == "true" {
 		return childCancelCanary(ctx, c, ns, dir)
 	}

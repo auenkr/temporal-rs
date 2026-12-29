@@ -22,7 +22,8 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	local := os.Getenv("CANARY_LOCAL_HISTORY") == "true"
 	search := os.Getenv("CANARY_SEARCH_SWAP") == "true"
 	children := os.Getenv("CANARY_CHILD_HISTORY") == "true"
-	single := reset || local || search || children
+	policies := os.Getenv("CANARY_POLICY_HISTORY") == "true"
+	single := reset || local || search || children || policies
 	if single {
 		targets = []string{cluster.Rust}
 		if impl[role] == cluster.Rust || os.Getenv("CANARY_SEARCH_CHANGE") == "control" {
@@ -58,6 +59,8 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 			id = "local-42"
 		} else if children {
 			id = "cancel-parent"
+		} else if policies {
+			id = "policy-parent"
 		}
 		ready := filepath.Join(dir, id+".ready")
 		for {

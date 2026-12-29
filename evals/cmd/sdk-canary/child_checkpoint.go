@@ -15,10 +15,14 @@ import (
 )
 
 func childCheckpoint(ctx context.Context, c client.Client, ns, dir, rid string) error {
-	const parent = "cancel-parent"
+	parent := "cancel-parent"
 	dir = filepath.Join(dir, "live")
 	// Publish the parent ready file last. It releases the launcher to read SQL.
 	names := []string{"cancel-control", "cancel-context", "cancel-external", "cancel-activity", parent}
+	if os.Getenv("CANARY_POLICY_HISTORY") == "true" {
+		parent = "policy-parent"
+		names = []string{"policy-default", "policy-terminate", "policy-cancel", "policy-abandon", parent}
+	}
 	var first map[string]string
 	prefix := map[string]*history.History{}
 	for _, phase := range []string{"before", "after"} {

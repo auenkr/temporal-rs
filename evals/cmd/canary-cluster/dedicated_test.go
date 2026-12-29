@@ -3,12 +3,12 @@ package main
 import "testing"
 
 func TestDedicatedMode(t *testing.T) {
-	flags := []string{"CANARY_RESET_SIGNALS=true", "CANARY_LOCAL_ACTIVITY=true", "CANARY_SEARCH_ATTRIBUTES=true", resetHandoff, localHistory, "CANARY_TIMER_TIMEOUT=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_CHILD_CANCEL=true", childHistory}
+	flags := []string{"CANARY_RESET_SIGNALS=true", "CANARY_LOCAL_ACTIVITY=true", "CANARY_SEARCH_ATTRIBUTES=true", resetHandoff, localHistory, "CANARY_TIMER_TIMEOUT=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_CHILD_CANCEL=true", childHistory, policyHistory}
 	for _, flag := range flags {
 		for _, arm := range []string{"gggg", "rrrr", "grgg", "rggg", "rrgg", "gggr", "ggrg"} {
 			got, err := dedicatedMode(arm, "", []string{"GITHUB_ACTIONS=true", flag})
 			valid := arm == "gggg" || arm == "rrrr" || (flag == flags[0] && arm[2:] == "gg")
-			if flag == resetHandoff || flag == localHistory || flag == childHistory {
+			if flag == resetHandoff || flag == localHistory || flag == childHistory || flag == policyHistory {
 				valid = arm == "gggg" || arm == "grgg"
 			}
 			if valid && (err != nil || got != flag) || !valid && (err == nil || got != "") {

@@ -48,6 +48,11 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 		if workflow == "cancel-parent" {
 			kind = "CancelHandoffParent"
 		}
+	} else if os.Getenv("CANARY_POLICY_HISTORY") == "true" {
+		kind, queue = "CancelTarget", "sdk-policy"
+		if workflow == "policy-parent" {
+			kind = "ClosePolicyParent"
+		}
 	}
 	if x.ID != id || x.Workflow != workflow || x.Shard <= 0 || x.Next != int64(len(sdk.Events)+1) ||
 		proto.Unmarshal(x.Data, &info) != nil || proto.Unmarshal(x.State, &state) != nil ||
@@ -78,8 +83,9 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 		return p, fmt.Errorf("open history")
 	}
 	started := 0
+	family := kind == "CancelHandoffParent" || kind == "ClosePolicyParent"
 	for i, event := range stored.Events {
-		if kind == "CancelHandoffParent" && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+		if family && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
 			if event.GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "started" {
 				return p, fmt.Errorf("unexpected child readiness signal")
 			}
@@ -91,7 +97,7 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 			return p, fmt.Errorf("open sequence")
 		}
 	}
-	if kind == "CancelHandoffParent" && started != 4 {
+	if family && started != 4 {
 		return p, fmt.Errorf("ready children=%d", started)
 	}
 	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(&stored)
@@ -110,6 +116,8 @@ func checkOpen(dir, workflow, stage string) error {
 		valid = workflow == "local-42"
 	} else if os.Getenv("CANARY_CHILD_HISTORY") == "true" {
 		valid = workflow == "cancel-parent" || workflow == "cancel-control" || workflow == "cancel-context" || workflow == "cancel-external" || workflow == "cancel-activity"
+	} else if os.Getenv("CANARY_POLICY_HISTORY") == "true" {
+		valid = workflow == "policy-parent" || workflow == "policy-default" || workflow == "policy-terminate" || workflow == "policy-cancel" || workflow == "policy-abandon"
 	}
 	if !valid || (stage != "before" && stage != "after") {
 		return fmt.Errorf("unexpected open stage")
@@ -172,6 +180,11 @@ FROM current_executions WHERE namespace_id=uuid_send($1::text::uuid) AND workflo
 FROM activity_info_maps WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2
 AND run_id=uuid_send($3::text::uuid) LIMIT 2`, s.Namespace, workflow, id)
 			if err != nil {
+				return err
+			}
+		}
+		if workflow == "policy-parent" && os.Getenv("CANARY_POLICY_HISTORY") == "true" {
+			if err := verifyPolicyRows(ctx, tx, s.Namespace, id, &sdk); err != nil {
 				return err
 			}
 		}

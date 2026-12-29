@@ -262,6 +262,9 @@ func run() error {
 		cmd.Env = append(cmd.Env, "CANARY_CHILD_CANCEL=true")
 		live = "history"
 	}
+	if mode == policyHistory {
+		live = "history"
+	}
 	if os.Getenv("CANARY_SEARCH_SWAP") == "true" {
 		cmd.Env = append(cmd.Env, searchSwap)
 		live = searchRole(arm, change)
@@ -348,6 +351,7 @@ const (
 	localLoss     = "CANARY_LOCAL_LOSS=true"
 	localHistory  = "CANARY_LOCAL_HISTORY=true"
 	childHistory  = "CANARY_CHILD_HISTORY=true"
+	policyHistory = "CANARY_POLICY_HISTORY=true"
 	resetHandoff  = "CANARY_RESET_HANDOFF=true"
 	searchSwap    = "CANARY_SEARCH_SWAP=true"
 	searchPages   = "CANARY_SEARCH_PAGES=true"
@@ -376,7 +380,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	var change string
 	for _, entry := range env {
 		switch entry {
-		case "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, localHistory, childHistory:
+		case "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, localHistory, childHistory, policyHistory:
 			mode = entry
 		case searchSwap:
 			swap = true
@@ -404,7 +408,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	}
 	mixed := mode == reset && (arm == "grgg" || arm == "rggg" || arm == "rrgg")
 	valid := arm == "gggg" || arm == "rrrr" || mixed
-	if mode == resetHandoff || mode == localHistory || mode == childHistory {
+	if mode == resetHandoff || mode == localHistory || mode == childHistory || mode == policyHistory {
 		valid = arm == "gggg" || arm == "grgg"
 	}
 	if swap {

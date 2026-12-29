@@ -22,7 +22,14 @@ func checkChildCancel(dir string) error {
 		return fmt.Errorf("invalid child ledger %v: %v", ids, err)
 	}
 	l := &ledger{peers["frontend"].Namespace, make(map[string]run)}
-	for _, id := range []string{"cancel-parent", "cancel-control", "cancel-context", "cancel-external", "cancel-activity"} {
+	names := []string{"cancel-parent", "cancel-control", "cancel-context", "cancel-external", "cancel-activity"}
+	queue := "sdk-cancel"
+	policies := os.Getenv("CANARY_POLICY_HISTORY") == "true"
+	if policies {
+		names = []string{"policy-parent", "policy-default", "policy-terminate", "policy-cancel", "policy-abandon"}
+		queue = "sdk-policy"
+	}
+	for _, id := range names {
 		rid := ids[id]
 		if uuid.Validate(rid) != nil || l.Runs[rid].Workflow != "" {
 			return fmt.Errorf("invalid child run %s", id)
@@ -38,7 +45,13 @@ func checkChildCancel(dir string) error {
 				r.Kind = "CancelHandoffParent"
 			}
 		}
-		if id == "cancel-parent" || id == "cancel-control" {
+		if id == "policy-parent" {
+			r.Kind = "ClosePolicyParent"
+		}
+		if id == "policy-default" || id == "policy-terminate" {
+			r.Status = enum.WORKFLOW_EXECUTION_STATUS_TERMINATED
+		}
+		if id == "cancel-parent" || id == "cancel-control" || id == "policy-parent" || id == "policy-abandon" {
 			r.Status = enum.WORKFLOW_EXECUTION_STATUS_COMPLETED
 		}
 		l.Runs[rid] = r
@@ -49,11 +62,11 @@ func checkChildCancel(dir string) error {
 	if err != nil {
 		return err
 	}
-	validate := func() error { return validateClosed(l, s, 5, func(run) string { return "sdk-cancel" }, true) }
+	validate := func() error { return validateClosed(l, s, 5, func(run) string { return queue }, true) }
 	if err := validate(); err != nil {
 		return err
 	}
-	if os.Getenv("CANARY_CHILD_HISTORY") == "true" {
+	if policies || os.Getenv("CANARY_CHILD_HISTORY") == "true" {
 		for rid, r := range l.Runs {
 			var p openProof
 			if err := read(dir, "live/"+r.Workflow+"-after-sql.json", &p); err != nil {
