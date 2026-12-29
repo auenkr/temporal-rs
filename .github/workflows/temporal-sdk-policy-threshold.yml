@@ -76,7 +76,7 @@ jobs:
             (cd evals && ../bin/canary-cluster "$arm") 2>&1 | tee "results/$arm.log"
             dir="results/$arm"
             bin/check-canary-sql "$dir" | tee "$dir/closed-sql.txt"
-            test "$(grep -c '^pending policies verified .*rows=11 "results/$arm.log")" = 2
+            test "$(grep -c '^pending policies verified .*rows=11$' "results/$arm.log")" = 2
             cmp "$dir/before.json" "$dir/live/policy-parent-before.json"
             cmp "$dir/after.json" "$dir/live/policy-parent-after.json"
             jq -se --arg arm "$arm" '
@@ -97,30 +97,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: sdk-policy-threshold
-          path: results
-          if-no-files-found: error
-          retention-days: 7
- "results/$arm.log")" = 2
-            cmp "$dir/before.json" "$dir/live/policy-parent-before.json"
-            cmp "$dir/after.json" "$dir/live/policy-parent-after.json"
-            jq -se --arg arm "$arm" '
-              .[0] as $a | .[1] as $b |
-              ($a | del(.history)) == ($b | del(.history)) and
-              ($a.history.pid != $b.history.pid) and
-              ($a.history.namespace == $b.history.namespace) and
-              ([$a.history.impl,$b.history.impl] == (if $arm == "gggg" then ["go","rust"] else ["rust","go"] end))
-            ' "$dir/before.json" "$dir/after.json"
-            cmp "$dir/live/before-family.json" "$dir/live/after-family.json"
-            cmp "$dir/live/after-family.json" "$dir/children.json"
-            test "$(grep -c '^open SQL .*controls=5' "results/$arm.log")" = 10
-            test "$(grep -c '^policy-.*replay passed' "results/$arm.log")" = 5
-          done
-          diff -u results/{gggg,grgg}/outcomes.json
-          test ! -s results/format.patch
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: sdk-policy-history
           path: results
           if-no-files-found: error
           retention-days: 7
