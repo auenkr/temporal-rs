@@ -104,7 +104,8 @@ pub(super) fn propagate_status(ctx: &Context, handle: &Handle, routing: Option<R
     let mut version = state(handle);
     let data = &version.data;
     let id = data.version.clone().unwrap_or_default();
-    let size = data.sync_batch_size.max(1) as usize;
+    let size = data.sync_batch_size;
+    let write_limit = if size > 0 {size as usize} else {usize::MAX};
     let entries = data
         .task_queue_families
         .iter()
@@ -117,7 +118,7 @@ pub(super) fn propagate_status(ctx: &Context, handle: &Handle, routing: Option<R
     let update = revision(ctx, data);
     let revision_number = routing.as_ref().map(|r| r.revision_number);
     let requests = entries
-        .chunks(size)
+        .chunks(write_limit)
         .map(|chunk| SyncDeploymentVersionUserDataRequest {
             version: Some(id.clone()),
             update_routing_config: routing.clone(),
@@ -138,10 +139,19 @@ pub(super) fn propagate_status(ctx: &Context, handle: &Handle, routing: Option<R
                 Err(e) => tracing::error!(?e, "async propagation batch failed"),
             }
         }
-        for chunk in maxima.chunks(size) {
-            let check = CheckWorkerDeploymentUserDataPropagationRequest {
-                task_queue_max_versions: chunk.iter().cloned().collect(),
-            };
+        // Go creates an empty first check before appending singleton checks for nonpositive limits.
+        let mut checks = Vec::new();
+        let mut pending = CheckWorkerDeploymentUserDataPropagationRequest::default();
+        for (name, value) in maxima {
+            if pending.task_queue_max_versions.len() >= size.max(0) as usize {
+                checks.push(std::mem::take(&mut pending));
+            }
+            pending.task_queue_max_versions.insert(name,value);
+        }
+        if !pending.task_queue_max_versions.is_empty() {
+            checks.push(pending);
+        }
+        for check in checks {
             if let Err(e) = wait(&task, check, 0).await {
                 tracing::error!(?e, "async propagation check failed");
                 break;

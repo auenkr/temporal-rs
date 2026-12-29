@@ -175,7 +175,7 @@ impl Route {
                 false,
             ));
         }
-        if batched {
+        if batched || (self.unversioned_ramp(s) && d.versions.get(&r.current_version).is_some_and(|v| v.compute_config.is_none())) {
             return self.validate_manager(d);
         }
         let demoting = self.key == UNVERSIONED
@@ -269,8 +269,9 @@ impl Route {
             read(state).data.routing_config = Some(r);
         } else if !self.unchanged(&r) {
             let now = Some(to_proto_timestamp(ctx.now()));
-            let demoting = self.key == UNVERSIONED;
-            let key = if demoting {
+            let via_current = self.unversioned_ramp(&read(state));
+            let demoting = self.key == UNVERSIONED && !via_current;
+            let key = if demoting || via_current {
                 r.current_version.clone()
             } else {
                 self.key.clone()
@@ -289,15 +290,22 @@ impl Route {
                 r.current_version_changed_time = now;
                 signal = demotion_mode(ctx, read(state).signal_demotion)?;
             } else if let Some(p) = self.percentage {
-                if r.ramping_version != self.key {
+                if self.key.is_empty() || r.ramping_version != self.key {
                     r.ramping_version_changed_time = now;
                 }
                 r.ramping_version = self.key.clone();
-                r.ramping_deployment_version = Some(v);
+                if via_current {
+                    r.current_deployment_version.get_or_insert(v);
+                    r.ramping_deployment_version = None;
+                } else {
+                    r.ramping_deployment_version = Some(v);
+                }
                 r.ramping_version_percentage = p;
                 r.ramping_version_percentage_changed_time = now;
-                update.ramping_since_time = r.ramping_version_changed_time;
-                update.ramp_percentage = p;
+                if !self.key.is_empty() {
+                    update.ramping_since_time = r.ramping_version_changed_time;
+                    update.ramp_percentage = p;
+                }
             } else {
                 r.current_version = self.key.clone();
                 r.current_deployment_version = Some(v);

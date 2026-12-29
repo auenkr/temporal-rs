@@ -1,4 +1,4 @@
-//! Synchronous unversioned ramp updates on an existing versioned current.
+//! Unversioned ramp updates on an existing versioned current.
 use super::*;
 use std::collections::BTreeMap;
 use temporal_proto::temporal::server::api::deployment::v1::{
@@ -10,9 +10,12 @@ use temporal_proto::temporal::server::api::deployment::v1::{
 
 impl Route {
     pub(super) fn batched_ramp(&self, state: &State) -> bool {
+        state.revision == 0 && self.unversioned_ramp(state)
+    }
+
+    pub(super) fn unversioned_ramp(&self, state: &State) -> bool {
         let unversioned = |v: &str| v.is_empty() || v == UNVERSIONED;
-        state.revision == 0
-            && self.percentage.is_some()
+        self.percentage.is_some()
             && unversioned(&self.key)
             && state.data.routing_config.as_ref().is_some_and(|r| {
                 unversioned(&r.ramping_version)
