@@ -1,4 +1,4 @@
-name: Inspect pinned controller scaling actions
+name: Inspect pinned scaler stats contracts
 on:
   push:
     branches: [wip/dec30-controller-actions]
@@ -21,9 +21,14 @@ jobs:
           test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           src=$(go mod download -json go.temporal.io/auto-scaled-workers | jq -er .Dir)
           cd "$src/wci/workflow"
-          sed -n '755,965p' workflow.go
-          sed -n '1,139p;604,770p' activities.go
-          cd "$src"
-          find . -path '*scalingalgorithm*' -name '*.go' | head -100
-          grep -r -n -A45 'ScalingAction struct' --include='*.go' . | head -100
-          grep -r -n -A85 -E 'func .*NoSync.*(Pull|Stats)|func .*OnStats' --include='*.go' . | head -280 || true
+          cd scaling_algorithm
+          ls
+          cat registry.go
+          for f in *.go; do
+            case "$f" in *_test.go|registry.go) continue ;; esac
+            grep -nE 'func |const |json:"' "$f" | head -90
+          done
+          for f in *no_sync*.go *rate*.go *simple*.go; do
+            case "$f" in *_test.go) continue ;; esac
+            if test -f "$f"; then head -350 "$f"; fi
+          done
