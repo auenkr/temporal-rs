@@ -1,9 +1,6 @@
 name: Temporal public SDK canary
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-temporal-canary]
-    paths: ['evals/cmd/sdk-canary/**', 'evals/cmd/canary-cluster/**', 'evals/scripts/check-sdk-canary.py', '.github/workflows/temporal-sdk-canary.yml']
 permissions:
   contents: read
 jobs:
