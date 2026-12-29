@@ -1,11 +1,13 @@
 //! Active-side recovery for stale remote history branches.
 use super::*;
 use crate::history_builder::EventAttributes;
+use crate::workflow::update::StoredUpdates;
 use temporal_persistence::serialization::deserialize_events;
 use temporal_proto::temporal::api::enums::v1::EncodingType;
 use temporal_proto::temporal::api::history::v1::{
     WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionSignaledEventAttributes,
-    WorkflowExecutionTerminatedEventAttributes,
+    WorkflowExecutionTerminatedEventAttributes, WorkflowExecutionUpdateAcceptedEventAttributes,
+    WorkflowExecutionUpdateAdmittedEventAttributes,
 };
 use temporal_proto::temporal::api::workflowservice::v1::RequestCancelWorkflowExecutionRequest;
 
@@ -68,9 +70,11 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let namespace = Self::active_namespace(&shard, &key.namespace_id).await?;
         let mut lease = self.request_lease(&shard, key).await?;
-        let state = loaded(&mut lease);
-        // Validate the entire batch before changing the cached run. Only signals
-        // can reach the reset path below: a reset must not close its own new run.
+        let history = loader(shard.as_ref());
+        let (state, registry) = self.update_registry(&mut lease, shard.as_ref(), &history);
+        // Validate before mutating the cached run. Registry lookups see the target
+        // branch, while this set also covers earlier admissions in the same batch.
+        let mut admissions = BTreeSet::new();
         let mut selected = Vec::new();
         let mut cancel_requested = state.execution_info().cancel_requested;
         let mut ids = BTreeSet::new();
@@ -89,9 +93,39 @@ impl WorkflowApi {
             if state.reapplied.contains(&id) || ids.contains(&id) {
                 continue;
             }
-            match event.event_type() {
+            let kind = event.event_type();
+            match kind {
                 EventType::WorkflowExecutionSignaled => {
                     WorkflowExecutionSignaledEventAttributes::of(&event)?;
+                }
+                EventType::WorkflowExecutionUpdateAdmitted
+                | EventType::WorkflowExecutionUpdateAccepted => {
+                    let update_id = if kind == EventType::WorkflowExecutionUpdateAdmitted {
+                        WorkflowExecutionUpdateAdmittedEventAttributes::of(&event)?
+                            .request
+                            .as_ref()
+                            .and_then(|request| request.meta.as_ref())
+                            .map(|meta| &meta.update_id)
+                            .ok_or_else(|| Error::invalid_argument("missing update metadata"))?
+                    } else {
+                        let attrs = WorkflowExecutionUpdateAcceptedEventAttributes::of(&event)?;
+                        if state.is_running() && attrs.accepted_request.is_none() {
+                            continue;
+                        }
+                        &attrs.protocol_instance_id
+                    };
+                    // Reset rebuilds a different branch without the target registry.
+                    if state.is_running() {
+                        let store = StoredUpdates {
+                            state,
+                            events: &history,
+                        };
+                        if !admissions.insert(update_id.clone())
+                            || registry.find(&store, update_id).await.is_some()
+                        {
+                            continue;
+                        }
+                    }
                 }
                 EventType::WorkflowExecutionCancelRequested => {
                     if !state.is_running() || cancel_requested {
@@ -172,7 +206,7 @@ impl WorkflowApi {
                 request_id: Uuid::new_v4().to_string(),
                 excluded: BTreeSet::new(),
                 updates: Vec::new(),
-                extra_signals: selected,
+                extra_events: selected,
             };
             let runs = Runs {
                 base: lease,

@@ -130,7 +130,7 @@ pub(super) struct ReplayPrefix<'a> {
 }
 
 struct Reset {
-    extra_signals: Vec<HistoryEvent>,
+    extra_events: Vec<HistoryEvent>,
     point: ResetPoint,
     base: Branch,
     /// Of the new run.
@@ -294,7 +294,7 @@ impl WorkflowApi {
             .get(&self.dynamic)
             .value(name);
         let reset = Reset {
-            extra_signals: Vec::new(),
+            extra_events: Vec::new(),
             point: ResetPoint {
                 base_run_id,
                 last: VersionHistoryItem {
@@ -419,7 +419,7 @@ impl WorkflowApi {
                 run.reapply_event(event, &reset.excluded)?;
             }
         }
-        for event in reset.extra_signals {
+        for event in reset.extra_events {
             run.reapply_event(&event, &reset.excluded)?;
         }
         for (options, mask) in reset.updates {
@@ -727,7 +727,7 @@ impl WorkflowApi {
         };
         let last = finish - 1;
         let reset = Reset {
-            extra_signals: Vec::new(),
+            extra_events: Vec::new(),
             point: ResetPoint {
                 base_run_id,
                 last: VersionHistoryItem {
