@@ -118,3 +118,41 @@ Both databases were stable with no extra token over 12s. These two jobs
 cover a preexisting first attempt and a live promoted sender. They do
 not exercise missing-state repair, divergent retries, malformed input,
 another failback or longer-term stability.
+
+## Combined History with terminal failback, December 29
+
+Branch `wip/dec29-cb4f9e` starts at `b3834b9249ad59cf534f377427ba26c92755c3d0`,
+which descends from `829fde410306469907d35842b378ab774cb44dd5`. Pick
+`ab9643be39b057387509bb3b4743a59b38824a29` once. It includes the Rust
+snapshot fix from `797b1f39f` and reverse coverage through `12aef0ed2`.
+The base already has direct dispatch. Its cancellation replay, delivery
+gates, native swaps and existing peer selections are retained. Only the
+reverse fixtures use the new return to version 11. The three push callers
+are restricted to the isolated branch.
+
+Each reverse case completes or exhausts the second attempt after two
+heartbeats. It verifies version 2 counts 4/5/6 at backoff, pickup and
+closure. After the first 12s quiet poll on the promoted owner, the fixture
+returns the namespace to the original cell. Both cells must observe version
+11 and the original owner must pass the existing four-shard ownership
+probes. A second 12s poll on that owner must receive no additional token.
+The closed run retains its version 2/count 6 outcome. The two sets of
+ordered CHASM rows and execution record versions remain unchanged against
+each cell's own pre-failback baseline. Describe must still agree on the
+result or exact timeout cause, checkpoint, timestamps and attempt.
+
+All targeted jobs passed on the first push at the implementation SHA.
+
+| Actions run | Cases | Passed |
+| --- | --- | --- |
+| [52445165237](https://github.com/auenkr/temporal-rs/actions/runs/52445165237) | Go→Rust and Rust→Go standby replacement, Go reverse receiver | 4/4 |
+| [52445165174](https://github.com/auenkr/temporal-rs/actions/runs/52445165174) | Promoted Go sender, isolated Go and Rust reverse receivers | 4/4 |
+| [52445165162](https://github.com/auenkr/temporal-rs/actions/runs/52445165162) | Both reverse endpoints Rust | 2/2 |
+| [52445165120](https://github.com/auenkr/temporal-rs/actions/runs/52445165120) | Existing delayed failover path trigger, both directions and demotion timings | 8/8 |
+
+Rust pair jobs 162237565382 and 162237565706 retained their exact History
+and Go peer process IDs across failback. All ten reverse cases logged
+the version 11 terminal stability marker. This is failback after closure
+with a preexisting first attempt. It does not cover takeover in flight,
+missing-state repair, divergent retries or unbounded duplicate observation.
+No consolidated suite or strict evidence run was dispatched here.
