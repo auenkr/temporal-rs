@@ -1,8 +1,5 @@
 name: SDK application worker crash recovery
 on:
-  push:
-    branches: [wip/dec29-acb703-sdk-mixed]
-    paths: [.github/workflows/temporal-sdk-app-loss.yml]
   workflow_dispatch:
     inputs:
       mixed:
@@ -29,8 +26,8 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_APP_LOSS: 'true'
-      CANARY_APP_MIXED: ${{ (github.event_name == 'push' || inputs.mixed) && 'true' || 'false' }}
-      CANARY_APP_DEFAULTS: ${{ (github.event_name == 'push' || inputs.sdk_defaults || inputs.mixed) && 'true' || 'false' }}
+      CANARY_APP_MIXED: ${{ inputs.mixed && 'true' || 'false' }}
+      CANARY_APP_DEFAULTS: ${{ (inputs.sdk_defaults || inputs.mixed) && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
