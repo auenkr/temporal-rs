@@ -1,7 +1,5 @@
 name: SDK parent and child signals across History replacement
 on:
-  push:
-    branches: [wip/dec29-sdk-signal-history]
   workflow_dispatch:
 permissions:
   contents: read
