@@ -56,6 +56,21 @@ run_candidate() {
   ../bin/evals compare "$RESULTS/baseline.json" "$RESULTS/$label.json" | tee -a "$GITHUB_STEP_SUMMARY"
 }
 
+# One lane of evals-matrix.yml: the baseline and at most one combination of Rust services.
+if [[ ${1:-} == lane ]]; then
+  label=$2
+  shift 2
+  # The lanes are a fixed list. If the registry changes, change them too, or combinations go untested.
+  if [[ "${registered[*]}" != "frontend history matching" ]]; then
+    echo "::error::The server registers '${registered[*]}'. Update the lanes in evals-matrix.yml."
+    exit 1
+  fi
+  [[ ! "$GO_SERVER" -ef "$RUST_SERVER" ]] || { echo "Go and Rust binaries are identical"; exit 1; }
+  verify_processes baseline
+  if (($# > 0)); then run_candidate "$label" "$@"; fi
+  exit 0
+fi
+
 # This mode only runs after the production guard and all Go Worker controls.
 # Each invocation has a fresh pair of databases and fails independently.
 if [[ ${1:-} == isolated-worker ]]; then

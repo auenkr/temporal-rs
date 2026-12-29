@@ -5,8 +5,9 @@ Nothing runs on development machines. All commands below use `gh`.
 | Workflow | Runs on | Does |
 |---|---|---|
 | `ci.yml`, job `check` | pushes to `main` and `worker/**`, pull requests, dispatch | API pin, fmt, clippy with warnings denied, tests, protobuf comparison with Go |
-| `ci.yml`, job `evals` | after a green `check` | Calls `evals.yml`: Go baseline, candidate, comparison, negative check |
-| `evals.yml` | dispatch | The same by hand, with a choice of Go or Rust per service |
+| `ci.yml`, job `evals` | beside `check` | Calls `evals-matrix.yml`: all combinations, see [Lanes](#lanes-of-the-full-evals) |
+| `evals-matrix.yml` | from `ci.yml`, dispatch | The full evals. No options |
+| `evals.yml` | dispatch, some focused workflows | One scenario, traces, faults, or a choice of Go or Rust per service |
 | `persistence.yml`, `membership-interop.yml`, `common-compat.yml`, `matching.yml`, `validation.yml` | pushes to `main` and to `worker/**` (Common only on `m2-*`), dispatch | Each compares one component with Go or tests it with real databases. See below for when |
 | `lock.yml` | pushes to `worker/**` that change a `Cargo.toml` or `evals/go.mod`, dispatch | Commits `Cargo.lock`, `cargo fmt`, `go mod tidy` and `gofmt` to the branch, then starts CI |
 
@@ -28,6 +29,14 @@ or slower, with one watch per worker. On HTTP 403, read the message and the `ret
 `x-ratelimit-*` headers (`gh api -i rate_limit`): a secondary limit, caused by many requests in a short
 time, clears much sooner than the hourly one. `git push` and `git fetch` still work meanwhile.
 
+GitHub runs at most 20 jobs of this account at the same time; further jobs wait. Seen on 2026-12-29 at 15:24 UTC:
+exactly 20 jobs running and six waiting, the oldest for more than eight minutes. Eleven of the 20 belonged to one
+dispatch of `evals.yml` with a matrix, and each evals job builds both servers itself, about 14 minutes for Rust. So:
+
+- Run a focused scenario once on the final commit of a step, not after every push.
+- For several scenarios on the same commit, build once and share the binaries as `evals-matrix.yml` does.
+- Cancel runs whose result nobody needs any more.
+
 ### What a run checks
 
 Runs on `main` check everything. Runs on other branches compare the branch with its merge base on main
@@ -36,7 +45,7 @@ Runs on `main` check everything. Runs on other branches compare the branch with 
 - clippy and tests of the crates that differ, also through `Cargo.lock` or `[workspace.dependencies]`,
   and of all crates that depend on them;
 - the protobuf comparison and the harness tests if `temporal-proto` or `evals/` is affected;
-- the evals if `temporal-server`, `evals/` or `evals.yml` is affected;
+- the evals if `temporal-server`, `evals/`, `evals.yml` or `evals-matrix.yml` is affected;
 - everything if `go/`, `rust/third_party/`, the toolchain, `ci.yml` or its scripts differ.
 
 Worker pushes use `worker-components.yml` to select Matching, Membership,
@@ -83,7 +92,7 @@ passed.**
   `rust/Cargo.toml` never are.
 - The summary of the run lists what it checked. A job or step shown as skipped, and a crate that is not
   listed, has no result from this run. That is fine only if the branch does not affect it.
-- `evals` is also skipped when `check` fails. The run is green only if `check` is.
+- `evals` does not wait for `check`, so it can be green while `check` is red. The run is green only if both are.
 - A commit without a run, because its push only changed docs, has the result of the closest ancestor
   with a run, if only `doc/` and `*.md` differ between the two (`git diff --stat <tested> HEAD`).
 - Branches test only a part of the workspace, with only the crate features that this part turns on. Look
@@ -120,6 +129,30 @@ expected: https://github.com/auenkr/temporal-rs/actions/runs/51402281428. Betwee
 all-Go runs, p50 differed by up to 27%, so small latency differences mean nothing.
 
 New scenarios go into `evals/internal/scenarios`.
+
+## Lanes of the full evals
+
+`evals-matrix.yml` builds each binary once and shares it as an artifact: `Build Go` (server, SQL tool, harness)
+and `Build Rust` (production server, service registry, server with `worker-batch`). Then eight lanes run at the
+same time, one per combination of Go and Rust Frontend, History and Matching. Each lane runs on one machine:
+
+1. an all-Go baseline of its own, because latencies of different machines cannot be compared;
+2. its combination with the Go Worker, compared with that baseline;
+3. the same combination with the isolated Rust Worker, compared with both.
+
+The lane `baseline` has no step 2. It also compares the rendered configurations, lists the Frontend RPCs
+and runs the negative check. Each lane uploads `evals-<combination>`. The job `All combinations passed` reads
+all 23 results and fails if one is missing, did not pass, ran other services than it should, or ran other scenarios.
+
+First run: [52551572677](https://github.com/auenkr/temporal-rs/actions/runs/52551572677) on `308ed946c`, all 23 results
+passed with 22 scenarios each. It took 24 minutes from the first job's start, against 89 for the sequential
+[52532100787](https://github.com/auenkr/temporal-rs/actions/runs/52532100787). Build Rust took 12 minutes and a lane 6 to 10. It uses up to
+nine runners at once and more runner time in total (seven more baselines), so it can take longer when the queue is full.
+
+- A failed lane can be repeated alone: `gh run rerun <id> --failed`. The binaries are kept for three days.
+- If the server registers another service, the lanes fail with a message until the list of lanes includes it.
+- `ci.yml` and `evals-matrix.yml` save the Rust cache on `main` only. Branches cannot read each other's caches, and
+  before this change the caches of all branches together exceeded GitHub's 10 GB, so runs found none.
 
 ## Pitfalls
 
@@ -178,7 +211,7 @@ jobs on worker pushes. Manual dispatch stays independent.
 
 ## Isolated Rust Worker matrix
 
-Full Evals runs keep the all-Go baseline, seven production swaps and the negative check on the normal binary. They then build temporal-server with worker-batch and run all eight Frontend, History and Matching combinations with a Rust Worker. Each gets fresh PostgreSQL databases, a UUID namespace and its own result and service logs under worker_<control>. The harness compares the full general scenario set against both the all-Go baseline and the corresponding Go Worker control. A failed combination is reported and fails the step after the other combinations run.
+Full Evals runs keep the all-Go baseline, seven production swaps and the negative check on the normal binary. The binary with worker-batch then runs all eight Frontend, History and Matching combinations with a Rust Worker. Each gets fresh PostgreSQL databases, a UUID namespace and its own result and service logs under worker_<control>. The harness compares the full general scenario set against both the all-Go baseline and the corresponding Go Worker control. A failed combination fails its lane and does not stop the others.
 
 Only the explicit -isolated-worker flag passes TEMPORAL_WORKER_BATCH_NAMESPACE to the cluster. It requires WORKER_IMPL=rust and the full scenario set. The harness checks executable paths and PIDs, requires a new Rust PID after restart_worker and checks every started batch workflow task and activity against its exact namespace-qualified identity. The SDK worker on the application queue remains separate. Missing or mixed ownership fails the comparison.
 

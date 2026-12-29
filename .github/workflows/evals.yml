@@ -1,4 +1,4 @@
-# Started by ci.yml when its checks pass, or by hand.
+# Focused scenarios, traces and fault injection, started by hand. ci.yml runs evals-matrix.yml.
 name: Evals
 
 on:

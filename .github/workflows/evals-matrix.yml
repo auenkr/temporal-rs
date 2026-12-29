@@ -1,0 +1,250 @@
+# The complete evals as parallel lanes. Started by ci.yml, or by hand. See doc/memory/ci-and-evals.md.
+# Focused scenarios, traces and fault injection are in evals.yml.
+name: Evals matrix
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  go:
+    name: Build Go
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build the Go server and schema tool
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o ../bin/temporal-server-go ./cmd/server
+          go build -o ../bin/temporal-sql-tool ./cmd/tools/sql
+      - name: Build the harness
+        working-directory: evals
+        run: go build -o ../bin/evals ./cmd/evals
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin-go
+          path: bin
+          if-no-files-found: error
+          retention-days: 3
+
+  # Both servers in one job: the second build only adds what the feature changes.
+  rust:
+    name: Build Rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          # Other branches can read only main's caches. Saving one per branch evicts those.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the production server and read its service registry
+        working-directory: rust
+        run: |
+          mkdir -p ../bin
+          cargo build --release -p temporal-server --locked
+          cp target/release/temporal-server ../bin/temporal-server
+          cargo run --quiet --release --locked -p temporal-server --example implemented_services > ../bin/registered.txt
+          cat ../bin/registered.txt
+      - name: Build the server with the isolated namespace Worker
+        working-directory: rust
+        run: |
+          cargo build --release --locked -p temporal-server --features worker-batch
+          cp target/release/temporal-server ../bin/temporal-server-worker-batch
+          ! cmp -s ../bin/temporal-server ../bin/temporal-server-worker-batch
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin-rust
+          path: bin
+          if-no-files-found: error
+          retention-days: 3
+
+  # Each lane has its own all-Go baseline, so that latencies are compared on the same machine.
+  lane:
+    name: ${{ matrix.control }}
+    needs: [go, rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Listed again in the job `complete`.
+        include:
+          - control: baseline
+            rust: ""
+          - control: rust_frontend
+            rust: frontend
+          - control: rust_history
+            rust: history
+          - control: rust_matching
+            rust: matching
+          - control: rust_frontend_history
+            rust: frontend history
+          - control: rust_frontend_matching
+            rust: frontend matching
+          - control: rust_history_matching
+            rust: history matching
+          - control: rust_together
+            rust: frontend history matching
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      CONTROL: ${{ matrix.control }}
+      RUST_SERVICES: ${{ matrix.rust }}
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/bin/temporal-server
+      ITERATIONS: "10"
+      EVALS_SCENARIO: all
+      DYNAMIC_CONFIG: config/matrix.yaml
+      EVALS_LOG_LEVEL: info
+      RESULTS: ${{ github.workspace }}/results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          path: bin
+          merge-multiple: true
+      - name: Prepare the binaries and the schema
+        run: |
+          chmod +x bin/evals bin/temporal-*
+          mkdir -p "$RESULTS"
+          cp bin/registered.txt "$RESULTS/registered.txt"
+          bash evals/scripts/setup-evals.sh temporal_baseline temporal_visibility_baseline
+      - name: Inventory public frontend dispatch
+        if: matrix.control == 'baseline'
+        shell: bash
+        run: python3 evals/scripts/frontend-inventory.py | tee "$RESULTS/frontend-rpcs.tsv"
+      - name: Compare rendered configurations
+        if: ${{ !cancelled() && matrix.control == 'baseline' }}
+        run: evals/scripts/compare-render-config.sh "$RESULTS/render-config"
+      - name: Baseline (all services in Go)
+        working-directory: evals
+        env:
+          FRONTEND_IMPL: go
+          DBNAME: temporal_baseline
+          VISIBILITY_DBNAME: temporal_visibility_baseline
+        run: >-
+          ../bin/evals run -label baseline -iterations "$ITERATIONS"
+          -out "$RESULTS/baseline.json" -logs "$RESULTS/baseline-logs"
+      - name: Compare the Rust services with the Go baseline
+        id: swap
+        working-directory: evals
+        run: bash scripts/production-matrix.sh lane "$CONTROL" $RUST_SERVICES
+      - name: Unported Rust services must fail the run
+        if: ${{ !cancelled() && matrix.control == 'baseline' && steps.swap.outputs.unported != '' }}
+        working-directory: evals
+        env:
+          DBNAME: temporal_negative
+          VISIBILITY_DBNAME: temporal_visibility_negative
+          UNPORTED: ${{ steps.swap.outputs.unported }}
+        run: |
+          bash scripts/setup-evals.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          ../bin/evals negative -services "$UNPORTED" -out-dir "$RESULTS/negative"
+      - name: Compare the isolated Rust Worker with the Go Worker
+        working-directory: evals
+        env:
+          RUST_SERVER: ${{ github.workspace }}/bin/temporal-server-worker-batch
+        run: bash scripts/production-matrix.sh isolated-worker "$CONTROL" $RUST_SERVICES
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: evals-${{ matrix.control }}
+          path: results
+          if-no-files-found: error
+
+  # A green run must mean that every combination ran, also after someone edits the list of lanes.
+  complete:
+    name: All combinations passed
+    needs: lane
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: evals-*
+          path: results
+      - name: Check the result of every combination
+        shell: bash
+        env:
+          LANES: ${{ needs.lane.result }}
+        run: |
+          failed=0
+          want=
+          check() {
+            local file=results/evals-$1/$2.json rust=$3 names
+            if ! names=$(jq -ce --arg rust "$rust" '
+              select(.status == "passed" and (.scenarios | length) > 0 and all(.scenarios[]; .status == "passed"))
+              | select(([.services | to_entries[] | select(.value.impl == "rust") | .key] | sort | join(" ")) == $rust)
+              | [.scenarios[].name] | sort' "$file"); then
+              echo "::error::$1: $2.json is missing, did not pass or ran other services than Rust '$rust'"
+              failed=1
+              return
+            fi
+            want=${want:-$names}
+            if [[ "$names" != "$want" ]]; then
+              echo "::error::$1: $2.json has other scenarios than the first run"
+              failed=1
+            fi
+            echo "- $2 in lane $1: $(jq length <<< "$names") scenarios passed, Rust: ${rust:-none}" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          while IFS=: read -r control rust; do
+            check "$control" baseline ""
+            if [[ -n "$rust" ]]; then check "$control" "$control" "$rust"; fi
+            check "$control" "worker_$control" "${rust:+$rust }worker"
+          done <<'LANES'
+          baseline:
+          rust_frontend:frontend
+          rust_history:history
+          rust_matching:matching
+          rust_frontend_history:frontend history
+          rust_frontend_matching:frontend matching
+          rust_history_matching:history matching
+          rust_together:frontend history matching
+          LANES
+          [[ "$LANES" == success ]] || { echo "::error::The lanes ended with $LANES"; failed=1; }
+          exit "$failed"
