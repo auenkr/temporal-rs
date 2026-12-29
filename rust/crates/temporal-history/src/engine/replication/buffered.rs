@@ -74,7 +74,9 @@ pub(super) fn can_flush(
         && !pending.is_empty()
         && pending.iter().all(|e| e.version == epoch && signal(e))
         && info.workflow_task_scheduled_event_id
-            == batches[0][0].event_id.saturating_add(pending.len() as i64 + 1)
+            == batches[0][0]
+                .event_id
+                .saturating_add(pending.len() as i64 + 1)
 }
 
 // These signals remain on their own branch and must be sent to the new

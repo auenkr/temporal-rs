@@ -602,6 +602,9 @@ func globalRestore() (err error) {
 		return compareFailover(ctx, active, standby, nil, true, "reset-closed")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "buffered_owner" {
+		if err := waitForReplicationAcks(ctx, standby.name, streamEpoch, time.Time{}); err != nil {
+			return err
+		}
 		return bufferedOwner(ctx, active, standby, name)
 	}
 	if mode := os.Getenv("FORMER_PREFIX"); mode != "" {
