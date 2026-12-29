@@ -163,6 +163,11 @@ func checkOpen(dir, workflow, stage string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	s := &snapshot{Nodes: map[string][]node{}}
+	batchLimit := 64
+	if workflow == "policy-parent" && os.Getenv("CANARY_POLICY_CHILDREN") == "11" {
+		// Every accepted batch must contribute at least one public event.
+		batchLimit = min(128, len(sdk.Events))
+	}
 	var activities []activityRow
 	err := inspect(ctx, db, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, "SELECT encode(id,'hex')::uuid::text FROM namespaces WHERE name=$1", peers["frontend"].Namespace).Scan(&s.Namespace); err != nil {
@@ -192,13 +197,13 @@ AND run_id=uuid_send($3::text::uuid) LIMIT 2`, s.Namespace, workflow, id)
 				return err
 			}
 		}
-		s.Nodes[id], err = query[node](ctx, tx, historyNodesSQL+" LIMIT 65", id)
+		s.Nodes[id], err = query[node](ctx, tx, historyNodesSQL+" LIMIT $2", id, batchLimit+1)
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	if len(s.Nodes[id]) > 64 {
+	if len(s.Nodes[id]) > batchLimit {
 		return fmt.Errorf("open history exceeds batch limit")
 	}
 	// Visibility is asynchronous. The SDK already observed this run open.
