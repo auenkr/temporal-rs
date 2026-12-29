@@ -130,6 +130,9 @@ func awaitRestoreFor(ctx context.Context, duration time.Duration, label string, 
 }
 
 func (c *restoreCluster) start(ctx context.Context, offset int) error {
+	if unequalCleanup() && !liveMapped() {
+		return c.startWithPeers(ctx, offset, "go")
+	}
 	if offset == 1000 && os.Getenv("NATIVE_STREAM") == "true" && os.Getenv("NATIVE_GO_TAKEOVER") == "true" {
 		return c.startWithPeers(ctx, offset, "receiver")
 	}
@@ -189,6 +192,10 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	c.env, err = serverEnvironment()
 	if err != nil {
 		return err
+	}
+	if unequalCleanup() {
+		count := map[string]string{"active": "4", "standby": "8", "replica": "2"}[c.name]
+		c.env = append(c.env, "NUM_HISTORY_SHARDS="+count)
 	}
 	if gate := os.Getenv("NATIVE_CRASH"); gate != "" && offset == 0 {
 		c.env = append(c.env, "SOURCE_CRASH_GATE="+gate)
@@ -284,7 +291,7 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && os.Getenv("SNAPSHOT_TOKEN_CASE") == "restart" {
 		isolateHistory = true
 	}
-	if offset != 0 && (os.Getenv("BUFFERED_DUPLICATE") == "true" || os.Getenv("NATIVE_CRASH") != "" || os.Getenv("DISPLACED_SOURCE_RESTART") == "true" || os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill" || os.Getenv("FAILBACK_COLD_RENEWALS") == "true") {
+	if offset != 0 && (unequalCleanup() || os.Getenv("BUFFERED_DUPLICATE") == "true" || os.Getenv("NATIVE_CRASH") != "" || os.Getenv("DISPLACED_SOURCE_RESTART") == "true" || os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill" || os.Getenv("FAILBACK_COLD_RENEWALS") == "true") {
 		isolateHistory = true
 	}
 	goServices := []string{"worker"}

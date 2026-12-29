@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       promoted:
-        description: Promoted owner, duplicate delivery by sender, or sender restart with Rust promoted
+        description: History promotion, duplicate delivery, sender recovery or replication cleanup scenario
         type: choice
-        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup]
+        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live]
         default: rust
 permissions:
   contents: read
@@ -42,7 +42,9 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      MULTI_PEER_CLEANUP: ${{ inputs.promoted == 'multi-cleanup' && 'true' || 'false' }}
+      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live') && 'true' || 'false' }}
+      UNEQUAL_CLEANUP: ${{ (inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live') && 'true' || 'false' }}
+      LIVE_MAPPED: ${{ inputs.promoted == 'mapped-live' && 'true' || 'false' }}
       BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
       BUFFERED_SENDER_RESTART: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart') && 'true' || 'false' }}
       BUFFERED_SENDER_KILL: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill') && 'true' || 'false' }}
@@ -81,6 +83,11 @@ jobs:
         run: |
           rustfmt --check --edition 2024 --config skip_children=true crates/temporal-history/src/{engine/replication.rs,engine/replication/buffered.rs}
           cargo build --locked -p temporal-server --bin temporal-server
+          if [[ "$LIVE_MAPPED" == true ]]; then
+            cargo test --locked -p temporal-history --lib handler::replication::tests
+            rustfmt --edition 2024 --config skip_children=true crates/temporal-common/src/shard.rs crates/temporal-history/src/handler/replication.rs crates/temporal-server/src/services/history/replication.rs
+            git diff -- crates > ../results/rust-format.patch
+          fi
           if [[ "$BUFFERED_CLEANUP" == true ]]; then
             cargo test --locked -p temporal-history --lib shard::replication_cleanup
             rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/shard/{config,context,mod,replication_cleanup}.rs
@@ -95,6 +102,7 @@ jobs:
           printf '\nhistory.shardUpdateMinInterval:\n  - value: 2s\nhistory.shardFirstUpdateInterval:\n  - value: 1s\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
           failed=0
           owners=(receiver sender-rust)
+          if [[ "$LIVE_MAPPED" == true ]]; then owners=(receiver sender); fi
           if [[ "$PROMOTED" == go ]]; then owners=(go sender); fi
           if [[ "$PROMOTED" == duplicate ]]; then owners=(go receiver); fi
           if [[ "$PROMOTED" == duplicate-rust ]]; then owners=(sender sender-rust); fi
@@ -112,6 +120,20 @@ jobs:
               grep -F 'cleanup retained prefix=' "$RESULTS/control.log" || failed=1
               grep -F 'cleanup both acknowledged target=' "$RESULTS/control.log" || failed=1
               grep -F 'cleanup verified target=' "$RESULTS/control.log" || failed=1
+              if [[ "$UNEQUAL_CLEANUP" == true ]]; then
+                grep -F 'cleanup mapped 4-to-8' "$RESULTS/control.log" || failed=1
+                if [[ "$LIVE_MAPPED" == true ]]; then
+                  grep -F 'mapped delivery source=1 standby=1 ' "$RESULTS/control.log" || failed=1
+                  grep -F 'mapped delivery source=1 standby=5 ' "$RESULTS/control.log" || failed=1
+                  grep -F 'mapped delivery source=3 standby=7 ' "$RESULTS/control.log" || failed=1
+                  grep -F 'mapped fanin durable source=3 ' "$RESULTS/control.log" || failed=1
+                fi
+                if [[ "$owner" == sender-rust ]]; then
+                  grep -Fx 'rust-retain' "$RESULTS/control.log" || failed=1
+                  grep -Fx 'go-resume' "$RESULTS/control.log" || failed=1
+                  grep -Fx 'rust-remove' "$RESULTS/control.log" || failed=1
+                fi
+              fi
               continue
             fi
             if [[ "$BUFFERED_SENDER_RESTART" == true ]]; then
