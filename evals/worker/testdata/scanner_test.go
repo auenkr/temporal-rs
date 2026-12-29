@@ -237,12 +237,16 @@ func TestTaskQueueScanner(t *testing.T) {
 	tasks := scannerTasks(t) // Check the isolated store before enabling any poller.
 	ns := "evals-global-" + uuid.NewString()
 	scenario := os.Getenv("SCENARIO")
-	historyServer := scenario == "history-server" || scenario == "history-shutdown" || scenario == "history-disabled"
+	cross := scenario == "history-cross"
+	historyServer := cross || scenario == "history-server" || scenario == "history-shutdown" || scenario == "history-disabled"
 	if historyServer {
 		impl["worker"] = cluster.Rust
 		serverEnv = append(serverEnv, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns)
 		if scenario != "history-disabled" {
 			serverEnv = append(serverEnv, "TEMPORAL_WORKER_HISTORY_SCANNER_EVAL=1")
+		}
+		if cross {
+			serverEnv = append(serverEnv, "TEMPORAL_WORKER_SCANNER_EVAL=1")
 		}
 	}
 	server := os.Getenv("SCENARIO") == "server"
@@ -384,17 +388,10 @@ func TestTaskQueueScanner(t *testing.T) {
 	}
 
 	// The history without what is different in every run. Go and Rust must both be able to replay it.
-	history := func(t *testing.T, cli client.Client, namespace string) ([]string, map[string]bool) {
+	readHistory := func(t *testing.T, cli client.Client, namespace, id string) ([]string, map[string]bool) {
 		all := &historypb.History{}
 		var out []string
 		workers := map[string]bool{}
-		id := scannerID
-		if strings.HasPrefix(os.Getenv("SCENARIO"), "history") {
-			id = "temporal-sys-history-scanner"
-		}
-		if historyServer {
-			id = "eval-history-server"
-		}
 		events := cli.GetWorkflowHistory(ctx, id, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		for events.HasNext() {
 			event, err := events.Next()
@@ -440,6 +437,16 @@ func TestTaskQueueScanner(t *testing.T) {
 			t.Errorf("Rust cannot replay it: %v", err)
 		}
 		return out, workers
+	}
+	history := func(t *testing.T, cli client.Client, namespace string) ([]string, map[string]bool) {
+		id := scannerID
+		if strings.HasPrefix(scenario, "history") {
+			id = "temporal-sys-history-scanner"
+		}
+		if historyServer {
+			id = "eval-history-server"
+		}
+		return readHistory(t, cli, namespace, id)
 	}
 	same := func(t *testing.T, outcomes map[string][]string) {
 		t.Helper()
@@ -516,10 +523,23 @@ func TestTaskQueueScanner(t *testing.T) {
 			}
 			if !enabled {
 				verify()
+				for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+					for _, name := range []string{ns, "temporal-system"} {
+						n, err := pollers(name, scannerQueue, kind)
+						must(t, err)
+						if n != 0 {
+							t.Fatalf("unexpected task scanner owner in %s", name)
+						}
+					}
+				}
 				_, err := cli.DescribeWorkflowExecution(ctx, cron, "")
 				var missing *serviceerror.NotFound
 				if !errors.As(err, &missing) {
 					t.Fatalf("expected no History cron, got %v", err)
+				}
+				_, err = cli.DescribeWorkflowExecution(ctx, scannerID, "")
+				if !errors.As(err, &missing) {
+					t.Fatalf("expected no task queue cron, got %v", err)
 				}
 				must(t, c.StopService("worker"))
 				return
@@ -541,6 +561,63 @@ func TestTaskQueueScanner(t *testing.T) {
 			}
 			t.Logf("registered History cron %s by %s", cronRun, owner)
 			verify()
+			if cross {
+				for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+					eventually(t, "task queue scanner owner", time.Minute, func() bool {
+						n, err := pollers(ns, scannerQueue, kind)
+						return err == nil && n == 1
+					})
+					for _, q := range []string{scannerQueue, "temporal-sys-executions-scanner-taskqueue-0"} {
+						n, err := pollers("temporal-system", q, kind)
+						must(t, err)
+						if n != 0 {
+							t.Fatalf("stock scanner owner on %s", q)
+						}
+					}
+					n, err := pollers(ns, "temporal-sys-executions-scanner-taskqueue-0", kind)
+					must(t, err)
+					if n != 0 {
+						t.Fatal("executions scanner unexpectedly enabled")
+					}
+				}
+				first, err := cli.GetWorkflowHistory(ctx, scannerID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+				must(t, err)
+				started := first.GetWorkflowExecutionStartedEventAttributes()
+				if started.GetCronSchedule() != "0 */12 * * *" || started.GetIdentity() != owner || started.GetTaskQueue().GetName() != scannerQueue || started.GetWorkflowType().GetName() != scannerWorkflow {
+					t.Fatalf("unexpected task queue cron %v", started)
+				}
+				id := uuid.NewString()
+				expired := scannerQueueFixture{name: "expired-cross", idle: 49, expiries: hours(-1, 3)}
+				live := scannerQueueFixture{name: "live-cross", idle: 49, expiries: []int{0}, want: scannerQueueState{Exists: true, RangeID: 7, Tasks: []int64{1}}}
+				seed(t, id, expired)
+				seed(t, id, live)
+				for _, test := range []struct{ queue, workflow, activity string }{
+					{scannerQueue, "temporal-sys-history-scanner-workflow", "temporal-sys-history-scanner-scvg-activity"},
+					{queue, scannerWorkflow, "temporal-sys-tq-scanner-scvg-activity"},
+				} {
+					run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "cross-" + uuid.NewString(), TaskQueue: test.queue}, test.workflow)
+					must(t, err)
+					wait, stop := context.WithTimeout(ctx, 45*time.Second)
+					err = run.Get(wait, nil)
+					stop()
+					must(t, err)
+					events, owners := readHistory(t, cli, ns, run.GetID())
+					text := strings.Join(events, "\n")
+					if len(owners) != 1 || !owners[owner] || strings.Count(text, test.activity) != 1 || !strings.Contains(text, "ActivityTaskStarted attempt 1\n") || !strings.Contains(text, test.queue) {
+						t.Fatalf("unexpected cross registration %v %s", owners, text)
+					}
+					if test.queue == scannerQueue {
+						expired.want = scannerQueueState{Exists: true, RangeID: 7, Tasks: []int64{1, 2, 3}}
+					} else {
+						expired.want = scannerQueueState{}
+					}
+					check(t, id, []scannerQueueFixture{expired, live})
+					t.Logf("verified cross workflow=%s activity=%s queue=%s owner=%s", test.workflow, test.activity, test.queue, owner)
+				}
+				verify()
+				must(t, c.StopService("worker"))
+				return
+			}
 			scanStore(ctx, t, cli, ns, owner, false, nil, c)
 			_, owners := history(t, cli, ns)
 			if !owners[owner] || (scenario == "history-shutdown" && !owners["go"]) {

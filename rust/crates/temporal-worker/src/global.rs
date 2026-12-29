@@ -250,15 +250,14 @@ impl Global {
         if let Some(queues) = migration {
             result.extend(queues);
         }
+        // Go's scanner.Start registers the same handlers on its SQL scanner
+        // queues. Include only dependencies admitted by the startup guards.
+        let mut scan = Registry::new();
         if let Some((tasks, _)) = &self.scanner {
-            let mut scan = Registry::new();
             scanner::register_workflow(&mut scan);
             scanner::register_activities(&mut scan, tasks.clone(), self.metrics.clone());
-            scan.run_activities_as(scanner::activity_caller());
-            result.push((scanner::TASK_QUEUE, scan));
         }
         if let Some(history) = &self.history_scan {
-            let mut scan = Registry::new();
             scanner::history::register_workflow(&mut scan);
             let qps = keys::SCANNER_PERSISTENCE_MAX_QPS.get(&self.config);
             scanner::history::register_limited(
@@ -271,7 +270,12 @@ impl Global {
                     .to_std(),
                 move || qps.get(),
             );
-            scan.run_activities_as(scanner::activity_caller());
+        }
+        scan.run_activities_as(scanner::activity_caller());
+        if self.scanner.is_some() {
+            result.push((scanner::TASK_QUEUE, scan.clone()));
+        }
+        if self.history_scan.is_some() {
             result.push((scanner::history::TASK_QUEUE, scan));
         }
         result.extend(self.bound_scanners());
