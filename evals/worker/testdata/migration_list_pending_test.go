@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -49,6 +51,7 @@ func checkPendingVisibility(t *testing.T, ctx context.Context, c *cluster.Cluste
 	_, err = verifiedExecutable(before["history"], source)
 	require.NoError(t, err)
 	terminal := os.Getenv("LIST_PENDING_TERMINAL") == "1"
+	preack := os.Getenv("LIST_VISIBILITY_PREACK") == "1"
 	seeds := map[string]string{}
 	initial := map[string]int64{}
 	stamps := map[string][2]time.Time{}
@@ -108,6 +111,11 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_gate();
 CREATE TRIGGER eval_write AFTER INSERT OR UPDATE ON executions_visibility
 FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 	require.NoError(t, err)
+	if preack {
+		// Only count row mutations. The source executor holds after a successful commit.
+		_, err = vis.Exec(ctx, "DROP TRIGGER eval_gate ON executions_visibility")
+		require.NoError(t, err)
+	}
 	if terminal {
 		for id, run := range seeds {
 			switch len(want) {
@@ -139,6 +147,12 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 	}
 	require.Len(t, seeds, 3)
 	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		if preack {
+			var closed int
+			require.NoError(check, vis.QueryRow(ctx, "SELECT count(*) FROM executions_visibility WHERE close_time IS NOT NULL").Scan(&closed))
+			require.Equal(check, 2, closed)
+			return
+		}
 		var blocked bool
 		require.NoError(check, vis.QueryRow(ctx, "SELECT is_called FROM eval_blocked").Scan(&blocked))
 		require.True(check, blocked)
@@ -148,10 +162,14 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 		t.Helper()
 		var count int
 		require.NoError(t, vis.QueryRow(ctx, "SELECT count(*) FROM executions_visibility WHERE close_time IS NOT NULL").Scan(&count))
-		require.Zero(t, count)
+		closed := 0
+		if preack {
+			closed = 2
+		}
+		require.Equal(t, closed, count)
 		require.NoError(t, vis.QueryRow(ctx, "SELECT count(*) FROM executions_visibility").Scan(&count))
 		require.Equal(t, len(initial), count)
-		if terminal {
+		if terminal && !preack {
 			for id, run := range seeds {
 				require.Equal(t, initial[run], version(id, run))
 			}
@@ -194,25 +212,65 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 		}
 		require.NoError(t, rows.Err())
 		require.Len(t, found, expectedWrites)
-		t.Logf("durable visibility tasks=%v published=%d closed=0", found, count)
+		t.Logf("durable visibility tasks=%v published=%d closed=%d", found, count, closed)
 		return found
 	}
 	tasks := pending()
+	markers := func(pid int) {
+		t.Helper()
+		require.EventuallyWithT(t, func(check *assert.CollectT) {
+			for run, key := range tasks {
+				path := filepath.Join(os.Getenv("EVAL_VISIBILITY_ACK_DIR"), fmt.Sprintf("%d-%s-%d", pid, run, key))
+				data, err := os.ReadFile(path)
+				require.NoError(check, err)
+				require.Equal(check, "committed", string(data))
+			}
+		}, 45*time.Second, 250*time.Millisecond)
+		t.Logf("visibility manager returned success pid=%d tasks=%v", pid, tasks)
+	}
+	snapshot := func() string {
+		t.Helper()
+		var records string
+		require.NoError(t, vis.QueryRow(ctx, "SELECT jsonb_agg(v ORDER BY run_id)::text FROM executions_visibility v").Scan(&records))
+		var writes int64
+		require.NoError(t, vis.QueryRow(ctx, "SELECT last_value FROM eval_writes").Scan(&writes))
+		require.Equal(t, int64(2), writes)
+		return records
+	}
+	var committed string
 	wait(int64(len(initial)))
-	if terminal {
+	if preack {
+		markers(before["history"])
+		for _, a := range list().Executions {
+			require.Equal(t, want[a.RunId], a.Status)
+			if a.CloseTime != nil {
+				require.Equal(t, tasks[a.RunId], version(a.ActivityId, a.RunId))
+			}
+		}
+		committed = snapshot()
+		t.Log("two terminal updates committed while source executors held before acknowledgement")
+	} else if terminal {
 		for _, a := range list().Executions {
 			require.Equal(t, enums.ACTIVITY_EXECUTION_STATUS_RUNNING, a.Status)
 		}
 	}
 	require.NoError(t, c.CrashService("history"))
 	require.Equal(t, tasks, pending())
-	_, err = vis.Exec(ctx, "DROP TRIGGER eval_gate ON executions_visibility")
-	require.NoError(t, err)
+	if preack {
+		require.Equal(t, committed, snapshot())
+	} else {
+		_, err = vis.Exec(ctx, "DROP TRIGGER eval_gate ON executions_visibility")
+		require.NoError(t, err)
+	}
 	require.NoError(t, c.StartStoppedHistory(ctx, target))
 	after := c.PIDs()
 	require.NotEqual(t, before["history"], after["history"])
 	require.Equal(t, before["frontend"], after["frontend"])
 	require.Equal(t, before["matching"], after["matching"])
+	if preack {
+		markers(after["history"])
+		require.Equal(t, committed, snapshot())
+	}
 	wait(3)
 	if terminal {
 		require.EventuallyWithT(t, func(check *assert.CollectT) {
@@ -247,5 +305,9 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 	check()
 	time.Sleep(5 * time.Second)
 	check()
+	if preack {
+		require.Equal(t, committed, snapshot())
+		t.Logf("verified preack replay frontend=%s from=%s to=%s replayed=2 writes=2", frontend, source, target)
+	}
 	t.Logf("verified pending visibility frontend=%s from=%s to=%s writes=%d terminal=%t", frontend, source, target, expectedWrites, terminal)
 }

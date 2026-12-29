@@ -104,6 +104,13 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		history = cluster.Go
 	}
 	require.Contains(t, []string{cluster.Go, cluster.Rust}, history)
+	if os.Getenv("LIST_VISIBILITY_PREACK") == "1" {
+		require.Equal(t, "1", os.Getenv("LIST_PENDING_TERMINAL"))
+		dir, err := os.MkdirTemp(os.Getenv("RESULTS"), "preack-")
+		require.NoError(t, err)
+		t.Setenv("EVAL_VISIBILITY_ACK_DIR", dir)
+		env = append(env, "EVAL_VISIBILITY_ACK_DIR="+dir, "EVAL_VISIBILITY_SOURCE="+history)
+	}
 	impl := map[string]string{"frontend": frontend, "matching": cluster.Go, "history": history, "worker": cluster.Go}
 	t.Logf("listing frontend=%s history=%s matching=%s", frontend, history, cluster.Go)
 	original := cluster.Services
