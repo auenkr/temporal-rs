@@ -20,6 +20,9 @@ cleanup_nexus_sender() {
     kill "$companion_pid" 2>/dev/null || true
     wait "$companion_pid" || true
   fi
+  if [[ -f $RUNNER_TEMP/nexus-history-tls/responses ]]; then
+    cat "$RUNNER_TEMP/nexus-history-tls/responses"
+  fi
   docker rm -f "$sender_db" >/dev/null
 }
 trap cleanup_nexus_sender EXIT

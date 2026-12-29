@@ -352,7 +352,9 @@ jobs:
       - name: Instrument only the independent Rust callback sender
         if: inputs.rust_callback_sender
         working-directory: rust
-        run: bash ../evals/nexus/build-rust-sender.sh
+        run: |
+          rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/engine/continuation.rs crates/temporal-history/src/workflow/mutable_state/callbacks.rs
+          bash ../evals/nexus/build-rust-sender.sh
       - name: Check Nexus client serialization and response handling
         if: inputs.scenario == 'nexus_external'
         working-directory: rust
