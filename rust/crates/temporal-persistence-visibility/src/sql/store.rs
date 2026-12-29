@@ -383,7 +383,7 @@ impl VisibilityStore for SqlStore {
 #[async_trait]
 impl Store for SqlStore {
     fn name(&self) -> &str {
-        self.db.plugin_name()
+        self.db.store_name()
     }
 
     async fn record_started(&self, record: &Record) -> Result<()> {

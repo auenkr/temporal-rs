@@ -82,13 +82,8 @@ pub async fn workflow_handler(
         mappers,
         visibility: visibility.clone(),
     };
-    let execution_store_name = persistence
-        .data_stores
-        .get(&persistence.default_store)
-        .and_then(|store| store.sql.as_ref())
-        .ok_or("frontend requires a SQL execution store")?
-        .plugin_name
-        .clone();
+    let executions = shared.persistence.execution_manager();
+    let execution_store_name = executions.map_err(|e| e.to_string())?.name().to_owned();
     let endpoints = shared.persistence.nexus_endpoint_manager();
     let endpoints = EndpointRegistry::new(
         config,

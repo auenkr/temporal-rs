@@ -199,7 +199,7 @@ impl SqlTaskStore {
 #[async_trait]
 impl TaskStore for SqlTaskStore {
     fn name(&self) -> &str {
-        self.db.plugin_name()
+        self.db.store_name()
     }
 
     async fn create_task_queue(&self, request: &CreateTaskQueueRequest) -> Result<()> {

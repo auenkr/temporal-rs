@@ -166,7 +166,7 @@ impl SqlNexusEndpointStore {
 #[async_trait]
 impl NexusEndpointStore for SqlNexusEndpointStore {
     fn name(&self) -> &str {
-        self.db.plugin_name()
+        self.db.store_name()
     }
 
     /// As in Go, a version conflict leaves the transaction as `Unavailable`.

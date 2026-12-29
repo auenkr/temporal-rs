@@ -120,7 +120,7 @@ async fn update_metadata(tx: &mut Tx<'_>, old_version: i64) -> Result<()> {
 #[async_trait]
 impl MetadataStore for SqlMetadataStore {
     fn name(&self) -> &str {
-        self.db.plugin_name()
+        self.db.store_name()
     }
 
     async fn create_namespace(&self, request: &CreateNamespaceRequest) -> Result<()> {
