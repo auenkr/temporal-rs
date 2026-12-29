@@ -36,8 +36,8 @@ type workerCluster struct {
 	internal *grpc.ClientConn
 }
 
-func startWorkerCluster(ctx context.Context, name string, offset int) (*workerCluster, error) {
-	c := &workerCluster{restoreCluster: &restoreCluster{name: name, mysqlFixture: os.Getenv("SQL_PLUGIN") == "mysql8"}}
+func startWorkerCluster(ctx context.Context, name string, offset int, relay string) (*workerCluster, error) {
+	c := &workerCluster{restoreCluster: &restoreCluster{name: name, relayAddress: relay, mysqlFixture: os.Getenv("SQL_PLUGIN") == "mysql8"}}
 	if err := c.start(ctx, offset); err != nil {
 		return c, err
 	}
@@ -305,6 +305,10 @@ func (p replicationPair) stage(ctx context.Context, label, binary string, letter
 }
 
 func namespaceReplication() (err error) {
+	owner := os.Getenv("NAMESPACE_CLEANUP_OWNER")
+	if owner != "" && (os.Getenv("NAMESPACE_DLQ_DISPOSABLE") != "1" || os.Getenv("SQL_PLUGIN") != "postgres12" || (owner != "go" && owner != "rust")) {
+		return errors.New("cleanup ownership requires disposable PostgreSQL and a go or rust owner")
+	}
 	if os.Getenv("NAMESPACE_DLQ_DISPOSABLE") == "1" || os.Getenv("SQL_PLUGIN") == "mysql8" {
 		port := map[string]string{"mysql8": "33306", "postgres12": "5432"}[os.Getenv("SQL_PLUGIN")]
 		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("NAMESPACE_DLQ_DISPOSABLE") != "1" || os.Getenv("SQL_HOST") != "127.0.0.1" || port == "" || os.Getenv("SQL_PORT") != port {
@@ -321,10 +325,24 @@ func namespaceReplication() (err error) {
 	}
 	var p replicationPair
 	defer func() { err = errors.Join(err, p.standby.shutdown(), p.active.shutdown()) }()
-	if p.active, err = startWorkerCluster(ctx, "active", 0); err != nil {
+	if p.active, err = startWorkerCluster(ctx, "active", 0, ""); err != nil {
 		return err
 	}
-	if p.standby, err = startWorkerCluster(ctx, "standby", 1000); err != nil {
+	var relay string
+	var polls electionPolls
+	if os.Getenv("NAMESPACE_ELECTION") == "1" {
+		if owner == "" {
+			return errors.New("election requires a disposable ownership lane")
+		}
+		var stop func()
+		relay, stop, err = polls.listen(p.active.conn)
+		if err != nil {
+			return err
+		}
+		defer stop()
+		p.active.address = relay
+	}
+	if p.standby, err = startWorkerCluster(ctx, "standby", 1000, relay); err != nil {
 		return err
 	}
 	for _, pair := range [][2]*workerCluster{{p.active, p.standby}, {p.standby, p.active}} {
@@ -336,6 +354,12 @@ func namespaceReplication() (err error) {
 		}); err != nil {
 			return err
 		}
+	}
+	if relay != "" {
+		return p.electWorker(ctx, owner, &polls)
+	}
+	if owner != "" {
+		return p.cleanupOwnership(ctx, owner)
 	}
 	var want []proto.Message
 	var clashes []string

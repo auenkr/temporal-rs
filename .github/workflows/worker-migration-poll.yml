@@ -1,0 +1,91 @@
+name: Worker migration catchup service polling
+on:
+  workflow_call:
+  push:
+    branches: [t3/system-worker-migration-poll, t3/system-worker-migration-dedicated, t3/system-worker-migration-metadata, t3/system-worker-target-cluster, t3/system-worker-target-refresh, t3/system-worker-catchup-reads, t3/system-worker-catchup-stop, t3/system-worker-catchup-crash, t3/system-worker-catchup-cross]
+    paths-ignore: ['doc/**']
+permissions:
+  contents: read
+jobs:
+  executor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_migration_poll
+      VISIBILITY_DBNAME: temporal_visibility_migration_poll
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      EVALS_SCENARIO: migration_poll
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - working-directory: evals
+        run: |
+          mkdir -p ../bin "$RESULTS"
+          git -C ../go rev-parse HEAD | grep -x 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -w cmd/evals/migration_{poll,dedicated,metadata,target,refresh,lag,stop,crash}_test.go
+          git diff -- . > "$RESULTS/go.patch"
+          gofmt scripts/migration-dedicated.go.inc > ../go/service/worker/migration/eval_routes.go
+          cp ../go/service/worker/migration/eval_routes.go "$RESULTS/"
+          go test -mod=mod -tags migrationpoll -c -o ../bin/executor.test ./cmd/evals
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-workflow/src/worker/activity.rs crates/temporal-server/src/services/worker/migration_fixture.rs crates/temporal-worker/src/global/migration/{metadata,catchup}.rs
+          git diff -- . > "$RESULTS/rust.patch"
+          cargo build -p temporal-server --locked --features eval-migration-catchup
+      - working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - working-directory: evals
+        run: |
+          set -o pipefail
+          mkdir -p "$RESULTS"
+          git rev-parse HEAD > "$RESULTS/revision"
+          git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
+          ../bin/executor.test -test.v -test.timeout=8m -test.run '^TestMigrationPoll$' | tee "$RESULTS/executor.log"
+          grep -F -- '--- PASS: TestMigrationPoll' "$RESULTS/executor.log"
+          test "$(grep -c 'verified owner=' "$RESULTS/executor.log")" = 4
+          test "$(grep -c 'verified dedicated ' "$RESULTS/executor.log")" = 12
+          test "$(grep -c 'verified metadata ' "$RESULTS/executor.log")" = 16
+          test "$(grep -c 'verified target ' "$RESULTS/executor.log")" = 28
+          test "$(grep -c 'verified lag ' "$RESULTS/executor.log")" = 8
+          test "$(grep -c 'verified stop ' "$RESULTS/executor.log")" = 8
+          test "$(grep -c 'verified crash ' "$RESULTS/executor.log")" = 2
+          for direction in rust-go go-rust; do
+            test "$(grep -c "verified cross direction=$direction " "$RESULTS/executor.log")" = 1
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: migration-poll
+          path: results

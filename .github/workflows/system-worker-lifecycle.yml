@@ -1,0 +1,168 @@
+name: System Worker lifecycle
+on:
+  push:
+    branches: [t3/system-worker-integration]
+    paths: ['rust/**', 'evals/cmd/evals/worker_lifecycle_test.go', '.github/workflows/system-worker-lifecycle.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-scheduler:
+    uses: ./.github/workflows/worker-schedule-local.yml
+  global-executor:
+    uses: ./.github/workflows/global-history-executor.yml
+  deletion:
+    uses: ./.github/workflows/m7-delete-namespace-name.yml
+  ownership:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        owner: [go, rust]
+        mode: [sequential, election]
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_PLUGIN: postgres12
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: evals
+        run: |
+          test -z "$(gofmt -l cmd/evals/namespace_{election,ownership,replication}.go)"
+          go build -o ../bin/evals ./cmd/evals
+      - working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server --bin temporal-server --features worker-batch
+      - run: |
+          evals/scripts/setup-postgres.sh global_active visibility_active
+          evals/scripts/setup-postgres.sh global_standby visibility_standby
+      - working-directory: evals
+        env:
+          DYNAMIC_CONFIG: config/namespace-replication.yaml
+          NAMESPACE_DLQ_DISPOSABLE: '1'
+          NAMESPACE_ELECTION: ${{ matrix.mode == 'election' && '1' || '0' }}
+          NAMESPACE_CLEANUP_OWNER: ${{ matrix.owner }}
+        run: ../bin/evals namespace-replication
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: namespace-ownership-${{ matrix.owner }}-${{ matrix.mode }}
+          path: results/namespace-logs
+  lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [go, rust]
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_lifecycle
+      VISIBILITY_DBNAME: temporal_lifecycle_visibility
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      EVALS_SCENARIO: worker_lifecycle
+      WORKER_IMPL: ${{ matrix.worker }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - working-directory: evals
+        run: |
+          mkdir -p ../bin "$RESULTS"
+          git rev-parse HEAD > "$RESULTS/revision"
+          git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
+          test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -d cmd/evals/worker_lifecycle_test.go
+          test -z "$(gofmt -l cmd/evals/worker_lifecycle_test.go)"
+          go test -c -o ../bin/lifecycle.test ./cmd/evals
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: matrix.worker == 'rust'
+        with:
+          workspaces: rust
+      - working-directory: rust
+        if: matrix.worker == 'rust'
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-server/src/services/worker.rs
+          rustfmt --edition 2024 --check crates/temporal-worker/src/global.rs
+          cargo build -p temporal-server --locked --features worker-batch
+          cargo test -p temporal-worker --locked --features sdk --lib global::deletion::tests
+          cargo test -p temporal-server --locked --features worker-batch --test startup worker_owns_system_namespace_and_drains_on_shutdown
+      - working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - working-directory: evals
+        run: |
+          set -o pipefail
+          ../bin/lifecycle.test -test.v -test.timeout=8m -test.run '^TestWorkerLifecycle$' | tee "$RESULTS/lifecycle.log"
+          grep -F -- '--- PASS: TestWorkerLifecycle' "$RESULTS/lifecycle.log"
+          test "$(grep -c "worker=$WORKER_IMPL global_activity=1 batch_termination=1" "$RESULTS/lifecycle.log")" = 2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: lifecycle-${{ matrix.worker }}
+          path: results

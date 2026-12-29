@@ -1,0 +1,51 @@
+name: Offline scanner family replay
+on:
+  workflow_call:
+  push:
+    branches: [wip/m5-scanner-bindings]
+    paths-ignore: ["doc/**"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Prepare offline fixtures
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          mkdir "$RUNNER_TEMP/scanner"
+          echo "SCANNER_DIR=$RUNNER_TEMP/scanner" >> "$GITHUB_ENV"
+          gofmt evals/scripts/executions-scanner.go.inc > go/service/worker/scanner/offline_test.go
+          cp go/service/worker/scanner/offline_test.go "$RUNNER_TEMP/scanner/executions-scanner.go.inc"
+          cd rust
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/global.rs crates/temporal-worker/src/global/scanners.rs crates/temporal-worker/src/scanner/family.rs crates/temporal-worker/tests/executions_scanner.rs
+          cp crates/temporal-worker/src/global.rs crates/temporal-worker/src/global/scanners.rs "$RUNNER_TEMP/scanner/"
+          cp crates/temporal-worker/src/scanner/family.rs "$RUNNER_TEMP/scanner/"
+          cp crates/temporal-worker/tests/executions_scanner.rs "$RUNNER_TEMP/scanner/"
+      - name: Compare mock outcomes and replay Rust scanner histories with pinned Go
+        run: |
+          (cd go && go test -tags disable_grpc_modules,test_dep -vet=off -run '^$' ./service/worker/scanner) &
+          build=$!
+          (cd rust && cargo test --locked -p temporal-worker --lib global:: -- --nocapture)
+          (cd rust && cargo test --locked -p temporal-worker --test executions_scanner -- --nocapture)
+          wait "$build"
+          cd go
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestExecutionsOffline$' ./service/worker/scanner
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scanner-replay
+          path: ${{ runner.temp }}/scanner

@@ -1,0 +1,88 @@
+name: Worker deleted namespace name parity
+on:
+  workflow_call:
+  push:
+    branches: [wip/m7-delete-namespace-name]
+    paths-ignore: ["doc/**"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Isolate the validated deletion steps and capture mock Go traces
+        run: |
+          set -euo pipefail
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          export SEQUENCE_DIR="$RUNNER_TEMP/sequence"
+          mkdir "$SEQUENCE_DIR"
+          echo "SEQUENCE_DIR=$SEQUENCE_DIR" >> "$GITHUB_ENV"
+          target=go/service/worker/deletenamespace
+          export VALIDATION_CASES="$PWD/evals/scripts/delete-namespace-validation.json"
+          export VALIDATION_TRACE="$SEQUENCE_DIR/validation.jsonl"
+          echo "VALIDATION_TRACE=$VALIDATION_TRACE" >> "$GITHUB_ENV"
+          gofmt evals/scripts/delete-namespace-validation.go.inc > "$target/validation_parity_test.go"
+          {
+            cat evals/scripts/delete-namespace-sequence.go.inc
+            sed -n '/Step 2\. Mark namespace/,/Step 4\. Reclaim/{ /Step 4\. Reclaim/!p; }' "$target/workflow.go"
+            echo 'return result, nil'
+            echo '}'
+          } | gofmt > "$target/sequence_parity_test.go"
+          cd go
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^(TestSequence|TestParentValidation)$' ./service/worker/deletenamespace
+          test "$(wc -l < "$VALIDATION_TRACE")" = 23
+          cat "$VALIDATION_TRACE"
+      - name: Run Rust sequence and replay its marker histories without activities
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --check crates/temporal-worker/{src/delete_namespace,tests/delete_namespace_sequence}.rs
+          cargo test --locked -p temporal-worker --lib cluster_version_preserves_legacy_decision
+          cargo test --locked -p temporal-worker --test delete_namespace_sequence -- --nocapture
+      - name: Replay the same five marker histories with the pinned Go SDK
+        working-directory: go
+        run: go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestSequenceReplay$' ./service/worker/deletenamespace
+      - name: Capture Go local activity with mock metadata
+        run: |
+          set -euo pipefail
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          export NAME_CASES="$PWD/evals/scripts/delete-namespace-name.json"
+          export NAME_TRACE="$RUNNER_TEMP/deleted-name.jsonl"
+          export RENAME_CASES="$PWD/evals/scripts/delete-namespace-rename.json"
+          export RENAME_TRACE="$RUNNER_TEMP/deleted-rename.jsonl"
+          export MARK_CASES="$PWD/evals/scripts/delete-namespace-mark.json"
+          export MARK_TRACE="$RUNNER_TEMP/deleted-mark.jsonl"
+          gofmt evals/scripts/delete-namespace-mark.go.inc > go/service/worker/deletenamespace/mark_parity_test.go
+          gofmt evals/scripts/delete-namespace-rename.go.inc > go/service/worker/deletenamespace/rename_parity_test.go
+          gofmt evals/scripts/delete-namespace-name.go.inc > go/service/worker/deletenamespace/name_parity_test.go
+          cd go
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -run '^TestDeleted(Name|Rename|Mark)Parity$' ./service/worker/deletenamespace
+          test "$(wc -l < "$MARK_TRACE")" = 7
+          cat "$MARK_TRACE"
+          test "$(wc -l < "$RENAME_TRACE")" = 8
+          cat "$RENAME_TRACE"
+          test "$(wc -l < "$NAME_TRACE")" = 11
+          cat "$NAME_TRACE"
+      - name: Compare Rust mock lookups, results and errors with Go
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update
+          export DELETED_NAME_GO_TRACE="$RUNNER_TEMP/deleted-name.jsonl"
+          export DELETED_RENAME_GO_TRACE="$RUNNER_TEMP/deleted-rename.jsonl"
+          export DELETED_MARK_GO_TRACE="$RUNNER_TEMP/deleted-mark.jsonl"
+          cargo test --locked -p temporal-worker --test delete_namespace_name --test delete_namespace_rename --test delete_namespace_mark
+          rustfmt --edition 2024 --check crates/temporal-worker/src/delete_namespace.rs crates/temporal-worker/tests/delete_namespace_{name,rename,mark}.rs

@@ -286,4 +286,6 @@ mod production;
 mod rate_headers;
 pub use production::build;
 mod workflows;
+#[cfg(feature = "worker-batch")]
+pub(super) use workflows::StandaloneRegistry;
 pub use workflows::workflow_handler;

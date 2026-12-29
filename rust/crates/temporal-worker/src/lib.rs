@@ -4,10 +4,12 @@
 mod batch;
 pub mod batcher;
 pub mod components;
+pub mod delete_namespace;
 pub mod deployment;
 pub mod dlq;
 pub mod dummy;
 pub mod global;
+pub mod migration;
 pub mod parent_close;
 pub mod per_namespace;
 pub mod replicator;

@@ -1,0 +1,179 @@
+use crate::delete_namespace::{
+    GENERATE_DELETED_NAMESPACE_NAME, MARK_NAMESPACE_DELETED, RENAME_NAMESPACE,
+    generate_deleted_namespace_name, mark_namespace_deleted, rename_namespace,
+    resolution::{NamespaceReader, get_namespace_info},
+    validation::GET_INFO,
+};
+use temporal_persistence::manager::MetadataManager;
+use temporal_proto::temporal::api::common::v1::Payloads;
+use temporal_workflow::{Error, Registry, value};
+
+fn arguments<const COUNT: usize>(
+    local: bool,
+    input: Option<Payloads>,
+) -> Result<[String; COUNT], Error> {
+    if !local {
+        return Err(Error::application("local activity required", "", true));
+    }
+    let payloads = input.unwrap_or_default().payloads;
+    if payloads.len() != COUNT {
+        return Err(Error::application("invalid argument count", "", true));
+    }
+    let mut result = std::array::from_fn(|_| String::new());
+    for (slot, payload) in result.iter_mut().zip(&payloads) {
+        *slot = value::from_json(Some(payload))
+            .map_err(|error| Error::application(error.to_string(), "", true))?;
+    }
+    Ok(result)
+}
+
+pub(super) struct Activities {
+    pub metadata: MetadataManager,
+    pub current_cluster: String,
+}
+
+async fn lookup_info(
+    reader: &dyn NamespaceReader,
+    cluster: &str,
+    local: bool,
+    input: Option<Payloads>,
+) -> Result<Option<Payloads>, Error> {
+    let [id, name] = arguments::<2>(local, input)?;
+    let info = get_namespace_info(reader, cluster, &id, &name).await?;
+    Ok(Some(value::single(value::json(&info))))
+}
+
+pub fn register_namespace_lookup(
+    registry: &mut Registry,
+    reader: MetadataManager,
+    cluster: String,
+) {
+    registry.activity(GET_INFO, move |context, input| {
+        let reader = reader.clone();
+        let cluster = cluster.clone();
+        async move { lookup_info(&reader, &cluster, context.info.is_local, input).await }
+    });
+}
+
+pub(super) fn register(registry: &mut Registry, activities: &Activities) {
+    let metadata = activities.metadata.clone();
+    register_namespace_lookup(
+        registry,
+        metadata.clone(),
+        activities.current_cluster.clone(),
+    );
+    let mark = metadata.clone();
+    registry.activity(MARK_NAMESPACE_DELETED, move |context, input| {
+        let mark = mark.clone();
+        async move {
+            let [name] = arguments::<1>(context.info.is_local, input)?;
+            mark_namespace_deleted(&mark, &name)
+                .await
+                .map_err(|error| crate::service_error(&error))?;
+            Ok(None)
+        }
+    });
+    let lookup = metadata.clone();
+    registry.activity(GENERATE_DELETED_NAMESPACE_NAME, move |context, input| {
+        let lookup = lookup.clone();
+        async move {
+            let [id, name] = arguments::<2>(context.info.is_local, input)?;
+            let deleted = generate_deleted_namespace_name(&lookup, &id, &name)
+                .await
+                .map_err(|error| Error::application(error.to_string(), "", false))?;
+            Ok(Some(value::single(value::json(&deleted))))
+        }
+    });
+    registry.activity(RENAME_NAMESPACE, move |context, input| {
+        let metadata = metadata.clone();
+        async move {
+            let [id, previous, new] = arguments::<3>(context.info.is_local, input)?;
+            rename_namespace(&metadata, None, &id, &previous, &new)
+                .await
+                .map_err(|error| crate::service_error(&error))?;
+            Ok(None)
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporal_common::error::ServiceError;
+    use temporal_persistence::types::GetNamespaceRequest;
+    use temporal_proto::temporal::server::api::persistence::v1::{NamespaceDetail, NamespaceInfo};
+
+    struct Reader;
+
+    #[async_trait::async_trait]
+    impl NamespaceReader for Reader {
+        async fn read(
+            &self,
+            request: &GetNamespaceRequest,
+        ) -> Result<Option<NamespaceDetail>, ServiceError> {
+            assert!(request.name.is_empty());
+            if request.id == "missing" {
+                return Err(ServiceError::namespace_not_found(&request.id));
+            }
+            assert_eq!(request.id, "id");
+            Ok(Some(NamespaceDetail {
+                info: Some(NamespaceInfo {
+                    id: request.id.clone(),
+                    name: "renamed".into(),
+                    ..Default::default()
+                }),
+                failover_version: 1,
+                ..Default::default()
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_preserves_resolution_and_error_cause() {
+        let input = |id: &str| {
+            Some(Payloads {
+                payloads: vec![value::json(id), value::json("")],
+            })
+        };
+        let remote = lookup_info(&Reader, "west", false, input("unexpected")).await;
+        assert!(remote.is_err());
+        let result = lookup_info(&Reader, "west", true, input("id"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.payloads.len(), 1);
+        let info: serde_json::Value = value::from_json(result.payloads.first()).unwrap();
+        assert_eq!(info["NamespaceID"], "id");
+        assert_eq!(info["Namespace"], "renamed");
+        assert_eq!(info["CurrentCluster"], "west");
+        assert_eq!(info["CanDeleteFromCurrentCluster"], false);
+        let error = lookup_info(&Reader, "west", true, input("missing"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.application_info().unwrap().r#type, "InvalidArgument");
+        assert!(error.failure().cause.is_some());
+    }
+
+    #[test]
+    fn local_only_ordered_strings() {
+        let name = value::single(value::json("previous"));
+        assert!(arguments::<1>(false, Some(name.clone())).is_err());
+        assert_eq!(arguments::<1>(true, Some(name)).unwrap(), ["previous"]);
+        let mut input = Payloads {
+            payloads: vec![value::json("id"), value::json("previous")],
+        };
+        assert!(arguments::<2>(false, Some(input.clone())).is_err());
+        assert!(arguments::<3>(true, Some(input.clone())).is_err());
+        assert_eq!(
+            arguments::<2>(true, Some(input.clone())).unwrap(),
+            ["id", "previous"]
+        );
+        input.payloads.push(value::json("deleted"));
+        assert_eq!(
+            arguments::<3>(true, Some(input.clone())).unwrap(),
+            ["id", "previous", "deleted"]
+        );
+        input.payloads[2] = value::json(&42);
+        assert!(arguments::<3>(true, Some(input)).is_err());
+    }
+}

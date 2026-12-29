@@ -1,0 +1,56 @@
+name: Offline namespace reclamation child
+on:
+  push:
+    branches: [wip/m6-reclaim-child, wip/m6-reclaim-pick]
+    paths-ignore: ['doc/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Mock activities and execution deletion child in pinned SDK
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          export RECLAIM_DIR="$RUNNER_TEMP/reclaim"
+          mkdir "$RECLAIM_DIR"
+          echo "RECLAIM_DIR=$RECLAIM_DIR" >> "$GITHUB_ENV"
+          gofmt evals/scripts/reclaim-child.go.inc > go/service/worker/deletenamespace/reclaimresources/parity_test.go
+          cp go/service/worker/deletenamespace/reclaimresources/parity_test.go "$RECLAIM_DIR/reclaim-child.go.inc"
+          cd go
+          go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestReclaimOracle$' ./service/worker/deletenamespace/reclaimresources
+      - name: Rust mock commands and offline replay
+        if: always()
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-worker/{src/delete_namespace/reclaim,tests/reclaim_child}.rs
+          git diff > "$RECLAIM_DIR/format.patch"
+          cargo test --locked -p temporal-worker --lib delete_namespace::reclaim
+          cargo test --locked -p temporal-worker --test reclaim_child -- --nocapture
+          test ! -s "$RECLAIM_DIR/format.patch"
+      - name: Replay the same histories in pinned Go
+        working-directory: go
+        run: go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestReclaimReplay$' ./service/worker/deletenamespace/reclaimresources
+      - name: Check reclamation runtime and command harness
+        if: always()
+        working-directory: rust
+        run: cargo clippy --locked -p temporal-worker --lib --test reclaim_child -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: reclaim-mock
+          path: ${{ runner.temp }}/reclaim
