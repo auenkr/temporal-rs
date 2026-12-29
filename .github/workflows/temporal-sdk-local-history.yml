@@ -52,22 +52,11 @@ jobs:
           grep -E 'dep[[:space:]]+go.temporal.io/sdk[[:space:]]+v1\.51\.0[[:space:]]' results/modules.txt
           if grep -E 'go.temporal.io/server|/evals/internal/' results/modules.txt; then exit 1; fi
           go -C evals build -mod=readonly -o ../bin/canary-cluster ./cmd/canary-cluster
-          go -C evals test -mod=readonly ./cmd/canary-cluster -run '^TestDedicatedMode ./cmd/server
-          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
-          sha256sum bin/check-canary-sql bin/sdk-canary bin/canary-cluster "$GO_SERVER" > results/binaries.sha256
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: rust
-      - working-directory: rust
-        run: |
-          rustup toolchain install --no-self-update
-          cargo build --locked -p temporal-server --features worker-batch
-          sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
- -v
+          go -C evals test -mod=readonly ./cmd/canary-cluster -run '^TestDedicatedMode$' -v
           go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
           CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
-          sha256sum bin/sdk-canary bin/canary-cluster "$GO_SERVER" > results/binaries.sha256
+          sha256sum bin/check-canary-sql bin/sdk-canary bin/canary-cluster "$GO_SERVER" > results/binaries.sha256
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
