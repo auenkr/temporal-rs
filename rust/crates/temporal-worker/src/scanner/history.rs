@@ -1,6 +1,6 @@
 //! History branch scavenging. Only missing History state permits branch deletion.
 //! Server startup uses the unverified inventory. Retention requires explicit clients.
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -226,12 +226,43 @@ struct Progress {
     next_page_token: Option<String>,
 }
 
-impl Progress {
-    fn record(&mut self, success: bool) {
-        if success {
-            self.success_count += 1;
-        } else {
-            self.error_count += 1;
+struct Page {
+    remaining: usize,
+    counts: Progress,
+}
+
+// A later page can finish first. Only expose the contiguous completed
+// prefix to heartbeat consumers, including a Go worker taking over.
+struct Window {
+    committed: Progress,
+    pages: VecDeque<Page>,
+    checkpoint: Payloads,
+}
+
+impl Window {
+    fn finish(&mut self, context: &ActivityContext, number: i64, result: Option<bool>) {
+        let page = &mut self.pages[(number - self.committed.current_page - 1) as usize];
+        match result {
+            Some(true) => page.counts.success_count += 1,
+            Some(false) => page.counts.error_count += 1,
+            None => page.counts.skip_count += 1,
+        }
+        page.remaining -= 1;
+        self.commit(context);
+    }
+
+    fn commit(&mut self, context: &ActivityContext) {
+        while self.pages.front().is_some_and(|page| page.remaining == 0) {
+            let counts = self.pages.pop_front().unwrap().counts;
+            self.committed.success_count += counts.success_count;
+            self.committed.error_count += counts.error_count;
+            self.committed.skip_count += counts.skip_count;
+            self.committed.current_page = counts.current_page;
+            self.committed.next_page_token = counts.next_page_token;
+            self.checkpoint = value::single(value::json(&self.committed));
+            if self.committed.next_page_token.is_some() {
+                context.heartbeat(Some(self.checkpoint.clone()));
+            }
         }
     }
 }
@@ -326,19 +357,54 @@ async fn scan(
         .as_ref()
         .and_then(|s| STANDARD.decode(s).ok())
         .unwrap_or_default();
-    loop {
-        let page = tokio::select! {
-            () = context.cancel.cancelled() => return Err(Error::canceled(None)),
-            result = branches.page(100,token) => match result {
-                Ok(page) => page,
-                // Go's loader closes the task channel and returns accumulated counts.
-                Err(err) => {tracing::warn!(%err,"history scanner listing failed"); break;}
+    let mut window = Window {
+        checkpoint: value::single(value::json(&progress)),
+        committed: progress,
+        pages: VecDeque::new(),
+    };
+    let mut pending = FuturesUnordered::new();
+    let mut loading = true;
+    while loading || !pending.is_empty() {
+        // Limit speculative work to one page beyond the oldest unfinished
+        // page. Also drain admitted work after a terminal page or read error.
+        if !loading || window.pages.len() == 2 {
+            tokio::select! {
+                biased;
+                () = context.cancel.cancelled() => return Err(Error::canceled(None)),
+                Some((number, ok)) = pending.next() => window.finish(&context, number, Some(ok)),
+            }
+            continue;
+        }
+        let fetch = branches.page(100, std::mem::take(&mut token));
+        tokio::pin!(fetch);
+        let page = loop {
+            tokio::select! {
+                biased;
+                () = context.cancel.cancelled() => return Err(Error::canceled(None)),
+                Some((n, ok)) = pending.next(), if !pending.is_empty() => window.finish(&context, n, Some(ok)),
+                result = &mut fetch => break result,
             }
         };
-        // Publish only completed pages, even while blocked halfway through
-        // the next one. Go retries consume these same counters and cursor.
-        let checkpoint = value::single(value::json(&progress));
-        let mut pending = FuturesUnordered::new();
+        let page = match page {
+            Ok(page) => page,
+            Err(err) => {
+                tracing::warn!(%err, "history scanner listing failed");
+                loading = false;
+                continue;
+            }
+        };
+        token = page.next_page_token;
+        loading = !token.is_empty();
+        let number = window.committed.current_page + window.pages.len() as i64 + 1;
+        window.pages.push_back(Page {
+            remaining: page.branches.len(),
+            counts: Progress {
+                current_page: number,
+                next_page_token: loading.then(|| STANDARD.encode(&token)),
+                ..Default::default()
+            },
+        });
+        window.commit(&context); // Empty terminal SQL page.
         for branch in page.branches {
             // Keep one rate reservation while servicing pending RPCs. Poll
             // ready completions before admitting the next branch.
@@ -348,44 +414,26 @@ async fn scan(
                 tokio::select! {
                     biased;
                     () = context.cancel.cancelled() => return Err(Error::canceled(None)),
-                    Some(ok) = pending.next(), if !pending.is_empty() => progress.record(ok),
+                    Some((n, ok)) = pending.next(), if !pending.is_empty() => window.finish(&context, n, Some(ok)),
                     result = &mut permit, if pending.len() < INSPECTORS => {
                         result.map_err(|e| Error::application(e.to_string(), "ScannerRateLimit", false))?;
                         break;
                     }
                 }
             }
-            context.heartbeat(Some(checkpoint.clone()));
+            context.heartbeat(Some(window.checkpoint.clone()));
             // Go's filterTask reads the current age on each row, after rate limiting.
             if Utc::now().signed_duration_since(from_proto_timestamp(branch.fork_time.as_ref()))
                 < min_age()
             {
-                progress.skip_count += 1;
+                window.finish(&context, number, None);
                 continue;
             }
-            pending.push(inspect(branches.as_ref(), branch, shards));
+            let inventory = branches.as_ref();
+            pending.push(async move { (number, inspect(inventory, branch, shards).await) });
         }
-        // No detached work on cancellation. The cursor cannot advance past
-        // a slow inspection even when later rows have finished.
-        loop {
-            tokio::select! {
-                biased;
-                () = context.cancel.cancelled() => return Err(Error::canceled(None)),
-                result = pending.next() => match result {
-                    Some(ok) => progress.record(ok),
-                    None => break,
-                },
-            }
-        }
-        progress.current_page += 1;
-        token = page.next_page_token;
-        progress.next_page_token = (!token.is_empty()).then(|| STANDARD.encode(&token));
-        if token.is_empty() {
-            break;
-        }
-        context.heartbeat(Some(value::single(value::json(&progress))));
     }
-    Ok(Some(value::single(value::json(&progress))))
+    Ok(Some(window.checkpoint))
 }
 
 async fn inspect(branches: &dyn Branches, branch: HistoryBranchDetail, shards: i32) -> bool {

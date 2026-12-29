@@ -44,6 +44,8 @@ jobs:
           test "$(cat "$SCANNER_AGE_RESULT")" = "raise,lower,orphan"
           "$RUNNER_TEMP/history.test" -test.v -test.run '^TestScavengerTestSuite$/^TestInspectionPool$' | tee "$RUNNER_TEMP/pool.log"
           grep -F -- '--- PASS: TestScavengerTestSuite/TestInspectionPool' "$RUNNER_TEMP/pool.log"
+          "$RUNNER_TEMP/history.test" -test.v -test.run '^TestScavengerTestSuite$/^TestCrossPageInspection$' | tee "$RUNNER_TEMP/pages.log"
+          grep -F -- '--- PASS: TestScavengerTestSuite/TestCrossPageInspection' "$RUNNER_TEMP/pages.log"
           "$RUNNER_TEMP/history.test" -test.v -test.run '^TestRetentionBoundary$' | tee "$RUNNER_TEMP/boundary.log"
           grep -F -- '--- PASS: TestRetentionBoundary' "$RUNNER_TEMP/boundary.log"
           "$RUNNER_TEMP/history.test" -test.v -test.run '^TestScavengerTestSuite$/^TestRetentionPreview$' | tee "$RUNNER_TEMP/go.log"
@@ -58,6 +60,7 @@ jobs:
           cargo test --locked -p temporal-worker --lib -- scanner:: global:: | tee "$RUNNER_TEMP/worker.log"
           grep -F 'live_minimum_age_protects_the_next_branch_on_the_same_page ... ok' "$RUNNER_TEMP/worker.log"
           grep -F 'inspection_pool_drains_or_cancels_without_advancing_the_checkpoint ... ok' "$RUNNER_TEMP/worker.log"
+          grep -F 'cross_page_inspection_resumes_from_the_completed_prefix ... ok' "$RUNNER_TEMP/worker.log"
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global.rs,global/isolation.rs,global/isolation/scanner_age.rs}
           rustfmt --edition 2024 --check crates/temporal-worker/src/scanner/history.rs crates/temporal-worker/tests/history_retention.rs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
