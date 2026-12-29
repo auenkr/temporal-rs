@@ -1,7 +1,5 @@
 name: Scoped parent-close two-host takeover
 on:
-  push:
-    branches: [wip/dec29-parent-hosts]
   workflow_dispatch:
 permissions:
   contents: read

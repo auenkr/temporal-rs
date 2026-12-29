@@ -1,7 +1,5 @@
 name: Scoped Worker per-host ownership
 on:
-  push:
-    branches: [wip/dec29-worker-per-host]
   workflow_dispatch:
 permissions:
   contents: read
