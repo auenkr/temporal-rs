@@ -1,8 +1,6 @@
 name: Standalone activity conflict and reuse policies
 on:
-  push:
-    branches: [wip/dec29-8fbc44-activity-policies]
-    paths-ignore: ['doc/**']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
