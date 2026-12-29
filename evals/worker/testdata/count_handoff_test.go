@@ -149,7 +149,8 @@ func TestCountHandoff(t *testing.T) {
 		require.True(t, time.Now().Before(deadline), "no persisted timeout retry: %v", pending)
 		time.Sleep(200 * time.Millisecond)
 	}
-	require.NoFile(t, filepath.Join(gate, "retried"))
+	_, err = os.Stat(filepath.Join(gate, "retried"))
+	require.ErrorIs(t, err, os.ErrNotExist)
 	impl["worker"] = second
 	require.NoError(t, c.StartService(ctx, "worker"))
 	after := c.PIDs()
@@ -165,7 +166,8 @@ func TestCountHandoff(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(gate, "retried"))
 	require.NoError(t, err)
 	require.Equal(t, record, string(b))
-	require.NoFile(t, filepath.Join(gate, "extra"))
+	_, err = os.Stat(filepath.Join(gate, "extra"))
+	require.ErrorIs(t, err, os.ErrNotExist)
 	it := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	var scheduled, started, completed int64
 	for it.HasNext() {
