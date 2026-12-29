@@ -1,7 +1,13 @@
 name: Temporal live SDK rollback
 on:
+  push:
+    branches: [wip/dec29-sdk-canary-inflight]
   workflow_dispatch:
     inputs:
+      activity_crash:
+        type: boolean
+        description: Kill during started application activity attempt two and hold until recovery
+        default: false
       crash:
         type: boolean
         description: Kill and reap the selected service instead of graceful shutdown
@@ -21,7 +27,8 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      CANARY_CRASH: ${{ inputs.crash && 'true' || 'false' }}
+      CANARY_CRASH: ${{ (github.event_name == 'push' || inputs.activity_crash || inputs.crash) && 'true' || 'false' }}
+      CANARY_ACTIVITY_CRASH: ${{ (github.event_name == 'push' || inputs.activity_crash) && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -93,7 +100,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ env.CANARY_CRASH == 'true' && 'temporal-sdk-crash' || 'temporal-sdk-live' }}
+          name: ${{ env.CANARY_ACTIVITY_CRASH == 'true' && 'temporal-sdk-activity-crash' || env.CANARY_CRASH == 'true' && 'temporal-sdk-crash' || 'temporal-sdk-live' }}
           path: results
           if-no-files-found: error
           retention-days: 7

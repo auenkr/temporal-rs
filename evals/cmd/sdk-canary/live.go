@@ -12,9 +12,13 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
+func inFlight(id string) bool {
+	return os.Getenv("CANARY_ACTIVITY_CRASH") == "true" && (id == "canary-01" || id == "canary-02")
+}
+
 // The SDK process and application worker remain alive while the launcher
 // replaces one server. Observe the same open run from both sides.
-func handoff(ctx context.Context, c client.Client, dir, id, run string) error {
+func handoff(ctx context.Context, c client.Client, dir, id, run, aid string) error {
 	dir = filepath.Join(dir, "live")
 	for _, phase := range []string{"before", "after"} {
 		if phase == "after" {
@@ -64,6 +68,23 @@ func handoff(ctx context.Context, c client.Client, dir, id, run string) error {
 			return write(path, "query.json", []string{id, run, value})
 		}); err != nil {
 			return err
+		}
+		if aid != "" {
+			desc, err := c.DescribeWorkflowExecution(ctx, id, run)
+			if err != nil {
+				return err
+			}
+			raw, err := protojson.Marshal(desc)
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(path, "describe.json"), raw, 0600); err != nil {
+				return err
+			}
+			p := desc.PendingActivities
+			if len(p) != 1 || p[0].ActivityId != aid || p[0].Attempt != 2 || p[0].State != enum.PENDING_ACTIVITY_STATE_STARTED {
+				return fmt.Errorf("%s pending activity mismatch: %v", phase, p)
+			}
 		}
 		if phase == "before" {
 			if err := write(dir, id+".pending", []string{id, run}); err != nil {

@@ -18,6 +18,13 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		return err
 	}
 	cmd.Env = append(cmd.Env, "CANARY_HANDOFF=true")
+	held := os.Getenv("CANARY_ACTIVITY_CRASH") == "true"
+	if held {
+		if os.Getenv("CANARY_CRASH") != "true" {
+			return fmt.Errorf("activity barrier requires crash mode")
+		}
+		cmd.Env = append(cmd.Env, "CANARY_ACTIVITY_CRASH=true")
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -52,6 +59,18 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 			}
 			if json.Unmarshal(raw, &open) != nil || len(open) != 2 || open[0] != id || open[1] == "" {
 				return fmt.Errorf("missing open run for %s", id)
+			}
+			if held {
+				raw, err := os.ReadFile(filepath.Join(dir, id+"-attempt-2.json"))
+				var witness []any
+				if err != nil || json.Unmarshal(raw, &witness) != nil || len(witness) != 4 ||
+					witness[0] != id || witness[1] != open[1] || witness[2] == "" || witness[3] != float64(2) {
+					return fmt.Errorf("invalid activity barrier for %s", id)
+				}
+				if _, err := os.Stat(filepath.Join(dir, id+"-return.json")); !os.IsNotExist(err) {
+					return fmt.Errorf("activity already returned for %s", id)
+				}
+				fmt.Printf("held activity %s", raw)
 			}
 			pid, err := c.CrashCanaryService(role)
 			if err != nil {

@@ -1,5 +1,7 @@
 """Verify live Go to Rust to Go replacement for one role at a time."""
+import base64
 import copy
+import json
 import os
 import runpy
 import sys
@@ -10,6 +12,40 @@ require, load, roles = sdk["require"], sdk["load"], sdk["ROLES"]
 mode = os.getenv("CANARY_CRASH", "false")
 require(mode in ("true", "false"), "unknown crash mode")
 crash = mode == "true"
+held = os.getenv("CANARY_ACTIVITY_CRASH") == "true"
+require(not held or crash, "activity barrier without crash")
+
+
+def verify_activity(desc, events, wid, rid, aid):
+    info = desc["workflowExecutionInfo"]
+    require(info["execution"] == {"workflowId": wid, "runId": rid}
+            and info["status"] == "WORKFLOW_EXECUTION_STATUS_RUNNING", "wrong open run")
+    pending, = desc["pendingActivities"]
+    require(pending["activityId"] == aid and pending["activityType"]["name"] == "Retry"
+            and pending["state"] == "PENDING_ACTIVITY_STATE_STARTED"
+            and pending["attempt"] == 2, "wrong pending activity")
+    types = [e["eventType"] for e in events]
+    for kind in ("WORKFLOW_EXECUTION_SIGNALED", "TIMER_FIRED", "ACTIVITY_TASK_SCHEDULED"):
+        require(types.count("EVENT_TYPE_" + kind) == 1, "missing pre-crash event")
+    require("EVENT_TYPE_ACTIVITY_TASK_COMPLETED" not in types, "early completion")
+
+
+def verify_result(directory, wid, rid, history):
+    scheduled, started, completed = [e for e in history if e["eventType"].startswith("EVENT_TYPE_ACTIVITY_TASK_")]
+    attrs = scheduled["activityTaskScheduledEventAttributes"]
+    aid = attrs["activityId"]
+    require(aid and attrs["activityType"]["name"] == "Retry", "wrong scheduled activity")
+    start = started["activityTaskStartedEventAttributes"]
+    end = completed["activityTaskCompletedEventAttributes"]
+    require(start["scheduledEventId"] == end["scheduledEventId"] == scheduled["eventId"]
+            and end["startedEventId"] == started["eventId"], "wrong activity links")
+    payload, = end["result"]["payloads"]
+    require(json.loads(base64.b64decode(payload["data"], validate=True)) == wid + "/attempt-2",
+            "wrong activity result")
+    for suffix, attempt in (("attempt-1", 1), ("attempt-2", 2), ("return", 2)):
+        require(load(directory / f"{wid}-{suffix}.json") == [wid, rid, aid, attempt],
+                "wrong callback identity")
+    return aid
 
 
 def verify_death(row, role, wid, rid, old, new):
@@ -68,6 +104,8 @@ def verify_live(role, data, directory):
                     continue
                 raise ValueError("accepted incorrect death record")
         history = data[rid + ".json"]["events"]
+        if held:
+            aid = verify_result(directory, wid, rid, history)
         prefix = None
         for stage in ("before", "after"):
             path = directory / f"{wid}-{stage}-open"
@@ -79,8 +117,20 @@ def verify_live(role, data, directory):
                     and row["execution"] == {"workflowId": wid, "runId": rid}, "not open")
             events = load(path / (rid + ".json"))["events"]
             require(len(events) >= 4 and events == history[:len(events)], "history prefix changed")
-            require(all(e["eventType"] != "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED"
-                        for e in events), "early signal")
+            if held:
+                desc = load(path / "describe.json")
+                verify_activity(desc, events, wid, rid, aid)
+                for change in ({"activityId": ""}, {"attempt": 1}, {"state": "PENDING_ACTIVITY_STATE_SCHEDULED"}, {}):
+                    bad = copy.deepcopy(desc)
+                    bad["pendingActivities"][0].update(change)
+                    try:
+                        verify_activity(bad, events if change else history, wid, rid, aid)
+                    except ValueError:
+                        continue
+                    raise ValueError("accepted incorrect activity evidence")
+            else:
+                require(all(e["eventType"] != "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED"
+                            for e in events), "early signal")
             if prefix is not None:
                 require(events[:len(prefix)] == prefix, "lost events")
             prefix = events
@@ -110,7 +160,9 @@ for arm in ("gggg", *roles):
         require(actual == baseline, f"{arm} differs from Go")
     print(arm, "verified", len(runs), "closed runs")
 require(len(ids) == 45, "wrong execution total")
-if crash:
+if held:
+    print("8 in-flight SIGKILL recoveries, 45 distinct closed runs, 170 rejection controls passed")
+elif crash:
     print("8 SIGKILL recoveries, 45 distinct closed runs, 106 rejection controls passed")
 else:
     print("8 live replacements, 45 distinct closed runs, 82 rejection controls passed")
