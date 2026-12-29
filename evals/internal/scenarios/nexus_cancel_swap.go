@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/operatorservice/v1"
+	"go.temporal.io/api/serviceerror"
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	h "go.temporal.io/server/api/historyservice/v1"
@@ -104,7 +105,7 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) err
 		if err != nil || updated.GetEndpoint().GetId() != entry.Id || updated.GetEndpoint().GetVersion() != entry.Version+1 || !proto.Equal(updated.Endpoint.Spec, entry.Spec) {
 			return fmt.Errorf("rename endpoint: %v", err)
 		}
-		if _, err := operator.UpdateNexusEndpoint(ctx, update); status.Code(err) != codes.FailedPrecondition {
+		if _, err := operator.UpdateNexusEndpoint(ctx, update); serviceerror.ToStatus(err).Code() != codes.FailedPrecondition {
 			return fmt.Errorf("stale endpoint update: %v", err)
 		}
 	}
