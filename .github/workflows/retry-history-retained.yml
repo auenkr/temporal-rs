@@ -1,0 +1,82 @@
+name: Retained parallel SDK retry controls
+on:
+  push:
+    branches: [wip/dec29-6d9c48-retry-live-check]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    env:
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ruby -ryaml -e 'abort unless ARGV.size==35; ARGV.each { |p| abort p unless YAML.load_file(p).fetch(true).keys==["workflow_dispatch"] }' .github/workflows/temporal-sdk-*.yml .github/workflows/temporal-worker-batch-cancel.yml
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts/18152868674"
+          gh api "$api" > meta.json
+          jq -e '.name=="sdk-retry" and .workflow_run.id==52542454198 and .workflow_run.head_sha=="89cb5d87a0dfbc456486d7cae391dd4ea177edac"' meta.json
+          gh api "$api/zip" > saved.zip
+          echo "$(jq -r '.digest|split(":")[1]' meta.json)  saved.zip" | sha256sum -c
+          unzip -q saved.zip -d results
+          test "$(cat results/revision)" = 89cb5d87a0dfbc456486d7cae391dd4ea177edac
+          test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
+          cat results/format.patch
+          for arm in gggg rrrr; do
+            grep -E 'retry .*restored|replay passed|unexpected retry|Error:|panic:' results/$arm.log || true
+            cat results/$arm/sql.txt || true
+          done
+          python3 evals/scripts/check-sdk-retry.py results
+          test ! -s results/format.patch
+          mv results static
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts/18154264778"
+          gh api "$api" > meta.json
+          jq -e '.name=="sdk-retry-history" and .workflow_run.id==52546558764 and .workflow_run.head_sha=="5de01ede9684a90fee3a034031ad9f77b2751cc1"' meta.json
+          gh api "$api/zip" > saved.zip
+          echo "$(jq -r '.digest|split(":")[1]' meta.json)  saved.zip" | sha256sum -c
+          unzip -q saved.zip -d live
+          test "$(cat live/revision)" = 5de01ede9684a90fee3a034031ad9f77b2751cc1
+          cmp static/go-revision live/go-revision
+          cat live/format.patch
+          for arm in gggg grgg; do
+            grep -E 'retry .*restored|replay passed|SQL retry|open SQL|Error:|panic:' live/$arm.log || true
+            cat live/$arm/sql.txt || true
+            cmp static/gggg/outcomes.json live/$arm/outcomes.json
+          done
+          python3 - <<'PY'
+          import json, pathlib
+          for arm in ("gggg","grgg"):
+              folder = pathlib.Path("live")/arm
+              for stage in ("before","after"):
+                  for a in json.loads((folder/"live"/("parallel-retries-"+stage+"-open")/"pending.json").read_text()):
+                      print(arm,stage,{k:v for k,v in a.items() if k in ("activity_id","attempt","scheduled_time","next_attempt_schedule_time","last_heartbeat_time")})
+          PY
+          CANARY_RETRY_HISTORY=true python3 evals/scripts/check-sdk-retry.py live
+          test -z "$(gofmt -l evals/cmd/{sdk-canary,check-canary-sql,canary-cluster}/*.go)"
+          cat > evals/cmd/sdk-canary/retry_retained_test.go <<'GO'
+          package main
+          import ("testing";"os";"path/filepath";"encoding/json";"go.temporal.io/sdk/worker";"go.temporal.io/api/history/v1";"google.golang.org/protobuf/encoding/protojson")
+          func TestRetryRetained(t *testing.T) {
+            for _,dir:=range []string{"static/gggg","static/rrrr","live/gggg","live/grgg"}{
+              read:=func(name string)[]byte{b,err:=os.ReadFile(filepath.Join(os.Getenv("GITHUB_WORKSPACE"),dir,name+".json"));if err!=nil{t.Fatal(err)};return b}
+              var p struct{Run string}; if json.Unmarshal(read("retry"),&p)!=nil{t.Fatal(dir)}
+              h:=new(history.History);if err:=protojson.Unmarshal(read(p.Run),h);err!=nil{t.Fatal(err)}
+              r:=worker.NewWorkflowReplayer()
+              r.RegisterWorkflow(ParallelRetries)
+              r.RegisterWorkflow(RetryHandoff)
+              if err:=r.ReplayWorkflowHistory(nil,h);err!=nil{t.Fatal(dir,err)}
+              t.Log(dir,p.Run,len(h.Events))
+            }
+          }
+          GO
+          go -C evals test -mod=readonly -count=1 -v ./cmd/sdk-canary -run TestRetryRetained
