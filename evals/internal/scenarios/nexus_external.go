@@ -19,7 +19,7 @@ import (
 )
 
 // One loopback receiver per replacement. No workflow worker polls these endpoints.
-type externalNexus struct {
+type historyNexusLoopback struct {
 	id, callback string
 	server       *httptest.Server
 	tokens       chan string
@@ -29,12 +29,12 @@ type externalNexus struct {
 	invalid      string
 }
 
-func newExternalNexus(ctx context.Context, env *Env) (*externalNexus, error) {
+func newExternalNexus(ctx context.Context, env *Env) (*historyNexusLoopback, error) {
 	desc, err := env.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: env.Namespace})
 	if err != nil {
 		return nil, err
 	}
-	f := &externalNexus{
+	f := &historyNexusLoopback{
 		id: uuid.NewString(), callback: "http://127.0.0.1:7243/callback/" + env.Namespace + "/" + desc.GetNamespaceInfo().GetId(),
 		tokens: make(chan string, 1), canceled: make(chan struct{}, 1), hits: make(map[string]int),
 	}
@@ -53,7 +53,7 @@ func newExternalNexus(ctx context.Context, env *Env) (*externalNexus, error) {
 
 const externalPath = "/fixture/completion/"
 
-func (f *externalNexus) handle(w http.ResponseWriter, r *http.Request) {
+func (f *historyNexusLoopback) handle(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1024))
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -101,7 +101,7 @@ func (f *externalNexus) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (f *externalNexus) waitCancel(ctx context.Context) error {
+func (f *historyNexusLoopback) waitCancel(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -114,7 +114,7 @@ func (f *externalNexus) waitCancel(ctx context.Context) error {
 	}
 }
 
-func (f *externalNexus) controls(ctx context.Context, env *Env) error {
+func (f *historyNexusLoopback) controls(ctx context.Context, env *Env) error {
 	client := env.Client.WorkflowService()
 	input, err := converter.GetDefaultDataConverter().ToPayload("input")
 	if err != nil {
@@ -149,7 +149,7 @@ func (f *externalNexus) controls(ctx context.Context, env *Env) error {
 	return nil
 }
 
-func (f *externalNexus) check(from, to string) error {
+func (f *historyNexusLoopback) check(from, to string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.invalid != "" || len(f.hits) != 4 || f.hits["/never"] != 0 {

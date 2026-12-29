@@ -72,7 +72,7 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string, ext
 			return err
 		}
 	}
-	var fixture *externalNexus
+	var fixture *historyNexusLoopback
 	var completion *h.CompleteNexusOperationChasmRequest
 	var err error
 	if external {
