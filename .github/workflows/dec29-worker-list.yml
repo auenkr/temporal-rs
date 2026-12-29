@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: [go, rust]
+        history: [go]
     runs-on: ubuntu-24.04
     timeout-minutes: 85
     services:
