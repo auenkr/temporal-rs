@@ -24,8 +24,11 @@ jobs:
           probe=../evals/worker/testdata/activityheartbeat/main.go
           gofmt -d "$probe"
           test -z "$(gofmt -l "$probe")"
-          go run "$probe" | grep '^heartbeat ' | sort | tee "$RUNNER_TEMP/go.heartbeat"
-          test "$(wc -l < "$RUNNER_TEMP/go.heartbeat")" = 7
+          go run "$probe" > "$RUNNER_TEMP/go.log"
+          # What a stopping Go worker held back may or may not arrive.
+          grep '^heartbeat stop-held: ' "$RUNNER_TEMP/go.log" | sort | uniq -c
+          grep '^heartbeat ' "$RUNNER_TEMP/go.log" | grep -v ' stop-held: ' | sort | tee "$RUNNER_TEMP/go.heartbeat"
+          test "$(wc -l < "$RUNNER_TEMP/go.heartbeat")" = 10
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -36,14 +39,38 @@ jobs:
           rustup toolchain install --no-self-update
           cargo fmt -p temporal-workflow -- --check
           cargo test --locked -p temporal-workflow --test activity_heartbeat --no-fail-fast -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/rust.log"
-          grep -oE 'heartbeat [a-z-]+: .*' "$RUNNER_TEMP/rust.log" | sort > "$RUNNER_TEMP/rust.heartbeat"
+          grep -oE 'heartbeat [a-z-]+: .*' "$RUNNER_TEMP/rust.log" | grep -v ' stop-held: ' | sort > "$RUNNER_TEMP/rust.heartbeat"
           diff -u "$RUNNER_TEMP/go.heartbeat" "$RUNNER_TEMP/rust.heartbeat"
-          cargo test --locked -p temporal-workflow
-          cargo test --locked -p temporal-worker --lib batcher::
-          cargo clippy --locked -p temporal-workflow --all-targets -- -D warnings
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        command:
+          - test --locked -p temporal-workflow
+          - test --locked -p temporal-worker --lib
+          - clippy --locked -p temporal-workflow --all-targets -- -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          key: ${{ matrix.command }}
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo ${{ matrix.command }}
   live:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [buffered, inflight, timeout, stop]
     services:
       postgres:
         image: postgres:17.5
@@ -131,12 +158,15 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/batcher/eval_batch.go" "$PWD/worker/testdata/batch.go" \
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
-          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 18m -run '^TestBatchFailedAttempt$' ./cmd/evals | tee "$RUNNER_TEMP/flush.log"
-          for mode in buffered inflight; do
-            outcome=kept
-            if [ "$mode" = inflight ]; then outcome=dropped; fi
-            for pair in go-to-go go-to-rust rust-to-go rust-to-rust; do
-              grep -F -- "--- PASS: TestBatchFailedAttempt/$mode-$pair (" "$RUNNER_TEMP/flush.log"
-              grep -E "batch failed attempt $mode ${pair/-to-/->} checkpoint=$outcome attempt=2 saved=[2468] total=11 errors=0" "$RUNNER_TEMP/flush.log"
-            done
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 30m -run '^TestBatchFailedAttempt$/^${{ matrix.mode }}-' ./cmd/evals | tee "$RUNNER_TEMP/flush.log"
+          mode=${{ matrix.mode }}
+          for pair in go-to-go go-to-rust rust-to-go rust-to-rust; do
+            case "$mode-$pair" in
+              inflight-*) outcome="dropped report=failed" ;;
+              timeout-*) outcome="dropped report=timeout" ;;
+              stop-go-*) outcome="(kept|dropped) report=(failed|timeout)" ;;
+              *) outcome="kept report=failed" ;;
+            esac
+            grep -F -- "--- PASS: TestBatchFailedAttempt/$mode-$pair (" "$RUNNER_TEMP/flush.log"
+            grep -E "batch failed attempt $mode ${pair/-to-/->} checkpoint=$outcome attempt=2 saved=[2468] total=11 errors=0" "$RUNNER_TEMP/flush.log"
           done

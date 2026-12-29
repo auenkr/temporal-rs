@@ -77,6 +77,8 @@ func (f *fake) PollActivityTaskQueue(ctx context.Context, _ *workflowservice.Pol
 	heartbeat := time.Second
 	if f.name == "refusal" {
 		heartbeat = 5 * time.Second
+	} else if strings.HasPrefix(f.name, "stop-") {
+		heartbeat = 10 * time.Second
 	}
 	now := timestamppb.Now()
 	return &workflowservice.PollActivityTaskQueueResponse{
@@ -105,13 +107,20 @@ func (f *fake) RecordActivityTaskHeartbeat(ctx context.Context, request *workflo
 		f.add("refused 1")
 		return nil, status.Error(codes.FailedPrecondition, "eval")
 	}
-	slow := map[string]int{"first-failure": 1, "first-completion": 1, "failure": 2, "completion": 2}[f.name]
+	if f.name == "outage" && number == 1 {
+		return nil, status.Error(codes.Unavailable, "eval")
+	}
+	slow := map[string]int{"first-failure": 1, "first-completion": 1, "silence": 1, "stop-sent": 1, "failure": 2, "completion": 2}[f.name]
+	delay := 300 * time.Millisecond
+	if f.name == "silence" || f.name == "stop-sent" {
+		delay = 5 * time.Second
+	}
 	if number == slow {
 		f.add(fmt.Sprintf("arrived %d", number))
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(300 * time.Millisecond):
+		case <-time.After(delay):
 		}
 	}
 	f.add(fmt.Sprintf("stored %d", number))
@@ -129,10 +138,28 @@ func (f *fake) RespondActivityTaskFailed(context.Context, *workflowservice.Respo
 }
 
 func (f *fake) probe(ctx context.Context) error {
+	start := time.Now()
 	activity.RecordHeartbeat(ctx, 1)
+	if f.name == "silence" || f.name == "outage" {
+		// A call may take a second.
+		time.Sleep(1500*time.Millisecond - time.Since(start))
+		f.add(fmt.Sprintf("canceled %t", ctx.Err() != nil))
+		activity.RecordHeartbeat(ctx, 2)
+		f.waitFor("stored 2")
+		return nil
+	}
+	if strings.HasPrefix(f.name, "stop-") {
+		if f.name == "stop-held" {
+			f.waitFor("stored 1")
+			activity.RecordHeartbeat(ctx, 2)
+			f.add("held 2")
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	if f.name == "refusal" {
 		f.waitFor("refused 1")
-		start := time.Now()
+		start = time.Now()
 		activity.RecordHeartbeat(ctx, 2)
 		f.waitFor("stored 2")
 		f.add(fmt.Sprintf("prompt %t", time.Since(start) < 2*time.Second))
@@ -157,7 +184,12 @@ func (f *fake) probe(ctx context.Context) error {
 }
 
 func main() {
-	for _, name := range []string{"first-failure", "first-completion", "failure", "completion", "buffered-failure", "buffered-completion", "refusal"} {
+	names := []string{"first-failure", "first-completion", "failure", "completion", "buffered-failure", "buffered-completion", "refusal", "silence", "outage", "stop-sent"}
+	for range 20 {
+		// The SDK sends what it held back and cancels that at the same time.
+		names = append(names, "stop-held")
+	}
+	for _, name := range names {
 		f := &fake{name: name}
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -176,8 +208,16 @@ func main() {
 			panic(err)
 		}
 		end := "ended completed"
-		if strings.HasSuffix(name, "failure") {
+		if strings.HasSuffix(name, "failure") || strings.HasPrefix(name, "stop-") {
 			end = "ended failed"
+		}
+		switch name {
+		case "stop-sent":
+			f.waitFor("arrived 1")
+			w.Stop()
+		case "stop-held":
+			f.waitFor("held 2")
+			w.Stop()
 		}
 		f.waitFor(end)
 		w.Stop()

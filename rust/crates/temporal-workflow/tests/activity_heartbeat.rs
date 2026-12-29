@@ -46,6 +46,14 @@ enum Case {
     BufferedCompletion,
     /// The server refuses the first heartbeat for a reason that does not end the activity.
     Refusal,
+    /// The server does not answer the first heartbeat before the worker gives it up.
+    Silence,
+    /// The server is unavailable for the first heartbeat until the worker gives it up.
+    Outage,
+    /// The worker stops while the server still works on the first heartbeat.
+    StopSent,
+    /// The worker stops while it holds a heartbeat back.
+    StopHeld,
 }
 
 /// A server with one activity task.
@@ -115,14 +123,18 @@ impl WorkflowService for Service {
             return Err(Status::failed_precondition("eval"));
         }
         let slow = match self.0.case {
-            Case::FirstFailure | Case::FirstCompletion => 1,
+            Case::FirstFailure | Case::FirstCompletion | Case::Silence | Case::StopSent => 1,
             Case::Failure | Case::Completion => 2,
             _ => 0,
         };
+        if self.0.case == Case::Outage && number == 1 {
+            return Err(Status::unavailable("eval"));
+        }
         if number == slow {
             self.0.add(format!("arrived {number}"));
             // This future ends here if the worker gives the request up.
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            let long = matches!(self.0.case, Case::Silence | Case::StopSent);
+            tokio::time::sleep(Duration::from_millis(if long { 5000 } else { 300 })).await;
         }
         self.0.add(format!("stored {number}"));
         Ok(Response::new(Default::default()))
@@ -172,8 +184,12 @@ fn task(case: Case) -> PollActivityTaskQueueResponse {
         current_attempt_scheduled_time: now(),
         schedule_to_close_timeout: seconds(60),
         start_to_close_timeout: seconds(60),
-        // Heartbeats are 0.8 or 4 seconds apart.
-        heartbeat_timeout: seconds(if case == Case::Refusal { 5 } else { 1 }),
+        // Heartbeats are 0.8, 4 or 8 seconds apart.
+        heartbeat_timeout: seconds(match case {
+            Case::Refusal => 5,
+            Case::StopSent | Case::StopHeld => 10,
+            _ => 1,
+        }),
         ..Default::default()
     }
 }
@@ -198,6 +214,25 @@ async fn run(name: &str, case: Case) -> String {
         let service = service.clone();
         async move {
             context.heartbeat(progress(1));
+            if matches!(case, Case::Silence | Case::Outage) {
+                // A call may take a second.
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                service.add(format!("canceled {}", context.cancel.is_cancelled()));
+                context.heartbeat(progress(2));
+                service.wait_for("stored 2").await;
+                return Ok(None);
+            }
+            if matches!(case, Case::StopSent | Case::StopHeld) {
+                if case == Case::StopHeld {
+                    service.wait_for("stored 1").await;
+                    // Until the worker knows.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    context.heartbeat(progress(2));
+                    service.add("held 2");
+                }
+                context.cancel.cancelled().await;
+                return Err(Error::canceled(None));
+            }
             if case == Case::Refusal {
                 service.wait_for("refused 1").await;
                 // Until the worker knows.
@@ -237,8 +272,17 @@ async fn run(name: &str, case: Case) -> String {
         Arc::new(registry),
         stop.clone(),
     ));
+    match case {
+        Case::StopSent => fake.wait_for("arrived 1").await,
+        Case::StopHeld => fake.wait_for("held 2").await,
+        _ => {}
+    }
+    if matches!(case, Case::StopSent | Case::StopHeld) {
+        stop.cancel();
+    }
     let end = match case {
         Case::FirstFailure | Case::Failure | Case::BufferedFailure => "ended failed",
+        Case::StopSent | Case::StopHeld => "ended failed",
         _ => "ended completed",
     };
     fake.wait_for(end).await;
@@ -281,4 +325,22 @@ async fn only_a_failed_attempt_sends_what_it_held_back() {
 async fn a_refused_heartbeat_does_not_delay_the_next_one() {
     let events = run("refusal", Case::Refusal).await;
     assert_eq!(events, "refused 1, stored 2, prompt true, ended completed");
+}
+
+#[tokio::test]
+async fn an_activity_outlives_a_heartbeat_that_ran_out_of_time() {
+    let events = run("silence", Case::Silence).await;
+    let expected = "arrived 1, canceled false, stored 2, ended completed";
+    assert_eq!(events, expected);
+    let events = run("outage", Case::Outage).await;
+    assert_eq!(events, "canceled false, stored 2, ended completed");
+}
+
+/// The Go SDK starts to send what it held back too, but cancels that at once.
+#[tokio::test]
+async fn a_stopping_worker_sends_what_it_held_back() {
+    let events = run("stop-sent", Case::StopSent).await;
+    assert_eq!(events, "arrived 1, ended failed");
+    let events = run("stop-held", Case::StopHeld).await;
+    assert_eq!(events, "stored 1, held 2, stored 2, ended failed");
 }

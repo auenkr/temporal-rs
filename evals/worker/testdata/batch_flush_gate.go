@@ -1,5 +1,7 @@
 // Overlaid into the pinned Go Frontend. Fails one page fetch of a batch while its latest
-// checkpoint is still in the Worker (buffered) or on its way to History (inflight).
+// checkpoint is still in the Worker (buffered) or on its way to History (inflight). Or keeps the
+// batch waiting for the page until its Worker stops (stop), or until the server gives up on the
+// attempt because the next heartbeat gets no answer (timeout).
 package frontend
 
 import (
@@ -49,7 +51,15 @@ func batchFlushList(ctx context.Context, request *workflowservice.ListWorkflowEx
 	if !ready {
 		return nil
 	}
-	if os.Getenv("BATCH_FLUSH_MODE") == "inflight" {
+	mode := os.Getenv("BATCH_FLUSH_MODE")
+	if mode == "stop" || mode == "timeout" {
+		if err := os.WriteFile(filepath.Join(dir, "list-held"), nil, 0600); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if mode == "inflight" {
 		select {
 		case <-ctx.Done():
 			return errors.Join(ctx.Err(), os.WriteFile(filepath.Join(dir, "list-expired"), nil, 0600))
@@ -98,7 +108,15 @@ func batchFlushBeat(ctx context.Context, request *workflowservice.RecordActivity
 		return nil
 	}
 	name := "forwarded"
-	if os.Getenv("BATCH_FLUSH_MODE") == "inflight" {
+	switch os.Getenv("BATCH_FLUSH_MODE") {
+	case "stop":
+		if ctx.Err() != nil {
+			name = "abandoned"
+		}
+	case "timeout":
+		<-ctx.Done()
+		name = "abandoned"
+	case "inflight":
 		select {
 		case <-ctx.Done():
 			name = "abandoned"

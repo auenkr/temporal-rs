@@ -25,12 +25,15 @@ import (
 // TestBatchFailedAttempt fails a page fetch while the newest checkpoint is buffered in the Worker
 // or in flight, replaces the Worker before the retry and requires the replacement to go on from
 // what the server has. A failed attempt sends a buffered checkpoint. The Go SDK gives up one that
-// its heartbeat timer already sent, so that attempt leaves the checkpoint before it.
+// its heartbeat timer already sent, so that attempt leaves the checkpoint before it. The same goes
+// for a heartbeat that gets no answer until the server times the attempt out. A Worker that is told
+// to stop also ends the attempt. The Go SDK cancels the delivery of the checkpoint right after it
+// started, so only the Rust Worker has to deliver it.
 func TestBatchFailedAttempt(t *testing.T) {
 	if os.Getenv("BATCH_FLUSH_TEST") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" {
 		t.Skip("requires disposable Actions batch fixture")
 	}
-	for _, mode := range []string{"buffered", "inflight"} {
+	for _, mode := range []string{"buffered", "inflight", "timeout", "stop"} {
 		for _, pair := range [][2]string{
 			{cluster.Go, cluster.Go}, {cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}, {cluster.Rust, cluster.Rust},
 		} {
@@ -128,6 +131,13 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 
 	var saved batcher.HeartBeatDetails
 	var savedData []byte
+	if mode == "stop" {
+		wait("held page fetch", func() bool { return exists("list-held") })
+		if err := c.StopService("worker"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report := "failed"
 	wait("failed first attempt", func() bool {
 		resp, err := svc.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: job},
@@ -148,9 +158,19 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 		if pending.Attempt != 2 || pending.State != enumspb.PENDING_ACTIVITY_STATE_SCHEDULED || pending.LastWorkerIdentity != first {
 			t.Fatalf("retry started before the replacement: %v", pending)
 		}
-		if message := pending.GetLastFailure().GetMessage(); !strings.Contains(message, "eval page fetch") {
-			t.Fatalf("attempt failed for another reason: %q", message)
+		failure := pending.GetLastFailure()
+		if failure.GetTimeoutFailureInfo().GetTimeoutType() == enumspb.TIMEOUT_TYPE_HEARTBEAT {
+			report = "timeout"
 		}
+		expected := map[string]string{"timeout": "", "stop": "cancel"}
+		reason, found := expected[mode]
+		if !found {
+			reason = "eval page fetch"
+		}
+		if (mode == "timeout") != (report == "timeout") && mode != "stop" || report == "failed" && !strings.Contains(failure.GetMessage(), reason) {
+			t.Fatalf("attempt failed for another reason: %v", failure)
+		}
+		t.Logf("%s %s first attempt: report=%s %q", impl, mode, report, failure.GetMessage())
 		payloads := pending.GetHeartbeatDetails().GetPayloads()
 		if len(payloads) != 1 {
 			t.Fatal("no checkpoint after the failed attempt")
@@ -162,22 +182,31 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 		return true
 	})
 	peers := c.PIDs()
-	if err := c.CrashService("worker"); err != nil {
-		t.Fatal(err)
+	if mode != "stop" {
+		if err := c.CrashService("worker"); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if !exists("held") {
+	race := mode == "stop" && impl == cluster.Go
+	if !exists("held") && !race {
 		t.Fatalf("%s lost its %s checkpoint: no heartbeat before the failure, saved %s", impl, mode, savedData)
 	}
-	wait("end of the last heartbeat", func() bool { return exists("forwarded") || exists("abandoned") })
-	held, err := os.ReadFile(filepath.Join(dir, "held"))
-	if err != nil {
-		t.Fatal(err)
+	var held []byte
+	if exists("held") {
+		wait("end of the last heartbeat", func() bool { return exists("forwarded") || exists("abandoned") })
+		held, err = os.ReadFile(filepath.Join(dir, "held"))
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	outcome := "kept"
-	if mode == "inflight" {
+	if mode == "inflight" || mode == "timeout" || race && string(held) != string(savedData) {
 		outcome = "dropped"
 	}
-	if dropped := outcome == "dropped"; exists("abandoned") != dropped || (string(held) != string(savedData)) != dropped {
+	if mode == "stop" && !race && report != "failed" {
+		t.Fatalf("%s did not report the attempt that it ended", impl)
+	}
+	if dropped := outcome == "dropped"; !race && (exists("abandoned") != dropped || (string(held) != string(savedData)) != dropped) {
 		t.Fatalf("%s %s checkpoint not %s: last %s, saved %s, abandoned=%t", impl, mode, outcome, held, savedData, exists("abandoned"))
 	}
 	if saved.CurrentPage < 1 || len(saved.PageToken) == 0 || saved.SuccessCount != 2*saved.CurrentPage || saved.ErrorCount != 0 || saved.TotalEstimate != count {
@@ -265,5 +294,5 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 			t.Fatalf("%s has %d cancellation requests", target.GetID(), requests)
 		}
 	}
-	t.Logf("batch failed attempt %s %s->%s checkpoint=%s attempt=2 saved=%d total=%d errors=0", mode, impl, replacement, outcome, saved.SuccessCount, count)
+	t.Logf("batch failed attempt %s %s->%s checkpoint=%s report=%s attempt=2 saved=%d total=%d errors=0", mode, impl, replacement, outcome, report, saved.SuccessCount, count)
 }
