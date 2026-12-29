@@ -1,7 +1,5 @@
 name: Pinned Temporal automatic Nexus callback retry through Frontend TLS
 on:
-  push:
-    branches: [wip/dec30-acb703-nexus-automatic]
   workflow_dispatch:
 permissions:
   contents: read
