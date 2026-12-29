@@ -21,7 +21,7 @@ source = source.replace(anchor, r'''if err := t.visibilityMgr.RecordWorkflowExec
     if err := os.WriteFile(dir+"/"+name, []byte("committed"), 0600); err != nil {
         return err
     }
-    if os.Getenv("EVAL_VISIBILITY_SOURCE") == "go" {
+    if _, err := os.Stat(dir+"/successor"); os.IsNotExist(err) && os.Getenv("EVAL_VISIBILITY_SOURCE") == "go" {
         select {}
     }
     return nil''')

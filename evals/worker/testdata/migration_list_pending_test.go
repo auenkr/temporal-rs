@@ -19,6 +19,9 @@ import (
 	ws "go.temporal.io/api/workflowservice/v1"
 	server "go.temporal.io/server/api/enums/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/service/history/queues"
+	historytasks "go.temporal.io/server/service/history/tasks"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -27,10 +30,14 @@ func checkPendingVisibility(t *testing.T, ctx context.Context, c *cluster.Cluste
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	require.True(t, strings.HasPrefix(ns, "evals-migration-"))
 	require.Contains(t, []string{cluster.Go, cluster.Rust}, frontend)
+	checkpoint := os.Getenv("LIST_CHECKPOINT_TARGET")
 	connect := func(db string) *pgx.Conn {
 		cfg, err := pgx.ParseConfig("host=127.0.0.1 port=5432 user=temporal sslmode=disable")
 		require.NoError(t, err)
 		cfg.Database, cfg.Password = db, os.Getenv("SQL_PASSWORD")
+		if checkpoint != "" {
+			cfg.RuntimeParams["default_transaction_read_only"] = "on"
+		}
 		conn, err := pgx.ConnectConfig(ctx, cfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { conn.Close(context.Background()) })
@@ -52,6 +59,11 @@ func checkPendingVisibility(t *testing.T, ctx context.Context, c *cluster.Cluste
 	require.NoError(t, err)
 	terminal := os.Getenv("LIST_PENDING_TERMINAL") == "1"
 	preack := os.Getenv("LIST_VISIBILITY_PREACK") == "1"
+	if checkpoint != "" {
+		require.True(t, terminal && preack)
+		require.Contains(t, []string{cluster.Go, cluster.Rust}, checkpoint)
+		target = checkpoint
+	}
 	seeds := map[string]string{}
 	initial := map[string]int64{}
 	stamps := map[string][2]time.Time{}
@@ -94,7 +106,8 @@ func checkPendingVisibility(t *testing.T, ctx context.Context, c *cluster.Cluste
 
 	// A rejected statement cannot publish. Sequences survive rollback, so
 	// the first counter proves the source really reached the write boundary.
-	_, err = vis.Exec(ctx, `CREATE SEQUENCE eval_blocked;
+	if checkpoint == "" {
+		_, err = vis.Exec(ctx, `CREATE SEQUENCE eval_blocked;
 CREATE SEQUENCE eval_writes;
 CREATE FUNCTION eval_visibility_gate() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -110,11 +123,12 @@ CREATE TRIGGER eval_gate BEFORE INSERT OR UPDATE ON executions_visibility
 FOR EACH ROW EXECUTE FUNCTION eval_visibility_gate();
 CREATE TRIGGER eval_write AFTER INSERT OR UPDATE ON executions_visibility
 FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
-	require.NoError(t, err)
-	if preack {
-		// Only count row mutations. The source executor holds after a successful commit.
-		_, err = vis.Exec(ctx, "DROP TRIGGER eval_gate ON executions_visibility")
 		require.NoError(t, err)
+		if preack {
+			// Only count row mutations. The source executor holds after a successful commit.
+			_, err = vis.Exec(ctx, "DROP TRIGGER eval_gate ON executions_visibility")
+			require.NoError(t, err)
+		}
 	}
 	if terminal {
 		for id, run := range seeds {
@@ -158,6 +172,7 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 		require.True(check, blocked)
 	}, 45*time.Second, 250*time.Millisecond)
 
+	tracked := map[string]visibilityCheckpointTask{}
 	pending := func() map[string]int64 {
 		t.Helper()
 		var count int
@@ -174,14 +189,15 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 				require.Equal(t, initial[run], version(id, run))
 			}
 		}
-		rows, err := store.Query(ctx, "SELECT task_id, data FROM visibility_tasks")
+		rows, err := store.Query(ctx, "SELECT shard_id, task_id, data FROM visibility_tasks")
 		require.NoError(t, err)
 		defer rows.Close()
 		found := map[string]int64{}
 		for rows.Next() {
+			var shard int32
 			var key int64
 			var data []byte
-			require.NoError(t, rows.Scan(&key, &data))
+			require.NoError(t, rows.Scan(&shard, &key, &data))
 			var task persistence.VisibilityTaskInfo
 			require.NoError(t, proto.Unmarshal(data, &task))
 			if task.NamespaceId != nsID {
@@ -209,6 +225,12 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 			}
 			require.NotContains(t, found, task.RunId)
 			found[task.RunId] = key
+			if previous, ok := tracked[task.RunId]; ok {
+				require.Equal(t, previous.shard, shard)
+				require.True(t, proto.Equal(previous.task, &task))
+			} else {
+				tracked[task.RunId] = visibilityCheckpointTask{shard, &task}
+			}
 		}
 		require.NoError(t, rows.Err())
 		require.Len(t, found, expectedWrites)
@@ -231,6 +253,10 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 	snapshot := func() string {
 		t.Helper()
 		var records string
+		if checkpoint != "" {
+			require.NoError(t, vis.QueryRow(ctx, "SELECT jsonb_agg(jsonb_build_array(v, v.xmin::text, v.ctid::text) ORDER BY run_id)::text FROM executions_visibility v").Scan(&records))
+			return records
+		}
 		require.NoError(t, vis.QueryRow(ctx, "SELECT jsonb_agg(v ORDER BY run_id)::text FROM executions_visibility v").Scan(&records))
 		var writes int64
 		require.NoError(t, vis.QueryRow(ctx, "SELECT last_value FROM eval_writes").Scan(&writes))
@@ -256,6 +282,15 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 	}
 	require.NoError(t, c.CrashService("history"))
 	require.Equal(t, tasks, pending())
+	if checkpoint != "" {
+		for _, task := range tracked {
+			acked, present, high := task.observe(t, ctx, store)
+			require.False(t, acked)
+			require.True(t, present)
+			t.Logf("before takeover shard=%d task=%d high=%d acked=false present=true", task.shard, task.task.TaskId, high)
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("EVAL_VISIBILITY_ACK_DIR"), "successor"), nil, 0600))
+	}
 	if preack {
 		require.Equal(t, committed, snapshot())
 	} else {
@@ -298,6 +333,9 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 			require.Equal(t, expected, version(a.ActivityId, a.RunId))
 		}
 		require.Equal(t, seeds, seen)
+		if checkpoint != "" {
+			return
+		}
 		var writes int64
 		require.NoError(t, vis.QueryRow(ctx, "SELECT last_value FROM eval_writes").Scan(&writes))
 		require.Equal(t, int64(expectedWrites), writes)
@@ -307,7 +345,79 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 	check()
 	if preack {
 		require.Equal(t, committed, snapshot())
+		if checkpoint != "" {
+			// The default shard update minimum is five minutes. Keep the
+			// original RPC deadlines and observe natural persistence separately.
+			observe, cancel := context.WithTimeout(t.Context(), 7*time.Minute)
+			defer cancel()
+			waitVisibilityCheckpoint(t, observe, store, tracked)
+			require.Equal(t, after["history"], c.PIDs()["history"])
+			var final string
+			require.NoError(t, vis.QueryRow(observe, "SELECT jsonb_agg(jsonb_build_array(v, v.xmin::text, v.ctid::text) ORDER BY run_id)::text FROM executions_visibility v").Scan(&final))
+			require.Equal(t, committed, final)
+			t.Logf("verified checkpoint frontend=%s from=%s to=%s acked=2 removed=2", frontend, source, target)
+			return
+		}
 		t.Logf("verified preack replay frontend=%s from=%s to=%s replayed=2 writes=2", frontend, source, target)
 	}
 	t.Logf("verified pending visibility frontend=%s from=%s to=%s writes=%d terminal=%t", frontend, source, target, expectedWrites, terminal)
+}
+
+type visibilityCheckpointTask struct {
+	shard int32
+	task  *persistence.VisibilityTaskInfo
+}
+
+// Read both facts in one PostgreSQL statement. Queue cleanup and persistence
+// of a shard's reader scopes need not occur at the same time.
+func (v visibilityCheckpointTask) observe(t *testing.T, ctx context.Context, db *pgx.Conn) (bool, bool, int64) {
+	t.Helper()
+	var blob []byte
+	var present bool
+	err := db.QueryRow(ctx, `SELECT s.data, EXISTS (
+  SELECT 1 FROM visibility_tasks q WHERE q.shard_id=s.shard_id AND q.task_id=$2
+) FROM shards s WHERE s.shard_id=$1`, v.shard, v.task.TaskId).Scan(&blob, &present)
+	require.NoError(t, err)
+	var shard persistence.ShardInfo
+	require.NoError(t, proto.Unmarshal(blob, &shard))
+	queue := shard.GetQueueStates()[int32(historytasks.CategoryVisibility.ID())]
+	if queue.GetExclusiveReaderHighWatermark() == nil {
+		return false, present, 0
+	}
+	task := &historytasks.ChasmTask{
+		WorkflowKey: definition.NewWorkflowKey(v.task.NamespaceId, v.task.WorkflowId, v.task.RunId),
+		TaskID:      v.task.TaskId,
+		Category:    historytasks.CategoryVisibility,
+		Info:        v.task.GetChasmTaskInfo(),
+	}
+	return queues.IsTaskAcked(task, queue), present, queue.GetExclusiveReaderHighWatermark().GetTaskId()
+}
+
+func waitVisibilityCheckpoint(t *testing.T, ctx context.Context, db *pgx.Conn, tracked map[string]visibilityCheckpointTask) {
+	t.Helper()
+	require.Len(t, tracked, 2)
+	start := time.Now()
+	last := map[string]string{}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		complete := true
+		for run, task := range tracked {
+			acked, present, high := task.observe(t, ctx, db)
+			state := fmt.Sprintf("shard=%d task=%d high=%d acked=%t present=%t", task.shard, task.task.TaskId, high, acked, present)
+			if state != last[run] {
+				t.Logf("checkpoint elapsed=%s run=%s %s", time.Since(start).Round(time.Second), run, state)
+				last[run] = state
+			}
+			complete = complete && acked && !present
+		}
+		if complete {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("checkpoint observation ended: %v, last states %v", ctx.Err(), last)
+		case <-ticker.C:
+		}
+	}
 }

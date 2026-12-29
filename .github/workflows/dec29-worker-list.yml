@@ -1,7 +1,7 @@
-name: Terminal visibility crash after commit before acknowledgement
+name: Visibility queue checkpoint after terminal replay
 on:
   push:
-    branches: [wip/dec29-8fbc44-visibility-preack]
+    branches: [wip/dec29-8fbc44-visibility-checkpoint]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -10,7 +10,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: [go, rust]
+        include:
+          - {history: go, target: go, frontends: go}
+          - {history: go, target: rust, frontends: 'go rust'}
+          - {history: rust, target: go, frontends: 'go rust'}
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     services:
@@ -26,6 +29,8 @@ jobs:
       LIST_HISTORY: ${{ matrix.history }}
       LIST_PENDING_TERMINAL: '1'
       LIST_VISIBILITY_PREACK: '1'
+      LIST_CHECKPOINT_TARGET: ${{ matrix.target }}
+      LIST_FRONTENDS: ${{ matrix.frontends }}
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -67,6 +72,7 @@ jobs:
           go build -overlay "$RUNNER_TEMP/visibility.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Build Rust History and Frontend
+        if: matrix.history == 'rust' || matrix.target == 'rust'
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
@@ -76,15 +82,13 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          target=rust
-          if [[ "$LIST_HISTORY" == rust ]]; then target=go; fi
-          for frontend in go rust; do
+          for frontend in $LIST_FRONTENDS; do
             export LIST_FRONTEND="$frontend" DBNAME="temporal_list_$frontend" VISIBILITY_DBNAME="temporal_visibility_list_$frontend"
             export RESULTS="$GITHUB_WORKSPACE/results/$frontend"
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
-            if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
-               ! grep -Fq "verified preack replay frontend=$frontend from=$LIST_HISTORY to=$target replayed=2 writes=2" "$RESULTS/test.log"; then
+            if ! ../bin/list.test -test.v -test.timeout=12m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
+               ! grep -Fq "verified checkpoint frontend=$frontend from=$LIST_HISTORY to=$LIST_CHECKPOINT_TARGET acked=2 removed=2" "$RESULTS/test.log"; then
               failed=1
               PGPASSWORD="$SQL_PASSWORD" PGOPTIONS='-c default_transaction_read_only=on' \
                 psql -X -h "$SQL_HOST" -U "$SQL_USER" -d "$VISIBILITY_DBNAME" -v ON_ERROR_STOP=1 \
@@ -95,5 +99,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: standalone-visibility-${{ matrix.history }}
+          name: visibility-checkpoint-${{ matrix.history }}-${{ matrix.target }}
           path: results
