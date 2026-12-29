@@ -55,6 +55,10 @@ runs `visibilityQueries` over rows whose times had nanoseconds.
   failed for 201 of 540 cursors. Rust, still binding like `lib/pq`, moved with 501 and 999 extra
   nanoseconds where Go did not (30 each), did not move with -1, -499 and -500 where Go did (17 each), and
   failed for `+16:00`, `+23:60` and `-24:00` where Go did not (30 each). Nothing else differed.
+- Actions 52596876656 at 441a05575, with the fix: the Persistence suites on all three databases and Worker
+  compatibility passed. Both plugins matched Go for all 540 cursors, `postgres12_pgx` also for 160 queries,
+  and the pages Go selected with `postgres12` were counted the same as before the fix.
+- Actions 52596876646 at 441a05575: checks and all eval combinations passed.
 
 ## Limits
 
