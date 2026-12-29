@@ -7,8 +7,9 @@ the same commit and inputs before dispatching.
 
 ## Before you run
 
-* This guide covers the 13 manual workflows at `0cda125b3`. The combined
-  revision `bffe90552` has 12 and lacks split append, reverse append and
+* This guide covers the 14 manual workflows at `7c41fcb58`. The previous
+  suite at `0cda125b3` lacks cold replay. The combined revision
+  `bffe90552` has 12 and lacks cold replay, split append, reverse append and
   the six-page batch option. Check the selected ref before comparing runs.
 * **Availability on 2026-12-29** — these files were absent from the
   default branch `main`. GitHub requires a workflow on the default branch
@@ -53,6 +54,7 @@ uses its default artifact name plus `.yml` as the filename.
 | Temporal SDK open cursor after History SIGKILL | Abrupt History loss after settled appends behind Rust Frontend | `temporal-sdk-history-crash-cursor` |
 | Temporal SDK in-flight append recovery | Interrupt Go before insert and Rust after commit | `temporal-sdk-append-boundary` |
 | Temporal SDK history node before mutable state | Interrupt each History owner between node commit and signal-ID persistence | `temporal-sdk-append-split` |
+| Temporal SDK cold split replay | Repeat the split interruption, then read the same databases with fresh all-Go and all-Rust clusters | `temporal-sdk-split-cold` |
 
 ## Optional inputs
 
@@ -87,7 +89,10 @@ implies `visibility_query`. Only the most specific artifact is uploaded.
 2. Match `revision`, `go-revision` and `binaries.sha256` to the run. Check
    `summary.txt`, each arm's `before.json` and `after.json`, histories and
    visibility. Read `<arm>/sql-check.txt` for static and application loss,
-   or `sql-<arm>.txt` for the other workflows. For held reads inspect
+   or `sql-<arm>.txt` for the other workflows. For cold replay, compare
+   `sql-before-cold.txt` against both `sql-cold-gggg.txt` and
+   `sql-cold-rrrr.txt`. The separate control uses `sql-gggg.txt`.
+   PostgreSQL stays running. For held reads inspect
    `live/`. A passed rejection control means the checker rejected altered
    evidence. Artifact replay cannot repeat the original database reads.
 3. Record public outcomes, SQL results and strict gate failures separately.
