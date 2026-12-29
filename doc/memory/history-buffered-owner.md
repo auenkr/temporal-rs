@@ -605,3 +605,42 @@ running. Abrupt power loss, live resizing and other CHASM archetypes
 remain untested here. No runtime or guard changes. The branch-only push
 trigger was removed after the run. Documentation and manual dispatch
 restoration were not rerun.
+
+## Reusing a mapped activity mutation base after Verify
+
+The extra snapshot in 52616441079 came from sender conversion. Pinned Go
+6f1263af4e13f70502187053004d4680d582e043 reads progress by run and target
+cluster in service/history/replication/raw_task_converter.go. The Verify
+path returns early. A later Sync can use LastSyncedTransition from
+progress_cache.go even though no Sync frame preceded it on the new stream.
+Rust retained enough host progress to emit Verify but only searched
+the current stream for mutation bases.
+
+For tracked eventless mapped standalone activities, Rust now falls back
+to the last sent transition for the same reader and workflow key when
+the stream has no earlier base. Sent progress is never an ACK. The
+existing first-sync, force, increasing-count, transition history,
+breakpoint and tombstone checks still gate mutation generation. A
+cold sender without progress sends a snapshot. Generic CHASM remains
+guarded. No persistence or cursor logic changed.
+
+[52618742123](https://github.com/auenkr/temporal-rs/actions/runs/52618742123)
+passed at 967b4f80a. In each arm the relay measured proto.Size of
+ReplicationTask 1048583 at transition 3 twice, before delivery as a
+delta from 2 and after cold sender restart as a snapshot. Go measured
+1167 and 1324 bytes. Rust measured 603 and 1147 bytes, a reduction of
+544 bytes (47%) for this task. These are uncompressed protobuf sizes
+from the same run within each arm. They do not measure throughput,
+CPU, compressed traffic or the size of the historical baseline frame.
+Both arms recovered and cleaned up with cursor 2097154.
+
+[52621109029](https://github.com/auenkr/temporal-rs/actions/runs/52621109029)
+passed at c5e06c665. Manual selector `mapped-delta` delivers the same
+post-repair transition instead of withholding it for `mapped-cold`.
+Go → Rust (1175 bytes) and Rust → Go (600 bytes) applied the delta
+from 2 while ACK 1048584 was held. SQL and local Describe agreed on
+the heartbeat payload, timestamp and count across all three clusters.
+Both reached cursor 1048586 after the follow-up and observed natural
+cleanup. No state or ACK divergence was observed. Both runs had empty
+format patches. Manual trigger restoration and documentation were
+not rerun.

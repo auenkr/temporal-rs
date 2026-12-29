@@ -23,10 +23,11 @@ import (
 )
 
 // Transitions 1 and 4 are controls. Lose 2 before delivery on a warm
-// sender, then stop History while 3 is withheld before SendMsg.
+// sender, then either deliver 3 or stop History before SendMsg.
 type mappedColdProbe struct {
 	source, receiver *restoreCluster
 	offline          chan struct{}
+	deltaBytes       atomic.Int64
 	tasks            [5]atomic.Int64
 	streams          [5]atomic.Int32
 	held             [5]atomic.Int64
@@ -48,7 +49,7 @@ func (p *mappedColdProbe) fail(reason string) error {
 func (p *mappedColdProbe) hold(ack int64) bool {
 	for step := int64(3); step >= 2; step-- {
 		if task := p.tasks[step].Load(); task > 0 && ack > task && p.released.Load() < step {
-			if (step == 2 && !p.repaired.Load()) || (step == 3 && !p.replayed.Load()) {
+			if (step == 2 && !p.repaired.Load()) || (step == 3 && !p.replayed.Load() && !(deliverMappedDelta() && p.deltaBytes.Load() > 0)) {
 				p.unsafe.Store(true)
 			}
 			p.held[step].Store(ack)
@@ -88,6 +89,13 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 		case 2:
 			return fmt.Errorf("fixture disconnected before intermediate heartbeat delivery")
 		case 3:
+			if base.GetNamespaceFailoverVersion() != 1 || base.GetTransitionCount() != 2 || artifact.GetSyncWorkflowStateMutationAttributes().GetStateMutation().GetUpdatedChasmNodes()["LastHeartbeat"].GetMetadata().GetLastUpdateVersionedTransition().GetTransitionCount() != 3 {
+				return p.fail("expected post-repair heartbeat mutation from transition 2")
+			}
+			p.deltaBytes.Store(int64(proto.Size(task)))
+			if deliverMappedDelta() {
+				return nil
+			}
 			select {
 			case <-p.offline:
 			case <-ctx.Done():
@@ -109,6 +117,7 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 		if !p.restarted.Load() || full.GetExecutionState().GetRunId() != first.RunId || full.GetChasmNodes()["LastHeartbeat"] == nil {
 			return p.fail("cold replay missing complete activity snapshot")
 		}
+		fmt.Printf("cold serialized task=%d deltaBytes=%d snapshotBytes=%d\n", task.SourceTaskId, p.deltaBytes.Load(), proto.Size(task))
 		p.replayed.Store(true)
 	default:
 		return p.fail("unexpected control task replay")
@@ -209,6 +218,10 @@ func (p *mappedColdProbe) restart(ctx context.Context, a *restoreCluster, db *wo
 	})
 }
 
+func deliverMappedDelta() bool {
+	return os.Getenv("MAPPED_DELTA") == "true"
+}
+
 func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name, ns string) error {
 	ctx = metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	r := smokeStartRequest(name)
@@ -234,7 +247,7 @@ func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name
 				return err
 			}
 		}
-		if step == 3 {
+		if step == 3 && !deliverMappedDelta() {
 			if err := p.restart(ctx, a, db, uuid.MustParse(run.RunId)); err != nil {
 				return err
 			}
@@ -249,6 +262,9 @@ func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name
 				return checkMappedBeat(ctx, name, ns, run, step-1, details, a, b, c)
 			}); err != nil {
 				return err
+			}
+			if step == 3 && deliverMappedDelta() {
+				fmt.Printf("post-repair delta applied before ACK task=%d bytes=%d held=%d\n", p.tasks[3].Load(), p.deltaBytes.Load(), p.held[3].Load())
 			}
 			p.released.Store(step)
 		}
