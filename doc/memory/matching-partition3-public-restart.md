@@ -70,4 +70,37 @@ SIGKILL for its exact PID before reading the original task rows and
 watermarks with no Matching child. Start the replacement only after that
 read. Verify its PID and executable, the unchanged peers, the second
 public poll, completion on the original token, attempt audit and SQL cleanup.
-This covers a process death with PostgreSQL still available. Actions pending.
+This covers a process death with PostgreSQL still available.
+
+[Actions 52448809247](https://github.com/auenkr/temporal-rs/actions/runs/52448809247)
+passed all eight cases at 172f11f21a087e027fa30e528648897dd0b8cbbb.
+The test parent observed SIGKILL on these Matching PIDs before the
+outage SQL read and replacement launch.
+
+| Matching owners | Job | Forwarded first PID | Local first PID |
+| --- | --- | ---: | ---: |
+| Go → Go | 162249573934 | 24427 | 25453 |
+| Go → Rust | 162249573934 | 26420 | 27408 |
+| Rust → Go | 162249573544 | 24712 | 25675 |
+| Rust → Rust | 162249573544 | 26652 | 27608 |
+
+All eight cases showed persisted queue and subqueue 0 watermarks of 0
+at lease 1 while Matching was dead and immediately after replacement.
+The final SQL snapshot still showed 0 for both at lease 2. In the
+forwarded cases, graceful shutdown had persisted 1 at the same boundary.
+The crash therefore separates task deletion from acknowledgement metadata
+persistence. It occurred before the first durable watermark advance.
+
+* Forwarded pickup acknowledged ID 1 at reader watermark 1 and deleted
+  one row below 2. The identical ID 2 remained through the outage. The
+  receiver acknowledged 2 at 100000 and deleted one row below 100001.
+* Local pickup acknowledged ID 2 at watermark 0 and deleted nothing.
+  Both original rows remained through the outage. The receiver acknowledged
+  1 then 2 at 1 then 100000. Each deletion removed one row.
+
+Every second public poll returned no token, the original token completed
+with the expected result, and the audit counted one start and one completion.
+Completion and final SQL reads showed zero physical tasks. No Go/Rust
+divergence was observed. This does not test a crash after a persisted
+watermark of 1 or loss of PostgreSQL. Keep the crash delta separate from
+the graceful evidence on aff761d1d.
