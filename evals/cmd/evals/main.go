@@ -127,6 +127,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		folder := impl["history"]
 		if os.Getenv("CHILD_MATCHING_PAIR") == "true" {
 			folder += "-matching-" + impl["matching"]
+			if os.Getenv("CHILD_PROBE_SAME") == "true" {
+				folder += "-same"
+			}
 		}
 		if err := os.Setenv("HISTORY_PEERS", filepath.Join(os.Getenv("RESULTS"), "history-peers", folder)); err != nil {
 			return err

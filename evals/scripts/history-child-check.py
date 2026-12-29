@@ -35,6 +35,22 @@ def check_cleanup(folder, child):
         else:
             assert deleted is None, row
     print('child cleanup observations', folder.name, first['partition'], 'ack_ms', acked, 'absent_ms', deleted)
+    if '--ack-control' in sys.argv:
+        logs = folder.parent.parent / (dict(zip(
+            ('go-matching-go', 'go-matching-rust', 'go-matching-go-same', 'go-matching-rust-same'),
+            ('baseline', 'rust_matching', 'go_same', 'rust_same')))[folder.name] + '-logs')
+        history = (logs / '02-history-go.log').read_text().splitlines()
+        matching = next(logs.glob('05-matching-*.log')).read_text().splitlines()
+        name = child['workflow']
+        physical = f'/_sys/{name}/1'
+        probe = physical if folder.name.endswith('-same') else f'/_sys/{name}/2'
+        assert first['partition'] == physical
+        assert f"child-route {name} {child['run']} {physical}" in history
+        fresh = [line.split() for line in history if line.startswith(f'child-route probe-{name} ')]
+        assert len(fresh) == 1 and fresh[0][3] == probe, fresh
+        explicit = [line.split() for line in matching if line.startswith(f"child-ack {child['run']} ")]
+        print('explicit task acknowledgement', explicit, 'fresh placement', fresh)
+        assert len(explicit) == 1 and explicit[0][2:5] == [physical, str(first['task']), '1'], explicit
     assert acked is not None and deleted is not None and max(acked, deleted) <= rows[-2]['elapsed_ms'], rows[-1]
 
 
@@ -109,6 +125,17 @@ if __name__ == '__main__':
     root = Path(sys.argv[1]) / 'history-peers'
     if '--matching-pair' in sys.argv:
         assert '--before-pickup' in sys.argv
+        if '--ack-control' in sys.argv:
+            failures = []
+            for suffix in ('', '-same'):
+                for matching in ('go', 'rust'):
+                    folder = root / f'go-matching-{matching}{suffix}'
+                    try:
+                        check(folder, 'go', matching)
+                    except AssertionError as err:
+                        failures.append((folder.name, str(err)))
+            assert not failures, failures
+            sys.exit(0)
         pairs = [('go', 'go'), ('go', 'rust'), ('rust', 'rust')]
         if os.getenv('CHILD_MATCHING_SWAP') == 'true':
             pairs.append(('rust', 'go'))

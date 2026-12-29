@@ -35,6 +35,9 @@ func unpolledChildParent(ctx workflow.Context, id string, hold bool) (string, er
 
 func ChildBeforePickup(ctx context.Context, e *Env, replace func(context.Context, func(string) error) error) error {
 	id := "unpolled-" + uuid.NewString()
+	if os.Getenv("CHILD_PROBE_SAME") == "true" {
+		id = "unpolled-same-" + uuid.NewString()
+	}
 	crash := os.Getenv("CHILD_MATCHING_CRASH") == "true"
 	parent, err := e.start(ctx, unpolledChildParent, id, crash)
 	if err != nil {

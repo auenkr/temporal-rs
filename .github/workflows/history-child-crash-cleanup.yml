@@ -16,4 +16,5 @@ jobs:
       child_matching_swap: true
       child_matching_crash: true
       child_crash_cleanup: true
+      child_ack_control: true
       iterations: '1'

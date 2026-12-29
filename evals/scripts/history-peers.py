@@ -95,6 +95,9 @@ func writePeerSidecar(dir, name string, record any) {
             'status.Convert(err)', 'serviceerror.ToStatus(err)')
     dest.write_text(text + trace)
     replacements = {str(src): str(dest)}
+    if active == 'history_peer_sidecars' and os.getenv('CHILD_ACK_CONTROL') == 'true':
+        from child_ack_overlay import install
+        install(root, tmp, replacements)
     if active == "history_eager_peers":
         handler = root / "go/service/matching/handler.go"
         source = handler.read_text()
