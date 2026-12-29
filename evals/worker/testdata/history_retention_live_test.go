@@ -292,8 +292,10 @@ func TestHistoryRetentionLive(t *testing.T) {
 			cmd := exec.CommandContext(ctx, os.Getenv("RETENTION_TEST"), "--ignored", "--exact", "live_retention", "--nocapture")
 			base := os.Environ()
 			if server {
-				config, err := filepath.Abs("config/history-retention-server.yaml")
-				must(err)
+				config := filepath.Join(filepath.Dir(os.Getenv("DYNAMIC_CONFIG")), "history-retention-server.yaml")
+				if !filepath.IsAbs(config) {
+					t.Fatal("expected absolute scanner config path")
+				}
 				base = append(serverEnv, "DYNAMIC_CONFIG_FILE_PATH="+config, "GITHUB_ACTIONS=true",
 					"WORKER_GRPC_PORT=7249", "WORKER_MEMBERSHIP_PORT=6949", "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1",
 					"TEMPORAL_WORKER_HISTORY_SCANNER_EVAL=1", "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+env.Namespace)

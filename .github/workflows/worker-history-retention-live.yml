@@ -2,7 +2,7 @@ name: History retention against disposable Admin
 on:
   push:
     branches: [wip/dec30-retention-server]
-    paths: [.github/workflows/worker-history-retention-live.yml]
+    paths: [evals/worker/testdata/history_retention_live_test.go]
   workflow_dispatch:
     inputs:
       server:
