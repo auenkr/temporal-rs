@@ -120,6 +120,8 @@ impl WorkflowApi {
             TaskKind::Chasm(c)
                 if c.info.archetype_id == temporal_chasm::scheduler::archetype()
                     || c.info.archetype_id
+                        == crate::workflow::mutable_state::standalone::archetype()
+                    || c.info.archetype_id
                         == temporal_chasm::type_id::generate_type_id(
                             "nexusoperation.operation",
                         ) =>
@@ -157,7 +159,14 @@ impl WorkflowApi {
             return lease.release();
         }
         let mut base = visibility_base(state, task, shard.shard_id());
-        if let Some(c) = chasm {
+        let activity = chasm.is_some_and(|c| {
+            c.info.archetype_id == crate::workflow::mutable_state::standalone::archetype()
+        });
+        if let Some(c) = chasm.filter(|_| activity) {
+            if !state.activity_visibility(&c.info, &mut base)? {
+                return lease.release();
+            }
+        } else if let Some(c) = chasm {
             let Some((attrs, memo)) = state.chasm_visibility(c, &shard.services().metrics)? else {
                 return lease.release();
             };
@@ -178,7 +187,7 @@ impl WorkflowApi {
                 loader.close_time(state).await?
             };
             let info = state.execution_info();
-            let duration = if info.execution_time.is_some() {
+            let duration = if activity || info.execution_time.is_some() {
                 sub(close_time, base.execution_time)
             } else {
                 Duration::ZERO
