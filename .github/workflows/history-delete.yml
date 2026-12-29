@@ -9,6 +9,9 @@ on:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
+      partition_three:
+        type: boolean
+        default: false
       ack_trace:
         type: boolean
         default: false
@@ -141,7 +144,9 @@ jobs:
           test "$EVALS_SCENARIO" = history_standalone_lost_ack
           test '${{ inputs.matching_drain == 'spaced-default' }}' = true
           test -z "$MATCHING_RECEIVER"
-          if [[ "$MATCHING_IMPL" == rust ]]; then
+          if [[ "${{ inputs.partition_three }}" == true ]]; then
+            bash evals/scripts/partition-three-routing.sh
+          elif [[ "$MATCHING_IMPL" == rust ]]; then
             bash rust/fixtures/trace-fifo.sh
           else
             bash evals/scripts/trace-fifo-go.sh
@@ -192,7 +197,7 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          if [[ "$MATCHING_IMPL" == go && ( "$EVALS_SCENARIO" == history_standalone_unsent_swap || "$EVALS_SCENARIO" == history_standalone_lost_ack || "$EVALS_SCENARIO" == history_standalone_lost_ack_partitions || "$EVALS_SCENARIO" == history_standalone_lost_ack_cancel ) ]]; then
+          if [[ "${{ inputs.partition_three }}" == true || "$MATCHING_IMPL" == go && ( "$EVALS_SCENARIO" == history_standalone_unsent_swap || "$EVALS_SCENARIO" == history_standalone_lost_ack || "$EVALS_SCENARIO" == history_standalone_lost_ack_partitions || "$EVALS_SCENARIO" == history_standalone_lost_ack_cancel ) ]]; then
             go build -overlay "$RUNNER_TEMP/unsent.json" -o "$GO_SERVER" ./cmd/server
           elif [[ "$EVALS_SCENARIO" == history_heartbeat_dispatch ]]; then
             go build -overlay "$RUNNER_TEMP/whn.json" -o "$GO_SERVER" ./cmd/server
@@ -228,8 +233,12 @@ jobs:
           rustup toolchain install --no-self-update
           if [[ "$MATCHING_IMPL" == rust ]]; then rustfmt --edition 2024 --check fixtures/standalone_lost_ack.rs; fi
           cargo build --locked -p temporal-server
+      - name: Exercise public partition 3 pickup and Matching replacement
+        if: inputs.partition_three
+        working-directory: evals
+        run: bash scripts/partition-three-restart.sh
       - name: Sample natural placements through the first same-partition pair
-        if: inputs.ack_trace
+        if: inputs.ack_trace && !inputs.partition_three
         working-directory: evals
         run: bash scripts/standalone-ack-order.sh
       - name: Go History

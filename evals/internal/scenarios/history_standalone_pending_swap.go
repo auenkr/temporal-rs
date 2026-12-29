@@ -93,6 +93,13 @@ WHEN (NEW.workflow_id LIKE 'pending-swap-%' AND NEW.chasm_path=convert_to('LastA
 
 func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient, from, to, scenario string) error {
 	id := "pending-swap-" + uuid.NewString()
+	route := os.Getenv("PARTITION_THREE_ROUTE")
+	if route != "" {
+		if (route != "local" && route != "forward") || os.Getenv("ACK_TRACE") != "true" || os.Getenv("MATCHING_RECEIVER") == "" || os.Getenv("GITHUB_ACTIONS") != "true" {
+			return fmt.Errorf("invalid partition three case")
+		}
+		id = "pending-swap-p3-" + route + "-" + uuid.NewString()
+	}
 	queue := &taskqueuepb.TaskQueue{Name: id}
 	input := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte(id)}}}
 	request := &wf.StartActivityExecutionRequest{
@@ -185,7 +192,7 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 	mode := os.Getenv("MATCHING_DRAIN")
 	receiver := os.Getenv("MATCHING_RECEIVER")
 	trace := os.Getenv("ACK_TRACE") == "true"
-	if trace && (os.Getenv("GITHUB_ACTIONS") != "true" || mode != "spaced" || receiver != "" || scenario != "history_standalone_lost_ack") {
+	if trace && (os.Getenv("GITHUB_ACTIONS") != "true" || mode != "spaced" || (receiver != "" && route == "") || scenario != "history_standalone_lost_ack") {
 		return fmt.Errorf("invalid FIFO trace fixture")
 	}
 	seen := 0
@@ -215,6 +222,15 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		if trace {
 			prefix := func(key string) string { return key[:strings.LastIndexByte(key, ':')] }
 			fmt.Printf("placement same=%t queue=%s\n", prefix(deliveries[0].Key) == prefix(deliveries[1].Key), id)
+			if route != "" {
+				ids := map[int64]bool{deliveries[0].ID: true, deliveries[1].ID: true}
+				if prefix(deliveries[0].Key) != prefix(deliveries[1].Key) || !strings.Contains(deliveries[0].Key, hex.EncodeToString([]byte("/_sys/"+id+"/3"))) || !ids[1] || !ids[2] {
+					return fmt.Errorf("expected partition 3 IDs 1 and 2")
+				}
+				if err := partitionThreeLevels(ctx, id, "staged"); err != nil {
+					return err
+				}
+			}
 		}
 		if mode == "spaced" {
 			if err := drainInterval(ctx); err != nil {
@@ -256,6 +272,12 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 			}
 		}
 		if receiver != "" {
+			if route != "" {
+				if err := partitionThreeLevels(ctx, id, "started"); err != nil {
+					return err
+				}
+				seen = 0
+			}
 			// Actions checks exact counts independently after both public delivery cases.
 			deliveries = remaining
 			if err := env.Cluster.SwapMatching(ctx, receiver); err != nil {
@@ -270,6 +292,17 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 			deliveries, err = physicalRows(ctx, query, deliveries, "replaced")
 			if err != nil {
 				return err
+			}
+			if route != "" {
+				if err := partitionThreeLevels(ctx, id, "replaced"); err != nil {
+					return err
+				}
+				if err := loadPartitionThree(ctx, id); err != nil {
+					return err
+				}
+				if err := drainInterval(ctx); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -358,6 +391,11 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 			return fmt.Errorf("physical cleanup %d -> %d: %v", n, left, err)
 		}
 		if trace {
+			if route != "" {
+				if err := partitionThreeLevels(ctx, id, "final"); err != nil {
+					return err
+				}
+			}
 			return traceEvents("second")
 		}
 	}

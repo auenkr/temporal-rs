@@ -1,0 +1,21 @@
+name: Public partition 3 restart after lost acknowledgement
+on:
+  push:
+    branches: [wip/dec29-acb703]
+    paths: ['evals/**', 'rust/**', '.github/workflows/history-delete.yml', '.github/workflows/matching-partition3.yml']
+permissions:
+  contents: read
+jobs:
+  matching:
+    strategy:
+      fail-fast: false
+      matrix:
+        origin: [go, rust]
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: history_standalone_lost_ack
+      matching_drain: spaced-default
+      matching_cross_only: true
+      rust_matching_origin: ${{ matrix.origin == 'rust' }}
+      ack_trace: true
+      partition_three: true
