@@ -39,6 +39,10 @@ func run() error {
 	batchCancel := os.Getenv("CANARY_BATCH_CANCEL") == "true"
 	batchQuery := os.Getenv("CANARY_BATCH_QUERY") == "true"
 	capped := os.Getenv("CANARY_BATCH_CAP") == "true"
+	chain := os.Getenv("CANARY_BATCH_CHAIN") == "true"
+	if chain && !capped {
+		return fmt.Errorf("successive continuations require scoped visibility cap")
+	}
 	if capped && !batchQuery {
 		return fmt.Errorf("visibility cap requires a scoped batch query")
 	}
@@ -83,6 +87,9 @@ func run() error {
 		}
 		config = filepath.Join(dir, "visibility-cap.yaml")
 		settings := fmt.Sprintf("frontend.visibilityMaxPageSize:\n  - value: 2\n    constraints:\n      namespace: %s\n", ns)
+		if chain {
+			settings += fmt.Sprintf("worker.batcherConcurrency:\n  - value: 1\n    constraints:\n      namespace: %s\n", ns)
+		}
 		if err := os.WriteFile(config, []byte(settings), 0600); err != nil {
 			return err
 		}
@@ -163,6 +170,9 @@ func run() error {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")
 		if batchQuery {
 			cmd.Env = append(cmd.Env, "CANARY_BATCH_QUERY=true")
+		}
+		if chain {
+			cmd.Env = append(cmd.Env, "CANARY_BATCH_CHAIN=true")
 		}
 	}
 	if os.Getenv("CANARY_APP_LOSS") == "true" {

@@ -31,6 +31,13 @@ func checkBatch(dir string) error {
 		return err
 	}
 	names := []string{"target-1", "target-2", "target-3", "control", "cancel-job"}
+	canceled := 3
+	if os.Getenv("CANARY_BATCH_CHAIN") == "true" {
+		for i := 4; i <= 11; i++ {
+			names = append(names, fmt.Sprintf("target-%d", i))
+		}
+		canceled = 11
+	}
 	prefix := ""
 	if os.Getenv("CANARY_BATCH_QUERY") == "true" {
 		names = append(names, "targetX-1")
@@ -73,6 +80,6 @@ func checkBatch(dir string) error {
 	if err := validateClosed(l, s, n, queue, true); err != nil {
 		return err
 	}
-	fmt.Printf("%s SQL verified executions=%d current=%d histories=%d visibility=%d canceled=3 completed=%d\n", arm, n, n, n, n, n-3)
+	fmt.Printf("%s SQL verified executions=%d current=%d histories=%d visibility=%d canceled=%d completed=%d\n", arm, n, n, n, n, canceled, n-canceled)
 	return nil
 }

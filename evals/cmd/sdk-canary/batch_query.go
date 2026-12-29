@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"time"
 
 	enum "go.temporal.io/api/enums/v1"
 	api "go.temporal.io/api/workflowservice/v1"
@@ -12,15 +13,15 @@ import (
 
 // A cancellation is submitted only after both independent listings agree
 // with the IDs returned by ExecuteWorkflow. Never accept a count alone.
-func preflightBatch(ctx context.Context, c client.Client, ns, dir, query string, runs []client.WorkflowRun) error {
-	if len(runs) != 5 || query == "" {
+func preflightBatch(ctx context.Context, c client.Client, ns, dir, query string, runs []client.WorkflowRun, count int) error {
+	if (count != 3 && count != 11) || len(runs) != count+2 || query == "" {
 		return fmt.Errorf("missing scoped batch plan")
 	}
 	proof := map[string]any{"namespace": ns, "query": query}
 	for _, scan := range []struct {
 		key, filter string
 		count       int
-	}{{"all", "", 5}, {"selected", query, 3}} {
+	}{{"all", "", count + 2}, {"selected", query, count}} {
 		expected := map[string]string{}
 		for _, r := range runs[:scan.count] {
 			expected[r.GetID()] = r.GetRunID()
@@ -72,4 +73,26 @@ func preflightBatch(ctx context.Context, c client.Client, ns, dir, query string,
 		}
 	}
 	return write(dir, "preflight.json", proof)
+}
+
+// Record when the public response was received. The Frontend and this
+// client share the same Actions host clock. Never block a Worker page.
+func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string, count int) error {
+	filter := "(" + query + ") AND ExecutionStatus = 'Canceled'"
+	var samples [][2]int64
+	err := poll(ctx, func() error {
+		resp, err := c.CountWorkflow(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns, Query: filter})
+		if err != nil {
+			return err
+		}
+		samples = append(samples, [2]int64{time.Now().UnixNano(), resp.Count})
+		if resp.Count != int64(count) {
+			return fmt.Errorf("visible cancellations %d, want %d", resp.Count, count)
+		}
+		return nil
+	})
+	if saveErr := write(dir, "canceled-counts.json", map[string]any{"filter": filter, "samples": samples}); saveErr != nil {
+		return saveErr
+	}
+	return err
 }
