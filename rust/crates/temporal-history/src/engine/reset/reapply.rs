@@ -11,6 +11,38 @@ use temporal_proto::temporal::api::history::v1::{
     WorkflowExecutionUpdateAdmittedEventAttributes,
 };
 use temporal_proto::temporal::api::workflowservice::v1::RequestCancelWorkflowExecutionRequest;
+use temporal_proto::temporal::server::api::persistence::v1::update_info::Value;
+
+// Filter against the branch being written. A closed execution's registry and
+// callback tree do not describe the fork, and earlier events can admit updates.
+pub(super) fn keep_remote_event(state: &MutableState, event: &mut HistoryEvent) -> Result<bool> {
+    let Some(Attributes::WorkflowExecutionOptionsUpdatedEventAttributes(options)) =
+        &mut event.attributes
+    else {
+        return Ok(true);
+    };
+    if options.workflow_update_options.is_empty() {
+        return Ok(true);
+    }
+    for update in std::mem::take(&mut options.workflow_update_options) {
+        if !update.attached_completion_callbacks.is_empty() {
+            let id = &update.update_id;
+            let request = &update.attached_request_id;
+            if state.has_update_attachment(id, request)? {
+                continue;
+            }
+            let info = state.execution_info().update_infos.get(id);
+            if !matches!(
+                info.and_then(|info| info.value.as_ref()),
+                Some(Value::Admission(_) | Value::Acceptance(_))
+            ) {
+                return Err(Error::NotPorted("callbacks for non-pending updates"));
+            }
+        }
+        options.workflow_update_options.push(update);
+    }
+    Ok(!event.links.is_empty() || *options != Default::default())
+}
 
 fn apply_remote_event(state: &mut MutableState, event: &HistoryEvent) -> Result<()> {
     match event.event_type() {
@@ -103,15 +135,17 @@ impl WorkflowApi {
                 EventType::WorkflowExecutionOptionsUpdated => {
                     let options = WorkflowExecutionOptionsUpdatedEventAttributes::of(&event)?;
                     // Reject unsupported attachments before applying any earlier batch member.
-                    if options
-                        .workflow_update_options
-                        .iter()
-                        .any(|update| !update.attached_completion_callbacks.is_empty())
-                    {
-                        return Err(Error::NotPorted("reapplication of update callbacks"));
+                    for update in &options.workflow_update_options {
+                        if !update.attached_completion_callbacks.is_empty()
+                            && (!state.stores_update_callbacks()
+                                || update.update_id.is_empty()
+                                || update.attached_request_id.is_empty())
+                        {
+                            return Err(Error::NotPorted("reapplication of update callbacks"));
+                        }
                     }
                     if options.time_skipping_config_updated {
-                        return Err(Error::NotPorted("time skipping"));
+                        state.validate_remote_clock(options.time_skipping_config.as_ref())?;
                     }
                     let request = &options.attached_request_id;
                     if state.is_running() && !request.is_empty() {
@@ -180,8 +214,18 @@ impl WorkflowApi {
             lease.release()?;
         } else if state.is_running() {
             let schedule = !super::super::signal::waits_for_first_task(state);
-            for event in selected {
+            let mut applied = false;
+            for mut event in selected {
+                if !keep_remote_event(state, &mut event)? {
+                    ids.remove(&(source.clone(), event.event_id, event.version));
+                    continue;
+                }
                 apply_remote_event(state, &event)?;
+                applied = true;
+            }
+            if !applied {
+                lease.release()?;
+                return Ok(Default::default());
             }
             state.reapplied.extend(ids);
             if state.is_running() {

@@ -24,20 +24,28 @@ func optionCallbacks(id int64) []*common.Callback {
 	return callbacks
 }
 
-func checkOptionCallbacks(ctx context.Context, db *workerCluster, run uuid.UUID, events []*history.HistoryEvent) error {
+func reapplyCallbackNodes(ctx context.Context, db *workerCluster, run uuid.UUID) (map[string][]byte, error) {
 	rows, err := db.sql(ctx, fmt.Sprintf(`SELECT convert_from(chasm_path,'UTF8'),encode(data,'hex')
 FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND data IS NOT NULL`, run[:]))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	nodes := map[string][]byte{}
 	for _, row := range strings.Split(strings.TrimSpace(rows), "\n") {
 		path, raw, ok := strings.Cut(row, "|")
 		data, err := hex.DecodeString(raw)
 		if !ok || err != nil {
-			return fmt.Errorf("invalid callback row %q", row)
+			return nil, fmt.Errorf("invalid callback row %q", row)
 		}
 		nodes[path] = data
+	}
+	return nodes, nil
+}
+
+func checkOptionCallbacks(ctx context.Context, db *workerCluster, run uuid.UUID, events []*history.HistoryEvent) error {
+	nodes, err := reapplyCallbackNodes(ctx, db, run)
+	if err != nil {
+		return err
 	}
 	var root workflowpb.WorkflowState
 	if err := proto.Unmarshal(nodes[""], &root); err != nil {

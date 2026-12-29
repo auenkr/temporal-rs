@@ -209,6 +209,17 @@ impl MutableState {
     }
 
     pub(crate) fn has_update_attachment(&self, id: &str, request: &str) -> Result<bool> {
+        if self
+            .chasm_nodes
+            .contains_key(&path(&["Updates", id], true)?)
+            && self
+                .callback_update(id)?
+                .callback_attachment_event_references
+                .contains_key(request)
+        {
+            return Ok(true);
+        }
+        // Older Go registrations may only have the callback child.
         let key = format!("{request}-0");
         Ok(self
             .chasm_nodes

@@ -6,7 +6,53 @@ use temporal_proto::temporal::api::common::v1::{TimeSkippingConfig, TimeSkipping
 use temporal_proto::temporal::server::api::enums::v1::WorkflowBackoffType;
 use temporal_proto::temporal::server::api::persistence::v1::{FastForwardInfo, TimeSkippingInfo};
 
+// A disabled config can be replicated without enabling a virtual clock.
+// Clearing it retains TimeSkippingInfo but does not create it on a fresh run.
+pub(super) fn inert(ts: &TimeSkippingInfo) -> bool {
+    ts.config.as_ref().is_none_or(inert_config)
+        && ts.initial_skipped_duration.is_none()
+        && ts.accumulated_skipped_duration.is_none()
+        && ts.session_skip_count == 0
+        && ts.fast_forward_info.is_none()
+        && ts
+            .fast_forward_info_last_update_versioned_transition
+            .is_none()
+}
+
+fn inert_config(config: &TimeSkippingConfig) -> bool {
+    !config.enabled && config.fast_forward_config.is_none()
+}
+
 impl MutableState {
+    pub(crate) fn validate_remote_clock(&self, config: Option<&TimeSkippingConfig>) -> Result<()> {
+        if !self.namespace.is_global()
+            || !config.is_none_or(inert_config)
+            || !self
+                .execution_info
+                .time_skipping_info
+                .as_ref()
+                .is_none_or(inert)
+        {
+            return Err(Error::NotPorted("time skipping"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_remote_clock(&mut self, config: Option<&TimeSkippingConfig>) -> Result<()> {
+        self.validate_remote_clock(config)?;
+        if config.is_none() && self.execution_info.time_skipping_info.is_none() {
+            return Ok(());
+        }
+        let stamp = self.transition_history_enabled.then(|| self.skip_stamp());
+        let ts = self
+            .execution_info
+            .time_skipping_info
+            .get_or_insert_default();
+        ts.config = config.cloned();
+        ts.last_update_versioned_transition = stamp;
+        Ok(())
+    }
+
     pub(crate) fn skipped(&self) -> Duration {
         from_proto_duration(
             self.execution_info
@@ -152,6 +198,9 @@ impl MutableState {
         let Some(ts) = &self.execution_info.time_skipping_info else {
             return Ok(());
         };
+        if self.namespace.is_global() && inert(ts) {
+            return Ok(());
+        }
         if !self.pending.activities().items().is_empty()
             || !self.pending.children().items().is_empty()
             || !self.pending.signals().items().is_empty()
