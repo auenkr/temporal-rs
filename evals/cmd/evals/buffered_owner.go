@@ -155,6 +155,11 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 	}
 	restart := a
 	mode := os.Getenv("RESTORE_RUST_PEERS")
+	senderRestart := os.Getenv("BUFFERED_SENDER_RESTART") == "true"
+	if senderRestart && (replay == nil || (mode != "receiver" && mode != "sender-rust")) {
+		return fmt.Errorf("sender restart requires duplicate relay and promoted Rust History")
+	}
+	var receiverPID int
 	var snapshot string
 	if replay != nil {
 		source, target := os.Getenv("GO_SERVER"), os.Getenv("GO_SERVER")
@@ -183,15 +188,19 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 			return err
 		}
 	}
-	if replay != nil || mode == "receiver" || mode == "sender-rust" {
+	if senderRestart {
+		receiverPID = b.peers[0].Process.Pid
+		if err := replay.senderState(ctx, a, false); err != nil {
+			return err
+		}
+	} else if replay != nil || mode == "receiver" || mode == "sender-rust" {
 		restart = b
 	}
 	if len(restart.peers) != 2 {
 		return fmt.Errorf("missing isolated History for %s", restart.name)
 	}
 	oldPID := restart.peers[0].Process.Pid
-	// The sender selector describes cell A. Restart the actual receiver
-	// binary when B is promoted, including Rust sender to Go receiver.
+	// Preserve the selected History implementation across the restart.
 	binary := restart.peers[0].Path
 	if err := stopRestoreServer(restart.peers[0]); err != nil {
 		return err
@@ -200,6 +209,11 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 	if replay != nil {
 		if err := replay.checkpoint(ctx, a, false); err != nil {
 			return err
+		}
+		if senderRestart {
+			if err := replay.senderState(ctx, a, false); err != nil {
+				return err
+			}
 		}
 		replay.mu.Lock()
 		replay.restarting = true
@@ -212,7 +226,7 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 	fmt.Printf("buffered restart cell=%s binary=%s old=%d new=%d\n", restart.name, binary, oldPID, restart.peers[0].Process.Pid)
 	if replay != nil {
 		if restart.peers[0].Process.Pid == oldPID || restart.peers[0].Path != binary {
-			return fmt.Errorf("receiver process was not replaced with the expected binary")
+			return fmt.Errorf("History process was not replaced with the expected binary")
 		}
 		if err := awaitRestore(ctx, "buffered retry durably acknowledged", func(ctx context.Context) error {
 			return replay.checkpoint(ctx, a, true)
@@ -224,6 +238,15 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 			return fmt.Errorf("stored buffered history changed after retry: %v", err)
 		}
 		fmt.Println("buffered duplicate verified both history trees unchanged")
+		if senderRestart {
+			if err := replay.senderState(ctx, a, true); err != nil {
+				return err
+			}
+			if b.peers[0].Process.Pid != receiverPID || b.peers[0].Path != os.Getenv("RUST_SERVER") {
+				return fmt.Errorf("promoted Rust History changed during sender restart")
+			}
+			fmt.Printf("buffered sender restart verified fixed receiver pid=%d\n", receiverPID)
+		}
 	}
 	return awaitRestore(ctx, "buffered cold restart verified", check)
 }

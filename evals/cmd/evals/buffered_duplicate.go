@@ -22,8 +22,49 @@ type bufferedReplay struct {
 	first           *rep.ReplicationTask
 	stream, retry   int32
 	held, forwarded int64
+	sourceRange     int64
+	pending         string
 	restarting      bool
 	failure         error
+}
+
+// The reader checkpoint can lag even if the task row has disappeared.
+// Check the source row through shutdown and the new lease after replay.
+func (r *bufferedReplay) senderState(ctx context.Context, a *restoreCluster, after bool) error {
+	r.mu.Lock()
+	id := r.first.GetSourceTaskId()
+	r.mu.Unlock()
+	if id <= 0 {
+		return fmt.Errorf("missing buffered task ID")
+	}
+	db := &workerCluster{restoreCluster: a}
+	row, err := db.sql(ctx, fmt.Sprintf(`SELECT s.range_id,coalesce(encode(t.data,'hex'),'absent')
+		FROM shards s LEFT JOIN replication_tasks t ON t.shard_id=s.shard_id AND t.task_id=%d WHERE s.shard_id=1`, id))
+	if err != nil {
+		return err
+	}
+	var epoch int64
+	var task string
+	if _, err := fmt.Sscan(strings.ReplaceAll(row, "|", " "), &epoch, &task); err != nil || epoch <= 0 {
+		return fmt.Errorf("invalid source lease: %v", err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if after {
+		if r.sourceRange == 0 || epoch <= r.sourceRange {
+			return fmt.Errorf("sender did not reacquire shard: %d -> %d", r.sourceRange, epoch)
+		}
+	} else {
+		if task == "absent" || (r.pending != "" && task != r.pending) {
+			return fmt.Errorf("missing or changed pending task %d", id)
+		}
+		r.pending = task
+		if r.sourceRange == 0 {
+			r.sourceRange = epoch
+		}
+	}
+	fmt.Printf("buffered sender after=%t range=%d task=%d present=%t\n", after, epoch, id, task != "absent")
+	return nil
 }
 
 func (r *bufferedReplay) observe(stream int32, task *rep.ReplicationTask) error {
