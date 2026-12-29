@@ -41,7 +41,16 @@ func TestDeploymentProvider(t *testing.T) {
 	if os.Getenv("EVALS_SCENARIO") != "deployment_provider" {
 		t.Skip("isolated Worker lifecycle comparison")
 	}
-	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "temporal_deployment_provider_"+os.Getenv("WORKER_IMPL") {
+	public := os.Getenv("DEPLOYMENT_PUBLIC_DELETE") == "1"
+	frontend := cluster.Go
+	db := "temporal_deployment_provider_" + os.Getenv("WORKER_IMPL")
+	if public {
+		frontend = os.Getenv("FRONTEND_IMPL")
+		require.Contains(t, []string{cluster.Go, cluster.Rust}, frontend)
+		require.Equal(t, "1", os.Getenv("DEPLOYMENT_DELETE"))
+		db += "_" + frontend
+	}
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != db {
 		t.Fatal("requires disposable Actions PostgreSQL")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
@@ -65,7 +74,7 @@ func TestDeploymentProvider(t *testing.T) {
 			env = append(env, "TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL="+target)
 		}
 	}
-	services := map[string]string{"frontend": cluster.Go, "matching": cluster.Go, "history": cluster.Go, "worker": owner}
+	services := map[string]string{"frontend": frontend, "matching": cluster.Go, "history": cluster.Go, "worker": owner}
 	servers, err := cluster.Start(ctx, cluster.Config{Impl: services, Env: env, LogDir: os.Getenv("RESULTS"),
 		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}})
 	must(err)
@@ -158,14 +167,32 @@ func TestDeploymentProvider(t *testing.T) {
 		return resp.State
 	}
 	remove := func(v string) error {
+		if public {
+			return deletePublicVersion(t, ctx, selected, target, name, v)
+		}
 		u, err := selected.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: parent, UpdateName: wd.DeleteVersion, Args: []any{&d.DeleteVersionArgs{Identity: "operator", Version: v}}, WaitForStage: client.WorkflowUpdateStageCompleted})
 		if err != nil {
 			return err
 		}
 		return u.Get(ctx, nil)
 	}
+	protect := func(reason string) {
+		t.Helper()
+		err := remove(key)
+		require.ErrorContains(t, err, reason)
+		if public {
+			var denied *serviceerror.FailedPrecondition
+			require.ErrorAs(t, err, &denied)
+			require.NotNil(t, state().Versions[key])
+			info, err := selected.DescribeWorkflowExecution(ctx, version, "")
+			must(err)
+			require.Equal(t, first[version], info.WorkflowExecutionInfo.FirstRunId)
+			require.Equal(t, e.WORKFLOW_EXECUTION_STATUS_RUNNING, info.WorkflowExecutionInfo.Status)
+			t.Logf("verified public FailedPrecondition %s", denied.Message)
+		}
+	}
 	if os.Getenv("DEPLOYMENT_DELETE") == "1" {
-		require.ErrorContains(t, remove(key), "active pollers")
+		protect("active pollers")
 		for _, q := range families {
 			check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE, 0)
 		}
@@ -190,7 +217,7 @@ func TestDeploymentProvider(t *testing.T) {
 		require.Equal(t, q, result)
 	}
 	if os.Getenv("DEPLOYMENT_DELETE") == "1" {
-		require.ErrorContains(t, remove(key), "current or ramping")
+		protect("current or ramping")
 		deleteSpares(t, ctx, selected, queues, target, nsID, name, parent, remove, state)
 		for _, q := range families {
 			check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 1)

@@ -10,12 +10,15 @@ use temporal_proto::temporal::api::history::v1::{
     TimerStartedEventAttributes,
 };
 use temporal_proto::temporal::server::api::persistence::v1::TimerInfo;
+use temporal_worker_versioning::Version;
 
 use super::{MutableState, caller_error, invalid_action};
+use crate::constants::EMPTY_EVENT_ID;
 use crate::error::{Error, Result};
 use crate::history_builder::EventAttributes;
 use crate::tasks::TaskKind;
 use crate::time::{self, from_proto_duration, time_value, to_proto_timestamp};
+use crate::workflow::activity_metrics::{Attempt, TimedOut};
 use crate::workflow::timer_sequence::{
     Timer, USER_TIMER_TASK_CREATED, activity_timers, timer_mask, user_timers,
 };
@@ -57,15 +60,17 @@ impl MutableState {
 
     /// Times out the attempts whose deadline has passed and retries the activities that allow it.
     /// `timeout_type` and `event_id` are those of the timer that fired at `fire_time`, but it wakes
-    /// the whole sequence. Returns whether anything changed. Go ignores errors of a retry; here
-    /// they keep the task.
+    /// the whole sequence. Returns whether anything changed, and the attempts that timed out. Go
+    /// ignores errors of a retry and here they keep the task, but a pending activity of a running
+    /// workflow gives neither a reason for one.
     pub(crate) fn time_out_due_activities(
         &mut self,
         timeout_type: TimeoutType,
         event_id: i64,
         fire_time: time::Time,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Vec<TimedOut>)> {
         let mut changed = false;
+        let mut timed_out = Vec::new();
         if timeout_type == TimeoutType::Heartbeat
             && let Some(ai) = self.pending.activity(event_id)
         {
@@ -98,7 +103,24 @@ impl MutableState {
             let mut failure = failure::timeout(message, timer.timeout_type);
             let retry_state = self.retry_activity(timer.event_id, Some(&failure))?;
             changed = true;
-            if retry_state == RetryState::InProgress {
+            let closed = retry_state != RetryState::InProgress;
+            // A retry keeps the version of the worker that ran the attempt.
+            if let Some(ai) = self.pending.activity(timer.event_id) {
+                let version = ai.last_deployment_version.as_ref();
+                let version = version.filter(|_| started_event_id != EMPTY_EVENT_ID);
+                let version = version.map(|version| Version {
+                    deployment_name: version.deployment_name.clone(),
+                    build_id: version.build_id.clone(),
+                });
+                let activity_type = ai.activity_type.as_ref().map_or("", |t| t.name.as_str());
+                timed_out.push(TimedOut {
+                    info: Attempt::new(self, ai, activity_type, version),
+                    timeout_type: timer.timeout_type,
+                    attempt: ai.attempt,
+                    closed,
+                });
+            }
+            if !closed {
                 continue;
             }
             if retry_state == RetryState::Timeout
@@ -120,7 +142,7 @@ impl MutableState {
         if resolved {
             self.schedule_workflow_task()?;
         }
-        Ok(changed)
+        Ok((changed, timed_out))
     }
 
     pub fn add_timer_started(

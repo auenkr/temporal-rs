@@ -242,3 +242,162 @@ Check that path before attributing retention to crash recovery. No
 synthetic deletion, tuning, Go receiver or production change was involved.
 The manual-only workflow restoration and carry onto b4d3a0548 were not
 rerun. The four affected paths matched a1ec7cbff on that base.
+
+## Periodic replication cleanup with a lagging reader
+
+[Actions 52584033658](https://github.com/auenkr/temporal-rs/actions/runs/52584033658)
+passed at 7051893dc on b4d3a0548 plus 2645b7fd4. Manual selector
+`cleanup` requires retention and natural removal. Both format patches
+were empty. The pinned Go sender and Rust sender each replicated to
+a fixed promoted Rust receiver in separate disposable PostgreSQL fixtures.
+
+| Sender | ACK withheld and bytes retained | Source streams before → after SIGKILL | Last present → first absent after observed durable ACK |
+| --- | --- | --- | --- |
+| Go | 73.280 s | 1, 2 → 3 | 49.502 → 50.529 s |
+| Rust | 73.253 s | 1 → 2 | 59.787 → 60.815 s |
+
+Both senders replayed task 1048597 with identical HistoryTaskAttributes
+within each run. The first verified durable cursor was 1048598 and the
+final one was 2097152. Both public histories retained two ordered signals
+and physical history rows stayed unchanged through removal. No synthetic
+deletes or cleanup interval changes. The samples bound removal time,
+and the first verified ACK can be later than its actual commit.
+
+Rust starts one cancellation-aware loop per acquired global namespace
+shard, using the existing shard interval and jitter (one minute, 0.15).
+As in Go task_processor_manager.go, the exclusive deletion bound is the
+minimum of the safe high watermark and the first unread ID of every
+mapped enabled remote reader. Missing scopes or invalid shard mappings
+stop progress. Rust additionally caps the bound at the stored shard
+checkpoint and checks owner and range before deletion. This can delay
+cleanup when shard writes are throttled. Only successful range completion
+advances the local progress marker. The focused unit test covers missing
+and lagging readers, disabled peers, fan-out, fan-in and the high watermark.
+The live pair used one remote cluster each. Multiple simultaneous remote
+clusters, tiered streams and ownership races during deletion remain untested.
+
+[52580518781](https://github.com/auenkr/temporal-rs/actions/runs/52580518781)
+stopped at a test borrow error.
+[52581791201](https://github.com/auenkr/temporal-rs/actions/runs/52581791201)
+showed Rust removal but failed the Go relay and formatting gates.
+Go logged a stream liveness timeout while the ACK was withheld. The
+cleanup probe now verifies exact pre-kill reconnects while continuing
+to withhold the ACK and requires another exact delivery after exit.
+Manual trigger restoration and this note were not rerun.
+
+## Live cleanup with two remote readers
+
+[Actions 52587598561](https://github.com/auenkr/temporal-rs/actions/runs/52587598561)
+passed at ff09154bb on 64f86f8ec with an empty Go format patch. Select
+`multi-cleanup` for this case. The existing two-cluster controls remain
+separate. Each sender had its own disposable PostgreSQL instance with
+three cluster database pairs. Go was pinned to 6f1263af4e13f70502187053004d4680d582e043.
+Both remote History services ran Rust. Replica (cluster 3) connected
+directly. The standby (cluster 2) relay forwarded tasks unchanged and
+withheld only ACKs covering the second workflow start on shard 1.
+
+| Sender | Earlier task removed | Target retained | Hold observed | First observed absence after both durable ACKs |
+| --- | --- | --- | --- | --- |
+| Go | 1048582 | 1048590 | 72.011 s | 26.737 s |
+| Rust | 1048581 | 1048589 | 73.022 s | 38.047 s |
+
+A single read-only SQL statement sampled both task rows and the shard
+checkpoint. Both rows were initially present. With both starts already
+applied at both receivers, replica advanced to 1048592 and standby
+remained at 1048584. The earlier row disappeared while the target
+retained its original bytes. This demonstrates active cleanup behind
+the slower reader. After releasing the relay, both durable cursors
+reached 1048592 while the target was still present. The target then
+disappeared naturally. Both workflows still had matching two-event
+histories on all three clusters with frontend redirection disabled.
+
+Times are observations sampled about once a second, not cleanup SLAs.
+This covers a delayed acknowledgement on one of two equal-shard-count
+peers, without a sender restart, peer removal, or topology change.
+No synthetic writes, range deletes by the eval, or timer changes.
+The manual dispatch restoration and documentation were not rerun.
+
+## Unequal shard counts and a lagging mapped reader
+
+[Actions 52591957663](https://github.com/auenkr/temporal-rs/actions/runs/52591957663)
+passed at 783ed735c on 5ae827dcc. Manual selector `unequal-cleanup`.
+The format patch was empty. Each arm used its own disposable PostgreSQL
+instance, with active 4, standby 8 and replica 2 History shards. Go
+6f1263af4e13f70502187053004d4680d582e043 handled all live streams.
+
+Source shard 1 maps to standby shards 1 and 5 and replica shard 1. Both
+starts hashed to standby shard 5. Only that reader's covering ACK was
+withheld. Both recipients had applied both starts. In each arm the
+sibling and replica cursors reached 1048592 while standby shard 5
+remained at 1048584. A single SQL snapshot sampled all three durable
+cursors and the two source rows. Earlier work was reclaimed while the
+pending target retained its exact bytes.
+
+| Cleanup owner | Prefix removed | Target retained | Hold | Target first observed absent after observed ACK |
+| --- | --- | --- | --- | --- |
+| Go throughout | 1048580 | 1048588 | 72.329 s | 32.013 s |
+| Rust at ranges 2 and 4 | 1048582 | 1048590 | 72.306 s | 56.055 s |
+
+The Rust arm started with Go source PID 19605. Rust PID 20098 acquired
+range 2 with both rows present and removed only the prefix. Go PID
+21810 reacquired range 3 with the target still present, then the relay
+released real acknowledgements. Rust PID 21986 acquired range 4 with
+all three cursors at 3145728 and the target still present. Rust removed
+it naturally. Both workflows matched across all three clusters after
+cleanup. Times include sampling delay and, in the Rust arm, the final
+handoff. They do not compare cleanup throughput.
+
+Live unequal-shard replication remains unsupported in Rust. The receiver
+in temporal-server/src/services/history/replication.rs logged
+`replication requires equal shard counts` for both peers. The sender
+in temporal-history/src/handler/replication.rs also requires equal shard
+counts and IDs. The test preserved these checks and used real persisted
+Go checkpoints for the Rust cleanup observations. It did not exercise
+Rust stream routing, synthesize progress, tune cleanup or delete rows.
+Manual dispatch restoration and this note were not rerun.
+
+## Live mapped HistoryV2 streams with pinned Go
+
+The earlier unequal-shard limitation is lifted for compatible HistoryV2
+streams in this change. The manual `mapped-live` selector runs Go to
+Rust and Rust to Go without changing owners. Each arm uses its own
+disposable PostgreSQL instance, four source shards, eight standby shards
+and two replica shards. Go is pinned at 6f1263af4e13f70502187053004d4680d582e043.
+
+[52594940192](https://github.com/auenkr/temporal-rs/actions/runs/52594940192)
+at ba0d6d082 passed both handler tests and both live comparisons, then
+failed the final format gate. The Go patch was empty. The Rust patch
+wrapped one workflow_shard call. Applied that patch verbatim and
+[52597378862](https://github.com/auenkr/temporal-rs/actions/runs/52597378862)
+at 5af5b1dc7 passed rustfmt with the live job skipped. No repeated live
+matrix. The final change restores manual dispatch and records results.
+
+The receiver maintains a stream per local and remote shard pair. It
+checks source and destination hashes before applying HistoryV2 events
+and sends progress only after the batch commits. The sender checks both
+IDs against the configured counts and maps each workflow to its target
+shard before sending payloads. Sibling readers advance over filtered
+tasks independently. Nonpositive or nondivisible counts, invalid pairs,
+unsupported unequal-shard task types and unsupported ACK modes remain
+guarded. The focused tests cover invalid pairs, rewinds and unsent ACKs.
+
+| Source → receivers | Prefix 1 → 1 | Held 1 → 5 | Independent 3 → 7 | Hold | Observed removal after ACK |
+| --- | --- | --- | --- | --- | --- |
+| Go → Rust | 1048582 | 1048588 | 1048581 | 72.381 s | 18.616 s |
+| Rust → Go | 1048581 | 1048589 | 1048581 | 72.322 s | 28.936 s |
+
+IDs are local to each source shard. The relay matched standby stream
+headers to workflow hashes. Replica shard 1 received work from source
+shards 1 and 3. Source shard 3 persisted progress beyond its task for
+standby readers 3 and 7 and replica reader 1 during the hold. Source
+shard 1 retained cursor 1048584 for standby 5 while standby 1 and replica
+1 reached 1048592. The prefix disappeared and the target remained
+byte-identical. After release the slow reader reached 1048592 with the
+target still present. Both targets disappeared on later samples. All
+three workflow histories matched across the three clusters with
+redirection disabled. The Go sender also redelivered its target after
+a reconnect. These are sampled intervals, not latency guarantees.
+
+This verifies workflow starts with transition history disabled. It does
+not establish unequal-shard activity sync, CHASM state transfer, recovery
+from missing history, tiered sender ACKs or dynamic topology changes.

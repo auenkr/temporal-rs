@@ -468,11 +468,31 @@ impl Manager {
             .expect("queue installed before publication")
     }
 
+    /// The queue for a task or a poll, which also keep the partition loaded, unless it has no such
+    /// queue.
     pub(crate) async fn physical(&self, version: QueueVersion) -> Result<Arc<PhysicalQueue>> {
+        let versioned = version != QueueVersion::Unversioned;
+        let queue = self.physical_unmarked(version).await?;
+        if versioned {
+            self.queue().mark_alive();
+        }
+        Ok(queue)
+    }
+
+    /// The queue, without keeping the partition loaded.
+    pub(crate) async fn physical_unmarked(
+        &self,
+        version: QueueVersion,
+    ) -> Result<Arc<PhysicalQueue>> {
         if version == QueueVersion::Unversioned {
             return Ok(self.queue().clone());
         }
-        self.queue().mark_alive();
+        // Their queues all have the same name in the database.
+        if !self.partition.supports_versioning() {
+            return Err(Error::internal(
+                "versioned queues can't be used in partitions that don't support versioning",
+            ));
+        }
         let queue = {
             let mut versions = lock(&self.versions);
             if self.closed.is_cancelled() {

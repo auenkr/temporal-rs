@@ -5,6 +5,7 @@
 use super::command_attributes as attributes;
 use super::*;
 use crate::history_builder::factory;
+use crate::workflow::activity_metrics;
 use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::RetryOrCron;
 use crate::workflow::retry;
@@ -13,6 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 use temporal_common::backoff::cron;
 use temporal_common::enums::GoEnum;
 use temporal_common::error::ErrorKind;
+use temporal_common::metrics::defs::names;
 use temporal_common::retry_policy::DefaultRetrySettings;
 use temporal_dynamicconfig::{Collection, keys};
 use temporal_proto::temporal::api::command::v1::command::Attributes;
@@ -380,11 +382,18 @@ impl Commands<'_> {
         )?;
         let eager = self.eager_enabled && super::eager::eligible(self.state, &command);
         let candidate = eager.then(|| command.clone());
+        let input = size::optional_payloads(command.input.as_ref());
         let event = self.state.add_activity_task_scheduled(
             factory::activity_task_scheduled(self.completed, command),
             eager || self.state.is_paused(),
         );
         let id = check(Cause::ScheduleActivityDuplicateId, event)?.event_id;
+        activity_metrics::record_payload(
+            &self.shard.services().metrics,
+            self.state.namespace().name(),
+            names::HISTORY_RECORD_ACTIVITY_TASK_STARTED_SCOPE,
+            input,
+        );
         if let Some(command) = candidate {
             self.eager.push((id, command));
         }

@@ -36,6 +36,22 @@ pub use listing::{describe_hourly, isolated_hourly};
 pub use migration::{can_migrate, initialize_migration};
 pub mod invoker;
 
+/// The part of Go's `Tweakables` that is ported.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Tweakables {
+    pub default_catchup_window: Duration,
+    pub min_catchup_window: Duration,
+}
+
+impl Default for Tweakables {
+    fn default() -> Self {
+        Self {
+            default_catchup_window: Duration::from_hours(365 * 24),
+            min_catchup_window: Duration::from_secs(10),
+        }
+    }
+}
+
 pub fn archetype() -> u32 {
     generate_type_id("scheduler.scheduler")
 }

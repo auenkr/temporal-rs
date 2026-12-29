@@ -26,6 +26,7 @@ type bufferedReplay struct {
 	sourceRange     int64
 	pending         string
 	restarting      bool
+	lag             bool
 	failure         error
 }
 
@@ -138,9 +139,17 @@ func (r *bufferedReplay) observe(stream int32, task *rep.ReplicationTask) error 
 	if r.first == nil {
 		r.first = proto.Clone(task).(*rep.ReplicationTask)
 		r.stream = stream
-	} else if !r.restarting || stream <= r.stream || r.retry != 0 || r.first.SourceTaskId != task.SourceTaskId ||
+	} else if stream <= r.stream || r.retry != 0 || r.first.SourceTaskId != task.SourceTaskId ||
 		!proto.Equal(r.first.GetHistoryTaskAttributes(), a) {
 		r.failure = fmt.Errorf("unexpected replay stream=%d task=%d original=%d", stream, task.SourceTaskId, r.first.SourceTaskId)
+		return r.failure
+	} else if r.lag && !r.restarting {
+		// Keep withholding through natural reconnects. Only a later stream
+		// after confirmed sender exit can satisfy the restart assertion.
+		r.stream = stream
+		fmt.Printf("buffered pre-kill reconnect stream=%d task=%d\n", stream, task.SourceTaskId)
+	} else if !r.restarting {
+		r.failure = fmt.Errorf("unexpected pre-restart replay stream=%d", stream)
 		return r.failure
 	} else {
 		r.retry = stream
@@ -155,7 +164,7 @@ func (r *bufferedReplay) withhold(stream int32, ack int64) bool {
 	if r.first == nil || ack <= r.first.SourceTaskId {
 		return false
 	}
-	if stream == r.stream {
+	if stream == r.stream || (r.lag && (!r.restarting || stream < r.stream)) {
 		r.held = ack
 		return true
 	}

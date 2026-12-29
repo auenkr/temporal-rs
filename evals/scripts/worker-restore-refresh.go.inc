@@ -14,6 +14,7 @@ import (
 	common "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
 	admin "go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/client"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
@@ -24,7 +25,7 @@ import (
 
 func TestRestoreRefreshTrace(t *testing.T) {
 	var out, counters strings.Builder
-	for _, mode := range []string{"ok", "gone", "invalid", "loss", "both", "retry", "retry-both", "retry-after-skip", "lookup", "removed", "namespace", "cancel"} {
+	for _, mode := range []string{"ok", "gone", "invalid", "loss", "both", "retry", "retry-both", "retry-after-skip", "lookup", "removed", "namespace", "cancel", "dial-retry", "dial-removed", "switch-active"} {
 		t.Run(mode, func(t *testing.T) {
 			te := newActivityTestEnv(t, testActive)
 			handler := metricstest.NewCaptureHandler()
@@ -37,13 +38,29 @@ func TestRestoreRefreshTrace(t *testing.T) {
 			input.RestoreVersion = 9007199254740993
 			ex := &common.WorkflowExecution{WorkflowId: "wf", RunId: "run"}
 			var calls []string
+			if strings.HasPrefix(mode, "dial-") {
+				bean := client.NewMockBean(gomock.NewController(t))
+				te.activities.clientBean = bean
+				down := true
+				bean.EXPECT().GetRemoteAdminClient(gomock.Any()).DoAndReturn(func(cluster string) (admin.AdminServiceClient, error) {
+					calls = append(calls, "dial-"+cluster)
+					if cluster == testStandby && down {
+						down = false
+						return nil, serviceerror.NewUnavailable("no connection")
+					}
+					return te.clients[cluster], nil
+				}).AnyTimes()
+			}
 			reads := 0
 			te.registry.EXPECT().GetNamespaceByID(namespace.ID(testNamespaceID)).DoAndReturn(func(namespace.ID) (*namespace.Namespace, error) {
 				reads++
 				if mode == "lookup" && reads == 1 {
 					return nil, serviceerror.NewUnavailable("registry")
 				}
-				if mode == "removed" && reads >= 3 {
+				if mode == "switch-active" && reads >= 2 {
+					return testNamespace(t, input.RestoreVersion, runningRestore()).Clone(namespace.WithActiveCluster(testStandby)), nil
+				}
+				if (mode == "removed" || mode == "dial-removed") && reads >= 3 {
 					return testNamespace(t, input.RestoreVersion, runningRestore(), testActive), nil
 				}
 				return testNamespace(t, input.RestoreVersion, runningRestore()), nil
@@ -75,7 +92,7 @@ func TestRestoreRefreshTrace(t *testing.T) {
 						if mode == "namespace" && cluster == testActive {
 							return nil, serviceerror.NewNamespaceNotFound("ns")
 						}
-						if mode == "retry-both" || (mode == "retry" && cluster == testActive) ||
+						if mode == "retry-both" || ((mode == "retry" || mode == "switch-active") && cluster == testActive) ||
 							((mode == "removed" || mode == "retry-after-skip") && cluster == testStandby) {
 							return nil, serviceerror.NewUnavailable("down")
 						}

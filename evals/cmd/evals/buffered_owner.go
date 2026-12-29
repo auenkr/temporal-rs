@@ -43,6 +43,7 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 		replay = relay.buffered
 		replay.mu.Lock()
 		replay.run = run.RunId
+		replay.lag = os.Getenv("BUFFERED_CLEANUP") == "true" && os.Getenv("BUFFERED_SENDER_KILL") == "true"
 		replay.mu.Unlock()
 	}
 	id := uuid.MustParse(run.RunId)
@@ -197,6 +198,24 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 		receiverPID = b.peers[0].Process.Pid
 		if err := replay.senderState(ctx, a, false); err != nil {
 			return err
+		}
+		if abrupt && os.Getenv("BUFFERED_CLEANUP") == "true" {
+			// Span the one-minute cleanup interval including its 15% jitter.
+			start := time.Now()
+			for time.Since(start) < 72*time.Second {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(3 * time.Second):
+				}
+				if err := replay.checkpoint(ctx, a, false); err != nil {
+					return err
+				}
+				if err := replay.senderState(ctx, a, false); err != nil {
+					return err
+				}
+			}
+			fmt.Printf("buffered lagging reader retained task for %s\n", time.Since(start))
 		}
 	} else if replay != nil || mode == "receiver" || mode == "sender-rust" {
 		restart = b

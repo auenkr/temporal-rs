@@ -1,0 +1,9 @@
+# A delete waits for the transfer checkpoint covering CloseExecution. Leave room
+# for the next exponential retry within the same 45s deadline on Go and Rust.
+history.transferProcessorUpdateAckInterval:
+  - value: 10s
+# Neither is the default of 365 days and ten seconds. History must read them on Go and Rust.
+scheduler.tweakables:
+  - value:
+      DefaultCatchupWindow: 2h
+      MinCatchupWindow: 11500ms

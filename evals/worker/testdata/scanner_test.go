@@ -206,8 +206,70 @@ func TestScannerCrashWorker(t *testing.T) {
 	<-t.Context().Done()
 }
 
-// The scanner on workers in Go and in Rust, against task queues that only this test uses, in the
-// database of a cluster that only this test uses. Only the server case enables the cluster scanner.
+// Seed and inspect only the disposable scanner queues.
+func scannerInventory(ctx context.Context, tasks persistence.TaskManager) (
+	func(*testing.T, string, scannerQueueFixture),
+	func(*testing.T, string, scannerQueueFixture) scannerQueueState,
+) {
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const taskType = enumspb.TASK_QUEUE_TYPE_WORKFLOW
+	seed := func(t *testing.T, namespaceID string, f scannerQueueFixture) {
+		now := time.Now().UTC()
+		info := &persistencespb.TaskQueueInfo{
+			NamespaceId: namespaceID, Name: f.name, TaskType: taskType, Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
+			LastUpdateTime: timestamppb.New(now.Add(-time.Duration(f.idle) * time.Hour)),
+		}
+		if f.assigned {
+			info.ExclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{WorkflowId: "somebody"}
+		}
+		_, err := tasks.CreateTaskQueue(ctx, &persistence.CreateTaskQueueRequest{RangeID: 7, TaskQueueInfo: info})
+		must(t, err)
+		var all []*persistencespb.AllocatedTaskInfo
+		for i, expiry := range f.expiries {
+			data := &persistencespb.TaskInfo{NamespaceId: namespaceID, WorkflowId: "nobody", RunId: uuid.NewString(), CreateTime: timestamppb.New(now)}
+			if expiry != 0 {
+				data.ExpiryTime = timestamppb.New(now.Add(time.Duration(expiry) * time.Hour))
+			}
+			all = append(all, &persistencespb.AllocatedTaskInfo{TaskId: max(f.firstID, 1) + int64(i), Data: data})
+		}
+		for len(all) > 0 {
+			n := min(len(all), 100)
+			subqueues := make([]int, n)
+			for i := range subqueues {
+				subqueues[i] = f.subqueue
+			}
+			_, err := tasks.CreateTasks(ctx, &persistence.CreateTasksRequest{
+				TaskQueueInfo: &persistence.PersistedTaskQueueInfo{RangeID: 7, Data: info}, Tasks: all[:n], Subqueues: subqueues,
+			})
+			must(t, err)
+			all = all[n:]
+		}
+	}
+	state := func(t *testing.T, namespaceID string, f scannerQueueFixture) scannerQueueState {
+		var out scannerQueueState
+		queue, err := tasks.GetTaskQueue(ctx, &persistence.GetTaskQueueRequest{NamespaceID: namespaceID, TaskQueue: f.name, TaskType: taskType})
+		var missing *serviceerror.NotFound
+		if !errors.As(err, &missing) {
+			must(t, err)
+			out.Exists, out.RangeID = true, queue.RangeID
+		}
+		page, err := tasks.GetTasks(ctx, &persistence.GetTasksRequest{
+			NamespaceID: namespaceID, TaskQueue: f.name, TaskType: taskType, ExclusiveMaxTaskID: math.MaxInt64, PageSize: 1000, Subqueue: f.subqueue,
+		})
+		must(t, err)
+		for _, task := range page.Tasks {
+			out.Tasks = append(out.Tasks, task.TaskId)
+		}
+		return out
+	}
+	return seed, state
+}
+
 func TestTaskQueueScanner(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 28*time.Minute)
 	defer cancel()
@@ -267,56 +329,7 @@ func TestTaskQueueScanner(t *testing.T) {
 
 	address := net.JoinHostPort(os.Getenv("SQL_HOST"), os.Getenv("SQL_PORT"))
 
-	const taskType = enumspb.TASK_QUEUE_TYPE_WORKFLOW
-	seed := func(t *testing.T, namespaceID string, f scannerQueueFixture) {
-		now := time.Now().UTC()
-		info := &persistencespb.TaskQueueInfo{
-			NamespaceId: namespaceID, Name: f.name, TaskType: taskType, Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
-			LastUpdateTime: timestamppb.New(now.Add(-time.Duration(f.idle) * time.Hour)),
-		}
-		if f.assigned {
-			info.ExclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{WorkflowId: "somebody"}
-		}
-		_, err := tasks.CreateTaskQueue(ctx, &persistence.CreateTaskQueueRequest{RangeID: 7, TaskQueueInfo: info})
-		must(t, err)
-		var all []*persistencespb.AllocatedTaskInfo
-		for i, expiry := range f.expiries {
-			data := &persistencespb.TaskInfo{NamespaceId: namespaceID, WorkflowId: "nobody", RunId: uuid.NewString(), CreateTime: timestamppb.New(now)}
-			if expiry != 0 {
-				data.ExpiryTime = timestamppb.New(now.Add(time.Duration(expiry) * time.Hour))
-			}
-			all = append(all, &persistencespb.AllocatedTaskInfo{TaskId: max(f.firstID, 1) + int64(i), Data: data})
-		}
-		for len(all) > 0 {
-			n := min(len(all), 100)
-			subqueues := make([]int, n)
-			for i := range subqueues {
-				subqueues[i] = f.subqueue
-			}
-			_, err := tasks.CreateTasks(ctx, &persistence.CreateTasksRequest{
-				TaskQueueInfo: &persistence.PersistedTaskQueueInfo{RangeID: 7, Data: info}, Tasks: all[:n], Subqueues: subqueues,
-			})
-			must(t, err)
-			all = all[n:]
-		}
-	}
-	state := func(t *testing.T, namespaceID string, f scannerQueueFixture) scannerQueueState {
-		var out scannerQueueState
-		queue, err := tasks.GetTaskQueue(ctx, &persistence.GetTaskQueueRequest{NamespaceID: namespaceID, TaskQueue: f.name, TaskType: taskType})
-		var missing *serviceerror.NotFound
-		if !errors.As(err, &missing) {
-			must(t, err)
-			out.Exists, out.RangeID = true, queue.RangeID
-		}
-		page, err := tasks.GetTasks(ctx, &persistence.GetTasksRequest{
-			NamespaceID: namespaceID, TaskQueue: f.name, TaskType: taskType, ExclusiveMaxTaskID: math.MaxInt64, PageSize: 1000, Subqueue: f.subqueue,
-		})
-		must(t, err)
-		for _, task := range page.Tasks {
-			out.Tasks = append(out.Tasks, task.TaskId)
-		}
-		return out
-	}
+	seed, state := scannerInventory(ctx, tasks)
 	check := func(t *testing.T, namespaceID string, fixtures []scannerQueueFixture) {
 		t.Helper()
 		for _, f := range fixtures {

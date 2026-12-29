@@ -99,7 +99,12 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 	if err := capture(); err != nil {
 		return fmt.Errorf("original: %w", err)
 	}
-	if err := env.Cluster.SwapHistory(ctx, to); err != nil {
+	continuous := cluster.ContinuousNexusTLS()
+	if continuous {
+		if err := continuousSwap(ctx, env, from, to, cases[0]); err != nil {
+			return err
+		}
+	} else if err := env.Cluster.SwapHistory(ctx, to); err != nil {
 		return err
 	}
 	next := env.Cluster.PIDs()
@@ -134,8 +139,8 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 		}
 		defer liveEnv.Client.Close()
 		next["frontend"] = env.Cluster.PIDs()["frontend"]
-		if next["frontend"] <= 0 || next["frontend"] == original["frontend"] {
-			return fmt.Errorf("missing native TLS Frontend replacement")
+		if next["frontend"] <= 0 || (next["frontend"] == original["frontend"]) != continuous {
+			return fmt.Errorf("unexpected native TLS Frontend identity")
 		}
 	}
 	for _, op := range cases {
@@ -155,9 +160,11 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 		return fmt.Errorf("owner changed during callbacks")
 	}
 	if native {
-		fmt.Printf("Native HTTPS %s->%s frontend=%s trusted=15 wrongIP=blocked unknownCA=blocked grpc=verified\n", from, to, os.Getenv("FRONTEND_IMPL"))
-		if err := env.Cluster.SwapQuotaFrontend(ctx, os.Getenv("FRONTEND_IMPL")); err != nil {
-			return err
+		fmt.Printf("Native HTTPS %s->%s frontend=%s trusted=%d wrongIP=blocked unknownCA=blocked grpc=verified\n", from, to, os.Getenv("FRONTEND_IMPL"), 5*len(cases))
+		if !continuous {
+			if err := env.Cluster.SwapQuotaFrontend(ctx, os.Getenv("FRONTEND_IMPL")); err != nil {
+				return err
+			}
 		}
 	}
 	if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
@@ -165,6 +172,12 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 	}
 	if env.Cluster.PIDs()["history"] == next["history"] {
 		return fmt.Errorf("missing cold Go reload")
+	}
+	if continuous {
+		if env.Cluster.PIDs()["frontend"] != original["frontend"] {
+			return fmt.Errorf("Frontend changed at cold reload")
+		}
+		fmt.Printf("Continuous HTTPS %s->%s pid=%d held=before,stopped,after fresh=3 leaf=stable\n", from, to, original["frontend"])
 	}
 	for index, op := range cases {
 		if err := op.verify(ctx, env); err != nil {
@@ -187,6 +200,9 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 		if !once {
 			return fmt.Errorf("%s unexpected outbound requests", op.wire)
 		}
+		if index == 0 && os.Getenv("NEXUS_STOPPED_CALLBACK") == "true" {
+			fmt.Printf("Recovered callback %s->%s retry=200 duplicate=400 db=3->4 transition=2->3 cold=equal\n", from, to)
+		}
 		if successorTLS {
 			phase := "original"
 			if index >= 3 {
@@ -208,11 +224,23 @@ func (op *inboundOperation) unchanged(ctx context.Context) error {
 	return nil
 }
 
-func (op *inboundOperation) deliver(ctx context.Context, client *http.Client) error {
+func (op *inboundOperation) callbackRequest(ctx context.Context, url, token string) (*http.Request, error) {
 	body := string(op.want.GetSuccess().GetData())
 	if failure := op.want.GetFailure(); failure != nil {
 		body = fmt.Sprintf(`{"message":%q,"metadata":{"type":"temporal.api.failure.v1.Failure"},"details":{}}`, failure.Message)
 	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Nexus-Operation-State", op.wire)
+	req.Header.Set("Temporal-Callback-Token", token)
+	req.Header.Set("Nexus-Operation-Token", "async-token")
+	return req, nil
+}
+
+func (op *inboundOperation) deliver(ctx context.Context, client *http.Client) error {
 	for _, step := range []struct {
 		name, url, token string
 		code             int
@@ -223,14 +251,10 @@ func (op *inboundOperation) deliver(ctx context.Context, client *http.Client) er
 		{"duplicate", op.receiver.callback, op.token, 400},
 		{"alternate route", callbackFrontend() + "/nexus/callback", op.token, 400},
 	} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, step.url, strings.NewReader(body))
+		req, err := op.callbackRequest(ctx, step.url, step.token)
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Nexus-Operation-State", op.wire)
-		req.Header.Set("Temporal-Callback-Token", step.token)
-		req.Header.Set("Nexus-Operation-Token", "async-token")
 		resp, err := client.Do(req)
 		if err != nil {
 			return err

@@ -293,6 +293,9 @@ impl WorkflowApi {
         if task.workflow_key.run_id.is_empty() {
             return Err(Error::invalid_argument("scheduler timer requires a run ID"));
         }
+        // The settings of the run are looked up by the name of a cached namespace.
+        let namespaces = &shard.services().namespaces;
+        namespaces.by_id(&task.workflow_key.namespace_id).await?;
         let mut lease = self
             .any_run(&shard, &task.workflow_key, archetype())
             .await?;

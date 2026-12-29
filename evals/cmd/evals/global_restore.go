@@ -130,6 +130,9 @@ func awaitRestoreFor(ctx context.Context, duration time.Duration, label string, 
 }
 
 func (c *restoreCluster) start(ctx context.Context, offset int) error {
+	if unequalCleanup() && !liveMapped() {
+		return c.startWithPeers(ctx, offset, "go")
+	}
 	if offset == 1000 && os.Getenv("NATIVE_STREAM") == "true" && os.Getenv("NATIVE_GO_TAKEOVER") == "true" {
 		return c.startWithPeers(ctx, offset, "receiver")
 	}
@@ -189,6 +192,10 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	c.env, err = serverEnvironment()
 	if err != nil {
 		return err
+	}
+	if unequalCleanup() {
+		count := map[string]string{"active": "4", "standby": "8", "replica": "2"}[c.name]
+		c.env = append(c.env, "NUM_HISTORY_SHARDS="+count)
 	}
 	if gate := os.Getenv("NATIVE_CRASH"); gate != "" && offset == 0 {
 		c.env = append(c.env, "SOURCE_CRASH_GATE="+gate)
@@ -284,7 +291,7 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && os.Getenv("SNAPSHOT_TOKEN_CASE") == "restart" {
 		isolateHistory = true
 	}
-	if offset != 0 && (os.Getenv("BUFFERED_DUPLICATE") == "true" || os.Getenv("NATIVE_CRASH") != "" || os.Getenv("DISPLACED_SOURCE_RESTART") == "true" || os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill" || os.Getenv("FAILBACK_COLD_RENEWALS") == "true") {
+	if offset != 0 && (unequalCleanup() || os.Getenv("BUFFERED_DUPLICATE") == "true" || os.Getenv("NATIVE_CRASH") != "" || os.Getenv("DISPLACED_SOURCE_RESTART") == "true" || os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill" || os.Getenv("FAILBACK_COLD_RENEWALS") == "true") {
 		isolateHistory = true
 	}
 	goServices := []string{"worker"}
@@ -378,6 +385,10 @@ func (c *restoreCluster) waitState(ctx context.Context, name string, state enums
 }
 
 func globalRestore() (err error) {
+	multi := os.Getenv("MULTI_PEER_CLEANUP") == "true"
+	if multi && (os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_SCENARIO") != "buffered_owner" || os.Getenv("SQL_PLUGIN") != "postgres12" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("BUFFERED_DUPLICATE") == "true") {
+		return fmt.Errorf("multi-peer cleanup requires isolated Actions PostgreSQL")
+	}
 	limit := 10 * time.Minute
 	if os.Getenv("NATIVE_STANDBY") == "true" {
 		limit = 18 * time.Minute
@@ -433,6 +444,15 @@ func globalRestore() (err error) {
 		}
 		active.address = address
 	}
+	if multi {
+		relay = &gapRelay{source: active.conn, cleanup: &cleanupGate{}}
+		address, stop, e := relay.listen()
+		if e != nil {
+			return e
+		}
+		defer stop()
+		standby.relayAddress = address
+	}
 	if err := standby.start(ctx, 1000); err != nil {
 		return err
 	}
@@ -461,7 +481,7 @@ func globalRestore() (err error) {
 		}
 		defer stop()
 		standby.address = address
-	} else if os.Getenv("GAP_ORDER") != "" {
+	} else if os.Getenv("GAP_ORDER") != "" && !multi {
 		standby.reverse = &gapRelay{source: standby.conn, release: make(chan struct{})}
 		if os.Getenv("STREAM_COMMIT") != "" {
 			standby.reverse.disconnect = make(chan struct{})
@@ -487,7 +507,7 @@ func globalRestore() (err error) {
 	}
 	pairs := [][2]*restoreCluster{{active, standby}, {standby, active}}
 	var replica *restoreCluster
-	if os.Getenv("EVALS_SCENARIO") == "namespace_peer" {
+	if multi || os.Getenv("EVALS_SCENARIO") == "namespace_peer" {
 		replica = &restoreCluster{name: "replica"}
 		defer func() { err = errors.Join(err, replica.close()) }()
 		if err := replica.start(ctx, 2000); err != nil {
@@ -495,6 +515,9 @@ func globalRestore() (err error) {
 		}
 		pairs = append(pairs, [2]*restoreCluster{active, replica}, [2]*restoreCluster{replica, active})
 		for _, peer := range []*restoreCluster{standby, replica} {
+			if multi {
+				continue
+			}
 			observer := &gapRelay{source: peer.conn, namespaceTarget: peer.name}
 			address, stop, err := observer.listen()
 			if err != nil {
@@ -530,6 +553,9 @@ func globalRestore() (err error) {
 	}
 	for _, pair := range pairs {
 		address := pair[1].address
+		if multi && pair[0] == standby && pair[1] == active {
+			address = standby.relayAddress
+		}
 		if pair[1] == standby && outboundAddress != "" {
 			address = outboundAddress
 		}
@@ -554,10 +580,14 @@ func globalRestore() (err error) {
 		return err
 	}
 	name := "restore-" + uuid.NewString()
+	members := []*replicationpb.ClusterReplicationConfig{{ClusterName: active.name}, {ClusterName: standby.name}}
+	if multi {
+		members = append(members, &replicationpb.ClusterReplicationConfig{ClusterName: replica.name})
+	}
 	if err := awaitRestore(ctx, "Go registered replicated namespace", func(ctx context.Context) error {
 		_, err := active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
 			Namespace: name, IsGlobalNamespace: true, ActiveClusterName: active.name,
-			Clusters:                         []*replicationpb.ClusterReplicationConfig{{ClusterName: active.name}, {ClusterName: standby.name}},
+			Clusters:                         members,
 			WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
 		})
 		return err
@@ -566,6 +596,12 @@ func globalRestore() (err error) {
 	}
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
+	}
+	if multi {
+		if err := replica.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
+			return err
+		}
+		return multiPeerCleanup(ctx, active, standby, replica, name, relay.cleanup)
 	}
 	if os.Getenv("EVALS_SCENARIO") == "namespace_peer" {
 		return namespacePeer(ctx, active, standby, replica)

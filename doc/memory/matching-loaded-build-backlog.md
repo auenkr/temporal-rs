@@ -1,0 +1,118 @@
+# Loaded build IDs in partition reports
+
+Base `b4d3a0548` pins Go `6f1263af4e13f70502187053004d4680d582e043`.
+The release audit at `bef6b20a2` pairs 44 RPCs by caller and status.
+An OK response can still describe the wrong physical backlog.
+
+In Go's `service/matching/task_queue_partition_manager.go`, `describe`
+checks loaded V2 IDs and both version string formats before parsing an
+unknown selector. Rust previously checked only the older version format
+before parsing. An assigned V2 ID like `legacy:blue` then selected a
+different physical queue with the same response key and zero tasks.
+The fix changes lookup only. No task records or persistence keys change.
+
+The Matching describe Actions fixture adds a workflow task to partition 1
+of an isolated family per owner. It requires one entry and one backlogged
+task for that ID, then compares normalized protobufs. Existing disposable
+database and peer guards apply. This case assumes only one loaded queue
+matches the string. Go map iteration gives no stable tie breaker if two
+loaded queues share the same external name. Actions 52581960493 passed at
+`849ad7b0d`, including this case.
+
+## Version sets, sticky partitions and idle partitions
+
+Go differences found by reading `describe`, `getPhysicalQueue` and
+`getVersionedQueue` in the same file, on branch `t3/claude-matching-backlog`:
+
+- A task of a version set is stored in the unversioned queue; the queue of
+  the set only matches it. Go has no name for a set in the response, so a
+  loaded set is described as the unversioned queue under the empty key.
+  Rust described the queue of the set under that same key, which could hide
+  the real backlog from DescribeTaskQueuePartition, the partition scaler
+  and `approximate_backlog_count`.
+- `__unversioned__` as a build ID selects any loaded queue without a
+  deployment. Without one, it is an ordinary build ID.
+- Partitions without versioning (sticky, worker commands) reject versioned
+  queues with Internal. Rust created one, with the same database name as
+  the default queue of that partition.
+- Describing with `OnlyIfLoaded` marks nothing alive, and otherwise only
+  the described queues. Rust always marked the default queue when it looked
+  up a versioned one. The scaler describes this way, with version names, so
+  its polls could keep idle partitions loaded. ForceLoadTaskQueuePartition
+  does not mark a loaded partition alive in Go either.
+
+Use `Manager::physical` for tasks and polls, and `physical_unmarked` for
+reports.
+
+The fixture tests idle partitions 5 and 6, above the read count of 3. A root
+that is loaded again loads the partitions below it, which would hide the
+unloading. `describe.yaml` sets an idle time of 8 seconds for those queues only.
+Matching serves metrics on 9097 for `EVALS_SCENARIO=matching_describe`.
+
+Metrics reporters turn `-` into `_` in tag values: queue `set-go` is
+reported as `set_go`. Go also failed the first gauge check because of this.
+
+Results on Actions:
+
+- 52585083653, `9fffcef46`, new cases without the fix: Go passed all but the
+  gauge check. Rust failed the version set, `__unversioned__`, sticky and idle
+  cases. The gauge check was wrong then, so Rust's old gauge was never measured.
+- 52588706071, `d5ef0b057`: comparison passed, including the gauge. Idle
+  partitions unloaded after about 8.0 seconds in Go and 8.1 in Rust.
+- 52588634399, `d5ef0b057`: Clippy, unit tests, Go reference cases and
+  backlog interop on SQLite, PostgreSQL and MySQL passed.
+
+Limits:
+
+- The comparison swaps Matching only, on PostgreSQL.
+
+## Eager grants and worker commands
+
+Branch `t3/claude-matching-eager-liveness`, on top of the branch above. When the
+default queue of a partition is idle, the whole partition unloads, so marking
+it alive for too many requests keeps idle partitions loaded.
+
+Mismatches, both confirmed against Go and fixed:
+
+- `GrantEagerDispatch` marks only the queues whose backlog it reads: the granted
+  one, and the default queue if the version is current or actively ramping. Rust
+  marked the default queue for every versioned item. `eager_targets` now uses
+  `physical_unmarked`; `backlog_priority` does the marking.
+- For tasks, Go resolves the queue first and marks the default queue only if that
+  worked. Rust marked it first, so Nexus tasks that a worker command partition
+  rejects (its family has a current version) kept it loaded. `Manager::physical`
+  now marks after the lookup.
+
+Worker command behavior that already matched: versioned describe selectors fail
+with Internal, eager grants with InvalidArgument, a command without a poller times
+out about 100 ms before its deadline (1 second for other Nexus tasks), and a
+versioned worker gets commands from the default queue and can answer them.
+
+A worker command partition has the same `PartitionKey` as the Nexus root of its
+family, in Go and Rust. Whichever loads first serves both. The first version of the
+check used one family for both and failed for Go too. Use separate families.
+
+The check polls every 1.3 seconds. With 1 second, requests met the 8 second idle
+time and could load the partition again before the check saw it unloaded.
+
+Results on Actions:
+
+- 52595487367, `37f6d9ca0`, the final check with the fix reverted: Go passed. Rust
+  kept both partitions loaded for the full 40 seconds and failed only that.
+- 52595423790, `0d891914e`: comparison passed. Partitions with grants for another
+  version unloaded after 9.1 (Go) and 9.2 seconds (Rust), with rejected commands
+  after 8.9 and 9.0. Grants for the current version, unversioned grants and
+  versioned Nexus tasks kept theirs loaded for 20 seconds in both.
+- 52593303890, `4a8676acf`, same Rust code: Clippy, unit tests, Go reference cases
+  and backlog interop on SQLite, PostgreSQL and MySQL passed.
+- 52593210022 and 52593258359 failed because of the shared family described above.
+
+Limits:
+
+- The comparison swaps Matching only, on PostgreSQL, with one Matching host. It
+  calls Matching directly, not through History.
+- A ramping version and rejections caused by assignment rules or version sets were
+  only compared by reading.
+- Found by reading, not changed or tested: `add_spooled_task` in `engine.rs` marks
+  the default queue through `physical` when it moves a backlog task to a versioned
+  queue. Go's `AddSpooledTask` does not.

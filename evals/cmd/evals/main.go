@@ -383,6 +383,18 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 			scenarios.HistoryEagerLost("history_eager_lost_cancel", impl["history"]),
 		}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_inactive" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityInactive}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_metrics" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityMetrics}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_force" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityForce}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_activity_start" {
+		selected = []scenarios.Scenario{scenarios.HistoryActivityStart}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_activity_terminal" {
 		selected = []scenarios.Scenario{scenarios.HistoryActivityTerminal}
 	}
@@ -1136,6 +1148,12 @@ func serverEnvironment() ([]string, error) {
 	}
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "pause_handoff" || focus == "history_activity_admin" {
 		dynamicConfig, err = filepath.Abs("config/pause.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_update_handoff" {
+		dynamicConfig, err = filepath.Abs("config/scheduler-update.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_catchup" {
+		dynamicConfig, err = filepath.Abs("config/scheduler-catchup.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "retention" {
 		dynamicConfig, err = filepath.Abs("config/retention.yaml")

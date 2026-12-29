@@ -1,0 +1,16 @@
+name: History activity start race
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: history_activity_start
+      frontend: go
+      history: rust
+      matching: go
+      worker: go
+      iterations: '1'

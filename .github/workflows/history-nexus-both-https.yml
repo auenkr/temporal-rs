@@ -1,0 +1,16 @@
+name: Nexus HTTPS starts, inherited cancellations and native HTTPS callbacks
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  callbacks:
+    strategy:
+      fail-fast: false
+      matrix:
+        frontend: [go, rust]
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: nexus_tls_successor
+      native_https: true
+      rust_inbound_frontend: ${{ matrix.frontend == 'rust' }}
