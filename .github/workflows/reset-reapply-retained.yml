@@ -1,0 +1,42 @@
+name: Retained History options RPC evidence and formatting
+on:
+  push:
+    branches: [wip/dec30-6d9c48-reapply-options]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  retained:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=df2626ab4db02fb5321920cbd63e003d0d56e09f
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts/18174814716"
+          gh api "$api" > meta.json
+          jq -e --arg sha "$sha" '.workflow_run.id==52592028740 and .workflow_run.head_sha==$sha and .name=="history-direct-reapply-rust"' meta.json
+          gh api "$api/zip" > saved.zip
+          echo "$(jq -r '.digest|split(":")[1]' meta.json)  saved.zip" | sha256sum -c
+          unzip -q saved.zip
+          trace=$(find . -name reapply.trace -print -quit)
+          test "$(grep -c '^ReapplyEvents peer=127.0.0.1:7234 ' "$trace")" = 29
+          test "$(grep -c '^remote options verified$' "$trace")" = 2
+          test "$(grep -c '^remote updates verified$' "$trace")" = 2
+          test "$(grep -c '^ReapplyEvents peer=.* phase=0 events=2 code=Unimplemented .*time skipping' "$trace")" = 1
+          grep '^options SQL ' "$trace" | sed 's/run=[^ ]* //' > rows
+          test "$(wc -l < rows)" = 14
+          diff -u <(head -7 rows) <(tail -7 rows)
+          git diff --exit-code "$sha" HEAD -- evals
+          test -z "$(gofmt -l evals/cmd/evals/history_{direct_reapply,reapply_options,replication_reapply}.go)"
+          file=crates/temporal-history/src/engine/reset/reapply.rs
+          git show "$sha:rust/$file" > old.rs
+          cd rust
+          rustup toolchain install --no-self-update --component rustfmt
+          rustfmt --edition 2024 ../old.rs
+          cmp ../old.rs "$file"
+          rustfmt --edition 2024 --check "$file"
