@@ -285,7 +285,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 	preack := os.Getenv("LIST_PAUSED_PREACK") == "1"
 	var verifyReplay func(int)
 	var crashInGap func(*cluster.Cluster)
-	var checkpoint func(context.Context)
+	var checkpoint func(context.Context, int)
 	for _, owner := range []string{source, target} {
 		if owner == target {
 			if crash {
@@ -294,7 +294,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 					for _, s := range seeds {
 						runs[s.req.ScheduleId] = s.run
 					}
-					verifyReplay, crashInGap, checkpoint = pausedCommitObserver(t, ctx, nsID, frontend, runs, before["history"])
+					verifyReplay, crashInGap, checkpoint = pausedCommitObserver(t, ctx, nsID, frontend, runs, before["history"], api, ns, original)
 				}
 				require.NoError(t, c.CrashService("history"))
 				require.NotContains(t, c.PIDs(), "history")
@@ -424,9 +424,13 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 				}
 				observe, cancel := context.WithTimeout(t.Context(), 7*time.Minute)
 				defer cancel()
-				checkpoint(observe)
+				checkpoint(observe, pid)
 				require.Equal(t, pid, c.PIDs()["history"])
-				t.Log("paused checkpoint acked=3 removed=3 unchanged targets=0")
+				if os.Getenv("LIST_PAUSED_CRASH_HOUR") == "1" {
+					t.Log("hour boundary old=3 fresh=3 acknowledged removed targets=0")
+				} else {
+					t.Log("paused checkpoint acked=3 removed=3 unchanged targets=0")
+				}
 			}
 		}
 		if gate != nil {
@@ -441,7 +445,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_paused();`)
 	t.Logf("verified paused handoff frontend=%s from=%s to=%s roots=3 crash=%t", frontend, source, target, crash)
 }
 
-func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend string, runs map[string]string, source int) (func(int), func(*cluster.Cluster), func(context.Context)) {
+func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend string, runs map[string]string, source int, api ws.WorkflowServiceClient, ns string, descriptions map[string]*ws.DescribeScheduleResponse) (func(int), func(*cluster.Cluster), func(context.Context, int)) {
 	t.Helper()
 	require.Len(t, runs, 3)
 	require.Equal(t, "temporal_list_"+frontend, os.Getenv("DBNAME"))
@@ -528,9 +532,25 @@ func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend stri
 		}
 		require.Equal(t, original, snapshot(ctx))
 	}
-	return check, crashInGap, func(observe context.Context) {
+	return check, crashInGap, func(observe context.Context, pid int) {
+		expected := original
+		if os.Getenv("LIST_PAUSED_CRASH_HOUR") == "1" {
+			require.Equal(t, "1", os.Getenv("LIST_PAUSED_SECOND_CRASH"))
+			boundary := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
+			early := boundary.Add(-5 * time.Second)
+			require.Less(t, time.Until(boundary), 3*time.Minute)
+			require.True(t, time.Now().Before(early))
+			time.Sleep(time.Until(early))
+			require.Equal(t, original, snapshot(observe))
+			fresh := observePausedTick(t, ctx, store, vis, nsID, runs, tasks, pid, boundary, api, ns, descriptions)
+			expected = snapshot(observe)
+			waitVisibilityCheckpoint(t, observe, store, fresh, 3)
+			for run, task := range tasks {
+				require.NoFile(t, filepath.Join(os.Getenv("EVAL_VISIBILITY_ACK_DIR"), fmt.Sprintf("%d-%s-%d", pid, run, task.task.TaskId)))
+			}
+		}
 		waitVisibilityCheckpoint(t, observe, store, tasks, 3)
-		require.Equal(t, original, snapshot(observe))
+		require.Equal(t, expected, snapshot(observe))
 		for id, run := range runs {
 			require.Equal(t, run, listChasmRoot(t, observe, nsID, id))
 			var targets int
@@ -538,6 +558,77 @@ func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend stri
 			require.Zero(t, targets)
 		}
 	}
+}
+
+func observePausedTick(t *testing.T, ctx context.Context, store, vis *pgx.Conn, nsID string, runs map[string]string, tasks map[string]visibilityCheckpointTask, pid int, boundary time.Time, api ws.WorkflowServiceClient, ns string, descriptions map[string]*ws.DescribeScheduleResponse) map[string]visibilityCheckpointTask {
+	t.Helper()
+	type projection struct {
+		version int64
+		next    string
+		xmin    string
+		memo    []byte
+	}
+	read := func(id string) projection {
+		t.Helper()
+		var r projection
+		require.NoError(t, vis.QueryRow(ctx, `SELECT _version, search_attributes->>'TemporalDatetime01', xmin::text, memo
+FROM executions_visibility WHERE namespace_id=$1 AND workflow_id=$2 AND run_id=$3
+AND close_time IS NULL AND (search_attributes->>'TemporalSchedulePaused')::boolean`, nsID, id, runs[id]).Scan(&r.version, &r.next, &r.xmin, &r.memo))
+		return r
+	}
+	old := map[string]projection{}
+	for id, run := range runs {
+		old[id] = read(id)
+		require.Equal(t, tasks[run].task.TaskId, old[id].version)
+		require.Equal(t, boundary.Format(time.RFC3339), old[id].next)
+	}
+	require.True(t, time.Now().Before(boundary))
+	time.Sleep(time.Until(boundary))
+	deadline := boundary.Add(45 * time.Second)
+	fresh := map[string]visibilityCheckpointTask{}
+	for id, run := range runs {
+		r := read(id)
+		for r.version == old[id].version && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+			r = read(id)
+		}
+		require.Greater(t, r.version, old[id].version)
+		require.NotEqual(t, old[id].xmin, r.xmin)
+		require.NotEqual(t, old[id].memo, r.memo)
+		require.Equal(t, boundary.Add(time.Hour).Format(time.RFC3339), r.next)
+		shard := tasks[run].shard
+		var data []byte
+		require.NoError(t, store.QueryRow(ctx, "SELECT data FROM visibility_tasks WHERE shard_id=$1 AND task_id=$2", shard, r.version).Scan(&data))
+		var task persistence.VisibilityTaskInfo
+		require.NoError(t, proto.Unmarshal(data, &task))
+		require.Equal(t, run, task.RunId)
+		require.Equal(t, nsID, task.NamespaceId)
+		require.Equal(t, id, task.WorkflowId)
+		require.Equal(t, r.version, task.TaskId)
+		info := task.GetChasmTaskInfo()
+		require.Equal(t, farm.Fingerprint32([]byte("scheduler.scheduler")), info.GetArchetypeId())
+		require.Equal(t, farm.Fingerprint32([]byte("core.visTask")), info.GetTypeId())
+		fresh[run] = visibilityCheckpointTask{shard, &task}
+		path := filepath.Join(os.Getenv("EVAL_VISIBILITY_ACK_DIR"), fmt.Sprintf("%d-%s-%d", pid, run, r.version))
+		require.EventuallyWithT(t, func(check *assert.CollectT) {
+			marker, err := os.ReadFile(path)
+			require.NoError(check, err)
+			require.Equal(check, "committed", string(marker))
+		}, 5*time.Second, 50*time.Millisecond)
+		d, err := api.DescribeSchedule(ctx, &ws.DescribeScheduleRequest{Namespace: ns, ScheduleId: id})
+		require.NoError(t, err)
+		require.True(t, proto.Equal(descriptions[id].Schedule, d.Schedule))
+		require.True(t, proto.Equal(descriptions[id].Info.CreateTime, d.Info.CreateTime))
+		require.Equal(t, descriptions[id].ConflictToken, d.ConflictToken)
+		require.Zero(t, d.Info.ActionCount)
+		require.Empty(t, d.Info.RunningWorkflows)
+		require.Len(t, d.Info.FutureActionTimes, 10)
+		for i, at := range d.Info.FutureActionTimes {
+			require.Equal(t, boundary.Add(time.Duration(i+1)*time.Hour), at.AsTime())
+		}
+		t.Logf("fresh hourly task pid=%d run=%s shard=%d old=%d new=%d next=%s->%s token=1", pid, run, shard, old[id].version, r.version, old[id].next, r.next)
+	}
+	return fresh
 }
 
 func checkPausedWithoutOwner(t *testing.T, ctx context.Context, nsID, id, run string, original *ws.DescribeScheduleResponse) {

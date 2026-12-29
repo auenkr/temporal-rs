@@ -1,8 +1,6 @@
-name: Uninterrupted paused schedule hourly refresh
+name: Paused hourly visibility after second History crash
 on:
-  push:
-    branches: [wip/dec29-8fbc44-paused-hour]
-    paths-ignore: ['doc/**']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -25,7 +23,13 @@ jobs:
       LIST_CHASM: scheduler
       LIST_HISTORY: ${{ matrix.history }}
       LIST_ORDINARY_PAUSED: '1'
-      LIST_PAUSED_HOUR: '1'
+      LIST_HISTORY_SWAP: '1'
+      LIST_PAUSED_CRASH: '1'
+      LIST_PAUSED_PREACK: '1'
+      LIST_PAUSED_CHECKPOINT: '1'
+      LIST_PAUSED_SECOND_CRASH: '1'
+      LIST_PAUSED_ONE_SHARD: '1'
+      LIST_PAUSED_CRASH_HOUR: '1'
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -62,15 +66,16 @@ jobs:
           git diff --exit-code -- worker/testdata
           cp worker/testdata/migration_list_{test,chasm_test,pending_test}.go cmd/evals/
           go test -mod=mod -c -o ../bin/list.test ./cmd/evals
+          python3 worker/testdata/visibility_preack.py
           cd ../go
-          go build -o "$GO_SERVER" ./cmd/server
+          go build -overlay "$RUNNER_TEMP/visibility.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Build isolated paused creation without the scheduler chain
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --features temporal-history/eval-paused-create
-      - name: Observe one natural UTC hour boundary without replacement
+      - name: Observe a natural UTC hour boundary after two crashes
         working-directory: evals
         run: |
           set -euo pipefail
@@ -80,11 +85,13 @@ jobs:
             export RESULTS="$GITHUB_WORKSPACE/results/$frontend"
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
-            delay=$(( (3600 - $(date +%s) % 3600 - 110 + 3600) % 3600 ))
+            delay=$(( (3600 - $(date +%s) % 3600 - 135 + 3600) % 3600 ))
             echo "Waiting $delay seconds before fixture startup"
             sleep "$delay"
-            if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
-               [[ $(grep -c 'hourly refresh .*targets=0' "$RESULTS/test.log") != 3 ]]; then
+            if ! ../bin/list.test -test.v -test.timeout=12m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
+               [[ $(grep -c 'second crash .*acked=false present=false' "$RESULTS/test.log") != 3 ]] ||
+               [[ $(grep -c 'fresh hourly task .*token=1' "$RESULTS/test.log") != 3 ]] ||
+               ! grep -Fq 'hour boundary old=3 fresh=3 acknowledged removed targets=0' "$RESULTS/test.log"; then
               failed=1
               PGPASSWORD="$SQL_PASSWORD" PGOPTIONS='-c default_transaction_read_only=on' \
                 psql -X -h "$SQL_HOST" -U "$SQL_USER" -d "$VISIBILITY_DBNAME" -v ON_ERROR_STOP=1 \
