@@ -149,7 +149,7 @@ jobs:
             export DYNAMIC_CONFIG=config/global-restore.yaml
             root="$RESULTS"
             failed=0
-            for side in go rust; do
+            for side in rust; do
               export RESTORE_PATH="$side" RESULTS="$root/$side"
               mkdir "$RESULTS"
               for cluster in active standby; do

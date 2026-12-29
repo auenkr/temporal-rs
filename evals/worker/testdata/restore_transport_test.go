@@ -14,6 +14,7 @@ import (
 	enums "go.temporal.io/api/enums/v1"
 	op "go.temporal.io/api/operatorservice/v1"
 	replication "go.temporal.io/api/replication/v1"
+	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
@@ -119,12 +120,27 @@ func TestRestoreTransport(t *testing.T) {
 	pending()
 	must(os.WriteFile(filepath.Join(dir, "target.id"), []byte(id), 0600))
 	a.env = append(a.env, "WORKER_GRPC_PORT=9239", "WORKER_MEMBERSHIP_PORT=8939", "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
+	if side == "rust" {
+		// The bootstrap Go host serves replication but never polls the control queue.
+		a.env = append(a.env, "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1")
+	}
 	owner, err := a.launch(ctx, os.Getenv(strings.ToUpper(side)+"_SERVER"), "scoped-"+side, "worker")
 	must(err)
 	defer stopRestoreServer(owner)
 	identity := fmt.Sprintf("restore-go-%d@%s", owner.Process.Pid, control)
 	if side == "rust" {
-		identity = fmt.Sprintf("temporal-system@rust-global-%d@%s", owner.Process.Pid, control)
+		host, err := os.Hostname()
+		must(err)
+		identity = "temporal-system@" + host
+		_, err = verifiedExecutable(owner.Process.Pid, side)
+		must(err)
+		for _, kind := range []enums.TaskQueueType{enums.TASK_QUEUE_TYPE_WORKFLOW, enums.TASK_QUEUE_TYPE_ACTIVITY} {
+			require.Eventually(t, func() bool {
+				r, err := scoped.WorkflowService().DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{Namespace: control, TaskQueue: &tq.TaskQueue{Name: "default-worker-tq"}, TaskQueueType: kind})
+				return err == nil && len(r.Pollers) == 1 && r.Pollers[0].Identity == identity
+			}, 40*time.Second, 200*time.Millisecond, kind)
+			t.Logf("scoped poller pid=%d kind=%s identity=%s", owner.Process.Pid, kind, identity)
+		}
 	}
 	run, err := scoped.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "restore-transport", TaskQueue: "default-worker-tq", WorkflowExecutionTimeout: 90 * time.Second}, restore.WorkflowName, job)
 	must(err)
