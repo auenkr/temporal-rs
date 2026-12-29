@@ -88,3 +88,51 @@ mutations. The final workflow is manual only.
 |---|---|---|
 | Go → Rust | `01a2c20c-a0e2-736a-a793-3e19cef8aa1b` | `01a2c20c-a0e2-73de-ba84-56a4ba59e210` |
 | Rust → Go | `967b499e-ab0b-43d2-856c-1e10ca66c83c` | `dd8d0a6d-27fe-4900-be11-ebef48b2ed25` |
+
+## Abrupt History loss while 25 callbacks are held
+
+Choose `crash_history` on the manual handoff workflow. The default retains
+graceful replacement. The crash option requires the dedicated window
+handoff mode and uses separate artifact name `sdk-window-crash`.
+
+The launcher waits for the original 25 callbacks, reads open SQL and
+kills only the original History process. It requires a reaped SIGKILL
+exit with the original PID. While History is absent it takes a third
+snapshot stage named `reaped` and compares it to the pre-kill state.
+Recovery verifies the new executable and the checker compares manifests
+to ensure all other service processes stayed in place. The last open
+SQL snapshot precedes callback release. All three must contain identical
+activity starts and the same branch, run and 29-event history.
+
+The workflow still permits one attempt per activity. The callback log
+records index, attempt, run, worker PID and a task-token fingerprint.
+No raw token is saved. The gRPC interceptor separately records completion
+responses by fingerprint. Only transient Unavailable, DeadlineExceeded
+or ResourceExhausted observations followed by success are permitted.
+The checker inserts one synthetic transient response as a positive
+control and rejects a changed death PID, a second attempt, a repeated
+callback and a duplicate durable completion. Retries below the interceptor
+are unobserved. This probe holds callbacks until the new owner is ready,
+so it does not test loss of an in-flight completion response.
+
+[Crash comparison 52534517891](https://github.com/auenkr/temporal-rs/actions/runs/52534517891/job/162536219923)
+passed at `e70b29b75` with [artifact 18148689663](https://github.com/auenkr/temporal-rs/actions/runs/52534517891/artifacts/18148689663).
+Each direction had 250 callback entries, 250 durable completions, zero
+observed completion RPC retries and zero pending rows at close. SDK
+replay, both cursor traversals and all SQL checks passed. The original
+25 pending starts were identical before SIGKILL, after reaping and
+after recovery. The synthetic retry is a checker control only.
+
+| History | Run | Old → new PID | Events | Pages at 31 / 127 |
+|---|---|---|---:|---|
+| Go → Rust | `01a2c215-e3fa-7048-9f09-91ba3253da62` | 24572 → 24754 | 1472 | 24 / 6 |
+| Rust → Go | `3a52071e-3e1b-4b82-824c-6730bb742ae5` | 25234 → 25405 | 1499 | 25 / 6 |
+
+[Retained check 52535956922](https://github.com/auenkr/temporal-rs/actions/runs/52535956922/job/162541191921)
+verified the three producer identities and digests, reran the public
+checker on static, graceful and abrupt pairs and confirmed identical
+ordered results across graceful and abrupt cases. The 27-event difference
+is nine workflow task triplets. Go → Rust had 240 scheduled, started
+and completed workflow tasks, Rust → Go had 249 of each. Both had 250
+activity schedules, starts and completions with no other event count
+differences. Take the net change from `187f7a704` for manual-only use.
