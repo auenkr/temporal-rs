@@ -144,6 +144,11 @@ The lane `baseline` has no step 2. It also compares the rendered configurations,
 and runs the negative check. Each lane uploads `evals-<combination>`. The job `All combinations passed` reads
 all 23 results and fails if one is missing, did not pass, ran other services than it should, or ran other scenarios.
 
+First run: [52551572677](https://github.com/auenkr/temporal-rs/actions/runs/52551572677) on `308ed946c`, all 23 results
+passed with 22 scenarios each. It took 24 minutes from the first job's start, against 89 for the sequential
+[52532100787](https://github.com/auenkr/temporal-rs/actions/runs/52532100787). Build Rust took 12 minutes and a lane 6 to 10. It uses up to
+nine runners at once and more runner time in total (seven more baselines), so it can take longer when the queue is full.
+
 - A failed lane can be repeated alone: `gh run rerun <id> --failed`. The binaries are kept for three days.
 - If the server registers another service, the lanes fail with a message until the list of lanes includes it.
 - `ci.yml` and `evals-matrix.yml` save the Rust cache on `main` only. Branches cannot read each other's caches, and

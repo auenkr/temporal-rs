@@ -3,7 +3,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "worker/**", wip/dec29-ci-parallel]
+    branches: [main, "worker/**"]
     paths-ignore: ["doc/**", "**.md"]
   pull_request:
     paths-ignore: ["doc/**", "**.md"]
