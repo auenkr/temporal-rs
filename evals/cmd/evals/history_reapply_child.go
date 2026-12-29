@@ -22,8 +22,8 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func resetChildRedirect(ctx context.Context, active *restoreCluster, db *workerCluster, name, ns, target string, deleted bool) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+func resetChildRedirect(suite context.Context, active *restoreCluster, db *workerCluster, name, ns, target string, deleted bool) error {
+	ctx, cancel := context.WithTimeout(suite, 3*time.Minute)
 	defer cancel()
 	parent, child := smokeStartRequest(name), smokeStartRequest(name)
 	if deleted {
@@ -111,7 +111,7 @@ func resetChildRedirect(ctx context.Context, active *restoreCluster, db *workerC
 		fmt.Printf("removed recorded parent=%s current=%s\n", base.RunId, current.RunId)
 	}
 	if target != "" {
-		if err := swapPendingChild(ctx, active, db, parent, base, current, execution, target, deleted); err != nil {
+		if err := swapPendingChild(suite, ctx, active, db, parent, base, current, execution, target, deleted); err != nil {
 			return err
 		}
 	}
@@ -234,7 +234,7 @@ WHERE e.run_id=decode('%x','hex') AND e.next_event_id=10 AND c.status=1 AND p.in
 }
 
 // Keep the child unpolled until the replacement has taken the parent shard.
-func swapPendingChild(ctx context.Context, active *restoreCluster, db *workerCluster, parent *wf.StartWorkflowExecutionRequest, base, current, child *common.WorkflowExecution, target string, deleted bool) error {
+func swapPendingChild(suite, ctx context.Context, active *restoreCluster, db *workerCluster, parent *wf.StartWorkflowExecutionRequest, base, current, child *common.WorkflowExecution, target string, deleted bool) error {
 	b, p, c := uuid.MustParse(base.RunId), uuid.MustParse(current.RunId), uuid.MustParse(child.RunId)
 	snapshot := func() (string, int64, error) {
 		row, err := db.sql(ctx, fmt.Sprintf(`SELECT e.db_record_version,encode(m.data,'hex'),encode(k.data,'hex'),
@@ -270,7 +270,8 @@ WHERE e.run_id=decode('%x','hex') AND pc.status=1 AND kc.status=1 AND e.next_eve
 		return err
 	}
 	swap := resetSwap{target: target, nextID: 11}
-	if err := swap.replace(ctx, active, db, parent, current.RunId, version); err != nil {
+	// launch uses exec.CommandContext. The next case needs this same owner.
+	if err := swap.replace(suite, active, db, parent, current.RunId, version); err != nil {
 		return err
 	}
 	if after, _, err := snapshot(); err != nil || before != after {
