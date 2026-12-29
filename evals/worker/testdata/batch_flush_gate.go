@@ -1,5 +1,5 @@
-// Overlaid into the pinned Go Frontend. Fails one page fetch of a batch while the
-// heartbeat with its latest checkpoint is on its way to History.
+// Overlaid into the pinned Go Frontend. Fails one page fetch of a batch while its latest
+// checkpoint is still in the Worker (buffered) or on its way to History (inflight).
 package frontend
 
 import (
@@ -49,10 +49,12 @@ func batchFlushList(ctx context.Context, request *workflowservice.ListWorkflowEx
 	if !ready {
 		return nil
 	}
-	select {
-	case <-ctx.Done():
-		return errors.Join(ctx.Err(), os.WriteFile(filepath.Join(dir, "list-expired"), nil, 0600))
-	case <-g.arrived:
+	if os.Getenv("BATCH_FLUSH_MODE") == "inflight" {
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), os.WriteFile(filepath.Join(dir, "list-expired"), nil, 0600))
+		case <-g.arrived:
+		}
 	}
 	if err := os.WriteFile(filepath.Join(dir, "list-refused"), nil, 0600); err != nil {
 		return err
@@ -61,8 +63,8 @@ func batchFlushList(ctx context.Context, request *workflowservice.ListWorkflowEx
 	return serviceerror.NewFailedPrecondition("eval page fetch")
 }
 
-// batchFlushBeat holds the heartbeat that arrives during the held page fetch until half a
-// second after the refusal, then lets it go on to History.
+// batchFlushBeat records the first heartbeat after the page fetch began. In flight, it holds that
+// heartbeat until half a second after the refusal, then lets it go on to History.
 func batchFlushBeat(ctx context.Context, request *workflowservice.RecordActivityTaskHeartbeatRequest) error {
 	dir := flushDir(request.GetNamespace())
 	if dir == "" || !strings.HasPrefix(request.GetIdentity(), "temporal-system@") || len(request.GetDetails().GetPayloads()) != 1 {
@@ -96,14 +98,16 @@ func batchFlushBeat(ctx context.Context, request *workflowservice.RecordActivity
 		return nil
 	}
 	name := "forwarded"
-	select {
-	case <-ctx.Done():
-		name = "abandoned"
-	case <-g.failed:
+	if os.Getenv("BATCH_FLUSH_MODE") == "inflight" {
 		select {
 		case <-ctx.Done():
 			name = "abandoned"
-		case <-time.After(500 * time.Millisecond):
+		case <-g.failed:
+			select {
+			case <-ctx.Done():
+				name = "abandoned"
+			case <-time.After(500 * time.Millisecond):
+			}
 		}
 	}
 	return errors.Join(ctx.Err(), os.WriteFile(filepath.Join(dir, name), nil, 0600))

@@ -105,7 +105,7 @@ func (f *fake) RecordActivityTaskHeartbeat(ctx context.Context, request *workflo
 		f.add("refused 1")
 		return nil, status.Error(codes.FailedPrecondition, "eval")
 	}
-	if f.name != "refusal" && number == 2 {
+	if (f.name == "failure" || f.name == "completion") && number == 2 {
 		f.add("arrived 2")
 		select {
 		case <-ctx.Done():
@@ -139,15 +139,17 @@ func (f *fake) probe(ctx context.Context) error {
 	}
 	f.waitFor("stored 1")
 	activity.RecordHeartbeat(ctx, 2)
-	f.waitFor("arrived 2")
-	if f.name == "failure" {
+	if f.name == "failure" || f.name == "completion" {
+		f.waitFor("arrived 2")
+	}
+	if strings.HasSuffix(f.name, "failure") {
 		return errors.New("eval")
 	}
 	return nil
 }
 
 func main() {
-	for _, name := range []string{"failure", "completion", "refusal"} {
+	for _, name := range []string{"failure", "completion", "buffered-failure", "buffered-completion", "refusal"} {
 		f := &fake{name: name}
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -166,7 +168,7 @@ func main() {
 			panic(err)
 		}
 		end := "ended completed"
-		if name == "failure" {
+		if strings.HasSuffix(name, "failure") {
 			end = "ended failed"
 		}
 		f.waitFor(end)

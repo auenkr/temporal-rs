@@ -36,6 +36,10 @@ enum Case {
     Failure,
     /// The same, but the activity completes.
     Completion,
+    /// The activity fails before its last heartbeat is sent.
+    BufferedFailure,
+    /// The activity completes before its last heartbeat is sent.
+    BufferedCompletion,
     /// The server refuses the first heartbeat for a reason that does not end the activity.
     Refusal,
 }
@@ -106,7 +110,7 @@ impl WorkflowService for Service {
             self.0.add("refused 1");
             return Err(Status::failed_precondition("eval"));
         }
-        if self.0.case != Case::Refusal && number == 2 {
+        if matches!(self.0.case, Case::Failure | Case::Completion) && number == 2 {
             self.0.add("arrived 2");
             // This future ends here if the worker gives the request up.
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -198,8 +202,10 @@ async fn run(name: &str, case: Case) -> String {
             }
             service.wait_for("stored 1").await;
             context.heartbeat(progress(2));
-            service.wait_for("arrived 2").await;
-            if case == Case::Failure {
+            if matches!(case, Case::Failure | Case::Completion) {
+                service.wait_for("arrived 2").await;
+            }
+            if matches!(case, Case::Failure | Case::BufferedFailure) {
                 return Err(Error::application("eval", "", false));
             }
             Ok(None)
@@ -216,8 +222,8 @@ async fn run(name: &str, case: Case) -> String {
         stop.clone(),
     ));
     let end = match case {
-        Case::Failure => "ended failed",
-        Case::Completion | Case::Refusal => "ended completed",
+        Case::Failure | Case::BufferedFailure => "ended failed",
+        Case::Completion | Case::BufferedCompletion | Case::Refusal => "ended completed",
     };
     fake.wait_for(end).await;
     stop.cancel();
@@ -235,6 +241,14 @@ async fn an_attempt_ends_after_its_last_heartbeat() {
     assert_eq!(events, format!("{expected}failed"));
     let events = run("completion", Case::Completion).await;
     assert_eq!(events, format!("{expected}completed"));
+}
+
+#[tokio::test]
+async fn only_a_failed_attempt_sends_what_it_held_back() {
+    let events = run("buffered-failure", Case::BufferedFailure).await;
+    assert_eq!(events, "stored 1, stored 2, ended failed");
+    let events = run("buffered-completion", Case::BufferedCompletion).await;
+    assert_eq!(events, "stored 1, ended completed");
 }
 
 #[tokio::test]

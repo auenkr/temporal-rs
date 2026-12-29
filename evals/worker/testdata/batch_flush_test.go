@@ -22,20 +22,23 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-// TestBatchFailedAttempt fails a page fetch while the newest checkpoint is in flight, replaces
-// the Worker before the retry and requires the replacement to go on from that checkpoint.
+// TestBatchFailedAttempt fails a page fetch while the newest checkpoint is buffered in the Worker
+// or in flight, replaces the Worker before the retry and requires the replacement to go on from
+// that checkpoint.
 func TestBatchFailedAttempt(t *testing.T) {
 	if os.Getenv("BATCH_FLUSH_TEST") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" {
 		t.Skip("requires disposable Actions batch fixture")
 	}
-	for _, pair := range [][2]string{
-		{cluster.Go, cluster.Go}, {cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}, {cluster.Rust, cluster.Rust},
-	} {
-		t.Run(pair[0]+"-to-"+pair[1], func(t *testing.T) { failBatchAttempt(t, pair[0], pair[1]) })
+	for _, mode := range []string{"buffered", "inflight"} {
+		for _, pair := range [][2]string{
+			{cluster.Go, cluster.Go}, {cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}, {cluster.Rust, cluster.Rust},
+		} {
+			t.Run(mode+"-"+pair[0]+"-to-"+pair[1], func(t *testing.T) { failBatchAttempt(t, mode, pair[0], pair[1]) })
+		}
 	}
 }
 
-func failBatchAttempt(t *testing.T, impl, replacement string) {
+func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	namespace := "evals-" + uuid.NewString()
@@ -44,7 +47,7 @@ func failBatchAttempt(t *testing.T, impl, replacement string) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace, "BATCH_FLUSH_DIR="+dir,
+	serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace, "BATCH_FLUSH_DIR="+dir, "BATCH_FLUSH_MODE="+mode,
 		"TEMPORAL_WORKER_FRONTEND_URL=http://"+cluster.FrontendAddress, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	services := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": impl}
@@ -161,14 +164,16 @@ func failBatchAttempt(t *testing.T, impl, replacement string) {
 	if err := c.CrashService("worker"); err != nil {
 		t.Fatal(err)
 	}
-	wait("end of the held heartbeat", func() bool { return exists("forwarded") || exists("abandoned") })
+	if !exists("held") {
+		t.Fatalf("%s lost its %s checkpoint: no heartbeat before the failure, saved %s", impl, mode, savedData)
+	}
+	wait("end of the last heartbeat", func() bool { return exists("forwarded") || exists("abandoned") })
 	held, err := os.ReadFile(filepath.Join(dir, "held"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("%s checkpoint in flight %s, saved %s, abandoned=%t", impl, held, savedData, exists("abandoned"))
 	if exists("abandoned") || string(held) != string(savedData) {
-		t.Fatalf("%s lost the checkpoint that was in flight when the attempt failed", impl)
+		t.Fatalf("%s lost its %s checkpoint: last %s, saved %s, abandoned=%t", impl, mode, held, savedData, exists("abandoned"))
 	}
 	if saved.CurrentPage < 1 || len(saved.PageToken) == 0 || saved.SuccessCount != 2*saved.CurrentPage || saved.ErrorCount != 0 || saved.TotalEstimate != count {
 		t.Fatalf("invalid checkpoint: %+v", saved)
@@ -255,5 +260,5 @@ func failBatchAttempt(t *testing.T, impl, replacement string) {
 			t.Fatalf("%s has %d cancellation requests", target.GetID(), requests)
 		}
 	}
-	t.Logf("batch failed attempt %s->%s checkpoint=kept attempt=2 saved=%d total=%d errors=0", impl, replacement, saved.SuccessCount, count)
+	t.Logf("batch failed attempt %s %s->%s checkpoint=kept attempt=2 saved=%d total=%d errors=0", mode, impl, replacement, saved.SuccessCount, count)
 }

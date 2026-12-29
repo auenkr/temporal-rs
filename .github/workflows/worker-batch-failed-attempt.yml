@@ -27,7 +27,7 @@ jobs:
           gofmt -d "$probe"
           test -z "$(gofmt -l "$probe")"
           go run "$probe" | grep '^heartbeat ' | sort | tee "$RUNNER_TEMP/go.heartbeat"
-          test "$(wc -l < "$RUNNER_TEMP/go.heartbeat")" = 3
+          test "$(wc -l < "$RUNNER_TEMP/go.heartbeat")" = 5
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -38,7 +38,7 @@ jobs:
           rustup toolchain install --no-self-update
           cargo fmt -p temporal-workflow -- --check
           cargo test --locked -p temporal-workflow --test activity_heartbeat --no-fail-fast -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/rust.log"
-          grep -oE 'heartbeat (failure|completion|refusal): .*' "$RUNNER_TEMP/rust.log" | sort > "$RUNNER_TEMP/rust.heartbeat"
+          grep -oE 'heartbeat [a-z-]+: .*' "$RUNNER_TEMP/rust.log" | sort > "$RUNNER_TEMP/rust.heartbeat"
           diff -u "$RUNNER_TEMP/go.heartbeat" "$RUNNER_TEMP/rust.heartbeat"
           cargo test --locked -p temporal-workflow
           cargo test --locked -p temporal-worker --lib batcher::
@@ -113,7 +113,7 @@ jobs:
           # One target at a time spreads the page fetches over the heartbeats.
           printf 'worker.batcherConcurrency:\n  - value: 1\n' > "$DYNAMIC_CONFIG"
           ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-      - name: Fail an attempt with its checkpoint in flight and replace Worker
+      - name: Fail an attempt before its checkpoint is durable and replace Worker
         working-directory: evals
         env:
           CGO_ENABLED: "0"
@@ -134,7 +134,9 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 18m -run '^TestBatchFailedAttempt$' ./cmd/evals | tee "$RUNNER_TEMP/flush.log"
-          for pair in go-to-go go-to-rust rust-to-go rust-to-rust; do
-            grep -F -- "--- PASS: TestBatchFailedAttempt/$pair (" "$RUNNER_TEMP/flush.log"
-            grep -E "batch failed attempt ${pair/-to-/->} checkpoint=kept attempt=2 saved=[2468] total=11 errors=0" "$RUNNER_TEMP/flush.log"
+          for mode in buffered inflight; do
+            for pair in go-to-go go-to-rust rust-to-go rust-to-rust; do
+              grep -F -- "--- PASS: TestBatchFailedAttempt/$mode-$pair (" "$RUNNER_TEMP/flush.log"
+              grep -E "batch failed attempt $mode ${pair/-to-/->} checkpoint=kept attempt=2 saved=[2468] total=11 errors=0" "$RUNNER_TEMP/flush.log"
+            done
           done
