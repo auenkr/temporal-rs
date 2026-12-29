@@ -39,13 +39,23 @@ func TestRestoreLive(t *testing.T) {
 	require.True(t, filepath.IsAbs(dir))
 	file := func(name string) string { return filepath.Join(dir, name) }
 	write := func(name string, b []byte) { must(os.WriteFile(file(name), b, 0600)) }
+	compete := os.Getenv("RESTORE_CASE") == "compete"
+	if compete {
+		cfg, err := os.ReadFile(os.Getenv("DYNAMIC_CONFIG"))
+		must(err)
+		write("compete.yaml", append(cfg, []byte("\nsystem.enableActivityEagerExecution:\n  - value: false\n")...))
+		t.Setenv("DYNAMIC_CONFIG", file("compete.yaml"))
+	}
 	env, err := serverEnvironment()
 	must(err)
 	env = append(env, "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
-	if os.Getenv("RESTORE_CASE") == "shared" {
+	if compete {
+		env = append(env, "RESTORE_COMPETE=1")
+	}
+	if os.Getenv("RESTORE_CASE") == "shared" || compete {
 		env = append(env, "RESTORE_SHARED=1")
 	}
-	if os.Getenv("RESTORE_CASE") == "overlap" || os.Getenv("RESTORE_CASE") == "shared" {
+	if os.Getenv("RESTORE_CASE") == "overlap" || os.Getenv("RESTORE_CASE") == "shared" || compete {
 		env = append(env, "RESTORE_OVERLAP=1")
 	}
 	impl := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Go}
@@ -103,7 +113,14 @@ func TestRestoreLive(t *testing.T) {
 	scoped := dial(control)
 	defer scoped.Close()
 	if path := os.Getenv("RESTORE_PATH"); path == "route-go" || path == "route-rust" {
-		checkRestoreRouting(t, ctx, sys, scoped, dial, first, func() string { return identity(first, start(first)) })
+		checkRestoreRouting(t, ctx, sys, scoped, dial, first, func() *restoreHosts {
+			pid := start(first)
+			hosts := &restoreHosts{pids: map[string]int{identity(first, pid): pid}, seen: map[string]map[string]bool{}}
+			if compete {
+				hosts.compete(t, ctx, scoped, env)
+			}
+			return hosts
+		})
 		return
 	}
 	dest := dial(target)

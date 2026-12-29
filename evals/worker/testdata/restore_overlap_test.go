@@ -18,7 +18,7 @@ import (
 )
 
 // A single PostgreSQL statement must see both pending activities before either gate opens.
-func restoreOverlap(t *testing.T, ctx context.Context, owner string, runs [2]client.WorkflowRun, counts []int64) ([2]restore.RefreshHeartbeat, func(int)) {
+func restoreOverlap(t *testing.T, ctx context.Context, hosts *restoreHosts, runs [2]client.WorkflowRun, counts []int64) ([2]restore.RefreshHeartbeat, func(int)) {
 	t.Helper()
 	must := func(err error) { t.Helper(); require.NoError(t, err) }
 	db, err := pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:5432/temporal_restore_live?sslmode=disable")
@@ -48,14 +48,18 @@ FROM activity_info_maps WHERE run_id IN (uuid_send($1::text::uuid),uuid_send($2:
 		must(rows.Err())
 		return result
 	}
-	decode := func(raw []byte) (restore.RefreshHeartbeat, bool) {
+	decode := func(i int, raw []byte) (restore.RefreshHeartbeat, bool) {
 		var info persistence.ActivityInfo
 		must(proto.Unmarshal(raw, &info))
 		var hb restore.RefreshHeartbeat
 		if info.LastHeartbeatUpdateTime == nil || info.LastHeartbeatDetails == nil {
 			return hb, false
 		}
-		require.Equal(t, owner, info.StartedIdentity)
+		require.Contains(t, hosts.pids, info.StartedIdentity)
+		if hosts.refresh[i] == "" {
+			hosts.refresh[i] = info.StartedIdentity
+		}
+		require.Equal(t, hosts.refresh[i], info.StartedIdentity)
 		require.Equal(t, int32(1), info.Attempt)
 		must(converter.GetDefaultDataConverter().FromPayloads(info.LastHeartbeatDetails, &hb))
 		return hb, len(hb.PageToken) > 0
@@ -72,7 +76,7 @@ FROM activity_info_maps WHERE run_id IN (uuid_send($1::text::uuid),uuid_send($2:
 				continue
 			}
 			must(err)
-			hb, ok := decode(row)
+			hb, ok := decode(i, row)
 			if !ok || !bytes.Equal(token, hb.PageToken) {
 				continue
 			}
@@ -83,10 +87,13 @@ FROM activity_info_maps WHERE run_id IN (uuid_send($1::text::uuid),uuid_send($2:
 			ready++
 		}
 		if ready == 2 {
+			if len(hosts.pids) == 2 {
+				require.NotEqual(t, hosts.refresh[0], hosts.refresh[1])
+			}
 			require.NotEqual(t, saved[0].PageToken, saved[1].PageToken)
 			for i, row := range raw {
 				must(os.WriteFile(base(i)+".pb", row, 0600))
-				t.Logf("simultaneous SQL run=%s id=%s processed=%d/%d token=%d bytes", runs[i].GetRunID(), runs[i].GetID(), saved[i].ProcessedCount, counts[i], len(saved[i].PageToken))
+				t.Logf("simultaneous SQL owner=%s run=%s id=%s processed=%d/%d token=%d bytes", hosts.refresh[i], runs[i].GetRunID(), runs[i].GetID(), saved[i].ProcessedCount, counts[i], len(saved[i].PageToken))
 			}
 			break
 		}
@@ -101,7 +108,7 @@ FROM activity_info_maps WHERE run_id IN (uuid_send($1::text::uuid),uuid_send($2:
 			return
 		}
 		for j := 0; j <= i; j++ {
-			hb, ok := decode(raw[j])
+			hb, ok := decode(j, raw[j])
 			require.True(t, ok)
 			require.Equal(t, saved[j], hb)
 		}

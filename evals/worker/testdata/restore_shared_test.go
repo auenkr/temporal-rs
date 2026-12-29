@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -33,7 +34,7 @@ func restoreReadDriver(ctx workflow.Context, queue string) error {
 	return workflow.ExecuteActivity(ctx, sharedRead, params, []byte{}).Get(ctx, nil)
 }
 
-func checkSharedRestoreQueue(t *testing.T, ctx context.Context, cl client.Client, owner string) {
+func checkSharedRestoreQueue(t *testing.T, ctx context.Context, cl client.Client, hosts *restoreHosts, round int) {
 	t.Helper()
 	const driverQueue = "evals-restore-read-driver"
 	const def = primitives.DefaultWorkerTaskQueue
@@ -43,6 +44,9 @@ func checkSharedRestoreQueue(t *testing.T, ctx context.Context, cl client.Client
 	defer driver.Stop()
 	read := func(id, queue string, fn, input any) []*history.HistoryEvent {
 		t.Helper()
+		if round > 0 {
+			id += fmt.Sprintf("-%d", round)
+		}
 		run, err := cl.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue, WorkflowExecutionTimeout: time.Minute}, fn, input)
 		require.NoError(t, err)
 		require.Error(t, run.Get(ctx, nil))
@@ -65,10 +69,12 @@ func checkSharedRestoreQueue(t *testing.T, ctx context.Context, cl client.Client
 	}
 	events := read("invalid-dlq", def, dlq.WorkflowName, dlq.WorkflowParams{WorkflowType: "probe-invalid"})
 	tasks := 0
+	var owner string
 	for _, event := range events {
 		require.Nil(t, event.GetActivityTaskScheduledEventAttributes())
 		if a := event.GetWorkflowTaskCompletedEventAttributes(); a != nil {
-			require.Equal(t, owner, a.Identity)
+			owner = a.Identity
+			hosts.record(t, "workflow", owner)
 			tasks++
 		}
 	}
@@ -90,7 +96,8 @@ func checkSharedRestoreQueue(t *testing.T, ctx context.Context, cl client.Client
 			if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
 				require.Zero(t, started)
 				require.Equal(t, scheduled, a.ScheduledEventId)
-				require.Equal(t, owner, a.Identity)
+				owner = a.Identity
+				hosts.record(t, q, owner)
 				require.Equal(t, int32(1), a.Attempt)
 				started = event.EventId
 			}

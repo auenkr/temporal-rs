@@ -34,6 +34,10 @@ func (wm *workerManager) startRestoreEval(options sdkworker.Options) bool {
 		panic("invalid restore target")
 	}
 	options.Identity = fmt.Sprintf("restore-go-%d@%s", os.Getpid(), control)
+	if os.Getenv("RESTORE_COMPETE") == "1" {
+		options.MaxConcurrentActivityExecutionSize = 1
+		options.DisableEagerActivities = true
+	}
 	cl := wm.sdkClientFactory.NewClient(client.Options{Namespace: control})
 	w := wm.sdkClientFactory.NewWorker(cl, primitives.DefaultWorkerTaskQueue, options)
 	for _, component := range wm.workerComponents {

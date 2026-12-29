@@ -22,7 +22,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.Client, dial func(string) client.Client, side string, start func() string) {
+func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.Client, dial func(string) client.Client, side string, start func() *restoreHosts) {
 	must := func(err error) { t.Helper(); require.NoError(t, err) }
 	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	must(err)
@@ -38,7 +38,9 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 	before := make([]*admin.GetNamespaceResponse, len(names))
 	jobs := make([]restore.RestoreJobInput, len(names))
 	counts := []int64{1, 3, 2}
-	shared := os.Getenv("RESTORE_CASE") == "shared"
+	compete := os.Getenv("RESTORE_CASE") == "compete"
+	var seeds [2]map[string]string
+	shared := os.Getenv("RESTORE_CASE") == "shared" || compete
 	overlap := os.Getenv("RESTORE_CASE") == "overlap" || shared
 	if overlap {
 		counts = []int64{3, 5, 2}
@@ -48,8 +50,14 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 		defer dest.Close()
 		for n := range counts[i] {
 			// Deliberately reuse workflow IDs across namespaces.
-			_, err := dest.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: fmt.Sprintf("shared-%d", n), TaskQueue: "unpolled"}, "target")
+			seed, err := dest.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: fmt.Sprintf("shared-%d", n), TaskQueue: "unpolled"}, "target")
 			must(err)
+			if i < 2 {
+				if seeds[i] == nil {
+					seeds[i] = map[string]string{}
+				}
+				seeds[i][seed.GetRunID()] = seed.GetID()
+			}
 		}
 		require.Eventually(t, func() bool {
 			r, err := dest.CountWorkflow(ctx, &wf.CountWorkflowExecutionsRequest{Namespace: name})
@@ -73,7 +81,7 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 			must(os.WriteFile(filepath.Join(os.Getenv("RESULTS"), file), []byte(jobs[i].NamespaceID), 0600))
 		}
 	}
-	owner := start()
+	hosts := start()
 	unchanged := func(i int) {
 		now := get(i)
 		require.True(t, proto.Equal(before[i].RestoreInfo, now.RestoreInfo))
@@ -106,14 +114,14 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 			require.Equal(t, result, memo)
 		}
 		events := scoped.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
-		var activities []string
+		var activities, owners []string
 		started, completed, failed := 0, 0, 0
 		for events.HasNext() {
 			e, err := events.Next()
 			must(err)
 			require.Nil(t, e.GetWorkflowTaskFailedEventAttributes())
 			if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil {
-				require.Equal(t, owner, a.Identity)
+				require.Contains(t, hosts.pids, a.Identity)
 			}
 			if a := e.GetActivityTaskScheduledEventAttributes(); a != nil {
 				require.Equal(t, "default-worker-tq", a.TaskQueue.Name)
@@ -123,8 +131,12 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 				activities = append(activities, a.ActivityType.Name)
 			}
 			if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
-				require.Equal(t, owner, a.Identity)
+				require.Contains(t, hosts.pids, a.Identity)
 				require.Equal(t, int32(1), a.Attempt)
+				owners = append(owners, a.Identity)
+				if overlap && failure == "" && started == 0 {
+					require.Equal(t, hosts.refresh[i], a.Identity)
+				}
 				started++
 			}
 			if a := e.GetActivityTaskFailedEventAttributes(); a != nil {
@@ -133,7 +145,8 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 				require.True(t, info.GetNonRetryable())
 				failed++
 			}
-			if e.GetActivityTaskCompletedEventAttributes() != nil {
+			if a := e.GetActivityTaskCompletedEventAttributes(); a != nil {
+				require.Equal(t, owners[completed], a.Identity)
 				completed++
 			}
 		}
@@ -141,7 +154,7 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 		require.Equal(t, len(want), started)
 		require.Equal(t, started, failed+completed)
 		require.Equal(t, failure != "", failed == 1)
-		t.Logf("owner=%s case=%s failure=%q processed=%d", owner, run.GetID(), failure, result.ProcessedCount)
+		t.Logf("activity owners=%v case=%s failure=%q processed=%d", owners, run.GetID(), failure, result.ProcessedCount)
 	}
 	for i := range 2 {
 		crossed := jobs[i]
@@ -163,9 +176,16 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 		for i := range runs {
 			runs[i] = submit(names[i], jobs[i])
 		}
-		checkpoints, advance = restoreOverlap(t, ctx, owner, runs, counts)
-		if shared {
-			checkSharedRestoreQueue(t, ctx, scoped, owner)
+		checkpoints, advance = restoreOverlap(t, ctx, hosts, runs, counts)
+		if compete {
+			for i, run := range runs {
+				again, err := scoped.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: run.GetID(), TaskQueue: "default-worker-tq", WorkflowIDConflictPolicy: enums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING}, restore.WorkflowName, jobs[i])
+				must(err)
+				require.Equal(t, run.GetRunID(), again.GetRunID())
+				t.Logf("duplicate submission retained run=%s", again.GetRunID())
+			}
+		} else if shared {
+			checkSharedRestoreQueue(t, ctx, scoped, hosts, 0)
 		}
 		for j := range jobs {
 			unchanged(j)
@@ -180,6 +200,9 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 		verify(runs[i], jobs[i], "", i)
 		if i == 1 {
 			unchanged(0)
+			if compete {
+				checkSharedRestoreQueue(t, ctx, scoped, hosts, 0)
+			}
 		}
 		unchanged(2)
 		after := get(i)
@@ -190,6 +213,13 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 	}
 	if overlap {
 		advance(-1)
+	}
+	if compete {
+		for round := 1; round <= 16 && !hosts.ready(); round++ {
+			checkSharedRestoreQueue(t, ctx, scoped, hosts, round)
+		}
+		require.True(t, hosts.ready(), "DLQ ownership %v", hosts.seen)
+		hosts.ledger(t, seeds)
 	}
 	for _, job := range jobs {
 		id := restore.WorkflowID(job.NamespaceID, job.RestoreID)
