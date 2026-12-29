@@ -31,7 +31,9 @@ mod deletion;
 mod isolation;
 pub mod migration;
 mod scanners;
-pub use deletion::{register_namespace_lookup, register_nexus_validation, register_protected_namespaces};
+pub use deletion::{
+    register_namespace_lookup, register_nexus_validation, register_protected_namespaces,
+};
 pub use scanners::Scanner;
 
 struct HistoryScan {

@@ -139,7 +139,10 @@ pub async fn validate_nexus(
         for entry in page.entries {
             let spec = entry.endpoint.spec.as_ref();
             // Go's chained protobuf getters return the empty ID for a missing worker.
-            let target = match spec.and_then(|s| s.target.as_ref()).and_then(|t| t.variant.as_ref()) {
+            let target = match spec
+                .and_then(|s| s.target.as_ref())
+                .and_then(|t| t.variant.as_ref())
+            {
                 Some(Variant::Worker(worker)) => worker.namespace_id.as_str(),
                 _ => "",
             };

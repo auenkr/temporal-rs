@@ -2,7 +2,9 @@ use crate::delete_namespace::{
     GENERATE_DELETED_NAMESPACE_NAME, MARK_NAMESPACE_DELETED, RENAME_NAMESPACE,
     generate_deleted_namespace_name, mark_namespace_deleted, rename_namespace,
     resolution::{NamespaceReader, get_namespace_info},
-    validation::{CHECK_NEXUS, CHECK_PROTECTED, EndpointPages, GET_INFO, validate_nexus, validate_protected},
+    validation::{
+        CHECK_NEXUS, CHECK_PROTECTED, EndpointPages, GET_INFO, validate_nexus, validate_protected,
+    },
 };
 use std::sync::Arc;
 use temporal_dynamicconfig::{Collection, keys};
