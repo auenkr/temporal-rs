@@ -8,45 +8,24 @@ on:
         options: [matching, history]
         default: matching
       modes:
-        description: Which services are Rust, out of go, sender, receiver, history, matching and both
-        default: '["go","matching","history","both"]'
+        description: Rust services, out of go, sender, receiver, history, matching and both, or first_second to choose for each cluster
+        default: '["go","matching_go","go_matching","matching_history","history_matching","both_go","go_both","both_history","history_both"]'
+      stamps:
+        description: Whether a retry increments the stamp of the activity
+        default: '["default","increment"]'
+  push:
+    branches: [t3/claude-history-activity-retries]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-activity-failover-start.yml']
 permissions:
   contents: read
 concurrency:
   group: history-activity-failover-start-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  paired:
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        peers: ${{ fromJSON(inputs.modes || '["go","matching","history","both"]') }}
-    services:
-      postgres:
-        image: postgres:17.5
-        env:
-          POSTGRES_USER: temporal
-          POSTGRES_PASSWORD: temporal
-        ports: ['5432:5432']
-        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      SQL_PLUGIN: postgres12
-      SQL_HOST: 127.0.0.1
-      SQL_PORT: '5432'
-      SQL_USER: temporal
-      SQL_PASSWORD: temporal
-      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
-      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
-      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      FRONTEND_IMPL: go
-      MATCHING_IMPL: go
-      WORKER_IMPL: go
-      DYNAMIC_CONFIG: config/global-restore.yaml
-      ACTIVITY_FAILOVER: 'true'
-      ACTIVITY_INACTIVE_START: ${{ inputs.probe == 'history' }}
-      ACTIVITY_MATCHING_START: ${{ inputs.probe != 'history' }}
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
     steps:
@@ -71,48 +50,101 @@ jobs:
           workspaces: rust
       - name: Build once
         run: |
-          mkdir -p bin results
-          echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA" | tee results/revision.txt >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p bin
           (cd rust && rustup toolchain install --no-self-update && cargo build --locked -p temporal-server --bin temporal-server) &
           rust=$!
-          (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
+          (cd go && CGO_ENABLED=0 go build -o ../bin/temporal-server-go ./cmd/server && CGO_ENABLED=0 go build -o ../bin/temporal-sql-tool ./cmd/tools/sql)
           (cd evals && go build -o ../bin/evals ./cmd/evals)
           wait "$rust"
+          cp rust/target/debug/temporal-server bin/temporal-server-rust
+          tar -czf bin.tgz bin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-activity-failover-bin
+          path: bin.tgz
+          retention-days: 1
+  paired:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        peers: ${{ fromJSON(inputs.modes || '["go","matching_go","go_matching","matching_history","history_matching","both_go","go_both","both_history","history_both"]') }}
+        stamp: ${{ fromJSON(inputs.stamps || '["default","increment"]') }}
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_PLUGIN: postgres12
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      PGPASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/bin/temporal-server-rust
+      DYNAMIC_CONFIG: config/global-restore.yaml
+      ACTIVITY_FAILOVER: 'true'
+      ACTIVITY_INACTIVE_START: ${{ inputs.probe == 'history' }}
+      ACTIVITY_MATCHING_START: ${{ inputs.probe != 'history' }}
+      ACTIVITY_RETRY_STAMP: ${{ matrix.stamp == 'increment' }}
+      RESTORE_RUST_PEERS: ${{ matrix.peers }}
+      RESULTS: ${{ github.workspace }}/results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: history-activity-failover-bin
       - name: Failover and failback
         working-directory: evals
         shell: bash
-        env:
-          PGPASSWORD: temporal
         run: |
+          tar -xzf ../bin.tgz -C ..
+          mkdir -p "$RESULTS"
+          echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA $RESTORE_RUST_PEERS ${{ matrix.stamp }}" > "$RESULTS/revision.txt"
           printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
           if [[ "$ACTIVITY_MATCHING_START" == true ]]; then
             printf 'matching.numTaskqueueWritePartitions:\n  - value: 1\nmatching.numTaskqueueReadPartitions:\n  - value: 1\n' >> "$DYNAMIC_CONFIG"
           fi
-          failed=0
-          for peers in ${{ matrix.peers }}; do
-            export RESTORE_RUST_PEERS="$peers" RESULTS="$GITHUB_WORKSPACE/results/$peers"
-            mkdir -p "$RESULTS"
-            for db in global_active visibility_active global_standby visibility_standby; do
-              psql -h "$SQL_HOST" -U "$SQL_USER" -d postgres -qc "DROP DATABASE IF EXISTS $db WITH (FORCE)"
-            done
-            for cluster in active standby; do
-              scripts/setup-postgres.sh "global_$cluster" "visibility_$cluster" > "$RESULTS/setup-$cluster.log" 2>&1
-            done
-            echo "::group::$peers"
-            if ../bin/evals global-restore 2>&1 | tee "$RESULTS/control.log"; then outcome=passed; else outcome=failed; failed=1; fi
-            echo "::endgroup::"
-            case "$peers" in go) want='0 0' ;; matching) want='0 2' ;; history) want='2 0' ;; both) want='2 2' ;; *) want='1 0' ;; esac
-            rust="$(grep -c ' Rust history pid=' "$RESULTS/control.log") $(grep -c ' Rust matching pid=' "$RESULTS/control.log" || true)"
-            test "$rust" = "$want" || { outcome="$outcome, wrong servers"; failed=1; }
-            echo "- $peers: $outcome" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$ACTIVITY_RETRY_STAMP" == true ]]; then
+            printf 'system.enableActivityRetryStampIncrement:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
+          fi
+          for cluster in active standby; do
+            scripts/setup-postgres.sh "global_$cluster" "visibility_$cluster" > "$RESULTS/setup-$cluster.log" 2>&1
           done
-          exit "$failed"
+          outcome=passed
+          ../bin/evals global-restore 2>&1 | tee "$RESULTS/control.log" || outcome=failed
+          case "$RESTORE_RUST_PEERS" in
+            sender) pair=history_go ;;
+            receiver) pair=go_history ;;
+            *_*) pair=$RESTORE_RUST_PEERS ;;
+            *) pair=${RESTORE_RUST_PEERS}_$RESTORE_RUST_PEERS ;;
+          esac
+          for service in history matching; do
+            for cluster in active:${pair%_*} standby:${pair#*_}; do
+              case "${cluster#*:}" in "$service"|both) want=1 ;; *) want=0 ;; esac
+              got=$(grep -c "^${cluster%:*} Rust $service pid=" "$RESULTS/control.log" || true)
+              test "$got" = "$want" || outcome="failed, $got instead of $want Rust $service in ${cluster%:*}"
+            done
+          done
+          echo "- $RESTORE_RUST_PEERS, ${{ matrix.stamp }} stamp: $outcome" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$outcome" = passed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: history-activity-failover-start-${{ matrix.peers }}
+          name: history-activity-failover-${{ matrix.peers }}-${{ matrix.stamp }}
           path: |
             results/revision.txt
-            results/*/*.log
-            results/*/namespace-logs/*.log
+            results/*.log
+            results/namespace-logs/*.log
           if-no-files-found: warn

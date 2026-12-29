@@ -250,6 +250,13 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 		c.env = append(c.env, "MATCHING_CHILD_GATE="+gate)
 		fmt.Printf("%s Matching mode=%s child gate=%t\n", c.name, mode, gate != "")
 	}
+	// The first and the second cluster on their own, such as matching_history.
+	if first, second, ok := strings.Cut(mode, "_"); ok {
+		mode = first
+		if offset != 0 {
+			mode = second
+		}
+	}
 	if mode == "sender-rust" {
 		mode = "history"
 	}

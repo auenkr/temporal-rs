@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -41,9 +42,17 @@ type retriedActivity struct {
 // moves come long after these attempts were due, when the inactive cluster looks at its timer
 // only rarely: it must dispatch the attempt as soon as it becomes active. The backoff of
 // "waiting" ends after the failover, and its second attempt outlasts the failback. That attempt
-// starts before its backoff ends, in Go as well: see dispatches.
+// starts before its backoff ends, in Go as well: see dispatches. With ACTIVITY_RETRY_STAMP=true,
+// the servers run with system.enableActivityRetryStampIncrement, which prevents that.
 func activityMatchingStart(ctx context.Context, active, standby *restoreCluster, name, ns string, clients []hs.HistoryServiceClient, read func(context.Context, int, *commonpb.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
 	cells := []*restoreCluster{active, standby}
+	stamps := os.Getenv("ACTIVITY_RETRY_STAMP") == "true"
+	stamp := func(attempt int32) int32 {
+		if stamps {
+			return attempt - 1
+		}
+		return 0
+	}
 	r := smokeStartRequest(name)
 	r.WorkflowExecutionTimeout = durationpb.New(30 * time.Minute)
 	var run *wf.StartWorkflowExecutionResponse
@@ -146,7 +155,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		err = awaitRestore(ctx, fmt.Sprintf("%s persisted %s attempt=%d started=%t version=%d", cells[cell].name, a.id, attempt, started, version), func(ctx context.Context) error {
 			s, err := read(ctx, cell, ex)
 			info = s.GetActivityInfos()[a.event]
-			if err != nil || s.GetNextEventId() != next || len(s.GetActivityInfos()) != 2 || info.GetAttempt() != attempt || info.GetVersion() != version ||
+			if err != nil || s.GetNextEventId() != next || len(s.GetActivityInfos()) != 2 || info.GetAttempt() != attempt || info.GetVersion() != version || info.GetStamp() != stamp(attempt) ||
 				(info.GetStartedEventId() != common.EmptyEventID) != started || !proto.Equal(info.GetLastHeartbeatDetails(), a.beat) {
 				return fmt.Errorf("next=%d activity=%v: %w", s.GetNextEventId(), info, err)
 			}
@@ -184,6 +193,9 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		late := got.GetStartedTime().AsTime().Sub(due)
 		fmt.Printf("%s took %s attempt=%d version=%d after polling %v, %v after it was due\n", cells[cell].name, a.id, attempt, version, time.Since(asked), late)
 		if late < 0 {
+			if stamps {
+				return fmt.Errorf("%s started %s %v too early", cells[cell].name, a.id, -late)
+			}
 			fmt.Printf("early start: %s began %s attempt=%d %v before its backoff ended\n", cells[cell].name, a.id, attempt, -late)
 		}
 		if attempt == 1 {
@@ -270,8 +282,9 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		}
 		return nil
 	}
-	// Prints when Matching got each task of an attempt. More than one, or one before the end of
-	// the backoff, comes from the first attempt: its transfer task waited in the inactive cluster.
+	// Checks when Matching got each task of the second attempts. More than one, or one before the
+	// end of the backoff, comes from the first attempt: its transfer task waited in the inactive
+	// cluster. If retries increment the stamp, that task is obsolete and only the timer is left.
 	dispatches := func(cell int, a *retriedActivity, due time.Time) error {
 		tasks, err := newer(cell, a, 0)
 		if err != nil {
@@ -281,7 +294,19 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 			created := task.GetData().GetCreateTime().AsTime()
 			fmt.Printf("task %d of %s on %s: %v after the move, %v after it was due\n", task.TaskId, a.id, cells[cell].name, created.Sub(moving), created.Sub(due))
 		}
-		if first := tasks[0].GetData().GetCreateTime().AsTime(); a == waiting && !first.Before(due) {
+		first := tasks[0].GetData().GetCreateTime().AsTime()
+		for _, task := range tasks {
+			if task.GetData().GetStamp() != stamp(2) {
+				return fmt.Errorf("task of %s has stamp %d", a.id, task.GetData().GetStamp())
+			}
+		}
+		if stamps {
+			if len(tasks) != 1 || first.Before(due) {
+				return fmt.Errorf("%d tasks of %s, the first %v after it was due", len(tasks), a.id, first.Sub(due))
+			}
+			return nil
+		}
+		if a == waiting && !first.Before(due) {
 			return fmt.Errorf("the transfer task of %s did not survive until the failover", a.id)
 		}
 		return nil
