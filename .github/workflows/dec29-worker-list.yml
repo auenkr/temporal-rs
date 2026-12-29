@@ -77,8 +77,7 @@ jobs:
           features=worker-batch
           guard=()
           if [[ "$LIST_HISTORY" == rust ]]; then
-            rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/{engine,handler}/scheduler.rs
-            git diff -- crates/temporal-history
+            rustfmt --edition 2024 --check --config skip_children=true crates/temporal-history/src/{engine,handler}/scheduler.rs
             features+=,temporal-history/eval-paused-create
             guard=(--features eval-paused-create)
           fi
