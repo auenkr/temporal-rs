@@ -27,6 +27,7 @@ import (
 type mappedColdProbe struct {
 	source, receiver *restoreCluster
 	offline          chan struct{}
+	deltaBytes       atomic.Int64
 	tasks            [5]atomic.Int64
 	streams          [5]atomic.Int32
 	held             [5]atomic.Int64
@@ -88,6 +89,10 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 		case 2:
 			return fmt.Errorf("fixture disconnected before intermediate heartbeat delivery")
 		case 3:
+			if base.GetNamespaceFailoverVersion() != 1 || base.GetTransitionCount() != 2 || artifact.GetSyncWorkflowStateMutationAttributes().GetStateMutation().GetUpdatedChasmNodes()["LastHeartbeat"].GetMetadata().GetLastUpdateVersionedTransition().GetTransitionCount() != 3 {
+				return p.fail("expected post-repair heartbeat mutation from transition 2")
+			}
+			p.deltaBytes.Store(int64(proto.Size(task)))
 			select {
 			case <-p.offline:
 			case <-ctx.Done():
@@ -109,6 +114,7 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 		if !p.restarted.Load() || full.GetExecutionState().GetRunId() != first.RunId || full.GetChasmNodes()["LastHeartbeat"] == nil {
 			return p.fail("cold replay missing complete activity snapshot")
 		}
+		fmt.Printf("cold serialized task=%d deltaBytes=%d snapshotBytes=%d\n", task.SourceTaskId, p.deltaBytes.Load(), proto.Size(task))
 		p.replayed.Store(true)
 	default:
 		return p.fail("unexpected control task replay")

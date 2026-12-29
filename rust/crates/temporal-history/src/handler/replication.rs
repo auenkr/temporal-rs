@@ -48,6 +48,13 @@ impl ActivityProgress {
         }
     }
 
+    fn last_synced(
+        &self,
+        key: &(i64, crate::tasks::WorkflowKey),
+    ) -> Option<pb::VersionedTransition> {
+        self.sent.get(key)?.last().copied()
+    }
+
     fn covers(
         &self,
         key: &(i64, crate::tasks::WorkflowKey),
@@ -209,7 +216,7 @@ struct Sender {
     progress: Arc<ActivityProgress>,
     // Frames on this stream are ordered. Like Go's conversion progress, a
     // prior send can supply a mutation base before the reader acknowledges it.
-    // Reconnects and eviction still fall back to a persisted snapshot.
+    // Mapped activities can also recover the base from host progress after Verify.
     activity_bases:
         std::collections::VecDeque<(i64, crate::tasks::WorkflowKey, pb::VersionedTransition)>,
     shard: Arc<dyn ShardContext>,
@@ -415,6 +422,15 @@ impl Sender {
                         .rev()
                         .find(|(id, sent, _)| *id < task.task_id && sent == &key)
                         .map(|(_, _, t)| *t)
+                        // Verify on a replacement stream sends no state frame.
+                        // Go's LastSyncedTransition still covers the prior send.
+                        .or_else(|| {
+                            if track {
+                                self.progress.last_synced(&progress_key)
+                            } else {
+                                None
+                            }
+                        })
                         .filter(|t| {
                             !sync.is_first_task
                                 && !sync.is_force_replication
@@ -715,6 +731,11 @@ mod tests {
         let sent = transition(1, 2);
         assert!(!progress.covers(&key, &sent));
         progress.sent.put(key.clone(), vec![sent]);
+        assert_eq!(progress.last_synced(&key), Some(sent));
+        assert_eq!(
+            progress.last_synced(&(replication_reader_id(2, 1), run.clone())),
+            None
+        );
         assert!(progress.covers(&key, &sent));
         assert!(progress.covers(&key, &transition(1, 1)));
         assert!(!progress.covers(&key, &transition(1, 3)));
@@ -724,6 +745,7 @@ mod tests {
         let other = crate::tasks::WorkflowKey::new("ns", "activity", "other");
         assert!(!progress.covers(&(key.0, other), &sent));
         progress.sent.delete(&key);
+        assert_eq!(progress.last_synced(&key), None);
         assert!(!progress.covers(&key, &sent));
     }
 

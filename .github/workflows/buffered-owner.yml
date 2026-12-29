@@ -1,5 +1,7 @@
 name: Buffered signals from former History owner
 on:
+  push:
+    branches: [wip/dec29-8fbc44-mapped-delta]
   workflow_dispatch:
     inputs:
       promoted:
@@ -42,11 +44,11 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      UNEQUAL_CLEANUP: ${{ (inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      LIVE_MAPPED: ${{ (inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_STANDALONE: ${{ (inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_COLD: ${{ (inputs.promoted == 'mapped-cold') && 'true' || 'false' }}
+      MULTI_PEER_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      UNEQUAL_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      LIVE_MAPPED: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_STANDALONE: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_COLD: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-cold') && 'true' || 'false' }}
       MAPPED_REPAIR: ${{ (inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       RUST_VERIFY: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       MAPPED_ACTIVITY: ${{ (inputs.promoted == 'mapped-activity') && 'true' || 'false' }}
