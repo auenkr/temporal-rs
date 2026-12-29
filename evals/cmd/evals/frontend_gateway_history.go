@@ -73,6 +73,10 @@ func (r *gatewayHistoryRun) checkSDK(ctx context.Context, sdk client.Client) err
 }
 
 func (r *gatewayHistoryRun) page(ctx context.Context, token []byte, closeOnly bool) (*wf.GetWorkflowExecutionHistoryResponse, error) {
+	return r.fetch(ctx, token, closeOnly, false)
+}
+
+func (r *gatewayHistoryRun) fetch(ctx context.Context, token []byte, closeOnly, wait bool) (*wf.GetWorkflowExecutionHistoryResponse, error) {
 	filter := "HISTORY_EVENT_FILTER_TYPE_ALL_EVENT"
 	if closeOnly {
 		filter = "HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT"
@@ -83,6 +87,10 @@ func (r *gatewayHistoryRun) page(ctx context.Context, token []byte, closeOnly bo
 		"maximumPageSize":        {"2"},
 		"noPayloadShorthand":     {""},
 	}
+	if wait {
+		params.Set("waitNewEvent", "true")
+		params.Set("maximumPageSize", "100")
+	}
 	if len(token) > 0 {
 		params.Set("nextPageToken", base64.StdEncoding.EncodeToString(token))
 	}
@@ -91,8 +99,17 @@ func (r *gatewayHistoryRun) page(ctx context.Context, token []byte, closeOnly bo
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	httpClient := http.DefaultClient
+	if wait {
+		// A fresh connection prevents transparent retries on a reused socket.
+		httpClient = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
+		var failure *url.Error
+		if errors.As(err, &failure) {
+			failure.URL = req.URL.Path
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -162,7 +179,7 @@ func (r *gatewayHistoryRun) traverse(ctx context.Context, label string, first *w
 	return nil
 }
 
-func gatewayHistorySwap(ctx context.Context, services *cluster.Cluster, original string) error {
+func gatewayHistorySwap(ctx context.Context, services *cluster.Cluster, original string, open bool) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" || os.Getenv("EVALS_SCENARIO") != "frontend_gateway" {
 		return errors.New("gateway history requires isolated Actions storage")
 	}
@@ -220,6 +237,9 @@ func gatewayHistorySwap(ctx context.Context, services *cluster.Cluster, original
 		return err
 	}
 	r := gatewayHistoryRun{id: id, run: run.GetRunID()}
+	if open {
+		return r.pollAcrossSwap(ctx, sdk, options, original, successor, swap)
+	}
 	for i := 0; i < 7; i++ {
 		if err := sdk.SignalWorkflow(ctx, id, r.run, fmt.Sprintf("signal-%d", i), i); err != nil {
 			return err

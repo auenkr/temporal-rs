@@ -246,8 +246,13 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 		return err
 	}
 	if os.Getenv("GATEWAY_HISTORY_SWAP") == "true" {
-		if err := gatewayHistorySwap(ctx, services, impl); err != nil {
+		if err := gatewayHistorySwap(ctx, services, impl, false); err != nil {
 			return err
+		}
+		if os.Getenv("GATEWAY_HISTORY_POLL") == "true" {
+			if err := gatewayHistorySwap(ctx, services, impl, true); err != nil {
+				return err
+			}
 		}
 	}
 	if err := start("frontend-gateway", true); err != nil {
