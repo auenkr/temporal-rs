@@ -1,5 +1,7 @@
 name: Successor History HTTPS and Rust Frontend HTTP callback comparison
 on:
+  push:
+    branches: [wip/dec29-acb703-nexus-successor-rust]
   workflow_dispatch:
     inputs:
       verify_archive:
@@ -23,7 +25,7 @@ jobs:
       contents: read
     env:
       GH_TOKEN: ${{ github.token }}
-      VERIFY_ARCHIVE: ${{ inputs.verify_archive }}
+      VERIFY_ARCHIVE: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
