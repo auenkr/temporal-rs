@@ -5,6 +5,9 @@ Use **Temporal public SDK canary** first for a new revision. It runs all
 narrowest matching workflow below and check for an existing run with
 the same commit and inputs before dispatching.
 
+See the [Cadence case audit](cadence-canary-coverage.md) for verified behavior,
+missing cases and the separate batch accounting failures.
+
 ## Before you run
 
 * This guide covers the 14 manual workflows at `7c41fcb58`. The previous
