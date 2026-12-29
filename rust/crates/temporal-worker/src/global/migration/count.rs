@@ -1,5 +1,4 @@
-//! Read-only counterpart of migration.activities.CountWorkflow, including the
-//! promoted sharded method. No replication or namespace changes are registered.
+//! Opt-in read-only migration bindings. Counting and listing are independent.
 use super::*;
 use temporal_proto::temporal::api::workflowservice::v1::{
     CountWorkflowExecutionsRequest, workflow_service_server::WorkflowService,
@@ -7,31 +6,49 @@ use temporal_proto::temporal::api::workflowservice::v1::{
 use temporal_workflow::value;
 use tonic::Request;
 
-struct Counts(Arc<dyn WorkflowService>);
+struct Reader(Arc<dyn WorkflowService>);
 
 impl Bindings {
-    pub(in crate::global) fn counts(
+    pub(in crate::global) fn reads(
         namespace: &str,
         frontend: Arc<dyn WorkflowService>,
+        reads: Reads,
     ) -> Result<Self, String> {
-        let reader = Arc::new(Counts(frontend));
+        let reader = Arc::new(Reader(frontend));
         let mut bindings = Self::new(namespace, reader.clone(), reader)?;
-        bindings.counts_only = true;
+        bindings.reads = Some(reads);
         Ok(bindings)
     }
 
-    pub(super) fn count_queues(&self, default: &mut Registry) -> [(&'static str, Registry); 2] {
+    pub(super) fn read_queues(
+        &self,
+        default: &mut Registry,
+        reads: Reads,
+    ) -> [(&'static str, Registry); 2] {
         [
-            (MIGRATION_ACTIVITY_TASK_QUEUE, "CountWorkflow"),
+            (
+                MIGRATION_ACTIVITY_TASK_QUEUE,
+                "CountWorkflow",
+                "ListWorkflows",
+            ),
             (
                 MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
                 "ShardedCountWorkflow",
+                "ShardedListWorkflows",
             ),
         ]
-        .map(|(queue, name)| {
+        .map(|(queue, count, list)| {
             let mut registry = Registry::new();
-            self.activity(default, name, &self.classic);
-            self.activity(&mut registry, name, &self.classic);
+            let mut register = |name: &str| {
+                self.activity(default, name, &self.classic);
+                self.activity(&mut registry, name, &self.classic);
+            };
+            if matches!(reads, Reads::Counts | Reads::CountsAndLists) {
+                register(count);
+            }
+            if matches!(reads, Reads::Lists | Reads::CountsAndLists) {
+                register(list);
+            }
             registry.run_activities_as(CallerInfo::background("", caller_type::PREEMPTABLE));
             (queue, registry)
         })
@@ -39,13 +56,16 @@ impl Bindings {
 }
 
 #[async_trait]
-impl Activities for Counts {
+impl Activities for Reader {
     async fn execute(
         &self,
         name: &str,
         ctx: ActivityContext,
         input: Option<Payloads>,
     ) -> Result<Option<Payloads>, Error> {
+        if matches!(name, "ListWorkflows" | "ShardedListWorkflows") {
+            return super::list::page(self.0.as_ref(), ctx, input).await;
+        }
         let invalid =
             || Error::application("invalid migration count scope", "InvalidArgument", true);
         let [arg] = input.as_ref().map_or(&[][..], |p| p.payloads.as_slice()) else {

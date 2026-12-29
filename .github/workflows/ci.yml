@@ -106,7 +106,10 @@ jobs:
         if: ${{ !cancelled() && steps.affected.outputs.proto == 'true' }}
         working-directory: evals
         run: |
-          test -z "$(gofmt -l . | tee /dev/stderr)"
+          if ! test -z "$(gofmt -l . | tee /dev/stderr)"; then
+            gofmt -d .
+            exit 1
+          fi
           go vet ./...
           go test -v ./...
       - name: Compare namespace cleanup with the pinned Go replicator

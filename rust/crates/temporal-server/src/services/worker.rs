@@ -206,10 +206,16 @@ async fn build_global(
     let global = schedule_invariants::bind(shared, global).await?;
     let global = build_id_scan::bind(shared, global).await?;
     let global = executions_scan::bind(shared, global)?;
-    let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_COUNTS").as_deref() == Ok("1") {
-        global.with_migration_counts(shared.clients.frontend())?
-    } else {
-        global
+    use temporal_worker::global::migration::Reads;
+    let counts = std::env::var("TEMPORAL_WORKER_MIGRATION_COUNTS").as_deref() == Ok("1");
+    let lists = std::env::var("TEMPORAL_WORKER_MIGRATION_LIST").as_deref() == Ok("1");
+    let global = match (counts, lists) {
+        (false, false) => global,
+        (true, false) => global.with_migration_counts(shared.clients.frontend())?,
+        (false, true) => global.with_migration_reads(shared.clients.frontend(), Reads::Lists)?,
+        (true, true) => {
+            global.with_migration_reads(shared.clients.frontend(), Reads::CountsAndLists)?
+        }
     };
     #[cfg(feature = "eval-migration-catchup")]
     let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_MOCK").as_deref() == Ok("1") {
