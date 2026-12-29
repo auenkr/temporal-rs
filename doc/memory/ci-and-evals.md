@@ -29,6 +29,14 @@ or slower, with one watch per worker. On HTTP 403, read the message and the `ret
 `x-ratelimit-*` headers (`gh api -i rate_limit`): a secondary limit, caused by many requests in a short
 time, clears much sooner than the hourly one. `git push` and `git fetch` still work meanwhile.
 
+GitHub runs at most 20 jobs of this account at the same time; further jobs wait. Seen on 2026-12-29 at 15:24 UTC:
+exactly 20 jobs running and six waiting, the oldest for more than eight minutes. Eleven of the 20 belonged to one
+dispatch of `evals.yml` with a matrix, and each evals job builds both servers itself, about 14 minutes for Rust. So:
+
+- Run a focused scenario once on the final commit of a step, not after every push.
+- For several scenarios on the same commit, build once and share the binaries as `evals-matrix.yml` does.
+- Cancel runs whose result nobody needs any more.
+
 ### What a run checks
 
 Runs on `main` check everything. Runs on other branches compare the branch with its merge base on main
