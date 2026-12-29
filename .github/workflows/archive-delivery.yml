@@ -1,7 +1,5 @@
 name: Archive cancellation through downstream History gRPC
 on:
-  push:
-    branches: [wip/dec29-acb703-archive-delivery]
   workflow_dispatch:
 permissions:
   contents: read
