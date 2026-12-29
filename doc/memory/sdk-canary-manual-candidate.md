@@ -2,12 +2,14 @@
 
 From combined base 2a233fca8 take **9c94e59d7** and **ea67ff407** once.
 On ea67ff407 add **df5308a8f** for long history, then **fce5fae0d**
-for application worker loss and this note. The alternative earlier
+for application worker loss and **f7c0108a5** for the earlier evidence.
+On f7c0108a5 take **959031c4f**, **e6e392f02**, **0c951cf86**,
+**9a181384b**, **f314bb6b6** and this note in order. The alternative earlier
 route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
 1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
-contains five workflows with workflow_dispatch only. It includes the
+contains six workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
 branches or validation triggers. No production service files changed.
 
@@ -23,8 +25,11 @@ branches or validation triggers. No production service files changed.
 | Temporal bounded SDK soak | none | 120 roots per arm, overlap, visibility pagination, backlog samples and stopped SQL |
 | Temporal public SDK long history | none | First root with 64 additional timers, public history pagination and stopped SQL |
 | SDK application worker crash recovery | none | Replace the Go SDK application process during attempt one and reconcile the retry and stopped SQL |
+| SDK application worker crash recovery | sdk_defaults | Trace sticky and eager SDK task delivery on both homogeneous arms |
+| SDK application worker crash recovery | mixed | Use SDK defaults across eight Frontend, History and Matching combinations with Go system Worker |
+| Temporal SDK Frontend cursor transfer | none | Resume the saved public history cursor across four graceful Frontend replacements |
 
-The two new workflows each use separate static all-Go and all-Rust
+Long history and baseline application loss each use static all-Go and all-Rust
 server arms. The [history change](temporal-sdk-long-history.md) from
 6bdb5cc37 passes the long flag explicitly at start and continue-as-new.
 The [worker loss baseline](sdk-canary-application-worker-loss.md) from
@@ -32,7 +37,13 @@ c481f1d2d and 66ba60524 starts the worker subprocess before namespace
 registration in the child path. Only the parent registers the namespace.
 The launcher keeps worker loss separate from live swaps, long histories
 and soak. Sticky caching and eager dispatch stay disabled for this
-baseline. SDK defaults and Frontend cursor changes remain separate.
+baseline. [SDK defaults](sdk-canary-application-defaults.md) come from
+b9d02bd6d and fc023c1f0. [Mixed](sdk-canary-application-mixed.md) uses
+feee93dfe and 40b83fd8b. Both inputs default to false. Mixed implies
+SDK defaults. Sticky delivery records establish routing only, without
+measuring cache hits. The [cursor workflow](temporal-sdk-frontend-cursor.md)
+uses the net change through 0835a0306 including the SDK readiness probe.
+It transfers cursors on a closed predecessor while the other Go peers stay up.
 
 Activity mode implies crash. The graceful open_sql input cannot accompany
 either crash mode. The crash_open_sql input requires at least one crash
@@ -171,3 +182,34 @@ wrong-mode and pending-attempt controls passed again.
 This job replayed retained evidence only. It started no services and
 queried no databases. End-to-end results apply to the source revisions.
 Exclude the temporary validation workflow from integration.
+
+## Eleven-source verification on f314bb6b6
+
+[Actions 52474603006, job 162334183074](https://github.com/auenkr/temporal-rs/actions/runs/52474603006/job/162334183074)
+passed at 1ae98250a, which added only the isolated replay workflow.
+It built the Go and Rust servers and evaluation binaries, checked
+formatting, verified all six triggers were manual only and checked that
+both application loss inputs default to false. It verified run IDs,
+revisions, embedded revisions and archive digests for the eight sources
+above plus these three.
+
+| Source run | Artifact | Revision | Replayed checks |
+|---|---|---|---|
+| 52470994884 | 18122958783 | bb8022cf4 | 6 default SDK recoveries, 18 closed runs, 52 SDK and 18 dispatch rejections |
+| 52472844500 | 18124012945 | c52f586a7 | 4 cursor transfers, 9 closed runs, 48 public rejections |
+| 52472788340 | 18124404732 | 5c07e37eb | 24 mixed recoveries, 72 closed runs, 208 SDK and 72 dispatch rejections |
+
+The original disabled baseline passed independently with six recoveries,
+52 rejection controls and no dispatch traces. The two traced sources
+reproduced their saved dispatch summaries. Each arm showed three eager
+first attempts and three polled retries, six normal and twelve sticky
+workflow tasks. Removing one mixed arm from the plan produced the
+expected rejection. The cursor SQL log reported 349 events in 210 nodes,
+71 pages at size 3 and 13 pages at size 17.
+
+Across all sources the job checked 53 retained stopped SQL summaries
+and 48 held snapshots. The Go loader accepted 27 sampled ledgers and
+rejected the opposite soak setting for each. No services or databases
+ran during replay. SQL mutation counts come from the original jobs.
+The mixed source fixes the system Worker to Go. Exclude the replay
+branch and any later Rust system Worker matrix from this evidence.
