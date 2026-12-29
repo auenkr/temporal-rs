@@ -60,7 +60,7 @@ func Child(ctx workflow.Context, value string) (string, error) {
 	return value + "/child", nil
 }
 
-func Root(ctx workflow.Context, id, previous string, held bool) (string, error) {
+func Root(ctx workflow.Context, id, previous string, held, long bool) (string, error) {
 	if previous != "" {
 		return previous + "/continued", nil
 	}
@@ -71,6 +71,13 @@ func Root(ctx workflow.Context, id, previous string, held bool) (string, error) 
 	}
 	var value string
 	workflow.GetSignalChannel(ctx, "release").Receive(ctx, &value)
+	if long {
+		for range 64 {
+			if err := workflow.Sleep(ctx, 100*time.Millisecond); err != nil {
+				return "", err
+			}
+		}
+	}
 	if err := workflow.Sleep(ctx, time.Second); err != nil {
 		return "", err
 	}
@@ -93,7 +100,7 @@ func Root(ctx workflow.Context, id, previous string, held bool) (string, error) 
 	if err := workflow.ExecuteChildWorkflow(child, Child, echoed).Get(ctx, &result); err != nil {
 		return "", err
 	}
-	return "", workflow.NewContinueAsNewError(ctx, Root, id, result, held)
+	return "", workflow.NewContinueAsNewError(ctx, Root, id, result, held, long)
 }
 
 func write(dir, name string, value any) error {
@@ -145,12 +152,17 @@ func collect(ctx context.Context, c client.Client, dir, id, run string) (*histor
 }
 
 func round(ctx context.Context, c client.Client, dir, id string) error {
-	ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
+	long := os.Getenv("CANARY_LONG_HISTORY") == "true" && id == "canary-01"
+	timeout := 90 * time.Second
+	if long {
+		timeout = 180 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout+10*time.Second)
 	defer cancel()
 	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID: id, TaskQueue: "sdk-canary", WorkflowExecutionTimeout: 90 * time.Second,
+		ID: id, TaskQueue: "sdk-canary", WorkflowExecutionTimeout: timeout,
 		WorkflowIDReusePolicy: enum.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
-	}, Root, id, "", inFlight(id))
+	}, Root, id, "", inFlight(id), long)
 	if err != nil {
 		return err
 	}
@@ -205,6 +217,11 @@ func round(ctx context.Context, c client.Client, dir, id string) error {
 		return err
 	}
 	next := h.Events[len(h.Events)-1].GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+	if long {
+		if err := historyPages(ctx, c, dir, id, first); err != nil {
+			return err
+		}
+	}
 	var child string
 	for _, e := range h.Events {
 		if ch := e.GetChildWorkflowExecutionStartedEventAttributes(); ch != nil {

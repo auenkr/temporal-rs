@@ -1,0 +1,99 @@
+name: Temporal public SDK long history
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      CANARY_LONG_HISTORY: 'true'
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: |
+            evals/go.sum
+            go/go.sum
+      - name: Build public application and separate process launcher
+        run: |
+          mkdir -p bin results
+          git rev-parse HEAD > results/revision
+          git -C go rev-parse HEAD > results/go-revision
+          test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -d evals/cmd/{canary-cluster,sdk-canary,check-canary-sql}/*.go evals/internal/cluster/canary_crash.go | tee results/format.patch
+          go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
+          go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
+          go version -m bin/sdk-canary | tee results/modules.txt
+          grep -E 'dep[[:space:]]+go.temporal.io/sdk[[:space:]]+v1\.51\.0[[:space:]]' results/modules.txt
+          if grep -E 'go.temporal.io/server|/evals/internal/' results/modules.txt; then exit 1; fi
+          go -C evals build -mod=readonly -o ../bin/canary-cluster ./cmd/canary-cluster
+          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+          sha256sum bin/sdk-canary bin/canary-cluster bin/check-canary-sql "$GO_SERVER" > results/binaries.sha256
+      - name: Run all-Go baseline
+        working-directory: evals
+        run: |
+          bash scripts/setup-postgres.sh canary_gggg canary_visibility_gggg
+          ../bin/canary-cluster gggg
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server --features worker-batch
+          sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
+      - name: Run all-Rust history comparison
+        working-directory: evals
+        run: |
+          (cd .. && sha256sum -c results/binaries.sha256)
+          bash scripts/setup-postgres.sh canary_rrrr canary_visibility_rrrr
+          ../bin/canary-cluster rrrr
+      - name: Reconcile every history, result, service and visibility row
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          python3 evals/scripts/check-sdk-history.py "$RESULTS" | tee "$RESULTS/summary.txt"
+          cat "$RESULTS/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          test ! -s "$RESULTS/format.patch"
+      - name: Reconcile closed histories against stopped PostgreSQL writers
+        shell: bash
+        run: |
+          sha256sum -c results/binaries.sha256
+          failed=0
+          for arm in gggg rrrr; do
+            export DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm"
+            bin/check-canary-sql "$RESULTS/$arm" 2>&1 | tee "$RESULTS/sql-$arm.txt" || failed=1
+          done
+          exit "$failed"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: temporal-sdk-long-history
+          path: results
+          if-no-files-found: error
+          retention-days: 7
