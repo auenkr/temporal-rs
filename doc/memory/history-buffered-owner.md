@@ -567,3 +567,41 @@ The focused tests check run, reader, failover version, future transition
 and eviction boundaries. The live runs used warm sender processes.
 They do not establish restart, live resize or missing intermediate delta
 behavior. Manual selector restoration and this note were not rerun.
+
+## Intermediate heartbeat repair and cold sender recovery
+
+[52616441079](https://github.com/auenkr/temporal-rs/actions/runs/52616441079)
+passed at 0dc9db5cf on dacc430a2 with pinned Go
+6f1263af4e13f70502187053004d4680d582e043. Both format patches were
+empty and three Rust replication handler tests passed. Manual selector
+`mapped-cold` uses separate disposable PostgreSQL fixtures for Go → Rust
+and Rust → Go, with 4 source, 8 standby and 2 replica shards. Only the
+standby stream from shard 1 to 5 is faulted.
+
+In both directions the relay disconnected before sending task 1048581.
+The standby had the root but no LastHeartbeat. Warm Verify triggered
+SyncWorkflowState from version 1, transition 1. Both returned a mutation
+containing heartbeat transition 2 while the durable cursor was 1048580.
+The relay held covering ACKs through SQL and local Describe checks on
+all three clusters, then observed cursor 1048582.
+
+The relay withheld task 1048583 before delivery. With sender History
+offline the task bytes and cursor 1048582 were unchanged, both other
+readers had passed the task and standby still held transition 2.
+Before stopping, Go had prepared a delta from 2 and Rust a snapshot.
+Rust chooses a mutation base from earlier Sync frames on the same stream
+in handler/replication.rs. Verify and the separate repair RPC do not
+populate that stream's activity_bases. This can increase payload size.
+
+New sender processes on the same databases reacquired range 2 from 1.
+Both replayed 1048583 as a full snapshot on new streams. All three
+clusters agreed on heartbeat count 2, payload and recorded time before
+ACK release. The slow cursor reached 2097152. Follow-up task 2097153
+used base 3 in both arms, all readers passed it and both withheld tasks
+disappeared naturally. Final heartbeat count was 3 at transition 4.
+
+This covers a controlled sender stop and restart with the receiver
+running. Abrupt power loss, live resizing and other CHASM archetypes
+remain untested here. No runtime or guard changes. The branch-only push
+trigger was removed after the run. Documentation and manual dispatch
+restoration were not rerun.
