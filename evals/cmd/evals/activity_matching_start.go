@@ -37,7 +37,9 @@ type retriedActivity struct {
 //
 // The second attempt of "moved" waits in Matching of the first owner when the namespace
 // fails over, and its third attempt in Matching of the second owner when it fails back. The
-// backoff of "waiting" ends after the failover, and its second attempt outlasts the failback.
+// failover comes long after the second attempt was due, when the inactive cluster looks at its
+// timer only rarely: it must dispatch the attempt as soon as it becomes active. The backoff of
+// "waiting" ends after the failover, and its second attempt outlasts the failback.
 func activityMatchingStart(ctx context.Context, active, standby *restoreCluster, name, ns string, clients []hs.HistoryServiceClient, read func(context.Context, int, *commonpb.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
 	cells := []*restoreCluster{active, standby}
 	r := smokeStartRequest(name)
@@ -63,7 +65,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		a.queue = &tq.TaskQueue{Name: a.id + "-" + uuid.NewString(), Kind: enums.TASK_QUEUE_KIND_NORMAL}
 		backoff := 2 * time.Second
 		if a == waiting {
-			backoff = 30 * time.Second
+			backoff = 150 * time.Second
 		}
 		commands = append(commands, &cmd.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &cmd.Command_ScheduleActivityTaskCommandAttributes{
 			ScheduleActivityTaskCommandAttributes: &cmd.ScheduleActivityTaskCommandAttributes{
@@ -96,8 +98,8 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		}
 		return nil, nil
 	}
-	// The newest task that Matching of a cluster has stored for an activity. Matching drops
-	// a task that is obsolete, but stores it again if the cluster is not active.
+	// The newest task that Matching of a cluster has stored for an activity. Matching of an
+	// inactive cluster answers polls only with queries: it neither starts nor stores a task.
 	stored := func(cell int, a *retriedActivity) (int64, error) {
 		row, err := (&workerCluster{restoreCluster: cells[cell]}).sql(ctx, fmt.Sprintf("SELECT coalesce(max(task_id), 0) FROM tasks WHERE position(convert_to('%s', 'UTF8') IN task_queue_id) > 0", a.queue.Name))
 		if err != nil {
@@ -208,7 +210,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		}
 		return nil
 	}
-	// Polls the cluster that lost the namespace while it still has an unstarted attempt.
+	// Polls the cluster that lost the namespace while its Matching still has an unstarted attempt.
 	keeps := func(cell int, a *retriedActivity, attempt int32, version int64, mark int64) error {
 		before, err := settled(cell, a, attempt, false, version)
 		if err != nil {
@@ -222,22 +224,22 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 			return err
 		}
 		fmt.Printf("%s kept %s attempt=%d, newest task %d after %d\n", cells[cell].name, a.id, attempt, after, mark)
-		if after <= mark {
-			return fmt.Errorf("Matching of %s did not store the rejected start of %s again", cells[cell].name, a.id)
+		if after != mark {
+			return fmt.Errorf("Matching of %s stored %s again while inactive", cells[cell].name, a.id)
 		}
 		for i := range cells {
 			s, err := read(ctx, i, ex)
 			if info := s.GetActivityInfos()[a.event]; err != nil || info.GetStartedEventId() != common.EmptyEventID || info.GetAttempt() != attempt || info.GetVersion() != version {
-				return fmt.Errorf("a rejected start changed %v to %v on %s: %w", before, info, cells[i].name, err)
+				return fmt.Errorf("a poll while inactive changed %v to %v on %s: %w", before, info, cells[i].name, err)
 			}
 			if info := s.GetActivityInfos()[a.event]; i == cell && !proto.Equal(before, info) {
-				return fmt.Errorf("a rejected start changed %v to %v", before, info)
+				return fmt.Errorf("a poll while inactive changed %v to %v", before, info)
 			}
 		}
 		return nil
 	}
-	// Polls the inactive cluster when it knows of the start elsewhere: its tasks go away.
-	drops := func(cell int, a *retriedActivity, attempt int32, version int64) error {
+	// Polls the inactive cluster when it knows of the start elsewhere.
+	idle := func(cell int, a *retriedActivity, attempt int32, version int64) error {
 		if _, err := settled(cell, a, attempt, true, version); err != nil {
 			return err
 		}
@@ -252,7 +254,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%s dropped %s attempt=%d, newest task %d after %d\n", cells[cell].name, a.id, attempt, after, before)
+		fmt.Printf("%s left %s attempt=%d alone, newest task %d after %d\n", cells[cell].name, a.id, attempt, after, before)
 		if after > before {
 			return fmt.Errorf("Matching of %s kept a task that %s does not need", cells[cell].name, a.id)
 		}
@@ -277,7 +279,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	if err := fail(0, waiting); err != nil {
 		return err
 	}
-	var due time.Time
+	due := map[*retriedActivity]time.Time{}
 	for _, a := range both {
 		var source *pb.ActivityInfo
 		for cell := range cells {
@@ -291,13 +293,30 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 				return fmt.Errorf("replicated %v as %v", source, info)
 			}
 		}
-		due = source.ScheduledTime.AsTime()
+		due[a] = source.ScheduledTime.AsTime()
 	}
 
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Until(due[moved].Add(90 * time.Second))):
+	}
+	if early, err := stored(1, moved); err != nil || early != 0 {
+		return fmt.Errorf("the inactive cluster dispatched task %d: %w", early, err)
+	}
 	if err := move(1, 2); err != nil {
 		return err
 	}
-	if ahead := time.Until(due); ahead <= 0 {
+	promoted := time.Now()
+	if _, err := newer(1, moved, 0); err != nil {
+		return err
+	}
+	late := time.Since(promoted)
+	fmt.Printf("standby dispatched moved attempt=2 %v after the failover\n", late)
+	if late > 10*time.Second {
+		return fmt.Errorf("an overdue attempt waited %v after the failover", late)
+	}
+	if ahead := time.Until(due[waiting]); ahead <= 0 {
 		return fmt.Errorf("the backoff ended %v before the failover", -ahead)
 	}
 	if err := keeps(0, moved, 2, 1, mark); err != nil {
@@ -307,7 +326,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		if err := take(1, a, 2, 2); err != nil {
 			return err
 		}
-		if err := drops(0, a, 2, 2); err != nil {
+		if err := idle(0, a, 2, 2); err != nil {
 			return err
 		}
 	}
@@ -336,7 +355,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	if err := take(0, moved, 3, 11); err != nil {
 		return err
 	}
-	if err := drops(1, moved, 3, 11); err != nil {
+	if err := idle(1, moved, 3, 11); err != nil {
 		return err
 	}
 
