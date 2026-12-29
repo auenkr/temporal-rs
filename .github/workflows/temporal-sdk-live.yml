@@ -1,8 +1,5 @@
 name: Temporal live SDK rollback
 on:
-  push:
-    branches: [wip/dec29-6d9c48-open-sql]
-    paths: [.github/workflows/temporal-sdk-live.yml]
   workflow_dispatch:
     inputs:
       open_sql:
@@ -48,8 +45,6 @@ jobs:
       - name: Build public application and separate process launcher
         run: |
           mkdir -p bin results
-          gofmt -w evals/cmd/check-canary-sql/open.go
-          git diff -- evals/cmd/check-canary-sql/open.go > results/open-format.patch
           git rev-parse HEAD > results/revision
           git -C go rev-parse HEAD > results/go-revision
           test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
@@ -79,7 +74,7 @@ jobs:
       - name: Replace and roll back each service during open SDK runs
         shell: bash
         env:
-          CANARY_OPEN_SQL: ${{ github.event_name == 'push' || inputs.open_sql }}
+          CANARY_OPEN_SQL: ${{ inputs.open_sql }}
         run: |
           failed=0
           for arm in frontend history matching worker; do
@@ -91,8 +86,8 @@ jobs:
           done
           exit "$failed"
       - name: Link open SQL snapshots to SDK handoffs
-        if: always() && !cancelled() && (github.event_name == 'push' || inputs.open_sql)
-        run: python3 evals/scripts/check-open-canary-sql.py | tee "$RESULTS/open-sql.txt"
+        if: always() && !cancelled() && inputs.open_sql
+        run: python3 evals/scripts/check-open-canary-sql.py "$RESULTS" | tee "$RESULTS/open-sql.txt"
         shell: bash
       - name: Check each stopped database pair against its SDK ledger
         if: always() && !cancelled()
