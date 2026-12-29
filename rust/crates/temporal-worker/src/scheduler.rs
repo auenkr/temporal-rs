@@ -129,14 +129,16 @@ impl BufferAction {
 }
 
 /// Resolve defaults at consumption time so policy updates affect waiting starts.
-pub fn process_buffer(buffer: Vec<BufferedStart>, running: bool, current: Policy) -> BufferAction {
+pub fn process_buffer(
+    buffer: Vec<BufferedStart>,
+    running: bool,
+    current: impl Into<i32>,
+) -> BufferAction {
+    // A persisted unknown default must not become UNSPECIFIED (and then SKIP).
+    let current = current.into();
     let mut action = BufferAction::default();
     for start in buffer {
-        let policy = match Policy::try_from(start.overlap_policy).ok() {
-            Some(Policy::Unspecified) if current == Policy::Unspecified => Some(Policy::Skip),
-            Some(Policy::Unspecified) => Some(current),
-            policy => policy,
-        };
+        let policy = Policy::try_from(resolve_policy(start.overlap_policy, current)).ok();
         match policy {
             Some(Policy::AllowAll) => action.overlapping_starts.push(start),
             _ if !running && action.non_overlapping_start.is_none() => {

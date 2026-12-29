@@ -27,7 +27,8 @@ func TestRustScheduleBuffer(t *testing.T) {
 		}
 		return result
 	}
-	for policy := enumspb.ScheduleOverlapPolicy(0); policy <= 6; policy++ {
+	// Include an unknown persisted default alongside all known policies.
+	for _, policy := range []enumspb.ScheduleOverlapPolicy{0, 1, 2, 3, 4, 5, 6, 999} {
 		s := &scheduler{StartScheduleArgs: &schedulespb.StartScheduleArgs{
 			Schedule: &schedulepb.Schedule{Policies: &schedulepb.SchedulePolicies{OverlapPolicy: policy}},
 		}}

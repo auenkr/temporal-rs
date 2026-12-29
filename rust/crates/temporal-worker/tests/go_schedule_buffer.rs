@@ -20,7 +20,7 @@ fn ids<'a>(starts: impl IntoIterator<Item = &'a BufferedStart>) -> String {
 #[ignore = "worker-compat.yml generates buffer decisions with Go"]
 fn compare_go_schedule_buffer() {
     let cases = std::fs::read_to_string(std::env::var("WORKER_BUFFER").unwrap()).unwrap();
-    assert_eq!(cases.lines().count(), 39_214);
+    assert_eq!(cases.lines().count(), 44_816);
     for line in cases.lines() {
         let mut fields = line.splitn(4, ' ');
         let current = fields.next().unwrap().parse::<i32>().unwrap();
@@ -35,7 +35,7 @@ fn compare_go_schedule_buffer() {
                 ..Default::default()
             })
             .collect();
-        let action = process_buffer(buffer, running, Policy::try_from(current).unwrap());
+        let action = process_buffer(buffer, running, current);
         let count = |policy| {
             action
                 .overlap_skipped_by_policy

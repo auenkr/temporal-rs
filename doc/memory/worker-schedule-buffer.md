@@ -9,12 +9,23 @@ either suppresses all concurrent starts. Buffer-one shares the waiting list
 with buffer-all and cancellation requests.
 
 The worker compatibility overlay calls Go's own resolver and ProcessBuffer
-for all buffers of length zero through four with seven policies, seven
-defaults and both running states. The 39,214 rows encode request IDs in order,
+for all buffers of length zero through four with seven policies, eight
+defaults and both running states. The 44,816 rows encode request IDs in order,
 both flags and skip counters. Rust also checks manual and preview behavior for
 limited actions. Consuming a limited scheduled action increments the internal
 conflict token. This port covers deterministic decisions only. Workflow task
 handling and CHASM persistence still require integration.
+
+At Go pin 6f1263af4, frontend.disabledScheduleValidations can include
+`scheduler-overlap-policy` for a namespace. A worker taking over a schedule
+can therefore see an unknown persisted default even with validation enabled
+today. Preserve the raw protobuf integer through resolution. The generated
+Rust accessor maps unknown values to unspecified, incorrectly charging a
+SKIP when a start inherits that default while another execution runs.
+Go's buffer.go switch drops that start without counting a skip. An idle
+first start still runs and explicit known policies still win. Default 999
+adds 5,602 oracle rows. This comparison exercises decisions only, without
+changing validation or running a live replacement.
 
 Version selection accepts an override between the default and version 14,
 applies a nonnegative ceiling, and retains any higher previously recorded
