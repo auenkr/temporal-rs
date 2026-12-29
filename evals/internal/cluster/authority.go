@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"bytes"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"time"
@@ -21,6 +22,16 @@ func authorityProbe(address string, authorities []string, contentType string, ho
 	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return false, err
 	}
+	scheme := "http"
+	if address == FrontendAddress && ContinuousNexusTLS() {
+		cfg, err := NexusClientTLS()
+		if err != nil {
+			return false, err
+		}
+		cfg.NextProtos = []string{"h2"}
+		conn = tls.Client(conn, cfg)
+		scheme = "https"
+	}
 	if _, err := conn.Write([]byte(http2.ClientPreface)); err != nil {
 		return false, err
 	}
@@ -32,7 +43,7 @@ func authorityProbe(address string, authorities []string, contentType string, ho
 	var block bytes.Buffer
 	enc := hpack.NewEncoder(&block)
 	fields := []hpack.HeaderField{
-		{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: "http"},
+		{Name: ":method", Value: "POST"}, {Name: ":scheme", Value: scheme},
 		{Name: ":path", Value: "/grpc.health.v1.Health/Check"},
 	}
 	for _, authority := range authorities {

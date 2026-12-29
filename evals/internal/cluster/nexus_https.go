@@ -2,6 +2,8 @@ package cluster
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,6 +25,10 @@ func (c *Cluster) NexusHTTPS(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("requires disposable Actions Nexus databases")
 	}
 	dir = filepath.Join(dir, "nexus-history-tls")
+	if ContinuousNexusTLS() {
+		_, err := NexusClientTLS()
+		return dir, err
+	}
 	creds, err := credentials.NewClientTLSFromFile(filepath.Join(dir, "local.pem"), "127.0.0.1")
 	if err != nil {
 		return "", err
@@ -49,4 +55,30 @@ func (c *Cluster) NexusHTTPS(ctx context.Context) (string, error) {
 		}
 		return nil
 	})
+}
+
+// ContinuousNexusTLS scopes the fixture to the public listener. Internode RPCs
+// retain their normal transport.
+func ContinuousNexusTLS() bool {
+	return os.Getenv("NEXUS_CONTINUOUS_TLS") == "true"
+}
+
+func NexusClientTLS() (*tls.Config, error) {
+	db := os.Getenv("DBNAME")
+	dir := os.Getenv("RUNNER_TEMP")
+	if !ContinuousNexusTLS() || os.Getenv("NEXUS_NATIVE_HTTPS") != "true" ||
+		os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_SCENARIO") != "nexus_tls_successor" ||
+		os.Getenv("SQL_HOST") != "127.0.0.1" || !filepath.IsAbs(dir) ||
+		(db != "temporal_baseline" && db != "temporal_rust_history") {
+		return nil, fmt.Errorf("continuous TLS requires disposable Nexus Actions storage")
+	}
+	pem, err := os.ReadFile(filepath.Join(dir, "nexus-history-tls", "local.pem"))
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("invalid Frontend CA")
+	}
+	return &tls.Config{RootCAs: roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12}, nil
 }
