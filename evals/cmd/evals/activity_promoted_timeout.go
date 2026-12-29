@@ -433,7 +433,7 @@ func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, source *rest
 	}
 	result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("success-" + query.RunId)}}}
 	if os.Getenv("FAILBACK_HEARTBEAT_INFLIGHT") == "true" {
-		return inflightHeartbeat(ctx, db.restoreCluster, source, query, poll, second, result, failback)
+		return inflightHeartbeat(ctx, db.restoreCluster, source, query, poll, second, result, want, failback)
 	}
 	limit := os.Getenv("FAILBACK_HEARTBEAT_LIMIT") == "true"
 	var closed time.Time
@@ -1024,7 +1024,7 @@ func restartHeartbeatReceiver(ctx context.Context, former, sender *restoreCluste
 	return nil
 }
 
-func inflightHeartbeat(ctx context.Context, outgoing, returning *restoreCluster, query *wf.DescribeActivityExecutionRequest, poll *wf.PollActivityTaskQueueRequest, second *wf.PollActivityTaskQueueResponse, result *common.Payloads, failback func() error) error {
+func inflightHeartbeat(ctx context.Context, outgoing, returning *restoreCluster, query *wf.DescribeActivityExecutionRequest, poll *wf.PollActivityTaskQueueRequest, second *wf.PollActivityTaskQueueResponse, result *common.Payloads, first *failure.Failure, failback func() error) error {
 	run := uuid.MustParse(query.RunId)
 	due := second.StartedTime.AsTime().Add(55 * time.Second)
 	if second.GetHeartbeatTimeout().AsDuration() != 55*time.Second || !time.Now().Before(due) {
@@ -1070,13 +1070,40 @@ func inflightHeartbeat(ctx context.Context, outgoing, returning *restoreCluster,
 	if err != nil || info.GetRunId() != query.RunId || info.GetAttempt() != 2 || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_STARTED || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || !proto.Equal(info.GetLastStartedTime(), second.StartedTime) || !proto.Equal(info.GetHeartbeatDetails(), second.HeartbeatDetails) || info.GetTotalHeartbeatCount() != 2 || desc.GetOutcome() != nil || !time.Now().Before(due) {
 		return fmt.Errorf("returned live retry due=%v state=%v: %v", due, desc, err)
 	}
-	if _, err := returning.workflow.RespondActivityTaskCompleted(ctx, complete); err != nil {
-		return fmt.Errorf("returned completion: %w", err)
-	}
-	desc, err = returning.workflow.DescribeActivityExecution(ctx, query)
-	info = desc.GetInfo()
-	if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || info.GetCloseTime().AsTime().Before(second.StartedTime.AsTime()) || !info.GetCloseTime().AsTime().Before(due) || !proto.Equal(info.GetHeartbeatDetails(), second.HeartbeatDetails) || !proto.Equal(desc.GetOutcome().GetResult(), result) || desc.GetOutcome().GetFailure() != nil {
-		return fmt.Errorf("returned outcome %v: %v", desc, err)
+	expire := os.Getenv("FAILBACK_HEARTBEAT_LIMIT") == "true"
+	if expire {
+		remaining := time.Until(due.Add(-5 * time.Second))
+		if remaining <= 0 {
+			return fmt.Errorf("missed pre-expiry observation due=%v", due)
+		}
+		if err := noPromotedDelivery(ctx, returning.workflow, poll, remaining); err != nil {
+			return err
+		}
+		if rows, err := snapshot(); err != nil || rows != live || !time.Now().Before(due) || !proto.Equal(info.GetLastFailure(), first) {
+			return fmt.Errorf("retry changed before expiry due=%v state=%v: %v", due, desc, err)
+		}
+		want := proto.Clone(first).(*failure.Failure)
+		want.Cause = first
+		want.GetTimeoutFailureInfo().LastHeartbeatDetails = second.HeartbeatDetails
+		if err := awaitRestore(ctx, "returned retry expiry", func(call context.Context) error {
+			desc, err = returning.workflow.DescribeActivityExecution(call, query)
+			info = desc.GetInfo()
+			if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_TIMED_OUT || info.GetCloseTime().AsTime().Before(due) || !proto.Equal(info.GetHeartbeatDetails(), second.HeartbeatDetails) || desc.GetOutcome().GetRetryState() != enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED || !proto.Equal(desc.GetOutcome().GetFailure(), want) {
+				return fmt.Errorf("returned expiry due=%v state=%v: %v", due, desc, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	} else {
+		if _, err := returning.workflow.RespondActivityTaskCompleted(ctx, complete); err != nil {
+			return fmt.Errorf("returned completion: %w", err)
+		}
+		desc, err = returning.workflow.DescribeActivityExecution(ctx, query)
+		info = desc.GetInfo()
+		if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || info.GetCloseTime().AsTime().Before(second.StartedTime.AsTime()) || !info.GetCloseTime().AsTime().Before(due) || !proto.Equal(info.GetHeartbeatDetails(), second.HeartbeatDetails) || !proto.Equal(desc.GetOutcome().GetResult(), result) || desc.GetOutcome().GetFailure() != nil {
+			return fmt.Errorf("returned outcome %v: %v", desc, err)
+		}
 	}
 	if _, err := reverseHeartbeatAt(ctx, returning, outgoing, query, "closed", time.Now().Add(30*time.Second), 11); err != nil {
 		return err
@@ -1101,6 +1128,10 @@ func inflightHeartbeat(ctx context.Context, outgoing, returning *restoreCluster,
 			return err
 		}
 	}
-	fmt.Printf("in-flight failback run=%s stamp=2 checkpoint=2 original token completed before %v stale and replay rejected both databases stable no extra token for 12s live and 12s closed\n", run, due)
+	if expire {
+		fmt.Printf("in-flight expiry run=%s stamp=2 checkpoint=2 due=%v closed=%v MaximumAttemptsReached exact cause stale and late token rejected both databases stable no extra token for 12s closed\n", run, due, info.GetCloseTime().AsTime())
+	} else {
+		fmt.Printf("in-flight failback run=%s stamp=2 checkpoint=2 original token completed before %v stale and replay rejected both databases stable no extra token for 12s live and 12s closed\n", run, due)
+	}
 	return nil
 }

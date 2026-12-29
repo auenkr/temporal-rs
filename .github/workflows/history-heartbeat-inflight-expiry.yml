@@ -1,0 +1,19 @@
+name: In-flight heartbeat retry expiry after failback
+on:
+  push:
+    branches: [wip/dec29-heartbeat-inflight-expiry]
+    paths: ['evals/**', 'rust/**', '.github/workflows/history-heartbeat-inflight-expiry.yml', '.github/workflows/namespace-smoke.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [reverse-receiver-inflight-limit-promoted-heartbeat-retry, reverse-rust-pair-inflight-limit-promoted-heartbeat-retry, reverse-inflight-limit-promoted-heartbeat-retry]
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: ${{ matrix.fixture }}
+      global_restore: true
+      history_case: activity_failback_promoted_timeout
