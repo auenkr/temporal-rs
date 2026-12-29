@@ -1,0 +1,30 @@
+name: Read-only namespace DLQ readiness
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_DB: dlq_controls
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: fixture
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U fixture -d dlq_controls" --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 5432
+      PGDATABASE: dlq_controls
+      PGUSER: fixture
+      PGPASSWORD: fixture
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Exercise read-only observer and independent writer
+        run: timeout 90s python3 evals/scripts/tests/namespace-dlq-readiness.py
