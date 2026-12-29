@@ -129,7 +129,7 @@ func TestGlobalWorkerLease(t *testing.T) {
 		ns = namespace(replacement)
 		sample = observeGroup(t, ctx, svc, servers, ns, &old)
 		require.Equal(t, ns == old.ns, old.id == sample.id)
-		awaitGroupExpiry(t, ctx, old)
+		require.Equal(t, lease{run: old.state.run}, readLease(t, ctx, old.id, old.group))
 		require.Equal(t, sample.state, readLease(t, ctx, sample.id, sample.group))
 		t.Logf("replacement %s ns=%s retained renewed run=%s after crashed run=%s expired", replacement, ns, sample.state.run, old.state.run)
 	}
@@ -204,6 +204,7 @@ func observeGroup(t *testing.T, ctx context.Context, svc wf.WorkflowServiceClien
 	renewed := map[string]bool{}
 	group := ""
 	var original lease
+	expired := old == nil
 	deadline := time.Now().Add(145 * time.Second)
 	for time.Now().Before(deadline) {
 		list, err := svc.ListWorkers(ctx, &wf.ListWorkersRequest{Namespace: ns, IncludeSystemWorkers: true, PageSize: 100})
@@ -278,6 +279,12 @@ func observeGroup(t *testing.T, ctx context.Context, svc wf.WorkflowServiceClien
 				}
 			}
 		}
+		// Go can report its first batch a minute after launch. The old deadline
+		// can fall between replacement beats, so sample it independently.
+		if !expired && !time.Now().Before(old.state.due) {
+			awaitGroupExpiry(t, ctx, *old)
+			expired = true
+		}
 		if len(renewed) == len(queues) {
 			break
 		}
@@ -291,6 +298,9 @@ func observeGroup(t *testing.T, ctx context.Context, svc wf.WorkflowServiceClien
 	require.Equal(t, original.run, state.run)
 	require.InDelta(t, 60, state.due.Sub(original.due).Seconds(), 5)
 	t.Logf("renewed %+v", state)
+	if !expired {
+		awaitGroupExpiry(t, ctx, *old)
+	}
 	return groupSample{ns: ns, id: namespaceID, group: group, state: state, beats: first}
 }
 
@@ -303,6 +313,7 @@ func awaitGroupExpiry(t *testing.T, ctx context.Context, sample groupSample) {
 		require.Equal(t, state.run, current.run)
 		require.True(t, time.Now().Before(state.due.Add(30*time.Second)))
 		if current.due.IsZero() {
+			t.Logf("inactive run=%s observed %v after deadline", state.run, time.Since(state.due))
 			break
 		}
 		require.Equal(t, state, current)
