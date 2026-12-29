@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 use temporal_common::{
     error::{ErrorKind, ServiceError},
     headers::{CallerInfo, caller_type},
+    metrics::{Handler, defs, tags},
     quotas::RateLimiter,
 };
 use temporal_namespace::{Namespace, Registry};
@@ -20,6 +21,7 @@ pub struct ExecutionRefresher {
     pub(super) registry: Arc<dyn Lookup>,
     pub(super) admin: Dial,
     pub(super) limiter: Arc<dyn RateLimiter>,
+    pub(super) metrics: Handler,
 }
 
 fn next_cluster<'a>(ns: &'a Namespace, done: &[String]) -> Option<&'a str> {
@@ -39,6 +41,7 @@ impl ExecutionRefresher {
             registry,
             admin,
             limiter,
+            metrics: Handler::noop(),
         }
     }
 
@@ -97,11 +100,17 @@ impl ExecutionRefresher {
                         continue;
                     }
                     Some(ErrorKind::DataLoss | ErrorKind::InvalidArgument) => {
+                        // Go counts each rejecting cluster, but the page counts the execution once.
+                        defs::NAMESPACE_RESTORE_SKIPPED_COUNT
+                            .with(&self.metrics)
+                            .record_with(1, &[tags::target_cluster(&cluster)]);
                         skipped = true;
                         done.push(cluster.clone());
                         continue;
                     }
-                    Some(_) => {}
+                    Some(_) => defs::NAMESPACE_RESTORE_REFRESH_FAILURE_COUNT
+                        .with(&self.metrics)
+                        .record_with(1, &[tags::target_cluster(&cluster)]),
                 }
             }
             tokio::time::sleep(delay).await;

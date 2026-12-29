@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	admin "go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/common/headers"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/quotas"
 	"go.uber.org/mock/gomock"
@@ -21,10 +23,13 @@ import (
 )
 
 func TestRestoreRefreshTrace(t *testing.T) {
-	var out strings.Builder
+	var out, counters strings.Builder
 	for _, mode := range []string{"ok", "gone", "invalid", "loss", "both", "retry", "retry-both", "retry-after-skip", "lookup", "removed", "namespace", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			te := newActivityTestEnv(t, testActive)
+			handler := metricstest.NewCaptureHandler()
+			capture := handler.StartCapture()
+			te.activities.metricsHandler = handler
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			ctx = headers.SetCallerInfo(ctx, headers.NewPreemptableCallerInfo("ns"))
@@ -80,8 +85,19 @@ func TestRestoreRefreshTrace(t *testing.T) {
 			}
 			skipped := te.activities.refreshExecution(ctx, input, quotas.NewRateLimiter(1000, 100), ex, 77)
 			require.Equal(t, mode == "cancel", ctx.Err() != nil)
+			var recorded []string
+			for name, rows := range capture.Snapshot() {
+				for _, row := range rows {
+					require.Equal(t, int64(1), row.Value)
+					require.Len(t, row.Tags, 1)
+					recorded = append(recorded, name+":"+row.Tags["target_cluster"])
+				}
+			}
+			sort.Strings(recorded)
+			fmt.Fprintf(&counters, "%s [%s]\n", mode, strings.Join(recorded, ","))
 			fmt.Fprintf(&out, "%s %d %s %t %t\n", mode, reads, strings.Join(calls, ","), skipped, ctx.Err() != nil)
 		})
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESTORE_RESULTS"), "go-refresh.txt"), []byte(out.String()), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESTORE_RESULTS"), "go-counters.txt"), []byte(counters.String()), 0600))
 }
