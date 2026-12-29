@@ -1,0 +1,18 @@
+name: Retained scheduler deadline audit
+on:
+  push:
+    branches: [wip/dec29-6d9c48-deadline]
+    paths: [.github/workflows/dec29-deadline.yml, evals/scripts/scheduler-deadline-audit.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 evals/scripts/scheduler-deadline-audit.py
+        env:
+          GH_TOKEN: ${{ github.token }}
