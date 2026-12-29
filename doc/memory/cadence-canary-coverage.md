@@ -33,6 +33,11 @@ Other repository tests and Cadence's completion totals do not count here.
 verified the open top-level workflow boundary on both implementations.
 The Cadence child and pending-activity variants remain open.
 
+The [paired signal chain](sdk-signal-chain.md) closes the basic signal,
+structured echo and same-run query gaps listed in the original snapshot.
+It covers the three signal routes, an unchanged typed packet and two
+distinct parent query phases on both homogeneous stacks.
+
 ## Basic cases
 
 | Pinned case | Temporal evidence | Remaining difference |
