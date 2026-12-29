@@ -21,14 +21,30 @@ impl HistoryService for History {
     ) -> Result<Response<ExecuteMultiOperationResponse>, Status> {
         if env::var("PROVISION_RUST_CONTROLLER").as_deref() == Ok("1") {
             use temporal_proto::temporal::server::api::historyservice::v1::execute_multi_operation_request::operation::Operation;
-            let Some(Operation::StartWorkflow(start)) = request.get_mut().operations.first_mut().and_then(|op| op.operation.as_mut()) else {
+            let Some(Operation::StartWorkflow(start)) = request
+                .get_mut()
+                .operations
+                .first_mut()
+                .and_then(|op| op.operation.as_mut())
+            else {
                 return Err(Status::invalid_argument("expected controller start"));
             };
-            let start = start.start_request.as_mut().filter(|s|
-                s.workflow_id == "temporal-sys-worker-controller-instance:eval-rust-created:created" &&
-                s.workflow_type.as_ref().is_some_and(|ty| ty.name == "temporal-sys-worker-controller-instance-workflow")
-            ).ok_or_else(|| Status::invalid_argument("unexpected controller"))?;
-            start.task_queue.as_mut().ok_or_else(|| Status::invalid_argument("missing controller queue"))?.name = "eval-provision-parent".into();
+            let start = start
+                .start_request
+                .as_mut()
+                .filter(|s| {
+                    s.workflow_id
+                        == "temporal-sys-worker-controller-instance:eval-rust-created:created"
+                        && s.workflow_type.as_ref().is_some_and(|ty| {
+                            ty.name == "temporal-sys-worker-controller-instance-workflow"
+                        })
+                })
+                .ok_or_else(|| Status::invalid_argument("unexpected controller"))?;
+            start
+                .task_queue
+                .as_mut()
+                .ok_or_else(|| Status::invalid_argument("missing controller queue"))?
+                .name = "eval-provision-parent".into();
         }
         self.0.clone().execute_multi_operation(request).await
     }
@@ -75,7 +91,12 @@ async fn main() -> anyhow::Result<()> {
     let mut registry = Registry::new();
     if env::var("PROVISION_RUST_CONTROLLER").as_deref() == Ok("1") {
         anyhow::ensure!(env::var("PROVISION_SCALING")? == "1");
-        temporal_worker::deployment::workflow::register_test_controller(&mut registry, namespace.clone(), env::var("PROVISION_ID")?).map_err(anyhow::Error::msg)?;
+        temporal_worker::deployment::workflow::register_test_controller(
+            &mut registry,
+            namespace.clone(),
+            env::var("PROVISION_ID")?,
+        )
+        .map_err(anyhow::Error::msg)?;
     }
     if env::var("PROVISION_SCALING").as_deref() == Ok("1") {
         let options = temporalio_client::ConnectionOptions::new(temporalio_client::Url::parse(

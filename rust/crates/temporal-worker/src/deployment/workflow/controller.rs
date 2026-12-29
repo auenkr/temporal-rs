@@ -39,7 +39,9 @@ fn validate(groups: &Groups) -> Result<(), Error> {
     let mut used = BTreeSet::new();
     for (name, spec) in groups {
         local(spec)?;
-        let types = spec["task_types"].as_array().ok_or_else(||invalid("missing task types"))?;
+        let types = spec["task_types"]
+            .as_array()
+            .ok_or_else(|| invalid("missing task types"))?;
         if name.is_empty() || types.is_empty() {
             return Err(invalid("expected group name and task types"));
         }
@@ -53,7 +55,7 @@ fn validate(groups: &Groups) -> Result<(), Error> {
     Ok(())
 }
 
-fn updated(mut groups: Groups, args: &Update) -> Result<Groups,Error> {
+fn updated(mut groups: Groups, args: &Update) -> Result<Groups, Error> {
     for name in args.remove_scaling_groups.iter().flatten() {
         if args.upsert_scaling_groups.contains_key(name) {
             return Err(invalid("conflicting scaling group changes"));
@@ -64,10 +66,18 @@ fn updated(mut groups: Groups, args: &Update) -> Result<Groups,Error> {
         let spec = &change["spec"];
         local(spec)?;
         let mask = &change["update_mask"];
-        if !groups.contains_key(name) || mask.is_null() || mask.as_array().is_some_and(Vec::is_empty) {
-            groups.entry(name.clone()).or_insert_with(||spec.clone());
-        } else if mask.as_array().is_some_and(|paths| paths.len()==1 && paths[0]=="provider.details") {
-            let current = groups.get_mut(name).ok_or_else(||invalid("missing scaling group"))?;
+        if !groups.contains_key(name)
+            || mask.is_null()
+            || mask.as_array().is_some_and(Vec::is_empty)
+        {
+            groups.entry(name.clone()).or_insert_with(|| spec.clone());
+        } else if mask
+            .as_array()
+            .is_some_and(|paths| paths.len() == 1 && paths[0] == "provider.details")
+        {
+            let current = groups
+                .get_mut(name)
+                .ok_or_else(|| invalid("missing scaling group"))?;
             current["compute"]["config"] = spec["compute"]["config"].clone();
         } else {
             return Err(invalid("unsupported field mask"));
@@ -81,28 +91,51 @@ const REGISTER: &str = "InvokeWorkersToRegisterTaskQueues";
 const CHECK: &str = "ValidateSpec";
 const CONTROLLER: &str = "temporal-sys-worker-controller-instance-workflow";
 
-pub fn register_test_controller(registry: &mut Registry, namespace: String, ns_id: String) -> Result<(), String> {
-    if !namespace.strip_prefix("evals-deployment-").is_some_and(|s|uuid::Uuid::parse_str(s).is_ok()) || uuid::Uuid::parse_str(&ns_id).is_err() {
+pub fn register_test_controller(
+    registry: &mut Registry,
+    namespace: String,
+    ns_id: String,
+) -> Result<(), String> {
+    if !namespace
+        .strip_prefix("evals-deployment-")
+        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+        || uuid::Uuid::parse_str(&ns_id).is_err()
+    {
         return Err("expected disposable deployment namespace".into());
     }
-    for action in [CHECK,REGISTER] {
-    let scope = namespace.clone();
-    registry.activity(action, move |ctx, input| {
-        let allowed = ctx.info.namespace == scope && ctx.info.task_queue == "eval-provision-parent" && ctx.info.workflow_type == CONTROLLER && ctx.info.workflow_execution.workflow_id.starts_with("temporal-sys-worker-controller-instance:");
-        async move {
-            if !allowed {return Err(invalid("unexpected validation scope"));}
-            let groups: Groups = value::from_json(value::first(input.as_ref())).map_err(invalid)?;
-            validate(&groups)?;
-            // Local test-invoke records the requested task types without launching workers.
-            if action == REGISTER {
-                let assignments: BTreeMap<_,_> = groups.iter().map(|(name,spec)|(name,&spec["task_types"])).collect();
-                return Ok(Some(value::single(value::json(&assignments))));
+    for action in [CHECK, REGISTER] {
+        let scope = namespace.clone();
+        registry.activity(action, move |ctx, input| {
+            let allowed = ctx.info.namespace == scope
+                && ctx.info.task_queue == "eval-provision-parent"
+                && ctx.info.workflow_type == CONTROLLER
+                && ctx
+                    .info
+                    .workflow_execution
+                    .workflow_id
+                    .starts_with("temporal-sys-worker-controller-instance:");
+            async move {
+                if !allowed {
+                    return Err(invalid("unexpected validation scope"));
+                }
+                let groups: Groups =
+                    value::from_json(value::first(input.as_ref())).map_err(invalid)?;
+                validate(&groups)?;
+                // Local test-invoke records the requested task types without launching workers.
+                if action == REGISTER {
+                    let assignments: BTreeMap<_, _> = groups
+                        .iter()
+                        .map(|(name, spec)| (name, &spec["task_types"]))
+                        .collect();
+                    return Ok(Some(value::single(value::json(&assignments))));
+                }
+                Ok(None)
             }
-            Ok(None)
-        }
-    });
+        });
     }
-    registry.workflow(CONTROLLER,move|ctx,input|run_controller(ctx,input,namespace.clone(),ns_id.clone()));
+    registry.workflow(CONTROLLER, move |ctx, input| {
+        run_controller(ctx, input, namespace.clone(), ns_id.clone())
+    });
     Ok(())
 }
 
@@ -112,15 +145,29 @@ struct Controller {
     validation: Option<Value>,
 }
 
-async fn run_controller(ctx:Context,input:Option<Payloads>, namespace:String, ns_id:String) -> WorkflowResult {
+async fn run_controller(
+    ctx: Context,
+    input: Option<Payloads>,
+    namespace: String,
+    ns_id: String,
+) -> WorkflowResult {
     let args: Value = value::from_json(value::first(input.as_ref())).map_err(invalid)?;
     let info = ctx.info();
-    let name = args["deployment_name"].as_str().ok_or_else(||invalid("missing deployment"))?;
-    let build = args["build_id"].as_str().ok_or_else(||invalid("missing build"))?;
-    if info.namespace != namespace || info.task_queue != "eval-provision-parent" ||
-        args["namespace_name"] != namespace || args["namespace_id"] != ns_id ||
-        !args["state"].is_null() || info.execution.workflow_id != format!("temporal-sys-worker-controller-instance:{name}:{build}") {
-        return Err(invalid("unexpected test controller scope"));
+    let name = args["deployment_name"]
+        .as_str()
+        .ok_or_else(|| invalid("missing deployment"))?;
+    let build = args["build_id"]
+        .as_str()
+        .ok_or_else(|| invalid("missing build"))?;
+    if info.namespace != namespace
+        || info.task_queue != "eval-provision-parent"
+        || args["namespace_name"] != namespace
+        || args["namespace_id"] != ns_id
+        || !args["state"].is_null()
+        || info.execution.workflow_id
+            != format!("temporal-sys-worker-controller-instance:{name}:{build}")
+    {
+        return Err(invalid("unexpected test controller scope").into());
     }
     let version = format!("{WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX}:{name}:{build}");
     let name = name.to_owned();
@@ -132,33 +179,61 @@ async fn run_controller(ctx:Context,input:Option<Payloads>, namespace:String, ns
         Ok(value::single(value::json(&json!({"deployment_name":name,"deployment_build_id":build,"spec":{"scaling_group_specs":current.groups},"validation_state":current.validation}))))
     });
     let lock = temporal_workflow::Lock::new();
-    ctx.set_update_handler("update-worker-controller-instance",decode_update, |_| Ok(()), move|ctx,change|{
-        let state = state.clone();
-        let version = version.clone();
-        let lock = lock.clone();
-        async move {
-            lock.lock(&ctx).await?;
-            let result = apply(&ctx,&state,&version,change).await;
-            lock.unlock();
-            result
-        }
-    }).await;
-    ctx.wait_until(||false).await?;
+    ctx.set_update_handler(
+        "update-worker-controller-instance",
+        decode_update,
+        |_| Ok(()),
+        move |ctx, change| {
+            let state = state.clone();
+            let version = version.clone();
+            let lock = lock.clone();
+            async move {
+                lock.lock(&ctx).await?;
+                let result = apply(&ctx, &state, &version, change).await;
+                lock.unlock();
+                result
+            }
+        },
+    )
+    .await;
+    ctx.wait_until(|| false).await?;
     Ok(None)
 }
 
-async fn apply(ctx:&Context,state:&Mutex<Controller>,version:&str,change:Update)->Result<Option<Payloads>,Error> {
-    let current = state.lock().unwrap_or_else(PoisonError::into_inner).groups.clone();
-    let next = updated(current,&change)?;
+async fn apply(
+    ctx: &Context,
+    state: &Mutex<Controller>,
+    version: &str,
+    change: Update,
+) -> Result<Option<Payloads>, Error> {
+    let current = state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .groups
+        .clone();
+    let next = updated(current, &change)?;
     let response = value::single(value::json(&json!({"spec":{"scaling_group_specs":next}})));
     {
         let now = ctx.now();
         let mut options = creation::activity_options(1);
-        options.start_to_close = std::time::Duration::from_secs(15);
-        ctx.execute_activity(options,CHECK,[value::json(&next)]).get().await?;
-        let receipt = ctx.execute_activity(creation::activity_options(1),REGISTER,[value::json(&next)]).get().await?;
+        options.start_to_close = temporal_workflow::Duration::from_secs(15);
+        ctx.execute_activity(options, CHECK, [value::json(&next)])
+            .get()
+            .await?;
+        let receipt = ctx
+            .execute_activity(
+                creation::activity_options(1),
+                REGISTER,
+                [value::json(&next)],
+            )
+            .get()
+            .await?;
         let assigned: Groups = value::from_json(value::first(receipt.as_ref())).map_err(invalid)?;
-        if assigned.len()!=next.len() || next.iter().any(|(k,v)|assigned.get(k)!=Some(&v["task_types"])) {
+        if assigned.len() != next.len()
+            || next
+                .iter()
+                .any(|(k, v)| assigned.get(k) != Some(&v["task_types"]))
+        {
             return Err(invalid("incomplete test provider registration"));
         }
         let status = json!({"last_validation_time":now.to_rfc3339(),"status":"success"});
@@ -167,7 +242,16 @@ async fn apply(ctx:&Context,state:&Mutex<Controller>,version:&str,change:Update)
             data.validation = Some(status.clone());
         }
         // Initial provisioning precedes the version start. Bootstrap reads the status by query.
-        if let Err(e) = ctx.signal_workflow(version,"","sync-validation-status",[value::json(&status)]).get().await {
+        if let Err(e) = ctx
+            .signal_workflow(
+                version,
+                "",
+                "sync-validation-status",
+                [value::json(&status)],
+            )
+            .get()
+            .await
+        {
             tracing::debug!(?e, "version unavailable for validation signal");
         }
         state.lock().unwrap_or_else(PoisonError::into_inner).groups = next;
@@ -188,30 +272,45 @@ mod tests {
         let mut spec = group(2);
         spec["compute"]["config"] = json!({"data":"AQ=="});
         let mut update = Update {
-            upsert_scaling_groups: [("primary".into(),json!({"spec":spec,"update_mask":["provider.details"]}))].into(),
+            upsert_scaling_groups: [(
+                "primary".into(),
+                json!({"spec":spec,"update_mask":["provider.details"]}),
+            )]
+            .into(),
             ..Default::default()
         };
-        assert_eq!(updated(Groups::new(),&update).unwrap()["primary"],spec);
-        let groups: Groups = [("primary".into(),group(1))].into();
-        let next = updated(groups.clone(),&update).unwrap();
-        assert_eq!(next["primary"]["task_types"],json!([1]));
-        assert_eq!(next["primary"]["compute"]["config"],spec["compute"]["config"]);
-        update.upsert_scaling_groups.get_mut("primary").unwrap()["update_mask"]=json!(["provider.type"]);
-        assert!(updated(groups,&update).is_err());
+        assert_eq!(updated(Groups::new(), &update).unwrap()["primary"], spec);
+        let groups: Groups = [("primary".into(), group(1))].into();
+        let next = updated(groups.clone(), &update).unwrap();
+        assert_eq!(next["primary"]["task_types"], json!([1]));
+        assert_eq!(
+            next["primary"]["compute"]["config"],
+            spec["compute"]["config"]
+        );
+        update.upsert_scaling_groups.get_mut("primary").unwrap()["update_mask"] =
+            json!(["provider.type"]);
+        assert!(updated(groups, &update).is_err());
     }
 
     #[test]
     fn rejects_external_providers_and_conflicting_assignments() {
         let mut bad = group(1);
-        bad["compute"]["provider_type"]=json!("subprocess");
+        bad["compute"]["provider_type"] = json!("subprocess");
         assert!(local(&bad).is_err());
         let mut bad = group(1);
-        bad["compute"]["nexus_endpoint"]=json!("external");
+        bad["compute"]["nexus_endpoint"] = json!("external");
         assert!(local(&bad).is_err());
         let mut bad = group(1);
-        bad["scaling"]["scaling_algorithm"]=json!("other");
+        bad["scaling"]["scaling_algorithm"] = json!("other");
         assert!(local(&bad).is_err());
-        assert!(validate(&[("a".into(),group(1)),("b".into(),group(1))].into()).is_err());
-        assert!(register_test_controller(&mut Registry::new(),"temporal-system".into(),uuid::Uuid::nil().to_string()).is_err());
+        assert!(validate(&[("a".into(), group(1)), ("b".into(), group(1))].into()).is_err());
+        assert!(
+            register_test_controller(
+                &mut Registry::new(),
+                "temporal-system".into(),
+                uuid::Uuid::nil().to_string()
+            )
+            .is_err()
+        );
     }
 }
