@@ -1,0 +1,358 @@
+name: Manual canary retained controls
+on:
+  push:
+    branches: [wip/dec29-6d9c48-history-cursors-replay]
+    paths: [.github/workflows/dec29-canary-replay.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: |
+            evals/go.sum
+            go/go.sum
+      - name: Build public application and separate process launcher
+        run: |
+          mkdir -p bin results
+          git rev-parse HEAD > results/revision
+          git -C go rev-parse HEAD > results/go-revision
+          test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -d evals/cmd/{canary-cluster,sdk-canary,check-canary-sql}/*.go evals/internal/cluster/canary_crash.go | tee results/format.patch
+          go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
+          go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
+          go version -m bin/sdk-canary | tee results/modules.txt
+          grep -E 'dep[[:space:]]+go.temporal.io/sdk[[:space:]]+v1\.51\.0[[:space:]]' results/modules.txt
+          if grep -E 'go.temporal.io/server|/evals/internal/' results/modules.txt; then exit 1; fi
+          go -C evals build -mod=readonly -o ../bin/canary-cluster ./cmd/canary-cluster
+          python3 evals/scripts/batch-query-overlay.py "$RUNNER_TEMP"
+          CGO_ENABLED=0 go -C go build -overlay="$RUNNER_TEMP/batch-list.json" -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+          sha256sum bin/sdk-canary bin/canary-cluster bin/check-canary-sql "$GO_SERVER" > results/binaries.sha256
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server --features worker-batch
+          sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
+      - name: Check manual triggers and replay only retained ledger evidence
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test ! -s results/format.patch
+          sha256sum -c results/binaries.sha256
+          ruby -ryaml -e 'ARGV.each { |path| abort path unless YAML.load_file(path).fetch(true).keys == ["workflow_dispatch"] }' .github/workflows/temporal-sdk-{canary,live,soak,app-loss,long-history,frontend-cursor,open-cursor,rust-history-cursor,history-swap-cursor,history-crash-cursor,append-boundary}.yml .github/workflows/temporal-worker-batch-cancel.yml
+          ruby -ryaml -e 'inputs = YAML.load_file(ARGV.first).fetch(true).fetch("workflow_dispatch").fetch("inputs"); abort unless inputs.keys.sort == %w[mixed rust_worker sdk_defaults] && inputs.values.all? { |x| x.fetch("default") == false }' .github/workflows/temporal-sdk-app-loss.yml
+          while read -r mode cap source artifact sha name; do
+            dir="$RUNNER_TEMP/$mode-$cap"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact" > meta.json
+            jq -e --arg name "$name" --argjson id "$artifact" '.name == $name and .id == $id and .expired == false' meta.json
+            test "$(jq -r .workflow_run.id meta.json)" = "$source"
+            test "$(jq -r .workflow_run.head_sha meta.json)" = "$sha"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > source.zip
+            echo "$(jq -r .digest meta.json | cut -d: -f2)  source.zip" | sha256sum -c
+            unzip -q source.zip -d "$dir"
+            test "$(cat "$dir/revision")" = "$sha"
+            export CANARY_CRASH=false CANARY_ACTIVITY_CRASH=false CANARY_CURSOR=false CANARY_APP_MIXED=false
+            cmp results/go-revision "$dir/go-revision"
+            cp "$dir/comparison.json" expected.json
+            export CANARY_BATCH_CANCEL=true CANARY_BATCH_QUERY="$mode" CANARY_BATCH_CAP="$cap"
+            python3 evals/scripts/check-batch-cancel.py "$dir" | tee comparison.txt
+            diff -u <(jq -S . expected.json) <(jq -S . "$dir/comparison.json")
+            wrong=true
+            counts='executions=5 current=5 histories=5 visibility=5 canceled=3 completed=2'
+            if [[ "$mode" == true ]]; then
+              wrong=false
+              counts='executions=6 current=6 histories=6 visibility=6 canceled=3 completed=3'
+              grep -Fx 'gggr missing worker continuation rejected' comparison.txt
+              if [[ "$cap" == true ]]; then
+                grep -Fx "gggg missing worker continuation rejected" comparison.txt
+                test "$(grep -Fc "worker_size=1000 effective=2 rows=2+1 cursor=matched" comparison.txt)" = 2
+              else
+                grep -F "worker_size=2 rows=2+1 cursor=matched" comparison.txt
+                grep -F "worker_size=1000 rows=3" comparison.txt
+              fi
+            fi
+            for arm in gggg gggr; do
+              grep -E "^$arm .* batch=completed success=3 errors=0 requested=3 canceled=3 control=untouched controls=6$" comparison.txt
+              grep -Fx "$arm SQL verified $counts" "$dir/sql-$arm.txt"
+              if CANARY_BATCH_CAP=false CANARY_BATCH_QUERY="$wrong" DBNAME="canary_$arm" bin/check-canary-sql "$dir/$arm" 2>wrong.txt; then exit 1; fi
+              grep -Fx 'wrong batch ledger size' wrong.txt
+            done
+            if CANARY_BATCH_CAP=false CANARY_BATCH_QUERY="$wrong" python3 evals/scripts/check-batch-cancel.py "$dir" 2>wrong.txt; then exit 1; fi
+            grep -Fx 'ValueError: runs' wrong.txt
+          done <<'PAIRS'
+          false false 52478162903 18127211521 728b9b58e64fe6cc2e706614d5aff3dcecd79fb0 temporal-worker-batch-cancel
+          true false 52479929192 18128585729 feaedc36e5a7619c4c65536c42bbe33fdf1fa3d9 temporal-worker-batch-query
+          true true 52481579821 18128795583 3a33775c59e6936f895c61dbcf312b3598a417d1 temporal-worker-batch-pages
+          PAIRS
+          ruby -ryaml -e 'abort unless YAML.load_file(ARGV.first).dig(true,"workflow_dispatch","inputs","visibility_query","default") == false' .github/workflows/temporal-worker-batch-cancel.yml
+          ruby -ryaml -e 'abort unless YAML.load_file(ARGV.first).dig(true,"workflow_dispatch","inputs","capped_query","default") == false' .github/workflows/temporal-worker-batch-cancel.yml
+          expect_failure() {
+            local message="$1"
+            shift
+            if "$@" >out.txt 2>wrong.txt; then exit 1; fi
+            grep -F "$message" wrong.txt
+          }
+          capped="$RUNNER_TEMP/true-true"
+          query="$RUNNER_TEMP/true-false"
+          expect_failure "ValueError: cap requires query" env CANARY_BATCH_QUERY=false python3 evals/scripts/check-batch-cancel.py "$capped"
+          expect_failure "ValueError: wrong worker pages gggg" env CANARY_BATCH_CAP=false python3 evals/scripts/check-batch-cancel.py "$capped"
+          cp "$capped/gggg/visibility-cap.yaml" "$query/gggg/"
+          expect_failure "ValueError: wrong namespace cap" python3 evals/scripts/check-batch-cancel.py "$query"
+          sed -i 's/^batch-cap /removed /' "$capped/gggg/"*-frontend-go.log
+          expect_failure 'ValueError: effective worker cap' python3 evals/scripts/check-batch-cancel.py "$capped"
+          unset CANARY_BATCH_CANCEL CANARY_BATCH_QUERY CANARY_BATCH_CAP
+          while read -r mode source artifact sha name; do
+            dir="$RUNNER_TEMP/$mode"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact" > meta.json
+            jq -e --arg name "$name" --argjson id "$artifact" '.name == $name and .id == $id and .expired == false' meta.json
+            test "$(jq -r .workflow_run.id meta.json)" = "$source"
+            test "$(jq -r .workflow_run.head_sha meta.json)" = "$sha"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > source.zip
+            echo "$(jq -r .digest meta.json | cut -d: -f2)  source.zip" | sha256sum -c
+            unzip -q source.zip -d "$dir"
+            test "$(cat "$dir/revision")" = "$sha"
+            export CANARY_CRASH=false CANARY_ACTIVITY_CRASH=false CANARY_CURSOR=false CANARY_APP_MIXED=false
+            cmp results/go-revision "$dir/go-revision"
+            if [[ "$mode" == baseline || "$mode" == defaults ]]; then
+              python3 evals/scripts/check-sdk-app-loss.py "$dir" | tail -1
+              if [[ "$mode" == defaults ]]; then
+                python3 evals/scripts/check-sdk-dispatch.py "$dir" dispatch.json
+                diff -u <(jq -S . dispatch.json) <(jq -S . "$dir/dispatch.json")
+              fi
+            fi
+          done <<'PAIRS'
+          baseline 52469385146 18122438473 1387ed94bc481be74760e28ecb0b10ef8220a23f temporal-sdk-app-loss
+          defaults 52470994884 18122958783 bb8022cf4143afeb8b0440b80ff1a9cb33546fed temporal-sdk-app-defaults
+          gow 52472788340 18124404732 5c07e37eb0c9867572e73459e208c46bd89ae521 temporal-sdk-app-mixed
+          rustw 52475061782 18124544678 4a1a5b806ad3c0cd82abea4a4db4739e3e382ea6 temporal-sdk-app-rust-worker
+          closed 52472844500 18124012945 c52f586a7f34a4bf286297209e1074cd2b74edf7 temporal-sdk-frontend-cursor
+          open 52474439375 18126430068 4ad99b2c9c5ff0e4a7cf7ef47f17fa56296139bb temporal-sdk-open-cursor
+          rust 52476418788 18126746884 4f5e9d7b88458d160e157561a50e1dd6217f14f8 temporal-sdk-rust-history-cursor
+          swap 52478463017 18127102875 299b331b37b4174b44101bfa96e5c072b8ecfea4 temporal-sdk-history-swap-cursor
+          abrupt 52480614753 18127128435 940a906da447f5039aaee5c4454b5c972dad5ec0 temporal-sdk-history-crash-cursor
+          append 52482991118 18129491235 cf90f83d125cf64b64fb3ba1ca3fe8586e1fda3f temporal-sdk-append-boundary
+          PAIRS
+          python3 evals/scripts/check-sdk-recovery-controls.py "$RUNNER_TEMP/gow" "$RUNNER_TEMP/rustw" | tee matrix.txt
+          for role in Frontend History Matching Worker; do
+            test "$(grep -c "^$role pair " matrix.txt)" = 8
+          done
+          grep -F '55 matrix rejections passed' matrix.txt
+          CANARY_CURSOR=true python3 evals/scripts/check-sdk-history.py "$RUNNER_TEMP/closed" | tee closed.txt
+          grep -Fx '9 closed runs and 48 public rejection controls passed' closed.txt
+          export CANARY_OPEN_CURSOR=true
+          for mode in open rust; do
+            dir="$RUNNER_TEMP/$mode"
+            owner=false
+            other=true
+            if [[ "$mode" == rust ]]; then owner=true; other=false; fi
+            CANARY_RUST_HISTORY="$owner" python3 evals/scripts/check-sdk-history.py "$dir" | tee "$mode.txt"
+            grep -Fx '18 closed runs and 54 public rejection controls passed' "$mode.txt"
+            grep -E 'resumed event 57$' "$mode.txt"
+            grep -E 'resumed event 142$' "$mode.txt"
+            for arm in frontend gggg; do
+              grep -Fx "$arm open prefixes [328, 332, 336] last page starts 312 closed 361" "$mode.txt"
+              namespace=$(jq -r .frontend.namespace "$dir/$arm/before.json")
+              grep -Fx "$namespace verified executions=9 current=6 histories=9 visibility=9" "$dir/sql-$arm.txt"
+              grep -Fx '15 SQL rejection controls passed' "$dir/sql-$arm.txt"
+            done
+            if CANARY_RUST_HISTORY="$other" python3 evals/scripts/check-sdk-history.py "$dir" 2>wrong; then exit 1; fi
+            grep -Fx 'ValueError: history fallback' wrong
+          done
+          if CANARY_OPEN_CURSOR=false CANARY_RUST_HISTORY=true python3 evals/scripts/check-sdk-history.py "$dir" 2>wrong; then exit 1; fi
+          grep -Fx 'ValueError: Rust History requires open cursor comparison' wrong
+          export CANARY_SWAP_HISTORY=true
+          for mode in swap abrupt append; do
+            dir="$RUNNER_TEMP/$mode"
+            export CANARY_CURSOR_CRASH=false CANARY_APPEND_FAULT=false
+            controls=54
+            if [[ "$mode" != swap ]]; then export CANARY_CURSOR_CRASH=true; controls=62; fi
+            if [[ "$mode" == append ]]; then export CANARY_APPEND_FAULT=true; controls=70; fi
+            python3 evals/scripts/check-sdk-history.py "$dir" | tee "$mode.txt"
+            grep -Fx "18 closed runs and $controls public rejection controls passed" "$mode.txt"
+            grep -E '17 page 2 history .* resumed event 57$' "$mode.txt"
+            grep -E '17 page 5 history .* resumed event 142$' "$mode.txt"
+            for arm in history gggg; do
+              grep -Fx "$arm open prefixes [328, 332, 336] last page starts 312 closed 361" "$mode.txt"
+              namespace=$(jq -r .frontend.namespace "$dir/$arm/before.json")
+              grep -Fx "$namespace verified executions=9 current=6 histories=9 visibility=9" "$dir/sql-$arm.txt"
+              grep -Fx '15 SQL rejection controls passed' "$dir/sql-$arm.txt"
+            done
+          done
+          expect_failure 'ValueError: missing crash mode' env CANARY_CURSOR_CRASH=false python3 evals/scripts/check-sdk-history.py "$dir"
+          expect_failure 'ValueError: cursor death requires History swap' env CANARY_SWAP_HISTORY=false python3 evals/scripts/check-sdk-history.py "$dir"
+          expect_failure 'ValueError: invalid History transfer' env CANARY_RUST_HISTORY=true python3 evals/scripts/check-sdk-history.py "$dir"
+          unset CANARY_CURSOR_CRASH CANARY_SWAP_HISTORY CANARY_APPEND_FAULT CANARY_OPEN_CURSOR
+          while read -r mode source artifact sha; do
+            dir="$RUNNER_TEMP/$mode"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact" > meta.json
+            test "$(jq -r .workflow_run.id meta.json)" = "$source"
+            test "$(jq -r .workflow_run.head_sha meta.json)" = "$sha"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > source.zip
+            echo "$(jq -r .digest meta.json | cut -d: -f2)  source.zip" | sha256sum -c
+            unzip -q source.zip -d "$dir"
+            test "$(cat "$dir/revision")" = "$sha"
+            export CANARY_CRASH=false CANARY_ACTIVITY_CRASH=false CANARY_CURSOR=false CANARY_APP_MIXED=false
+            if [[ "$mode" == mixed || "$mode" == cursor || "$mode" == defaults || "$mode" == app || "$mode" == long ]]; then
+              arms=(gggg rrrr)
+              if [[ "$mode" == mixed ]]; then export CANARY_APP_MIXED=true; arms=({g,r}{g,r}{g,r}g); fi
+              if [[ "$mode" == cursor ]]; then export CANARY_CURSOR=true; arms=(frontend); fi
+              if [[ "$mode" != long && "$mode" != cursor ]]; then
+                if [[ "$mode" == mixed || "$mode" == defaults ]]; then
+                  cp "$dir/dispatch.json" expected.json
+                  python3 evals/scripts/check-sdk-dispatch.py "$dir"
+                  diff -u <(jq -S . expected.json) <(jq -S . "$dir/dispatch.json")
+                else
+                  test ! -e "$dir/gggg/application/dispatch.jsonl"
+                  test ! -e "$dir/rrrr/application/dispatch.jsonl"
+                fi
+                python3 evals/scripts/check-sdk-app-loss.py "$dir"
+                if [[ "$mode" == mixed ]]; then
+                  sed -i "1d" "$dir/arms.txt"
+                  if python3 evals/scripts/check-sdk-dispatch.py "$dir" 2>wrong; then exit 1; fi
+                  grep -F "wrong mixed plan" wrong
+                fi
+              else
+                python3 evals/scripts/check-sdk-history.py "$dir"
+              fi
+              for arm in "${arms[@]}"; do
+                log="$dir/sql-$arm.txt"
+                if [[ "$mode" != long && "$mode" != cursor ]]; then log="$dir/$arm/sql-check.txt"; fi
+                namespace=$(jq -r .frontend.namespace "$dir/$arm/before.json")
+                grep -Fx "$namespace verified executions=9 current=6 histories=9 visibility=9" "$log"
+                grep -Fx '15 SQL rejection controls passed' "$log"
+                if [[ "$mode" == cursor ]]; then
+                  grep -Fx "requested=3 nodes=210 events=349 pages=71 largest_page_events=6" "$log"
+                  grep -Fx "requested=17 nodes=210 events=349 pages=13 largest_page_events=29" "$log"
+                fi
+              done
+              continue
+            fi
+            if [[ "$mode" == soak ]]; then
+              python3 evals/scripts/check-sdk-soak.py "$dir"
+              for arm in gggg rrrr; do
+                namespace=$(jq -r .frontend.namespace "$dir/$arm/before.json")
+                grep -Fx "$namespace verified executions=360 current=240 histories=360 visibility=360" "$dir/sql-$arm.txt"
+                grep -Fx '15 SQL rejection controls passed' "$dir/sql-$arm.txt"
+              done
+              continue
+            fi
+            if [[ "$mode" == static ]]; then
+              python3 evals/scripts/check-sdk-canary.py "$dir" | tail -1
+              logs=("$dir"/*/sql-check.txt)
+              test "${#logs[@]}" = 16
+            else
+              if [[ "$mode" != graceful ]]; then export CANARY_CRASH=true; fi
+              if [[ "$mode" == activity || "$mode" == pending ]]; then export CANARY_ACTIVITY_CRASH=true; fi
+              python3 evals/scripts/check-sdk-live.py "$dir" | tail -1
+              logs=("$dir"/sql-*.txt)
+              test "${#logs[@]}" = 5
+              if [[ "$mode" == graceful || "$mode" == kill ]]; then
+                python3 evals/scripts/check-open-canary-sql.py "$dir" | tail -1
+                if CANARY_CRASH=$([[ "$mode" == graceful ]] && echo true || echo false) python3 evals/scripts/check-open-canary-sql.py "$dir" 2>wrong; then exit 1; fi
+                grep -E 'unexpected SIGKILL evidence|FileNotFoundError: .*death.json' wrong
+              elif [[ "$mode" == pending ]]; then
+                python3 evals/scripts/check-open-canary-sql.py "$dir" | tee pending.txt
+                grep -F '16 open SQL snapshots across 8 SIGKILL pending activity handoffs verified' pending.txt
+                if CANARY_ACTIVITY_CRASH=false python3 evals/scripts/check-open-canary-sql.py "$dir" 2>wrong; then exit 1; fi
+                grep -F 'wrong pending activity mode' wrong
+                if CANARY_CRASH=false python3 evals/scripts/check-open-canary-sql.py "$dir" 2>wrong; then exit 1; fi
+                grep -F 'activity barrier without crash' wrong
+                for stage in before after; do
+                  sample="$dir/frontend/live/canary-01-$stage-sql.json"
+                  jq '.Pending.Attempt=1' "$sample" > altered.json
+                  mv altered.json "$sample"
+                done
+                if python3 evals/scripts/check-open-canary-sql.py "$dir" 2>wrong; then exit 1; fi
+                grep -F 'pending activity SQL mismatch' wrong
+              fi
+            fi
+            for log in "${logs[@]}"; do
+              grep -q ' verified executions=9 current=6 histories=9 visibility=9$' "$log"
+              grep -Fxq '15 SQL rejection controls passed' "$log"
+            done
+            echo "$mode verified ${#logs[@]} retained SQL summaries"
+          done <<'PAIRS'
+          static 52462119529 18119334100 17703eb963fe69866d74c29ef0b0b3a877d8c4f7
+          graceful 52464399335 18121081936 dd326c5e7aef3a5b285e2923b64205d3a7dea974
+          kill 52465909915 18122370814 057ddf6148a506b949008fe0fcf59548d0197cab
+          activity 52465557893 18121249552 dbf32f0416d0cba63cc088601480eef672a5fd07
+          pending 52467355944 18123365136 dda3b5539c43740f110f677ae9b855e4da49b479
+          soak 52467564017 18121439283 e939aa3e3822544b1404da7d25f44c49cf42dc92
+          long 52469548891 18123427416 996ffc13f57cb8dbee5967c1c02c437fab77fde7
+          PAIRS
+          cat > evals/cmd/check-canary-sql/replay_test.go <<'GO'
+          package main
+          import ("os"; "testing"; "path/filepath")
+          func TestLedgerSize(t *testing.T) {
+            for _, mode := range []string{"static","graceful","kill","activity","pending","soak","long"} {
+              arms:=[]string{"gggg","rrrr"}
+              if mode=="cursor" { arms=[]string{"frontend"} }
+              if mode=="mixed" { arms=[]string{"gggg","ggrg","grgg","grrg","rggg","rgrg","rrgg","rrrg"} }
+              for _, arm := range arms {
+                if arm=="rrrr" && mode!="static" && mode!="soak" && mode!="app" && mode!="long" && mode!="defaults" { arm="history" }
+                dir:=filepath.Join(os.Getenv("RUNNER_TEMP"),mode,arm)
+                for _, flag:=range []string{"false","true"} {
+                  t.Setenv("CANARY_SOAK",flag)
+                  ledger,err:=load(dir)
+                  if (flag=="true")!=(mode=="soak") {
+                    if err==nil || err.Error()!="incomplete plan or results" { t.Fatalf("wrong count accepted %s %s: %v",mode,arm,err) }
+                    continue
+                  }
+                  want:=9
+                  if mode=="soak" { want=360 }
+                  if err!=nil || len(ledger.Runs)!=want { t.Fatalf("%s %s: %v",mode,arm,err) }
+                  t.Log(mode,arm,want)
+                }
+              }
+            }
+          }
+          GO
+          go -C evals test -mod=readonly -count=1 -v ./cmd/check-canary-sql
+          export CANARY_BATCH_CANCEL=true CANARY_BATCH_QUERY=true CANARY_BATCH_CAP=true CANARY_CRASH=false CANARY_CURSOR=false CANARY_ACTIVITY_CRASH=false
+          export GO_SERVER=/nonexistent RUST_SERVER=/nonexistent SQL_TOOL=/nonexistent RESULTS="$RUNNER_TEMP/no-start"
+          expect_failure 'visibility cap requires a scoped batch query' env CANARY_BATCH_QUERY=false bin/canary-cluster gggg
+          expect_failure 'query requires scoped cancellation mode' env CANARY_BATCH_CANCEL=false bin/canary-cluster gggg
+          for flag in CANARY_SOAK CANARY_LONG_HISTORY CANARY_CURSOR CANARY_OPEN_CURSOR CANARY_ACTIVITY_CRASH; do
+            expect_failure 'batch cancellation requires a separate SDK mode' env "$flag=true" bin/canary-cluster gggg
+          done
+          for flag in CANARY_APP_LOSS=true CANARY_CRASH=true CANARY_LIVE_ROLE=frontend; do
+            expect_failure 'batch cancellation requires a static Worker-only comparison' env "$flag" bin/canary-cluster gggr
+          done
+          expect_failure 'batch cancellation requires a static Worker-only comparison' bin/canary-cluster grgg
+          test ! -e "$RESULTS"
+          unset CANARY_BATCH_CANCEL CANARY_BATCH_QUERY CANARY_BATCH_CAP
+          expect_failure 'append fixture requires cursor crash' env CANARY_APPEND_FAULT=true bin/canary-cluster gggg
+          expect_failure 'cursor crash requires open History replacement' env CANARY_CURSOR_CRASH=true bin/canary-cluster rggg
+          export CANARY_SWAP_HISTORY=true CANARY_LIVE_ROLE=history
+          expect_failure 'invalid History cursor transfer' bin/canary-cluster gggg
+          export CANARY_OPEN_CURSOR=true
+          for flag in CANARY_RUST_HISTORY=true CANARY_CRASH=true CANARY_OPEN_SQL=true CANARY_LIVE_ROLE=frontend; do
+            expect_failure 'invalid History cursor transfer' env "$flag" bin/canary-cluster gggg
+          done
+          expect_failure 'invalid live replacement' env CANARY_CURSOR_CRASH=true bin/canary-cluster gggg
+          test ! -e "$RESULTS"
