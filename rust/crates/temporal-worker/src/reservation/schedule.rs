@@ -292,7 +292,7 @@ impl Run {
             let action = process_buffer(
                 std::mem::take(&mut internal.buffered_starts),
                 !info.running_workflows.is_empty(),
-                schedule.policies.as_ref().unwrap().overlap_policy(),
+                schedule.policies.as_ref().unwrap().overlap_policy,
             );
             info.overlap_skipped = info.overlap_skipped.wrapping_add(action.overlap_skipped());
             internal.buffered_starts = action.new_buffer;

@@ -1172,7 +1172,7 @@ impl Scheduler {
         let action = process_buffer(
             mem::take(&mut self.core.state.buffered_starts),
             running,
-            self.core.policies.overlap_policy(),
+            self.core.policies.overlap_policy,
         );
         self.core.info.overlap_skipped += action.overlap_skipped();
         for (policy, count) in &action.overlap_skipped_by_policy {
