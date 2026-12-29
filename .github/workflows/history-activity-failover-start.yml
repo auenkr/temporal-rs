@@ -10,9 +10,6 @@ on:
       modes:
         description: Which services are Rust, out of go, sender, receiver, history, matching and both
         default: '["go","matching","history","both"]'
-  push:
-    branches: [t3/claude-history-activity-retries]
-    paths: ['rust/**', 'evals/**', '.github/workflows/history-activity-failover-start.yml']
 permissions:
   contents: read
 concurrency:
