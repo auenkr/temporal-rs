@@ -177,7 +177,11 @@ async fn refresh_trace() {
     assert!(out.contains("both 3 active,standby true false"));
     assert!(out.contains("removed 3 active,standby false false"));
     if let Ok(dir) = std::env::var("RESTORE_RESULTS") {
-        std::fs::write(std::path::Path::new(&dir).join("rust-counters.txt"), counters).unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("rust-counters.txt"),
+            counters,
+        )
+        .unwrap();
         std::fs::write(std::path::Path::new(&dir).join("rust-refresh.txt"), out).unwrap();
     }
 }
