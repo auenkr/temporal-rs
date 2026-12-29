@@ -26,7 +26,9 @@ async fn per_host_placement_preserves_parent_registration_and_migration_queues()
         }
         let global = global.with_per_host_placement();
         assert_eq!(
-            global.options(scanner::TASK_QUEUE, "scanner-owner").identity,
+            global
+                .options(scanner::TASK_QUEUE, "scanner-owner")
+                .identity,
             "scanner-owner"
         );
         assert_eq!(global.per_host_namespace(), Some(name));
@@ -48,7 +50,13 @@ async fn per_host_placement_preserves_parent_registration_and_migration_queues()
                 expected.swap_remove(index);
                 let options = global.options(queue, "scoped-owner");
                 assert_eq!(options.namespace, name);
-                assert_eq!(options.identity, format!("temporal-system@{address}"));
+                let hostname = gethostname::gethostname();
+                let owner = if queue == parent_close::TASK_QUEUE {
+                    address
+                } else {
+                    hostname.to_str().unwrap()
+                };
+                assert_eq!(options.identity, format!("temporal-system@{owner}"));
             }
             assert!(expected.is_empty());
         }

@@ -84,7 +84,7 @@ jobs:
             ../bin/live.test -test.v -test.timeout=5m -test.run '^TestPerHostLive$' 2>&1 | tee "$RESULTS/live.log"
             grep -F -- '--- PASS: TestPerHostLive' "$RESULTS/live.log"
             sed -n 's/^.*per_host_test.go:[0-9]*: queue=/queue=/p' "$RESULTS/live.log" | sort > "$RESULTS/pollers"
-            test "$(wc -l < "$RESULTS/pollers")" = 4
+            test "$(wc -l < "$RESULTS/pollers")" = 7
             test "$(PGUSER=temporal PGPASSWORD=temporal PGOPTIONS='-c default_transaction_read_only=on' psql -h 127.0.0.1 -d "$DBNAME" -XAtq -v ON_ERROR_STOP=1 -c 'SELECT (SELECT count(*) FROM activity_info_maps),(SELECT count(*) FROM replication_tasks),(SELECT count(*) FROM replication_tasks_dlq)')" = '0|0|0'
           done
           test "$(grep -c 'verified owner=' "$root/rust/live.log")" = 2
