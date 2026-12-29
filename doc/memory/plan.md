@@ -14,11 +14,11 @@ the evals or the named comparison passed on GitHub Actions. It does not mean ful
 | M0 | Workspace, protobuf codegen, CI, eval harness | Rust workspace is green; harness passes on an all-Go cluster running as four separate processes | done, see [ci-and-evals.md](ci-and-evals.md) |
 | M1 | Membership (TChannel + ringpop) | A Rust node joins a Go ring; both report the same members and owners | done, see [membership.md](membership.md) |
 | M2 | Config, dynamic config, RPC, errors, logging, metrics, auth | Differential tests against Go pass | in use by all Rust services; the evals require identical `render-config` output. Open: metrics that History does not emit yet. See [common.md](common.md) |
-| M3 | Persistence and serialization | Each side reads what the other wrote, on every supported store | SQL stores, managers and SQL visibility done. Elasticsearch only on `wip/m3-elasticsearch`, Cassandra not ported. See [persistence.md](persistence.md) |
+| M3 | Persistence and serialization | Each side reads what the other wrote, on every supported store | SQL stores, managers and SQL visibility done. Elasticsearch only on `wip/m3-elasticsearch`, Cassandra only for a server that runs nothing but Matching ([matching-cassandra.md](matching-cassandra.md)); the other services refuse it at start. See [persistence.md](persistence.md) |
 | M4 | Matching | Go cluster with Rust matching passes evals and Go functional tests | evals pass. Open: Go functional tests, sustained throttling, live metrics. See [matching-parity.md](matching-parity.md) |
 | M5 | Frontend | Same, with Rust frontend | evals pass; the last inventory has paired outcomes for all 190 methods, 181 of them OK. Open: Go functional tests, namespace DLQ merge difference. See [frontend-trace.md](frontend-trace.md) |
 | M6 | History, including CHASM, HSM, queues, NDC, replication | Same, with Rust history | evals pass; 70 of 79 methods have paired successes in the strict join and seven more were captured separately. Open: the `NotPorted` paths below. See [dec29-combined-history.md](dec29-combined-history.md) |
-| M7 | Worker (system workflows) | Same, plus cross-replay of Go and Rust histories | **not usable in production**: the server does not register it. Only an isolated namespace Worker works, behind the feature `worker-batch`. See [system-worker-inventory.md](system-worker-inventory.md) |
+| M7 | Worker (system workflows) | Same, plus cross-replay of Go and Rust histories | **not usable in production**: the server does not register it. Only an isolated namespace Worker works, behind the feature `worker-batch`. A parent-close-only harness also processed real system signals ([run](https://github.com/auenkr/temporal-rs/actions/runs/52548328671)). See [system-worker-inventory.md](system-worker-inventory.md) |
 | M8 | Tools (`tdbg`, schema tools) and full matrix | All 16 Go/Rust service combinations and mixed-version multi-cluster pass; performance compared | all 16 combinations pass with the isolated Worker on PostgreSQL. Open: `tdbg` and schema tools (not started), multi-cluster as a regular check, load and performance comparison |
 
 ## Blockers, most important first
@@ -29,12 +29,13 @@ the evals or the named comparison passed on GitHub Actions. It does not mean ful
 2. **The Rust Worker cannot replace the Go Worker.** A Worker that polls a shared system queue must handle
    every type registered there. Order: deployment workflows, migration activities, namespace deletion and
    restore, scanners, namespace replication. Then add Worker to `IMPLEMENTED`.
-3. **History has about 230 places that return `NotPorted`** in non-test code. Count them with
+3. **Rust has 221 places that return `NotPorted`**, 62 lines of them in `engine/replication*` (counted at
+   `4c4ff3482` in `d4e6b3707`; the plain search finds 234 lines including helpers). Search with
    `grep -rn 'NotPorted(' rust/crates --include=*.rs`. Most are in `engine/replication*`,
    `engine/standalone.rs`, and `workflow/mutable_state/{scheduler,standalone,callbacks}.rs`. Go first through those
    that a Go peer or an SDK can reach with default settings, then those that need a second cluster. Some may
    be unreachable or match a Go error: write that down instead of porting them.
-4. **Cassandra and Elasticsearch.** Undecided: the user has been asked whether the first version needs them.
+4. **Cassandra beyond Matching, and Elasticsearch.** Undecided: the user has been asked whether the first version needs them.
    Until then no worker starts on them. `wip/m3-elasticsearch` is about 2,000 commits behind `main`, so
    port its 11 commits to the current code instead of merging it.
 5. **Not measured yet:** Go's functional tests against Rust services, load, long soak runs, performance.
@@ -47,12 +48,14 @@ the evals or the named comparison passed on GitHub Actions. It does not mean ful
 - Each worker uses its own worktree and its own `worker/*` branch, commits in small steps and pushes
   after every commit. When behind, it merges `origin/main` into its branch: rebasing pushed commits
   would need a force-push, which is not allowed. When CI and evals are green on the branch, it
-  fast-forwards `main` with `git push origin HEAD:main`.
+  fast-forwards `main` with `git push origin HEAD:main`. **On hold: until the user has decided on the
+  checkpoint and the landing proposal below, nobody pushes to `main`.**
 - The main checkout is reserved for the orchestrator.
 
 ## Landing
 
-`main` is the only base. Small and frequent landings replace the large combined branches.
+**Proposal, not yet approved by the user.** `main` is the only base. Small and frequent landings replace the
+large combined branches.
 
 - Start each lane from `origin/main`, or from the current checkpoint `4c4ff3482` until that has landed.
 - Land a lane as soon as it is green, at the latest after two days or about 30 commits. If it is not
@@ -133,7 +136,8 @@ first item whose dependencies are met.
 
 - `temporal-server` registers Frontend, internal Frontend, History and Matching. Starting the worker service
   fails with "not implemented" unless the server is built with `worker-batch` and that mode is turned on.
-- The evals cover PostgreSQL only, with one process per service.
+- The full evals cover PostgreSQL only, with one process per service. Of the focused scenarios in `evals.yml`,
+  `build_sql` and `build_mysql` also run on MySQL.
 - Namespace DLQ: after a merge by Go or a purge by either side, refilled messages with recycled IDs are hidden from every
   reader. Go alone does this too. See [m5-frontend-admin-dlq.md](m5-frontend-admin-dlq.md).
 - Early activity retry timing differs in some runs and is under investigation in both implementations.
