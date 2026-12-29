@@ -151,13 +151,13 @@ func TestRestoreLive(t *testing.T) {
 					list, other = discover, eager
 				}
 				invalid := map[string]string{
-					selector + target:                    "restore target selectors are mutually exclusive",
-					other + targets:                      "restore target selectors are mutually exclusive",
-					list + target + "," + target:         "restore needs distinct isolated",
-					list + target + ",":                  "restore needs distinct isolated",
-					list + target + ",temporal-system":   "restore needs distinct isolated",
-					list + target + "," + control:        "restore needs distinct isolated",
-					list + target + ",evals-restore-*":   "restore needs distinct isolated",
+					selector + target:                            "restore target selectors are mutually exclusive",
+					other + targets:                              "restore target selectors are mutually exclusive",
+					list + target + "," + target:                 "restore needs distinct isolated",
+					list + target + ",":                          "restore needs distinct isolated",
+					list + target + ",temporal-system":           "restore needs distinct isolated",
+					list + target + "," + control:                "restore needs distinct isolated",
+					list + target + ",evals-restore-*":           "restore needs distinct isolated",
 					"TEMPORAL_WORKER_NAMESPACE_REPLICATION=true": "restore needs distinct isolated",
 					"TEMPORAL_WORKER_BATCH_NAMESPACE=evals-test": "restore needs distinct isolated",
 				}
