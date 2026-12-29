@@ -1,7 +1,5 @@
 name: Scoped restore heartbeat recovery
 on:
-  push:
-    branches: [wip/dec29-restore-shared]
   workflow_dispatch:
     inputs:
       path:
@@ -55,8 +53,6 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/restore_shared_test.go
-          git diff -- worker/testdata/restore_shared_test.go
           cp worker/testdata/restore_{live,routing,overlap,shared}_test.go cmd/evals/
           cp cmd/evals/restore_{live,routing,overlap,shared}_test.go "$RESULTS/"
           test -z "$(gofmt -l cmd/evals/restore_{live,routing,overlap,shared}_test.go)"
@@ -73,8 +69,7 @@ jobs:
           if [[ "$RESTORE_CASE" == shared ]]; then
             registry=crates/temporal-worker/src/global/queue_registration.rs
             check=crates/temporal-server/tests/fixtures/restore_shared.rs
-            rustfmt --edition 2024 "$check"
-            git diff -- "$check"
+            rustfmt --check --edition 2024 "$check"
             sed -i '/let sharded_names: Vec<_>/i\    verify_restore_placement(queues);' "$registry"
             grep -F 'verify_restore_placement(queues)' "$registry"
             cat "$check" >> "$registry"
