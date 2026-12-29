@@ -10,6 +10,14 @@ Both runtimes replayed nine closed parent and seven closed version histories. Hi
 
 [First run 52561297399](https://github.com/auenkr/temporal-rs/actions/runs/52561297399) observed drained state and six closed version runs but missed the summary signal in the still-open sender. Artifact upload also rejected colon-bearing workflow IDs. Wait for the summary sender's continuation before stopping the Worker. The parent can publish drained status before that acknowledgement. File names now replace colons with underscores without changing history content.
 
+## Rust Matching
+
+Take the net wip/dec29-deployment-rust-matching delta over fb4be476a. Select rust in the manual deployment-live workflow. [Actions 52564722785](https://github.com/auenkr/temporal-rs/actions/runs/52564722785/job/162640833335) at 111343d57 passed on disposable PostgreSQL. Artifact 18162858174 holds the two comparison files, live log and 16 Rust Matching run histories. Process checks before and after verified the Rust Matching binary and service argument at PID 33034 with unchanged Go History, Frontend and background Worker processes. Only the scoped deployment Workers changed hands.
+
+The job fetched the successful Go baseline from 52562735277 without rerunning it. All eight comparison lines matched after stripping source locations and sorting lines. These cover the five settled routing checkpoints, two dual replay counts and exact signal counts with ordered family lists. The Go projection from the passing job is retained under evals/worker/testdata/deployment-live-go-52562735277.txt for manual comparisons after artifact expiry. The final manual workflow uses that file in place of downloading the old log.
+
+Rust Matching accepted two single-family writes per ramp revision with the expected Rust, Go and Rust activity identities. Both families matched the parent's complete routing protobuf at each checkpoint and reached Drained at routing revision 11, version revision 6. Go and Rust replayed nine parent and seven version histories. All six external signal headers were present and empty. This compares outcomes and per-run invariants across independent clusters. It does not establish byte-identical histories, Matching restart persistence, live failure handling, Rust History or Rust Frontend behavior. The original namespace, queue and startup restrictions remain in place.
+
 ## Other external signal callers
 
 Integration's [52560410199](https://github.com/auenkr/temporal-rs/actions/runs/52560410199/job/162625864928) checked the shared header change on the combined base with retained Go artifacts from 52266663308 (18038161791 sharded and 18038132228 user data). Eight sharded and six user-data histories passed, with 39 and 18 paired commands, exact header matches on one and six signals respectively, and the guarded dispatch checks. These migration checks use retained synthetic histories. No live replication was started.

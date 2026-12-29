@@ -1,7 +1,5 @@
 name: Disposable deployment Matching handoff
 on:
-  push:
-    branches: [wip/dec29-deployment-rust-matching]
   workflow_dispatch:
     inputs:
       matching:
@@ -10,7 +8,6 @@ on:
         default: go
 permissions:
   contents: read
-  actions: read
 jobs:
   deployment:
     runs-on: ubuntu-24.04
@@ -38,7 +35,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      DEPLOYMENT_MATCHING: ${{ inputs.matching || 'rust' }}
+      DEPLOYMENT_MATCHING: ${{ inputs.matching }}
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
@@ -97,15 +94,11 @@ jobs:
       - name: Compare Rust Matching with retained pinned Go results
         if: env.DEPLOYMENT_MATCHING == 'rust'
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 52562735277 -n deployment-live -D "$RUNNER_TEMP/pinned"
-          grep -F -- '--- PASS: TestDeploymentLive ' "$RUNNER_TEMP/pinned/test.log"
           project() {
             sed -nE 's/^ +deployment_live_test\.go:[0-9]+: ((settled two families|dual replay|verified external signal headers).*)$/\1/p' "$1" | LC_ALL=C sort
           }
-          project "$RUNNER_TEMP/pinned/test.log" > "$RESULTS/go.txt"
+          cp evals/worker/testdata/deployment-live-go-52562735277.txt "$RESULTS/go.txt"
           project "$RESULTS/test.log" > "$RESULTS/rust.txt"
           test "$(wc -l < "$RESULTS/go.txt")" = 8
           diff -u "$RESULTS/go.txt" "$RESULTS/rust.txt"
