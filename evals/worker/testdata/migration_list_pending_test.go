@@ -346,6 +346,35 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 	if preack {
 		require.Equal(t, committed, snapshot())
 		if checkpoint != "" {
+			restart := os.Getenv("LIST_RESTART_AFTER_CLEANUP") == "1"
+			if restart {
+				gap := waitVisibilityCleanupGap(t, ctx, store, tracked)
+				require.NoError(t, c.CrashService("history"))
+				for run, task := range tracked {
+					acked, present, high := task.observe(t, ctx, store)
+					require.False(t, present)
+					if gap[run] {
+						require.False(t, acked, "missed pre-ack gap for %s", run)
+					}
+					t.Logf("second crash run=%s shard=%d task=%d high=%d acked=%t present=false", run, task.shard, task.task.TaskId, high, acked)
+				}
+				require.Equal(t, committed, snapshot())
+				require.NoError(t, c.StartStoppedHistory(ctx, target))
+				recovered := c.PIDs()
+				require.NotEqual(t, before["history"], recovered["history"])
+				require.NotEqual(t, after["history"], recovered["history"])
+				require.Equal(t, before["frontend"], recovered["frontend"])
+				require.Equal(t, before["matching"], recovered["matching"])
+				after = recovered
+				for id, run := range seeds {
+					d, err := api.DescribeActivityExecution(ctx, &ws.DescribeActivityExecutionRequest{Namespace: ns, ActivityId: id, RunId: run})
+					require.NoError(t, err)
+					require.Equal(t, want[run], d.GetInfo().GetStatus())
+					require.Equal(t, run, listChasmRoot(t, ctx, nsID, id))
+				}
+				check()
+				require.Equal(t, committed, snapshot())
+			}
 			// The default shard update minimum is five minutes. Keep the
 			// original RPC deadlines and observe natural persistence separately.
 			observe, cancel := context.WithTimeout(t.Context(), 7*time.Minute)
@@ -355,6 +384,16 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 			var final string
 			require.NoError(t, vis.QueryRow(observe, "SELECT jsonb_agg(jsonb_build_array(v, v.xmin::text, v.ctid::text) ORDER BY run_id)::text FROM executions_visibility v").Scan(&final))
 			require.Equal(t, committed, final)
+			if restart {
+				_, err := verifiedExecutable(after["history"], target)
+				require.NoError(t, err)
+				for run, key := range tasks {
+					path := filepath.Join(os.Getenv("EVAL_VISIBILITY_ACK_DIR"), fmt.Sprintf("%d-%s-%d", after["history"], run, key))
+					_, err := os.Stat(path)
+					require.ErrorIs(t, err, os.ErrNotExist, "unexpected second replay %s", path)
+				}
+				t.Logf("verified second restart frontend=%s from=%s to=%s acked=2 removed=2", frontend, source, target)
+			}
 			t.Logf("verified checkpoint frontend=%s from=%s to=%s acked=2 removed=2", frontend, source, target)
 			return
 		}
@@ -391,6 +430,39 @@ func (v visibilityCheckpointTask) observe(t *testing.T, ctx context.Context, db 
 		Info:        v.task.GetChasmTaskInfo(),
 	}
 	return queues.IsTaskAcked(task, queue), present, queue.GetExclusiveReaderHighWatermark().GetTaskId()
+}
+
+// Do not use an elapsed-time guess. The first checkpoint can also flush a
+// shard, so only claim the gap for runs still unacknowledged after cleanup.
+func waitVisibilityCleanupGap(t *testing.T, ctx context.Context, db *pgx.Conn, tracked map[string]visibilityCheckpointTask) map[string]bool {
+	t.Helper()
+	require.Len(t, tracked, 2)
+	start := time.Now()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		gap := map[string]bool{}
+		removed := 0
+		for run, task := range tracked {
+			acked, present, _ := task.observe(t, ctx, db)
+			if !present {
+				removed++
+				if !acked {
+					gap[run] = true
+				}
+			}
+		}
+		if removed == len(tracked) {
+			require.NotEmpty(t, gap, "cleanup and durable checkpoint already coincided")
+			t.Logf("natural cleanup elapsed=%s removed=%d unacknowledged=%v", time.Since(start), removed, gap)
+			return gap
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for natural task removal: %v", ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 func waitVisibilityCheckpoint(t *testing.T, ctx context.Context, db *pgx.Conn, tracked map[string]visibilityCheckpointTask) {

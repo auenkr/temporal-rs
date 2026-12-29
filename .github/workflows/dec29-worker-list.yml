@@ -1,7 +1,7 @@
-name: Visibility queue checkpoint after terminal replay
+name: Second History crash between cleanup and durable acknowledgement
 on:
   push:
-    branches: [wip/dec29-8fbc44-visibility-checkpoint]
+    branches: [wip/dec29-8fbc44-visibility-restart]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -30,6 +30,7 @@ jobs:
       LIST_PENDING_TERMINAL: '1'
       LIST_VISIBILITY_PREACK: '1'
       LIST_CHECKPOINT_TARGET: ${{ matrix.target }}
+      LIST_RESTART_AFTER_CLEANUP: '1'
       LIST_FRONTENDS: ${{ matrix.frontends }}
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
@@ -88,7 +89,7 @@ jobs:
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
             if ! ../bin/list.test -test.v -test.timeout=12m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
-               ! grep -Fq "verified checkpoint frontend=$frontend from=$LIST_HISTORY to=$LIST_CHECKPOINT_TARGET acked=2 removed=2" "$RESULTS/test.log"; then
+               ! grep -Fq "verified second restart frontend=$frontend from=$LIST_HISTORY to=$LIST_CHECKPOINT_TARGET acked=2 removed=2" "$RESULTS/test.log"; then
               failed=1
               PGPASSWORD="$SQL_PASSWORD" PGOPTIONS='-c default_transaction_read_only=on' \
                 psql -X -h "$SQL_HOST" -U "$SQL_USER" -d "$VISIBILITY_DBNAME" -v ON_ERROR_STOP=1 \
