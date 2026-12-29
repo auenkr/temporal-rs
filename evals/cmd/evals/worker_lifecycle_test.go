@@ -115,8 +115,7 @@ func TestWorkerLifecycle(t *testing.T) {
 			event, err := events.Next()
 			must(err)
 			if activity := event.GetActivityTaskStartedEventAttributes(); activity != nil {
-				if activity.Attempt != 1 || !strings.HasPrefix(activity.Identity, "temporal-system@") ||
-					(owner == cluster.Rust && activity.Identity != fmt.Sprintf("temporal-system@rust-global-%d@%s", pids["worker"], global)) {
+				if activity.Attempt != 1 || activity.Identity != "temporal-system@127.0.0.1:7239" {
 					t.Fatalf("unexpected global activity %v", activity)
 				}
 			}

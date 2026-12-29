@@ -48,6 +48,7 @@ struct HistoryScan {
 
 pub struct Global {
     namespace: String,
+    parent_identity: String,
     frontend: Frontend,
     config: Arc<Collection>,
     metrics: Handler,
@@ -81,6 +82,7 @@ fn check_restore_namespace(name: &str) -> Result<(), String> {
 impl Global {
     pub fn isolated(
         namespace: String,
+        worker_address: &str,
         frontend: Frontend,
         config: Arc<Collection>,
         metrics: Handler,
@@ -88,8 +90,12 @@ impl Global {
         forwarding: parent_close::Forwarding,
     ) -> Result<Self, String> {
         check_namespace(&namespace)?;
+        if worker_address.trim().is_empty() {
+            return Err("parent-close requires a Worker membership address".into());
+        }
         Ok(Self {
             namespace,
+            parent_identity: format!("temporal-system@{worker_address}"),
             frontend,
             config,
             metrics,
@@ -272,6 +278,8 @@ impl Global {
         options.client_name = client_name::SERVER;
         options.client_version = SERVER_VERSION;
         if queue == parent_close::TASK_QUEUE {
+            // Go binds this processor to membership, independently of namespace allocation.
+            options.identity.clone_from(&self.parent_identity);
             let positive = |v: i64| v.max(1) as usize;
             options.workflow_pollers = positive(
                 keys::WORKER_PARENT_CLOSE_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS
