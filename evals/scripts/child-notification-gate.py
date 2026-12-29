@@ -20,7 +20,7 @@ if g.count(go_site) != 1 or r.count(rust_site) != 1:
 go_gate = r'''
         hold := "@DIR@/" + workflowExecution.RunId
         if _, gateErr := os.Stat(hold); gateErr == nil {
-            path := fmt.Sprintf("%s.%d", hold, os.Getpid())
+            path := fmt.Sprintf("%s.%d.%d", hold, os.Getpid(), task.GetTaskID())
             if err := os.WriteFile(path, []byte(fmt.Sprint(task.GetTaskID())), 0600); err != nil {
                 return err
             }
@@ -35,7 +35,7 @@ rust_gate = r'''
                     let run = &req.child_execution.as_ref().unwrap().run_id;
                     let hold = format!("@DIR@/{run}");
                     if std::path::Path::new(&hold).exists() {
-                        let marker = format!("{hold}.{}", std::process::id());
+                        let marker = format!("{hold}.{}.{}", std::process::id(), task.task_id);
                         std::fs::write(marker, task.task_id.to_string()).unwrap();
                         while std::path::Path::new(&hold).exists() {
                             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

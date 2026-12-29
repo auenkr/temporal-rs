@@ -251,4 +251,5 @@ jobs:
             results/reapply.trace
             results/reapply-target.json
             results/child-gate/*
+            results/namespace-logs/active-reset-sdk-GO_SERVER.log
           retention-days: 7

@@ -296,7 +296,7 @@ WHERE e.run_id=decode('%x','hex') AND pc.status=1 AND kc.status=%d AND e.next_ev
 	}
 	var taskID int64
 	if hold != "" {
-		id, err := heldNotification(ctx, active, db, child, hold)
+		id, err := heldNotification(ctx, active, db, child, hold, taskID)
 		if err != nil {
 			return err
 		}
@@ -312,7 +312,7 @@ WHERE e.run_id=decode('%x','hex') AND pc.status=1 AND kc.status=%d AND e.next_ev
 		return err
 	}
 	if hold != "" {
-		if id, err := heldNotification(ctx, active, db, child, hold); err != nil || id != taskID {
+		if id, err := heldNotification(ctx, active, db, child, hold, taskID); err != nil || id != taskID {
 			return fmt.Errorf("recovered task=%d expected=%d: %v", id, taskID, err)
 		}
 	}
@@ -323,11 +323,20 @@ WHERE e.run_id=decode('%x','hex') AND pc.status=1 AND kc.status=%d AND e.next_ev
 	return nil
 }
 
-func heldNotification(ctx context.Context, active *restoreCluster, db *workerCluster, child *common.WorkflowExecution, hold string) (int64, error) {
+func heldNotification(ctx context.Context, active *restoreCluster, db *workerCluster, child *common.WorkflowExecution, hold string, expected int64) (int64, error) {
 	pid := active.peers[0].Process.Pid
 	var id int64
 	err := awaitRestoreFor(ctx, 45*time.Second, "child transfer held before RPC", func(ctx context.Context) error {
-		raw, err := os.ReadFile(fmt.Sprintf("%s.%d", hold, pid))
+		markers, err := filepath.Glob(fmt.Sprintf("%s.%d.*", hold, pid))
+		if err != nil || len(markers) == 0 {
+			return fmt.Errorf("waiting for pid=%d task=%d markers=%v: %v", pid, expected, markers, err)
+		}
+		path := markers[0]
+		if expected != 0 {
+			path = fmt.Sprintf("%s.%d.%d", hold, pid, expected)
+		}
+		fmt.Printf("child notification markers=%v\n", markers)
+		raw, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
