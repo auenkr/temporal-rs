@@ -1,7 +1,5 @@
 name: Scoped restore heartbeat recovery
 on:
-  push:
-    branches: [wip/dec30-restore-startup-overlap]
   workflow_dispatch:
     inputs:
       path:
@@ -37,7 +35,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ inputs.path == 'transfer' && 'ring' || inputs.path || 'startup-overlap' }}
+      RESTORE_CASE: ${{ inputs.path == 'transfer' && 'ring' || inputs.path || 'compete' }}
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
