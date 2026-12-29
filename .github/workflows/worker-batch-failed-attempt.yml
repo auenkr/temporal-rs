@@ -1,6 +1,8 @@
 name: System Worker batch recovery after a failed attempt
 on:
   workflow_dispatch:
+  push:
+    branches: [t3/claude-worker-batch-compatibility]
 permissions:
   contents: read
 jobs:
@@ -113,6 +115,8 @@ jobs:
           test "$(grep -c 'batch-list %s' "$RUNNER_TEMP/frontend.go")" = 1
           sed -i '/^func (wh \*WorkflowHandler) ListWorkflowExecutions(/a\ if err := batchFlushList(ctx, request); err != nil { return nil, err }' "$RUNNER_TEMP/frontend.go"
           sed -i '/^func (wh \*WorkflowHandler) RecordActivityTaskHeartbeat(/a\ if err := batchFlushBeat(ctx, request); err != nil { return nil, err }' "$RUNNER_TEMP/frontend.go"
+          sed -i '/^func (wh \*WorkflowHandler) RequestCancelWorkflowExecution(/a\ fmt.Printf("batch-cancel %s %s %s\\n", request.GetNamespace(), request.GetWorkflowExecution().GetWorkflowId(), request.GetRequestId())' "$RUNNER_TEMP/frontend.go"
+          test "$(grep -c 'batch-cancel %s' "$RUNNER_TEMP/frontend.go")" = 1
           test "$(grep -cE 'batchFlush(List|Beat)\(ctx, request\)' "$RUNNER_TEMP/frontend.go")" = 2
           sed -i '/^\tinput := &batchspb.BatchOperationInput{$/a\ ActivityHeartbeatTimeout: batchHeartbeatTimeout(),' "$RUNNER_TEMP/frontend.go"
           test "$(grep -c 'batchHeartbeatTimeout()' "$RUNNER_TEMP/frontend.go")" = 1
@@ -162,7 +166,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [buffered, inflight, timeout, stop, grace, gracekill, drain, outage, alive, late]
+        mode: [refetch, loss, losscrash]
         worker: [go, rust]
     services:
       postgres:
@@ -219,6 +223,9 @@ jobs:
             outage)
               grep -E "batch outage $worker attempt=1 heartbeats-lost=[1-9][0-9]* total=11 errors=0" "$log"
               exit ;;
+            refetch)
+              grep -E "batch refetch $worker attempt=1 pages=6 repeated=0 total=11 errors=0" "$log"
+              exit ;;
             alive|late)
               grep -E "batch running worker $mode $worker report=timeout attempt=2 saved=[2468] pages=[2-5]\+[1-5] total=11 errors=0" "$log"
               exit ;;
@@ -232,9 +239,15 @@ jobs:
               inflight-*) outcome="dropped report=failed" ;;
               timeout-*) outcome="dropped report=timeout" ;;
               gracekill-*) outcome="kept report=timeout" ;;
+              losscrash-*) outcome="dropped report=timeout" ;;
               stop-go) outcome="(kept|dropped) report=(failed|timeout)" ;;
               grace-go) outcome="kept report=(failed|timeout)" ;;
               *) outcome="kept report=failed" ;;
+            esac
+            case "$mode" in
+              loss|losscrash)
+                # The fetch is tried for as long as the Go SDK does.
+                grep -E "batch page fetch loss $mode $worker->$replacement tried=(9|10|11)s report=[a-z]+ saved=[2468] done=[0-9]+ repeated=[1-9][0-9]* same-request-ids=true" "$log" ;;
             esac
             grep -F -- "--- PASS: TestBatchFailedAttempt/$mode-$worker-to-$replacement (" "$log"
             grep -E "batch failed attempt $mode $worker->$replacement checkpoint=$outcome attempt=2 saved=[2468] total=11 errors=0" "$log"

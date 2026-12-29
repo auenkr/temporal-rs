@@ -34,11 +34,16 @@ import (
 // started, so only the Rust Worker has to deliver it. With a stop timeout both deliver it when they
 // start to stop, so it survives the end of the timeout (grace) and also a crash before that end
 // (gracekill).
+//
+// The Frontend can also crash during the page fetch and stay away until the fetch fails. The
+// attempt is then reported to the next Frontend with its checkpoint (loss). Or the Worker crashes
+// too, so that the server times the attempt out and only has the first checkpoint (losscrash).
+// The replacement repeats the operations after the checkpoint, with the same request IDs.
 func TestBatchFailedAttempt(t *testing.T) {
 	if os.Getenv("BATCH_FLUSH_TEST") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" {
 		t.Skip("requires disposable Actions batch fixture")
 	}
-	for _, mode := range []string{"buffered", "inflight", "timeout", "stop", "grace", "gracekill"} {
+	for _, mode := range []string{"buffered", "inflight", "timeout", "stop", "grace", "gracekill", "loss", "losscrash"} {
 		for _, pair := range [][2]string{
 			{cluster.Go, cluster.Go}, {cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}, {cluster.Rust, cluster.Rust},
 		} {
@@ -118,6 +123,84 @@ func (f *batchFixture) lists(t *testing.T) []string {
 		}
 	}
 	return tokens
+}
+
+type batchCancel struct{ target, requestID string }
+
+// cancels returns the cancellations that the Frontends were asked for, in order.
+func (f *batchFixture) cancels(t *testing.T) []batchCancel {
+	t.Helper()
+	logs, err := filepath.Glob(filepath.Join(f.dir, "*-frontend-go.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(logs)
+	var cancels []batchCancel
+	for _, name := range logs {
+		output, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.Lines(string(output)) {
+			if _, rest, found := strings.Cut(line, "batch-cancel "+f.namespace+" "); found {
+				fields := strings.Fields(rest)
+				if len(fields) != 2 {
+					t.Fatalf("cancellation without a target or request ID: %q", line)
+				}
+				cancels = append(cancels, batchCancel{fields[0], fields[1]})
+			}
+		}
+	}
+	return cancels
+}
+
+// workerLogged tells whether the only Worker so far wrote text to its log.
+func (f *batchFixture) workerLogged(t *testing.T, text string) bool {
+	t.Helper()
+	logs, err := filepath.Glob(filepath.Join(f.dir, "*-worker-*.log"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("worker logs: %v %v", logs, err)
+	}
+	output, err := os.ReadFile(logs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Contains(string(output), text)
+}
+
+const fetchFailed = "failed to fetch next page"
+
+// loseFrontend crashes the Frontend during a page fetch. It comes back at once, or after the fetch
+// failed. The Worker can crash in between. Returns how long the Worker tried, if it gave up.
+func (f *batchFixture) loseFrontend(t *testing.T, untilFailure, crashWorker bool) time.Duration {
+	t.Helper()
+	f.wait(t, "held page fetch", func() bool { return f.exists("list-held") })
+	if err := f.c.CrashService("frontend"); err != nil {
+		t.Fatal(err)
+	}
+	crashed := time.Now()
+	var tried time.Duration
+	if untilFailure {
+		f.wait(t, "failed page fetch", func() bool { return f.workerLogged(t, fetchFailed) })
+		tried = time.Since(crashed)
+	}
+	if crashWorker {
+		if err := f.c.CrashService("worker"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.c.StartService(f.ctx, "frontend"); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("frontend away for %s, the page fetch failed after %s", time.Since(crashed).Round(time.Millisecond), tried.Round(time.Millisecond))
+	// The client of this test connects again.
+	f.wait(t, "frontend", func() bool {
+		_, err := f.svc.DescribeWorkflowExecution(f.ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: f.namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: batchJob},
+		})
+		return err == nil
+	})
+	return tried
 }
 
 func startBatchFixture(t *testing.T, mode, impl string, rps float32, env ...string) *batchFixture {
@@ -252,7 +335,14 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 		// Heartbeats are 16 seconds apart, so that the crash comes long before the next one.
 		rps = 0.5
 		env = []string{"BATCH_STOP_TIMEOUT=30", "BATCH_HEARTBEAT_TIMEOUT=20s"}
+	case "loss":
+		// The attempt must not time out before the Worker can report it, up to 20 seconds after the
+		// fetch failed. The first heartbeat comes after 15 seconds, the fetch after 35.
+		rps = 0.2
+		env = []string{"BATCH_HEARTBEAT_TIMEOUT=60s"}
 	}
+	crash := mode == "loss" || mode == "losscrash"
+	var tried time.Duration
 	f := startBatchFixture(t, mode, impl, rps, env...)
 	ctx, namespace, dir, c, svc := f.ctx, f.namespace, f.dir, f.c, f.svc
 	first, pid := f.identity(t)
@@ -280,6 +370,8 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 		if err := c.CrashService("worker"); err != nil {
 			t.Fatal(err)
 		}
+	case "loss", "losscrash":
+		tried = f.loseFrontend(t, true, mode == "losscrash")
 	}
 	// Go closes its connection right after it cancels the activity.
 	unreported := impl == cluster.Go && (mode == "stop" || mode == "grace")
@@ -312,7 +404,10 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 		if mode == "stop" || mode == "grace" {
 			reason = "cancel"
 		}
-		if (mode == "timeout" || mode == "gracekill") != (report == "timeout") && !unreported || report == "failed" && !strings.Contains(failure.GetMessage(), reason) {
+		if crash {
+			reason = fetchFailed
+		}
+		if (mode == "timeout" || mode == "gracekill" || mode == "losscrash") != (report == "timeout") && !unreported || report == "failed" && !strings.Contains(failure.GetMessage(), reason) {
 			t.Fatalf("attempt failed for another reason: %v", failure)
 		}
 		t.Logf("%s %s first attempt: report=%s %q", impl, mode, report, failure.GetMessage())
@@ -333,7 +428,7 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 		}
 	}
 	race := mode == "stop" && impl == cluster.Go
-	if !f.exists("held") && !race {
+	if !f.exists("held") && !race && mode != "losscrash" {
 		t.Fatalf("%s lost its %s checkpoint: no heartbeat before the failure, saved %s", impl, mode, savedData)
 	}
 	var held []byte
@@ -346,13 +441,21 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 		}
 	}
 	outcome := "kept"
-	if mode == "inflight" || mode == "timeout" || race && string(held) != string(savedData) {
+	if mode == "losscrash" {
+		// The Worker had newer details. What it sent last was its first heartbeat.
+		var err error
+		held, err = os.ReadFile(filepath.Join(dir, "first"))
+		if err != nil || string(held) != string(savedData) {
+			t.Fatalf("saved %s instead of %s: %v", savedData, held, err)
+		}
+		outcome = "dropped"
+	} else if mode == "inflight" || mode == "timeout" || race && string(held) != string(savedData) {
 		outcome = "dropped"
 	}
 	if mode == "stop" && !unreported && report != "failed" {
 		t.Fatalf("%s did not report the attempt that it ended", impl)
 	}
-	if dropped := outcome == "dropped"; !race && (f.exists("abandoned") != dropped || (string(held) != string(savedData)) != dropped) {
+	if dropped := outcome == "dropped"; !race && mode != "losscrash" && (f.exists("abandoned") != dropped || (string(held) != string(savedData)) != dropped) {
 		t.Fatalf("%s %s checkpoint not %s: last %s, saved %s, abandoned=%t", impl, mode, outcome, held, savedData, f.exists("abandoned"))
 	}
 	if saved.CurrentPage < 1 || len(saved.PageToken) == 0 || saved.SuccessCount != 2*saved.CurrentPage || saved.ErrorCount != 0 || saved.TotalEstimate != batchTargets {
@@ -360,6 +463,7 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 	}
 
 	listed := len(f.lists(t))
+	before := f.cancels(t)
 	f.services["worker"] = replacement
 	if err := c.StartService(ctx, "worker"); err != nil {
 		t.Fatal(err)
@@ -379,11 +483,53 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 		t.Fatalf("replacement listed %q instead of %x", tokens[min(listed, len(tokens)):], saved.PageToken)
 	}
 	f.verifyStart(t, last, 2, impl)
+	if crash {
+		repeated := f.verifyRepeats(t, before, int(saved.SuccessCount))
+		t.Logf("batch page fetch loss %s %s->%s tried=%ds report=%s saved=%d done=%d repeated=%d same-request-ids=true",
+			mode, impl, replacement, int(tried.Round(time.Second).Seconds()), report, saved.SuccessCount, len(before), repeated)
+	}
 	t.Logf("batch failed attempt %s %s->%s checkpoint=%s report=%s attempt=2 saved=%d total=%d errors=0", mode, impl, replacement, outcome, report, saved.SuccessCount, batchTargets)
 }
 
+// verifyRepeats requires that the first attempt cancelled each of its targets once and the second
+// one each target after the checkpoint, with the same request ID. Returns how many both did.
+func (f *batchFixture) verifyRepeats(t *testing.T, before []batchCancel, saved int) int {
+	t.Helper()
+	all := f.cancels(t)
+	first, second := map[string]string{}, map[string]string{}
+	for i, cancel := range all {
+		done := first
+		if i >= len(before) {
+			done = second
+		}
+		if _, twice := done[cancel.target]; twice {
+			t.Fatalf("an attempt cancelled %s twice: %v", cancel.target, all)
+		}
+		done[cancel.target] = cancel.requestID
+	}
+	for _, cancel := range all[:saved] {
+		if _, again := second[cancel.target]; again {
+			t.Fatalf("%s is covered by the checkpoint and was cancelled again", cancel.target)
+		}
+	}
+	repeated := 0
+	for target, id := range second {
+		if old, again := first[target]; again {
+			repeated++
+			if old != id {
+				t.Fatalf("%s has the request IDs %s and %s", target, old, id)
+			}
+		}
+	}
+	if len(second) != batchTargets-saved || repeated != len(before)-saved {
+		t.Fatalf("%d targets saved, %d cancelled before and %d after the takeover, %d of them again", saved, len(before), len(second), repeated)
+	}
+	return repeated
+}
+
 // TestBatchRunningWorker is about a Worker that goes on. It outlives a crash of the Frontend that
-// lasts longer than a heartbeat may take, without another attempt (outage). Or the server times
+// lasts longer than a heartbeat may take, without another attempt (outage), or that interrupts a
+// page fetch but is over before the fetch has to end (refetch). Or the server times
 // the attempt out and gives the next one to the same Worker, while the first one waits for a page
 // (alive) or still cancels targets until a heartbeat tells it to end (late).
 func TestBatchRunningWorker(t *testing.T) {
@@ -392,10 +538,32 @@ func TestBatchRunningWorker(t *testing.T) {
 	}
 	for _, impl := range []string{cluster.Go, cluster.Rust} {
 		t.Run("outage-"+impl, func(t *testing.T) { outliveFrontend(t, impl) })
+		t.Run("refetch-"+impl, func(t *testing.T) { repeatPageFetch(t, impl) })
 		for _, mode := range []string{"alive", "late"} {
 			t.Run(mode+"-"+impl, func(t *testing.T) { repeatBatchAttempt(t, mode, impl) })
 		}
 	}
+}
+
+func repeatPageFetch(t *testing.T, impl string) {
+	f := startBatchFixture(t, "refetch", impl, 1, "BATCH_HEARTBEAT_TIMEOUT=60s")
+	worker, pid := f.identity(t)
+	f.loseFrontend(t, false, false)
+	f.verifyResult(t)
+	if _, now := f.identity(t); now != pid {
+		t.Fatal("the Worker was replaced")
+	}
+	f.verifyStart(t, worker, 1, impl)
+	// The gate does not count the fetch that it held.
+	tokens := f.lists(t)
+	slices.Sort(tokens)
+	if pages := len(slices.Compact(slices.Clone(tokens))); len(tokens) != (batchTargets+1)/2 || pages != len(tokens) {
+		t.Fatalf("pages listed again: %q", tokens)
+	}
+	if cancels := f.cancels(t); len(cancels) != batchTargets {
+		t.Fatalf("%d targets cancelled with %d requests", batchTargets, len(cancels))
+	}
+	t.Logf("batch refetch %s attempt=1 pages=%d repeated=0 total=%d errors=0", impl, len(tokens), batchTargets)
 }
 
 func outliveFrontend(t *testing.T, impl string) {
