@@ -375,16 +375,7 @@ impl WorkflowApi {
             activity_paused: ai.paused,
             activity_reset: ai.activity_reset,
         };
-        let version = state.current_version();
-        let now = crate::time::to_proto_timestamp(state.now());
-        state.update_activity(ai.scheduled_event_id, |ai| {
-            ai.version = version;
-            ai.last_heartbeat_details = request.details;
-            ai.last_heartbeat_update_time = Some(now);
-            if !request.identity.is_empty() {
-                ai.retry_last_worker_identity = request.identity;
-            }
-        })?;
+        state.update_activity_progress(ai.scheduled_event_id, request.details, &request.identity)?;
         lease
             .persist(
                 shard.as_ref(),

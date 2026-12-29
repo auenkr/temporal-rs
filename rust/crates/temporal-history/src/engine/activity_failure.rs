@@ -1,6 +1,5 @@
 //! Activities that end without a result: failure, retry and cancellation.
 use super::*;
-use crate::time::to_proto_timestamp;
 use temporal_proto::temporal::api::common::v1::Payloads;
 use temporal_proto::temporal::api::enums::v1::RetryState;
 use temporal_proto::temporal::api::history::v1::ActivityTaskFailedEventAttributes;
@@ -117,19 +116,7 @@ impl WorkflowApi {
         let state = lease.state().expect("loaded");
         let ai = find(state, &token)?;
         let id = ai.scheduled_event_id;
-        let version = state.current_version();
-        let now = to_proto_timestamp(state.now());
-        state.update_activity(id, |ai| {
-            if let Some(details) = request.last_heartbeat_details {
-                ai.version = version;
-                ai.last_heartbeat_details = Some(details);
-                ai.last_heartbeat_update_time = Some(now);
-                if !request.identity.is_empty() {
-                    ai.retry_last_worker_identity.clone_from(&request.identity);
-                }
-            }
-            ai.last_attempt_complete_time = Some(now);
-        })?;
+        state.record_activity_failure_progress(id, request.last_heartbeat_details, &request.identity)?;
         let retry_state = state.retry_activity(id, request.failure.as_ref())?;
         let ended = retry_state != RetryState::InProgress;
         if ended {

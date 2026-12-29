@@ -1,0 +1,42 @@
+name: History failure heartbeat clock
+on:
+  push:
+    branches: [t3/history-heartbeat-persistence]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Compare checkpoint and completion offsets after retry
+        shell: bash
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          jq -n --arg path "$PWD/evals/history/testdata/heartbeat/progress_test.go" \
+            '{Replace: {"service/history/workflow/heartbeat_progress_test.go": $path}}' > "$RUNNER_TEMP/overlay.json"
+          (cd go && go test -overlay "$RUNNER_TEMP/overlay.json" ./service/history/workflow -count=1 -v \
+            -run '^TestMutableStateSuite$/^TestFailureHeartbeatClock$') | tee go.log &
+          reference=$!
+          cd rust
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-history --lib workflow::mutable_state::tests::pending:: -- --nocapture --test-threads=1 | tee ../rust.log
+          cd ..
+          wait "$reference"
+          for impl in go rust; do
+            grep -o 'CHECKPOINT .*' "$impl.log" > "$impl.rows"
+            test "$(wc -l < "$impl.rows")" = 2
+          done
+          diff -u go.rows rust.rows

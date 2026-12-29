@@ -686,3 +686,46 @@ fn signals_and_memo() {
     let visibility = last_task(&state, Category::VISIBILITY);
     assert_eq!(visibility.kind, TaskKind::UpsertVisibility);
 }
+
+#[test]
+fn failure_heartbeat_clock() {
+    use temporal_proto::temporal::api::common::v1::{Payload, Payloads};
+
+    let checkpoint = |value: &[u8]| Payloads {
+        payloads: vec![Payload {
+            data: value.to_vec().into(),
+            ..Default::default()
+        }],
+    };
+    for supplied in [false, true] {
+        let (mut state, shard) = run_after_first_task();
+        state
+            .add_activity_task_scheduled(attributes_of("a", Some(policy())), false)
+            .unwrap();
+        start_activity(&mut state);
+        state
+            .update_activity_progress(SCHEDULED, Some(checkpoint(b"prior")), "worker")
+            .unwrap();
+        shard.seconds.store(2, Ordering::SeqCst);
+        shard.tick_seconds.store(1, Ordering::SeqCst);
+        let details = supplied.then(|| checkpoint(b"final"));
+        state
+            .record_activity_failure_progress(SCHEDULED, details, "worker")
+            .unwrap();
+        shard.tick_seconds.store(0, Ordering::SeqCst);
+        let error = failure::server("failed", false);
+        let retry = state.retry_activity(SCHEDULED, Some(&error));
+        assert_eq!(retry, Ok(RetryState::InProgress));
+        assert_pending_size(&state);
+
+        let ai = state.pending.activity(SCHEDULED).unwrap();
+        let details = ai.last_heartbeat_details.as_ref().unwrap();
+        let value = std::str::from_utf8(&details.payloads[0].data).unwrap();
+        let heartbeat = ai.last_heartbeat_update_time.unwrap().seconds - NOW.timestamp();
+        let completed = ai.last_attempt_complete_time.unwrap().seconds - NOW.timestamp();
+        assert_eq!(ai.attempt, 2);
+        let expected = if supplied { ("final", 2, 3) } else { ("prior", 0, 2) };
+        assert_eq!((value, heartbeat, completed), expected);
+        println!("CHECKPOINT {supplied} {} {value} {heartbeat} {completed}", ai.attempt);
+    }
+}

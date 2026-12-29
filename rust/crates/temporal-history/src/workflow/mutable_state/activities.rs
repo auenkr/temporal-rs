@@ -544,6 +544,37 @@ impl MutableState {
         self.schedule_activity_retry(scheduled_event_id, time, attempt, None)
     }
 
+    pub(crate) fn update_activity_progress(
+        &mut self,
+        id: i64,
+        details: Option<Payloads>,
+        identity: &str,
+    ) -> Result<()> {
+        let version = self.current_version();
+        let now = to_proto_timestamp(self.now());
+        self.update_activity(id, |ai| {
+            ai.version = version;
+            ai.last_heartbeat_details = details;
+            ai.last_heartbeat_update_time = Some(now);
+            if !identity.is_empty() {
+                identity.clone_into(&mut ai.retry_last_worker_identity);
+            }
+        })
+    }
+
+    pub(crate) fn record_activity_failure_progress(
+        &mut self,
+        id: i64,
+        details: Option<Payloads>,
+        identity: &str,
+    ) -> Result<()> {
+        // A failure without a final checkpoint preserves the previous heartbeat.
+        if details.is_some() {
+            self.update_activity_progress(id, details, identity)?;
+        }
+        self.record_last_activity_complete_time(id)
+    }
+
     pub fn record_last_activity_complete_time(&mut self, scheduled_event_id: i64) -> Result<()> {
         let now = Some(to_proto_timestamp(self.now()));
         self.pending

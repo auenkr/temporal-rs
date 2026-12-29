@@ -43,12 +43,14 @@ struct TestShard {
     clock: AtomicI64,
     /// How long the test runs.
     seconds: AtomicI64,
+    tick_seconds: AtomicI64,
     memory_tasks: Mutex<Vec<Task>>,
 }
 
 impl Shard for TestShard {
     fn now(&self) -> Time {
-        NOW + chrono::Duration::seconds(self.seconds.load(Ordering::SeqCst))
+        let tick = self.tick_seconds.load(Ordering::SeqCst);
+        NOW + chrono::Duration::seconds(self.seconds.fetch_add(tick, Ordering::SeqCst))
     }
 
     fn generate_task_ids(&self, count: usize) -> Result<Vec<i64>> {
