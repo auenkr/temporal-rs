@@ -112,6 +112,27 @@ func (r *gatewayHistoryRun) checkOpen(ctx context.Context, sdk client.Client, ev
 	return nil
 }
 
+// Measure an omitted waitNewEvent separately from the saved long polls.
+func (r *gatewayHistoryRun) openHTTPControl(ctx context.Context, frontend string, prefix []*historypb.HistoryEvent) error {
+	for _, closeOnly := range []bool{false, true} {
+		start := time.Now()
+		page, err := r.page(ctx, nil, closeOnly)
+		if err != nil {
+			return err
+		}
+		got := page.GetHistory().GetEvents()
+		fmt.Printf("gateway-poll open HTTP frontend=%s wait=omitted close=%t events=%d elapsed-ms=%d\n", frontend, closeOnly, len(got), time.Since(start).Milliseconds())
+		want := prefix
+		if closeOnly {
+			want = nil
+		}
+		if len(page.NextPageToken) != 0 || !proto.Equal(&historypb.History{Events: got}, &historypb.History{Events: want}) {
+			return errors.New("open HTTP snapshot disagrees with SDK")
+		}
+	}
+	return nil
+}
+
 func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Client, options client.Options, original, successor string, swap func(string) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -125,6 +146,9 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 		return errors.New("missing open history prefix or continuation")
 	}
 	if err := r.checkOpen(ctx, sdk, prefix, true); err != nil {
+		return err
+	}
+	if err := r.openHTTPControl(ctx, original, prefix); err != nil {
 		return err
 	}
 	start := time.Now()
@@ -160,6 +184,9 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 	}
 	defer peer.Close()
 	if err := r.checkOpen(ctx, peer, prefix, true); err != nil {
+		return err
+	}
+	if err := r.openHTTPControl(ctx, successor, prefix); err != nil {
 		return err
 	}
 	full, err := r.beginPoll(ctx, fullToken, false)

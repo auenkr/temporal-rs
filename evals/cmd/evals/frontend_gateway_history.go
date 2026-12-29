@@ -191,11 +191,21 @@ func gatewayHistorySwap(ctx context.Context, services *cluster.Cluster, original
 	if before["worker"] != 0 {
 		return errors.New("unexpected system Worker")
 	}
-	for _, role := range []string{"history", "matching"} {
-		if _, err := verifiedExecutable(before[role], cluster.Go); err != nil {
+	history := getenv("HISTORY_IMPL", cluster.Go)
+	if history != cluster.Go && history != cluster.Rust {
+		return errors.New("unexpected History implementation")
+	}
+	checkPeers := func(pids map[string]int) error {
+		if _, err := verifiedExecutable(pids["history"], history); err != nil {
 			return err
 		}
+		_, err := verifiedExecutable(pids["matching"], cluster.Go)
+		return err
 	}
+	if err := checkPeers(before); err != nil {
+		return err
+	}
+	fmt.Printf("gateway-history fixed-history=%s pid=%d matching=go pid=%d open=%t\n", history, before["history"], before["matching"], open)
 	config, err := filepath.Abs("config/frontend-gateway.yaml")
 	if err != nil {
 		return err
@@ -210,6 +220,9 @@ func gatewayHistorySwap(ctx context.Context, services *cluster.Cluster, original
 			return errors.New("unexpected gateway replacement process set")
 		}
 		if _, err := verifiedExecutable(now["frontend"], impl); err != nil {
+			return err
+		}
+		if err := checkPeers(now); err != nil {
 			return err
 		}
 		fmt.Printf("gateway-history frontend=%s old=%d new=%d history=%d matching=%d\n", impl, old, now["frontend"], now["history"], now["matching"])
