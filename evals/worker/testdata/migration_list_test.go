@@ -154,6 +154,11 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		}
 		probe := func(in listProbeInput, reject bool) (listProbePage, string) {
 			t.Helper()
+			// The pinned Go Frontend allows ten visibility calls per second
+			// per namespace. Leave room for the driver's readiness checks.
+			if frontend == cluster.Go {
+				time.Sleep(200 * time.Millisecond)
+			}
 			run, err := cli.ExecuteWorkflow(ctx, options(), listProbe, in)
 			require.NoError(t, err)
 			err = run.Get(ctx, nil)

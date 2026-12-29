@@ -72,7 +72,8 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          for frontend in go rust; do
+          # Rust Frontend already passed list-only dispatch in 52457963386.
+          for frontend in go; do
             export LIST_FRONTEND="$frontend" DBNAME="temporal_list_$frontend" VISIBILITY_DBNAME="temporal_visibility_list_$frontend"
             export RESULTS="$GITHUB_WORKSPACE/results/$frontend"
             mkdir "$RESULTS"
