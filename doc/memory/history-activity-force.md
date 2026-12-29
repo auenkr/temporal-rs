@@ -38,3 +38,20 @@ no clock, then read the resulting started ID before normal completion in the
 same transaction. A retryable activity may use a transient start internally.
 The paired rerun must verify persisted event links, result and Go takeover.
 No public oversized-payload variant or start-cache follow-up is included.
+
+## Retry backoff and stale tokens (branch t3/claude-history-activity-retries)
+
+The scenario now also fails a first attempt with a one-hour retry interval and
+then uses the by-ID token during backoff. Go rejects heartbeat and failure
+(the second attempt is not started) but completes: the fabricated start has
+attempt two, the retained failure, the caller's identity and no request ID.
+
+Tokens for event six, the next event ID, exercise Go's ErrStaleState. Rust
+returned Unavailable "stale state" for heartbeat, failure and cancellation,
+without reading the database again. `running_activity` in `activity_failure.rs`
+now serves start, heartbeat, completion, failure and cancellation: it reloads
+once, then returns Unknown with Go's text. An actually divergent cache is not
+injected, so the paired probe covers the final status, not a successful reload.
+
+`history-activity-retry-parity.yml` runs rustfmt, Clippy, the History tests and
+the start, force, by-ID and terminal comparisons from one build.

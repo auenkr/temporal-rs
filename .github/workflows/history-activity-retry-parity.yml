@@ -1,0 +1,121 @@
+name: History activity retry parity
+on:
+  push:
+    branches: [t3/claude-history-activity-retries]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-activity-retry-parity.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: history-activity-retry-parity-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - name: Install the Rust toolchain
+        working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - name: Formatting
+        working-directory: rust
+        run: cargo fmt --all --check
+      - name: Go harness
+        if: ${{ !cancelled() }}
+        working-directory: evals
+        run: |
+          test -z "$(gofmt -d . | tee /dev/stderr)"
+          go vet ./...
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: ${{ !cancelled() }}
+        with:
+          workspaces: rust
+          save-if: false
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        working-directory: rust
+        run: cargo clippy -p temporal-history --all-targets --locked -- -D warnings
+      - name: History tests
+        if: ${{ !cancelled() }}
+        working-directory: rust
+        run: cargo test -p temporal-history --locked
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      FRONTEND_IMPL: go
+      MATCHING_IMPL: go
+      WORKER_IMPL: go
+      DYNAMIC_CONFIG: config/matrix.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Pin sources and build once
+        id: build
+        run: |
+          mkdir -p bin results
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA" | tee results/revision.txt >> "$GITHUB_STEP_SUMMARY"
+          (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
+          (cd evals && go build -o ../bin/evals ./cmd/evals)
+          (cd rust && rustup toolchain install --no-self-update && cargo build --locked -p temporal-server)
+      - name: Start race, replay and event IDs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-combined.sh history_activity_start
+      - name: Forced completion, backoff and stale tokens
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-combined.sh history_activity_force
+      - name: By-ID heartbeat and completion
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-combined.sh history_activity_by_id
+      - name: By-ID failure and cancellation
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-combined.sh history_activity_terminal
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: history-activity-retry-parity
+          path: |
+            results/revision.txt
+            results/*/*.json
+            results/*/*.log
+            results/*/*.md
+          if-no-files-found: warn

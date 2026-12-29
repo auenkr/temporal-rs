@@ -4,7 +4,7 @@ set -euo pipefail
 [[ $FRONTEND_IMPL == go && $MATCHING_IMPL == go && $WORKER_IMPL == go ]]
 export EVALS_SCENARIO=$1
 case "$EVALS_SCENARIO" in
-  history_activity_admin|history_activity_by_id|history_activity_terminal) ;;
+  history_activity_admin|history_activity_by_id|history_activity_terminal|history_activity_start|history_activity_force) ;;
   *) exit 2 ;;
 esac
 dir="../results/$EVALS_SCENARIO"
@@ -26,7 +26,7 @@ for side in go rust; do
   case "$EVALS_SCENARIO" in
     history_activity_admin) expected="go $side" ;;
     history_activity_by_id) expected="go $side go" ;;
-    history_activity_terminal) expected=go ;;
+    history_activity_terminal|history_activity_start|history_activity_force) expected=go ;;
   esac
   actual=$(awk '/^history takeover impl=/ {sub(/^impl=/,"",$3); print $3}' "$dir/$side.log" | paste -sd ' ' -)
   if [[ $actual != "$expected" ]]; then

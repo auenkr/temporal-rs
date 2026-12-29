@@ -202,23 +202,13 @@ impl WorkflowApi {
             .ok_or_else(|| Error::invalid_argument("Missing activity poll"))?;
         let id = req.scheduled_event_id;
         let key = key(req.namespace_id, req.workflow_execution)?;
-        let mut lease = self.running(&shard, key.clone(), req.clock).await?;
+        let mut lease = self.running_activity(&shard, key, req.clock, id).await?;
         let state = lease.state().expect("loaded");
-        if id >= state.next_event_id() && state.pending().activity(id).is_none() {
-            drop(lease);
-            lease = self.running(&shard, key, req.clock).await?;
-        }
-        let state = lease.state().expect("loaded");
-        let Some(ai) = state.pending().activity(id) else {
-            if id >= state.next_event_id() {
-                return Err(
-                    ServiceError::unknown("cached mutable state could potentially be stale").into(),
-                );
-            }
-            return Err(Error::not_found(
+        let ai = state.pending().activity(id).ok_or_else(|| {
+            Error::not_found(
                 "invalid activityID or activity already timed out or invoking workflow is completed",
-            ));
-        };
+            )
+        })?;
         let duplicate = ai.started_event_id != EMPTY_EVENT_ID;
         if duplicate && ai.request_id != req.request_id {
             return Err(ServiceError::task_already_started("Activity").into());
@@ -379,7 +369,9 @@ impl WorkflowApi {
         let shard = self.shard()?;
         Self::active_namespace(&shard, &req.namespace_id).await?;
         let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
-        let mut lease = self.running(&shard, key, token.clock.take()).await?;
+        let mut lease = self
+            .running_activity(&shard, key, token.clock.take(), token.scheduled_event_id)
+            .await?;
         let state = lease.state().expect("loaded");
         let ai = super::activity_failure::find(state, &token)?;
         let response = api::RecordActivityTaskHeartbeatResponse {
@@ -423,13 +415,6 @@ impl WorkflowApi {
             .activity_lease(&shard, &mut token, &req.namespace_id)
             .await?;
         let state = lease.state().expect("loaded");
-        if token.scheduled_event_id >= state.next_event_id()
-            && state.pending().activity(token.scheduled_event_id).is_none()
-        {
-            return Err(
-                ServiceError::unknown("cached mutable state could potentially be stale").into(),
-            );
-        }
         let ai = super::activity_failure::find_for_completion(state, &token)?;
         let scheduled_event_id = ai.scheduled_event_id;
         if ai.started_event_id == EMPTY_EVENT_ID {

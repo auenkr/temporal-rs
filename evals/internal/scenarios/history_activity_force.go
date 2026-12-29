@@ -10,6 +10,7 @@ import (
 	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	ws "go.temporal.io/api/workflowservice/v1"
@@ -34,16 +35,81 @@ var HistoryActivityForce = Scenario{Name: "history_activity_force", Once: true, 
 		return err
 	}
 	queue := "force-" + uuid.NewString()
-	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, "force")
+	start := func(queue string) (pausedWorkflow, error) {
+		run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, "force")
+		if err != nil {
+			return pausedWorkflow{}, err
+		}
+		return pausedWorkflow{resetWorkflow: resetWorkflow{env: env, namespaceID: ns.GetNamespaceInfo().GetId(), id: run.GetID(), queue: queue}, runID: run.GetRunID()}, nil
+	}
+	backoff, err := start(queue + "-backoff")
 	if err != nil {
 		return err
 	}
-	workflow := pausedWorkflow{resetWorkflow: resetWorkflow{env: env, namespaceID: ns.GetNamespaceInfo().GetId(), id: run.GetID(), queue: queue}, runID: run.GetRunID()}
+	backoffErr := backoff.forceDuringBackoff(ctx)
+	if backoffErr != nil {
+		backoffErr = fmt.Errorf("retry backoff: %w", backoffErr)
+	}
+	workflow, err := start(queue)
+	if err != nil {
+		return errors.Join(backoffErr, err)
+	}
 	if err := workflow.scheduleByIDActivity(ctx); err != nil {
+		return errors.Join(backoffErr, err)
+	}
+	return errors.Join(backoffErr, workflow.forceBeforePoll(ctx))
+}}
+
+// forceDuringBackoff completes an activity by ID while it waits an hour for its second attempt.
+func (w pausedWorkflow) forceDuringBackoff(ctx context.Context) error {
+	task, err := w.startByIDActivity(ctx)
+	if err != nil {
 		return err
 	}
-	return workflow.forceBeforePoll(ctx)
-}}
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	service := history.NewHistoryServiceClient(conn)
+	failure := &failurepb.Failure{Message: "retry", Source: "eval", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "retry"}}}
+	fail := func(token []byte) error {
+		_, err := service.RespondActivityTaskFailed(ctx, &history.RespondActivityTaskFailedRequest{NamespaceId: w.namespaceID, FailedRequest: &ws.RespondActivityTaskFailedRequest{
+			Namespace: w.env.Namespace, TaskToken: token, Identity: "eval", Failure: failure,
+		}})
+		return err
+	}
+	if err := fail(task.GetTaskToken()); err != nil {
+		return err
+	}
+	byID, err := tasktoken.NewSerializer().Serialize(tasktoken.NewActivityTaskToken(w.namespaceID, w.id, "", common.EmptyEventID, "a", "", 1, nil, common.EmptyVersion, common.EmptyVersion, nil, 0))
+	if err != nil {
+		return err
+	}
+	// Only a completion may bypass the started check.
+	if err := terminalStatus(fail(byID), consts.ErrActivityTaskNotFound); err != nil {
+		return fmt.Errorf("by-ID failure: %w", err)
+	}
+	_, err = service.RecordActivityTaskHeartbeat(ctx, &history.RecordActivityTaskHeartbeatRequest{NamespaceId: w.namespaceID, HeartbeatRequest: &ws.RecordActivityTaskHeartbeatRequest{Namespace: w.env.Namespace, TaskToken: byID}})
+	if err := terminalStatus(err, consts.ErrActivityTaskNotFound); err != nil {
+		return fmt.Errorf("by-ID heartbeat: %w", err)
+	}
+	state, err := service.DescribeMutableState(ctx, &history.DescribeMutableStateRequest{NamespaceId: w.namespaceID, Execution: w.execution(w.runID)})
+	if err != nil {
+		return err
+	}
+	activity := state.GetDatabaseMutableState().GetActivityInfos()[5]
+	if activity.GetAttempt() != 2 || activity.GetStartedEventId() != common.EmptyEventID || !proto.Equal(activity.GetRetryLastFailure(), failure) {
+		return fmt.Errorf("expected the second attempt in backoff: %v", activity)
+	}
+	_, err = service.RespondActivityTaskCompleted(ctx, &history.RespondActivityTaskCompletedRequest{NamespaceId: w.namespaceID, CompleteRequest: &ws.RespondActivityTaskCompletedRequest{
+		Namespace: w.env.Namespace, Identity: "force", TaskToken: byID, Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("forced")}}},
+	}})
+	if err != nil {
+		return fmt.Errorf("by-ID completion: %w", err)
+	}
+	return w.verifyForcedActivity(ctx, service, 2, failure)
+}
 
 func (w pausedWorkflow) forceBeforePoll(ctx context.Context) error {
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -94,6 +160,18 @@ func (w pausedWorkflow) forceBeforePoll(ctx context.Context) error {
 	_, err = service.RespondActivityTaskCanceled(ctx, &history.RespondActivityTaskCanceledRequest{NamespaceId: w.namespaceID, CancelRequest: &ws.RespondActivityTaskCanceledRequest{Namespace: w.env.Namespace, TaskToken: byID}})
 	check("unstarted-cancel", err, consts.ErrActivityTaskNotFound)
 	check("unstarted-scheduled-completion", complete(ordinary, "rejected"), consts.ErrActivityTaskNotFound)
+	// The next event ID is six, so this token is ahead of both the cached and the stored state.
+	ahead, err := serializer.Serialize(tasktoken.NewActivityTaskToken(w.namespaceID, w.id, w.runID, 6, "a", "activity", 1, nil, common.EmptyVersion, common.EmptyVersion, nil, 0))
+	if err != nil {
+		return errors.Join(append(failures, err)...)
+	}
+	_, err = service.RecordActivityTaskHeartbeat(ctx, &history.RecordActivityTaskHeartbeatRequest{NamespaceId: w.namespaceID, HeartbeatRequest: &ws.RecordActivityTaskHeartbeatRequest{Namespace: w.env.Namespace, TaskToken: ahead}})
+	check("ahead-heartbeat", err, consts.ErrStaleState)
+	_, err = service.RespondActivityTaskFailed(ctx, &history.RespondActivityTaskFailedRequest{NamespaceId: w.namespaceID, FailedRequest: &ws.RespondActivityTaskFailedRequest{Namespace: w.env.Namespace, TaskToken: ahead}})
+	check("ahead-failure", err, consts.ErrStaleState)
+	_, err = service.RespondActivityTaskCanceled(ctx, &history.RespondActivityTaskCanceledRequest{NamespaceId: w.namespaceID, CancelRequest: &ws.RespondActivityTaskCanceledRequest{Namespace: w.env.Namespace, TaskToken: ahead}})
+	check("ahead-cancel", err, consts.ErrStaleState)
+	check("ahead-completion", complete(ahead, "rejected"), consts.ErrStaleState)
 	state, err := service.DescribeMutableState(ctx, &history.DescribeMutableStateRequest{NamespaceId: w.namespaceID, Execution: execution})
 	if err != nil {
 		return errors.Join(append(failures, err)...)
@@ -121,14 +199,14 @@ func (w pausedWorkflow) forceBeforePoll(ctx context.Context) error {
 			service = history.NewHistoryServiceClient(fresh)
 		}
 		check(owner+"-replay", complete(byID, "duplicate"), serviceerror.NewNotFound("cannot find pending activity with ActivityID a, check workflow execution history for more details"))
-		if err := w.verifyForcedActivity(ctx, service); err != nil {
+		if err := w.verifyForcedActivity(ctx, service, 1, nil); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", owner, err))
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func (w pausedWorkflow) verifyForcedActivity(ctx context.Context, service history.HistoryServiceClient) error {
+func (w pausedWorkflow) verifyForcedActivity(ctx context.Context, service history.HistoryServiceClient, attempt int32, lastFailure *failurepb.Failure) error {
 	state, err := service.DescribeMutableState(ctx, &history.DescribeMutableStateRequest{NamespaceId: w.namespaceID, Execution: w.execution(w.runID)})
 	if err != nil {
 		return err
@@ -143,7 +221,7 @@ func (w pausedWorkflow) verifyForcedActivity(ctx context.Context, service histor
 	if len(events) != 8 || events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != "a" || events[7].GetEventType() != enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED {
 		return fmt.Errorf("unexpected forced history: %v", events)
 	}
-	started := &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 5, Attempt: 1, Identity: "force"}
+	started := &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 5, Attempt: attempt, Identity: "force", LastFailure: lastFailure}
 	completed := &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: 5, StartedEventId: events[5].GetEventId(), Identity: "force", Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("forced")}}}}
 	if !proto.Equal(events[5].GetActivityTaskStartedEventAttributes(), started) || !proto.Equal(events[6].GetActivityTaskCompletedEventAttributes(), completed) {
 		return fmt.Errorf("unexpected fabricated start or completion: %v %v", events[5], events[6])

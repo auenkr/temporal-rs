@@ -20,7 +20,11 @@ pub(super) fn find_for_completion(state: &MutableState, token: &Token) -> Result
     find_pending(state, token, token.scheduled_event_id == EMPTY_EVENT_ID)
 }
 
-fn find_pending(state: &MutableState, token: &Token, allow_unstarted: bool) -> Result<ActivityInfo> {
+fn find_pending(
+    state: &MutableState,
+    token: &Token,
+    allow_unstarted: bool,
+) -> Result<ActivityInfo> {
     let mut id = token.scheduled_event_id;
     if id == EMPTY_EVENT_ID {
         if token.activity_id.is_empty() {
@@ -43,8 +47,6 @@ fn find_pending(state: &MutableState, token: &Token, allow_unstarted: bool) -> R
         {
             Ok(ai.clone())
         }
-        // The caller drops the lease, so that a retry reads the state from the database.
-        None if id >= state.next_event_id() => Err(Error::unavailable("stale state")),
         _ => Err(Error::not_found(
             "invalid activityID or activity already timed out or invoking workflow is completed",
         )),
@@ -99,7 +101,32 @@ impl WorkflowApi {
         }
         Self::active_namespace(shard, namespace_id).await?;
         let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
-        self.running(shard, key, token.clock.take()).await
+        self.running_activity(shard, key, token.clock.take(), token.scheduled_event_id)
+            .await
+    }
+
+    /// Leases a running workflow for a request about one of its scheduled activities. An event ID
+    /// that the cached state has not reached means that the cache may be stale, so the state is
+    /// read again from the database once before the request is rejected.
+    pub(super) async fn running_activity(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        key: WorkflowKey,
+        clock: Option<VectorClock>,
+        scheduled_event_id: i64,
+    ) -> Result<Lease> {
+        for _ in 0..2 {
+            let mut lease = self.running(shard, key.clone(), clock).await?;
+            let state = lease.state().expect("loaded");
+            if scheduled_event_id < state.next_event_id()
+                || state.pending().activity(scheduled_event_id).is_some()
+            {
+                return Ok(lease);
+            }
+            // Dropping the lease without releasing it evicts the cached state.
+            drop(lease);
+        }
+        Err(ServiceError::unknown("cached mutable state could potentially be stale").into())
     }
 
     pub(super) async fn persist_activity(
