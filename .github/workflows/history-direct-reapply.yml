@@ -2,7 +2,7 @@ name: History direct ReapplyEvents
 on:
   workflow_call:
   push:
-    branches: [t3/history-direct-reapply, wip/m2-history-thirteen, wip/dec29-6d9c48-reset-reapply]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
   workflow_dispatch:
     inputs:
       remote_close:
@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: ${{ fromJSON((inputs.remote_close || github.ref_name == 'wip/dec29-6d9c48-reset-reapply') && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON(inputs.remote_close && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -38,7 +38,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: history_direct_reapply
-      REAPPLY_REMOTE_CLOSE: ${{ (inputs.remote_close || github.ref_name == 'wip/dec29-6d9c48-reset-reapply') && 'true' || 'false' }}
+      REAPPLY_REMOTE_CLOSE: ${{ inputs.remote_close && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
       ACTIVE_REAPPLY_RESTART: 'true'
