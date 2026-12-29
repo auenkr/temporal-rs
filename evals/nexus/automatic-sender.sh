@@ -42,6 +42,10 @@ YAML
 if [[ ${NEXUS_SENDER_SWAP:-false} == true ]]; then
   sed -i 's/value: 15s/value: 28s/g' "$dir/sender.yaml"
 fi
+if [[ ${NEXUS_LOST_ACK:-false} == true ]]; then
+  # Only this fixture sends through the response gate.
+  sed -i 's/127.0.0.1:7243/127.0.0.1:17443/' "$dir/sender.yaml"
+fi
 : > "$dir/responses"
 sender_env=(env -i PATH="$PATH" HOME="$HOME" DB=postgres12 POSTGRES_SEEDS=127.0.0.1 DB_PORT=15432
   POSTGRES_USER="$SQL_USER" POSTGRES_PWD="$SQL_PASSWORD" NUM_HISTORY_SHARDS=4

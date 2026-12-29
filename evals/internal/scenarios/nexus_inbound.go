@@ -110,6 +110,7 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 	if err := capture(); err != nil {
 		return fmt.Errorf("original: %w", err)
 	}
+	var lost *lostAck
 	var automatic *automaticCallback
 	if os.Getenv("NEXUS_AUTOMATIC") == "true" {
 		automatic = &automaticCallback{history: sender}
@@ -117,6 +118,13 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 		if err := automatic.prepare(ctx, env, ns.GetNamespaceInfo().GetId()); err != nil {
 			return fmt.Errorf("prepare automatic sender: %w", err)
 		}
+	}
+	if os.Getenv("NEXUS_LOST_ACK") == "true" {
+		if automatic == nil || sender == nil {
+			return fmt.Errorf("missing isolated sender")
+		}
+		lost = &lostAck{automaticCallback: automatic}
+		automatic = nil
 	}
 	continuous := cluster.ContinuousNexusTLS()
 	if continuous {
@@ -142,6 +150,11 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 		}
 		if err := capture(); err != nil {
 			return fmt.Errorf("successor: %w", err)
+		}
+	}
+	if lost != nil {
+		if err := lost.runProbe(ctx, env, to); err != nil {
+			return fmt.Errorf("held callback: %w", err)
 		}
 	}
 	client := &http.Client{
@@ -203,6 +216,11 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 			return fmt.Errorf("automatic cold: %w", err)
 		}
 		fmt.Printf("Native sender %s->%s http=503,200 retryHeaders=0 attempts=2 db=3->4 transition=2->3 cold=equal\n", from, to)
+	}
+	if lost != nil {
+		if err := lost.coldCheck(ctx, env, from, to); err != nil {
+			return fmt.Errorf("held callback cold: %w", err)
+		}
 	}
 	for index, op := range cases {
 		if err := op.verify(ctx, env); err != nil {

@@ -1,5 +1,6 @@
 """Observe only the pinned sender's direct HTTPS responses, without recording tokens."""
 import json
+import os
 import pathlib
 import sys
 
@@ -19,4 +20,6 @@ observed.write_text(code.replace("import (", 'import (\n\t"fmt"\n\t"os"', 1).rep
         }
         file.Close()
     }'''))
+if os.environ.get("NEXUS_LOST_ACK") == "true":
+    observed.write_text(observed.read_text().replace("127.0.0.1:7243", "127.0.0.1:17443"))
 (directory / "sender.json").write_text(json.dumps({"Replace": {str(source): str(observed)}}))

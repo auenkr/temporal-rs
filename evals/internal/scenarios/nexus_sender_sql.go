@@ -15,7 +15,7 @@ import (
 )
 
 // Read the independent sender database, even if Describe omits the callback.
-func (a *automaticCallback) stored(ctx context.Context, attempt int32) (*callbackpb.CallbackState, error) {
+func (a *automaticCallback) readSender(ctx context.Context, url string) (*callbackpb.CallbackState, error) {
 	if _, err := cluster.NexusClientTLS(); err != nil {
 		return nil, err
 	}
@@ -39,9 +39,20 @@ AND starts_with(convert_from(chasm_path,'UTF8'),'Callbacks#');`)
 		return nil, err
 	}
 	nexus := state.GetCallback().GetNexus()
-	if nexus.GetUrl() != a.op.receiver.callback || nexus.GetHeader()["temporal-callback-token"] != a.op.token ||
-		state.RequestId == "" || state.RegistrationTime == nil || state.LastAttemptCompleteTime == nil {
+	if nexus.GetUrl() != url || nexus.GetHeader()["temporal-callback-token"] != a.op.token ||
+		state.RequestId == "" || state.RegistrationTime == nil {
 		return nil, fmt.Errorf("sender SQL registration or attempt incomplete, status=%v", state.Status)
+	}
+	return state, nil
+}
+
+func (a *automaticCallback) stored(ctx context.Context, attempt int32) (*callbackpb.CallbackState, error) {
+	state, err := a.readSender(ctx, a.op.receiver.callback)
+	if err != nil {
+		return nil, err
+	}
+	if state.LastAttemptCompleteTime == nil {
+		return nil, fmt.Errorf("sender SQL missing completed attempt")
 	}
 	if attempt == 1 {
 		if state.Status != callbackpb.CALLBACK_STATUS_BACKING_OFF || state.Attempt != 1 ||
