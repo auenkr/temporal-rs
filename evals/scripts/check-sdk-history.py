@@ -9,7 +9,7 @@ sdk = runpy.run_path(str(Path(__file__).with_name("check-sdk-canary.py")))
 require = sdk["require"]
 
 
-def verify(pages, size, ns, run, successor, expected, *, cold=False):
+def verify(pages, size, ns, run, successor, expected):
     require(3 <= len(pages) <= 512, "page count")
     seen, events, token = set(), [], ""
     for index, (req, reply) in enumerate(pages):
@@ -20,10 +20,7 @@ def verify(pages, size, ns, run, successor, expected, *, cold=False):
         require(bool(token) == (index < len(pages) - 1) and token not in seen, "cursor")
         seen.add(token)
         batch = reply.get("history", {}).get("events", [])
-        if not batch and token:
-            require(cold and size == 1 and len(events) in (330, 334)
-                    and index > 0 and pages[index-1][1]["history"]["events"],
-                    "unexpected empty intermediate page")
+        require(batch or not token, "empty intermediate page")
         for event in batch:
             require(event["eventId"] == str(len(events) + 1), "event sequence")
             events.append(event)
@@ -37,6 +34,7 @@ def verify(pages, size, ns, run, successor, expected, *, cold=False):
 def verify_cold(directory, data, used, ns):
     wid, run, _, successor, _, result = data["canary-01.result"]
     expected = data[run + ".json"]["events"]
+    boundaries = {}
     for arm, impl in (("gggg", "go"), ("rrrr", "rust")):
         path = directory / ("cold-" + arm)
         peers = sdk["load"](path / "before.json")
@@ -53,7 +51,12 @@ def verify_cold(directory, data, used, ns):
         require(sdk["load"](path / (run + ".json"))["events"] == expected, "cold iterator mismatch")
         for size in (1, 3, 17):
             pages = sdk["load"](path / "history-pages" / f"{size}.json")
-            verify(pages, size, ns, run, successor, expected, cold=True)
+            verify(pages, size, ns, run, successor, expected)
+            lengths = [len(r.get("history", {}).get("events", [])) for _, r in pages]
+            if impl == "go":
+                boundaries[size] = lengths
+            else:
+                require(lengths == boundaries[size], "cold page boundaries differ from Go")
             empty = [i + 1 for i, (_, r) in enumerate(pages) if not r.get("history", {}).get("events")]
             print("cold", impl, "size", size, "pages", len(pages), "empty pages", empty)
             for node in (329, 333):
@@ -62,7 +65,7 @@ def verify_cold(directory, data, used, ns):
                              if e["eventId"] == str(node))
                 event["eventTime"] = "1970-01-01T00:00:00Z"
                 try:
-                    verify(bad, size, ns, run, successor, expected, cold=True)
+                    verify(bad, size, ns, run, successor, expected)
                 except ValueError:
                     continue
                 raise ValueError("accepted changed transaction event")
