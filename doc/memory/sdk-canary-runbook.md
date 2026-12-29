@@ -10,6 +10,9 @@ missing cases and the separate batch accounting failures.
 
 ## Before you run
 
+Check [archive coverage and recovery](sdk-canary-archive-coverage.md) before
+interpreting a completed traversal as a full census.
+
 * This guide covers the 14 manual workflows at `7c41fcb58`. The previous
   suite at `0cda125b3` lacks cold replay. The combined revision
   `bffe90552` has 12 and lacks cold replay, split append, reverse append and
