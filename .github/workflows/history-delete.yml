@@ -15,6 +15,9 @@ on:
       ack_trace:
         type: boolean
         default: false
+      native_https:
+        type: boolean
+        default: false
       rust_inbound_frontend:
         type: boolean
         default: false
@@ -72,6 +75,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      NEXUS_NATIVE_HTTPS: ${{ inputs.scenario == 'nexus_inbound' && inputs.native_https && 'true' || 'false' }}
       FRONTEND_IMPL: ${{ (inputs.scenario == 'nexus_inbound' || inputs.scenario == 'nexus_tls_successor') && inputs.rust_inbound_frontend && 'rust' || 'go' }}
       EVALS_SCENARIO: ${{ inputs.scenario || 'history_delete' }}
       EAGER_RUST_RESTART_ONLY: ${{ inputs.eager_rust_restart_only && 'true' || 'false' }}
@@ -119,8 +123,11 @@ jobs:
           system.forceNexusEndpointRefreshOnRead:
             - value: true
           EOF
-      - name: Issue test-only loopback certificates for outbound History
-        if: inputs.scenario == 'nexus_external_tls' || inputs.scenario == 'nexus_tls_successor'
+          if [[ $NEXUS_NATIVE_HTTPS == true ]]; then
+            sed -i 's|http://127.0.0.1:7243/namespaces/|https://127.0.0.1:7243/namespaces/|' evals/config/matrix.yaml
+          fi
+      - name: Issue test-only loopback certificates
+        if: env.NEXUS_NATIVE_HTTPS == 'true' || inputs.scenario == 'nexus_external_tls' || inputs.scenario == 'nexus_tls_successor'
         run: |
           set -euo pipefail
           umask 077
@@ -437,6 +444,9 @@ jobs:
           for pair in go:go rust:go rust:rust go:rust; do
             trace=results/rust.trace
             if [[ $pair == go:go ]]; then trace=results/go.trace; fi
+            if [[ $NEXUS_NATIVE_HTTPS == true ]]; then
+              test "$(grep -Fxc "Native HTTPS ${pair%:*}->${pair#*:} frontend=$FRONTEND_IMPL trusted=15 wrongIP=blocked unknownCA=blocked grpc=verified" "$trace")" = 1
+            fi
             for state in succeeded failed canceled; do
               test "$(grep -Fxc "Nexus inbound ${pair%:*}->${pair#*:} $state wrong=400 malformed=400 accepted=200 duplicate=400 alternate=400 db=3->4 transition=2->3 cold=equal" "$trace")" = 1
             done
@@ -468,7 +478,7 @@ jobs:
             done
           done
       - name: Remove disposable History TLS materials
-        if: always() && (inputs.scenario == 'nexus_external_tls' || inputs.scenario == 'nexus_tls_successor')
+        if: always() && (env.NEXUS_NATIVE_HTTPS == 'true' || inputs.scenario == 'nexus_external_tls' || inputs.scenario == 'nexus_tls_successor')
         run: rm -rf "${RUNNER_TEMP:?}/nexus-history-tls"
       - name: Compare standalone Nexus terminate replay and deletion
         if: inputs.scenario == 'nexus_operation_close'
@@ -690,7 +700,7 @@ jobs:
       - if: always() && inputs.scenario != '' && !inputs.ack_trace
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ inputs.matching_receiver && format('matching-replacement-{0}', inputs.matching_receiver) || inputs.matching_drain && format('matching-drain-{0}', inputs.matching_drain) || inputs.scenario == 'history_inspection' && 'history-inspection' || inputs.scenario == 'history_shard_admin' && 'history-shard-admin' || inputs.scenario == 'history_heartbeat_capability' && 'history-heartbeat-capability' || inputs.scenario }}
+          name: ${{ env.NEXUS_NATIVE_HTTPS == 'true' && format('nexus-https-{0}', env.FRONTEND_IMPL) || inputs.matching_receiver && format('matching-replacement-{0}', inputs.matching_receiver) || inputs.matching_drain && format('matching-drain-{0}', inputs.matching_drain) || inputs.scenario == 'history_inspection' && 'history-inspection' || inputs.scenario == 'history_shard_admin' && 'history-shard-admin' || inputs.scenario == 'history_heartbeat_capability' && 'history-heartbeat-capability' || inputs.scenario }}
           path: |
             results/*.json
             results/*.trace
