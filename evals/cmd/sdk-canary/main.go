@@ -325,6 +325,9 @@ func run() error {
 	if os.Getenv("CANARY_POLICY_HISTORY") == "true" {
 		return policyCanary(ctx, c, ns, dir)
 	}
+	if os.Getenv("CANARY_RETRY") == "true" {
+		return retryCanary(ctx, c, dir)
+	}
 	if os.Getenv("CANARY_WINDOW") == "true" {
 		return windowCanary(ctx, c, dir)
 	}

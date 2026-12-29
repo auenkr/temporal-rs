@@ -14,7 +14,7 @@ func TestDedicatedMode(t *testing.T) {
 			t.Fatalf("policy arm %s: %q %v", arm, mode, err)
 		}
 	}
-	flags := []string{"CANARY_RESET_SIGNALS=true", "CANARY_WINDOW=true", "CANARY_LOCAL_ACTIVITY=true", "CANARY_SEARCH_ATTRIBUTES=true", resetHandoff, timerHandoff, windowHistory, signalHistory, localHistory, "CANARY_TIMER_TIMEOUT=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_CHILD_CANCEL=true", childHistory, policyHistory}
+	flags := []string{"CANARY_RESET_SIGNALS=true", "CANARY_RETRY=true", "CANARY_WINDOW=true", "CANARY_LOCAL_ACTIVITY=true", "CANARY_SEARCH_ATTRIBUTES=true", resetHandoff, timerHandoff, windowHistory, signalHistory, localHistory, "CANARY_TIMER_TIMEOUT=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_CHILD_CANCEL=true", childHistory, policyHistory}
 	for _, flag := range flags {
 		for _, arm := range []string{"gggg", "rrrr", "grgg", "rggg", "rrgg", "gggr", "ggrg"} {
 			got, err := dedicatedMode(arm, "", []string{"GITHUB_ACTIONS=true", flag})

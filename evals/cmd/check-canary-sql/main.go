@@ -314,8 +314,11 @@ func runCheck() error {
 	if (len(os.Args) != 2 && len(os.Args) != 4) || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
 		return fmt.Errorf("requires disposable Actions PostgreSQL and one ledger directory")
 	}
+	if len(os.Args) == 2 && os.Getenv("CANARY_RETRY") == "true" {
+		return checkActivities(os.Args[1], "retry.json", "parallel-retries", "ParallelRetries")
+	}
 	if len(os.Args) == 2 && (os.Getenv("CANARY_WINDOW") == "true" || os.Getenv("CANARY_WINDOW_HISTORY") == "true") {
-		return checkWindow(os.Args[1])
+		return checkActivities(os.Args[1], "window.json", "activity-window", "ActivityWindow")
 	}
 	if len(os.Args) == 2 && (os.Getenv("CANARY_CHILD_CANCEL") == "true" || os.Getenv("CANARY_CHILD_HISTORY") == "true" || os.Getenv("CANARY_POLICY_HISTORY") == "true") {
 		return checkChildCancel(os.Args[1])

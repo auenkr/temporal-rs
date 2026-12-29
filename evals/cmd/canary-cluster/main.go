@@ -420,7 +420,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 			above = true
 		}
 		switch entry {
-		case "CANARY_WINDOW=true", "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, windowHistory, signalHistory, localHistory, childHistory, policyHistory:
+		case "CANARY_RETRY=true", "CANARY_WINDOW=true", "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, windowHistory, signalHistory, localHistory, childHistory, policyHistory:
 			mode = entry
 		case windowLoss:
 			lostReply = true
