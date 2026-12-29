@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"os"
 	"strings"
 
 	"github.com/google/uuid"
@@ -94,6 +95,14 @@ func reapplyUpdateCallbacks(ctx context.Context, active *restoreCluster, db *wor
 			}
 			if err != nil || got != version+int64(i/2) {
 				return fmt.Errorf("attachments closed=%t step=%d version=%d expected=%d: %v", closed, i, got, version+int64(i/2), err)
+			}
+		}
+		if os.Getenv("REAPPLY_UPDATE_DELIVERY") == "true" {
+			attachments := []*remoteAttachment{first, second}
+			if err := deliverReappliedCallbacks(ctx, active, db, start, run, closed, req, attachments, func() error {
+				return send(start.WorkflowId, codes.OK, options(35, attachments...))
+			}); err != nil {
+				return err
 			}
 		}
 		if closed {
