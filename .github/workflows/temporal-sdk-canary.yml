@@ -1,9 +1,6 @@
 name: Temporal public SDK canary
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-temporal-canary-matrix]
-    paths: [.github/workflows/temporal-sdk-canary.yml]
 permissions:
   contents: read
 jobs:
