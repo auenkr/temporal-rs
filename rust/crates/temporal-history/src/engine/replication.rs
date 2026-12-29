@@ -177,7 +177,7 @@ impl WorkflowApi {
             batches.push(batch);
         }
         // Go NDC derives the origin from the event version. A task can still
-        // be queued when ownership returns to us. Only accept a recorded
+        // be queued when ownership returns to us. Require proof of the
         // former epoch from its own peer, never a future or local epoch.
         let version = batch_version.ok_or_else(|| Error::invalid_argument("empty history"))?;
         let former = version < active_version;
@@ -187,16 +187,28 @@ impl WorkflowApi {
             .clusters
             .cluster_name_for_failover_version(true, version);
         let redrive = direct && former && ns.active_cluster_name() == source && origin == local;
+        // Go registration sets the initial version without appending it to
+        // failover history. On the first promotion only, require the exact
+        // shared task on disk instead of inferring ancestry from the sender.
+        let epochs = &ns.replication_config().failover_history;
+        let initial_flush = former
+            && !direct
+            && origin == source
+            && ns.active_cluster_name() == local
+            && epochs.len() == 1
+            && epochs[0].failover_version == active_version
+            && services.clusters.all_cluster_info().get(source)
+                .is_some_and(|peer| peer.initial_failover_version == version)
+            && task.base_execution_info.is_none()
+            && task.new_run_id.is_empty()
+            && task.new_run_events.is_none()
+            && buffered::is_flush(&batches);
         if version <= 0
             || version > active_version
             || (!redrive && origin != source)
             || if former {
                 (ns.active_cluster_name() != local && ns.active_cluster_name() != source)
-                    || !ns
-                        .replication_config()
-                        .failover_history
-                        .iter()
-                        .any(|entry| entry.failover_version == version)
+                    || (!initial_flush && !epochs.iter().any(|entry| entry.failover_version == version))
             } else {
                 ns.active_cluster_name() != source
             }
@@ -315,15 +327,39 @@ impl WorkflowApi {
             .acquire(key.clone(), workflow_archetype_id(), Priority::High)
             .await?;
         let mut loaded = lease.load(shard.clone(), settings.clone()).await;
+        if initial_flush {
+            let begin = loaded?;
+            let state = lease.state().expect("loaded");
+            if state.namespace().active_cluster_name() != local
+                || state.namespace().failover_version() != active_version
+                || match &begin {
+                    Start::FlushBeforeUse => !buffered::can_promote(state, &history, &batches),
+                    Start::Ready => state.last_write_version()? != active_version,
+                }
+            {
+                return Err(Error::unavailable("initial signal owner changed"));
+            }
+            Box::pin(buffered::prove_start(
+                shard.as_ref(),
+                state,
+                &history,
+                &batches[0],
+            )).await?;
+            loaded = Ok(begin);
+        }
         if matches!(loaded, Ok(Start::FlushBeforeUse))
-            && !former
             && !direct
             && task.base_execution_info.is_none()
             && successor.history.is_empty()
-            && buffered::can_flush(lease.state().expect("loaded"), &history, &batches)
+            && if former {
+                ns.active_cluster_name() == local
+                    && buffered::can_promote(lease.state().expect("loaded"), &history, &batches)
+            } else {
+                buffered::can_flush(lease.state().expect("loaded"), &history, &batches)
+            }
         {
-            // The old owner writes its buffered inputs at the epoch in which
-            // they arrived. This also durably enqueues their replication.
+            // StartTransaction selected the old epoch for buffered inputs
+            // or the new epoch for the promoted owner's failure and schedule.
             lease = Box::pin(lease.persist(
                 shard.as_ref(),
                 Write::Update(UpdateWorkflowMode::UpdateCurrent),
@@ -333,7 +369,7 @@ impl WorkflowApi {
             ))
             .await?;
             loaded = lease.load(shard.clone(), settings.clone()).await;
-            tracing::info!(run_id = %key.run_id, "flushed former owner signals before fork");
+            tracing::info!(run_id = %key.run_id, former, "persisted task failover before signal fork");
         }
         if redrive && !matches!(loaded, Ok(Start::Ready)) {
             loaded?;
@@ -389,6 +425,13 @@ impl WorkflowApi {
                         {
                             return Box::pin(self.delayed_reset_signal(lease, history, batches))
                                 .await;
+                        }
+                        if !direct
+                            && task.base_execution_info.is_none()
+                            && first.event_type() == EventType::WorkflowTaskFailed
+                            && buffered::is_flush(&batches)
+                        {
+                            return Box::pin(buffered::retain(self, lease, history, batches)).await;
                         }
                         if !direct
                             && task.base_execution_info.is_none()

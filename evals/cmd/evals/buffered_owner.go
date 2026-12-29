@@ -146,18 +146,28 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string) error
 	if err := awaitRestore(ctx, "buffered convergence", check); err != nil {
 		return err
 	}
-	if err := stopRestoreServer(a.peers[0]); err != nil {
+	restart := a
+	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if mode == "receiver" || mode == "sender-rust" {
+		restart = b
+	}
+	if len(restart.peers) != 2 {
+		return fmt.Errorf("missing isolated History for %s", restart.name)
+	}
+	oldPID := restart.peers[0].Process.Pid
+	if err := stopRestoreServer(restart.peers[0]); err != nil {
 		return err
 	}
-	a.peers[0] = nil
+	restart.peers[0] = nil
 	binary := os.Getenv("GO_SERVER")
-	if os.Getenv("RESTORE_RUST_PEERS") == "sender" {
+	if mode == "sender" || restart == b {
 		binary = os.Getenv("RUST_SERVER")
 	}
-	a.peers[0], err = a.launch(ctx, binary, "buffered-cold", "history")
+	restart.peers[0], err = restart.launch(ctx, binary, "buffered-cold", "history")
 	if err != nil {
 		return err
 	}
+	fmt.Printf("buffered restart cell=%s binary=%s old=%d new=%d\n", restart.name, binary, oldPID, restart.peers[0].Process.Pid)
 	return awaitRestore(ctx, "buffered cold restart verified", check)
 }
 

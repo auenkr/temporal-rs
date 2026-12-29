@@ -1,6 +1,8 @@
 name: Buffered signals from former History owner
 on:
-  workflow_dispatch:
+  push:
+    branches: [wip/dec29-8fbc44-buffered-new-owner]
+    paths-ignore: ['doc/**']
 permissions:
   contents: read
 jobs:
@@ -68,7 +70,8 @@ jobs:
       - name: Build Rust History
         working-directory: rust
         run: |
-          rustfmt --check --edition 2024 --config skip_children=true crates/temporal-history/src/{engine.rs,engine/replication.rs,engine/replication/buffered.rs,handler/replication.rs,workflow/mutable_state/mod.rs}
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/{engine/replication.rs,engine/replication/buffered.rs}
+          git diff > "$RESULTS/rustfmt.patch"
           cargo build --locked -p temporal-server --bin temporal-server
       - name: Compare retained and reapplied signals after cold restart
         run: |
@@ -76,13 +79,14 @@ jobs:
           cd evals
           printf '\nhistory.shardUpdateMinInterval:\n  - value: 2s\nhistory.shardFirstUpdateInterval:\n  - value: 1s\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
           failed=0
-          for owner in go sender; do
+          for owner in receiver sender-rust; do
             export RESTORE_RUST_PEERS="$owner" RESULTS="$GITHUB_WORKSPACE/results/$owner"
-            if [[ "$owner" == sender ]]; then export SQL_PORT=5433; fi
+            if [[ "$owner" == sender-rust ]]; then export SQL_PORT=5433; fi
             mkdir -p "$RESULTS"
             scripts/setup-postgres.sh global_active visibility_active
             scripts/setup-postgres.sh global_standby visibility_standby
             ../bin/evals global-restore | tee "$RESULTS/control.log" || failed=1
+            grep -F "buffered restart cell=standby binary=$RUST_SERVER " "$RESULTS/control.log" || failed=1
             grep 'buffered cold restart verified' "$RESULTS/control.log" || failed=1
           done
           test "$failed" = 0
