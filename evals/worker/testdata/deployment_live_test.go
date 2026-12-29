@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	deployment "go.temporal.io/api/deployment/v1"
 	e "go.temporal.io/api/enums/v1"
 	h "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
@@ -40,7 +42,16 @@ func TestDeploymentLive(t *testing.T) {
 		const name, build, key = "live-ramp", "build", "live-ramp.build"
 		parent, version := wd.GenerateDeploymentWorkflowID(name), wd.GenerateVersionWorkflowID(name, build)
 		cli := p.client
-		stop := p.startGo()
+		owner := os.Getenv("DEPLOYMENT_AUTO_OWNER")
+		startOwner, identity := p.startGo, goScheduler
+		switch owner {
+		case "", "go":
+		case "rust":
+			startOwner, identity = p.startRust, rustScheduler
+		default:
+			t.Fatal("unknown first deployment owner")
+		}
+		stop := startOwner()
 		defer func() { stop() }()
 		switchTo := func(start func() func()) { stop(); stop = func() {}; stop = start() }
 		must := func(err error) {
@@ -91,14 +102,23 @@ func TestDeploymentLive(t *testing.T) {
 		const active = e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT
 		if fromPoll {
 			base, versionRev, batchSize, wantSignals = 1, 1, 2, 5
-			// Only the parent is placed on the isolated queue. Matching registers each
-			// queue through the real poll path and the resulting activity creates the version.
-			first[parent] = start(parent, wd.WorkerDeploymentWorkflowType, &d.WorkerDeploymentWorkflowArgs{NamespaceName: p.namespace, NamespaceId: p.namespaceID, DeploymentName: name})
-			initial := state()
-			if len(initial.Versions) != 0 || initial.RoutingConfig.CurrentVersion != "__unversioned__" || initial.RoutingConfig.RevisionNumber != 0 || len(initial.ConflictToken) == 0 {
-				t.Fatal(initial)
+			var initial *d.WorkerDeploymentLocalState
+			if owner == "" {
+				first[parent] = start(parent, wd.WorkerDeploymentWorkflowType, &d.WorkerDeploymentWorkflowArgs{NamespaceName: p.namespace, NamespaceId: p.namespaceID, DeploymentName: name})
+				initial = state()
+				if len(initial.Versions) != 0 || initial.RoutingConfig.CurrentVersion != "__unversioned__" || initial.RoutingConfig.RevisionNumber != 0 || len(initial.ConflictToken) == 0 {
+					t.Fatal(initial)
+				}
+				switchTo(p.startRust)
+			} else {
+				for _, id := range []string{parent, version} {
+					_, err := cli.DescribeWorkflowExecution(ctx, id, "")
+					var missing *serviceerror.NotFound
+					if !errors.As(err, &missing) {
+						t.Fatalf("expected %s absent before first poll, got %v", id, err)
+					}
+				}
 			}
-			switchTo(p.startRust)
 			for _, q := range families {
 				w := worker.New(cli, q, worker.Options{Identity: "poll-" + q, LocalActivityWorkerOnly: true, DeploymentOptions: worker.DeploymentOptions{UseVersioning: true, Version: worker.WorkerDeploymentVersion{DeploymentName: name, BuildID: build}, DefaultVersioningBehavior: workflow.VersioningBehaviorPinned}})
 				w.RegisterWorkflow(deploymentTask)
@@ -110,9 +130,29 @@ func TestDeploymentLive(t *testing.T) {
 					stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[name]
 					return stored.GetVersions()[build].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE && stored.GetRoutingConfig().GetRevisionNumber() == 0 && state().Versions[key].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE
 				})
+				if owner != "" && q == families[0] {
+					info, err := cli.DescribeWorkflowExecution(ctx, parent, "")
+					must(err)
+					first[parent] = info.WorkflowExecutionInfo.FirstRunId
+					child, err := cli.DescribeWorkflowExecution(ctx, version, "")
+					must(err)
+					first[version] = child.WorkflowExecutionInfo.FirstRunId
+					await("first registration continuation", func() bool {
+						return current(parent) != first[parent] && current(version) != first[version]
+					})
+					initial = state()
+					want := fmt.Sprintf("%s%d-%d-%d", wd.AutoCreateRequestIDPrefix, farm.Fingerprint64([]byte(build)), farm.Fingerprint64([]byte(q)), e.TASK_QUEUE_TYPE_WORKFLOW)
+					if first[parent] == "" || initial.CreateRequestId != want || initial.SyncBatchSize != 25 || len(initial.Versions) != 1 || len(initial.ConflictToken) == 0 || initial.RoutingConfig.RevisionNumber != 0 {
+						t.Fatalf("invalid automatic parent %v", initial)
+					}
+					t.Logf("automatic parent created by %s with request %s", identity, want)
+				}
 			}
 			info, err := cli.DescribeWorkflowExecution(ctx, version, "")
 			must(err)
+			if owner != "" && first[version] != info.WorkflowExecutionInfo.FirstRunId {
+				t.Fatal("second registration replaced the version chain")
+			}
 			first[version] = info.WorkflowExecutionInfo.FirstRunId
 			if first[version] == "" {
 				t.Fatal("no first version run")
@@ -131,8 +171,18 @@ func TestDeploymentLive(t *testing.T) {
 				}
 			}
 			before := state()
+			if owner != "" {
+				details, err := cli.DescribeWorkflowExecution(ctx, parent, "")
+				must(err)
+				if first[parent] != details.WorkflowExecutionInfo.FirstRunId || initial.CreateRequestId != before.CreateRequestId {
+					t.Fatal("second registration replaced the parent")
+				}
+			}
 			if before.RoutingConfig.CurrentVersion != "__unversioned__" || !bytes.Equal(initial.ConflictToken, before.ConflictToken) {
 				t.Fatal(before)
+			}
+			if owner == "go" {
+				switchTo(p.startRust)
 			}
 			var promoted d.SetCurrentVersionResponse
 			update(parent, wd.SetCurrentVersion, &d.SetCurrentVersionArgs{Identity: "operator", Version: key, ConflictToken: before.ConflictToken}, &promoted)
@@ -260,12 +310,34 @@ func TestDeploymentLive(t *testing.T) {
 				}
 				events := cli.GetWorkflowHistory(ctx, id, run, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 				history := &h.History{}
+				firstRun := run == first[id]
 				owners := map[int64]int64{}
 				run = ""
 				for events.HasNext() {
 					event, err := events.Next()
 					must(err)
 					history.Events = append(history.Events, event)
+					if owner != "" && firstRun {
+						if a := event.GetWorkflowExecutionStartedEventAttributes(); a != nil {
+							if a.TaskQueue.GetName() != p.queue {
+								t.Fatalf("unexpected start queue %v", a)
+							}
+							if id == parent {
+								var input d.WorkerDeploymentWorkflowArgs
+								must(sdk.PreferProtoDataConverter.FromPayloads(a.Input, &input))
+								want := fmt.Sprintf("%s%d-%d-%d", wd.AutoCreateRequestIDPrefix, farm.Fingerprint64([]byte(build)), farm.Fingerprint64([]byte(families[0])), e.TASK_QUEUE_TYPE_WORKFLOW)
+								if a.Identity != "matching service" || a.WorkflowType.GetName() != wd.WorkerDeploymentWorkflowType || input.NamespaceName != p.namespace || input.NamespaceId != p.namespaceID || input.DeploymentName != name || input.GetState().GetCreateRequestId() != want || input.State.RoutingConfig != nil || len(input.State.Versions) != 0 {
+									t.Fatalf("unexpected automatic start %v %v", a, &input)
+								}
+							}
+						}
+						if a := event.GetWorkflowTaskCompletedEventAttributes(); a != nil && a.Identity != identity {
+							t.Fatalf("unexpected first workflow worker %s on %s", a.Identity, id)
+						}
+						if a := event.GetActivityTaskStartedEventAttributes(); a != nil && (a.Identity != identity || a.Attempt != 1) {
+							t.Fatalf("unexpected registration activity %v", a)
+						}
+					}
 					if event.GetWorkflowTaskFailedEventAttributes() != nil || event.GetActivityTaskFailedEventAttributes() != nil || event.GetSignalExternalWorkflowExecutionFailedEventAttributes() != nil {
 						t.Fatal(event)
 					}
@@ -273,6 +345,9 @@ func TestDeploymentLive(t *testing.T) {
 						request := a.AcceptedRequest
 						var args d.RegisterWorkerInWorkerDeploymentArgs
 						must(sdk.PreferProtoDataConverter.FromPayloads(request.Input.Args, &args))
+						if owner != "" && (firstRun != (args.TaskQueueName == families[0]) || request.Meta.Identity != "matching service") {
+							t.Fatalf("unexpected registration origin %v", a)
+						}
 						want := fmt.Sprintf("%s%d-%d-%d", wd.AutoCreateRequestIDPrefix, farm.Fingerprint64([]byte(build)), farm.Fingerprint64([]byte(args.TaskQueueName)), e.TASK_QUEUE_TYPE_WORKFLOW)
 						if id != parent || request.Meta.UpdateId != want || args.Version.GetDeploymentName() != name || args.Version.GetBuildId() != build || args.TaskQueueType != e.TASK_QUEUE_TYPE_WORKFLOW {
 							t.Fatal(a)

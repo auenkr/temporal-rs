@@ -45,6 +45,7 @@ func ParentForEval(name, id string, history historyservice.HistoryServiceClient)
 	ns := namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: name, Id: id}, nil, "active")
 	return &Activities{namespace: ns, activityDeps: activityDeps{WorkerDeploymentClient: &ClientImpl{
 		historyClient: history, logger: log.NewNoopLogger(), metricsHandler: metrics.NoopMetricsHandler,
+		maxIDLengthLimit: func() int { return 1000 },
 	}}}
 }
 

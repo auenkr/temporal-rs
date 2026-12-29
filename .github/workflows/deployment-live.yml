@@ -1,10 +1,12 @@
 name: Disposable deployment Matching handoff
 on:
+  push:
+    branches: [wip/dec29-deployment-auto]
   workflow_dispatch:
     inputs:
       matching:
         type: choice
-        options: [go, rust, poll-pair]
+        options: [go, rust, poll-pair, auto]
         default: go
 permissions:
   contents: read
@@ -35,7 +37,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      DEPLOYMENT_MATCHING: ${{ inputs.matching }}
+      DEPLOYMENT_MATCHING: ${{ inputs.matching || 'auto' }}
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
@@ -67,7 +69,9 @@ jobs:
         run: |
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
-          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          if [[ "$DEPLOYMENT_MATCHING" != auto ]]; then
+            ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          fi
       - name: Compare isolated ramps, signals and closed histories
         working-directory: evals
         shell: bash
@@ -76,7 +80,7 @@ jobs:
         run: |
           mkdir "$RESULTS"
           test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/{takeover,deployment_live}_test.go
+          gofmt -w worker/testdata/{takeover_test,deployment_live_test,drainage}.go
           git diff -- worker/testdata > "$RESULTS/format.patch"
           printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
             "$GITHUB_WORKSPACE/go/service/worker/scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
@@ -93,6 +97,26 @@ jobs:
             go test -mod=mod -overlay "$RUNNER_TEMP/live.json" -v -count=1 -timeout 10m -run '^TestDeploymentLive$' ./cmd/evals | tee "$RESULTS/test.log"
             grep -F 'verified external signal headers' "$RESULTS/test.log"
           }
+          if [[ "$DEPLOYMENT_MATCHING" == auto ]]; then
+            root=$RESULTS
+            export DEPLOYMENT_FROM_POLL=1
+            for peer in go rust; do
+              for owner in go rust; do
+                case_id="${peer}_${owner}"
+                export DBNAME="temporal_auto_$case_id" VISIBILITY_DBNAME="temporal_auto_${case_id}_visibility"
+                export DEPLOYMENT_MATCHING=$peer DEPLOYMENT_AUTO_OWNER=$owner RESULTS="$root/$case_id"
+                mkdir "$RESULTS"
+                scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+                run_lifecycle
+                grep -F "automatic parent created by $owner-scheduler with request" "$RESULTS/test.log"
+                sed -nE 's/^ +deployment_live_test\.go:[0-9]+: ((automatic parent created|registered two inactive|delivered by promoted|settled two families|dual replay|verified external signal headers).*)$/\1/p' "$RESULTS/test.log" |
+                  sed "s/^automatic parent created by $owner-scheduler /automatic parent created /" | LC_ALL=C sort > "$root/$case_id.txt"
+                test "$(wc -l < "$root/$case_id.txt")" = 12
+                diff -u "$root/go_go.txt" "$root/$case_id.txt"
+              done
+            done
+            exit 0
+          fi
           if [[ "$DEPLOYMENT_MATCHING" != poll-pair ]]; then
             run_lifecycle
             exit 0
