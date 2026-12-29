@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	enums "go.temporal.io/server/api/enums/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
 	rep "go.temporal.io/server/api/replication/v1"
 	"google.golang.org/grpc/metadata"
@@ -32,7 +33,15 @@ func liveMapped() bool {
 	return unequalCleanup() && os.Getenv("LIVE_MAPPED") == "true"
 }
 
+func mappedActivity() bool {
+	return liveMapped() && os.Getenv("MAPPED_ACTIVITY") == "true"
+}
+
 func (g *cleanupGate) route(task *rep.ReplicationTask, source, target string) {
+	if mappedActivity() {
+		g.activityRoute(task, source, target)
+		return
+	}
 	a := task.GetHistoryTaskAttributes()
 	if !strings.HasPrefix(a.GetWorkflowId(), "cleanup-") {
 		return
@@ -69,6 +78,9 @@ func faninReady(ctx context.Context, db *workerCluster, id int64) error {
 }
 
 func (g *cleanupGate) observe(task *rep.ReplicationTask) {
+	if mappedActivity() {
+		return // Only heartbeat-bearing SyncActivity tasks arm this gate.
+	}
 	id := task.GetHistoryTaskAttributes().GetWorkflowId()
 	switch {
 	case strings.HasPrefix(id, "cleanup-prefix-"):
@@ -187,11 +199,19 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 			req.WorkflowId = "cleanup-" + label + "-" + uuid.NewString()
 		}
 		req.WorkflowExecutionTimeout = durationpb.New(10 * time.Minute)
-		res, err := a.workflow.StartWorkflowExecution(ctx, req)
-		if err != nil {
-			return err
+		if mappedActivity() {
+			probe, err := startFailoverActivity(ctx, a, ns, req)
+			if err != nil {
+				return err
+			}
+			runs = append(runs, probe.execution)
+		} else {
+			res, err := a.workflow.StartWorkflowExecution(ctx, req)
+			if err != nil {
+				return err
+			}
+			runs = append(runs, &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: res.RunId})
 		}
-		runs = append(runs, &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: res.RunId})
 		if label == "prefix" {
 			if err := awaitRestore(ctx, "prefix acknowledged by both readers", func(ctx context.Context) error {
 				id := g.prefix.Load()
@@ -207,15 +227,24 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 	}
 	check := func(ctx context.Context) error {
 		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+		events := 2
+		if mappedActivity() {
+			events = 5
+		}
 		for _, run := range runs {
 			h, err := fullLocalHistory(local, a.workflow, ns, run)
-			if err != nil || len(h.GetEvents()) != 2 {
+			if err != nil || len(h.GetEvents()) != events {
 				return fmt.Errorf("source history %s: %v", run.RunId, err)
 			}
 			for _, peer := range []*restoreCluster{b, c} {
 				got, err := fullLocalHistory(local, peer.workflow, ns, run)
 				if err != nil || !proto.Equal(got, h) {
 					return fmt.Errorf("history %s on %s: %v", run.RunId, peer.name, err)
+				}
+			}
+			if mappedActivity() {
+				if err := checkMappedHeartbeat(ctx, d.NamespaceInfo.Id, run, a, b, c); err != nil {
+					return err
 				}
 			}
 		}
@@ -244,6 +273,9 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 		var task pb.ReplicationTaskInfo
 		if err != nil || proto.Unmarshal(data, &task) != nil || task.RunId != runs[1].RunId || task.WorkflowId != runs[1].WorkflowId {
 			return fmt.Errorf("missing or unrelated target row %d", id)
+		}
+		if mappedActivity() && (task.TaskType != enums.TASK_TYPE_REPLICATION_SYNC_ACTIVITY || task.ScheduledEventId != 5) {
+			return fmt.Errorf("target %d is not the scheduled activity sync", id)
 		}
 		expected = s.task
 		return nil

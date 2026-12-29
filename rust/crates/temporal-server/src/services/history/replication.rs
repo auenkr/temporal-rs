@@ -126,12 +126,12 @@ impl Receiver {
             let ack = progress.advance(&batch)?;
             for task in batch.replication_tasks {
                 if source_count != self.shards {
-                    let Some(HistoryTaskAttributes(history)) = &task.attributes else {
-                        return Err(Error::NotPorted("unequal-shard non-HistoryV2 replication"));
+                    let (namespace, workflow) = match &task.attributes {
+                        Some(HistoryTaskAttributes(h)) => (&h.namespace_id, &h.workflow_id),
+                        Some(SyncActivityTaskAttributes(a)) => (&a.namespace_id, &a.workflow_id),
+                        _ => return Err(Error::NotPorted("unsupported mapped task")),
                     };
-                    if workflow_shard(&history.namespace_id, &history.workflow_id, source_count)
-                        != server.shard_id
-                    {
+                    if workflow_shard(namespace, workflow, source_count) != server.shard_id {
                         return Err(Error::invalid_argument("wrong replication source shard"));
                     }
                 }
