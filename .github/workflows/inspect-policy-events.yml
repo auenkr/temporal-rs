@@ -1,0 +1,27 @@
+name: Inspect retained parent event counts
+on:
+  push:
+    branches: [wip/dec29-sdk-policy-threshold]
+permissions:
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/auenkr/temporal-rs/actions/artifacts/18149605705/zip > artifact.zip
+          echo '565ddba18fc5fb9343591afd83f15c063012035ba44e9ed02a1cdb9feffecc5c  artifact.zip' | sha256sum -c
+          python3 - <<'PY'
+          import json, zipfile, collections
+          z = zipfile.ZipFile('artifact.zip')
+          chains = []
+          for arm in ('gggg','grgg'):
+              rid = json.loads(z.read(arm+'/children.json'))['policy-parent']
+              events = json.loads(z.read(arm+'/'+rid+'.json'))['events']
+              types = [e['eventType'].removeprefix('EVENT_TYPE_') for e in events]
+              print(arm, collections.Counter(types))
+              chains.append([t for t in types if not t.startswith('WORKFLOW_TASK_')])
+          assert chains[0] == chains[1]
+          PY

@@ -1,7 +1,5 @@
 name: SDK above-threshold parent close across History handoff
 on:
-  push:
-    branches: [wip/dec29-sdk-policy-threshold]
   workflow_dispatch:
 permissions:
   contents: read
