@@ -1,5 +1,7 @@
 # Restore routing to a named peer
 
+The [combined routing and metrics comparison](https://github.com/auenkr/temporal-rs/actions/runs/52588794049/job/162724558318) passed on `f2e690922`, which added only a disposable trigger to `a05fbb623`. The runner compared 15 completion traces, 15 refresh traces and 15 counter traces with pinned Go, including retrying a peer dial, peer removal and changing the active cluster. The server composition check, routing guards and Go resume also passed. [Artifact 18174481806](https://github.com/auenkr/temporal-rs/actions/runs/52588794049/artifacts/18174481806) retains the outputs. These are recording-client checks. Live inter-cluster transport requires separate evidence.
+
 Base f0ebb5ec3 includes scoped discovery. Preserve the separate metrics capture and argument if integrating 7aacd77ea. No shared Worker startup edits are required.
 
 ## Scope
