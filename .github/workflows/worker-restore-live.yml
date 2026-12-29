@@ -1,6 +1,13 @@
 name: Scoped restore heartbeat recovery
 on:
+  push:
+    branches: [wip/dec29-restore-takeover]
   workflow_dispatch:
+    inputs:
+      path:
+        type: choice
+        options: [rust-rust, both, go-rust, rust-go]
+        default: rust-rust
 permissions:
   contents: read
 jobs:
@@ -30,6 +37,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
+      RESTORE_CASE: ${{ inputs.path || 'both' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -67,16 +75,42 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
+          if [[ "$RESTORE_CASE" != rust-rust ]]; then
+            cp ../evals/worker/testdata/restore_owner.go service/worker/
+            cp ../evals/worker/testdata/restore_barrier.go service/worker/restorenamespace/
+            sed -i '/sdkClient := wm.sdkClientFactory.GetSystemClient()/i if wm.startRestoreEval(defaultWorkerOptions) { return }' service/worker/worker.go
+            grep -F 'wm.startRestoreEval' service/worker/worker.go
+            gofmt -d service/worker/{restore_owner.go,restorenamespace/restore_barrier.go}
+          fi
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
-          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
       - working-directory: evals
         run: |
-          set -o pipefail
-          ../bin/lifecycle.test -test.v -test.timeout=8m -test.run '^TestRestoreLive$' | tee "$RESULTS/lifecycle.log"
-          grep -F -- '--- PASS: TestRestoreLive' "$RESULTS/lifecycle.log"
+          set -euo pipefail
+          case "$RESTORE_CASE" in
+            both) paths=(go-rust rust-go) ;;
+            rust-rust|go-rust|rust-go) paths=("$RESTORE_CASE") ;;
+            *) exit 2 ;;
+          esac
+          root="$RESULTS"
+          failed=0
+          for path in "${paths[@]}"; do
+            export RESTORE_PATH="$path" RESULTS="$root/$path"
+            mkdir "$RESULTS"
+            scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            if ! ../bin/lifecycle.test -test.v -test.timeout=8m -test.run '^TestRestoreLive$' 2>&1 | tee "$RESULTS/lifecycle.log" ||
+               ! grep -F -- '--- PASS: TestRestoreLive' "$RESULTS/lifecycle.log"; then
+              failed=1
+            fi
+            if [[ "$path" != "${paths[-1]}" ]]; then
+              for db in temporal_restore_live temporal_restore_live_visibility; do
+                PGPASSWORD=temporal dropdb --force -h 127.0.0.1 -p 5432 -U temporal "$db"
+              done
+            fi
+          done
+          exit "$failed"
       - if: failure()
-        run: tail -n 30 "$RESULTS"/*worker-rust.log || true
+        run: tail -n 20 "$RESULTS"/*/*worker-*.log || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

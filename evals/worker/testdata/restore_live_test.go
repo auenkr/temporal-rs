@@ -48,8 +48,19 @@ func TestRestoreLive(t *testing.T) {
 	defer c.Kill()
 	peers := c.PIDs()
 	must(c.StopService("worker"))
-	impl["worker"] = cluster.Rust
-	start := func() int {
+	first, second := cluster.Rust, cluster.Rust
+	switch os.Getenv("RESTORE_PATH") {
+	case "go-rust":
+		first = cluster.Go
+	case "rust-go":
+		second = cluster.Go
+	case "", "rust-rust":
+	default:
+		t.Fatal("unsupported restore path")
+	}
+	t.Logf("restore takeover %s -> %s", first, second)
+	start := func(owner string) int {
+		impl["worker"] = owner
 		must(c.StartService(ctx, "worker"))
 		pids := c.PIDs()
 		for service, side := range impl {
@@ -61,7 +72,12 @@ func TestRestoreLive(t *testing.T) {
 		}
 		return pids["worker"]
 	}
-	identity := func(pid int) string { return fmt.Sprintf("temporal-system@rust-global-%d@%s", pid, control) }
+	identity := func(owner string, pid int) string {
+		if owner == cluster.Go {
+			return fmt.Sprintf("restore-go-%d@%s", pid, control)
+		}
+		return fmt.Sprintf("temporal-system@rust-global-%d@%s", pid, control)
+	}
 	dial := func(name string) client.Client {
 		cl, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: name})
 		must(err)
@@ -122,7 +138,7 @@ func TestRestoreLive(t *testing.T) {
 	db, err := pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:5432/temporal_restore_live?sslmode=disable")
 	must(err)
 	defer db.Close(ctx)
-	a := start()
+	a := start(first)
 	run, err := scoped.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "scoped-restore", TaskQueue: "default-worker-tq"}, restore.WorkflowName, job)
 	must(err)
 	const where = " FROM activity_info_maps WHERE run_id=uuid_send($1::text::uuid)"
@@ -151,7 +167,7 @@ func TestRestoreLive(t *testing.T) {
 	var info persistence.ActivityInfo
 	must(proto.Unmarshal(raw, &info))
 	require.Equal(t, int32(1), info.Attempt)
-	require.Equal(t, identity(a), info.StartedIdentity)
+	require.Equal(t, identity(first, a), info.StartedIdentity)
 	require.False(t, checkpoint.ListingDone)
 	require.False(t, checkpoint.RefreshStartTime.IsZero())
 	require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 1, RefreshStartTime: checkpoint.RefreshStartTime}, checkpoint.RefreshStats)
@@ -161,7 +177,7 @@ func TestRestoreLive(t *testing.T) {
 	t.Logf("A=%d schedule=%d SQL checkpoint processed=1 token bytes=%d", a, schedule, len(token))
 	must(c.CrashService("worker"))
 	write("resume", nil)
-	b := start()
+	b := start(second)
 	require.NotEqual(t, a, b)
 	var result restore.RefreshStats
 	must(run.Get(ctx, &result))
@@ -185,14 +201,19 @@ func TestRestoreLive(t *testing.T) {
 	events := scoped.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	var names []string
 	starts, completed := 0, 0
+	var owners []string
 	for events.HasNext() {
 		e, err := events.Next()
 		must(err)
+		if attrs := e.GetWorkflowTaskCompletedEventAttributes(); attrs != nil {
+			owners = append(owners, attrs.Identity)
+		}
+		require.Nil(t, e.GetWorkflowTaskFailedEventAttributes())
 		if attrs := e.GetActivityTaskScheduledEventAttributes(); attrs != nil {
 			names = append(names, attrs.ActivityType.Name)
 		}
 		if attrs := e.GetActivityTaskStartedEventAttributes(); attrs != nil {
-			require.Equal(t, identity(b), attrs.Identity)
+			require.Equal(t, identity(second, b), attrs.Identity)
 			if starts == 0 {
 				require.Equal(t, schedule, attrs.ScheduledEventId)
 				require.Equal(t, int32(2), attrs.Attempt)
@@ -209,6 +230,7 @@ func TestRestoreLive(t *testing.T) {
 	require.Equal(t, []string{restore.RefreshExecutionsActivityName, restore.CompleteRestoreActivityName}, names)
 	require.Equal(t, 2, starts)
 	require.Equal(t, 2, completed)
+	require.Equal(t, []string{identity(first, a), identity(second, b), identity(second, b)}, owners)
 	desc, err := scoped.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
 	must(err)
 	var memo restore.RefreshStats
