@@ -1,0 +1,60 @@
+name: Rust workflow callback sender against pinned Go
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  callbacks:
+    strategy:
+      fail-fast: false
+      matrix:
+        frontend: [go, rust]
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: nexus_tls_successor
+      native_https: true
+      continuous_tls: true
+      automatic_callback: true
+      rust_callback_sender: true
+      rust_inbound_frontend: ${{ matrix.frontend == 'rust' }}
+  compare:
+    needs: callbacks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify pinned sender archives and compare outage and recovery markers
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          for frontend in go rust; do
+            baseline=18177235603
+            digest=582dd5972bc7e97ee37759e29f46d574ceb4f3039903ac10cac596bc48db00aa
+            if [[ $frontend == rust ]]; then
+              baseline=18177270829
+              digest=cda8af10cf46af274f69c671b9f6138abdea505e8e9ed2bea91d85754407191a
+            fi
+            gh api "$api/artifacts/$baseline" | jq -e --arg f "$frontend" '
+              .workflow_run.id == 52594082553 and .workflow_run.head_sha == "2deab1ab8cb89c783af2e99e13117ddc4c9fcdcb" and
+              .name == ("nexus-https-" + $f) and .expired == false'
+            gh api "$api/artifacts/$baseline/zip" > go.zip
+            echo "$digest  go.zip" | sha256sum --check
+            id=$(gh api "$api/runs/$GITHUB_RUN_ID/artifacts" --jq "[.artifacts[] | select(.name == \"nexus-https-$frontend\" and .expired == false)] | if length == 1 then .[0].id else error(\"expected one artifact\") end")
+            gh api "$api/artifacts/$id/zip" > rust.zip
+            for sender in go rust; do
+              for side in go rust; do
+                unzip -p "$sender.zip" "$side.json" | jq -e --arg f "$frontend" --arg h "$side" '
+                  .status == "passed" and [.scenarios[].name] == ["nexus_tls_successor"] and
+                  .services.frontend.impl == $f and .services.history.impl == $h'
+                unzip -p "$sender.zip" "$side.trace" | grep '^Native sender ' > "$sender.$side"
+              done
+              test "$(wc -l < "$sender.go")" = 2
+              test "$(wc -l < "$sender.rust")" = 6
+            done
+            diff -u go.go rust.go
+            diff -u go.rust rust.rust
+            echo "$frontend Frontend matched pinned Go sender for all four History pairs"
+          done
