@@ -14,7 +14,9 @@ pub(super) fn inert(ts: &TimeSkippingInfo) -> bool {
         && ts.accumulated_skipped_duration.is_none()
         && ts.session_skip_count == 0
         && ts.fast_forward_info.is_none()
-        && ts.fast_forward_info_last_update_versioned_transition.is_none()
+        && ts
+            .fast_forward_info_last_update_versioned_transition
+            .is_none()
 }
 
 fn inert_config(config: &TimeSkippingConfig) -> bool {
@@ -42,7 +44,10 @@ impl MutableState {
             return Ok(());
         }
         let stamp = self.transition_history_enabled.then(|| self.skip_stamp());
-        let ts = self.execution_info.time_skipping_info.get_or_insert_default();
+        let ts = self
+            .execution_info
+            .time_skipping_info
+            .get_or_insert_default();
         ts.config = config.cloned();
         ts.last_update_versioned_transition = stamp;
         Ok(())
