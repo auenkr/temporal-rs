@@ -145,8 +145,9 @@ impl Manager {
                     || is_ramping && info.ramping.as_ref() == Some(v);
                 queue = QueueVersion::deployment(&v.deployment_name, &v.build_id);
             }
+            // Only the queues whose backlog is read stay alive, as `backlog_priority` marks them.
             targets.push(Target {
-                queue: self.physical(queue).await?,
+                queue: self.physical_unmarked(queue).await?,
                 check_default,
             });
         }

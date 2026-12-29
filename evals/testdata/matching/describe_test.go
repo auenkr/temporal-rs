@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,7 +18,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/prometheus/common/expfmt"
 	commonpb "go.temporal.io/api/common/v1"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
 	queuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
@@ -25,12 +28,14 @@ import (
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	internalpb "go.temporal.io/server/api/taskqueue/v1"
+	tokenpb "go.temporal.io/server/api/token/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestMatchingDescribeParity(t *testing.T) {
@@ -372,6 +377,7 @@ func TestMatchingDescribeParity(t *testing.T) {
 		compare("loaded-build-partition", legacyBuild)
 		inspectVersionQueues(t, ctx, client, owner, namespace, id, compare)
 		inspectIdlePartitions(t, ctx, client, owner, id, compare)
+		inspectDefaultQueueActivity(t, ctx, client, owner, id, compare)
 		inspectTransfer(t, ctx, servers, admin.NewAdminServiceClient(conn), direct, namespace, id, compare)
 		check(direct.Close())
 	}
@@ -564,6 +570,204 @@ func inspectIdlePartitions(t *testing.T, ctx context.Context, client matching.Ma
 		t.Errorf("%s: ForceLoadTaskQueuePartition keeps the partition loaded", owner)
 	}
 	compare("idle-unloaded", status.Convert(unloaded).Proto())
+}
+
+// inspectDefaultQueueActivity checks which requests keep the default queue of a partition alive,
+// and with it the partition, and how worker command partitions handle versions. Partitions from 5
+// are above the read count, so that a root does not load them. describe.yaml sets the idle time.
+func inspectDefaultQueueActivity(t *testing.T, ctx context.Context, client matching.MatchingServiceClient, owner, id string, compare func(string, proto.Message)) {
+	t.Helper()
+	// The number of calls depends on timing.
+	t.Setenv("MATCHING_TRACE_DIR", "")
+	const (
+		workflow = enumspb.TASK_QUEUE_TYPE_WORKFLOW
+		nexus    = enumspb.TASK_QUEUE_TYPE_NEXUS
+		commands = enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS
+	)
+	// A worker command partition has the same key as the Nexus root of its family, so whichever
+	// loads first serves both. The commands need a family without Nexus tasks.
+	family, commandFamily := "live-"+owner, "live-commands-"+owner
+	now := timestamppb.Now()
+	for _, name := range []string{family, commandFamily} {
+		_, err := client.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
+			NamespaceId: id, TaskQueue: name, DeploymentName: "fleet", TaskQueueTypes: []enumspb.TaskQueueType{workflow, nexus},
+			UpdateRoutingConfig: &deploymentpb.RoutingConfig{
+				RevisionNumber: 1, CurrentVersionChangedTime: now,
+				CurrentDeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "fleet", BuildId: "current"},
+			},
+			UpsertVersionsData: map[string]*deploymentspb.WorkerDeploymentVersionData{
+				"current": {RevisionNumber: 1, Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, UpdateTime: now},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	numbered := func(kind enumspb.TaskQueueType, number int32) *internalpb.TaskQueuePartition {
+		return &internalpb.TaskQueuePartition{
+			TaskQueue: family, TaskQueueType: kind,
+			PartitionId: &internalpb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: number},
+		}
+	}
+	commandPartition := &internalpb.TaskQueuePartition{
+		TaskQueue: commandFamily, TaskQueueType: nexus,
+		PartitionId: &internalpb.TaskQueuePartition_WorkerCommands{WorkerCommands: &internalpb.WorkerCommandsPartitionId{}},
+	}
+	describe := func(partition *internalpb.TaskQueuePartition, onlyIfLoaded bool, versions *queuepb.TaskQueueVersionSelection) (proto.Message, error) {
+		return client.DescribeTaskQueuePartition(ctx, &matching.DescribeTaskQueuePartitionRequest{
+			NamespaceId: id, TaskQueuePartition: partition, Versions: versions, OnlyIfLoaded: onlyIfLoaded,
+		})
+	}
+	grant := func(partition *internalpb.TaskQueuePartition, build string) (proto.Message, error) {
+		item := &matching.GrantEagerDispatchRequest_Item{Count: 1}
+		if build != "" {
+			item.Version = &deploymentspb.WorkerDeploymentVersion{DeploymentName: "fleet", BuildId: build}
+		}
+		return client.GrantEagerDispatch(ctx, &matching.GrantEagerDispatchRequest{
+			NamespaceId: id, TaskQueuePartition: partition, Items: []*matching.GrantEagerDispatchRequest_Item{item},
+		})
+	}
+	dispatch := func(queue *queuepb.TaskQueue, timeout time.Duration) (proto.Message, error) {
+		call, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return client.DispatchNexusTask(call, &matching.DispatchNexusTaskRequest{
+			NamespaceId: id, TaskQueue: queue, Request: &nexuspb.Request{
+				Header: map[string]string{"test": "commands"},
+				Variant: &nexuspb.Request_StartOperation{StartOperation: &nexuspb.StartOperationRequest{
+					Service: "service", Operation: "operation", RequestId: "request",
+				}},
+			},
+		})
+	}
+	outcome := func(label string, message proto.Message, err error) {
+		t.Helper()
+		if err != nil {
+			message = status.Convert(err).Proto()
+		}
+		compare(label, message)
+	}
+
+	// Worker command partitions only have the default queue, and only for Nexus tasks.
+	for label, versions := range map[string]*queuepb.TaskQueueVersionSelection{
+		"build": {BuildIds: []string{"build"}}, "deployment": {BuildIds: []string{"fleet:current"}},
+		"default": {AllActive: true, Unversioned: true},
+	} {
+		response, err := describe(commandPartition, false, versions)
+		outcome("commands-describe-"+label, response, err)
+	}
+	response, err := grant(commandPartition, "current")
+	outcome("commands-grant", response, err)
+	plain := &queuepb.TaskQueue{Name: "commands-" + owner, Kind: commands}
+	started := time.Now()
+	response, err = dispatch(plain, 900*time.Millisecond)
+	if elapsed := time.Since(started); elapsed < 500*time.Millisecond {
+		t.Errorf("%s: worker command without a poller only waited %v", owner, elapsed)
+	}
+	outcome("commands-timeout", response, err)
+	inspectCommand(t, ctx, client, id, plain, func() (proto.Message, error) { return dispatch(plain, 10*time.Second) }, outcome)
+
+	probes := []*struct {
+		label     string
+		partition *internalpb.TaskQueuePartition
+		unloads   bool
+		request   func(*internalpb.TaskQueuePartition) (proto.Message, error)
+		response  proto.Message
+		err       error
+	}{
+		{label: "grant-other", partition: numbered(workflow, 5), unloads: true, request: func(p *internalpb.TaskQueuePartition) (proto.Message, error) { return grant(p, "other") }},
+		{label: "grant-current", partition: numbered(workflow, 6), request: func(p *internalpb.TaskQueuePartition) (proto.Message, error) { return grant(p, "current") }},
+		{label: "grant-unversioned", partition: numbered(workflow, 7), request: func(p *internalpb.TaskQueuePartition) (proto.Message, error) { return grant(p, "") }},
+		{label: "nexus-current", partition: numbered(nexus, 5), request: func(*internalpb.TaskQueuePartition) (proto.Message, error) {
+			return dispatch(&queuepb.TaskQueue{Name: "/_sys/" + family + "/5", Kind: enumspb.TASK_QUEUE_KIND_NORMAL}, 2*time.Second)
+		}},
+		{label: "commands-current", partition: commandPartition, unloads: true, request: func(*internalpb.TaskQueuePartition) (proto.Message, error) {
+			return dispatch(&queuepb.TaskQueue{Name: commandFamily, Kind: commands}, 2*time.Second)
+		}},
+	}
+	var group sync.WaitGroup
+	for _, probe := range probes {
+		group.Go(func() {
+			// Idle partitions unload after 8 seconds. A request while that happens may load it again.
+			limit := 20 * time.Second
+			if probe.unloads {
+				limit = 40 * time.Second
+			}
+			if _, err := describe(probe.partition, false, &queuepb.TaskQueueVersionSelection{Unversioned: true}); err != nil {
+				t.Errorf("%s %s: %v", owner, probe.label, err)
+				return
+			}
+			started := time.Now()
+			for time.Since(started) < limit {
+				_, err := describe(probe.partition, true, &queuepb.TaskQueueVersionSelection{Unversioned: true})
+				if status.Code(err) == codes.FailedPrecondition {
+					t.Logf("%s %s: unloaded after %v", owner, probe.label, time.Since(started))
+					if !probe.unloads {
+						t.Errorf("%s: %s does not keep the partition loaded", owner, probe.label)
+					}
+					return
+				}
+				response, err := probe.request(probe.partition)
+				if code := status.Code(err); code == codes.Unavailable || code == codes.Canceled {
+					t.Logf("%s %s while unloading: %v", owner, probe.label, err)
+				} else {
+					probe.response, probe.err = response, err
+				}
+				time.Sleep(1300 * time.Millisecond) // Not a divisor of the idle time.
+			}
+			t.Logf("%s %s: loaded for %v", owner, probe.label, limit)
+			if probe.unloads {
+				t.Errorf("%s: %s keeps the partition loaded", owner, probe.label)
+			}
+		})
+	}
+	group.Wait()
+	for _, probe := range probes {
+		outcome("live-"+probe.label, probe.response, probe.err)
+	}
+}
+
+// inspectCommand sends a worker command to a versioned worker, whose version is not used.
+func inspectCommand(t *testing.T, ctx context.Context, client matching.MatchingServiceClient, id string, queue *queuepb.TaskQueue, dispatch func() (proto.Message, error), outcome func(string, proto.Message, error)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	type result struct {
+		response proto.Message
+		err      error
+	}
+	answer := make(chan result, 1)
+	go func() {
+		response, err := dispatch()
+		answer <- result{response, err}
+	}()
+	poll, err := client.PollNexusTaskQueue(ctx, &matching.PollNexusTaskQueueRequest{
+		NamespaceId: id, PollerId: uuid.NewString(), Request: &wf.PollNexusTaskQueueRequest{
+			Identity: "commands", TaskQueue: queue, DeploymentOptions: &deploymentpb.WorkerDeploymentOptions{
+				DeploymentName: "fleet", BuildId: "worker", WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var token tokenpb.NexusTask
+	if err := proto.Unmarshal(poll.GetResponse().GetTaskToken(), &token); err != nil {
+		t.Fatal(err)
+	}
+	if token.TaskQueue != queue.Name || token.TaskQueueKind != queue.Kind || token.TaskId == "" {
+		t.Errorf("worker command token: %v", &token)
+	}
+	outcome("commands-polled", poll.GetResponse().GetRequest().GetStartOperation(), nil)
+	completed, err := client.RespondNexusTaskCompleted(ctx, &matching.RespondNexusTaskCompletedRequest{
+		NamespaceId: id, TaskQueue: queue, TaskId: token.TaskId, Request: &wf.RespondNexusTaskCompletedRequest{
+			Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: &nexuspb.StartOperationResponse{
+				Variant: &nexuspb.StartOperationResponse_AsyncSuccess{AsyncSuccess: &nexuspb.StartOperationResponse_Async{OperationToken: "token"}},
+			}}},
+		},
+	})
+	outcome("commands-completed", completed, err)
+	got := <-answer
+	outcome("commands-answer", got.response, got.err)
 }
 
 func inspectTransfer(t *testing.T, ctx context.Context, servers *cluster.Cluster, frontend admin.AdminServiceClient, direct *grpc.ClientConn, namespace, id string, compare func(string, proto.Message)) {

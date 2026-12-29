@@ -64,7 +64,55 @@ Results on Actions:
 
 Limits:
 
-- The comparison swaps Matching only, on PostgreSQL. Worker commands
-  partitions share the rejection code, but only sticky ones were tested.
-- An eager grant in Rust still marks the default queue alive through
-  `physical`. Go marks only the granted queue. Not changed or tested.
+- The comparison swaps Matching only, on PostgreSQL.
+
+## Eager grants and worker commands
+
+Branch `t3/claude-matching-eager-liveness`, on top of the branch above. When the
+default queue of a partition is idle, the whole partition unloads, so marking
+it alive for too many requests keeps idle partitions loaded.
+
+Mismatches, both confirmed against Go and fixed:
+
+- `GrantEagerDispatch` marks only the queues whose backlog it reads: the granted
+  one, and the default queue if the version is current or actively ramping. Rust
+  marked the default queue for every versioned item. `eager_targets` now uses
+  `physical_unmarked`; `backlog_priority` does the marking.
+- For tasks, Go resolves the queue first and marks the default queue only if that
+  worked. Rust marked it first, so Nexus tasks that a worker command partition
+  rejects (its family has a current version) kept it loaded. `Manager::physical`
+  now marks after the lookup.
+
+Worker command behavior that already matched: versioned describe selectors fail
+with Internal, eager grants with InvalidArgument, a command without a poller times
+out about 100 ms before its deadline (1 second for other Nexus tasks), and a
+versioned worker gets commands from the default queue and can answer them.
+
+A worker command partition has the same `PartitionKey` as the Nexus root of its
+family, in Go and Rust. Whichever loads first serves both. The first version of the
+check used one family for both and failed for Go too. Use separate families.
+
+The check polls every 1.3 seconds. With 1 second, requests met the 8 second idle
+time and could load the partition again before the check saw it unloaded.
+
+Results on Actions:
+
+- 52595487367, `37f6d9ca0`, the final check with the fix reverted: Go passed. Rust
+  kept both partitions loaded for the full 40 seconds and failed only that.
+- 52595423790, `0d891914e`: comparison passed. Partitions with grants for another
+  version unloaded after 9.1 (Go) and 9.2 seconds (Rust), with rejected commands
+  after 8.9 and 9.0. Grants for the current version, unversioned grants and
+  versioned Nexus tasks kept theirs loaded for 20 seconds in both.
+- 52593303890, `4a8676acf`, same Rust code: Clippy, unit tests, Go reference cases
+  and backlog interop on SQLite, PostgreSQL and MySQL passed.
+- 52593210022 and 52593258359 failed because of the shared family described above.
+
+Limits:
+
+- The comparison swaps Matching only, on PostgreSQL, with one Matching host. It
+  calls Matching directly, not through History.
+- A ramping version and rejections caused by assignment rules or version sets were
+  only compared by reading.
+- Found by reading, not changed or tested: `add_spooled_task` in `engine.rs` marks
+  the default queue through `physical` when it moves a backlog task to a versioned
+  queue. Go's `AddSpooledTask` does not.
