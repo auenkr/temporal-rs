@@ -243,12 +243,20 @@ func run() error {
 	if mode != "" {
 		cmd.Env = append(cmd.Env, mode)
 	}
-	if mode == "CANARY_RESET_HANDOFF=true" {
+	if mode == localActivity && os.Getenv("CANARY_LOCAL_LOSS") == "true" {
+		cmd.Env = append(cmd.Env, localLoss)
+	}
+	if mode == resetHandoff {
 		cmd.Env = append(cmd.Env, "CANARY_RESET_SIGNALS=true")
-		if err := replace(ctx, c, impl, "history", dir, cmd, check); err != nil {
-			return err
-		}
-		return check("after")
+		live = "history"
+	}
+	if mode == localHistory {
+		cmd.Env = append(cmd.Env, localActivity)
+		live = "history"
+	}
+	if os.Getenv("CANARY_SEARCH_SWAP") == "true" {
+		cmd.Env = append(cmd.Env, searchSwap)
+		live = searchRole(arm)
 	}
 	if batchCancel {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")
@@ -321,32 +329,62 @@ func main() {
 	}
 }
 
+const (
+	localActivity = "CANARY_LOCAL_ACTIVITY=true"
+	localLoss     = "CANARY_LOCAL_LOSS=true"
+	localHistory  = "CANARY_LOCAL_HISTORY=true"
+	resetHandoff  = "CANARY_RESET_HANDOFF=true"
+	searchSwap    = "CANARY_SEARCH_SWAP=true"
+)
+
+func searchRole(arm string) string {
+	switch arm {
+	case "gggg", "rrgg":
+		return "frontend"
+	case "grgg", "rggg":
+		return "history"
+	}
+	return ""
+}
+
 // dedicatedMode validates isolated probes before any server starts. Other
 // scenarios keep their own option combinations and subprocess environment.
 func dedicatedMode(arm, live string, env []string) (string, error) {
 	const reset = "CANARY_RESET_SIGNALS=true"
-	const handoff = "CANARY_RESET_HANDOFF=true"
 	const search = "CANARY_SEARCH_ATTRIBUTES=true"
-	const local = "CANARY_LOCAL_ACTIVITY=true"
 	var mode string
+	var swap, loss bool
 	for _, entry := range env {
 		switch entry {
-		case reset, search, local, handoff:
+		case reset, search, localActivity, resetHandoff, localHistory:
 			mode = entry
+		case searchSwap:
+			swap = true
+		case localLoss:
+			loss = true
 		}
+	}
+	if (swap && mode != search) || (loss && mode != localActivity) {
+		return "", fmt.Errorf("search swap or local loss missing its dedicated mode")
 	}
 	if mode == "" {
 		return "", nil
 	}
 	mixed := mode == reset && (arm == "grgg" || arm == "rggg" || arm == "rrgg")
-	if mode == handoff && arm != "gggg" && arm != "grgg" {
-		return "", fmt.Errorf("reset handoff requires Go peers")
+	valid := arm == "gggg" || arm == "rrrr" || mixed
+	if mode == resetHandoff || mode == localHistory {
+		valid = arm == "gggg" || arm == "grgg"
 	}
-	mixed = mixed || (mode == handoff && arm == "grgg")
-	if live != "" || (arm != "gggg" && arm != "rrrr" && !mixed) {
-		return "", fmt.Errorf("unsupported static arm %s for %s", arm, mode)
+	if swap {
+		valid = searchRole(arm) != ""
+	}
+	if live != "" || !valid {
+		return "", fmt.Errorf("unsupported arm %s for %s", arm, mode)
 	}
 	for _, entry := range env {
+		if (swap && entry == searchSwap) || (loss && entry == localLoss) {
+			continue
+		}
 		if entry != mode && strings.HasPrefix(entry, "CANARY_") && (mode == search || strings.HasSuffix(entry, "=true")) {
 			return "", fmt.Errorf("%s requires isolated flags", mode)
 		}

@@ -38,20 +38,22 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 	var info persistence.WorkflowExecutionInfo
 	var state persistence.WorkflowExecutionState
 	const running = enum.WORKFLOW_EXECUTION_STATUS_RUNNING
-	kind := "Root"
+	kind, queue := "Root", "sdk-canary"
 	if workflow == "reset-signals" {
 		kind = "ResetSignals"
+	} else if workflow == "local-42" && os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
+		kind, queue = "LocalDecision", "sdk-local"
 	}
 	if x.ID != id || x.Workflow != workflow || x.Shard <= 0 || x.Next != int64(len(sdk.Events)+1) ||
 		proto.Unmarshal(x.Data, &info) != nil || proto.Unmarshal(x.State, &state) != nil ||
-		info.NamespaceId != s.Namespace || info.WorkflowId != workflow || info.WorkflowTypeName != kind || info.TaskQueue != "sdk-canary" || info.CloseTime != nil ||
+		info.NamespaceId != s.Namespace || info.WorkflowId != workflow || info.WorkflowTypeName != kind || info.TaskQueue != queue || info.CloseTime != nil ||
 		state.RunId != id || state.Status != running || state.State != server.WORKFLOW_EXECUTION_STATE_RUNNING {
 		return p, fmt.Errorf("open execution")
 	}
 	if c.Shard != x.Shard || c.Workflow != workflow || c.ID != id || c.Status != int32(running) || c.State != int32(state.State) {
 		return p, fmt.Errorf("open current")
 	}
-	if v.ID != id || v.Workflow != workflow || v.Closed || v.Status != int32(running) || v.Queue != "sdk-canary" || v.Kind != kind {
+	if v.ID != id || v.Workflow != workflow || v.Closed || v.Status != int32(running) || v.Queue != queue || v.Kind != kind {
 		return p, fmt.Errorf("open visibility")
 	}
 	vh := info.VersionHistories
@@ -71,7 +73,7 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 		return p, fmt.Errorf("open history")
 	}
 	for i, event := range stored.Events {
-		if event.EventId != int64(i+1) || (kind == "Root" && !heldActivity() && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED) {
+		if event.EventId != int64(i+1) || (kind != "ResetSignals" && !heldActivity() && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED) {
 			return p, fmt.Errorf("open sequence")
 		}
 	}
@@ -84,7 +86,13 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 
 func checkOpen(dir, workflow, stage string) error {
 	reset := os.Getenv("CANARY_RESET_HANDOFF") == "true"
-	if (reset && workflow != "reset-signals") || (!reset && workflow != "canary-01" && workflow != "canary-02") || (stage != "before" && stage != "after") {
+	valid := workflow == "canary-01" || workflow == "canary-02"
+	if reset {
+		valid = workflow == "reset-signals"
+	} else if os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
+		valid = workflow == "local-42"
+	}
+	if !valid || (stage != "before" && stage != "after") {
 		return fmt.Errorf("unexpected open stage")
 	}
 	arm := filepath.Base(filepath.Dir(dir))
