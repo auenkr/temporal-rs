@@ -27,11 +27,11 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+const waitNS = "evals-migration-wait"
 
-const waitNS="evals-migration-wait"
-func waitProbe(ctx workflow.Context,q,name string)error{
- ctx=workflow.WithActivityOptions(ctx,workflow.ActivityOptions{TaskQueue:q,ActivityID:"wait",StartToCloseTimeout:30*time.Second,HeartbeatTimeout:15*time.Second,RetryPolicy:&temporal.RetryPolicy{MaximumAttempts:1}})
- return workflow.ExecuteActivity(ctx,name,map[string]any{"Namespace":waitNS,"RemoteCluster":"remote","ShardCount":1,"WaitForTaskIds":map[string]int64{"1":7},"AllowedLagging":9,"AllowedLaggingTasks":2}).Get(ctx,nil)
+func waitProbe(ctx workflow.Context, q, name string) error {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: q, ActivityID: "wait", StartToCloseTimeout: 30 * time.Second, HeartbeatTimeout: 15 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1}})
+	return workflow.ExecuteActivity(ctx, name, map[string]any{"Namespace": waitNS, "RemoteCluster": "remote", "ShardCount": 1, "WaitForTaskIds": map[string]int64{"1": 7}, "AllowedLagging": 9, "AllowedLaggingTasks": 2}).Get(ctx, nil)
 }
 func waitRow(t *testing.T, ctx context.Context, run client.WorkflowRun) *persistence.ActivityInfo {
 	t.Helper()
@@ -51,7 +51,7 @@ func waitRow(t *testing.T, ctx context.Context, run client.WorkflowRun) *persist
 }
 
 func TestWaitHeartbeat(t *testing.T) {
-	for key, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_wait_"+os.Getenv("HISTORY_KIND"), "VISIBILITY_DBNAME": "temporal_visibility_wait_"+os.Getenv("HISTORY_KIND")} {
+	for key, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_wait_" + os.Getenv("HISTORY_KIND"), "VISIBILITY_DBNAME": "temporal_visibility_wait_" + os.Getenv("HISTORY_KIND")} {
 		require.Equal(t, want, os.Getenv(key))
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
@@ -115,55 +115,74 @@ func TestWaitHeartbeat(t *testing.T) {
 				}
 			}()
 
- var rows [][]any
- for i,route:=range [][2]string{{primitives.DefaultWorkerTaskQueue,"WaitReplication"},{primitives.DefaultWorkerTaskQueue,"ShardedWaitReplication"},{primitives.MigrationActivityTQ,"WaitReplication"},{primitives.MigrationShardedActivityTQ,"ShardedWaitReplication"}}{
- q,name:=route[0],route[1]
- gate:=filepath.Join(dir,fmt.Sprintf("release-%s-%d",side,i))
- require.NoFileExists(t,gate)
- run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:"evals-wait-"+side+"-"+uuid.NewString(),TaskQueue:queue,WorkflowExecutionTimeout:45*time.Second},waitProbe,q,name)
- require.NoError(t,err)
- var schedule int64
- require.Eventually(t,func()bool{
- d,err:=cli.DescribeWorkflowExecution(ctx,run.GetID(),run.GetRunID())
- if err!=nil||len(d.PendingActivities)!=1{return false}
- a:=d.PendingActivities[0]
- if a.LastHeartbeatTime==nil||a.LastStartedTime==nil||!a.LastHeartbeatTime.AsTime().After(a.LastStartedTime.AsTime()){return false}
- return a.State==enums.PENDING_ACTIVITY_STATE_STARTED && a.Attempt==1 && a.ActivityType.Name==name && a.LastWorkerIdentity=="wait-"+side
- },12*time.Second,100*time.Millisecond,"missing live heartbeat for %s %s",side,name)
- d,err:=cli.DescribeWorkflowExecution(ctx,run.GetID(),run.GetRunID())
- require.NoError(t,err)
- require.Len(t,d.PendingActivities,1)
- a:=d.PendingActivities[0]
- info:=waitRow(t,ctx,run)
- require.NotNil(t,info)
- require.Equal(t,"wait",info.ActivityId)
- require.EqualValues(t,1,info.Attempt)
- require.NotNil(t,info.LastHeartbeatUpdateTime)
- require.True(t,proto.Equal(a.LastHeartbeatTime,info.LastHeartbeatUpdateTime))
- require.Empty(t,a.HeartbeatDetails.GetPayloads())
- require.Empty(t,info.LastHeartbeatDetails.GetPayloads())
- schedule=info.ScheduledEventId
- t.Logf("history=%s worker=%s queue=%s name=%s live heartbeat=%s started=%s simulated ack=7 releasing 10",history,side,q,name,a.LastHeartbeatTime.AsTime(),a.LastStartedTime.AsTime())
- require.NoError(t,os.WriteFile(gate,[]byte("ready"),0600))
- require.NoError(t,run.Get(ctx,nil))
- it:=cli.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
- var started int64
- var scheduled,starts,completed int
- for it.HasNext(){
- e,err:=it.Next()
- require.NoError(t,err)
- if x:=e.GetActivityTaskScheduledEventAttributes();x!=nil{scheduled++;require.Equal(t,schedule,e.EventId);require.Equal(t,name,x.ActivityType.Name);require.Equal(t,q,x.TaskQueue.Name)}
- if x:=e.GetActivityTaskStartedEventAttributes();x!=nil{starts++;started=e.EventId;require.EqualValues(t,1,x.Attempt);require.Equal(t,"wait-"+side,x.Identity);require.Equal(t,schedule,x.ScheduledEventId)}
- if x:=e.GetActivityTaskCompletedEventAttributes();x!=nil{completed++;require.Equal(t,schedule,x.ScheduledEventId);require.Equal(t,started,x.StartedEventId)}
- }
- require.Equal(t,[]int{1,1,1},[]int{scheduled,starts,completed})
- d,err=cli.DescribeWorkflowExecution(ctx,run.GetID(),run.GetRunID())
- require.NoError(t,err)
- require.Empty(t,d.PendingActivities)
- require.Equal(t,enums.WORKFLOW_EXECUTION_STATUS_COMPLETED,d.WorkflowExecutionInfo.Status)
- require.Nil(t,waitRow(t,ctx,run))
- rows=append(rows,[]any{q,name,a.Attempt,len(a.HeartbeatDetails.GetPayloads()),scheduled,starts,completed})
- }
+			var rows [][]any
+			for i, route := range [][2]string{{primitives.DefaultWorkerTaskQueue, "WaitReplication"}, {primitives.DefaultWorkerTaskQueue, "ShardedWaitReplication"}, {primitives.MigrationActivityTQ, "WaitReplication"}, {primitives.MigrationShardedActivityTQ, "ShardedWaitReplication"}} {
+				q, name := route[0], route[1]
+				gate := filepath.Join(dir, fmt.Sprintf("release-%s-%d", side, i))
+				require.NoFileExists(t, gate)
+				run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "evals-wait-" + side + "-" + uuid.NewString(), TaskQueue: queue, WorkflowExecutionTimeout: 45 * time.Second}, waitProbe, q, name)
+				require.NoError(t, err)
+				var schedule int64
+				require.Eventually(t, func() bool {
+					d, err := cli.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
+					if err != nil || len(d.PendingActivities) != 1 {
+						return false
+					}
+					a := d.PendingActivities[0]
+					if a.LastHeartbeatTime == nil || a.LastStartedTime == nil || !a.LastHeartbeatTime.AsTime().After(a.LastStartedTime.AsTime()) {
+						return false
+					}
+					return a.State == enums.PENDING_ACTIVITY_STATE_STARTED && a.Attempt == 1 && a.ActivityType.Name == name && a.LastWorkerIdentity == "wait-"+side
+				}, 12*time.Second, 100*time.Millisecond, "missing live heartbeat for %s %s", side, name)
+				d, err := cli.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
+				require.NoError(t, err)
+				require.Len(t, d.PendingActivities, 1)
+				a := d.PendingActivities[0]
+				info := waitRow(t, ctx, run)
+				require.NotNil(t, info)
+				require.Equal(t, "wait", info.ActivityId)
+				require.EqualValues(t, 1, info.Attempt)
+				require.NotNil(t, info.LastHeartbeatUpdateTime)
+				require.True(t, proto.Equal(a.LastHeartbeatTime, info.LastHeartbeatUpdateTime))
+				require.Empty(t, a.HeartbeatDetails.GetPayloads())
+				require.Empty(t, info.LastHeartbeatDetails.GetPayloads())
+				schedule = info.ScheduledEventId
+				t.Logf("history=%s worker=%s queue=%s name=%s live heartbeat=%s started=%s simulated ack=7 releasing 10", history, side, q, name, a.LastHeartbeatTime.AsTime(), a.LastStartedTime.AsTime())
+				require.NoError(t, os.WriteFile(gate, []byte("ready"), 0600))
+				require.NoError(t, run.Get(ctx, nil))
+				it := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				var started int64
+				var scheduled, starts, completed int
+				for it.HasNext() {
+					e, err := it.Next()
+					require.NoError(t, err)
+					if x := e.GetActivityTaskScheduledEventAttributes(); x != nil {
+						scheduled++
+						require.Equal(t, schedule, e.EventId)
+						require.Equal(t, name, x.ActivityType.Name)
+						require.Equal(t, q, x.TaskQueue.Name)
+					}
+					if x := e.GetActivityTaskStartedEventAttributes(); x != nil {
+						starts++
+						started = e.EventId
+						require.EqualValues(t, 1, x.Attempt)
+						require.Equal(t, "wait-"+side, x.Identity)
+						require.Equal(t, schedule, x.ScheduledEventId)
+					}
+					if x := e.GetActivityTaskCompletedEventAttributes(); x != nil {
+						completed++
+						require.Equal(t, schedule, x.ScheduledEventId)
+						require.Equal(t, started, x.StartedEventId)
+					}
+				}
+				require.Equal(t, []int{1, 1, 1}, []int{scheduled, starts, completed})
+				d, err = cli.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
+				require.NoError(t, err)
+				require.Empty(t, d.PendingActivities)
+				require.Equal(t, enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, d.WorkflowExecutionInfo.Status)
+				require.Nil(t, waitRow(t, ctx, run))
+				rows = append(rows, []any{q, name, a.Attempt, len(a.HeartbeatDetails.GetPayloads()), scheduled, starts, completed})
+			}
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "stop-live-"+side), []byte("stop"), 0600))
 			require.NoError(t, cmd.Wait())
 			data, err := json.Marshal(rows)

@@ -2,22 +2,22 @@ package migration
 
 import (
 	"context"
+	"fmt"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	ws "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
+	hs "go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
-"go.temporal.io/server/common/metrics"
-"go.temporal.io/sdk/activity"
-hs "go.temporal.io/server/api/historyservice/v1"
-"google.golang.org/grpc"
-"fmt"
-"sync/atomic"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/primitives"
+	"google.golang.org/grpc"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -40,30 +40,51 @@ func TestWaitHeartbeatWorker(t *testing.T) {
 	require.Equal(t, os.Getenv("WAIT_NONCE"), desc.NamespaceInfo.Description)
 	stop := filepath.Join(os.Getenv("RESULTS"), "stop-live-go")
 	require.NoFileExists(t, stop)
-	
- h:=&gatedWait{}
- a:=&activities{HistoryClient:h,Logger:log.NewNoopLogger(),MetricsHandler:metrics.NoopMetricsHandler}
- var workers []worker.Worker
- for _,q:=range []string{primitives.DefaultWorkerTaskQueue,primitives.MigrationActivityTQ,primitives.MigrationShardedActivityTQ}{
- w:=worker.New(cli,q,worker.Options{DisableWorkflowWorker:true,BackgroundActivityContext:headers.SetCallerType(context.Background(),headers.CallerTypePreemptable)})
- if q!=primitives.MigrationShardedActivityTQ{w.RegisterActivityWithOptions(a.WaitReplication,activity.RegisterOptions{Name:"WaitReplication"})}
- if q!=primitives.MigrationActivityTQ{w.RegisterActivityWithOptions((&shardedActivities{activities:a}).WaitReplication,activity.RegisterOptions{Name:shardedActivityPrefix+"WaitReplication"})}
- require.NoError(t,w.Start())
- workers=append(workers,w)
- }
- require.Eventually(t,func()bool{_,err:=os.Stat(stop);return err==nil},100*time.Second,100*time.Millisecond)
- for _,w:=range workers{w.Stop()}
- require.Equal(t,int32(8),h.calls.Load())
+
+	h := &gatedWait{}
+	a := &activities{HistoryClient: h, Logger: log.NewNoopLogger(), MetricsHandler: metrics.NoopMetricsHandler}
+	var workers []worker.Worker
+	for _, q := range []string{primitives.DefaultWorkerTaskQueue, primitives.MigrationActivityTQ, primitives.MigrationShardedActivityTQ} {
+		w := worker.New(cli, q, worker.Options{DisableWorkflowWorker: true, BackgroundActivityContext: headers.SetCallerType(context.Background(), headers.CallerTypePreemptable)})
+		if q != primitives.MigrationShardedActivityTQ {
+			w.RegisterActivityWithOptions(a.WaitReplication, activity.RegisterOptions{Name: "WaitReplication"})
+		}
+		if q != primitives.MigrationActivityTQ {
+			w.RegisterActivityWithOptions((&shardedActivities{activities: a}).WaitReplication, activity.RegisterOptions{Name: shardedActivityPrefix + "WaitReplication"})
+		}
+		require.NoError(t, w.Start())
+		workers = append(workers, w)
+	}
+	require.Eventually(t, func() bool { _, err := os.Stat(stop); return err == nil }, 100*time.Second, 100*time.Millisecond)
+	for _, w := range workers {
+		w.Stop()
+	}
+	require.Equal(t, int32(8), h.calls.Load())
 }
 
 // Only the status source is simulated. The SDK sends heartbeats to Frontend.
-type gatedWait struct{hs.HistoryServiceClient;calls atomic.Int32}
-func(h *gatedWait)GetReplicationStatus(ctx context.Context,req *hs.GetReplicationStatusRequest,opts ...grpc.CallOption)(*hs.GetReplicationStatusResponse,error){
- n:=h.calls.Add(1)-1
- if n>=8{panic("extra status read")}
- if n%2==1{
- gate:=filepath.Join(os.Getenv("RESULTS"),fmt.Sprintf("release-go-%d",n/2))
- for {if _,err:=os.Stat(gate);err==nil{break};select{case <-ctx.Done():return nil,ctx.Err();case <-time.After(20*time.Millisecond):}}
- }
- return (&waitHistory{mode:"lag",calls:int(n%2)}).GetReplicationStatus(ctx,req,opts...)
+type gatedWait struct {
+	hs.HistoryServiceClient
+	calls atomic.Int32
+}
+
+func (h *gatedWait) GetReplicationStatus(ctx context.Context, req *hs.GetReplicationStatusRequest, opts ...grpc.CallOption) (*hs.GetReplicationStatusResponse, error) {
+	n := h.calls.Add(1) - 1
+	if n >= 8 {
+		panic("extra status read")
+	}
+	if n%2 == 1 {
+		gate := filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("release-go-%d", n/2))
+		for {
+			if _, err := os.Stat(gate); err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}
+	return (&waitHistory{mode: "lag", calls: int(n % 2)}).GetReplicationStatus(ctx, req, opts...)
 }
