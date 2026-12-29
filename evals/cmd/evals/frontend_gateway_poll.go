@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http/httptrace"
 	"net/url"
+	"os"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -24,8 +25,23 @@ type gatewayPollResult struct {
 
 type gatewayPoll <-chan gatewayPollResult
 
+func checkFreshTiming(start time.Time, closeOnly bool) error {
+	if os.Getenv("GATEWAY_HISTORY_FRESH_CLOSE") != "true" {
+		return nil
+	}
+	// The isolated history-mutable-poll profile sets a four-second timeout.
+	elapsed := time.Since(start)
+	if closeOnly && (elapsed < 3*time.Second || elapsed > 7*time.Second) {
+		return fmt.Errorf("fresh close-only expiry outside four-second profile: %v", elapsed)
+	}
+	if !closeOnly && elapsed >= 3*time.Second {
+		return fmt.Errorf("fresh full history unexpectedly blocked: %v", elapsed)
+	}
+	return nil
+}
+
 // Start the observation window only after the request has been written.
-func (r *gatewayHistoryRun) beginPoll(ctx context.Context, token []byte, closeOnly bool) (gatewayPoll, error) {
+func (r *gatewayHistoryRun) beginPoll(ctx context.Context, token []byte, closeOnly bool, mode string) (gatewayPoll, error) {
 	written := make(chan struct{}, 1)
 	done := make(chan gatewayPollResult, 1)
 	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
@@ -36,12 +52,12 @@ func (r *gatewayHistoryRun) beginPoll(ctx context.Context, token []byte, closeOn
 	go func() {
 		wait, cancel := context.WithTimeout(httptrace.WithClientTrace(ctx, trace), 15*time.Second)
 		defer cancel()
-		page, err := r.fetch(wait, token, closeOnly, true)
+		page, err := r.fetch(wait, token, closeOnly, mode)
 		done <- gatewayPollResult{page, err}
 	}()
 	select {
 	case <-written:
-		fmt.Printf("gateway-poll written close=%t token-sha256=%x\n", closeOnly, sha256.Sum256(token))
+		fmt.Printf("gateway-poll written close=%t wait=%q token-sha256=%x\n", closeOnly, mode, sha256.Sum256(token))
 		return done, nil
 	case result := <-done:
 		return nil, fmt.Errorf("poll ended before write observation: %v", result.err)
@@ -100,6 +116,9 @@ func (r *gatewayHistoryRun) checkOpen(ctx context.Context, sdk client.Client, ev
 		}
 		got := page.GetHistory().GetEvents()
 		fmt.Printf("gateway-poll open SDK filter=%s events=%d elapsed-ms=%d\n", filter, len(got), time.Since(started).Milliseconds())
+		if err := checkFreshTiming(started, filter == enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT); err != nil {
+			return err
+		}
 		if len(page.NextPageToken) != 0 || len(got) != len(want) {
 			return fmt.Errorf("open SDK %s got %d events, want %d", filter, len(got), len(want))
 		}
@@ -112,10 +131,47 @@ func (r *gatewayHistoryRun) checkOpen(ctx context.Context, sdk client.Client, ev
 	return nil
 }
 
+// Measure fresh reads separately from the saved long polls.
+func (r *gatewayHistoryRun) openHTTPControl(ctx context.Context, frontend string, prefix []*historypb.HistoryEvent) error {
+	modes := []string{""}
+	if os.Getenv("GATEWAY_HISTORY_FRESH_CLOSE") == "true" {
+		modes = append(modes, "false")
+	}
+	for _, mode := range modes {
+		if err := r.checkFreshHTTP(ctx, frontend, prefix, mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *gatewayHistoryRun) checkFreshHTTP(ctx context.Context, frontend string, prefix []*historypb.HistoryEvent, mode string) error {
+	for _, closeOnly := range []bool{false, true} {
+		start := time.Now()
+		page, err := r.fetch(ctx, nil, closeOnly, mode)
+		if err != nil {
+			return err
+		}
+		got := page.GetHistory().GetEvents()
+		fmt.Printf("gateway-poll open HTTP frontend=%s wait=%q close=%t events=%d elapsed-ms=%d\n", frontend, mode, closeOnly, len(got), time.Since(start).Milliseconds())
+		if err := checkFreshTiming(start, closeOnly); err != nil {
+			return err
+		}
+		want := prefix
+		if closeOnly {
+			want = nil
+		}
+		if len(page.NextPageToken) != 0 || !proto.Equal(&historypb.History{Events: got}, &historypb.History{Events: want}) {
+			return errors.New("open HTTP snapshot disagrees with SDK")
+		}
+	}
+	return nil
+}
+
 func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Client, options client.Options, original, successor string, swap func(string) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	initial, err := r.fetch(ctx, nil, false, true)
+	initial, err := r.fetch(ctx, nil, false, "true")
 	if err != nil {
 		return err
 	}
@@ -127,8 +183,11 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 	if err := r.checkOpen(ctx, sdk, prefix, true); err != nil {
 		return err
 	}
+	if err := r.openHTTPControl(ctx, original, prefix); err != nil {
+		return err
+	}
 	start := time.Now()
-	empty, err := r.fetch(ctx, nil, true, true)
+	empty, err := r.fetch(ctx, nil, true, "true")
 	if err != nil {
 		return err
 	}
@@ -137,11 +196,11 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 		return errors.New("expected close-only poll expiry with cursor")
 	}
 	fmt.Printf("gateway-poll %s initial=%d close-empty-ms=%d full=%x close=%x\n", original, len(prefix), time.Since(start).Milliseconds(), sha256.Sum256(fullToken), sha256.Sum256(closeToken))
-	oldFull, err := r.beginPoll(ctx, fullToken, false)
+	oldFull, err := r.beginPoll(ctx, fullToken, false, "true")
 	if err != nil {
 		return err
 	}
-	oldClose, err := r.beginPoll(ctx, closeToken, true)
+	oldClose, err := r.beginPoll(ctx, closeToken, true, "true")
 	if err != nil {
 		return err
 	}
@@ -162,13 +221,27 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 	if err := r.checkOpen(ctx, peer, prefix, true); err != nil {
 		return err
 	}
-	full, err := r.beginPoll(ctx, fullToken, false)
+	if err := r.openHTTPControl(ctx, successor, prefix); err != nil {
+		return err
+	}
+	full, err := r.beginPoll(ctx, fullToken, false, "true")
 	if err != nil {
 		return err
 	}
-	closing, err := r.beginPoll(ctx, closeToken, true)
+	closing, err := r.beginPoll(ctx, closeToken, true, "true")
 	if err != nil {
 		return err
+	}
+	var omitted, explicit gatewayPoll
+	if os.Getenv("GATEWAY_HISTORY_FRESH_CLOSE") == "true" {
+		omitted, err = r.beginPoll(ctx, nil, true, "")
+		if err != nil {
+			return err
+		}
+		explicit, err = r.beginPoll(ctx, nil, true, "false")
+		if err != nil {
+			return err
+		}
 	}
 	if err := pollsPending(full, closing); err != nil {
 		return err
@@ -192,7 +265,7 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 			return err
 		}
 	}
-	more, err := r.fetch(ctx, wake.page.NextPageToken, false, true)
+	more, err := r.fetch(ctx, wake.page.NextPageToken, false, "true")
 	if err != nil {
 		return err
 	}
@@ -205,20 +278,38 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 	if err := r.checkOpen(ctx, peer, open, false); err != nil {
 		return err
 	}
-	last, err := r.beginPoll(ctx, more.NextPageToken, false)
+	last, err := r.beginPoll(ctx, more.NextPageToken, false, "true")
 	if err != nil {
 		return err
 	}
 	if err := pollsPending(last, closing); err != nil {
 		return err
 	}
+	if omitted != nil {
+		if err := pollsPending(omitted, explicit); err != nil {
+			return fmt.Errorf("fresh close-only reads before termination: %w", err)
+		}
+	}
 	fmt.Printf("gateway-poll %s-to-%s open-sdk=%d signal-wake=1 resumed=6 close-pending=true\n", original, successor, len(open))
+	termination := time.Now()
 	if err := peer.TerminateWorkflow(ctx, r.id, r.run, "gateway poll fixture"); err != nil {
 		return err
 	}
 	end, closed := <-last, <-closing
 	if err := errors.Join(end.err, closed.err); err != nil {
 		return err
+	}
+	if omitted != nil {
+		a, b := <-omitted, <-explicit
+		if err := errors.Join(a.err, b.err); err != nil {
+			return err
+		}
+		for _, response := range []*wf.GetWorkflowExecutionHistoryResponse{a.page, b.page} {
+			if len(response.NextPageToken) != 0 || !proto.Equal(response.History, closed.page.History) {
+				return errors.New("fresh close-only response differs from saved close poll")
+			}
+		}
+		fmt.Printf("gateway-fresh frontend=%s omitted=1 false=1 terminal=true wake-ms=%d\n", successor, time.Since(termination).Milliseconds())
 	}
 	if err := r.checkSDK(ctx, peer); err != nil {
 		return err
@@ -242,7 +333,7 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 		if closeOnly {
 			token, want = closeToken, r.events[len(open):]
 		}
-		replay, err := r.fetch(ctx, token, closeOnly, true)
+		replay, err := r.fetch(ctx, token, closeOnly, "true")
 		if err != nil {
 			return err
 		}
