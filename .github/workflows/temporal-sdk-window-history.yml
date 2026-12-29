@@ -1,7 +1,5 @@
 name: SDK activity window across History handoff
 on:
-  push:
-    branches: [wip/dec29-6d9c48-window-live]
   workflow_dispatch:
 permissions:
   contents: read

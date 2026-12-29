@@ -10,7 +10,7 @@ missing cases and the separate batch accounting failures.
 
 ## Before you run
 
-* This guide covers the 31 manual workflows at `63a55f7f2`. The previous
+* This guide covers the 32 manual workflows at `54cd99bf4`. The previous
   suite at `0cda125b3` lacks cold replay. The combined revision
   `bffe90552` has 12 and lacks cold replay, split append, reverse append and
   the six-page batch option. Check the selected ref before comparing runs.
@@ -51,6 +51,7 @@ artifacts starting with `sdk-`, whose files add the prefix `temporal-`.
 | [Temporal SDK reset after History replacement](temporal-sdk-reset-handoff.md) | Swap History in both directions after two signals and before reset | `temporal-sdk-reset-handoff` |
 | [SDK local marker History handoff](sdk-local-history-handoff.md) | Swap History after the marker and before the replacement application worker starts | `sdk-local-history` |
 | [SDK sliding activity window and paginated replay](sdk-activity-window.md) | 25 outstanding activities, 250 results and two history traversals | `sdk-window` |
+| [SDK activity window across History handoff](sdk-activity-window.md) | Replace History with the first 25 callbacks held | `sdk-window-history` |
 | [Temporal SDK terminal timeout and timers](sdk-timer-timeout.md) | Typed terminal timeout, one fired and one canceled timer | `temporal-sdk-timer` |
 | [SDK parent and child signals](sdk-signal-chain.md) | Three signal routes, structured echo and two query phases | `sdk-signal-chain` |
 | [SDK parent and child signals across History replacement](sdk-signal-history.md) | Both directions at child readiness | `sdk-signal-history` |

@@ -47,3 +47,44 @@ controls each. The final workflow has manual dispatch only.
 Page sizes are request values. The server can return complete event
 batches. The checker compares the entire concatenated history and
 does not assume a fixed number of events per response.
+
+## Live History replacement with all initial callbacks held
+
+The [handoff workflow](../../.github/workflows/temporal-sdk-window-history.yml)
+runs gggg → grgg and grgg → gggg with the same application worker,
+Go Frontend, Matching and system Worker. It replaces History gracefully
+once per arm. The SDK holds all first 25 callbacks before any can return.
+The barrier uses callback arrivals and committed schedules. It does not
+infer readiness from elapsed time.
+
+The open history consists of four workflow events and 25 schedules,
+with next event ID 30. The one-attempt retry policy means the started
+events are transient until completion. The SQL reader decodes all 25
+ActivityInfo rows before and after replacement, binds each to its SDK
+callback and schedule, and compares request ID, attempt, transient start
+ID, timestamp, queue and identity. It verifies the running execution,
+current pointer, branch and visibility and rejects five corruptions at
+each snapshot. The SDK fetches the same prefix through the new owner
+before releasing the callbacks.
+
+At close, each schedule must have one start and one completion with the
+right indexed payload. The final history must retain the held prefix
+and match both cursor traversals and every SQL event. The original
+branch must have zero outstanding activity rows. The worker checks
+for repeated callback indices and the SDK replays the closed history.
+This checks successful completion of in-flight callbacks on a stable
+application worker. It does not inject worker loss or retry attempts.
+
+[Actions 52532273593, job 162528515829](https://github.com/auenkr/temporal-rs/actions/runs/52532273593/job/162528515829)
+passed on `247fb481f` with [artifact 18149214061](https://github.com/auenkr/temporal-rs/actions/runs/52532273593/artifacts/18149214061).
+Both directions retained 25 starts and next event ID 30, then returned
+all 250 indexed results once, with zero pending rows. Both replayed
+1,505 events. Each traversal used 25 pages at size 31 and six pages at
+size 127. Each arm rejected ten open SQL mutations, one stale pointer,
+two corrupt activity links, a broken event sequence and two cursor
+mutations. The final workflow is manual only.
+
+| History | Run | Branch |
+|---|---|---|
+| Go → Rust | `01a2c20c-a0e2-736a-a793-3e19cef8aa1b` | `01a2c20c-a0e2-73de-ba84-56a4ba59e210` |
+| Rust → Go | `967b499e-ab0b-43d2-856c-1e10ca66c83c` | `dd8d0a6d-27fe-4900-be11-ebef48b2ed25` |
