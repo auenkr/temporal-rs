@@ -584,20 +584,24 @@ func inspectDefaultQueueActivity(t *testing.T, ctx context.Context, client match
 		nexus    = enumspb.TASK_QUEUE_TYPE_NEXUS
 		commands = enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS
 	)
-	family := "live-" + owner
+	// A worker command partition has the same key as the Nexus root of its family, so whichever
+	// loads first serves both. The commands need a family without Nexus tasks.
+	family, commandFamily := "live-"+owner, "live-commands-"+owner
 	now := timestamppb.Now()
-	_, err := client.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
-		NamespaceId: id, TaskQueue: family, DeploymentName: "fleet", TaskQueueTypes: []enumspb.TaskQueueType{workflow, nexus},
-		UpdateRoutingConfig: &deploymentpb.RoutingConfig{
-			RevisionNumber: 1, CurrentVersionChangedTime: now,
-			CurrentDeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "fleet", BuildId: "current"},
-		},
-		UpsertVersionsData: map[string]*deploymentspb.WorkerDeploymentVersionData{
-			"current": {RevisionNumber: 1, Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, UpdateTime: now},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
+	for _, name := range []string{family, commandFamily} {
+		_, err := client.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
+			NamespaceId: id, TaskQueue: name, DeploymentName: "fleet", TaskQueueTypes: []enumspb.TaskQueueType{workflow, nexus},
+			UpdateRoutingConfig: &deploymentpb.RoutingConfig{
+				RevisionNumber: 1, CurrentVersionChangedTime: now,
+				CurrentDeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "fleet", BuildId: "current"},
+			},
+			UpsertVersionsData: map[string]*deploymentspb.WorkerDeploymentVersionData{
+				"current": {RevisionNumber: 1, Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, UpdateTime: now},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	numbered := func(kind enumspb.TaskQueueType, number int32) *internalpb.TaskQueuePartition {
 		return &internalpb.TaskQueuePartition{
@@ -605,11 +609,9 @@ func inspectDefaultQueueActivity(t *testing.T, ctx context.Context, client match
 			PartitionId: &internalpb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: number},
 		}
 	}
-	commandPartition := func(name string) *internalpb.TaskQueuePartition {
-		return &internalpb.TaskQueuePartition{
-			TaskQueue: name, TaskQueueType: nexus,
-			PartitionId: &internalpb.TaskQueuePartition_WorkerCommands{WorkerCommands: &internalpb.WorkerCommandsPartitionId{}},
-		}
+	commandPartition := &internalpb.TaskQueuePartition{
+		TaskQueue: commandFamily, TaskQueueType: nexus,
+		PartitionId: &internalpb.TaskQueuePartition_WorkerCommands{WorkerCommands: &internalpb.WorkerCommandsPartitionId{}},
 	}
 	describe := func(partition *internalpb.TaskQueuePartition, onlyIfLoaded bool, versions *queuepb.TaskQueueVersionSelection) (proto.Message, error) {
 		return client.DescribeTaskQueuePartition(ctx, &matching.DescribeTaskQueuePartitionRequest{
@@ -650,10 +652,10 @@ func inspectDefaultQueueActivity(t *testing.T, ctx context.Context, client match
 		"build": {BuildIds: []string{"build"}}, "deployment": {BuildIds: []string{"fleet:current"}},
 		"default": {AllActive: true, Unversioned: true},
 	} {
-		response, err := describe(commandPartition(family), false, versions)
+		response, err := describe(commandPartition, false, versions)
 		outcome("commands-describe-"+label, response, err)
 	}
-	response, err := grant(commandPartition(family), "current")
+	response, err := grant(commandPartition, "current")
 	outcome("commands-grant", response, err)
 	plain := &queuepb.TaskQueue{Name: "commands-" + owner, Kind: commands}
 	started := time.Now()
@@ -678,8 +680,8 @@ func inspectDefaultQueueActivity(t *testing.T, ctx context.Context, client match
 		{label: "nexus-current", partition: numbered(nexus, 5), request: func(*internalpb.TaskQueuePartition) (proto.Message, error) {
 			return dispatch(&queuepb.TaskQueue{Name: "/_sys/" + family + "/5", Kind: enumspb.TASK_QUEUE_KIND_NORMAL}, 2*time.Second)
 		}},
-		{label: "commands-current", partition: commandPartition(family), unloads: true, request: func(*internalpb.TaskQueuePartition) (proto.Message, error) {
-			return dispatch(&queuepb.TaskQueue{Name: family, Kind: commands}, 2*time.Second)
+		{label: "commands-current", partition: commandPartition, unloads: true, request: func(*internalpb.TaskQueuePartition) (proto.Message, error) {
+			return dispatch(&queuepb.TaskQueue{Name: commandFamily, Kind: commands}, 2*time.Second)
 		}},
 	}
 	var group sync.WaitGroup
@@ -710,7 +712,7 @@ func inspectDefaultQueueActivity(t *testing.T, ctx context.Context, client match
 				} else {
 					probe.response, probe.err = response, err
 				}
-				time.Sleep(time.Second)
+				time.Sleep(1300 * time.Millisecond) // Not a divisor of the idle time.
 			}
 			t.Logf("%s %s: loaded for %v", owner, probe.label, limit)
 			if probe.unloads {

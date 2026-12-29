@@ -17,3 +17,9 @@ matching.maxTaskQueueIdleTime:
   - value: 8s
     constraints:
       taskQueueName: live-rust
+  - value: 8s
+    constraints:
+      taskQueueName: live-commands-go
+  - value: 8s
+    constraints:
+      taskQueueName: live-commands-rust
