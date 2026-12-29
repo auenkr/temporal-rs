@@ -1,8 +1,5 @@
 name: Temporal SDK reset across signals
 on:
-  push:
-    branches: [wip/dec29-6d9c48-sdk-reset-mixed-check]
-    paths: [.github/workflows/temporal-sdk-reset-signals.yml]
   workflow_dispatch:
     inputs:
       mixed:
@@ -11,7 +8,6 @@ on:
         default: false
 permissions:
   contents: read
-  actions: read
 jobs:
   paired:
     runs-on: ubuntu-24.04
@@ -26,7 +22,7 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_RESET_SIGNALS: "true"
-      RESET_ARMS: grgg rggg rrgg
+      RESET_ARMS: ${{ inputs.mixed && 'gggg rrrr grgg rggg rrgg' || 'gggg rrrr' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -48,25 +44,6 @@ jobs:
           cache-dependency-path: |
             evals/go.sum
             go/go.sum
-      - name: Verify retained Go and Rust reset evidence
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          mkdir -p results
-          api="repos/$GITHUB_REPOSITORY/actions/artifacts/18139069739"
-          gh api "$api" > results/retained-meta.json
-          sha=9f0b241a77cf1629a098b1f70e6e92f8a32ee444
-          digest=b0a200eadb116765c486b791053781e4606550c504b97ec2ad7e903d4904828b
-          jq -e --arg sha "$sha" --arg digest "sha256:$digest" '
-            .name=="temporal-sdk-reset-signals" and .id==18139069739 and .expired==false and
-            .workflow_run.id==52511267057 and .workflow_run.head_sha==$sha and .digest==$digest' results/retained-meta.json
-          gh api "$api/zip" > "$RUNNER_TEMP/old.zip"
-          echo "$digest  $RUNNER_TEMP/old.zip" | sha256sum -c
-          unzip -q "$RUNNER_TEMP/old.zip" -d "$RUNNER_TEMP/base"
-          test "$(cat "$RUNNER_TEMP/base/revision")" = "$sha"
-          test "$(cat "$RUNNER_TEMP/base/go-revision")" = "$(git -C go rev-parse HEAD)"
-          python3 evals/scripts/check-sdk-reset.py "$RUNNER_TEMP/base"
       - name: Build public application and separate process launcher
         run: |
           mkdir -p bin results
@@ -117,21 +94,12 @@ jobs:
         if: always() && !cancelled()
         shell: bash
         run: |
-          python3 evals/scripts/check-sdk-reset.py "$RESULTS" --mixed --homogeneous "$RUNNER_TEMP/base" | tee "$RESULTS/summary.txt"
+          python3 evals/scripts/check-sdk-reset.py "$RESULTS" ${{ inputs.mixed && '--mixed' || '' }} | tee "$RESULTS/summary.txt"
           cat "$RESULTS/summary.txt" >> "$GITHUB_STEP_SUMMARY"
-          if python3 evals/scripts/check-sdk-reset.py "$RUNNER_TEMP/base" --mixed > missing.txt 2>&1; then exit 1; fi
-          grep -F "failed arms ['grgg', 'rggg', 'rrgg']" missing.txt
-          mkdir "$RUNNER_TEMP/all"
-          for arm in gggg rrrr grgg rggg rrgg; do
-            src="$RESULTS"
-            if [[ "$arm" == gggg || "$arm" == rrrr ]]; then src="$RUNNER_TEMP/base"; fi
-            ln -s "$src/$arm" "$src/sql-$arm.txt" "$RUNNER_TEMP/all/"
-          done
-          python3 evals/scripts/check-sdk-reset.py "$RUNNER_TEMP/all" --mixed | diff -u "$RESULTS/summary.txt" -
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: temporal-sdk-reset-mixed
+          name: ${{ inputs.mixed && 'temporal-sdk-reset-mixed' || 'temporal-sdk-reset-signals' }}
           path: results
           if-no-files-found: error
           retention-days: 7
