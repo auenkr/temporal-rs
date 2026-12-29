@@ -258,10 +258,29 @@ func observeGroup(t *testing.T, ctx context.Context, svc wf.WorkflowServiceClien
 				require.InDelta(t, 60, gap.Seconds(), 5)
 				require.True(t, proto.Equal(prev.StartTime, hb.StartTime))
 				first[queue] = hb
-				renewed[queue] = true
+				// A queue can register one tick before its siblings. Count only
+				// beats after the first complete batch and its persisted lease.
+				if original.run != "" {
+					renewed[queue] = true
+				}
 			}
 		}
 		if len(first) == len(queues) && original.run == "" {
+			// ListWorkers can straddle a batch while Matching updates its rows.
+			var earliest, latest time.Time
+			for _, hb := range first {
+				at := hb.HeartbeatTime.AsTime()
+				if earliest.IsZero() || at.Before(earliest) {
+					earliest = at
+				}
+				if at.After(latest) {
+					latest = at
+				}
+			}
+			if latest.Sub(earliest) > 5*time.Second {
+				time.Sleep(300 * time.Millisecond)
+				continue
+			}
 			time.Sleep(time.Second)
 			original = readLease(t, ctx, namespaceID, group)
 			require.WithinDuration(t, time.Now().Add(90*time.Second), original.due, 10*time.Second)
