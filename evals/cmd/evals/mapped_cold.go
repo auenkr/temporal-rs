@@ -33,6 +33,11 @@ type mappedColdProbe struct {
 	lostVerify       atomic.Int32
 	verifyAgain      atomic.Bool
 	failedRepair     atomic.Pointer[cleanupSample]
+	outageStart      atomic.Pointer[time.Time]
+	failures         atomic.Int32
+	verifyStream     atomic.Int32
+	pendingWatermark atomic.Bool
+	lastCursor       atomic.Int64
 	tasks            [5]atomic.Int64
 	streams          [5]atomic.Int32
 	held             [5]atomic.Int64
@@ -52,6 +57,9 @@ func (p *mappedColdProbe) fail(reason string) error {
 }
 
 func (p *mappedColdProbe) hold(ack int64) bool {
+	if ack > 0 && ack == p.tasks[3].Load() && p.pendingWatermark.CompareAndSwap(false, true) {
+		fmt.Printf("repair inclusive pending watermark=%d\n", ack)
+	}
 	for step := int64(3); step >= 2; step-- {
 		if task := p.tasks[step].Load(); task > 0 && ack > task && p.released.Load() < step {
 			if (step == 2 && !p.repaired.Load()) || (step == 3 && !p.replayed.Load() && !(deliverMappedDelta() && p.deltaBytes.Load() > 0)) {
@@ -136,6 +144,7 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 			if stream <= p.lostVerify.Load() {
 				return p.fail("expected another stream after Verify loss")
 			}
+			p.verifyStream.Store(stream)
 			p.verifyAgain.Store(true)
 			return nil
 		}
@@ -197,14 +206,28 @@ func (p *mappedColdProbe) repair(ctx context.Context, down grpc.ServerStream) er
 	fmt.Printf("cold intermediate requestBase=%d snapshot=%t task=%d cursor=%d rows=%s\n", step-1, delta == nil, task, s.slow, row)
 	if step == 3 {
 		if os.Getenv("MAPPED_RETRY") == "true" {
-			// Lose one real source reply. Only the receiver can initiate a retry.
-			if p.failedRepair.CompareAndSwap(nil, &s) {
-				fmt.Printf("repair injected Unavailable task=%d cursor=%d\n", task, s.slow)
+			// Only the receiver retries. Check retention even on rejected replies.
+			firstFailure := p.failedRepair.CompareAndSwap(nil, &s)
+			before := p.failedRepair.Load()
+			// Go's tracker may advance to the first pending ID, never past it.
+			// Require that exact inclusive watermark on the relay before allowing it.
+			advancedToPending := s.slow == task && p.pendingWatermark.Load()
+			if s.task != before.task || s.epoch != before.epoch || s.slow < p.lastCursor.Swap(s.slow) || (s.slow != before.slow && !advancedToPending) {
+				return p.fail("retained task, reader or shard violated repair bounds")
+			}
+			now := time.Now()
+			p.outageStart.CompareAndSwap(nil, &now)
+			elapsed := time.Since(*p.outageStart.Load())
+			outage := os.Getenv("MAPPED_OUTAGE") == "true"
+			if firstFailure || (outage && elapsed < 30*time.Second) {
+				fmt.Printf("repair injected Unavailable task=%d cursor=%d attempt=%d stream=%d elapsed=%s\n", task, s.slow, p.failures.Add(1), p.verifyStream.Load(), elapsed)
 				return status.Error(codes.Unavailable, "fixture dropped intermediate repair response")
 			}
-			before := p.failedRepair.Load()
-			if s.task != before.task || s.slow != before.slow || s.epoch != before.epoch {
-				return p.fail("retained task, reader or shard changed across repair failure")
+			if outage {
+				if p.failures.Load() < 2 {
+					return p.fail("outage did not exercise repeated failures")
+				}
+				fmt.Printf("repair outage recovered failures=%d stream=%d elapsed=%s\n", p.failures.Load(), p.verifyStream.Load(), elapsed)
 			}
 			fmt.Printf("repair retry retained task=%d cursor=%d range=%d\n", task, s.slow, s.epoch)
 		}
