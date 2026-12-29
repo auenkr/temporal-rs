@@ -51,11 +51,11 @@ func TestRestoreLive(t *testing.T) {
 	compose := os.Getenv("RESTORE_PATH") == "compose"
 	first, second := cluster.Rust, cluster.Rust
 	switch os.Getenv("RESTORE_PATH") {
-	case "go-rust":
+	case "go-rust", "route-go":
 		first = cluster.Go
 	case "rust-go":
 		second = cluster.Go
-	case "", "rust-rust", "compose":
+	case "", "rust-rust", "compose", "route-rust":
 	default:
 		t.Fatal("unsupported restore path")
 	}
@@ -96,6 +96,10 @@ func TestRestoreLive(t *testing.T) {
 	defer sys.Close()
 	scoped := dial(control)
 	defer scoped.Close()
+	if path := os.Getenv("RESTORE_PATH"); path == "route-go" || path == "route-rust" {
+		checkRestoreRouting(t, ctx, sys, scoped, dial, first, func() string { return identity(first, start(first)) })
+		return
+	}
 	dest := dial(target)
 	defer dest.Close()
 	runs := map[string]string{}

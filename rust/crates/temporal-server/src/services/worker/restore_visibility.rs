@@ -1,14 +1,15 @@
 //! Namespace-bound reads for explicitly injected restore activities.
 use super::{BATCH_NAMESPACE, GLOBAL_NAMESPACE, REPLICATION, Service, Shared, schedule_invariants};
 use async_trait::async_trait;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use temporal_common::{error::ServiceError, primitives::SYSTEM_NAMESPACE_ID};
-use temporal_namespace::Namespace;
+use temporal_namespace::{Namespace, Registry};
 use temporal_persistence_visibility_manager::{
     CountWorkflowExecutionsRequest, ListWorkflowExecutionsRequest, VisibilityManager,
 };
 use temporal_proto::temporal::api::enums::v1::NamespaceState;
-use temporal_worker::restore_namespace::{Page, Provider, Visibility};
+use temporal_worker::restore_namespace::{Job, Page, Provider, RestoreActivities, Stats, Visibility};
+use temporal_workflow::{ActivityContext, Error};
 
 fn dedicated(name: &str) -> bool {
     name.strip_prefix("evals-restore-").is_some_and(|suffix| {
@@ -21,10 +22,54 @@ fn dedicated(name: &str) -> bool {
 
 /// Explicit composition for one local restore target. Stock startup does not call this.
 pub async fn build_scoped(shared: &Shared, target: &str) -> Result<Box<dyn Service>, String> {
+    build_targets(shared, &[target]).await
+}
+
+struct Targets {
+    registry: Arc<Registry>,
+    local: String,
+    providers: HashMap<String, (String, Provider)>,
+}
+
+fn eligible(ns: &Namespace, name: &str, current: &str) -> bool {
+    ns.name() == name
+        && ns.id() != SYSTEM_NAMESPACE_ID
+        && ns.state() == NamespaceState::Registered
+        && !ns.is_global()
+        && ns.active_cluster_name() == current
+}
+
+impl Targets {
+    async fn select(&self, job: &Job) -> Result<&Provider, Error> {
+        let invalid = || Error::application("invalid restore namespace", "InvalidArgument", true);
+        let (name, provider) = self.providers.get(&job.namespace_id).ok_or_else(invalid)?;
+        let ns = self.registry.by_id(&job.namespace_id).await.map_err(|e| {
+            Error::application(e.to_string(), "RestoreNamespaceLookup", false)
+        })?;
+        if ns.id() != job.namespace_id || !eligible(&ns, name, &self.local) {
+            return Err(invalid());
+        }
+        Ok(provider)
+    }
+}
+
+#[async_trait]
+impl RestoreActivities for Targets {
+    async fn refresh(&self, ctx: ActivityContext, job: Job) -> Result<Stats, Error> {
+        self.select(&job).await?.refresh(ctx, job).await
+    }
+
+    async fn complete(&self, ctx: ActivityContext, job: Job) -> Result<(), Error> {
+        self.select(&job).await?.complete(ctx, job).await
+    }
+}
+
+/// Pin the allowed UUIDs at construction. Never resolve an unknown job by name.
+pub async fn build_targets(shared: &Shared, targets: &[&str]) -> Result<Box<dyn Service>, String> {
     let control = std::env::var(GLOBAL_NAMESPACE).map_err(|e| e.to_string())?;
     if !dedicated(&control)
-        || !dedicated(target)
-        || target == control
+        || targets.is_empty()
+        || targets.iter().any(|&name| !dedicated(name) || name == control)
         || std::env::var_os(BATCH_NAMESPACE).is_some()
         || std::env::var_os(REPLICATION).is_some()
     {
@@ -36,44 +81,53 @@ pub async fn build_scoped(shared: &Shared, target: &str) -> Result<Box<dyn Servi
         .by_name(&control)
         .await
         .map_err(|e| e.to_string())?;
-    let ns = registry.by_name(target).await.map_err(|e| e.to_string())?;
-    if owner.id() == ns.id() {
-        return Err("restore control and target share a namespace ID".into());
+    if !eligible(&owner, &control, current) {
+        return Err("restore needs a registered local control namespace".into());
     }
-    for (entry, name) in [(&owner, control.as_str()), (&ns, target)] {
-        if entry.name() != name
-            || entry.id() == SYSTEM_NAMESPACE_ID
-            || entry.state() != NamespaceState::Registered
-            || entry.is_global()
-            || entry.active_cluster_name() != current
+    let mut allowed = HashMap::new();
+    for &target in targets {
+        let ns = registry.by_name(target).await.map_err(|e| e.to_string())?;
+        if !eligible(&ns, target, current)
+            || owner.id() == ns.id()
+            || allowed.insert(ns.id().to_owned(), target.to_owned()).is_some()
         {
-            return Err("restore needs two distinct registered local namespaces".into());
+            return Err("restore needs distinct registered local targets".into());
         }
     }
     let manager = schedule_invariants::store(
         &shared.config.persistence,
         &shared.dynamic_config,
-        shared.namespaces.clone(),
+        registry.clone(),
         shared.metrics.clone(),
     )
     .await?;
-    let visibility = RestoreVisibility::new(manager, ns.id().into(), target.into())?;
     let admin = shared.clients.admin(current).map_err(|e| e.to_string())?;
     let local = current.to_owned();
-    let provider = Provider::for_namespace(
-        ns.id().into(),
-        shared.namespaces.clone(),
-        Arc::new(move |cluster| {
-            if cluster != local {
-                return Err(ServiceError::invalid_argument("non-local restore request"));
-            }
-            Ok(admin.clone())
-        }),
-        current.to_owned(),
-        Arc::new(visibility),
-        shared.dynamic_config.clone(),
-    );
-    super::build_with_restore(shared, Some(Arc::new(provider))).await
+    let dial: temporal_worker::dlq::Dial = Arc::new(move |cluster| {
+        if cluster != local {
+            return Err(ServiceError::invalid_argument("non-local restore request"));
+        }
+        Ok(admin.clone())
+    });
+    let mut providers = HashMap::new();
+    for (id, name) in allowed {
+        let visibility = RestoreVisibility::new(manager.clone(), id.clone(), name.clone())?;
+        let provider = Provider::for_namespace(
+            id.clone(),
+            registry.clone(),
+            dial.clone(),
+            current.to_owned(),
+            Arc::new(visibility),
+            shared.dynamic_config.clone(),
+        );
+        providers.insert(id, (name, provider));
+    }
+    let routes = Targets {
+        registry: registry.clone(),
+        local: current.to_owned(),
+        providers,
+    };
+    super::build_with_restore(shared, Some(Arc::new(routes))).await
 }
 
 pub struct RestoreVisibility {
