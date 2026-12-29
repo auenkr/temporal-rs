@@ -435,7 +435,8 @@ impl Store for SqlStore {
             .unwrap_or_else(time::now);
         let mut converter = converter.with_query_time(query_time);
         let params = Self::params(query, &store, &mut converter)?;
-        let (sql, args) = select_statement(&store, &params, page_size, token.as_ref());
+        let (sql, args) = select_statement(&store, &params, page_size, token.as_ref())
+            .map_err(|e| read_error(query.operation, e))?;
 
         let rows = self
             .db
@@ -452,10 +453,10 @@ impl Store for SqlStore {
         let next_page_token = match (executions.last(), rows.last()) {
             (Some(last), Some(row)) if full => PageToken {
                 close_time: match row.opt_time(7) {
-                    Ok(None) => PageToken::max_close_time(),
-                    _ => last.close_time,
+                    Ok(None) => PageToken::max_close_time().into(),
+                    _ => last.close_time.into(),
                 },
-                start_time: last.start_time,
+                start_time: last.start_time.into(),
                 run_id: last.run_id.clone(),
                 query_time: Some(query_time),
             }

@@ -1,4 +1,4 @@
-use temporal_persistence::sql::db::{Dialect, Value, args};
+use temporal_persistence::sql::db::{DbError, Dialect, Value, args};
 use temporal_searchattribute::sadefs;
 
 use super::{PageToken, SqlExpr, SqlQueryConverter};
@@ -148,7 +148,7 @@ pub fn select_statement(
     params: &QueryParams<SqlExpr>,
     page_size: i32,
     token: Option<&PageToken>,
-) -> (String, Vec<Value>) {
+) -> Result<(String, Vec<Value>), DbError> {
     let dialect = converter.dialect();
     let close = converter.close_time();
     let mut conditions = Vec::new();
@@ -162,13 +162,15 @@ pub fn select_statement(
              OR ({close} = ? AND start_time < ?) OR {close} < ?)",
             id = id_placeholder(dialect),
         ));
+        let close_time = token.close_time.to_value(dialect)?;
+        let start_time = token.start_time.to_value(dialect)?;
         args.extend(args![
-            token.close_time,
-            token.start_time,
+            close_time.clone(),
+            start_time.clone(),
             &token.run_id,
-            token.close_time,
-            token.start_time,
-            token.close_time,
+            close_time.clone(),
+            start_time,
+            close_time,
         ]);
     }
     args.push(page_size.into());
@@ -185,7 +187,7 @@ pub fn select_statement(
         "SELECT {fields} FROM {}{where_} ORDER BY {close} DESC, start_time DESC, run_id LIMIT ?",
         tables(dialect)
     );
-    (sql, args)
+    Ok((sql, args))
 }
 
 /// Selects the columns of `GROUP BY` and the count.
@@ -253,7 +255,7 @@ mod tests {
     fn selects_pages() {
         let converter = SqlQueryConverter::new(Dialect::Postgres);
         let params = params(&converter, false);
-        let (sql, args) = select_statement(&converter, &params, 10, None);
+        let (sql, args) = select_statement(&converter, &params, 10, None).unwrap();
         let close = "coalesce(close_time, '9999-12-31 23:59:59')";
         assert_eq!(
             sql,
@@ -265,7 +267,8 @@ mod tests {
         );
         assert_eq!(args.len(), 1);
 
-        let (sql, args) = select_statement(&converter, &params, 10, Some(&PageToken::default()));
+        let (sql, args) =
+            select_statement(&converter, &params, 10, Some(&PageToken::default())).unwrap();
         assert!(sql.contains(&format!(
             " WHERE (namespace_id = 'ns') AND (({close} = ? AND start_time = ? AND run_id > ?::bpchar) \
              OR ({close} = ? AND start_time < ?) OR {close} < ?) ORDER BY "
