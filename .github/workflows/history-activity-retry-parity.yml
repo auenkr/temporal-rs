@@ -1,7 +1,5 @@
 name: History activity retry parity
 on:
-  push:
-    branches: [wip/dec30-check-combined-activity]
   workflow_dispatch:
 permissions:
   contents: read
