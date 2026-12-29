@@ -1,7 +1,5 @@
 name: Read-only namespace DLQ readiness
 on:
-  push:
-    branches: [wip/dec29-acb703-dlq-readiness]
   workflow_dispatch:
 permissions:
   contents: read
