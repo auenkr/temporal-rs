@@ -249,3 +249,14 @@ All twelve roots stayed paused with token 1 and zero targets. Describe remained 
 LIST_PAUSED_PREACK uses an Actions-only Go overlay and Rust checkout instrumentation to hold the source after the CHASM visibility upsert returns success. The observer matched each open row's version to its scheduler visibility task and a PID, run and task marker. With History killed and reaped, all twelve tasks remained present with no persisted acknowledgement (reported high watermark 0). The other binary returned success for the same tasks under its own PID. Task IDs repeat across shards, so run identity matters.
 
 All four fixtures retained exactly three rows with identical complete contents, xmin and ctid after replay and again after the public API checks. No duplicate publication or physical rewrite was observed. All twelve schedules remained paused with token 1, stable Describe, successful same-request replay, exact AlreadyExists conflicts and zero targets. Both database observers were read-only. No triggers, activation, production hooks or backfill. This checks replay through the final API assertions, without measuring eventual queue cleanup or counting internal attempts.
+
+## Eventual paused visibility checkpoint and removal
+
+[Run 52510089678](https://github.com/auenkr/temporal-rs/actions/runs/52510089678) passed on 4e1f92d5745cc28ce8001acab053c09c28a469a1 with pinned Go 6f1263af4e13f70502187053004d4680d582e043. Both Frontends passed against unchanged Go Matching in each direction.
+
+- [Go to Rust History](https://github.com/auenkr/temporal-rs/actions/runs/52510089678/job/162453405935), artifact 18140358857. Removal observed at 21–28s and durable acknowledgement at 5m22s–5m32s.
+- [Rust to Go History](https://github.com/auenkr/temporal-rs/actions/runs/52510089678/job/162453405398), artifact 18139524187. Removal observed at 24–25s and durable acknowledgement at 5m24s–5m28s.
+
+LIST_PAUSED_CHECKPOINT starts a separate seven-minute read-only observation after successful replay and API assertions. Once per second, one SQL statement per task reads the persisted shard and tests queue row presence by shard and task ID. Pinned Go queues.IsTaskAcked evaluates the visibility queue state for the original CHASM task. All twelve went from present and unacknowledged to absent and unacknowledged before reaching absent and acknowledged. Row removal alone would have reported completion about five minutes early.
+
+At completion the successor PID, original schedule runs and three visibility rows per fixture (including xmin and ctid) were unchanged, with zero target executions. Token 1 and paused Describe were checked during replay. Times are rounded from observation start, not crash timestamps or service guarantees. This run did not restart History again during the gap. Only the outer test budget was extended for observation. No RPC deadline changes, queue tuning, activation or manual database changes.
