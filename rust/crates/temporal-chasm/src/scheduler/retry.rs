@@ -185,10 +185,11 @@ mod tests {
     use prost::Message;
     use std::{collections::BTreeSet, fs, sync::Arc};
     use temporal_common::error::RpcStatus;
+    use temporal_persistence::manager::execution::ChasmNode;
     use temporal_proto::temporal::{
         api::{common::v1::WorkflowType, workflowservice::v1::StartWorkflowExecutionRequest},
         server::{
-            api::persistence::v1::{ChasmComponentAttributes, ChasmNode, chasm_node_metadata},
+            api::persistence::v1::{ChasmComponentAttributes, chasm_node_metadata},
             chasm::lib::scheduler::proto::v1::SchedulerMigrationState,
         },
     };
@@ -215,7 +216,7 @@ mod tests {
     }
 
     fn attributes(node: &ChasmNode) -> &ChasmComponentAttributes {
-        match node.metadata.as_ref().unwrap().attributes.as_ref() {
+        match node.metadata.attributes.as_ref() {
             Some(chasm_node_metadata::Attributes::ComponentAttributes(a)) => a,
             other => panic!("unexpected attributes {other:?}"),
         }
