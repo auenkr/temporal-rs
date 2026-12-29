@@ -1,14 +1,19 @@
 name: Global Worker lease aggregation
 on:
   push:
-    branches: [wip/dec29-global-turnover]
+    branches: [wip/dec29-turnover-rust-history]
     paths: ['rust/**', 'evals/**', '.github/workflows/global-worker-lease.yml']
   workflow_dispatch:
     inputs:
       peers:
-        description: Frontend and Matching pair, split pairs, or six Worker crash cases with Go peers
+        description: Frontend and Matching pair, split pairs, single crash or repeated turnover
         type: choice
         options: [go, rust, split, crash, turnover]
+        default: go
+      turnover_history:
+        description: History implementation for repeated turnover only
+        type: choice
+        options: [go, rust]
         default: go
 permissions:
   contents: read
@@ -20,7 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         worker: [go, rust]
-        history: ${{ fromJSON((!inputs.peers || inputs.peers == 'crash' || inputs.peers == 'turnover') && '["go"]' || '["go","rust"]') }}
+        history: ${{ fromJSON((!inputs.peers || (inputs.peers == 'turnover' && inputs.turnover_history == 'rust')) && '["rust"]' || (inputs.peers == 'crash' || inputs.peers == 'turnover') && '["go"]' || '["go","rust"]') }}
         peers: ${{ fromJSON(inputs.peers == 'split' && '["go-rust","rust-go"]' || inputs.peers == 'rust' && '["rust"]' || '["go"]') }}
         replacement: ${{ fromJSON((!inputs.peers || inputs.peers == 'crash' || inputs.peers == 'turnover') && '["go","rust","overlay"]' || '["none"]') }}
     services:
