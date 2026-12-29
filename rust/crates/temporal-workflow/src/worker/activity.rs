@@ -251,20 +251,20 @@ impl Shared {
             }
             Err(error) => {
                 tracing::warn!(%error, "RecordActivityHeartbeat with error");
+                // An activity goes on after a server that was unavailable for as long as the call
+                // may take. It has timed out only if the server says so.
                 let gone = matches!(
                     error.kind(),
                     ErrorKind::NotFound(_)
                         | ErrorKind::NamespaceNotActive(_)
                         | ErrorKind::NamespaceNotFound(_)
                 );
-                // After errors that went on for so long the activity has timed out by now.
-                let is_final = gone || super::rpc::is_retryable(&error);
-                if is_final {
+                if gone {
                     cancel.cancel();
                 }
                 Answer {
                     cancel_requested: false,
-                    is_final,
+                    is_final: gone,
                 }
             }
         }

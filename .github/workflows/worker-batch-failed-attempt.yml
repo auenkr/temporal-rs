@@ -44,7 +44,7 @@ jobs:
           grep -oE 'heartbeat [a-z-]+: .*' "$RUNNER_TEMP/rust.log" | grep -v ' stop-held: ' | sort > "$RUNNER_TEMP/rust.heartbeat"
           diff -u "$RUNNER_TEMP/go.heartbeat" "$RUNNER_TEMP/rust.heartbeat"
           cargo test --locked -p temporal-workflow
-          cargo test --locked -p temporal-worker --lib batcher::
+          cargo test --locked -p temporal-worker --lib
           cargo clippy --locked -p temporal-workflow --all-targets -- -D warnings
   live:
     runs-on: ubuntu-24.04

@@ -27,8 +27,8 @@ import (
 // what the server has. A failed attempt sends a buffered checkpoint. The Go SDK gives up one that
 // its heartbeat timer already sent, so that attempt leaves the checkpoint before it. The same goes
 // for a heartbeat that gets no answer until the server times the attempt out. A Worker that is told
-// to stop also ends the attempt. Whether the Go SDK still delivers the checkpoint then is a race, so
-// only the Rust Worker has to.
+// to stop also ends the attempt. The Go SDK cancels the delivery of the checkpoint right after it
+// started, so only the Rust Worker has to deliver it.
 func TestBatchFailedAttempt(t *testing.T) {
 	if os.Getenv("BATCH_FLUSH_TEST") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" {
 		t.Skip("requires disposable Actions batch fixture")

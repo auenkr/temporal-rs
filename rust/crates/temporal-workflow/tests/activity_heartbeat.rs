@@ -336,7 +336,7 @@ async fn an_activity_outlives_a_heartbeat_that_ran_out_of_time() {
     assert_eq!(events, "canceled false, stored 2, ended completed");
 }
 
-/// The Go SDK starts to send what it held back, but may cancel that at once.
+/// The Go SDK starts to send what it held back too, but cancels that at once.
 #[tokio::test]
 async fn a_stopping_worker_sends_what_it_held_back() {
     let events = run("stop-sent", Case::StopSent).await;

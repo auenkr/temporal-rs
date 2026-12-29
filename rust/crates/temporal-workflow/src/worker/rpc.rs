@@ -40,7 +40,7 @@ pub(super) struct Client {
 }
 
 /// The errors that the Go SDK repeats a call after.
-pub(super) fn is_retryable(error: &ServiceError) -> bool {
+fn is_retryable(error: &ServiceError) -> bool {
     let codes = [
         Code::Aborted,
         Code::ResourceExhausted,
@@ -126,7 +126,8 @@ impl Client {
         self.call_within(CALL_TIMEOUT, request, send).await
     }
 
-    /// Repeats the call until it succeeds or `timeout` is over.
+    /// Repeats the call until it succeeds or `timeout` is over. Like in the Go SDK, the latter is
+    /// an exceeded deadline whatever the calls failed with, and not an error to repeat calls after.
     pub async fn call_within<Q: Clone, T, F>(
         &self,
         timeout: Duration,
@@ -147,8 +148,13 @@ impl Client {
             attempt += 1;
             let delay = backoff::exponential(go::Duration::from_millis(200), 2.0, attempt);
             let delay = backoff::jitter(delay.min(go::Duration::from_secs(6)), 0.2).to_std();
-            if !is_retryable(&error) || Instant::now() + delay >= deadline {
+            if !is_retryable(&error) {
                 return Err(error);
+            }
+            if Instant::now() + delay >= deadline {
+                tokio::time::sleep_until(deadline).await;
+                let message = format!("context deadline exceeded: {error}");
+                return Err(Status::deadline_exceeded(message).into());
             }
             tokio::time::sleep(delay).await;
         }
