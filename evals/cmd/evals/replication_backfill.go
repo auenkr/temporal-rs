@@ -706,6 +706,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				batch.ReplicationTasks, pending = pending, nil
 			}
 		} else if batch != nil && r.cleanup != nil {
+			if liveMapped() {
+				for _, task := range batch.ReplicationTasks {
+					r.cleanup.route(task, strings.Join(md.Get("temporal-server-shard-id"), ""), strings.Join(md.Get("temporal-client-shard-id"), ""))
+				}
+			}
 			if stream != 0 {
 				for _, task := range batch.ReplicationTasks {
 					r.cleanup.observe(task)

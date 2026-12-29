@@ -130,7 +130,7 @@ func awaitRestoreFor(ctx context.Context, duration time.Duration, label string, 
 }
 
 func (c *restoreCluster) start(ctx context.Context, offset int) error {
-	if unequalCleanup() {
+	if unequalCleanup() && !liveMapped() {
 		return c.startWithPeers(ctx, offset, "go")
 	}
 	if offset == 1000 && os.Getenv("NATIVE_STREAM") == "true" && os.Getenv("NATIVE_GO_TAKEOVER") == "true" {

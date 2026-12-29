@@ -1,10 +1,10 @@
-//! One inbound Admin replication stream per owned shard and enabled peer.
+//! One inbound Admin replication stream per mapped shard pair and enabled peer.
 use super::{ShardContext, ShardController};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use temporal_client::history::{ClusterShardId, encode_cluster_shards};
-use temporal_common::shard::workflow_shard;
+use temporal_common::shard::{compatible, map_shard, workflow_shard};
 use temporal_dynamicconfig::keys;
 use temporal_history::error::{Error, Result};
 use temporal_proto::temporal::server::api::{
@@ -48,26 +48,40 @@ impl Receiver {
                 {
                     continue;
                 }
-                if peer.shard_count != self.shards {
-                    tracing::warn!(%name, remote = peer.shard_count, local = self.shards, "replication requires equal shard counts");
+                let source_count = peer.shard_count;
+                if !compatible(self.shards, source_count) {
+                    tracing::warn!(%name, source_count, local = self.shards, "incompatible replication shard counts");
                     continue;
                 }
-                for shard_id in controller.shard_ids() {
+                let pairs = controller.shard_ids().into_iter().flat_map(|local| {
+                    map_shard(self.shards, source_count, local)
+                        .into_iter()
+                        .map(move |source| (local, source))
+                });
+                for (local, source) in pairs {
                     let key = (
                         name.clone(),
                         peer.rpc_address.clone(),
                         peer.initial_failover_version,
-                        shard_id,
+                        source_count,
+                        local,
+                        source,
                     );
                     wanted.insert(key.clone());
                     streams.entry(key).or_insert_with(|| {
                         let receiver = self.clone();
                         let controller = controller.clone();
                         let remote = name.clone();
-                        let server = ClusterShardId { cluster_id: peer.initial_failover_version as i32, shard_id };
+                        let server = ClusterShardId {
+                            cluster_id: peer.initial_failover_version as i32,
+                            shard_id: source,
+                        };
                         AbortOnDropHandle::new(tokio::spawn(async move {
-                            if let Err(error) = receiver.consume(&controller, &remote, server).await {
-                                tracing::warn!(%remote, shard_id, %error, "History replication stream stopped before acknowledgement");
+                            if let Err(error) = receiver
+                                .consume(&controller, &remote, server, source_count, local)
+                                .await
+                            {
+                                tracing::warn!(%remote, local, source, %error, "History replication stream stopped before acknowledgement");
                             }
                         }))
                     });
@@ -83,10 +97,12 @@ impl Receiver {
         controller: &ShardController,
         remote: &str,
         server: ClusterShardId,
+        source_count: i32,
+        local: i32,
     ) -> Result<()> {
         let client = ClusterShardId {
             cluster_id: self.clusters.cluster_id() as i32,
-            shard_id: server.shard_id,
+            shard_id: local,
         };
         let shard = controller.shard(client.shard_id)?;
         let engine = shard.engine().await?;
@@ -109,6 +125,16 @@ impl Receiver {
             }
             let ack = progress.advance(&batch)?;
             for task in batch.replication_tasks {
+                if source_count != self.shards {
+                    let Some(HistoryTaskAttributes(history)) = &task.attributes else {
+                        return Err(Error::NotPorted("unequal-shard non-HistoryV2 replication"));
+                    };
+                    if workflow_shard(&history.namespace_id, &history.workflow_id, source_count)
+                        != server.shard_id
+                    {
+                        return Err(Error::invalid_argument("wrong replication source shard"));
+                    }
+                }
                 if let Some(VerifyVersionedTransitionTaskAttributes(verify)) = task.attributes {
                     if workflow_shard(&verify.namespace_id, &verify.workflow_id, self.shards)
                         != client.shard_id

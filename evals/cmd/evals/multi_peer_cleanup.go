@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dgryski/go-farm"
+	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
@@ -23,6 +24,48 @@ import (
 type cleanupGate struct {
 	prefix, target, held, passed atomic.Int64
 	released                     atomic.Bool
+	wrong                        atomic.Bool
+	fanin                        atomic.Int64
+}
+
+func liveMapped() bool {
+	return unequalCleanup() && os.Getenv("LIVE_MAPPED") == "true"
+}
+
+func (g *cleanupGate) route(task *rep.ReplicationTask, source, target string) {
+	a := task.GetHistoryTaskAttributes()
+	if !strings.HasPrefix(a.GetWorkflowId(), "cleanup-") {
+		return
+	}
+	hash := farm.Fingerprint32([]byte(a.NamespaceId + "_" + a.WorkflowId))
+	if fmt.Sprint(hash%4+1) != source || fmt.Sprint(hash%8+1) != target {
+		g.wrong.Store(true)
+	}
+	if strings.HasPrefix(a.WorkflowId, "cleanup-fanin-") {
+		g.fanin.Store(task.SourceTaskId)
+	}
+	fmt.Printf("mapped delivery source=%s standby=%s task=%d workflow=%s\n", source, target, task.SourceTaskId, a.WorkflowId)
+}
+
+// Source shards 1 and 3 both feed replica shard 1. Check independent progress
+// on 3 even while the other sender's reader for standby shard 5 is held.
+func faninReady(ctx context.Context, db *workerCluster, id int64) error {
+	row, err := db.sql(ctx, "SELECT encode(data,'hex') FROM shards WHERE shard_id=3")
+	if err != nil {
+		return err
+	}
+	data, err := hex.DecodeString(row)
+	var shard pb.ShardInfo
+	if err != nil || proto.Unmarshal(data, &shard) != nil {
+		return fmt.Errorf("invalid source shard 3")
+	}
+	for _, reader := range []int64{2<<32 | 3, 2<<32 | 7, 3<<32 | 1} {
+		scopes := shard.QueueStates[3].GetReaderStates()[reader].GetScopes()
+		if len(scopes) != 1 || scopes[0].GetRange().GetInclusiveMin().GetTaskId() <= id {
+			return fmt.Errorf("shard 3 reader %d not beyond %d", reader, id)
+		}
+	}
+	return nil
 }
 
 func (g *cleanupGate) observe(task *rep.ReplicationTask) {
@@ -93,7 +136,7 @@ func cleanupRead(ctx context.Context, db *workerCluster, prefix, target int64) (
 
 func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g *cleanupGate) error {
 	binary := os.Getenv("GO_SERVER")
-	takeover := unequalCleanup() && os.Getenv("RESTORE_RUST_PEERS") == "sender-rust"
+	takeover := unequalCleanup() && !liveMapped() && os.Getenv("RESTORE_RUST_PEERS") == "sender-rust"
 	if !unequalCleanup() && os.Getenv("RESTORE_RUST_PEERS") == "sender-rust" {
 		binary = os.Getenv("RUST_SERVER")
 	}
@@ -101,6 +144,9 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 		want := os.Getenv("RUST_SERVER")
 		if cell == a || unequalCleanup() {
 			want = binary
+		}
+		if liveMapped() && (cell == a) == (os.Getenv("RESTORE_RUST_PEERS") == "sender") {
+			want = os.Getenv("RUST_SERVER")
 		}
 		if len(cell.peers) != 2 || cell.peers[0].Path != want {
 			return fmt.Errorf("unexpected History on %s", cell.name)
@@ -117,17 +163,28 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 		if err != nil || s.slow <= 0 || s.fast <= 0 || s.sibling <= 0 {
 			return fmt.Errorf("readers not initialized: %v", err)
 		}
+		if liveMapped() {
+			return faninReady(ctx, db, 0)
+		}
 		return nil
 	}); err != nil {
 		return err
 	}
 	var runs []*common.WorkflowExecution
-	for _, label := range []string{"prefix", "target"} {
+	labels := []string{"prefix", "target"}
+	if liveMapped() {
+		labels = append(labels, "fanin")
+	}
+	for _, label := range labels {
 		req := smokeStartRequest(ns)
 		req.WorkflowId = shardOnePrefixed(d.NamespaceInfo.Id, "cleanup-"+label+"-")
 		// Source shard 1 maps to standby shards 1 and 5. Hold only 5.
-		for unequalCleanup() && farm.Fingerprint32([]byte(d.NamespaceInfo.Id+"_"+req.WorkflowId))%8 != 4 {
-			req.WorkflowId = shardOnePrefixed(d.NamespaceInfo.Id, "cleanup-"+label+"-")
+		dest := uint32(4)
+		if liveMapped() {
+			dest = map[string]uint32{"prefix": 0, "target": 4, "fanin": 6}[label]
+		}
+		for unequalCleanup() && farm.Fingerprint32([]byte(d.NamespaceInfo.Id+"_"+req.WorkflowId))%8 != dest {
+			req.WorkflowId = "cleanup-" + label + "-" + uuid.NewString()
 		}
 		req.WorkflowExecutionTimeout = durationpb.New(10 * time.Minute)
 		res, err := a.workflow.StartWorkflowExecution(ctx, req)
@@ -170,6 +227,14 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 	var expected string
 	prefix := g.prefix.Load()
 	if err := awaitRestore(ctx, "one durable ACK and one held", func(ctx context.Context) error {
+		if liveMapped() {
+			if g.fanin.Load() <= 0 || g.wrong.Load() {
+				return fmt.Errorf("missing or incorrect mapped task delivery")
+			}
+			if err := faninReady(ctx, db, g.fanin.Load()); err != nil {
+				return err
+			}
+		}
 		id := g.target.Load()
 		s, err := cleanupRead(ctx, db, prefix, id)
 		if err != nil || id <= prefix || g.held.Load() <= id || s.fast <= id || s.sibling <= id || s.slow <= prefix || s.slow > id || !s.prefix {
@@ -229,6 +294,12 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 				return fmt.Errorf("premature progress slow=%d target=%d", s.slow, id)
 			}
 			if !s.prefix && time.Since(start) >= 72*time.Second {
+				if liveMapped() {
+					if err := faninReady(ctx, db, g.fanin.Load()); err != nil {
+						return err
+					}
+					fmt.Printf("mapped fanin durable source=3 task=%d standby=3,7 replica=1\n", g.fanin.Load())
+				}
 				if unequalCleanup() {
 					fmt.Printf("cleanup mapped 4-to-8 shard1=%d shard5=%d 4-to-2 shard1=%d\n", s.sibling, s.slow, s.fast)
 				}
@@ -257,6 +328,9 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 				}
 			}
 			if s.task == "absent" {
+				if g.wrong.Load() {
+					return fmt.Errorf("wrong mapped delivery")
+				}
 				if ack.IsZero() || s.slow <= id {
 					return fmt.Errorf("target removed without both durable ACKs")
 				}

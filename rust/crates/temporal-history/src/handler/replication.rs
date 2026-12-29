@@ -9,6 +9,7 @@ use std::time::Duration;
 use stream_workflow_replication_messages_request::Attributes::SyncReplicationState;
 use stream_workflow_replication_messages_response::Attributes::Messages;
 use temporal_client::history::decode_cluster_shards;
+use temporal_common::shard::{compatible, verify_shard_mapping, workflow_shard};
 use temporal_persistence::manager::history::ReadHistoryBranchRequest;
 use temporal_persistence::types::{WorkflowKeyRequest, workflow_archetype_id};
 use temporal_persistence::version_history;
@@ -26,6 +27,13 @@ pub(super) fn end(shard: &dyn ShardContext) -> i64 {
     shard
         .queue_exclusive_high_read_watermark(Category::REPLICATION)
         .task_id
+}
+
+fn valid_pair(source: i32, target: i32, server: i32, client: i32) -> bool {
+    compatible(source, target)
+        && (1..=source).contains(&server)
+        && (1..=target).contains(&client)
+        && verify_shard_mapping(source, target, server, client).is_ok()
 }
 
 impl HistoryHandler {
@@ -72,17 +80,21 @@ impl HistoryHandler {
         let flag = temporal_dynamicconfig::keys::ENABLE_SEPARATE_REPLICATION_ENABLE_FLAG
             .get(&self.dynamic_config)
             .get();
+        let target_count = clusters
+            .all_cluster_info()
+            .get(&remote)
+            .filter(|peer| peer.is_replication_enabled(flag))
+            .map(|peer| peer.shard_count)
+            .ok_or_else(|| Status::invalid_argument("invalid replication shard pair"))?;
         if !clusters.is_global_namespace_enabled()
             || i64::from(server.cluster_id) != clusters.cluster_id()
-            || client.shard_id != server.shard_id
             || client.cluster_id == server.cluster_id
-            || !clusters
-                .all_cluster_info()
-                .get(&remote)
-                .is_some_and(|peer| {
-                    peer.is_replication_enabled(flag)
-                        && peer.shard_count == services.config.shard_count
-                })
+            || !valid_pair(
+                services.config.shard_count,
+                target_count,
+                server.shard_id,
+                client.shard_id,
+            )
         {
             return Err(Status::invalid_argument("invalid replication shard pair"));
         }
@@ -97,6 +109,8 @@ impl HistoryHandler {
             .unwrap_or_else(|| end(shard.as_ref()));
         let sender = Sender {
             shard,
+            target_count,
+            target_shard: client.shard_id,
             remote,
             reader,
             cursor,
@@ -160,6 +174,8 @@ struct Sender {
     activity_bases:
         std::collections::VecDeque<(i64, crate::tasks::WorkflowKey, pb::VersionedTransition)>,
     shard: Arc<dyn ShardContext>,
+    target_count: i32,
+    target_shard: i32,
     remote: String,
     reader: i64,
     cursor: i64,
@@ -271,9 +287,28 @@ impl Sender {
     async fn convert(&mut self, task: Task) -> Result<Option<ReplicationTask>> {
         let key = task.workflow_key;
         let services = self.shard.services();
+        // Each mapped reader scans the source range, but only the destination
+        // that owns this workflow receives its payload.
+        if self.target_count != services.config.shard_count {
+            if workflow_shard(&key.namespace_id, &key.workflow_id, services.config.shard_count)
+                != self.shard.shard_id()
+            {
+                return Err(Error::invalid_argument("wrong replication source shard"));
+            }
+            if workflow_shard(&key.namespace_id, &key.workflow_id, self.target_count)
+                != self.target_shard
+            {
+                return Ok(None);
+            }
+        }
         let ns = services.namespaces.by_id(&key.namespace_id).await?;
         if !ns.is_global() || !ns.cluster_names().contains(&self.remote) {
             return Ok(None);
+        }
+        if self.target_count != services.config.shard_count
+            && !matches!(&task.kind, TaskKind::HistoryReplication(_))
+        {
+            return Err(Error::NotPorted("unequal-shard non-HistoryV2 replication"));
         }
         if let TaskKind::SyncVersionedTransition(ref sync) = task.kind {
             use temporal_proto::temporal::server::api::replication::v1 as rep;
@@ -582,6 +617,21 @@ fn validate_ack(prior: i64, sent: i64, id: i64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_mapped_replication_shards_can_open_readers() {
+        assert!(valid_pair(4, 8, 1, 5));
+        assert!(valid_pair(8, 4, 5, 1));
+        assert!(valid_pair(4, 2, 3, 1));
+        assert!(valid_pair(4, 4, 4, 4));
+        assert!(!valid_pair(4, 4, 1, 2));
+        assert!(!valid_pair(4, 8, 1, 6));
+        assert!(!valid_pair(4, 8, 1, 9));
+        assert!(!valid_pair(4, 2, 0, 2));
+        assert!(!valid_pair(4, 6, 1, 1));
+        assert!(!valid_pair(4, 0, 1, 1));
+        assert!(!valid_pair(-1, 4, 1, 1));
+    }
 
     #[test]
     fn acknowledgements_cannot_rewind_or_skip_unsent_tasks() {

@@ -9,8 +9,9 @@ pub fn workflow_shard(namespace_id: &str, workflow_id: &str, shard_count: i32) -
     ((hash % shard_count as u32) as i32).wrapping_add(1)
 }
 
-fn compatible(a: i32, b: i32) -> bool {
-    a.wrapping_rem(b) == 0 || b.wrapping_rem(a) == 0
+/// Counts accepted by the mapping helpers. Check peer metadata before calling them.
+pub fn compatible(a: i32, b: i32) -> bool {
+    a > 0 && b > 0 && (a % b == 0 || b % a == 0)
 }
 
 /// The shards of a cluster with `target_count` shards that hold the workflows of `source_shard`.
