@@ -15,6 +15,9 @@ on:
       ack_trace:
         type: boolean
         default: false
+      swap_callback_sender:
+        type: boolean
+        default: false
       rust_callback_sender:
         type: boolean
         default: false
@@ -87,6 +90,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      NEXUS_SENDER_SWAP: ${{ inputs.swap_callback_sender && 'true' || 'false' }}
       NEXUS_RUST_SENDER: ${{ inputs.rust_callback_sender && 'true' || 'false' }}
       NEXUS_AUTOMATIC: ${{ inputs.automatic_callback && 'true' || 'false' }}
       NEXUS_STOPPED_CALLBACK: ${{ inputs.stopped_callback && 'true' || 'false' }}
@@ -316,9 +320,11 @@ jobs:
           if [[ $NEXUS_AUTOMATIC == true ]]; then
             test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
             dir="$RUNNER_TEMP/nexus-history-tls"
-            if [[ $NEXUS_RUST_SENDER != true ]]; then
+            if [[ $NEXUS_RUST_SENDER != true || $NEXUS_SENDER_SWAP == true ]]; then
+              output=sender
+              if [[ $NEXUS_SENDER_SWAP == true ]]; then output=sender-go; fi
               python3 ../evals/nexus/observe-sender.py "$dir"
-              go build -overlay "$dir/sender.json" -o "$dir/sender" ./cmd/server
+              go build -overlay "$dir/sender.json" -o "$dir/$output" ./cmd/server
             fi
           fi
       - name: Check pinned Go heartbeat capture assertions without the Matching overlay
@@ -461,6 +467,17 @@ jobs:
             pairs=1
             if [[ $side == rust ]]; then pairs=3; fi
             trace=results/$side.trace
+            if [[ $NEXUS_SENDER_SWAP == true ]]; then
+              test "$(grep -c '^Sender takeover ' "$trace")" = "$pairs"
+              test "$(grep -Fxc 'Sender SQL and Describe state=BackingOff attempt=1 equal=true' "$trace")" = "$((2*pairs))"
+              test "$(grep -Fxc 'Sender SQL and Describe state=Succeeded attempt=2 equal=true' "$trace")" = "$pairs"
+              if [[ $side == go ]]; then
+                test "$(grep -c '^Sender takeover go->rust ' "$trace")" = 1
+              else
+                test "$(grep -c '^Sender takeover rust->go ' "$trace")" = 2
+                test "$(grep -c '^Sender takeover go->rust ' "$trace")" = 1
+              fi
+            fi
             for role in wrong foreign; do
               test "$(grep -Ec "^Nexus TLS control $role hellos=[1-9][0-9]* requests=0 backoff=1$" "$trace")" = "$((2*pairs))"
             done

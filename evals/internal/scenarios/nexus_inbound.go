@@ -37,16 +37,27 @@ func NexusInbound(owner, scenario string) Scenario {
 		if owner == cluster.Rust {
 			pairs = append(pairs, [2]string{owner, owner}, [2]string{cluster.Go, owner})
 		}
+		var sender *senderHistory
+		if os.Getenv("NEXUS_SENDER_SWAP") == "true" {
+			sender = &senderHistory{}
+			defer sender.stop()
+			if err := sender.launch(ctx, owner); err != nil {
+				return err
+			}
+		}
 		for _, pair := range pairs {
-			if err := inboundRound(ctx, env, pair[0], pair[1], scenario == "nexus_tls_successor"); err != nil {
+			if err := inboundRound(ctx, env, pair[0], pair[1], scenario == "nexus_tls_successor", sender); err != nil {
 				return fmt.Errorf("inbound %s->%s: %w", pair[0], pair[1], err)
 			}
+		}
+		if sender != nil {
+			return sender.stop()
 		}
 		return nil
 	}}
 }
 
-func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS bool) error {
+func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS bool, sender *senderHistory) error {
 	if err := env.Cluster.SwapHistory(ctx, from); err != nil {
 		return err
 	}
@@ -101,7 +112,7 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 	}
 	var automatic *automaticCallback
 	if os.Getenv("NEXUS_AUTOMATIC") == "true" {
-		automatic = &automaticCallback{}
+		automatic = &automaticCallback{history: sender}
 		defer automatic.close()
 		if err := automatic.prepare(ctx, env, ns.GetNamespaceInfo().GetId()); err != nil {
 			return fmt.Errorf("prepare automatic sender: %w", err)

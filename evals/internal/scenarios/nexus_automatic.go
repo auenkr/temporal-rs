@@ -22,6 +22,7 @@ import (
 
 // Only the independent Go History callback executor submits this operation.
 type automaticCallback struct {
+	history  *senderHistory
 	op       inboundOperation
 	sender   client.Client
 	worker   worker.Worker
@@ -169,6 +170,9 @@ func (a *automaticCallback) start(ctx context.Context, env *Env) error {
 		return err
 	}
 	fmt.Println("Native sender stopped http=503 retryHeaders=0 attempt=1 backingOff=true sql=unchanged")
+	if a.history != nil {
+		return a.replaceSender(ctx, env)
+	}
 	return nil
 }
 
@@ -194,6 +198,14 @@ func (a *automaticCallback) recovered(ctx context.Context, env *Env) error {
 }
 
 func (a *automaticCallback) cold(ctx context.Context, env *Env) error {
+	if a.history != nil {
+		if err := a.history.check(ctx); err != nil {
+			return err
+		}
+		if _, err := a.stored(ctx, 2); err != nil {
+			return err
+		}
+	}
 	if err := a.responses(true); err != nil {
 		return err
 	}
