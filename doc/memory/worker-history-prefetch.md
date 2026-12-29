@@ -44,5 +44,35 @@ passed both focused jobs. The separate unit job was excluded.
 Both replacements finished on attempt two after heartbeat timeout with
 three successes, two expected errors, 199 skips, three pages and no cursor.
 The remaining tree and node checks passed. The overlap test measures
-progress under a stalled row. Sustained database throughput and MySQL
-handoff were not measured here. Stock activation and guards are unchanged.
+progress under a stalled row. Sustained database throughput was not measured.
+Stock activation and guards are unchanged.
+
+## MySQL checkpoint recovery
+
+[Actions 52620360463](https://github.com/auenkr/temporal-rs/actions/runs/52620360463)
+at c2affbfc5 ran the same prefetch implementation on disposable MySQL 8.4
+with the mysql8 plugin. All four focused jobs passed. The separate unit
+job was excluded. Every crash required one committed deletion, a second
+delete waiting on an InnoDB lock, a persisted heartbeat, SIGKILL and
+confirmation of rollback before recovery on attempt two.
+
+* [Go to Rust](https://github.com/auenkr/temporal-rs/actions/runs/52620360463/job/162833031296)
+  advertised page one with zero skips and successes. Rust discarded the
+  incomplete checkpoint and recovered the blocked orphan.
+* [Rust to Go](https://github.com/auenkr/temporal-rs/actions/runs/52620360463/job/162833031608)
+  advertised page one with all 100 age skips. Go resumed past the changed
+  first-page sentinel and recovered the blocked second-page orphan.
+* [Go to Go](https://github.com/auenkr/temporal-rs/actions/runs/52620360463/job/162833031909)
+  reproduced the pinned read-ahead issue. Go resumed past the blocked
+  orphan and retained 204 records per table. The control explicitly expects
+  this extra branch, two successes, two errors and 101 skips.
+* [Fresh and resumed scans](https://github.com/auenkr/temporal-rs/actions/runs/52620360463/job/162833031857)
+  matched for Go and Rust with four successes, two errors, 101 skips,
+  two pages and exactly 105 records in each inventory table.
+
+Both mixed handoffs matched PostgreSQL with three successes, two errors,
+199 skips, three pages and an empty final cursor. Exact branch ID checks
+confirmed 203 records each in history_tree and history_node. The live
+execution stayed running and the terminated control remained terminated.
+These trials cover process death with a SQL row lock and heartbeat timeout.
+They do not measure database failover or sustained throughput.
