@@ -49,6 +49,8 @@ use crate::startup::{Listener, Service, Shared};
 
 /// Turns on the batcher and the scheduler for one namespace.
 const BATCH_NAMESPACE: &str = "TEMPORAL_WORKER_BATCH_NAMESPACE";
+#[cfg(feature = "worker-batch")]
+const DEPLOYMENT_EVAL: &str = "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL";
 const GLOBAL_NAMESPACE: &str = "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE";
 #[cfg(feature = "eval-migration-catchup")]
 mod migration_fixture;
@@ -96,6 +98,12 @@ pub async fn build_with_restore(
 ) -> Result<Box<dyn Service>, String> {
     let is_set = |name| std::env::var(name).is_ok_and(|value| !value.is_empty());
     let mut managers = Vec::new();
+    if std::env::var_os(DEPLOYMENT_EVAL).is_some()
+        && (!is_set(BATCH_NAMESPACE)
+            || std::env::var_os(DEPLOYMENT_EVAL) != std::env::var_os(BATCH_NAMESPACE))
+    {
+        return Err("deployment registration requires the exact batch namespace".into());
+    }
     if restore.is_some() && !is_set(GLOBAL_NAMESPACE) {
         return Err("restore requires an isolated global worker".into());
     }
@@ -287,6 +295,11 @@ fn build_batch(shared: &Shared) -> Result<NamespaceManager, String> {
         admin_batch_limiter: admin_batch_limiter(&shared.dynamic_config, resolver),
         batch_page_size: page_size,
     });
+    let runtime = if std::env::var_os(DEPLOYMENT_EVAL).is_some() {
+        runtime.with_deployment_registration(shared.matching().map_err(|e| e.to_string())?)?
+    } else {
+        runtime
+    };
     let hostname = format!("rust-worker-{}", std::process::id());
     namespace_manager(shared, hostname, Arc::new(runtime))
 }

@@ -2,6 +2,7 @@
 //! queue until version registration, routing and propagation are implemented.
 
 mod activities;
+pub(crate) use activities::register_routing;
 mod creation;
 mod parent;
 pub(crate) mod propagation;
