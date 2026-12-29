@@ -51,6 +51,9 @@ type Config struct {
 	// Env is the complete environment of the server processes.
 	Env    []string
 	LogDir string
+	// BeforeWorker prepares a disposable namespace after the other peers are ready.
+	BeforeWorker   func(context.Context) error
+	GoWorkerBinary string
 }
 
 // ExitError reports a server process that stopped when it should be running.
@@ -108,6 +111,14 @@ func (c *Cluster) startAll(ctx context.Context) error {
 		return err
 	}
 	for _, service := range Services[1:] {
+		if service == "worker" && c.cfg.BeforeWorker != nil {
+			if err := c.waitFor(ctx, c.probe); err != nil {
+				return err
+			}
+			if err := c.cfg.BeforeWorker(ctx); err != nil {
+				return err
+			}
+		}
 		if err := c.launch(service); err != nil {
 			return err
 		}
@@ -136,6 +147,9 @@ func (c *Cluster) PIDs() map[string]int {
 func (c *Cluster) launch(service string) error {
 	impl := c.cfg.Impl[service]
 	binary := c.cfg.Binaries[impl]
+	if service == "worker" && impl == Go && c.cfg.GoWorkerBinary != "" {
+		binary = c.cfg.GoWorkerBinary
+	}
 	if binary == "" {
 		return fmt.Errorf("no binary for %s implementation %q", service, impl)
 	}

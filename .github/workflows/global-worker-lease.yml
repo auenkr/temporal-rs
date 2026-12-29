@@ -1,14 +1,14 @@
 name: Global Worker lease aggregation
 on:
   push:
-    branches: [wip/dec29-global-split-peers]
+    branches: [wip/dec29-global-crash]
     paths: ['rust/**', 'evals/**', '.github/workflows/global-worker-lease.yml']
   workflow_dispatch:
     inputs:
       peers:
         description: Frontend and Matching (split runs both mixed pairs)
         type: choice
-        options: [go, rust, split]
+        options: [go, rust, split, crash]
         default: go
 permissions:
   contents: read
@@ -20,8 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         worker: [go, rust]
-        history: [go, rust]
-        peers: ${{ fromJSON(inputs.peers == 'go' && '["go"]' || inputs.peers == 'rust' && '["rust"]' || '["go-rust","rust-go"]') }}
+        history: ${{ fromJSON((!inputs.peers || inputs.peers == 'crash') && '["go"]' || '["go","rust"]') }}
+        peers: ${{ fromJSON(inputs.peers == 'split' && '["go-rust","rust-go"]' || inputs.peers == 'rust' && '["rust"]' || '["go"]') }}
+        replacement: ${{ fromJSON((!inputs.peers || inputs.peers == 'crash') && '["go","rust","overlay"]' || '["none"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -45,6 +46,7 @@ jobs:
       INITIAL_HISTORY: ${{ matrix.history }}
       WORKER_IMPL: ${{ matrix.worker }}
       GLOBAL_PEERS: ${{ matrix.peers }}
+      GLOBAL_REPLACEMENT: ${{ matrix.replacement }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -62,16 +64,16 @@ jobs:
           cp config/matrix.yaml "$RUNNER_TEMP/lease.yaml"
           printf "\nworker.minHeartbeatTimeout:\n  - value: 90s\nworker.enableDurableWorkerHeartbeats:\n  - value: true\nhistory.enableTransitionHistory:\n  - value: true\n" >> "$RUNNER_TEMP/lease.yaml"
           echo "DYNAMIC_CONFIG=$RUNNER_TEMP/lease.yaml" >> "$GITHUB_ENV"
-          gofmt -d cmd/evals/global_worker_lease_test.go
-          test -z "$(gofmt -l cmd/evals/global_worker_lease_test.go)"
+          gofmt -d cmd/evals/global_worker_lease_test.go internal/cluster/cluster.go
+          test -z "$(gofmt -l cmd/evals/global_worker_lease_test.go internal/cluster/cluster.go)"
           mkdir -p ../bin
           go test -c -o ../bin/executor.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: matrix.peers != 'go' || matrix.worker == 'rust' || matrix.history == 'rust'
+        if: matrix.replacement == 'rust' || matrix.replacement == 'overlay' || matrix.peers != 'go' || matrix.worker == 'rust' || matrix.history == 'rust'
         with:
           workspaces: rust
       - working-directory: rust
-        if: matrix.peers != 'go' || matrix.worker == 'rust' || matrix.history == 'rust'
+        if: matrix.replacement == 'rust' || matrix.replacement == 'overlay' || matrix.peers != 'go' || matrix.worker == 'rust' || matrix.history == 'rust'
         run: |
           rustup toolchain install --no-self-update
           cargo fmt -p temporal-workflow -p temporal-worker -- --check
@@ -83,6 +85,13 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           go build -o "$GO_SERVER" ./cmd/server
+          if [[ "$GLOBAL_REPLACEMENT" == overlay ]]; then
+            src="$PWD/common/sdk/factory.go"
+            test "$(grep -c 'Namespace: primitives.SystemLocalNamespace,' "$src")" = 1
+            sed -e '/"go.temporal.io\/server\/common\/primitives"/d' -e 's/Namespace: primitives.SystemLocalNamespace,/Namespace: "evals-global-crash",/' "$src" > "$RUNNER_TEMP/factory.go"
+            printf '{"Replace":{"%s":"%s"}}' "$src" "$RUNNER_TEMP/factory.go" > "$RUNNER_TEMP/overlay.json"
+            go build -overlay "$RUNNER_TEMP/overlay.json" -o "$GO_SERVER-worker" ./cmd/server
+          fi
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
       - working-directory: evals
@@ -96,5 +105,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: global-lease-${{ matrix.worker }}-${{ matrix.history }}-peers-${{ matrix.peers }}
+          name: global-lease-${{ matrix.worker }}-${{ matrix.history }}-peers-${{ matrix.peers }}-replacement-${{ matrix.replacement }}
           path: results

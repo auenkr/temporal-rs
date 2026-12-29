@@ -27,17 +27,32 @@ func TestGlobalWorkerLease(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	require.Equal(t, "127.0.0.1", os.Getenv("SQL_HOST"))
 	require.Equal(t, "temporal_lease", os.Getenv("DBNAME"))
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 7*time.Minute)
 	defer cancel()
 	owner := os.Getenv("WORKER_IMPL")
 	require.Contains(t, []string{"go", "rust"}, owner)
-	ns := "temporal-system"
 	env, err := serverEnvironment()
 	require.NoError(t, err)
-	if owner == "rust" {
-		ns = "evals-global-" + uuid.NewString()
-		env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns)
+	replacement := os.Getenv("GLOBAL_REPLACEMENT")
+	overlay := replacement == "overlay"
+	if overlay {
+		replacement = map[string]string{"go": "rust", "rust": "go"}[owner]
 	}
+	require.Contains(t, []string{"", "none", "go", "rust"}, replacement)
+	evalNS := "evals-global-" + uuid.NewString()
+	if overlay {
+		evalNS = "evals-global-crash"
+	}
+	if owner == "rust" || replacement == "rust" {
+		env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+evalNS)
+	}
+	namespace := func(kind string) string {
+		if kind == "rust" || overlay {
+			return evalNS
+		}
+		return "temporal-system"
+	}
+	ns := namespace(owner)
 	peers := os.Getenv("GLOBAL_PEERS")
 	if peers == "" {
 		peers = "go"
@@ -49,115 +64,76 @@ func TestGlobalWorkerLease(t *testing.T) {
 	require.Contains(t, []string{"go", "rust"}, frontend)
 	require.Contains(t, []string{"go", "rust"}, matching)
 	impl := map[string]string{"frontend": frontend, "history": os.Getenv("INITIAL_HISTORY"), "matching": matching, "worker": owner}
-	servers, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: os.Getenv("RESULTS"), Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}})
+	cfg := cluster.Config{Impl: impl, Env: env, LogDir: os.Getenv("RESULTS"), Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}}
+	register := func(ctx context.Context) error {
+		cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress})
+		if err != nil {
+			return err
+		}
+		defer cli.Close()
+		_, err = cli.WorkflowService().RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: evalNS, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+		return err
+	}
+	if overlay {
+		cfg.GoWorkerBinary = os.Getenv("GO_SERVER") + "-worker"
+		cfg.BeforeWorker = register
+	}
+	servers, err := cluster.Start(ctx, cfg)
 	require.NoError(t, err)
 	defer servers.Kill()
 	initial := servers.PIDs()
-	for service, kind := range impl {
+	verify := func(service, kind string) {
 		pid := initial[service]
-		path, err := verifiedExecutable(pid, kind)
+		binary := cfg.Binaries[kind]
+		if service == "worker" && kind == "go" && overlay {
+			binary = cfg.GoWorkerBinary
+		}
+		path, err := verifyBinary(pid, binary)
 		require.NoError(t, err)
 		args, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
 		require.NoError(t, err)
 		require.Contains(t, string(args), "start\x00--service\x00"+service+"\x00")
 		t.Logf("%s pid=%d exe=%s", service, pid, path)
 	}
+	for service, kind := range impl {
+		verify(service, kind)
+	}
 	cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
 	require.NoError(t, err)
 	defer cli.Close()
 	svc := cli.WorkflowService()
-	if owner == "rust" {
-		_, err = svc.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
-		require.NoError(t, err)
+	if !overlay && (owner == "rust" || replacement == "rust") {
+		require.NoError(t, register(ctx))
 	}
-	var namespaceID string
-	require.Eventually(t, func() bool {
-		desc, err := svc.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
-		if err != nil || !desc.GetNamespaceInfo().GetCapabilities().GetWorkerHeartbeats() {
-			return false
-		}
-		namespaceID = desc.NamespaceInfo.Id
-		return true
-	}, 30*time.Second, 200*time.Millisecond)
-	queues := map[string]enums.TaskQueueType{
-		"default-worker-tq":                          enums.TASK_QUEUE_TYPE_WORKFLOW,
-		"temporal-sys-dlq-activity-tq":               enums.TASK_QUEUE_TYPE_ACTIVITY,
-		"temporal-sys-processor-parent-close-policy": enums.TASK_QUEUE_TYPE_WORKFLOW,
-	}
-	identities := map[string]string{}
-	for queue, kind := range queues {
-		require.Eventually(t, func() bool {
-			res, err := svc.DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &taskqueue.TaskQueue{Name: queue}, TaskQueueType: kind})
-			if err != nil || len(res.Pollers) != 1 {
-				return false
-			}
-			identities[queue] = res.Pollers[0].Identity
-			return strings.HasPrefix(identities[queue], "temporal-system@")
-		}, 30*time.Second, 300*time.Millisecond, queue)
-		t.Logf("poller %s %s", queue, identities[queue])
-	}
-	first := map[string]*workerpb.WorkerHeartbeat{}
-	renewed := map[string]bool{}
-	group := ""
-	var original lease
-	deadline := time.Now().Add(145 * time.Second)
-	for time.Now().Before(deadline) {
-		list, err := svc.ListWorkers(ctx, &wf.ListWorkersRequest{Namespace: ns, IncludeSystemWorkers: true, PageSize: 100})
-		require.NoError(t, err)
-		for _, item := range list.GetWorkersInfo() {
-			hb := item.GetWorkerHeartbeat()
-			queue := hb.GetTaskQueue()
-			if _, ok := queues[queue]; !ok {
-				continue
-			}
-			prev := first[queue]
-			if renewed[queue] || prev != nil && proto.Equal(prev.HeartbeatTime, hb.HeartbeatTime) {
-				continue
-			}
-			t.Logf("lease queue=%s identity=%s group=%s key=%s pid=%s time=%s", queue, hb.WorkerIdentity, hb.GetHostInfo().GetWorkerGroupingKey(), hb.WorkerInstanceKey, hb.GetHostInfo().GetProcessId(), hb.HeartbeatTime.AsTime())
-			require.Equal(t, identities[queue], hb.WorkerIdentity)
-			require.Equal(t, fmt.Sprint(initial["worker"]), hb.GetHostInfo().GetProcessId())
-			require.Equal(t, enums.WORKER_STATUS_RUNNING, hb.Status)
-			require.NotEmpty(t, hb.WorkerInstanceKey)
-			require.NotNil(t, hb.HeartbeatTime)
-			if group == "" {
-				group = uuid.MustParse(hb.HostInfo.WorkerGroupingKey).String()
-			}
-			require.Equal(t, group, hb.HostInfo.WorkerGroupingKey)
+	sample := observeGroup(t, ctx, svc, servers, ns, nil)
+	if replacement == "go" || replacement == "rust" {
+		old := sample
+		old.crash = time.Now()
+		require.NoError(t, servers.CrashService("worker"))
+		oldPID := initial["worker"]
+		delete(initial, "worker")
+		require.Equal(t, initial, servers.PIDs())
+		require.Equal(t, old.state, readLease(t, ctx, old.id, old.group))
+		for _, hb := range old.beats {
 			detail, err := svc.DescribeWorker(ctx, &wf.DescribeWorkerRequest{Namespace: ns, WorkerInstanceKey: hb.WorkerInstanceKey})
 			require.NoError(t, err)
 			require.True(t, proto.Equal(hb, detail.GetWorkerInfo().GetWorkerHeartbeat()))
-			if prev == nil {
-				for _, seen := range first {
-					require.NotEqual(t, seen.WorkerInstanceKey, hb.WorkerInstanceKey)
-				}
-				first[queue] = hb
-			} else {
-				require.Equal(t, prev.WorkerInstanceKey, hb.WorkerInstanceKey)
-				gap := hb.HeartbeatTime.AsTime().Sub(prev.HeartbeatTime.AsTime())
-				require.InDelta(t, 60, gap.Seconds(), 5)
-				renewed[queue] = true
-			}
 		}
-		if len(first) == len(queues) && original.run == "" {
-			time.Sleep(time.Second)
-			original = readLease(t, ctx, namespaceID, group)
-			require.WithinDuration(t, time.Now().Add(90*time.Second), original.due, 10*time.Second)
-			t.Logf("original %+v", original)
-		}
-		if len(renewed) == len(queues) {
-			break
-		}
-		time.Sleep(time.Second)
+		t.Logf("SIGKILL %s pid=%d ns=%s preserved three Running snapshots deadline=%v overlay=%t", owner, oldPID, ns, old.state.due, overlay)
+		impl["worker"] = replacement
+		require.NoError(t, servers.StartService(ctx, "worker"))
+		initial["worker"] = servers.PIDs()["worker"]
+		require.NotEqual(t, oldPID, initial["worker"])
+		require.Equal(t, initial, servers.PIDs())
+		verify("worker", replacement)
+		ns = namespace(replacement)
+		sample = observeGroup(t, ctx, svc, servers, ns, &old)
+		require.Equal(t, ns == old.ns, old.id == sample.id)
+		awaitGroupExpiry(t, ctx, old)
+		require.Equal(t, sample.state, readLease(t, ctx, sample.id, sample.group))
+		t.Logf("replacement %s ns=%s retained renewed run=%s after crashed run=%s expired", replacement, ns, sample.state.run, old.state.run)
 	}
-	require.Len(t, first, len(queues))
-	require.Len(t, renewed, len(queues))
-	require.Equal(t, initial, servers.PIDs())
-	time.Sleep(time.Second)
-	state := readLease(t, ctx, namespaceID, group)
-	require.Equal(t, original.run, state.run)
-	require.InDelta(t, 60, state.due.Sub(original.due).Seconds(), 5)
-	t.Logf("renewed %+v", state)
+	first, state, namespaceID, group := sample.beats, sample.state, sample.id, sample.group
 	stopping := time.Now()
 	require.NoError(t, servers.StopService("worker"))
 	stopped := time.Now()
@@ -179,6 +155,148 @@ func TestGlobalWorkerLease(t *testing.T) {
 		require.False(t, last.HeartbeatTime.AsTime().After(stopped))
 		require.True(t, proto.Equal(prior.StartTime, last.StartTime))
 	}
+	awaitGroupExpiry(t, ctx, sample)
+	require.Equal(t, initial, servers.PIDs())
+	t.Logf("expired in place after shutdown run=%s", state.run)
+	t.Logf("verified global group=%s queues=%d", group, len(first))
+}
+
+type groupSample struct {
+	ns, id, group string
+	state         lease
+	beats         map[string]*workerpb.WorkerHeartbeat
+	crash         time.Time
+}
+
+func observeGroup(t *testing.T, ctx context.Context, svc wf.WorkflowServiceClient, servers *cluster.Cluster, ns string, old *groupSample) groupSample {
+	t.Helper()
+	initial := servers.PIDs()
+	var namespaceID string
+	require.Eventually(t, func() bool {
+		desc, err := svc.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
+		if err != nil || !desc.GetNamespaceInfo().GetCapabilities().GetWorkerHeartbeats() {
+			return false
+		}
+		namespaceID = desc.NamespaceInfo.Id
+		return true
+	}, 30*time.Second, 200*time.Millisecond)
+	queues := map[string]enums.TaskQueueType{
+		"default-worker-tq":                          enums.TASK_QUEUE_TYPE_WORKFLOW,
+		"temporal-sys-dlq-activity-tq":               enums.TASK_QUEUE_TYPE_ACTIVITY,
+		"temporal-sys-processor-parent-close-policy": enums.TASK_QUEUE_TYPE_WORKFLOW,
+	}
+	identities := map[string]map[string]bool{}
+	for queue, kind := range queues {
+		require.Eventually(t, func() bool {
+			res, err := svc.DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &taskqueue.TaskQueue{Name: queue}, TaskQueueType: kind})
+			if err != nil || len(res.Pollers) == 0 || (old == nil && len(res.Pollers) != 1) {
+				return false
+			}
+			identities[queue] = map[string]bool{}
+			for _, poller := range res.Pollers {
+				identities[queue][poller.Identity] = true
+			}
+			return true
+		}, 30*time.Second, 300*time.Millisecond, queue)
+		t.Logf("poller %s %v", queue, identities[queue])
+	}
+	first := map[string]*workerpb.WorkerHeartbeat{}
+	renewed := map[string]bool{}
+	group := ""
+	var original lease
+	deadline := time.Now().Add(145 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := svc.ListWorkers(ctx, &wf.ListWorkersRequest{Namespace: ns, IncludeSystemWorkers: true, PageSize: 100})
+		require.NoError(t, err)
+		for _, item := range list.GetWorkersInfo() {
+			hb := item.GetWorkerHeartbeat()
+			queue := hb.GetTaskQueue()
+			if _, ok := queues[queue]; !ok {
+				continue
+			}
+			if old != nil && hb.GetHostInfo().GetProcessId() == old.beats[queue].HostInfo.ProcessId {
+				require.True(t, proto.Equal(old.beats[queue], hb))
+				continue
+			}
+			prev := first[queue]
+			if renewed[queue] || prev != nil && proto.Equal(prev.HeartbeatTime, hb.HeartbeatTime) {
+				continue
+			}
+			t.Logf("lease queue=%s identity=%s group=%s key=%s pid=%s time=%s", queue, hb.WorkerIdentity, hb.GetHostInfo().GetWorkerGroupingKey(), hb.WorkerInstanceKey, hb.GetHostInfo().GetProcessId(), hb.HeartbeatTime.AsTime())
+			require.True(t, strings.HasPrefix(hb.WorkerIdentity, "temporal-system@"))
+			if !identities[queue][hb.WorkerIdentity] && old != nil {
+				res, err := svc.DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &taskqueue.TaskQueue{Name: queue}, TaskQueueType: queues[queue]})
+				require.NoError(t, err)
+				for _, p := range res.Pollers {
+					identities[queue][p.Identity] = true
+				}
+				if !identities[queue][hb.WorkerIdentity] {
+					continue
+				}
+			}
+			require.True(t, identities[queue][hb.WorkerIdentity])
+			require.Equal(t, fmt.Sprint(initial["worker"]), hb.GetHostInfo().GetProcessId())
+			require.Equal(t, enums.WORKER_STATUS_RUNNING, hb.Status)
+			require.NotEmpty(t, hb.WorkerInstanceKey)
+			require.NotNil(t, hb.HeartbeatTime)
+			if group == "" {
+				group = uuid.MustParse(hb.HostInfo.WorkerGroupingKey).String()
+			}
+			require.Equal(t, group, hb.HostInfo.WorkerGroupingKey)
+			detail, err := svc.DescribeWorker(ctx, &wf.DescribeWorkerRequest{Namespace: ns, WorkerInstanceKey: hb.WorkerInstanceKey})
+			require.NoError(t, err)
+			require.True(t, proto.Equal(hb, detail.GetWorkerInfo().GetWorkerHeartbeat()))
+			if prev == nil {
+				for _, seen := range first {
+					require.NotEqual(t, seen.WorkerInstanceKey, hb.WorkerInstanceKey)
+				}
+				first[queue] = hb
+			} else {
+				require.Equal(t, prev.WorkerInstanceKey, hb.WorkerInstanceKey)
+				gap := hb.HeartbeatTime.AsTime().Sub(prev.HeartbeatTime.AsTime())
+				require.InDelta(t, 60, gap.Seconds(), 5)
+				require.True(t, proto.Equal(prev.StartTime, hb.StartTime))
+				first[queue] = hb
+				renewed[queue] = true
+			}
+		}
+		if len(first) == len(queues) && original.run == "" {
+			time.Sleep(time.Second)
+			original = readLease(t, ctx, namespaceID, group)
+			require.WithinDuration(t, time.Now().Add(90*time.Second), original.due, 10*time.Second)
+			t.Logf("original %+v", original)
+			if old != nil {
+				require.NotEqual(t, old.group, group)
+				require.NotEqual(t, old.state.run, original.run)
+				require.True(t, time.Now().Before(old.state.due))
+				require.Equal(t, old.state, readLease(t, ctx, old.id, old.group))
+				for _, hb := range first {
+					require.False(t, hb.StartTime.AsTime().Before(old.crash))
+					for _, prior := range old.beats {
+						require.NotEqual(t, prior.WorkerInstanceKey, hb.WorkerInstanceKey)
+					}
+				}
+			}
+		}
+		if len(renewed) == len(queues) {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	require.Len(t, first, len(queues))
+	require.Len(t, renewed, len(queues))
+	require.Equal(t, initial, servers.PIDs())
+	time.Sleep(time.Second)
+	state := readLease(t, ctx, namespaceID, group)
+	require.Equal(t, original.run, state.run)
+	require.InDelta(t, 60, state.due.Sub(original.due).Seconds(), 5)
+	t.Logf("renewed %+v", state)
+	return groupSample{ns: ns, id: namespaceID, group: group, state: state, beats: first}
+}
+
+func awaitGroupExpiry(t *testing.T, ctx context.Context, sample groupSample) {
+	t.Helper()
+	state, namespaceID, group := sample.state, sample.id, sample.group
 	time.Sleep(time.Until(state.due))
 	for {
 		current := readLease(t, ctx, namespaceID, group)
@@ -190,7 +308,4 @@ func TestGlobalWorkerLease(t *testing.T) {
 		require.Equal(t, state, current)
 		time.Sleep(300 * time.Millisecond)
 	}
-	require.Equal(t, initial, servers.PIDs())
-	t.Logf("expired in place after shutdown run=%s", state.run)
-	t.Logf("verified global group=%s queues=%d", group, len(renewed))
 }
