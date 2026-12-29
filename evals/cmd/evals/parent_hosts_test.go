@@ -32,7 +32,7 @@ func TestParentHosts(t *testing.T) {
 	require.Equal(t, "5432", os.Getenv("SQL_PORT"))
 	require.Equal(t, "temporal_parent_"+kind, os.Getenv("DBNAME"))
 	require.Equal(t, "temporal_visibility_parent_"+kind, os.Getenv("VISIBILITY_DBNAME"))
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
 	defer cancel()
 	dir := os.Getenv("RESULTS")
 	cfg := filepath.Join(dir, "placement.yaml")
@@ -127,7 +127,13 @@ func TestParentHosts(t *testing.T) {
 		t.Logf("run=%s phase=%s owner=%s events=%d", run.GetRunID(), phase, owner, len(h.Events))
 	}
 	pollers(a)
-	check(submit(), "first", a)
+	interrupted := os.Getenv("PARENT_INFLIGHT") == "true"
+	var recoverActivity func()
+	if interrupted {
+		recoverActivity = interruptParent(t, ctx, c, cli, ns, dir, queue, a, b)
+	} else {
+		check(submit(), "first", a)
+	}
 	log, err := os.Create(filepath.Join(dir, "second.log"))
 	require.NoError(t, err)
 	defer log.Close()
@@ -144,6 +150,12 @@ func TestParentHosts(t *testing.T) {
 	path, err := verifiedExecutable(cmd.Process.Pid, kind)
 	require.NoError(t, err)
 	t.Logf("second pid=%d exe=%s", cmd.Process.Pid, path)
+	if interrupted {
+		recoverActivity()
+		require.NoError(t, cmd.Process.Signal(syscall.SIGTERM))
+		require.NoError(t, cmd.Wait())
+		return
+	}
 	pollers(a, b)
 	require.NoError(t, c.StopService("worker"))
 	check(submit(), "survivor", b)
