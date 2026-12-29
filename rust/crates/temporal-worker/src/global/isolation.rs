@@ -20,7 +20,7 @@ async fn global_queue_manifest_and_negative_controls() {
         .with_migration(Arc::new(Offline), Arc::new(Offline))
         .unwrap();
     let validate = |queues: &[(&str, Registry)]| {
-        queue_registration::validate(queues, global.migration.as_ref())
+        queue_registration::validate(queues, global.migration.as_ref(), false)
     };
     let queues = global.queues(false);
     validate(&queues).unwrap();
@@ -67,8 +67,8 @@ async fn global_queue_manifest_and_negative_controls() {
         .activity(dlq::WORKFLOW_TYPE, |_, _| async { Ok(None) });
     assert!(validate(&changed).is_err());
     let bare = isolated(name).queues(false);
-    queue_registration::validate(&bare, None).unwrap();
-    assert!(queue_registration::validate(&queues, None).is_err());
+    queue_registration::validate(&bare, None, false).unwrap();
+    assert!(queue_registration::validate(&queues, None, false).is_err());
     for reads in [
         migration::Reads::Counts,
         migration::Reads::Lists,
@@ -79,7 +79,7 @@ async fn global_queue_manifest_and_negative_controls() {
             .unwrap();
         let mut limited = reader.queues(true);
         let check =
-            |q: &[(&str, Registry)]| queue_registration::validate(q, reader.migration.as_ref());
+            |q: &[(&str, Registry)]| queue_registration::validate(q, reader.migration.as_ref(), false);
         check(&limited).unwrap();
         assert!(check(&queues).is_err());
         limited[0].1 = bare[0].1.clone();
@@ -90,6 +90,77 @@ async fn global_queue_manifest_and_negative_controls() {
             .activity("ShardedReplicateBatch", |_, _| async { Ok(None) });
         assert!(check(&limited).is_err());
     }
+}
+
+#[tokio::test]
+async fn restore_queue_manifest_and_negative_controls() {
+    use crate::restore_namespace::{COMPLETE, REFRESH, WORKFLOW};
+    let name = "evals-restore-manifest";
+    let global = isolated(name).with_restore(Arc::new(Offline)).unwrap();
+    let validate = |q: &[(&str, Registry)], enabled| queue_registration::validate(q, None, enabled);
+    let queues = global.queues(false);
+    validate(&queues, true).unwrap();
+    validate(&global.queues(true), true).unwrap();
+    assert!(validate(&queues, false).is_err());
+    assert!(global.with_restore(Arc::new(Offline)).is_err());
+    let mut rows = Vec::new();
+    for (queue, registry) in &queues {
+        rows.extend(registry.workflow_names().map(|n| format!("{queue} workflow {n}")));
+        rows.extend(registry.activity_names().map(|n| format!("{queue} activity {n}")));
+    }
+    rows.sort();
+    assert_eq!(rows.len(), 10);
+    if let Some(dir) = std::env::var_os("REGISTRATION_RESULTS") {
+        std::fs::write(
+            std::path::PathBuf::from(dir).join("restore-rust.txt"),
+            rows.join("\n") + "\n",
+        )
+        .unwrap();
+    }
+    let bare = isolated(name).queues(false);
+    let default = bare.iter().position(|(q, _)| *q == DEFAULT_WORKER_TASK_QUEUE).unwrap();
+    for mask in 0..8 {
+        let mut changed = bare.clone();
+        let registry = &mut changed[default].1;
+        if mask & 1 != 0 {
+            registry.workflow(WORKFLOW, |_, _| async { Ok(None) });
+        }
+        if mask & 2 != 0 {
+            registry.activity(REFRESH, |_, _| async { Ok(None) });
+        }
+        if mask & 4 != 0 {
+            registry.activity(COMPLETE, |_, _| async { Ok(None) });
+        }
+        assert_eq!(validate(&changed, true).is_ok(), mask == 7);
+        assert_eq!(validate(&changed, false).is_ok(), mask == 0);
+    }
+    for reserved in [WORKFLOW, REFRESH, COMPLETE] {
+        let mut changed = queues.clone();
+        if reserved == WORKFLOW {
+            changed[default].1.activity(reserved, |_, _| async { Ok(None) });
+        } else {
+            changed[default].1.workflow(reserved, |_, _| async { Ok(None) });
+        }
+        assert!(validate(&changed, true).is_err());
+        for enabled in [false, true] {
+            let mut changed = if enabled { queues.clone() } else { bare.clone() };
+            let mut other = Registry::new();
+            if reserved == WORKFLOW {
+                other.workflow(reserved, |_, _| async { Ok(None) });
+            } else {
+                other.activity(reserved, |_, _| async { Ok(None) });
+            }
+            changed.push(("unrelated-queue", other));
+            assert!(validate(&changed, enabled).is_err());
+        }
+    }
+    let mut shared = queues.clone();
+    shared[default].1.workflow("unrelated-workflow", |_, _| async { Ok(None) });
+    shared[default].1.activity("unrelated-activity", |_, _| async { Ok(None) });
+    validate(&shared, true).unwrap();
+    let dlq = shared.iter_mut().find(|(q, _)| *q == DLQ_ACTIVITY_TASK_QUEUE).unwrap();
+    dlq.1.activity(REFRESH, |_, _| async { Ok(None) });
+    assert!(validate(&shared, true).is_err());
 }
 
 #[tokio::test]
@@ -114,7 +185,7 @@ async fn per_host_placement_preserves_parent_registration_and_migration_queues()
         for enabled in [false, true] {
             let queues = global.queues(enabled);
             parent_registration::validate(&queues, enabled).unwrap();
-            queue_registration::validate(&queues, global.migration.as_ref()).unwrap();
+            queue_registration::validate(&queues, global.migration.as_ref(), false).unwrap();
             assert!(parent_registration::validate(&queues, !enabled).is_err());
             let mut expected = vec![
                 DEFAULT_WORKER_TASK_QUEUE,

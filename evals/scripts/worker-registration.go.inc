@@ -12,6 +12,8 @@ import (
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/service/worker/dlq"
 	"go.temporal.io/server/service/worker/migration"
+	"go.temporal.io/server/service/worker/restorenamespace"
+	workercommon "go.temporal.io/server/service/worker/common"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -82,4 +84,16 @@ func TestGlobalQueueManifest(t *testing.T) {
 	sort.Strings(f.rows)
 	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("REGISTRATION_RESULTS"), "go.txt"), []byte(strings.Join(f.rows, "\n")+"\n"), 0600))
 	require.Len(t, f.rows, 72)
+}
+
+func TestRestoreQueueManifest(t *testing.T) {
+	f := &manifestFactory{t: t}
+	components := []workercommon.WorkerComponent{dlq.EvalRegistration(), restorenamespace.EvalRegistration()}
+	manager := NewWorkerManager(components, log.NewNoopLogger(), f, membership.NewHostInfoFromAddress("fixture"))
+	manager.Start()
+	manager.Stop()
+	require.Empty(t, f.local)
+	require.Len(t, f.rows, 10)
+	sort.Strings(f.rows)
+	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("REGISTRATION_RESULTS"), "restore-go.txt"), []byte(strings.Join(f.rows, "\n")+"\n"), 0600))
 }
