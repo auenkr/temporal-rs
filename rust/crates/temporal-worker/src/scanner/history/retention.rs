@@ -55,7 +55,10 @@ impl Branches for Verified {
             .inventory
             .describe_state(namespace, workflow, run)
             .await?;
-        if !keys::HISTORY_SCANNER_VERIFY_RETENTION.get(&self.config).get() {
+        if !keys::HISTORY_SCANNER_VERIFY_RETENTION
+            .get(&self.config)
+            .get()
+        {
             return Ok(());
         }
         // Only describe_state errors may enter inspect's orphan deletion arm.

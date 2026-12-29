@@ -1,9 +1,6 @@
 name: History scanner retention with recording Admin
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec30-scanner-retention-composition]
-    paths: [.github/workflows/worker-history-retention.yml]
 permissions:
   contents: read
 jobs:

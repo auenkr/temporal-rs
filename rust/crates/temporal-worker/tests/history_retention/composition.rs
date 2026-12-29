@@ -142,5 +142,9 @@ pub(super) async fn compare(name: &str, response: &DescribeMutableStateResponse,
     let want = expected.exists().then(|| {
         DeleteWorkflowExecutionRequest::decode(fs::read(expected).unwrap().as_slice()).unwrap()
     });
-    assert_eq!(admin.0.lock().unwrap().as_slice(), want.as_slice(), "{name}");
+    assert_eq!(
+        admin.0.lock().unwrap().as_slice(),
+        want.as_slice(),
+        "{name}"
+    );
 }
