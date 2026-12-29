@@ -19,6 +19,7 @@ pub struct ReclaimVisibility {
     pub(super) namespace: String,
     id: String,
     counter: Arc<dyn WorkflowCounter>,
+    pages: Option<Arc<dyn super::VisibilityPages>>,
 }
 
 impl ReclaimVisibility {
@@ -45,10 +46,22 @@ impl ReclaimVisibility {
             namespace: namespace.into(),
             id: id.into(),
             counter,
+            pages: None,
         })
     }
 
+    pub fn with_pages(mut self, pages: Arc<dyn super::VisibilityPages>) -> Result<Self, String> {
+        if self.pages.is_some() {
+            return Err("duplicate reclaim page reader".into());
+        }
+        self.pages = Some(pages);
+        Ok(self)
+    }
+
     pub fn register(&self, registry: &mut Registry) {
+        if let Some(pages) = &self.pages {
+            super::reclaim_pages::register(registry, &self.namespace, &self.id, pages.clone());
+        }
         let namespace = self.namespace.clone();
         registry.activity("IsAdvancedVisibilityActivity", move |context, input| {
             let namespace = namespace.clone();

@@ -27,6 +27,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 mod deletion;
+mod reclaim_pages;
+pub use reclaim_pages::VisibilityPages;
 #[cfg(test)]
 mod isolation;
 pub mod migration;

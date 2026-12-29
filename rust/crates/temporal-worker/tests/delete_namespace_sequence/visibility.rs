@@ -8,6 +8,9 @@ use temporal_worker::global::ReclaimVisibility;
 use temporal_worker_versioning::search_attributes::WorkflowCounter;
 use temporal_workflow::{Duration, LocalActivityOptions};
 
+#[path = "visibility_pages.rs"]
+mod pages;
+
 const NS: &str = "evals-reclaim-test";
 const ID: &str = "fixture-id";
 const ADV: &str = "IsAdvancedVisibilityActivity";
