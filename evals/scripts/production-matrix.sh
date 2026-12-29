@@ -140,6 +140,10 @@ if [[ ${HISTORY_TRACE:-} == true ]]; then
     python3 scripts/history-eager.py "$RESULTS"
     exit 0
   fi
+  if [[ ${EVALS_SCENARIO:-} == child_workflow && ${CHILD_TASK_IDENTITY:-} == true ]]; then
+    python3 scripts/history-child-task.py "$RESULTS"
+    exit 0
+  fi
   python3 scripts/history-peers.py report "$RESULTS"
   exit 0
 fi

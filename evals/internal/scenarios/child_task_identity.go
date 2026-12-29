@@ -87,7 +87,7 @@ func heldChildCompletion(ctx context.Context, e *Env) error {
 func childTaskEvents(ctx context.Context, e *Env, id, run string, token *tokenpb.Task) (string, error) {
 	it := e.Client.GetWorkflowHistory(ctx, id, run, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	var events string
-	var scheduled, started, closed int64
+	var scheduled, started, failed, closed int64
 	for it.HasNext() {
 		event, err := it.Next()
 		if err != nil {
@@ -106,12 +106,18 @@ func childTaskEvents(ctx context.Context, e *Env, id, run string, token *tokenpb
 		if token != nil && event.GetWorkflowTaskCompletedEventAttributes() != nil {
 			return "", fmt.Errorf("unexpected completion %s", events)
 		}
+		if a := event.GetWorkflowTaskFailedEventAttributes(); a != nil {
+			failed = event.EventId
+			if a.ScheduledEventId != scheduled || a.StartedEventId != started {
+				return "", fmt.Errorf("unlinked failure %s", events)
+			}
+		}
 		if event.GetWorkflowExecutionTerminatedEventAttributes() != nil {
 			closed = event.EventId
 		}
 	}
 	fmt.Printf("child termination id=%s run=%s events=%s\n", id, run, events)
-	if closed == 0 || (token != nil && (scheduled != token.ScheduledEventId || started != token.StartedEventId || started == 0 || closed <= started)) {
+	if closed == 0 || (token != nil && (scheduled != token.ScheduledEventId || started != token.StartedEventId || started == 0 || failed != started+1 || closed != failed+1)) {
 		return "", fmt.Errorf("termination identity mismatch %s", events)
 	}
 	return events, nil
