@@ -146,7 +146,9 @@ and [same-language restart](https://github.com/auenkr/temporal-rs/actions/runs/5
 reported ten successes for eleven canceled targets, including Go → Go.
 The eleven-success gate remains failed despite matching histories and SQL.
 Neither experiment is a selectable input here. The passing static chain
-keeps its Worker alive and cannot clear that failure.
+keeps its Worker alive and cannot clear that failure. See the
+[checkpoint and target evidence](worker-batch-count-parity.md) for the
+missing contribution and the pinned Go control.
 
 These bounded checks leave sustained capacity and the possibility of duplicate
 deliveries unresolved. Sticky delivery alone cannot prove a cache hit.
