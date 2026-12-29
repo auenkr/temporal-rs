@@ -34,12 +34,15 @@ func (e *Env) cancelArrival(ctx context.Context, root, child pollProbe) error {
 	if err := os.WriteFile(dir+"/armed", nil, 0600); err != nil {
 		return err
 	}
-	first, err := child.start(ctx, uuid.NewString(), target)
+	poller := uuid.NewString()
+	first, err := child.start(ctx, poller, target)
 	if err != nil {
 		return err
 	}
-	if err := forwardedRegistration(ctx, root, target, 1); err != nil {
-		return err
+	if child.queue.Name != root.queue.Name {
+		if err := forwardedRegistration(ctx, root, target, 1); err != nil {
+			return err
+		}
 	}
 	activity := root.kind == enum.TASK_QUEUE_TYPE_ACTIVITY
 	queue, scheduled := root.queue.Name, 2
@@ -100,6 +103,9 @@ func (e *Env) cancelArrival(ctx context.Context, root, child pollProbe) error {
 	case err := <-first:
 		return fmt.Errorf("poll returned before shutdown: %v", err)
 	default:
+	}
+	if os.Getenv("MATCHING_CANCEL_REJECT") == "true" {
+		return e.cancelRejectedStart(ctx, root, child, run, dir, target, poller, scheduled, first, wait)
 	}
 	// Retain a count mismatch while independently checking recovery.
 	countErr := root.shutdown(ctx, target, 1)

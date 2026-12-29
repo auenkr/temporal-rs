@@ -56,6 +56,11 @@ func (e *Env) cancelFanout(ctx context.Context, ns string, pid int, primary, pee
 		child.service = peer
 		child.queue = &tq.TaskQueue{Name: "/_sys/" + name + "/1"}
 		if forward && os.Getenv("MATCHING_CANCEL_ARRIVAL") == "true" {
+			if os.Getenv("MATCHING_CANCEL_REJECT") == "true" {
+				if err := e.cancelArrival(ctx, root, root); err != nil {
+					arrivals = errors.Join(arrivals, fmt.Errorf("%s direct rejection: %w", kind, err))
+				}
+			}
 			if err := e.cancelArrival(ctx, root, child); err != nil {
 				arrivals = errors.Join(arrivals, fmt.Errorf("%s arrival: %w", kind, err))
 			}
