@@ -335,7 +335,7 @@ func verifyScaling(t *testing.T, ctx context.Context, cli client.Client, owner, 
 		require.Equal(t, 1, completed)
 		require.Positive(t, after)
 		require.Equal(t, validation+1, signals)
-		t.Logf("summary counts step=%s total=%d validation=%d",step,signals,validation)
+		t.Logf("summary counts step=%s total=%d validation=%d", step, signals, validation)
 		t.Logf("verified scaling %s groups=%d completions=%d signals=%d", step, len(expected.ScalingGroups), completed, signals-validation)
 	}
 }
