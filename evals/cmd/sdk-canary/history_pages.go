@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	common "go.temporal.io/api/common/v1"
 	api "go.temporal.io/api/workflowservice/v1"
@@ -13,14 +14,53 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
-// Traverse the closed predecessor independently of the SDK history iterator.
+// Record a settled open prefix after each signal, before resuming pagination.
+func prefix(ctx context.Context, c client.Client, path, id, run string, step int) error {
+	dir := filepath.Join(path, fmt.Sprintf("prefix-%d", step))
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	for {
+		h, err := collect(ctx, c, dir, id, run)
+		if err != nil {
+			return err
+		}
+		timers, signals := 0, 0
+		for _, e := range h.Events {
+			if e.GetTimerFiredEventAttributes() != nil {
+				timers++
+			}
+			if e.GetWorkflowExecutionSignaledEventAttributes() != nil {
+				signals++
+			}
+		}
+		if timers == 64 && signals == step+1 && h.Events[len(h.Events)-1].GetWorkflowTaskCompletedEventAttributes() != nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// Traverse independently of the SDK history iterator.
 func historyPages(ctx context.Context, c client.Client, dir, id, run string) error {
 	path := filepath.Join(dir, "history-pages")
 	if err := os.Mkdir(path, 0700); err != nil {
 		return err
 	}
 	transfer := 0
-	for _, size := range []int32{3, 17} {
+	sizes := []int32{3, 17}
+	growing := os.Getenv("CANARY_OPEN_CURSOR") == "true"
+	if growing {
+		sizes = []int32{17}
+		if err := prefix(ctx, c, path, id, run, 0); err != nil {
+			return err
+		}
+	}
+	for _, size := range sizes {
 		req := &api.GetWorkflowExecutionHistoryRequest{
 			Namespace: os.Args[1], Execution: &common.WorkflowExecution{WorkflowId: id, RunId: run},
 			MaximumPageSize: size,
@@ -50,8 +90,19 @@ func historyPages(ctx context.Context, c client.Client, dir, id, run string) err
 			}
 			seen[key] = true
 			req.NextPageToken = page.NextPageToken
-			if os.Getenv("CANARY_CURSOR") == "true" && (len(pages) == 2 || len(pages) == 5) {
+			if len(pages) == 2 || len(pages) == 5 {
 				transfer++
+				if growing {
+					if err := c.SignalWorkflow(ctx, id, run, fmt.Sprintf("append-%d", transfer), id); err != nil {
+						return err
+					}
+					if err := prefix(ctx, c, path, id, run, transfer); err != nil {
+						return err
+					}
+				}
+				if os.Getenv("CANARY_CURSOR") != "true" {
+					continue
+				}
 				live := filepath.Join(dir, "live")
 				name := fmt.Sprintf("canary-%02d", transfer)
 				if err := write(live, name+".pending", []any{id, run, size, len(pages), req.NextPageToken}); err != nil {
@@ -74,8 +125,8 @@ func historyPages(ctx context.Context, c client.Client, dir, id, run string) err
 						return err
 					}
 					info := desc.GetWorkflowExecutionInfo()
-					if info.GetExecution().GetRunId() != run || info.GetCloseTime() == nil {
-						return fmt.Errorf("expected closed predecessor %s", run)
+					if info.GetExecution().GetRunId() != run || (info.GetCloseTime() == nil) != growing {
+						return fmt.Errorf("wrong cursor run or closure state %s", run)
 					}
 					return nil
 				}); err != nil {

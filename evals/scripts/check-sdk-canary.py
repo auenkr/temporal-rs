@@ -32,14 +32,15 @@ def read(directory):
     return {p.name: load(p) for p in directory.iterdir() if p.suffix in (".result", ".json")}
 
 
-def validate(data, arm, replaced=None, *, count=3, long_history=False):
+def validate(data, arm, replaced=None, *, count=3, long_history=False, growing=False):
     plan = [f"canary-{n:02}" for n in range(1, count + 1)]
     require(data["plan.json"] == plan, "unexpected plan")
     services = data["before.json"]
     if replaced is None:
         require(services == data["after.json"], "service replacement")
     else:
-        require(replaced in ROLES and arm == "gggg", "invalid live arm")
+        rust_history = growing and long_history and replaced == "frontend" and arm == "grgg"
+        require(replaced in ROLES and (arm == "gggg" or rust_history), "invalid live arm")
         after = data["after.json"]
         require(after[replaced]["pid"] != services[replaced]["pid"], "missing rollback")
         restored = dict(after[replaced], pid=services[replaced]["pid"])
@@ -79,8 +80,12 @@ def validate(data, arm, replaced=None, *, count=3, long_history=False):
             require(start["workflowType"]["name"] == kind and start["taskQueue"]["name"] == "sdk-canary",
                     "workflow identity")
             if run == first:
-                signal = one("WORKFLOW_EXECUTION_SIGNALED")["workflowExecutionSignaledEventAttributes"]
-                require(signal["signalName"] == "release", "signal name")
+                signals = [e["workflowExecutionSignaledEventAttributes"]["signalName"]
+                           for e in events if e["eventType"] == "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED"]
+                names = ["release"]
+                if growing and root == "canary-01":
+                    names.extend(["append-1", "append-2", "finish"])
+                require(signals == names, "signal order")
                 timers = 65 if long_history and root == "canary-01" else 1
                 for event in ("TIMER_STARTED", "TIMER_FIRED"):
                     require(types.count("EVENT_TYPE_" + event) == timers, "wrong timer count")
@@ -116,7 +121,7 @@ def validate(data, arm, replaced=None, *, count=3, long_history=False):
     return expected
 
 
-def controls(data, arm, replaced=None, *, count=3, long_history=False):
+def controls(data, arm, replaced=None, *, count=3, long_history=False, growing=False):
     first = data["canary-01.result"][1]
     for label, mutate in {
         "empty": lambda d: d["plan.json"].clear(),
@@ -133,7 +138,7 @@ def controls(data, arm, replaced=None, *, count=3, long_history=False):
         bad = copy.deepcopy(data)
         mutate(bad)
         try:
-            validate(bad, arm, replaced, count=count, long_history=long_history)
+            validate(bad, arm, replaced, count=count, long_history=long_history, growing=growing)
         except (ValueError, KeyError):
             continue
         raise ValueError(f"accepted {label} evidence")
@@ -143,7 +148,7 @@ def controls(data, arm, replaced=None, *, count=3, long_history=False):
         for stage in ("before.json", "after.json"):
             bad[stage][role].update(impl=other, path=os.environ[other.upper() + "_SERVER"])
         try:
-            validate(bad, arm, replaced, count=count, long_history=long_history)
+            validate(bad, arm, replaced, count=count, long_history=long_history, growing=growing)
         except ValueError as err:
             require(str(err) == f"{role} fallback", "wrong rejection")
             continue

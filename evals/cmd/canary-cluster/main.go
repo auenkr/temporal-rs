@@ -36,6 +36,10 @@ func run() error {
 		}
 	}
 	live := os.Getenv("CANARY_LIVE_ROLE")
+	if os.Getenv("CANARY_OPEN_CURSOR") == "true" && (os.Getenv("CANARY_APP_LOSS") == "true" ||
+		os.Getenv("CANARY_SOAK") == "true" || os.Getenv("CANARY_ACTIVITY_CRASH") == "true" || os.Getenv("CANARY_CURSOR") == "true") {
+		return fmt.Errorf("open cursor requires a separate graceful traversal")
+	}
 	rustWorker := os.Getenv("CANARY_APP_RUST_WORKER") == "true"
 	if rustWorker && (os.Getenv("CANARY_APP_LOSS") != "true" || os.Getenv("CANARY_APP_MIXED") != "true") {
 		return fmt.Errorf("Rust worker comparison requires mixed application loss")
@@ -55,7 +59,14 @@ func run() error {
 		}
 	}
 	if live != "" {
-		if arm != "gggg" || impl[live] != cluster.Go {
+		want := "gggg"
+		if os.Getenv("CANARY_RUST_HISTORY") == "true" {
+			if live != "frontend" || os.Getenv("CANARY_OPEN_CURSOR") != "true" {
+				return fmt.Errorf("Rust History transfer requires open Frontend cursor mode")
+			}
+			want = "grgg"
+		}
+		if arm != want || impl[live] != cluster.Go {
 			return fmt.Errorf("invalid live replacement %q on %s", live, arm)
 		}
 		arm = live
@@ -141,7 +152,15 @@ func run() error {
 			cmd.Env = append(cmd.Env, "CANARY_APP_DEFAULTS=true")
 		}
 	}
-	if os.Getenv("CANARY_CURSOR") == "true" {
+	if os.Getenv("CANARY_OPEN_CURSOR") == "true" {
+		if (live != "frontend" && arm != "gggg") || os.Getenv("CANARY_CRASH") == "true" {
+			return fmt.Errorf("unsupported open cursor arm %s", arm)
+		}
+		cmd.Env = append(cmd.Env, "CANARY_LONG_HISTORY=true", "CANARY_OPEN_CURSOR=true")
+		if live == "frontend" {
+			cmd.Env = append(cmd.Env, "CANARY_CURSOR=true")
+		}
+	} else if os.Getenv("CANARY_CURSOR") == "true" {
 		if live != "frontend" || os.Getenv("CANARY_CRASH") == "true" || os.Getenv("CANARY_ACTIVITY_CRASH") == "true" {
 			return fmt.Errorf("cursor transfer requires graceful frontend replacement")
 		}

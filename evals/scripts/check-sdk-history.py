@@ -25,8 +25,9 @@ def verify(pages, size, ns, run, successor, expected):
             require(event["eventId"] == str(len(events) + 1), "event sequence")
             events.append(event)
     require(len(events) >= 325, "short run")
-    require(events[-1]["workflowExecutionContinuedAsNewEventAttributes"]["newExecutionRunId"]
-            == successor, "wrong continuation")
+    if successor:
+        require(events[-1]["workflowExecutionContinuedAsNewEventAttributes"]["newExecutionRunId"]
+                == successor, "wrong continuation")
     require(events == expected, "iterator mismatch")
 
 
@@ -40,18 +41,52 @@ def verify_transfer(previous, before, after, proof, identity, target, used):
     require(after == dict(before, frontend=replacement), "wrong replacement or changed peer")
 
 
-cursor = os.getenv("CANARY_CURSOR") == "true"
-arms = ("frontend",) if cursor else ("gggg", "rrrr")
+def event_sequence(events):
+    # Compare every position, including workflow tasks. IDs of separate
+    # executions, worker identities and wall-clock timestamps differ.
+    result = []
+    for event in events:
+        attrs = next(v for k, v in event.items() if k.endswith("EventAttributes"))
+        links = {k: v for k, v in attrs.items()
+                 if k.endswith("EventId") or k in ("timerId", "signalName", "activityId", "attempt")}
+        if "signalName" in attrs:
+            links["input"] = attrs["input"]
+        result.append((event["eventId"], event["eventType"], links))
+    return result
+
+
+def open_window(directory, run, final, pages):
+    prefixes = [sdk["load"](directory / "history-pages" / f"prefix-{i}" / f"{run}.json")["events"]
+                for i in range(3)]
+    lengths = list(map(len, prefixes))
+    require(325 <= lengths[0] < lengths[1] < lengths[2] < len(final), "snapshot boundaries")
+    for i, events in enumerate(prefixes):
+        require(events == final[:len(events)] and
+                events[-1]["eventType"] == "EVENT_TYPE_WORKFLOW_TASK_COMPLETED", "unstable prefix")
+        require(sum(e["eventType"] == "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED"
+                    for e in events) == i + 1, "missing append")
+    earlier = sum(len(r["history"]["events"]) for _, r in pages[:-1])
+    require(earlier <= lengths[0], "early expansion")
+    print(arm, "open prefixes", lengths, "last page starts", earlier + 1, "closed", len(final))
+    return prefixes[-1], (lengths, earlier, len(pages))
+
+
+growing = os.getenv("CANARY_OPEN_CURSOR") == "true"
+rust_history = os.getenv("CANARY_RUST_HISTORY") == "true"
+require(not rust_history or growing, "Rust History requires open cursor comparison")
+closed_transfer = os.getenv("CANARY_CURSOR") == "true"
+arms = ("gggg", "frontend") if growing else (("frontend",) if closed_transfer else ("gggg", "rrrr"))
 root = Path(sys.argv[1])
 require(not os.path.samefile(os.environ["GO_SERVER"], os.environ["RUST_SERVER"]), "same binary")
 require({p.name for p in root.iterdir() if p.is_dir()} == set(arms), "arm set")
 ids, namespaces = set(), set()
 for arm in arms:
+    cursor = arm == "frontend"
     directory = root / arm
     data = sdk["read"](directory)
-    args = ("gggg", "frontend") if cursor else (arm, None)
-    runs = sdk["validate"](data, *args, long_history=True)
-    sdk["controls"](data, *args, long_history=True)
+    args = ("grgg" if rust_history else "gggg", "frontend") if cursor else (arm, None)
+    runs = sdk["validate"](data, *args, long_history=True, growing=growing)
+    sdk["controls"](data, *args, long_history=True, growing=growing)
     previous = data["before.json"]
     used = {row["pid"] for row in previous.values()}
     transfer = 0
@@ -67,9 +102,25 @@ for arm in arms:
         attrs = fired["timerFiredEventAttributes"]
         require(attrs["startedEventId"] == start["eventId"] and
                 attrs["timerId"] == start["timerStartedEventAttributes"]["timerId"], "timer link")
-    for size in (3, 17):
+    for size in ((17,) if growing else (3, 17)):
         pages = sdk["load"](directory / "history-pages" / f"{size}.json")
-        verify(pages, size, ns, run, successor, expected)
+        if growing:
+            if rust_history:
+                sequence = event_sequence(expected)
+                boundaries = [len(r["history"]["events"]) for _, r in pages]
+                if arm == "gggg":
+                    go_sequence, go_boundaries = sequence, boundaries
+                else:
+                    require(sequence == go_sequence, "different Go event sequence or links")
+                    require(boundaries == go_boundaries, "different Go page lengths")
+                print(arm, "history PID", previous["history"]["pid"], "page lengths", boundaries)
+            expected, window = open_window(directory, run, expected, pages)
+            if arm == "gggg":
+                reference = window
+            else:
+                require(window == reference, "different Go snapshot boundaries")
+        link = None if growing else successor
+        verify(pages, size, ns, run, link, expected)
         if cursor:
             require(len(pages) > 5, "no rollback page")
             for cut, target in ((2, "rust"), (5, "go")):
@@ -118,23 +169,27 @@ for arm in arms:
                 bad[-1][1]["nextPageToken"] = "extra"
             elif change == "run":
                 bad[1][0]["execution"]["runId"] = successor
+            elif change == "link" and growing:
+                bad[-1][1]["history"]["events"].pop()
             elif change == "link":
                 last = [e for _, r in bad for e in r.get("history", {}).get("events", [])][-1]
                 last["workflowExecutionContinuedAsNewEventAttributes"]["newExecutionRunId"] = run
             else:
                 batch[0]["eventType"] = "EVENT_TYPE_UNSPECIFIED"
             try:
-                verify(bad, size, ns, run, successor, expected)
+                verify(bad, size, ns, run, link, expected)
             except ValueError:
                 continue
             raise ValueError("accepted " + change)
         print(arm, run, "requested", size, "pages", len(pages), "events", len(expected), "next", successor)
     outcomes = sdk["outcomes"](data, runs)
     if cursor:
-        require(previous == data["after.json"] and len(used) == 8, "missing final owner")
+        require(previous == data["after.json"] and len(used) == (6 if growing else 8), "missing final owner")
+        if growing:
+            require(outcomes == baseline, "open transfer outcomes differ")
     elif arm == "gggg":
         baseline = outcomes
     else:
         require(outcomes == baseline, "application event order or results differ")
 require(len(ids) == 9 * len(arms), "wrong run count")
-print(len(ids), "closed runs and", 48 if cursor else 64, "public rejection controls passed")
+print(len(ids), "closed runs and", 54 if growing else 48 if cursor else 64, "public rejection controls passed")

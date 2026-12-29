@@ -20,7 +20,7 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	targets := []string{cluster.Rust, cluster.Go}
 	if os.Getenv("CANARY_CURSOR") == "true" {
 		targets = append(targets, cluster.Rust, cluster.Go)
-	} else {
+	} else if os.Getenv("CANARY_OPEN_CURSOR") != "true" {
 		cmd.Env = append(cmd.Env, "CANARY_HANDOFF=true")
 	}
 	held := os.Getenv("CANARY_ACTIVITY_CRASH") == "true"
