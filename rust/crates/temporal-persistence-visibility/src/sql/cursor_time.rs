@@ -2,7 +2,7 @@
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use temporal_persistence::{
-    sql::db::{DbError, Dialect, Value},
+    sql::db::{Db, DbError, Dialect, Value},
     time::{self, Time},
 };
 
@@ -10,6 +10,28 @@ const LAYOUT: &str = "2006-01-02T15:04:05Z07:00";
 
 /// What PostgreSQL accepts, in seconds.
 const POSTGRES_OFFSET_LIMIT: i32 = 16 * 60 * 60;
+
+/// Go's database driver, which decides how the time of a token reaches the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+    /// `lib/pq`, of the plugin `postgres12`.
+    Pq,
+    /// `pgx`, of the plugin `postgres12_pgx`.
+    Pgx,
+    MySql,
+    Sqlite,
+}
+
+impl Driver {
+    pub(super) fn of(db: &Db) -> Self {
+        match db.dialect() {
+            Dialect::Postgres if db.plugin_name() == "postgres12_pgx" => Self::Pgx,
+            Dialect::Postgres => Self::Pq,
+            Dialect::MySql => Self::MySql,
+            Dialect::Sqlite => Self::Sqlite,
+        }
+    }
+}
 
 /// A clock reading with its offset from UTC. PostgreSQL and SQLite compare the reading and not the
 /// instant, so the offset must be kept. `chrono::FixedOffset` cannot hold the 24 hours Go accepts.
@@ -45,16 +67,18 @@ impl CursorTime {
 
     /// The argument that Go's driver sends for this time. The stores do not normalize the times of a
     /// token as they do those of a row.
-    pub(super) fn to_value(self, dialect: Dialect) -> Result<Value, DbError> {
-        match dialect {
-            Dialect::Postgres => self.to_postgres().map(Value::Time),
-            Dialect::MySql => self.to_mysql().map(Value::Str),
-            Dialect::Sqlite => Ok(Value::Str(self.to_sqlite())),
+    pub(super) fn to_value(self, driver: Driver) -> Result<Value, DbError> {
+        match driver {
+            Driver::Pq => self.to_pq().map(Value::Time),
+            // Sends the clock reading in whole microseconds. The server never sees the offset.
+            Driver::Pgx => Ok(Value::Time(time::truncate_micros(self.local.and_utc()))),
+            Driver::MySql => self.to_mysql().map(Value::Str),
+            Driver::Sqlite => Ok(Value::Str(self.to_sqlite())),
         }
     }
 
     /// `lib/pq` sends text. For a `timestamp` the server ignores a valid offset, and rounds.
-    fn to_postgres(self) -> Result<Time, DbError> {
+    fn to_pq(self) -> Result<Time, DbError> {
         if self.offset.abs() >= POSTGRES_OFFSET_LIMIT {
             return Err(DbError::Other(format!(
                 "time zone displacement out of range: \"{}\"",
@@ -271,8 +295,8 @@ fn quote(text: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn text(time: CursorTime, dialect: Dialect) -> String {
-        match time.to_value(dialect) {
+    fn text(time: CursorTime, driver: Driver) -> String {
+        match time.to_value(driver) {
             Ok(Value::Str(text)) => text,
             Ok(Value::Time(time)) => time::to_rfc3339_nano(time),
             Ok(other) => panic!("{other:?}"),
@@ -282,20 +306,23 @@ mod tests {
 
     #[test]
     fn binds_what_the_drivers_of_go_send() {
-        for (time, postgres, mysql, sqlite) in [
+        for (time, pq, pgx, mysql, sqlite) in [
             (
                 "2025-03-01T9:00:00,1234567Z",
                 "2025-03-01T09:00:00.123457Z",
+                "2025-03-01T09:00:00.123456Z",
                 "2025-03-01 09:00:00.1234567",
                 "2025-03-01 09:00:00.1234567+00:00",
             ),
             (
                 "2025-03-01T02:00:00.9999999+05:30",
                 "2025-03-01T02:00:01Z",
+                "2025-03-01T02:00:00.999999Z",
                 "2025-02-28 20:30:00.9999999",
                 "2025-03-01 02:00:00.9999999+05:30",
             ),
             (
+                "2025-03-01T00:00:00Z",
                 "2025-03-01T00:00:00Z",
                 "2025-03-01T00:00:00Z",
                 "2025-03-01",
@@ -304,16 +331,19 @@ mod tests {
             (
                 "0001-01-01T00:00:00Z",
                 "0001-01-01T00:00:00Z",
+                "0001-01-01T00:00:00Z",
                 "0000-00-00",
                 "0001-01-01 00:00:00+00:00",
             ),
             (
                 "2025-03-01T12:00:00-24:00",
                 "time zone displacement out of range: \"2025-03-01 12:00:00-24:00\"",
+                "2025-03-01T12:00:00Z",
                 "2025-03-02 12:00:00",
                 "2025-03-01 12:00:00-24:00",
             ),
             (
+                "0000-12-31T23:59:59Z",
                 "0000-12-31T23:59:59Z",
                 "0000-12-31T23:59:59Z",
                 "year is not in the range [1, 9999]: 0",
@@ -321,9 +351,10 @@ mod tests {
             ),
         ] {
             let time = CursorTime::parse(time).unwrap();
-            assert_eq!(text(time, Dialect::Postgres), postgres);
-            assert_eq!(text(time, Dialect::MySql), mysql);
-            assert_eq!(text(time, Dialect::Sqlite), sqlite);
+            assert_eq!(text(time, Driver::Pq), pq);
+            assert_eq!(text(time, Driver::Pgx), pgx);
+            assert_eq!(text(time, Driver::MySql), mysql);
+            assert_eq!(text(time, Driver::Sqlite), sqlite);
         }
     }
 

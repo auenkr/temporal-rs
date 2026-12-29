@@ -13,18 +13,53 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/common/namespace"
+	persistencetests "go.temporal.io/server/common/persistence/persistence-tests"
 	"go.temporal.io/server/common/persistence/sql/sqlplugin"
+	"go.temporal.io/server/common/persistence/sql/sqlplugin/mysql"
+	"go.temporal.io/server/common/persistence/sql/sqlplugin/postgresql"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"google.golang.org/grpc/status"
 )
 
+// TestRustVisibilityCamelCursor runs with both PostgreSQL plugins, as their drivers bind times
+// differently.
 func TestRustVisibilityCamelCursor(t *testing.T) {
-	s := newRustVisibilitySuite(selectedDatabase(t), allRust)
+	db := selectedDatabase(t)
+	if os.Getenv("RUST_STORE_DB") != "postgresql" {
+		compareCursors(t, db)
+		return
+	}
+	for _, plugin := range []string{postgresql.PluginName, postgresql.PluginNamePGX} {
+		t.Run(plugin, func(t *testing.T) {
+			s := compareCursors(t, rustDatabase{options: func() *persistencetests.TestBaseOptions {
+				return persistencetests.GetPostgreSQLTestClusterOption(plugin, nil)
+			}})
+			if plugin == postgresql.PluginNamePGX {
+				// TestRustVisibilityQueries has the other plugin.
+				s.compareQueries(t)
+			}
+		})
+	}
+}
+
+// compareQueries reads rows whose times had nanoseconds, written by both implementations.
+func (s *rustVisibilitySuite) compareQueries(t *testing.T) {
+	namespaceID := namespace.ID(uuid.NewString())
+	start := time.Date(2026, 3, 1, 12, 0, 0, 123456789, time.UTC)
+	s.writeRecords(t, s.goManager, namespaceID, "go", start)
+	s.writeRecords(t, s.VisibilityMgr.(manager.AdminVisibilityManager), namespaceID, "rust", start.Add(time.Hour))
+	for _, query := range visibilityQueries {
+		t.Run("query/"+query, func(t *testing.T) { s.compare(t, namespaceID, query) })
+	}
+}
+
+func compareCursors(t *testing.T, db rustDatabase) *rustVisibilitySuite {
+	s := newRustVisibilitySuite(db, allRust)
 	s.SetT(t)
 	s.SetupSuite()
-	defer s.TearDownSuite()
+	t.Cleanup(s.TearDownSuite)
 	s.ctx, s.cancel = context.WithTimeout(context.Background(), 5*time.Minute)
-	defer s.cancel()
+	t.Cleanup(s.cancel)
 
 	namespaceID := namespace.ID(uuid.NewString())
 	for _, token := range []string{
@@ -88,6 +123,7 @@ func TestRustVisibilityCamelCursor(t *testing.T) {
 	}
 	t.Run("times", func(t *testing.T) { s.compareCursorTimes(t, namespaceID) })
 	t.Run("admin", func(t *testing.T) { s.compareAdminPages(t, start) })
+	return s
 }
 
 // cursorPage describes the page after a token, or only the code of an error: each database driver has
@@ -144,6 +180,8 @@ func (s *rustVisibilitySuite) compareCursorTimes(t *testing.T, namespaceID names
 		{"nanoseconds 499", add(499)},
 		{"nanoseconds 500", add(500)},
 		{"nanoseconds 501", add(501)},
+		{"nanoseconds 999", add(999)},
+		{"nanoseconds -1", add(-1)},
 		{"nanoseconds -500", add(-500)},
 		{"nanoseconds -499", add(-499)},
 		{"midnight", constant("2025-03-01T00:00:00Z")},
@@ -193,14 +231,27 @@ func (s *rustVisibilitySuite) compareCursorTimes(t *testing.T, namespaceID names
 			}
 		}
 	}
-	t.Logf("cursors that select another page than the canonical one: %v, that fail: %v", differs, fails)
+	// Go's store has the same name for both PostgreSQL plugins.
+	cfg := s.DefaultTestCluster.Config()
+	plugin := cfg.DataStores[cfg.VisibilityStore].SQL.PluginName
+	t.Logf("%s: cursors that select another page than the canonical one: %v, that fail: %v", plugin, differs, fails)
 	// Without these the comparison could not tell the ways to bind a time apart.
 	require.Zero(t, differs["offset +00:00"]+fails["offset +00:00"])
 	require.Zero(t, fails["offset +05:30"])
-	if os.Getenv("RUST_STORE_DB") == "mysql" {
+	if plugin == mysql.PluginName {
 		require.Zero(t, differs["offset +05:30"], "MySQL compares instants")
 	} else {
 		require.NotZero(t, differs["offset +05:30"], "PostgreSQL and SQLite compare clock readings")
+	}
+	switch plugin {
+	case postgresql.PluginName:
+		require.Zero(t, differs["nanoseconds 500"]+differs["nanoseconds -1"], "the server rounds")
+		require.NotZero(t, differs["nanoseconds 501"])
+		require.NotZero(t, fails["offset +16:00"])
+	case postgresql.PluginNamePGX:
+		require.Zero(t, differs["nanoseconds 501"]+differs["nanoseconds 999"], "pgx truncates")
+		require.NotZero(t, differs["nanoseconds -1"])
+		require.Empty(t, fails, "pgx drops the offset")
 	}
 }
 

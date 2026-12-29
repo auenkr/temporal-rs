@@ -1,7 +1,7 @@
 use temporal_persistence::sql::db::{DbError, Dialect, Value, args};
 use temporal_searchattribute::sadefs;
 
-use super::{PageToken, SqlExpr, SqlQueryConverter};
+use super::{Driver, PageToken, SqlExpr, SqlQueryConverter};
 use crate::query::QueryParams;
 
 /// The columns of `executions_visibility`. The version is last because MySQL assigns columns in
@@ -145,6 +145,7 @@ fn id_placeholder(dialect: Dialect) -> &'static str {
 /// Selects [`FIELDS`] of the page after `token`.
 pub fn select_statement(
     converter: &SqlQueryConverter,
+    driver: Driver,
     params: &QueryParams<SqlExpr>,
     page_size: i32,
     token: Option<&PageToken>,
@@ -162,8 +163,8 @@ pub fn select_statement(
              OR ({close} = ? AND start_time < ?) OR {close} < ?)",
             id = id_placeholder(dialect),
         ));
-        let close_time = token.close_time.to_value(dialect)?;
-        let start_time = token.start_time.to_value(dialect)?;
+        let close_time = token.close_time.to_value(driver)?;
+        let start_time = token.start_time.to_value(driver)?;
         args.extend(args![
             close_time.clone(),
             start_time.clone(),
@@ -255,7 +256,7 @@ mod tests {
     fn selects_pages() {
         let converter = SqlQueryConverter::new(Dialect::Postgres);
         let params = params(&converter, false);
-        let (sql, args) = select_statement(&converter, &params, 10, None).unwrap();
+        let (sql, args) = select_statement(&converter, Driver::Pq, &params, 10, None).unwrap();
         let close = "coalesce(close_time, '9999-12-31 23:59:59')";
         assert_eq!(
             sql,
@@ -267,8 +268,9 @@ mod tests {
         );
         assert_eq!(args.len(), 1);
 
+        let token = PageToken::default();
         let (sql, args) =
-            select_statement(&converter, &params, 10, Some(&PageToken::default())).unwrap();
+            select_statement(&converter, Driver::Pq, &params, 10, Some(&token)).unwrap();
         assert!(sql.contains(&format!(
             " WHERE (namespace_id = 'ns') AND (({close} = ? AND start_time = ? AND run_id > ?::bpchar) \
              OR ({close} = ? AND start_time < ?) OR {close} < ?) ORDER BY "

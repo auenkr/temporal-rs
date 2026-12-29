@@ -20,7 +20,7 @@ use temporal_proto::temporal::api::{
 use temporal_searchattribute::{self as sa, NameTypeMap, TypeMap, VisibilityStore, sadefs};
 
 use super::{
-    FIELDS, PageToken, SqlExpr, SqlQueryConverter, count_statement, select_statement,
+    Driver, FIELDS, PageToken, SqlExpr, SqlQueryConverter, count_statement, select_statement,
     statement::{delete_statements, get_statement, insert_statements, upsert_statements},
 };
 use crate::{
@@ -435,7 +435,8 @@ impl Store for SqlStore {
             .unwrap_or_else(time::now);
         let mut converter = converter.with_query_time(query_time);
         let params = Self::params(query, &store, &mut converter)?;
-        let (sql, args) = select_statement(&store, &params, page_size, token.as_ref())
+        let driver = Driver::of(&self.db);
+        let (sql, args) = select_statement(&store, driver, &params, page_size, token.as_ref())
             .map_err(|e| read_error(query.operation, e))?;
 
         let rows = self
