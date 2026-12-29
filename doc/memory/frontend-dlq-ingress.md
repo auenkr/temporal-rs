@@ -63,6 +63,9 @@ paired evidence plus a source audit, not a run on the new branch.
 
 ## Recovery limits
 
+The [read-only readiness diagnostic](namespace-dlq-readiness.md) distinguishes
+a single exclusion snapshot from an observed refill after an empty sample.
+
 Pause destructive administration and preserve a consistent snapshot.
 Use the [read-only PostgreSQL check](../../evals/scripts/namespace-dlq-visibility.sql)
 on primary persistence, then reconcile namespace identities, payloads,
