@@ -470,3 +470,43 @@ The receiver checks source and destination and reuses the eventless
 standalone apply and verify guards. This does not cover missing-state
 repair, generic CHASM, successor artifacts or workflow transition history.
 The manual trigger restoration and documentation were not rerun.
+
+## Missing standalone state during Verify on unequal shards
+
+[52607389780](https://github.com/auenkr/temporal-rs/actions/runs/52607389780)
+at 416a9ab3a passed the all-Go control and Go to Rust comparison with
+both format patches empty. Manual selector `mapped-repair` uses pinned
+Go 6f1263af4e13f70502187053004d4680d582e043 as sender in both arms.
+The disposable 4/8/2 clusters route the probe from active shard 1 to
+standby shard 5 and replica shard 1. Only standby goes through the relay.
+
+| Standby | Run | Initial stream → Verify stream |
+| --- | --- | --- |
+| Go | 01a2c387-0605-7762-8d25-bfcd6c72df93 | 3 → 5 |
+| Rust | 01a2c388-1df7-7323-a1b6-7651c72295d3 | 2 → 3 |
+
+The relay terminated the first stream before sending transition 1.
+Go replayed task 1048579 as Verify. Each receiver requested
+SyncWorkflowState for the original activity, target cluster 2 and no
+base transition. With the real response pending, standby had zero rows
+for this run in executions, current_executions and chasm_node_maps.
+The source task remained present and its reader cursor was 1048576.
+No covering ACK had reached the relay.
+
+After forwarding the snapshot, the relay withheld ACK 1048580.
+All five snapshot nodes matched the stored shard 5 node data and update
+transitions. Local Describe showed attempt 1 and zero heartbeats.
+The source still retained task 1048579 at cursor 1048576 while the
+sibling and direct replica reached 1048580. Rust logged
+`repaired standalone transition` at count 1. Releasing the relay let the
+durable cursor advance to 1048580. Heartbeat task 1048581 then replicated,
+all readers passed it and the observed standby cursor reached 1048582.
+The initial row disappeared naturally. All three SQL heartbeat nodes
+and local Describe results agreed at transition 2 with one heartbeat.
+
+This proves recovered state before ACK release to the sender. The relay
+does not measure the exact receiver commit instant relative to its first
+outbound ACK. No synthetic rows, direct deletes, generic CHASM enablement
+or runtime changes. No inference about Rust-originated Verify, missing
+intermediate deltas or crashes during repair. Manual dispatch restoration
+and documentation were not rerun.
