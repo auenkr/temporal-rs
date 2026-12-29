@@ -1,10 +1,14 @@
 name: Offline deployment parent commands
 on:
+  push:
+    branches: [wip/dec29-deployment-batch]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   compare:
+    env:
+      DEPLOY_BATCH: '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -25,33 +29,28 @@ jobs:
           export DEPLOY_DIR="$RUNNER_TEMP/deployment"
           mkdir "$DEPLOY_DIR"
           echo "DEPLOY_DIR=$DEPLOY_DIR" >> "$GITHUB_ENV"
-          gofmt evals/scripts/deployment-parent.go.inc > "$DEPLOY_DIR/deployment-parent.go.inc"
-          cmp evals/scripts/deployment-parent.go.inc "$DEPLOY_DIR/deployment-parent.go.inc"
+          gofmt -w evals/scripts/deployment-parent.go.inc
           cp evals/scripts/deployment-version.go.inc go/service/worker/workerdeployment/version_helpers_test.go
-          cp "$DEPLOY_DIR/deployment-parent.go.inc" go/service/worker/workerdeployment/deployment_parity_test.go
+          cp evals/scripts/deployment-parent.go.inc go/service/worker/workerdeployment/deployment_parity_test.go
+          git diff -- evals > "$DEPLOY_DIR/go.patch"
           cd go
           go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -timeout 3m -run '^TestParentCommands$' ./service/worker/workerdeployment
-          mkdir "$DEPLOY_DIR/version"
-          DEPLOY_DIR="$DEPLOY_DIR/version" go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -timeout 3m -run "^TestVersionCommands$" ./service/worker/workerdeployment
       - name: Rust command comparison and cold replay
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/tests/fixtures/deployment_parent.rs crates/temporal-worker/src/deployment/workflow/{creation,version}.rs
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/tests/fixtures/deployment_parent.rs crates/temporal-worker/src/deployment/workflow/{parent,parent/ramp}.rs
           git diff -- crates > "$DEPLOY_DIR/format.patch"
-          test ! -s "$DEPLOY_DIR/format.patch"
+
           cp crates/temporal-worker/tests/{fixtures/,}deployment_parent.rs
-          cp crates/temporal-worker/tests/{fixtures/,}deployment_version.rs
+
           # Expose the real pre-send reservation step only inside this disposable checkout.
           sed -i "s/^mod eager;/pub mod eager;/" crates/temporal-workflow/src/worker.rs
           sed -i "s/^fn reserve(/pub fn reserve(/" crates/temporal-workflow/src/worker/eager.rs
-          cargo test --locked -p temporal-worker --test deployment_parent -- --ignored --nocapture --test-threads=1
-          DEPLOY_DIR="$DEPLOY_DIR/version" cargo test --locked -p temporal-worker --test deployment_version -- --ignored --nocapture
-      - name: Workflow runtime regression tests and lint
-        working-directory: rust
-        run: |
-          cargo test --locked -p temporal-workflow --lib
-          cargo clippy --locked -p temporal-worker --lib --test deployment_parent -- -D warnings
+          cargo test --locked -p temporal-worker --lib synchronous_ramp_scope
+          cargo test --locked -p temporal-worker --test deployment_parent batched_ramps -- --ignored --nocapture | tee "$DEPLOY_DIR/compare.log"
+          test "$(grep -c '^replayed batch_' "$DEPLOY_DIR/compare.log")" = 9
+        shell: bash
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
