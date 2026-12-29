@@ -83,7 +83,12 @@ workercontroller.scaling_algorithms.enabled:
 	defer conn.Close()
 	cmd := exec.CommandContext(ctx, os.Getenv("PROVISION_WORKER"))
 	cmd.Env = append(os.Environ(), "PROVISION_NAMESPACE="+ns, "PROVISION_ID="+nsID)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if resizeMode(){
+        verifyResize(t,ctx,cli,cmd.Env,ns,nsID)
+        require.Equal(t,initial,servers.PIDs())
+        return
+    }
+    cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	require.NoError(t, cmd.Start())
 	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 	switching := os.Getenv("CONTROLLER_SWITCH") == "1"

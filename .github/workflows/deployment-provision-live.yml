@@ -1,7 +1,13 @@
 name: Isolated controller provisioning
 on:
+  push:
+    branches: [wip/dec30-controller-resize]
   workflow_dispatch:
     inputs:
+      controller_resize:
+        description: Resize the private simulated worker set after both replacements
+        type: boolean
+        default: false
       controller_actions:
         description: Exercise bounded no-sync scaling decisions on the private timer queue
         type: boolean
@@ -50,12 +56,13 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
+      CONTROLLER_RESIZE: ${{ (github.event_name == 'push' || inputs.controller_resize) && '1' || '0' }}
       CONTROLLER_ACTIONS: ${{ inputs.controller_actions && '1' || '0' }}
-      CONTROLLER_TIMERS: ${{ (inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
+      CONTROLLER_TIMERS: ${{ (github.event_name == 'push' || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
       CONTROLLER_INTERRUPT: ${{ inputs.controller_interrupt && '1' || '0' }}
-      CONTROLLER_SWITCH: ${{ (inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
-      PROVISION_SCALING: ${{ (inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
-      PROVISION_RUST_CONTROLLER: ${{ (inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
+      CONTROLLER_SWITCH: ${{ (github.event_name == 'push' || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
+      PROVISION_SCALING: ${{ (github.event_name == 'push' || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
+      PROVISION_RUST_CONTROLLER: ${{ (github.event_name == 'push' || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results
@@ -73,16 +80,20 @@ jobs:
       - working-directory: evals
         run: |
           if [[ "$CONTROLLER_TIMERS" == 1 && "$CONTROLLER_INTERRUPT" == 1 ]]; then exit 1; fi
+          if [[ "$CONTROLLER_RESIZE" == 1 && "$CONTROLLER_ACTIONS" == 1 ]]; then exit 1; fi
           mkdir -p ../bin "$RESULTS"
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/{deployment_provision,controller_switch,controller_interrupt,controller_timers,controller_actions}_test.go
+          gofmt -w worker/testdata/{deployment_provision,controller_switch,controller_interrupt,controller_timers,controller_actions,controller_resize}_test.go
           git diff -- worker/testdata > "$RESULTS/go-format.patch"
-          cp worker/testdata/{deployment_provision,controller_switch,controller_interrupt,controller_timers,controller_actions}_test.go cmd/evals/
+          cp worker/testdata/{deployment_provision,controller_switch,controller_interrupt,controller_timers,controller_actions,controller_resize}_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provision.test ./cmd/evals
           if [[ "$CONTROLLER_ACTIONS" == 1 ]]; then
             ../bin/provision.test -test.run '^TestControllerBounds$' -test.v
+          fi
+          if [[ "$CONTROLLER_RESIZE" == 1 ]]; then
+            ../bin/provision.test -test.run '^TestResizeBounds$' -test.v
           fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -97,6 +108,9 @@ jobs:
           cargo test --locked -p temporal-worker --lib deployment::workflow::controller::tests
           if [[ "$CONTROLLER_ACTIONS" == 1 ]]; then
             cargo test --locked -p temporal-worker --lib deployment::workflow::controller::tests::pinned_bounds -- --ignored
+          fi
+          if [[ "$CONTROLLER_RESIZE" == 1 ]]; then
+            cargo test --locked -p temporal-worker --lib deployment::workflow::controller::tests::resize_bounds -- --ignored
           fi
           cargo build --locked -p temporal-worker --features sdk --example provision_live
           cargo clippy --locked -p temporal-worker --lib -- -D warnings
@@ -115,6 +129,15 @@ jobs:
         shell: bash
         run: |
           ../bin/provision.test -test.run '^TestProvisionLive$' -test.v -test.timeout=7m | tee "$RESULTS/live.log"
+          if [[ "$CONTROLLER_RESIZE" == 1 ]]; then
+            test "$(grep -c 'verified switch ' "$RESULTS/live.log")" = 3
+            test "$(grep -c 'verified dual replay ' "$RESULTS/live.log")" = 3
+            test "$(grep -c 'verified fired timers ' "$RESULTS/live.log")" = 2
+            test "$(grep -c 'verified resize ' "$RESULTS/live.log")" = 2
+            test "$(grep -c 'persisted desired=' "$RESULTS/live.log")" = 3
+            test "$(find "$RESULTS" -name '*.resize' | wc -l)" = 2
+            exit 0
+          fi
           if [[ "$CONTROLLER_SWITCH" == 1 ]]; then
             test "$(grep -c 'verified switch ' "$RESULTS/live.log")" = 4
             if [[ "$CONTROLLER_TIMERS" == 1 ]]; then

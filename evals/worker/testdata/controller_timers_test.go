@@ -56,7 +56,7 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 			}
 			if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
 				calls = append(calls, a.ActivityType.Name)
-				if actionMode() && a.ActivityType.Name == "InvokeWorker" {
+				if resizeMode() && a.ActivityType.Name=="UpdateWorkerSetSize" || actionMode() && a.ActivityType.Name == "InvokeWorker" {
 					require.EqualValues(t, 2, a.RetryPolicy.GetMaximumAttempts())
 					require.Equal(t, 2*time.Minute, a.StartToCloseTimeout.AsDuration())
 				} else if a.ActivityType.Name == "PullStats" {
@@ -93,18 +93,20 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 	require.Len(t, after.ScalingStatus, len(prior.Spec.ScalingGroupSpecs))
 	for name := range prior.Spec.ScalingGroupSpecs {
 		want := float64(1)
-		if name == "primary" && len(prior.Spec.ScalingGroupSpecs) == 2 {
+		if name == "primary" && (len(prior.Spec.ScalingGroupSpecs) == 2 || resizeMode() && s.identity=="rust-switch-patch") {
 			want = 2
 		}
 		require.Equal(t, want, after.ScalingStatus[name]["polls"])
 	}
 	if actionMode() {
 		s.checkEffect(run, prior, after)
+    } else if resizeMode(){s.verifyResizeEffect(run,prior,after)
 	}
 	t.Logf("verified fired timers worker=%s groups=%d status=%v actions=%v registration=0", s.identity, len(after.ScalingStatus), after.ScalingStatus, calls)
 }
 
 func timerCalls() []string {
+    if resizeMode(){return []string{"PullStats","UpdateWorkerSetSize","ValidateSpec"}}
 	if actionMode() {
 		return []string{"PullStats", "InvokeWorker", "ValidateSpec"}
 	}
@@ -112,6 +114,7 @@ func timerCalls() []string {
 }
 
 func registerPoll(w worker.Worker) {
+    if resizeMode(){registerResize(w)}
 	if actionMode() {
 		registerInvoke(w)
 	}
@@ -119,7 +122,8 @@ func registerPoll(w worker.Worker) {
 		if _, err := assignments(*r.Spec); err != nil {
 			return nil, err
 		}
-		status := map[string]wci.ScalingAlgorithmStatus{}
+		if resizeMode(){return resizePoll(ctx,r)}
+        status := map[string]wci.ScalingAlgorithmStatus{}
 		result := &instance.PullStatsActivityResponse{UpdatedScalingStatus: status, NextPollSeconds: 80}
 		for name := range r.Spec.ScalingGroupSpecs {
 			v, _ := r.ScalingStatus[name]["polls"].(float64)
