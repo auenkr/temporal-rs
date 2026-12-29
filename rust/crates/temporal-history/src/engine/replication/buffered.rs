@@ -144,7 +144,8 @@ pub(super) fn can_promote(
         && info.workflow_task_scheduled_event_id == first.event_id + 1
         && info.version_histories.as_ref().is_some_and(|h| {
             h.histories.len() == 1
-                && h.histories[0].items == [version_history::item(first.event_id - 1, first.version)]
+                && h.histories[0].items
+                    == [version_history::item(first.event_id - 1, first.version)]
         })
         && remote.items == [version_history::item(last.event_id, last.version)]
 }
@@ -155,7 +156,9 @@ pub(super) async fn retain(
     remote: VersionHistory,
     batches: Vec<Vec<Stored<HistoryEvent>>>,
 ) -> Result<()> {
-    use temporal_persistence::manager::execution::{UpdateWorkflowExecutionRequest, WorkflowEvents};
+    use temporal_persistence::manager::execution::{
+        UpdateWorkflowExecutionRequest, WorkflowEvents,
+    };
     use temporal_proto::temporal::api::history::v1::WorkflowTaskStartedEventAttributes;
 
     let shard = api.shard()?;
@@ -184,7 +187,11 @@ pub(super) async fn retain(
     {
         return Err(Error::NotPorted("unrelated buffered signal fork"));
     }
-    if let Some(old) = histories.histories.iter().find(|h| h.branch_token != local.branch_token) {
+    if let Some(old) = histories
+        .histories
+        .iter()
+        .find(|h| h.branch_token != local.branch_token)
+    {
         if old.items != remote.items {
             return Err(Error::unavailable("different buffered branch"));
         }
@@ -201,14 +208,16 @@ pub(super) async fn retain(
     }
     let services = shard.services();
     let manager = &services.execution_manager;
-    let page = manager.read_history_branch_by_batch(&ReadHistoryBranchRequest {
-        shard_id: shard.shard_id(),
-        branch_token: local.branch_token.to_vec(),
-        min_event_id: task.started_event_id,
-        max_event_id: state.next_event_id(),
-        page_size: 10,
-        next_page_token: Vec::new(),
-    }).await?;
+    let page = manager
+        .read_history_branch_by_batch(&ReadHistoryBranchRequest {
+            shard_id: shard.shard_id(),
+            branch_token: local.branch_token.to_vec(),
+            min_event_id: task.started_event_id,
+            max_event_id: state.next_event_id(),
+            page_size: 10,
+            next_page_token: Vec::new(),
+        })
+        .await?;
     let [start, outcome] = page.history.as_slice() else {
         return Err(Error::unavailable("missing winning task batches"));
     };
@@ -221,9 +230,11 @@ pub(super) async fn retain(
     if !page.next_page_token.is_empty()
         || started.event_id != task.started_event_id
         || started.version != first.version
-        || WorkflowTaskStartedEventAttributes::of(started)?.scheduled_event_id != task.scheduled_event_id
+        || WorkflowTaskStartedEventAttributes::of(started)?.scheduled_event_id
+            != task.scheduled_event_id
         || failure(failed).is_none_or(|f| {
-            f.scheduled_event_id != task.scheduled_event_id || f.started_event_id != task.started_event_id
+            f.scheduled_event_id != task.scheduled_event_id
+                || f.started_event_id != task.started_event_id
         })
         || failed.version != local.items[1].version
         || !schedule(scheduled)
@@ -232,22 +243,39 @@ pub(super) async fn retain(
     {
         return Err(Error::invalid_argument("buffered failover task mismatch"));
     }
-    let previous = *page.transaction_ids.first().ok_or_else(|| Error::internal("missing shared transaction"))?;
-    let token = manager.fork_history_branch(&ForkHistoryBranchRequest {
-        shard_id: shard.shard_id(),
-        fork_branch_token: local.branch_token.to_vec(),
-        fork_node_id: first.event_id,
-        info: build_garbage_cleanup_info(&key.namespace_id, &key.workflow_id, &key.run_id),
-    }).await?;
+    let previous = *page
+        .transaction_ids
+        .first()
+        .ok_or_else(|| Error::internal("missing shared transaction"))?;
+    let token = manager
+        .fork_history_branch(&ForkHistoryBranchRequest {
+            shard_id: shard.shard_id(),
+            fork_branch_token: local.branch_token.to_vec(),
+            fork_node_id: first.event_id,
+            info: build_garbage_cleanup_info(&key.namespace_id, &key.workflow_id, &key.run_id),
+        })
+        .await?;
     // Only the ordered external inputs cross the fork. Retaining the exact
     // source batch in the same mutation supplies the cold replay proof.
     for event in &batch[1..batch.len() - 1] {
         state.reapply_event(event, &Default::default())?;
     }
-    let (mut mutation, mut events) = state.close_transaction_as_mutation(TransactionPolicy::Active, None)?;
-    let histories = mutation.execution_info.version_histories.as_mut().ok_or_else(|| Error::internal("missing winning history"))?;
-    version_history::add(histories, version_history::new_history(token.clone(), remote.items))?;
-    let transaction_id = shard.generate_task_ids(1)?.into_iter().next().ok_or_else(|| Error::internal("missing retained transaction"))?;
+    let (mut mutation, mut events) =
+        state.close_transaction_as_mutation(TransactionPolicy::Active, None)?;
+    let histories = mutation
+        .execution_info
+        .version_histories
+        .as_mut()
+        .ok_or_else(|| Error::internal("missing winning history"))?;
+    version_history::add(
+        histories,
+        version_history::new_history(token.clone(), remote.items),
+    )?;
+    let transaction_id = shard
+        .generate_task_ids(1)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::internal("missing retained transaction"))?;
     events.push(WorkflowEvents {
         namespace_id: key.namespace_id,
         workflow_id: key.workflow_id,
@@ -257,17 +285,19 @@ pub(super) async fn retain(
         transaction_id,
         events: batches.into_iter().next().unwrap(),
     });
-    shard.update_workflow_execution(UpdateWorkflowExecutionRequest {
-        shard_id: shard.shard_id(),
-        range_id: 0,
-        archetype_id: workflow_archetype_id(),
-        mode: UpdateWorkflowMode::UpdateCurrent,
-        check_run_already_exists: false,
-        update_workflow_mutation: mutation,
-        update_workflow_events: events,
-        new_workflow_snapshot: None,
-        new_workflow_events: Vec::new(),
-    }).await?;
+    shard
+        .update_workflow_execution(UpdateWorkflowExecutionRequest {
+            shard_id: shard.shard_id(),
+            range_id: 0,
+            archetype_id: workflow_archetype_id(),
+            mode: UpdateWorkflowMode::UpdateCurrent,
+            check_run_already_exists: false,
+            update_workflow_mutation: mutation,
+            update_workflow_events: events,
+            new_workflow_snapshot: None,
+            new_workflow_events: Vec::new(),
+        })
+        .await?;
     lease.notify();
     Ok(())
 }
@@ -283,7 +313,10 @@ pub(super) async fn prove_start(
     let last = batch.last().unwrap();
     let task = WorkflowTaskFailedEventAttributes::of(first)?;
     let info = state.execution_info();
-    let histories = info.version_histories.as_ref().ok_or_else(|| Error::unavailable("missing initial history"))?;
+    let histories = info
+        .version_histories
+        .as_ref()
+        .ok_or_else(|| Error::unavailable("missing initial history"))?;
     let local = version_history::current(histories)?;
     if local.items.first() != Some(&version_history::item(task.started_event_id, first.version))
         || remote.items != [version_history::item(last.event_id, last.version)]
@@ -293,14 +326,18 @@ pub(super) async fn prove_start(
     {
         return Err(Error::unavailable("unproven initial signal ancestry"));
     }
-    let page = shard.services().execution_manager.read_history_branch(&ReadHistoryBranchRequest {
-        shard_id: shard.shard_id(),
-        branch_token: local.branch_token.to_vec(),
-        min_event_id: task.started_event_id,
-        max_event_id: first.event_id,
-        page_size: 2,
-        next_page_token: Vec::new(),
-    }).await?;
+    let page = shard
+        .services()
+        .execution_manager
+        .read_history_branch(&ReadHistoryBranchRequest {
+            shard_id: shard.shard_id(),
+            branch_token: local.branch_token.to_vec(),
+            min_event_id: task.started_event_id,
+            max_event_id: first.event_id,
+            page_size: 2,
+            next_page_token: Vec::new(),
+        })
+        .await?;
     let [start] = page.history_events.as_slice() else {
         return Err(Error::unavailable("missing initial task"));
     };
@@ -308,7 +345,8 @@ pub(super) async fn prove_start(
         || start.version != first.version
         || start.event_id != task.started_event_id
         || start.event_type() != EventType::WorkflowTaskStarted
-        || WorkflowTaskStartedEventAttributes::of(start)?.scheduled_event_id != task.scheduled_event_id
+        || WorkflowTaskStartedEventAttributes::of(start)?.scheduled_event_id
+            != task.scheduled_event_id
     {
         return Err(Error::unavailable("different initial task"));
     }

@@ -197,7 +197,10 @@ impl WorkflowApi {
             && ns.active_cluster_name() == local
             && epochs.len() == 1
             && epochs[0].failover_version == active_version
-            && services.clusters.all_cluster_info().get(source)
+            && services
+                .clusters
+                .all_cluster_info()
+                .get(source)
                 .is_some_and(|peer| peer.initial_failover_version == version)
             && task.base_execution_info.is_none()
             && task.new_run_id.is_empty()
@@ -208,7 +211,8 @@ impl WorkflowApi {
             || (!redrive && origin != source)
             || if former {
                 (ns.active_cluster_name() != local && ns.active_cluster_name() != source)
-                    || (!initial_flush && !epochs.iter().any(|entry| entry.failover_version == version))
+                    || (!initial_flush
+                        && !epochs.iter().any(|entry| entry.failover_version == version))
             } else {
                 ns.active_cluster_name() != source
             }
@@ -344,7 +348,8 @@ impl WorkflowApi {
                 state,
                 &history,
                 &batches[0],
-            )).await?;
+            ))
+            .await?;
             loaded = Ok(begin);
         }
         if matches!(loaded, Ok(Start::FlushBeforeUse))

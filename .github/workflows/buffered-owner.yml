@@ -1,8 +1,12 @@
 name: Buffered signals from former History owner
 on:
-  push:
-    branches: [wip/dec29-8fbc44-buffered-new-owner]
-    paths-ignore: ['doc/**']
+  workflow_dispatch:
+    inputs:
+      promoted:
+        description: Promoted History implementation, with both former owners
+        type: choice
+        options: [rust, go]
+        default: rust
 permissions:
   contents: read
 jobs:
@@ -70,23 +74,30 @@ jobs:
       - name: Build Rust History
         working-directory: rust
         run: |
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/{engine/replication.rs,engine/replication/buffered.rs}
-          git diff > "$RESULTS/rustfmt.patch"
+          rustfmt --check --edition 2024 --config skip_children=true crates/temporal-history/src/{engine/replication.rs,engine/replication/buffered.rs}
           cargo build --locked -p temporal-server --bin temporal-server
       - name: Compare retained and reapplied signals after cold restart
+        env:
+          PROMOTED: ${{ inputs.promoted }}
         run: |
           set -eo pipefail
           cd evals
           printf '\nhistory.shardUpdateMinInterval:\n  - value: 2s\nhistory.shardFirstUpdateInterval:\n  - value: 1s\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
           failed=0
-          for owner in receiver sender-rust; do
+          owners=(receiver sender-rust)
+          if [[ "$PROMOTED" == go ]]; then owners=(go sender); fi
+          for owner in "${owners[@]}"; do
             export RESTORE_RUST_PEERS="$owner" RESULTS="$GITHUB_WORKSPACE/results/$owner"
-            if [[ "$owner" == sender-rust ]]; then export SQL_PORT=5433; fi
+            if [[ "$owner" == sender-rust || "$owner" == sender ]]; then export SQL_PORT=5433; fi
             mkdir -p "$RESULTS"
             scripts/setup-postgres.sh global_active visibility_active
             scripts/setup-postgres.sh global_standby visibility_standby
             ../bin/evals global-restore | tee "$RESULTS/control.log" || failed=1
-            grep -F "buffered restart cell=standby binary=$RUST_SERVER " "$RESULTS/control.log" || failed=1
+            if [[ "$PROMOTED" == rust ]]; then
+              grep -F "buffered restart cell=standby binary=$RUST_SERVER " "$RESULTS/control.log" || failed=1
+            else
+              grep -F "buffered restart cell=active " "$RESULTS/control.log" || failed=1
+            fi
             grep 'buffered cold restart verified' "$RESULTS/control.log" || failed=1
           done
           test "$failed" = 0
