@@ -49,7 +49,13 @@ pub(super) fn register(
     crate::deployment::workflow::register_startup_probe(registry);
     if let Some(reader) = providers.reads(discovery) {
         if let Some(recorder) = providers.ramp_recorder() {
-            ramp::register(registry, reader.clone(), recorder, namespace.name(), namespace.id());
+            ramp::register(
+                registry,
+                reader.clone(),
+                recorder,
+                namespace.name(),
+                namespace.id(),
+            );
         }
         reads::register(registry, reader);
     }

@@ -1,7 +1,5 @@
 name: Scoped deployment ramp dependency
 on:
-  push:
-    branches: [wip/dec29-deployment-ramp]
   workflow_dispatch:
 permissions:
   contents: read
