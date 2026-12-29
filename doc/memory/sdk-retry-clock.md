@@ -88,3 +88,55 @@ Missing Matching adds, missing starts, impossible poll release and changed
 SQL due each failed on all three archives. This does not change the producer
 deadline failures. Take the net range from e2a816ccb through manual code
 c35d86f9a and these notes.
+
+## Opt-in activity retry stamp increment
+
+[Actions 52557626778, job 162616165580](https://github.com/auenkr/temporal-rs/actions/runs/52557626778/job/162616165580)
+passed both swap directions in one build at `73db67bbb`.
+[Artifact 18160767043](https://github.com/auenkr/temporal-rs/actions/runs/52557626778/artifacts/18160767043)
+has SHA-256 `e31a3baa841267db606782efe119a6b080d25a695126e11a0312e056d459252f`.
+Use the `stamp` input on the manual timing workflow. The default
+still exercises the original three conditions. No service defaults
+changed. Integrate the net delta from `4b3934e42` through manual code
+`0f0cd1859` and this note.
+
+The first [fixture attempt](https://github.com/auenkr/temporal-rs/actions/runs/52553974914)
+failed before replacement because both writers persisted stamp zero.
+Appending the option after the existing empty YAML map did not enable
+it. The corrected runner writes one validated mapping with
+`system.enableActivityRetryStampIncrement` true. Both History owners
+read the same file. The before and after SQL samples require stamp one
+on attempt two and a unique corresponding retry timer for each activity.
+The timer's run, workflow, namespace, event, attempt, stamp and task ID
+must agree, with visibility time within two milliseconds of the saved
+due time for storage precision. The deadline assertion uses the original
+nanosecond due time with no tolerance for an early start.
+
+| History | Activity | First transfer, stamp 0 | Stored and consumed timer, stamp 1 | Next timer, stamp 2 | Attempt two start minus due (ms) |
+|---|---|---:|---:|---:|---:|
+| Go → Rust | failure | 1048593 | 1048609 | 2097157 | +9.055 |
+| Go → Rust | timeout | 1048594 | 1048612 | 2097167 | +8.592 |
+| Go → Rust | exhaust | 1048595 | 1048615 | 2097170 | +8.386 |
+| Rust → Go | failure | 1048592 | 1048609 | 2097157 | +4.373 |
+| Rust → Go | timeout | 1048593 | 1048612 | 2097168 | +5.145 |
+| Rust → Go | exhaust | 1048594 | 1048613 | 2097169 | +9.239 |
+
+The new History owner consumed each original writer's stamp-one timer.
+It also generated and dispatched stamp-two retries, with all third
+starts at or after their server due times. Run IDs were
+`01a2c28a-9aa6-793e-8415-fe4afb0097c3` and
+`bd6ec9e1-147f-4cec-9979-71c96e46b4bb` respectively. Task IDs repeat
+across databases and must be joined within each run.
+
+After the second SQL sample the launcher submitted a stale event-five
+copy with the original transfer clock and stamp zero to Go Matching.
+In both directions the replacement rejected the start with current
+stamp one and Matching took its obsolete-task drop path. Before poll
+release, all six attempt-one completion tokens returned NotFound. Each
+arm retained nine SDK callbacks, three durable outcomes, successful
+history replay, closed SQL cleanup and seven negative controls.
+
+This is a focused intervention with Go Matching and consistent settings
+on both owners. It does not cover a reader-only rollout, existing
+stamp-zero rows, Rust Matching, resets, pause/resume or replication.
+The default-mode failures above remain unresolved under those defaults.
