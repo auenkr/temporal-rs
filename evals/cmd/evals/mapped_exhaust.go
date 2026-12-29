@@ -37,7 +37,7 @@ func (p *mappedColdProbe) deadLetter(ctx context.Context, run *common.WorkflowEx
 	var info pb.ReplicationTaskInfo
 	if err != nil || proto.Unmarshal(raw, &envelope) != nil || envelope.ShardId != 1 || proto.Unmarshal(envelope.GetBlob().GetData(), &info) != nil ||
 		info.TaskId != p.tasks[3].Load() || info.NamespaceId != p.initial.Load().NamespaceId || info.WorkflowId != run.WorkflowId || info.RunId != run.RunId ||
-		info.ArchetypeId != standaloneType() || info.GetVersionedTransition().GetTransitionCount() != 3 {
+		info.ArchetypeId != standaloneType() || info.GetVersionedTransition().GetTransitionCount() != 3 || !proto.Equal(&info, p.rawVerify.Load()) {
 		return false, fmt.Errorf("unmatched DLQ entry shard=%d task=%d transition=%v", envelope.ShardId, info.TaskId, info.VersionedTransition)
 	}
 	return true, nil
@@ -79,6 +79,7 @@ func (p *mappedColdProbe) observeExhaustion(ctx context.Context, db *workerClust
 		// Release promptly once the exact task is durable in DLQ. A prolonged
 		// ACK hold can itself cause a new stream and duplicate delivery.
 		if dead && p.held[3].Load() > task {
+			fmt.Printf("exhaust durable DLQ matches Verify before release task=%d held=%d cursor=%d\n", task, p.held[3].Load(), s.slow)
 			p.released.Store(3)
 			return true, awaitRestoreFor(ctx, 150*time.Second, "exhaust DLQ retained after source cleanup", func(ctx context.Context) error {
 				after, err := cleanupRead(ctx, db, 0, task)

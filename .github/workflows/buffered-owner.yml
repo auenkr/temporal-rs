@@ -1,7 +1,7 @@
 name: Buffered signals from former History owner
 on:
   push:
-    branches: [wip/dec29-8fbc44-mapped-exhaust]
+    branches: [wip/dec29-8fbc44-mapped-raw]
   workflow_dispatch:
     inputs:
       promoted:
@@ -123,7 +123,7 @@ jobs:
           owners=(receiver sender-rust)
           if [[ "$LIVE_MAPPED" == true ]]; then owners=(receiver sender); fi
           if [[ "$MAPPED_EXHAUST" == true ]]; then owners=(receiver sender go); fi
-          if [[ "${{ github.event_name }}" == push ]]; then owners=(go); fi
+          if [[ "${{ github.event_name }}" == push ]]; then owners=(sender normal); fi
           if [[ "$MAPPED_REPAIR" == true ]]; then owners=(go receiver); fi
           if [[ "$RUST_VERIFY" == true ]]; then owners=(sender sender-rust); fi
           if [[ "$PROMOTED" == go ]]; then owners=(go sender); fi
@@ -132,6 +132,9 @@ jobs:
           for owner in "${owners[@]}"; do
             export RESTORE_RUST_PEERS="$owner" RESULTS="$GITHUB_WORKSPACE/results/$owner"
             if [[ "$owner" == "${owners[1]}" ]]; then export SQL_PORT=5433; fi
+            if [[ "$owner" == normal ]]; then
+              export RESTORE_RUST_PEERS=sender MAPPED_EXHAUST=false MAPPED_OUTAGE=false MAPPED_RETRY=false MAPPED_LOSS=false MAPPED_DELTA=true
+            fi
             if [[ "$MAPPED_EXHAUST" == true && "$owner" == go ]]; then export SQL_PORT=5434; fi
             mkdir -p "$RESULTS"
             scripts/setup-postgres.sh global_active visibility_active

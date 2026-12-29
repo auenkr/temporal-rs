@@ -39,6 +39,7 @@ type mappedColdProbe struct {
 	pendingWatermark atomic.Bool
 	lastCursor       atomic.Int64
 	exhausted        atomic.Pointer[time.Time]
+	rawVerify        atomic.Pointer[pb.ReplicationTaskInfo]
 	tasks            [5]atomic.Int64
 	streams          [5]atomic.Int32
 	held             [5]atomic.Int64
@@ -92,6 +93,18 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 	first := p.initial.Load()
 	if first == nil || (s != nil && (s.ArchetypeId != standaloneType() || s.RunId != first.RunId || s.WorkflowId != first.WorkflowId || s.NamespaceId != first.NamespaceId)) || (v != nil && (v.ArchetypeId != standaloneType() || v.RunId != first.RunId || v.WorkflowId != first.WorkflowId || v.NamespaceId != first.NamespaceId)) {
 		return p.fail("wrong activity identity")
+	}
+	if v != nil {
+		sample, err := cleanupRead(ctx, &workerCluster{restoreCluster: p.source}, 0, task.SourceTaskId)
+		data, decodeErr := hex.DecodeString(sample.task)
+		var stored pb.ReplicationTaskInfo
+		if err != nil || decodeErr != nil || proto.Unmarshal(data, &stored) != nil || !proto.Equal(&stored, task.RawTaskInfo) {
+			return p.fail("Verify metadata differs from durable source task")
+		}
+		fmt.Printf("Verify matches persisted source task=%d transition=%d\n", task.SourceTaskId, step)
+		if step == 3 {
+			p.rawVerify.Store(task.RawTaskInfo)
+		}
 	}
 	artifact := s.GetVersionedTransitionArtifact()
 	base := artifact.GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition()

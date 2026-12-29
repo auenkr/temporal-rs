@@ -331,7 +331,7 @@ impl Sender {
     }
 
     async fn convert(&mut self, task: Task) -> Result<Option<ReplicationTask>> {
-        let key = task.workflow_key;
+        let key = &task.workflow_key;
         let services = self.shard.services();
         // Each mapped reader scans the source range, but only the destination
         // that owns this workflow receives its payload.
@@ -380,6 +380,10 @@ impl Sender {
                     && let Some(reference) = sync.versioned_transition
                     && self.progress.covers(&progress_key, &reference)
                 {
+                    // Go persists the original Sync task if Verify exhausts retries.
+                    let raw = crate::tasks::serialization::to_replication(&task)?
+                        .ok_or_else(|| Error::internal("missing mapped Verify source task"))?;
+                    let key = task.workflow_key;
                     let verify = rep::VerifyVersionedTransitionTaskAttributes {
                         namespace_id: key.namespace_id,
                         workflow_id: key.workflow_id,
@@ -389,6 +393,7 @@ impl Sender {
                     };
                     return Ok(Some(ReplicationTask {
                         task_type: ReplicationTaskType::VerifyVersionedTransitionTask as i32,
+                        raw_task_info: Some(raw),
                         source_task_id: task.task_id,
                         priority: sync.priority as i32,
                         versioned_transition: Some(reference),
@@ -399,6 +404,7 @@ impl Sender {
                         ..Default::default()
                     }));
                 }
+                let key = task.workflow_key;
                 let record = self
                     .shard
                     .get_workflow_execution(WorkflowKeyRequest {
@@ -479,6 +485,7 @@ impl Sender {
                 }));
             }
         }
+        let key = task.workflow_key;
         if let TaskKind::SyncActivity {
             version,
             scheduled_event_id,
