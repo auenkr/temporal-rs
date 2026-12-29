@@ -49,7 +49,8 @@ func (g *cleanupGate) activityRoute(task *rep.ReplicationTask, source, target st
 
 func checkMappedHeartbeat(ctx context.Context, ns string, run *common.WorkflowExecution, cells ...*restoreCluster) error {
 	hash := farm.Fingerprint32([]byte(ns + "_" + run.WorkflowId))
-	query := fmt.Sprintf("SELECT shard_id,encode(data,'hex') FROM activity_info_maps WHERE run_id=decode('%x','hex') AND schedule_id=5", uuid.MustParse(run.RunId))
+	id := uuid.MustParse(run.RunId)
+	query := fmt.Sprintf("SELECT shard_id,encode(data,'hex') FROM activity_info_maps WHERE run_id=decode('%x','hex') AND schedule_id=5", id[:])
 	var source *pb.ActivityInfo
 	for i, cell := range cells {
 		expected := hash%[]uint32{4, 8, 2}[i] + 1
