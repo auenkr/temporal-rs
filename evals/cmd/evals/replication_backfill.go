@@ -135,6 +135,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		return down.SendMsg(reply)
 	}
+	if r.cleanup != nil && r.cleanup.repair != nil && method == adminservice.AdminService_SyncWorkflowState_FullMethodName {
+		return r.cleanup.repair.snapshot(ctx, down, r.cleanup)
+	}
 	if r.outbound != nil && method == adminservice.AdminService_SyncWorkflowState_FullMethodName {
 		req := new(adminservice.SyncWorkflowStateRequest)
 		if err := down.RecvMsg(req); err != nil {
@@ -289,6 +292,12 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				return
 			}
 			if r.cleanup != nil && stream != 0 && (!unequalCleanup() || strings.Join(md.Get("temporal-client-shard-id"), "") == "5") && r.cleanup.hold(req.GetSyncReplicationState().GetInclusiveLowWatermark()) {
+				if r.cleanup.repair != nil {
+					if !r.cleanup.repair.sent.Load() {
+						r.cleanup.wrong.Store(true)
+					}
+					continue
+				}
 				if mappedStandalone() && r.cleanup.disconnected.CompareAndSwap(0, stream) {
 					fmt.Printf("mapped standalone disconnect stream=%d task=%d\n", stream, r.cleanup.target.Load())
 					return
@@ -713,7 +722,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if liveMapped() {
 				for _, task := range batch.ReplicationTasks {
 					source, target := strings.Join(md.Get("temporal-server-shard-id"), ""), strings.Join(md.Get("temporal-client-shard-id"), "")
-					if mappedStandalone() {
+					if r.cleanup.repair != nil {
+						if err := r.cleanup.repair.frame(r.cleanup, task, source, target, stream); err != nil {
+							return err
+						}
+					} else if mappedStandalone() {
 						r.cleanup.standaloneRoute(task, source, target, stream)
 					} else {
 						r.cleanup.route(task, source, target)
