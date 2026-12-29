@@ -1,8 +1,5 @@
 name: History retention against disposable Admin
 on:
-  push:
-    branches: [wip/dec30-retention-cron]
-    paths: [.github/workflows/worker-history-retention-live.yml]
   workflow_dispatch:
     inputs:
       cron:
@@ -35,10 +32,6 @@ permissions:
   contents: read
 jobs:
   cleanup:
-    strategy:
-      fail-fast: false
-      matrix:
-        peer: [go, rust]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
@@ -60,12 +53,12 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      RETENTION_HISTORY: ${{ matrix.peer }}
-      RETENTION_FRONTEND: ${{ matrix.peer }}
-      RETENTION_CRON: '1'
-      RETENTION_SERVER: '1'
-      RETENTION_POLLER: '1'
-      RETENTION_PERSISTED: '1'
+      RETENTION_HISTORY: ${{ inputs.history }}
+      RETENTION_FRONTEND: ${{ inputs.frontend }}
+      RETENTION_CRON: ${{ inputs.cron && '1' || '0' }}
+      RETENTION_SERVER: ${{ (inputs.server || inputs.cron) && '1' || '0' }}
+      RETENTION_POLLER: ${{ (inputs.poller || inputs.persisted || inputs.server || inputs.cron) && '1' || '0' }}
+      RETENTION_PERSISTED: ${{ (inputs.persisted || inputs.server || inputs.cron) && '1' || '0' }}
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scanner.yaml
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
