@@ -1,0 +1,90 @@
+name: Retained batch handoff accounting
+on:
+  workflow_dispatch:
+    inputs:
+      handoff:
+        description: Cross-language checkpoint gap run ID
+        type: string
+        default: '52501088995'
+      restart:
+        description: Same-language checkpoint gap run ID
+        type: string
+        default: '52502555853'
+      aligned:
+        description: Aligned cross-language checkpoint run ID
+        type: string
+        default: '52504373962'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+    outputs:
+      failures: ${{ steps.compare.outputs.failures }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify source runs and unpack retained ledgers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HANDOFF: ${{ inputs.handoff || '52501088995' }}
+          RESTART: ${{ inputs.restart || '52502555853' }}
+          ALIGNED: ${{ inputs.aligned || '52504373962' }}
+        shell: bash
+        run: |
+          mkdir evidence report
+          for mode in handoff restart aligned; do
+            key=${mode^^}
+            id=${!key}
+            [[ "$id" =~ ^[0-9]+$ ]]
+            api="repos/$GITHUB_REPOSITORY/actions/runs/$id"
+            gh api "$api" > run.json
+            jq -e --argjson id "$id" '.id == $id and .status == "completed" and
+              .path == ".github/workflows/temporal-worker-batch-cancel.yml" and
+              (.conclusion == "failure" or .conclusion == "success")' run.json
+            gh api "$api/artifacts?per_page=100" > list.json
+            jq -e --arg name "temporal-worker-batch-$mode" --slurpfile run run.json '
+              [.artifacts[] | select(.name==$name)] | select(length==1) | .[0] |
+              select(.expired==false and .workflow_run.id==$run[0].id and
+                .workflow_run.head_sha==$run[0].head_sha)' list.json > artifact.json
+            artifact=$(jq -r .id artifact.json)
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > source.zip
+            digest=$(jq -r .digest artifact.json)
+            echo "${digest#sha256:}  source.zip" | sha256sum -c
+            unzip -q source.zip -d "evidence/$mode"
+            test "$(cat "evidence/$mode/revision")" = "$(jq -r .head_sha run.json)"
+            test "$(cat "evidence/$mode/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
+            jq --argjson artifact "$artifact" --arg digest "$digest" \
+              '{id,head_sha,conclusion,html_url,artifact:$artifact,digest:$digest}' run.json |
+              tee "evidence/$mode.json" > "report/$mode.json"
+          done
+      - name: Compare raw observations and unchanged strict results
+        id: compare
+        shell: bash
+        run: |
+          python3 evals/scripts/diagnose-batch-handoff.py evidence report | tee report/counts.md
+          cat report/counts.md >> "$GITHUB_STEP_SUMMARY"
+          echo "failures=$(jq '[.[] | select(.strict != "PASS")] | length' report/counts.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: batch-handoff-accounting
+          path: report
+          retention-days: 7
+          if-no-files-found: error
+  strict:
+    needs: diagnostic
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all replayed arms to meet the original success gate
+        env:
+          FAILURES: ${{ needs.diagnostic.outputs.failures }}
+        run: |
+          echo "$FAILURES retained arms failed strict accounting"
+          test "$FAILURES" = 0
