@@ -16,7 +16,9 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -42,7 +44,7 @@ func TestMatchingDescribeParity(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "matching_describe" || os.Getenv("SQL_HOST") != "127.0.0.1" {
 		t.Fatal("requires disposable Actions database")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
 	defer cancel()
 	check := func(err error) {
 		t.Helper()
@@ -70,6 +72,7 @@ func TestMatchingDescribeParity(t *testing.T) {
 	check(err)
 	id := ns.NamespaceInfo.Id
 	want := map[string]proto.Message{}
+	var handover *delivery
 	for _, owner := range []string{cluster.Go, cluster.Rust} {
 		if owner == cluster.Rust {
 			check(servers.SwapMatching(ctx, owner))
@@ -380,8 +383,18 @@ func TestMatchingDescribeParity(t *testing.T) {
 		inspectDefaultQueueActivity(t, ctx, client, owner, id, compare)
 		inspectWaitingTask(t, ctx, client, owner, id, compare)
 		inspectTransfer(t, ctx, servers, admin.NewAdminServiceClient(conn), direct, namespace, id, compare)
+		if handover != nil {
+			handover.finishHandover(t, ctx, direct, owner)
+		}
+		handover = inspectDelivery(t, ctx, frontend, direct, owner, namespace, id)
 		check(direct.Close())
 	}
+	// Go delivers what Rust stored.
+	check(servers.SwapMatching(ctx, cluster.Go))
+	direct, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	check(err)
+	defer direct.Close()
+	handover.finishHandover(t, ctx, direct, cluster.Go)
 }
 
 // inspectVersionQueues covers loaded queues whose report is not simply their own backlog.
@@ -483,8 +496,8 @@ func inspectVersionQueues(t *testing.T, ctx context.Context, client matching.Mat
 	compare("sticky-default", loaded)
 }
 
-// logicalBacklog reads the backlog gauge of the root workflow partition by version and priority.
-func logicalBacklog(ctx context.Context, queue string) (map[string]float64, error) {
+// matchingMetrics reads the metrics of the Matching service.
+func matchingMetrics(ctx context.Context) (map[string]*dto.MetricFamily, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9097/metrics", nil)
 	if err != nil {
 		return nil, err
@@ -495,7 +508,12 @@ func logicalBacklog(ctx context.Context, queue string) (map[string]float64, erro
 	}
 	defer response.Body.Close()
 	var parser expfmt.TextParser
-	families, err := parser.TextToMetricFamilies(response.Body)
+	return parser.TextToMetricFamilies(response.Body)
+}
+
+// logicalBacklog reads the backlog gauge of the root workflow partition by version and priority.
+func logicalBacklog(ctx context.Context, queue string) (map[string]float64, error) {
+	families, err := matchingMetrics(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -806,6 +824,369 @@ func inspectWaitingTask(t *testing.T, ctx context.Context, client matching.Match
 		t.Errorf("%s: lost the waiting task: %v", owner, reloaded)
 	}
 	compare("waiting-reloaded", reloaded)
+}
+
+// delivery has tasks of real executions, so that History accepts their start once. The executions
+// belong to another task queue without pollers, and their tasks are added to the partitions of this
+// one directly. Its root never loads partition 5, which is above the read count.
+type delivery struct {
+	client        matching.MatchingServiceClient
+	owner         string
+	namespace, id string
+	queue         string
+	workflows     []*commonpb.WorkflowExecution // Each has a workflow task in event 2.
+	pinned        *commonpb.WorkflowExecution   // Pinned to fleet:current, with activities from event 5.
+	nextActivity  int64
+	want          map[string]int
+}
+
+const pinnedActivities = 12
+
+var deliveryPartitions = []int32{0, 5}
+
+func fleetWorker() *deploymentpb.WorkerDeploymentOptions {
+	return &deploymentpb.WorkerDeploymentOptions{
+		DeploymentName: "fleet", BuildId: "current", WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
+	}
+}
+
+func (d *delivery) taskQueue(partition int32) *queuepb.TaskQueue {
+	name := d.queue
+	if partition != 0 {
+		name = fmt.Sprintf("/_sys/%s/%d", d.queue, partition)
+	}
+	return &queuepb.TaskQueue{Name: name, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+}
+
+func (d *delivery) addWorkflowTasks(t *testing.T, ctx context.Context, perPartition int) {
+	t.Helper()
+	for _, partition := range deliveryPartitions {
+		for range perPartition {
+			execution := d.workflows[0]
+			d.workflows = d.workflows[1:]
+			_, err := d.client.AddWorkflowTask(ctx, &matching.AddWorkflowTaskRequest{
+				NamespaceId: d.id, TaskQueue: d.taskQueue(partition), Execution: execution, ScheduledEventId: 2,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.want["workflow "+execution.WorkflowId]++
+		}
+	}
+}
+
+func (d *delivery) addPinnedActivities(t *testing.T, ctx context.Context, perPartition int) {
+	t.Helper()
+	for _, partition := range deliveryPartitions {
+		for range perPartition {
+			_, err := d.client.AddActivityTask(ctx, &matching.AddActivityTaskRequest{
+				NamespaceId: d.id, TaskQueue: d.taskQueue(partition), Execution: d.pinned, ScheduledEventId: 5 + d.nextActivity,
+				VersionDirective: &internalpb.TaskVersionDirective{
+					Behavior:          enumspb.VERSIONING_BEHAVIOR_PINNED,
+					DeploymentVersion: &deploymentspb.WorkerDeploymentVersion{DeploymentName: "fleet", BuildId: "current"},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.want[fmt.Sprintf("activity a%d", d.nextActivity)]++
+			d.nextActivity++
+		}
+	}
+}
+
+// registerActivities makes the pinned version known to the activity task queue. Until then its
+// activities count as independent ones and are stored in the default queue.
+func (d *delivery) registerActivities(t *testing.T, ctx context.Context) {
+	t.Helper()
+	_, err := d.client.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{
+		NamespaceId: d.id, TaskQueue: d.queue, DeploymentName: "fleet",
+		TaskQueueTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY},
+		UpsertVersionsData: map[string]*deploymentspb.WorkerDeploymentVersionData{
+			"current": {RevisionNumber: 1, Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE, UpdateTime: timestamppb.Now()},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// poll polls each partition once at the same time, for workflow tasks and maybe activities. A poll
+// for activities registers the version.
+func (d *delivery) poll(t *testing.T, ctx context.Context, activities bool) []string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	var lock sync.Mutex
+	var group sync.WaitGroup
+	var got []string
+	record := func(label, task string, token []byte, err error) {
+		lock.Lock()
+		defer lock.Unlock()
+		if err != nil {
+			t.Logf("%s %s poll %s: %v", d.owner, d.queue, label, err)
+		} else if len(token) > 0 {
+			got = append(got, task)
+		}
+	}
+	for _, partition := range deliveryPartitions {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			response, err := d.client.PollWorkflowTaskQueue(ctx, &matching.PollWorkflowTaskQueueRequest{
+				NamespaceId: d.id, PollerId: uuid.NewString(), PollRequest: &wf.PollWorkflowTaskQueueRequest{
+					Namespace: d.namespace, TaskQueue: d.taskQueue(partition), Identity: "delivery", DeploymentOptions: fleetWorker(),
+				},
+			})
+			record(fmt.Sprintf("workflow %d", partition), "workflow "+response.GetWorkflowExecution().GetWorkflowId(), response.GetTaskToken(), err)
+		}()
+		if !activities {
+			continue
+		}
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			response, err := d.client.PollActivityTaskQueue(ctx, &matching.PollActivityTaskQueueRequest{
+				NamespaceId: d.id, PollerId: uuid.NewString(), PollRequest: &wf.PollActivityTaskQueueRequest{
+					Namespace: d.namespace, TaskQueue: d.taskQueue(partition), Identity: "delivery", DeploymentOptions: fleetWorker(),
+				},
+			})
+			record(fmt.Sprintf("activity %d", partition), "activity "+response.GetActivityId(), response.GetTaskToken(), err)
+		}()
+	}
+	group.Wait()
+	return got
+}
+
+// deliver polls until all added tasks have arrived and nothing more comes.
+func (d *delivery) deliver(t *testing.T, ctx context.Context, label string) {
+	t.Helper()
+	got := map[string]int{}
+	missing := func() bool {
+		for task := range d.want {
+			if got[task] == 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		waiting := missing()
+		tasks := d.poll(t, ctx, true)
+		for _, task := range tasks {
+			got[task]++
+		}
+		if len(tasks) == 0 && (!waiting || time.Now().After(deadline)) {
+			break
+		}
+	}
+	t.Logf("%s %s %s: delivered %v", d.owner, d.queue, label, got)
+	if !maps.Equal(got, d.want) {
+		t.Errorf("%s %s %s: got %v, want each once of %v", d.owner, d.queue, label, got, d.want)
+	}
+	d.want = map[string]int{}
+}
+
+// waitUnloaded waits until no partition is loaded. A child that is still loaded loads its root again
+// to get user data.
+func (d *delivery) waitUnloaded(t *testing.T, ctx context.Context, label string) {
+	t.Helper()
+	started := time.Now()
+	var loaded []string
+	for time.Since(started) < time.Minute {
+		loaded = nil
+		for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY, enumspb.TASK_QUEUE_TYPE_WORKFLOW} {
+			for _, partition := range deliveryPartitions {
+				_, err := d.client.DescribeTaskQueuePartition(ctx, &matching.DescribeTaskQueuePartitionRequest{
+					NamespaceId: d.id, OnlyIfLoaded: true, Versions: &queuepb.TaskQueueVersionSelection{Unversioned: true},
+					TaskQueuePartition: &internalpb.TaskQueuePartition{
+						TaskQueue: d.queue, TaskQueueType: kind,
+						PartitionId: &internalpb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: partition},
+					},
+				})
+				if status.Code(err) != codes.FailedPrecondition {
+					loaded = append(loaded, fmt.Sprintf("%v/%d", kind, partition))
+				}
+			}
+		}
+		if len(loaded) == 0 {
+			t.Logf("%s %s %s: all partitions unloaded after %v", d.owner, d.queue, label, time.Since(started))
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	t.Errorf("%s %s %s: still loaded: %v", d.owner, d.queue, label, loaded)
+}
+
+// checkBacklog loads all partitions and checks that no version has a task left.
+func (d *delivery) checkBacklog(t *testing.T, ctx context.Context, label string) {
+	t.Helper()
+	for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY, enumspb.TASK_QUEUE_TYPE_WORKFLOW} {
+		for _, partition := range deliveryPartitions {
+			response, err := d.client.DescribeTaskQueuePartition(ctx, &matching.DescribeTaskQueuePartitionRequest{
+				NamespaceId: d.id, ReportStats: true,
+				Versions: &queuepb.TaskQueueVersionSelection{Unversioned: true, BuildIds: []string{"fleet:current"}},
+				TaskQueuePartition: &internalpb.TaskQueuePartition{
+					TaskQueue: d.queue, TaskQueueType: kind,
+					PartitionId: &internalpb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: partition},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for version, info := range response.VersionsInfoInternal {
+				if count := info.GetPhysicalTaskQueueInfo().GetTaskQueueStats().GetApproximateBacklogCount(); count != 0 {
+					t.Errorf("%s %s %s: %v/%d %q has a backlog of %d", d.owner, d.queue, label, kind, partition, version, count)
+				}
+			}
+		}
+	}
+}
+
+// checkDropped compares how many tasks were dropped. History refuses to start a task twice, so a
+// second delivery does not reach a poller and only shows up here.
+func (d *delivery) checkDropped(t *testing.T, ctx context.Context, label string, want float64) {
+	t.Helper()
+	families, err := matchingMetrics(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := strings.ReplaceAll(d.queue, "-", "_") // As the metrics reporters do.
+	var got float64
+	for _, name := range []string{"tasks_dropped", "tasks_dropped_total"} {
+		for _, sample := range families[name].GetMetric() {
+			for _, tag := range sample.GetLabel() {
+				if tag.GetName() == "taskqueue" && tag.GetValue() == queue {
+					t.Logf("%s %s %s: %v", d.owner, d.queue, label, sample)
+					got += sample.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	if got != want {
+		t.Errorf("%s %s %s: dropped %v tasks, want %v", d.owner, d.queue, label, got, want)
+	}
+}
+
+// finishHandover delivers the tasks another implementation has stored.
+func (d *delivery) finishHandover(t *testing.T, ctx context.Context, direct *grpc.ClientConn, owner string) {
+	t.Helper()
+	t.Setenv("MATCHING_TRACE_DIR", "")
+	d.client, d.owner = matching.NewMatchingServiceClient(direct), owner
+	d.deliver(t, ctx, "after takeover")
+	d.waitUnloaded(t, ctx, "after takeover")
+	d.deliver(t, ctx, "again after takeover")
+	d.checkBacklog(t, ctx, "after takeover")
+	d.checkDropped(t, ctx, "after takeover", 0)
+}
+
+// inspectDelivery checks that each task reaches a poller once after its partition was unloaded and
+// loaded again. It returns tasks for the next owner of the partitions. describe.yaml sets the idle
+// time and the number of partitions.
+func inspectDelivery(t *testing.T, ctx context.Context, frontend wf.WorkflowServiceClient, direct *grpc.ClientConn, owner, namespace, id string) *delivery {
+	t.Helper()
+	// The number of calls and errors depends on timing.
+	t.Setenv("MATCHING_TRACE_DIR", "")
+	client := matching.NewMatchingServiceClient(direct)
+	parked := &queuepb.TaskQueue{Name: "parked-" + owner, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	setCurrentVersion(t, ctx, client, id, parked.Name)
+	start := func(name string) *commonpb.WorkflowExecution {
+		t.Helper()
+		workflowID := name + "-" + owner
+		response, err := frontend.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
+			Namespace: namespace, WorkflowId: workflowID, RequestId: uuid.NewString(), TaskQueue: parked,
+			WorkflowType: &commonpb.WorkflowType{Name: "delivery"}, WorkflowTaskTimeout: durationpb.New(2 * time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: response.RunId}
+	}
+	pinned := start("pinned")
+	pollCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	task, err := client.PollWorkflowTaskQueue(pollCtx, &matching.PollWorkflowTaskQueueRequest{
+		NamespaceId: id, PollerId: uuid.NewString(),
+		PollRequest: &wf.PollWorkflowTaskQueueRequest{Namespace: namespace, TaskQueue: parked, Identity: "delivery", DeploymentOptions: fleetWorker()},
+	})
+	if err != nil || task.GetWorkflowExecution().GetWorkflowId() != pinned.WorkflowId {
+		t.Fatalf("%s: no workflow task to pin the workflow: %v %v", owner, task, err)
+	}
+	var commands []*commandpb.Command
+	for index := range pinnedActivities {
+		commands = append(commands, &commandpb.Command{
+			CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+				ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+					ActivityId: fmt.Sprintf("a%d", index), ActivityType: &commonpb.ActivityType{Name: "delivery"},
+					TaskQueue: parked, StartToCloseTimeout: durationpb.New(10 * time.Minute),
+				},
+			},
+		})
+	}
+	_, err = frontend.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+		Namespace: namespace, Identity: "delivery", TaskToken: task.TaskToken, Commands: commands,
+		DeploymentOptions: fleetWorker(), VersioningBehavior: enumspb.VERSIONING_BEHAVIOR_PINNED,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflows []*commonpb.WorkflowExecution
+	for index := range 10 {
+		workflows = append(workflows, start(fmt.Sprintf("w%d", index)))
+	}
+	stored := workflows[0]
+	d := &delivery{
+		client: client, owner: owner, namespace: namespace, id: id, queue: "delivery-" + owner,
+		workflows: workflows, pinned: pinned, want: map[string]int{},
+	}
+
+	// Workflow tasks wait for a poller of the current version, and some are started before the unload.
+	setCurrentVersion(t, ctx, client, id, d.queue)
+	d.addWorkflowTasks(t, ctx, 3)
+	early := d.poll(t, ctx, false)
+	t.Logf("%s delivery before the first unload: %v", owner, early)
+	for _, task := range early {
+		if d.want[task] != 1 {
+			t.Errorf("%s: unexpected task before the first unload: %s", owner, task)
+		}
+		delete(d.want, task)
+	}
+	if len(early) != 2 {
+		t.Errorf("%s: expected a workflow task from each partition: %v", owner, early)
+	}
+	d.addPinnedActivities(t, ctx, 2)
+	d.waitUnloaded(t, ctx, "waiting and independent tasks")
+	// The activities have to move from the default queue to the one of their version.
+	d.registerActivities(t, ctx)
+	d.deliver(t, ctx, "waiting and independent tasks")
+	d.addPinnedActivities(t, ctx, 2)
+	d.waitUnloaded(t, ctx, "pinned activities")
+	d.deliver(t, ctx, "pinned activities")
+	d.waitUnloaded(t, ctx, "nothing")
+	d.deliver(t, ctx, "nothing")
+	d.checkBacklog(t, ctx, "nothing")
+	d.checkDropped(t, ctx, "nothing", 0)
+	// A second copy of a task that was started has to be counted.
+	if _, err = client.AddWorkflowTask(ctx, &matching.AddWorkflowTaskRequest{
+		NamespaceId: id, TaskQueue: d.taskQueue(5), Execution: stored, ScheduledEventId: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d.deliver(t, ctx, "copy")
+	d.checkDropped(t, ctx, "copy", 1)
+
+	// These activities move to the queue of their version while the partitions are loaded.
+	next := &delivery{
+		client: client, owner: owner, namespace: namespace, id: id, queue: "handover-" + owner,
+		workflows: d.workflows, pinned: pinned, nextActivity: d.nextActivity, want: map[string]int{},
+	}
+	setCurrentVersion(t, ctx, client, id, next.queue)
+	next.addWorkflowTasks(t, ctx, 2)
+	next.addPinnedActivities(t, ctx, 2)
+	next.registerActivities(t, ctx)
+	time.Sleep(2 * time.Second)
+	return next
 }
 
 // inspectCommand sends a worker command to a versioned worker, whose version is not used.
