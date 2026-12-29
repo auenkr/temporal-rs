@@ -55,18 +55,18 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) err
 		return err
 	}
 	const canceled = enums.NEXUS_OPERATION_EXECUTION_STATUS_CANCELED
-	var control nexusSyncKey
+	var controlKey nexusSyncKey
 	var before nexusSyncRow
 	if target != env {
 		sibling, err := standaloneRequest(ctx, target, canceled, nil, nil, true)
 		if err != nil {
 			return fmt.Errorf("same-namespace control: %w", err)
 		}
-		control.ns, control.id, control.run, err = commonnexus.CompletionTarget(sibling.Completion)
+		controlKey.ns, controlKey.id, controlKey.run, err = commonnexus.CompletionTarget(sibling.Completion)
 		if err != nil {
 			return err
 		}
-		before, err = control.read(ctx)
+		before, err = controlKey.read(ctx)
 		if err != nil {
 			return err
 		}
@@ -81,8 +81,8 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) err
 	}
 	if target != env {
 		source, err := env.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: env.Namespace})
-		if err != nil || ns != source.GetNamespaceInfo().GetId() || ns == control.ns {
-			return fmt.Errorf("completion namespace source=%s token=%s target=%s: %v", source.GetNamespaceInfo().GetId(), ns, control.ns, err)
+		if err != nil || ns != source.GetNamespaceInfo().GetId() || ns == controlKey.ns {
+			return fmt.Errorf("completion namespace source=%s token=%s target=%s: %v", source.GetNamespaceInfo().GetId(), ns, controlKey.ns, err)
 		}
 	}
 	queue := "standalone-" + id
@@ -284,11 +284,11 @@ func cancelSwapRound(ctx context.Context, env, target *Env, from, to string) err
 		return fmt.Errorf("terminal row changed after Go reload: %v", err)
 	}
 	if target != env {
-		after, err := control.read(ctx)
+		after, err := controlKey.read(ctx)
 		if err != nil || after.raw != before.raw {
 			return fmt.Errorf("unrelated same-namespace operation changed: %v", err)
 		}
-		count, err := executionRows(ctx, control.ns, id, run, "SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid';")
+		count, err := executionRows(ctx, controlKey.ns, id, run, "SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid';")
 		if err != nil || count != "0" {
 			return fmt.Errorf("unexpected target execution count %q: %v", count, err)
 		}
