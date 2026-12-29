@@ -1,7 +1,5 @@
 name: SDK parent and child signals
 on:
-  push:
-    branches: [wip/dec29-sdk-signal-chain]
   workflow_dispatch:
 permissions:
   contents: read
