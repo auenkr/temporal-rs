@@ -1,6 +1,7 @@
 use super::*;
 use async_trait::async_trait;
 use std::sync::Mutex;
+use temporal_common::metrics::{Capture, RecordedValue};
 use temporal_common::quotas::SimpleRateLimiter;
 use temporal_proto::temporal::server::api::{
     adminservice::v1::{RefreshWorkflowTasksResponse, admin_service_server::AdminService},
@@ -104,6 +105,7 @@ impl AdminService for Admin {
 #[tokio::test(start_paused = true)]
 async fn refresh_trace() {
     let mut out = String::new();
+    let mut counters = String::new();
     for mode in [
         "ok",
         "gone",
@@ -125,7 +127,9 @@ async fn refresh_trace() {
             stop: CancellationToken::new(),
         });
         let client = f.clone();
+        let capture = Arc::new(Capture::default());
         let worker = ExecutionRefresher {
+            metrics: capture.handler(),
             registry: f.clone(),
             admin: Arc::new(move |target| Ok(Arc::new(Admin(client.clone(), target.into())))),
             limiter: Arc::new(SimpleRateLimiter::new(1000.0, 100)),
@@ -142,7 +146,15 @@ async fn refresh_trace() {
         let start = tokio::time::Instant::now();
         let result = worker.refresh(&job, &ex, 77, &f.stop).await;
         let elapsed = start.elapsed().as_secs();
+        let mut metrics = Vec::new();
+        for r in capture.recordings() {
+            assert_eq!(r.value, RecordedValue::Counter(1));
+            assert_eq!(r.tags.len(), 1);
+            metrics.push(format!("{}:{}", r.name, r.tags["target_cluster"]));
+        }
+        metrics.sort();
         if mode == "backoff" {
+            assert_eq!(metrics, vec!["namespace_restore_refresh_failure:active"; 8]);
             assert_eq!(elapsed, 1 + 2 + 4 + 8 + 16 + 32 + 60 + 60);
             assert!(!result.unwrap());
             continue;
@@ -151,6 +163,7 @@ async fn refresh_trace() {
             assert_eq!(elapsed, 2);
         }
         let canceled = result.as_ref().is_err_and(|e| e.is_canceled());
+        counters.push_str(&format!("{mode} [{}]\n", metrics.join(",")));
         assert_eq!(canceled, mode == "cancel");
         let skipped = if canceled { false } else { result.unwrap() };
         let trace = f.trace.lock().unwrap();
@@ -164,6 +177,7 @@ async fn refresh_trace() {
     assert!(out.contains("both 3 active,standby true false"));
     assert!(out.contains("removed 3 active,standby false false"));
     if let Ok(dir) = std::env::var("RESTORE_RESULTS") {
+        std::fs::write(std::path::Path::new(&dir).join("rust-counters.txt"), counters).unwrap();
         std::fs::write(std::path::Path::new(&dir).join("rust-refresh.txt"), out).unwrap();
     }
 }

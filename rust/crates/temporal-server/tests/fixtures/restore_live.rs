@@ -140,6 +140,7 @@ pub(super) async fn provider(
         current,
         Arc::new(visibility),
         shared.dynamic_config.clone(),
+        shared.metrics.clone(),
     );
     Ok(Some(Arc::new(provider)))
 }
