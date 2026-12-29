@@ -149,7 +149,10 @@ Handlers call the other services through `workflow_handler::Services`: the gener
 `Arc<dyn ...>`, and optionally `MatchingRoutes`, which avoids double requests to a matching host. They read
 visibility and the metadata of the cluster through `workflow_handler::Stores`. What differs from Go:
 
-- Archived histories are not read. ListArchivedWorkflowExecutions checks configuration but lacks an archiver.
+- Both Frontends read archived histories and visibility on local filestore.
+  See [archive coverage](sdk-canary-archive-coverage.md) for version and cursor limits
+  and [cancellation delivery](frontend-trace.md#history-cancellation-and-deadlines)
+  for the distinction between attempted and received RPCs.
 - An abandoned poll is cancelled in the background, not before the method returns.
 - When the service stops, it waits up to one second for these cancels before it closes its clients
   (`WorkflowHandler::poll_tasks`). Without the wait every restart logged "Failed to cancel outstanding

@@ -4,6 +4,24 @@ Actions 51992839855 at `599b071fbc9cda716de7c86bc993bea30ca40d73` passed the def
 
 The linked Go descriptors declare 123 Workflow, 15 Operator and 52 Admin methods including the Admin replication stream. Paired evidence requires the same selector, scenario, fully qualified method and allowed final status at 127.0.0.1 port 7233. OK is reported separately. The temporary gRPC client overlay records no payloads. Process checks verify executable, arguments and socket ownership. Removing one observed name and duplicating another, or changing the scenario window, fails to reproduce the set. HTTP, internal listeners, independent clients and remote cluster suites stay separate. Equal statuses alone do not establish equivalent side effects.
 
+## History cancellation and deadlines
+
+These focused GetWorkflowExecutionHistory checks do not add methods to
+the inventory. The public caller used an explicit run ID. The loopback
+tests used real gRPC with isolated handlers and controlled delays.
+
+| Condition | Client-visible outcome | Downstream evidence |
+| --- | --- | --- |
+| [Reads disabled, mocked errors](disabled-archive-routing.md), 52538343239 | Both handlers returned the live result in 24 cases each. | Go probed 12 times without skip. Rust skipped the probe. |
+| [Reads disabled, caller deadline](disabled-archive-deadline.md), 52539906820 | At 500 ms without skip only Go timed out. Both skip and 5 s controls passed. | A 1,200 ms state probe consumed Go's budget. Keep Rust's short circuit. |
+| [Reads enabled, explicit cancellation](enabled-archive-cancellation.md), 52541142438 | Both callers received Canceled. | Go attempted live History on the canceled context. Rust dropped its pending probe. |
+| [Separate History receiver](archival-cancellation-delivery.md), 52543278857 | Both callers received Canceled. Both positive controls returned live history. | Both receivers stopped the probe. Neither received a follow-up live request for the canceled call. |
+
+Successful response parity does not imply equal deadline behavior.
+The extra Go attempt did not produce a remote handler invocation in
+the measured schedule. These checks exclude cancellation during storage
+I/O and production retry and routing layers.
+
 ## Default scenario gaps
 
 31 of 190 had paired OK. The report-only run does not satisfy the strict coverage gate.
@@ -66,6 +84,12 @@ Actions 52010946047 (driver `77461de95`, artifact `frontend-evidence` 1793686535
 - Earlier 84dbfc04f run 52004363221 measured default 32 OK, matrix 54 OK, configured 83 eligible and 81 OK, union 118 eligible and 117 OK. Do not combine these observations across revisions. The intermediate 1e7e7c899 bootstrap was cancelled when the next dispatch superseded it. It is excluded.
 
 ### Remaining incompatibility
+
+[Prior acknowledgment regression](frontend-dlq-prior-ack.md), run 52544970813,
+confirmed a further limit. After purge through 1 and merge through 2,
+all nine listings returned only ID 2 although the refill stored 0, 1, 2.
+Rust-first merge protects a fresh queue but does not clear an existing
+acknowledgment. The passing characterization leaves this issue open.
 
 Follow-up `0dde220eb76682d419e802d77dcbf6d34fe1f600` integrated 338c94ef6 and passed 52009389016 separately. All-Go merge and purge can hide recycled SQL IDs 0 and 1 on refill. Go-first merge and either purge reproduce the hidden rows across readers. Rust-first merge preserves all three IDs. This is an unresolved merge difference alongside the shared Go baseline limitation. See `m5-frontend-admin-dlq.md` and the read-only `evals/scripts/namespace-dlq-visibility.sql`. A matching RPC status cannot certify persisted state equivalence.
 
