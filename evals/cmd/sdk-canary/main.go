@@ -29,6 +29,9 @@ var release = make(chan string)
 func Retry(ctx context.Context, value string) (string, error) {
 	info := activity.GetInfo(ctx)
 	attempt := info.Attempt
+	if appLoss() {
+		return lostWorkerActivity(ctx, info, value)
+	}
 	if inFlight(value) {
 		dir := filepath.Join(os.Args[2], "live")
 		identity := []any{info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.ActivityID, attempt}
@@ -147,6 +150,15 @@ func collect(ctx context.Context, c client.Client, dir, id, run string) (*histor
 func round(ctx context.Context, c client.Client, dir, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
 	defer cancel()
+	var app *appProcess
+	if appLoss() {
+		var err error
+		app, err = startApp(ctx, id, 1)
+		if err != nil {
+			return err
+		}
+		defer func() { app.stop() }()
+	}
 	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID: id, TaskQueue: "sdk-canary", WorkflowExecutionTimeout: 90 * time.Second,
 		WorkflowIDReusePolicy: enum.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
@@ -174,6 +186,15 @@ func round(ctx context.Context, c client.Client, dir, id string) error {
 	}
 	if err := c.SignalWorkflow(ctx, id, first, "release", id); err != nil {
 		return err
+	}
+	if appLoss() {
+		if err := app.crash(ctx, c, dir, id, first); err != nil {
+			return err
+		}
+		app, err = startApp(ctx, id, 2)
+		if err != nil {
+			return err
+		}
 	}
 	if inFlight(id) {
 		select {
@@ -227,11 +248,18 @@ func run() error {
 	ns, dir := os.Args[1], os.Args[2]
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	c, err := client.DialContext(ctx, client.Options{HostPort: "127.0.0.1:7233", Namespace: ns})
+	opts := client.Options{HostPort: "127.0.0.1:7233", Namespace: ns}
+	if appLoss() && os.Getenv("CANARY_APP_ROUND") != "" {
+		opts.Identity = appIdentity(os.Getpid())
+	}
+	c, err := client.DialContext(ctx, opts)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
+	if appLoss() && os.Getenv("CANARY_APP_ROUND") != "" {
+		return runApp(c)
+	}
 	_, err = c.WorkflowService().RegisterNamespace(ctx, &api.RegisterNamespaceRequest{
 		Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
 	})
@@ -244,14 +272,20 @@ func run() error {
 	}); err != nil {
 		return err
 	}
-	w := worker.New(c, "sdk-canary", worker.Options{})
-	w.RegisterWorkflow(Root)
-	w.RegisterWorkflow(Child)
-	w.RegisterActivity(Retry)
-	if err := w.Start(); err != nil {
-		return err
+	if appLoss() {
+		if err := os.Mkdir(filepath.Join(dir, "application"), 0700); err != nil {
+			return err
+		}
+	} else {
+		w := worker.New(c, "sdk-canary", worker.Options{})
+		w.RegisterWorkflow(Root)
+		w.RegisterWorkflow(Child)
+		w.RegisterActivity(Retry)
+		if err := w.Start(); err != nil {
+			return err
+		}
+		defer w.Stop()
 	}
-	defer w.Stop()
 	ids := []string{"canary-01", "canary-02", "canary-03"}
 	if err := write(dir, "plan.json", ids); err != nil {
 		return err

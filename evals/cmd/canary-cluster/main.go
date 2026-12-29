@@ -98,6 +98,12 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
+	if os.Getenv("CANARY_APP_LOSS") == "true" {
+		if live != "" || (arm != "gggg" && arm != "rrrr") || os.Getenv("CANARY_CRASH") == "true" {
+			return fmt.Errorf("application loss requires a static homogeneous arm")
+		}
+		cmd.Env = append(cmd.Env, "CANARY_APP_LOSS=true")
+	}
 	if live != "" {
 		if err := replace(ctx, c, impl, live, dir, cmd, check); err != nil {
 			return err
