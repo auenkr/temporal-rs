@@ -1,7 +1,5 @@
 name: Focused History page regression
 on:
-  push:
-    branches: [wip/dec29-history-full-page]
   workflow_dispatch:
 permissions:
   contents: read
