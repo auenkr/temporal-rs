@@ -12,6 +12,7 @@ use temporal_proto::temporal::server::api::persistence::v1::{
 };
 
 use crate::component_ref::ExecutionKey;
+use crate::scheduler::Tweakables;
 
 /// The queue of a side effect task.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,6 +64,8 @@ pub trait NodeBackend {
     fn task_count_alert_threshold(&self, task_type: &str) -> i64;
     /// `history.chasmDLQScheduledPureTaskOnValidation`.
     fn dlq_pure_task_on_validation(&self) -> bool;
+    /// `scheduler.tweakables` for the namespace of the execution.
+    fn scheduler_tweakables(&self) -> Tweakables;
 
     /// Go's `UpdateWorkflowStateStatus`. Returns whether something changed.
     fn update_state_status(

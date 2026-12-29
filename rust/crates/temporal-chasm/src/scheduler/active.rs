@@ -262,11 +262,22 @@ fn token(s: &SchedulerState, pending: bool) -> Result<i64, ServiceError> {
 
 /// `catchupWindow` of `spec_processor.go`. Unlike the V1 workflow, which raises zero and negative
 /// windows to the minimum, only a positive window below the minimum is raised here.
-pub(super) fn catchup_window(policy: &SchedulePolicies) -> Duration {
+/// The default is not raised.
+pub(super) fn catchup_window(policy: &SchedulePolicies, tweakables: Tweakables) -> Duration {
     match from_proto_duration(policy.catchup_window.as_ref()) {
-        window if window <= Duration::ZERO => Duration::from_hours(365 * 24),
-        window => window.max(Duration::from_secs(10)),
+        window if window <= Duration::ZERO => tweakables.default_catchup_window,
+        window => window.max(tweakables.min_catchup_window),
     }
+}
+
+/// The first whole second that is not missed. Go drops what is due and older than the window. The
+/// configured default and minimum can have fractions or be negative.
+fn cutoff(now: chrono::DateTime<chrono::Utc>, window: Duration) -> i64 {
+    const SECOND: i128 = 1_000_000_000;
+    let nanos = i128::from(now.timestamp()) * SECOND + i128::from(now.timestamp_subsec_nanos());
+    let oldest = nanos - i128::from(window.as_nanos());
+    let seconds = -(-oldest).div_euclid(SECOND);
+    seconds.min(i128::from(now.timestamp()) + 1) as i64
 }
 
 pub(super) fn generate(
@@ -306,13 +317,10 @@ pub(super) fn generate(
         first
     };
     let now = ctx.now();
-    // Go skips strictly older boundaries. Round the cutoff up to a whole
-    // second because this path only supports integral UTC boundaries.
-    // `period` admits whole seconds only.
-    let window = catchup_window(schedule.policies.as_ref().ok_or_else(invalid)?);
-    let window = to_proto_duration(window).seconds;
-    let cutoff = now.timestamp() + i64::from(now.timestamp_subsec_nanos() != 0);
-    let expired = (cutoff - first.timestamp()).saturating_sub(window).max(0);
+    // This path only supports integral UTC boundaries.
+    let policy = schedule.policies.as_ref().ok_or_else(invalid)?;
+    let window = catchup_window(policy, ctx.scheduler_tweakables());
+    let expired = (cutoff(now, window) - first.timestamp()).max(0);
     if expired > 0 {
         let skipped = (expired - 1) / period + 1;
         let info = ctx.data_mut(root)?.info.as_mut().ok_or_else(invalid)?;
@@ -412,4 +420,123 @@ pub fn request(
         return Err(invalid());
     }
     start_request(s, b, Vec::new()).map_err(|e| ServiceError::internal(e.to_string()))
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::{
+        component_ref::ComponentRef,
+        context::Intent,
+        live::{Tree, tests::Backend},
+        registry::Registry,
+    };
+    use prost::Message;
+    use std::{fs, sync::Arc};
+    use temporal_proto::temporal::{
+        api::{
+            common::v1::WorkflowType,
+            schedule::v1::{IntervalSpec, ScheduleAction, ScheduleInfo, ScheduleState},
+            taskqueue::v1::TaskQueue,
+            workflow::v1::NewWorkflowExecutionInfo,
+        },
+        server::chasm::lib::scheduler::proto::v1::{GeneratorState, InvokerState},
+    };
+
+    pub fn tweakables(data: &mut &[u8]) -> Tweakables {
+        let mut next = || {
+            let window = prost_types::Duration::decode_length_delimited(&mut *data).unwrap();
+            from_proto_duration(Some(&window))
+        };
+        Tweakables {
+            default_catchup_window: next(),
+            min_catchup_window: next(),
+        }
+    }
+
+    /// The configured default and minimum, persisted policies, the time, and what Go's
+    /// `ProcessTimeRange` makes of them: the creation time, the missed actions, whether an action
+    /// starts, and the time of that start or of the next wakeup.
+    #[test]
+    #[ignore = "requires Go scheduler catch-up fixtures"]
+    fn generator_misses_the_same_actions_as_go() {
+        let data = fs::read(format!("{}.catchup", std::env::var("CHASM_IDS").unwrap())).unwrap();
+        let mut data = data.as_slice();
+        let mut registry = Registry::default();
+        registry.register(library()).unwrap();
+        let registry = Arc::new(registry);
+        let mut backend = Backend::new(false);
+        let mut rows = 0;
+        while !data.is_empty() {
+            backend.scheduler = tweakables(&mut data);
+            let policies = SchedulePolicies::decode_length_delimited(&mut data).unwrap();
+            let now = prost_types::Timestamp::decode_length_delimited(&mut data).unwrap();
+            let expected = ScheduleInfo::decode_length_delimited(&mut data).unwrap();
+            backend.now = from_proto_timestamp(Some(&now));
+            let row = format!("{:?} {policies:?} at {now:?}", backend.scheduler);
+            let state = SchedulerState {
+                schedule: Some(Schedule {
+                    spec: Some(ScheduleSpec {
+                        interval: vec![IntervalSpec {
+                            interval: Some(to_proto_duration(Duration::from_secs(7))),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    action: Some(ScheduleAction {
+                        action: Some(Action::StartWorkflow(NewWorkflowExecutionInfo {
+                            workflow_id: "target".into(),
+                            workflow_type: Some(WorkflowType {
+                                name: "type".into(),
+                            }),
+                            task_queue: Some(TaskQueue {
+                                name: "queue".into(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        })),
+                    }),
+                    policies: Some(policies),
+                    state: Some(ScheduleState::default()),
+                }),
+                info: Some(ScheduleInfo {
+                    create_time: expected.create_time,
+                    ..Default::default()
+                }),
+                conflict_token: 1,
+                ..Default::default()
+            };
+            let mut tree = Tree::create::<Scheduler>(registry.clone(), &backend, state).unwrap();
+            let actual = tree
+                .update::<Scheduler, _>(
+                    &mut backend,
+                    &ComponentRef::default(),
+                    Intent::Progress,
+                    |ctx, root| {
+                        let inv = ctx.set_component(root, INVOKER, InvokerState::default())?;
+                        let g = ctx.set_component(
+                            root,
+                            ComponentField::<Generator>::new("Generator"),
+                            GeneratorState::default(),
+                        )?;
+                        generate(ctx, root, g, inv)?;
+                        let info = ctx.data(root)?.info.clone().unwrap();
+                        let starts = &ctx.data(inv)?.buffered_starts;
+                        let next = match starts.first() {
+                            Some(start) => start.actual_time,
+                            None => ctx.data(g)?.future_action_times.first().copied(),
+                        };
+                        Ok(ScheduleInfo {
+                            action_count: starts.len() as i64,
+                            future_action_times: next.into_iter().collect(),
+                            ..info
+                        })
+                    },
+                )
+                .unwrap();
+            assert_eq!(actual, expected, "{row}");
+            rows += 1;
+        }
+        assert_eq!(rows, 4100);
+    }
 }

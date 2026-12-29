@@ -4,6 +4,7 @@ use crate::tasks::{Chasm, TaskKind};
 use temporal_chasm::backend::{NodeBackend, PhysicalTask, SideEffectCategory, WorkflowBackend};
 use temporal_chasm::component_ref::ExecutionKey;
 use temporal_chasm::live::Tree;
+use temporal_chasm::scheduler::Tweakables;
 use temporal_common::metrics::Handler;
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 
@@ -54,6 +55,12 @@ impl NodeBackend for Backend<'_> {
     }
     fn dlq_pure_task_on_validation(&self) -> bool {
         false
+    }
+    fn scheduler_tweakables(&self) -> Tweakables {
+        Tweakables {
+            default_catchup_window: self.state.settings.schedule_default_catchup_window,
+            min_catchup_window: self.state.settings.schedule_min_catchup_window,
+        }
     }
     fn update_state_status(&mut self, state: State, status: Status) -> Result<bool, ServiceError> {
         self.state

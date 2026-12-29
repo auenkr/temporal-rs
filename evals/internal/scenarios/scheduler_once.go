@@ -22,6 +22,8 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+// The window of scheduler_catchup is the default in config/scheduler-catchup.yaml.
+//
 // Bound the observation window even for schedules without a finite budget.
 func SchedulerOnce(name string) []Scenario {
 	const period = 15 * time.Second
@@ -108,9 +110,6 @@ func SchedulerOnce(name string) []Scenario {
 			State:    &schedulepb.ScheduleState{LimitedActions: !unlimited, RemainingActions: remaining},
 			Action:   &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{WorkflowId: id + "-target", WorkflowType: &commonpb.WorkflowType{Name: "once"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}, Input: input}}},
 		}}
-		if catchup {
-			request.Schedule.Policies.CatchupWindow = durationpb.New(12 * time.Second)
-		}
 		created, err := c.CreateSchedule(ctx, request)
 		if err != nil {
 			return err

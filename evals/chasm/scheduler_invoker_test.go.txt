@@ -12,7 +12,10 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
+	"go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
 	"google.golang.org/protobuf/encoding/protodelim"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -80,6 +83,72 @@ func TestRustInvoker(t *testing.T) {
 	require.Len(t, i.BufferedStarts, 1)
 	write("expected", state)
 	recordPolicies(t)
+	recordCatchup(t)
+}
+
+// The configured default and minimum. The fractions and signs are what a dynamic setting can have.
+var catchupTweakables = [][2]time.Duration{
+	{365 * 24 * time.Hour, 10 * time.Second},
+	{20500 * time.Millisecond, 1500 * time.Millisecond},
+	{7 * time.Second, 25 * time.Second},
+	{0, 0},
+	{-1500 * time.Millisecond, -time.Second},
+}
+
+func withCatchup(windows [2]time.Duration) scheduler.Tweakables {
+	tweakables := scheduler.DefaultTweakables
+	tweakables.DefaultCatchupWindow, tweakables.MinCatchupWindow = windows[0], windows[1]
+	return tweakables
+}
+
+func writeRow(t *testing.T, file *os.File, windows [2]time.Duration, messages ...proto.Message) {
+	for _, m := range append([]proto.Message{durationpb.New(windows[0]), durationpb.New(windows[1])}, messages...) {
+		_, err := protodelim.MarshalTo(file, m)
+		require.NoError(t, err)
+	}
+}
+
+// Which actions the generator misses, for the test in active.rs. Rust buffers one start at a time, so
+// only the first one is recorded.
+func recordCatchup(t *testing.T) {
+	env := newTestEnv(t)
+	s := env.Scheduler
+	original, info := s.Schedule, s.Info
+	s.ConflictToken++ // Drops the compiled spec.
+	defer func() {
+		s.Schedule, s.Info = original, info
+		s.ConflictToken++
+	}()
+	file, err := os.Create(os.Getenv("CHASM_IDS") + ".catchup")
+	require.NoError(t, err)
+	defer file.Close()
+	s.Schedule = proto.Clone(original).(*schedulepb.Schedule)
+	s.Schedule.State = &schedulepb.ScheduleState{}
+	s.Schedule.Spec = &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(7 * time.Second)}}}
+	start := time.Unix(1700000001, 0).UTC()
+	for _, windows := range catchupTweakables {
+		config := defaultConfig()
+		config.Tweakables = func(string) scheduler.Tweakables { return withCatchup(windows) }
+		processor := scheduler.NewSpecProcessor(config, metrics.NoopMetricsHandler, log.NewNoopLogger(), newLegacySpecBuilder(0, 0))
+		for _, window := range []*durationpb.Duration{nil, {}, {Seconds: 1}, {Seconds: 12}, {Seconds: 300}} {
+			s.Schedule.Policies = &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL, CatchupWindow: window}
+			for seconds := range 41 {
+				for _, nanos := range []int{0, 1, 500000000, 999999999} {
+					now := start.Add(time.Duration(seconds)*time.Second + time.Duration(nanos))
+					s.Info = &schedulepb.ScheduleInfo{CreateTime: timestamppb.New(start)}
+					result, err := processor.ProcessTimeRange(s, start, now, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL, "target", "", false, nil)
+					require.NoError(t, err)
+					next := timestamppb.New(result.NextWakeupTime)
+					if len(result.BufferedStarts) > 0 {
+						s.Info.ActionCount = 1
+						next = result.BufferedStarts[0].ActualTime
+					}
+					s.Info.FutureActionTimes = []*timestamppb.Timestamp{next}
+					writeRow(t, file, windows, s.Schedule.Policies, timestamppb.New(now), s.Info)
+				}
+			}
+		}
+	}
 }
 
 // Persisted policies and what Describe makes of them, for the test in listing.rs. The durations are
@@ -89,7 +158,7 @@ func recordPolicies(t *testing.T) {
 	s := env.Scheduler
 	original := s.Schedule.Policies
 	defer func() { s.Schedule.Policies = original }()
-	windows := []*durationpb.Duration{
+	windowsToPersist := []*durationpb.Duration{
 		nil, {}, {Nanos: 1}, {Nanos: 500000000}, {Nanos: -500000000}, {Seconds: -1}, {Seconds: -1, Nanos: -1},
 		{Seconds: 1, Nanos: -500000000}, {Seconds: 9, Nanos: 500000000}, {Seconds: 9, Nanos: 999999999},
 		{Seconds: 10}, {Seconds: 10, Nanos: 1}, {Seconds: 11, Nanos: -500000000}, {Seconds: 12, Nanos: 500000000},
@@ -98,15 +167,15 @@ func recordPolicies(t *testing.T) {
 	file, err := os.Create(os.Getenv("CHASM_IDS") + ".policies")
 	require.NoError(t, err)
 	defer file.Close()
-	for _, overlap := range []enumspb.ScheduleOverlapPolicy{0, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL, 999} {
-		for _, window := range windows {
-			persisted := &schedulepb.SchedulePolicies{OverlapPolicy: overlap, CatchupWindow: window}
-			s.Schedule.Policies = persisted
-			response, err := s.Describe(env.ReadContext(), &schedulerpb.DescribeScheduleRequest{}, newLegacySpecBuilder(0, 0))
-			require.NoError(t, err)
-			for _, m := range []proto.Message{persisted, response.GetFrontendResponse().GetSchedule().GetPolicies()} {
-				_, err := protodelim.MarshalTo(file, m)
+	for _, windows := range catchupTweakables {
+		ctx := scheduler.ContextWithTweakables(env.ReadContext(), withCatchup(windows))
+		for _, overlap := range []enumspb.ScheduleOverlapPolicy{0, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL, 999} {
+			for _, window := range windowsToPersist {
+				persisted := &schedulepb.SchedulePolicies{OverlapPolicy: overlap, CatchupWindow: window}
+				s.Schedule.Policies = persisted
+				response, err := s.Describe(ctx, &schedulerpb.DescribeScheduleRequest{}, newLegacySpecBuilder(0, 0))
 				require.NoError(t, err)
+				writeRow(t, file, windows, persisted, response.GetFrontendResponse().GetSchedule().GetPolicies())
 			}
 		}
 	}

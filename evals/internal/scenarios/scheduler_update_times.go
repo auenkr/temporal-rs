@@ -50,7 +50,12 @@ func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServic
 	replacement := proto.Clone(live.State.SchedulerState.Schedule).(*schedulepb.Schedule)
 	replacement.State.Notes = "replacement"
 	replacement.Spec.Interval[0].Interval = durationpb.New(15 * time.Minute)
-	// Stored as it is. Describe raises it to the minimum of ten seconds, after a handoff as well.
+	// Stored as it is. Describe raises it to the configured minimum. The handoff runs with
+	// config/scheduler-update.yaml, the other scenario with the defaults.
+	minimum, unset := 10*time.Second, 365*24*time.Hour
+	if swap != nil {
+		minimum, unset = 11500*time.Millisecond, 2*time.Hour
+	}
 	window := replacement.Policies.CatchupWindow
 	replacement.Policies.CatchupWindow = durationpb.New(9500 * time.Millisecond)
 	u := &workflowservice.UpdateScheduleRequest{Namespace: reserve.Namespace, ScheduleId: id, RequestId: uuid.NewString(), Schedule: replacement, Memo: &commonpb.Memo{Fields: map[string]*commonpb.Payload{"test": {Data: []byte("saved")}}}}
@@ -149,10 +154,10 @@ func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServic
 	if e != nil || string(d.GetFrontendResponse().GetMemo().GetFields()["test"].GetData()) != "saved" || d.GetFrontendResponse().GetSchedule().GetState().GetNotes() != "replacement" {
 		return fmt.Errorf("describe %v %v", d, e)
 	}
-	if w := d.GetFrontendResponse().GetSchedule().GetPolicies().GetCatchupWindow(); !proto.Equal(w, durationpb.New(10*time.Second)) {
+	if w := d.GetFrontendResponse().GetSchedule().GetPolicies().GetCatchupWindow(); !proto.Equal(w, durationpb.New(minimum)) {
 		return fmt.Errorf("described catch-up window %v", w)
 	}
-	fmt.Printf("persisted catch-up window 9.5s described as 10s run=%s\n", run)
+	fmt.Printf("persisted catch-up window 9.5s described as %s run=%s\n", minimum, run)
 	if e := schedulerTargetCount(ctx, ns, id, 0); e != nil {
 		return e
 	}
@@ -227,6 +232,10 @@ func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServic
 	if e != nil || d.GetFrontendResponse().GetInfo().GetActionCount() != 1 || len(d.GetFrontendResponse().GetMemo().GetFields()) != 0 || d.GetFrontendResponse().GetSchedule().GetState().GetRemainingActions() != 0 {
 		return fmt.Errorf("after next boundary %v %v", d, e)
 	}
+	if w := d.GetFrontendResponse().GetSchedule().GetPolicies().GetCatchupWindow(); !proto.Equal(w, durationpb.New(unset)) {
+		return fmt.Errorf("described default catch-up window %v", w)
+	}
+	fmt.Printf("unset catch-up window described as %s run=%s\n", unset, run)
 	u.RequestId = uuid.NewString()
 	if _, e := c.DeleteSchedule(ctx, &schedulerpb.DeleteScheduleRequest{NamespaceId: ns, FrontendRequest: &workflowservice.DeleteScheduleRequest{Namespace: reserve.Namespace, ScheduleId: id}}); e != nil {
 		return e

@@ -1,0 +1,12 @@
+history.enableCHASMSchedulerCreation:
+  - value: true
+history.chasmSchedulerCreationRolloutPercent:
+  - value: 100
+history.enableCHASMSchedulerRouting:
+  - value: true
+history.enableCHASMSchedulerSentinels:
+  - value: false
+# The schedule has no window of its own, so this one decides which boundaries are missed.
+scheduler.tweakables:
+  - value:
+      DefaultCatchupWindow: 12s

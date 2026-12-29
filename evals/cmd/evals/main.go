@@ -1137,6 +1137,12 @@ func serverEnvironment() ([]string, error) {
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "pause_handoff" || focus == "history_activity_admin" {
 		dynamicConfig, err = filepath.Abs("config/pause.yaml")
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_update_handoff" {
+		dynamicConfig, err = filepath.Abs("config/scheduler-update.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_catchup" {
+		dynamicConfig, err = filepath.Abs("config/scheduler-catchup.yaml")
+	}
 	if os.Getenv("EVALS_SCENARIO") == "retention" {
 		dynamicConfig, err = filepath.Abs("config/retention.yaml")
 	}

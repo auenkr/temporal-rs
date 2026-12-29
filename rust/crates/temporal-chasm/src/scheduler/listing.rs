@@ -200,7 +200,8 @@ pub fn describe_hourly(
     if policy.overlap_policy == 0 {
         policy.overlap_policy = ScheduleOverlapPolicy::Skip as i32;
     }
-    policy.catchup_window = Some(to_proto_duration(active::catchup_window(policy)));
+    let window = active::catchup_window(policy, ctx.scheduler_tweakables());
+    policy.catchup_window = Some(to_proto_duration(window));
     let mut info = s.info.clone().unwrap_or_default();
     info.state_size_bytes = size;
     info.future_action_times = generator.future_action_times.clone();
@@ -283,7 +284,8 @@ mod tests {
         workflowservice::v1::UpdateScheduleRequest,
     };
 
-    /// Pairs of persisted and described policies, written by Go's `Scheduler.Describe`.
+    /// The configured default and minimum, then persisted and described policies, written by Go's
+    /// `Scheduler.Describe`.
     #[test]
     #[ignore = "requires Go scheduler describe fixtures"]
     fn describe_resolves_persisted_policies_like_go() {
@@ -328,6 +330,7 @@ mod tests {
 
         let mut rows = 0;
         while !data.is_empty() {
+            backend.scheduler = active::tests::tweakables(&mut data);
             let persisted = SchedulePolicies::decode_length_delimited(&mut data).unwrap();
             let expected = SchedulePolicies::decode_length_delimited(&mut data).unwrap();
             let request = UpdateScheduleRequest {
@@ -371,6 +374,6 @@ mod tests {
             assert_eq!(stored.unwrap().policies, persisted);
             rows += 1;
         }
-        assert_eq!(rows, 51);
+        assert_eq!(rows, 255);
     }
 }

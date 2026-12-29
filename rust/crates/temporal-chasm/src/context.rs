@@ -18,6 +18,7 @@ use crate::component::{
 };
 use crate::component_ref::{ComponentRef, ExecutionKey};
 use crate::live::{Tree, boxed};
+use crate::scheduler::Tweakables;
 use crate::task::{TaskAttributes, TaskHandler};
 
 /// How a caller means to use a component (`OperationIntent`).
@@ -42,6 +43,7 @@ pub(crate) struct Env {
     pub completed: bool,
     pub status: Status,
     pub intent: Intent,
+    pub scheduler: Tweakables,
 }
 
 impl Env {
@@ -58,6 +60,7 @@ impl Env {
             completed: backend.execution_state().state == State::Completed as i32,
             status: backend.execution_state().status(),
             intent,
+            scheduler: backend.scheduler_tweakables(),
         }
     }
 }
@@ -95,6 +98,10 @@ impl<'a> Context<'a> {
 
     pub fn now(&self) -> DateTime<Utc> {
         self.env.now
+    }
+
+    pub(crate) fn scheduler_tweakables(&self) -> Tweakables {
+        self.env.scheduler
     }
 
     /// The status in the mutable state. Only that of a workflow is not derived from its component.
@@ -234,6 +241,10 @@ impl<'a> MutableContext<'a> {
 
     pub fn now(&self) -> DateTime<Utc> {
         self.env.now
+    }
+
+    pub(crate) fn scheduler_tweakables(&self) -> Tweakables {
+        self.env.scheduler
     }
 
     /// Like Go's access through a mutable context, this marks the component.
