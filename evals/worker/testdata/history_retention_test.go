@@ -5,15 +5,19 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"testing"
+	"testing/synctest"
 	"time"
 
 	common "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/adminservicemock/v1"
 	enums "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	p "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/protomock"
 	"go.uber.org/mock/gomock"
@@ -21,6 +25,38 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestRetentionBoundary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		admin := adminservicemock.NewMockAdminServiceClient(ctrl)
+		registry := namespace.NewMockRegistry(ctrl)
+		ns := namespace.NewNamespaceForTest(&p.NamespaceInfo{Id: "ns-id", Name: "fixture"},
+			&p.NamespaceConfig{Retention: durationpb.New(24 * time.Hour)}, false, nil, 0)
+		registry.EXPECT().GetNamespaceByID(namespace.ID("ns-id")).Return(ns, nil).Times(3)
+		scan := Scavenger{adminClient: admin, registry: registry, logger: log.NewNoopLogger(),
+			executionDataDurationBuffer: func() time.Duration { return 2 * time.Hour }}
+		state := &p.WorkflowMutableState{
+			ExecutionInfo:  &p.WorkflowExecutionInfo{NamespaceId: "ns-id", WorkflowId: "expired", LastUpdateTime: timestamppb.New(time.Now().Add(-26 * time.Hour))},
+			ExecutionState: &p.WorkflowExecutionState{State: enums.WORKFLOW_EXECUTION_STATE_COMPLETED, RunId: "run-expired"},
+		}
+		apply := func() {
+			t.Helper()
+			if err := scan.cleanUpWorkflowPastRetention(t.Context(), state); err != nil {
+				t.Fatal(err)
+			}
+		}
+		apply() // Exactly at the boundary. No Admin expectation installed.
+		time.Sleep(time.Nanosecond)
+		req := &adminservice.DeleteWorkflowExecutionRequest{
+			Namespace: "fixture", Execution: &common.WorkflowExecution{WorkflowId: "expired", RunId: "run-expired"}, Archetype: chasm.WorkflowArchetype,
+		}
+		admin.EXPECT().DeleteWorkflowExecution(gomock.Any(), protomock.Eq(req)).Return(nil, nil)
+		apply()
+		admin.EXPECT().DeleteWorkflowExecution(gomock.Any(), protomock.Eq(req)).Return(nil, serviceerror.NewNotFound("already deleted"))
+		apply()
+	})
+}
 
 // The suite supplies strict mocks for History, Admin, registry and storage.
 func (s *ScavengerTestSuite) TestRetentionPreview() {

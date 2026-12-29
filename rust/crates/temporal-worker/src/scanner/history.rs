@@ -1,5 +1,6 @@
 //! History branch scavenging with retention verification disabled. Server startup is eval-only.
-//! Only explicit missing-state responses permit deletion.
+//! Only explicit missing-state responses permit branch deletion. The separate
+//! retention adapter is not connected to the server or the branch scan.
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -22,7 +23,7 @@ use temporal_persistence::{
 use temporal_proto::temporal::{
     api::common::v1::{Payloads, WorkflowExecution},
     server::api::{
-        adminservice::v1::DeleteWorkflowExecutionRequest,
+        adminservice::v1::{DeleteWorkflowExecutionRequest, admin_service_server::AdminService},
         enums::v1::WorkflowExecutionState,
         historyservice::v1::{
             DescribeMutableStateRequest, DescribeMutableStateResponse,
@@ -178,6 +179,38 @@ pub fn retention_proposal(
         archetype: "workflow.workflow".to_owned(),
         ..Default::default()
     }))
+}
+
+/// Run Go's optional retention step after a successful History describe.
+/// The caller supplies Admin explicitly. The scanner never retries Admin
+/// inside a pass, but another scan may observe the same expired state.
+pub async fn apply_retention(
+    admin: &dyn AdminService,
+    response: &DescribeMutableStateResponse,
+    now: DateTime<Utc>,
+    buffer: TimeDelta,
+    lookup: impl FnOnce(&str) -> Result<(String, TimeDelta), ServiceError>,
+) -> Result<(), ServiceError> {
+    let Some(target) = retention_proposal(response, now, buffer, lookup)? else {
+        return Ok(());
+    };
+    // Never allow an incomplete database identity to resolve to a current run.
+    if target.namespace.is_empty()
+        || target
+            .execution
+            .as_ref()
+            .is_none_or(|e| e.workflow_id.is_empty() || e.run_id.is_empty())
+    {
+        return Err(ServiceError::invalid_argument(
+            "incomplete history retention target",
+        ));
+    }
+    let mut request = tonic::Request::new(target);
+    temporal_common::headers::propagate_current(request.metadata_mut());
+    if let Err(error) = admin.delete_workflow_execution(request).await {
+        tracing::warn!(%error, "history scavenger could not delete expired execution");
+    }
+    Ok(())
 }
 
 #[derive(Default, Serialize, Deserialize)]

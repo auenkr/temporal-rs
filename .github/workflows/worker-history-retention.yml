@@ -1,6 +1,9 @@
-name: History scanner retention preview
+name: History scanner retention with recording Admin
 on:
   workflow_dispatch:
+  push:
+    branches: [wip/dec29-scanner-retention-admin]
+    paths: [.github/workflows/worker-history-retention.yml]
 permissions:
   contents: read
 jobs:
@@ -33,7 +36,10 @@ jobs:
           fixture="$GITHUB_WORKSPACE/evals/worker/testdata/history_retention_test.go"
           gofmt -d "$fixture"
           printf '{"Replace":{"%s":"%s"}}' "$PWD/service/worker/scanner/history/preview_test.go" "$fixture" > "$RUNNER_TEMP/overlay.json"
-          go test -tags disable_grpc_modules,test_dep -vet=off -overlay="$RUNNER_TEMP/overlay.json" -count=1 -v ./service/worker/scanner/history -run '^TestScavengerTestSuite$/^TestRetentionPreview$' | tee "$RUNNER_TEMP/go.log"
+          go test -tags disable_grpc_modules,test_dep -vet=off -overlay="$RUNNER_TEMP/overlay.json" -c -o "$RUNNER_TEMP/history.test" ./service/worker/scanner/history
+          "$RUNNER_TEMP/history.test" -test.v -test.run '^TestRetentionBoundary$' | tee "$RUNNER_TEMP/boundary.log"
+          grep -F -- '--- PASS: TestRetentionBoundary' "$RUNNER_TEMP/boundary.log"
+          "$RUNNER_TEMP/history.test" -test.v -test.run '^TestScavengerTestSuite$/^TestRetentionPreview$' | tee "$RUNNER_TEMP/go.log"
           test "$(grep -c 'verified Go ' "$RUNNER_TEMP/go.log")" = 8
       - name: Compare proposal protobufs and scanner unit tests
         working-directory: rust
