@@ -36,7 +36,10 @@ jobs:
           test -z "$(gofmt -l "$age")"
           export SCANNER_AGE_RESULT="$RETENTION_DIR/eligible"
           echo "SCANNER_AGE_RESULT=$SCANNER_AGE_RESULT" >> "$GITHUB_ENV"
-          printf '{"Replace":{"%s":"%s","%s":"%s"}}' \
+          transient="$GITHUB_WORKSPACE/evals/worker/testdata/scanner_transient_test.go"
+          gofmt -d "$transient"
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/service/worker/scanner/history/transient_test.go" "$transient" \
             "$PWD/service/worker/scanner/history/age_test.go" "$age" \
             "$PWD/service/worker/scanner/history/preview_test.go" "$fixture" > "$RUNNER_TEMP/overlay.json"
           go test -tags disable_grpc_modules,test_dep -vet=off -overlay="$RUNNER_TEMP/overlay.json" -c -o "$RUNNER_TEMP/history.test" ./service/worker/scanner/history
@@ -46,6 +49,8 @@ jobs:
           grep -F -- '--- PASS: TestScavengerTestSuite/TestInspectionPool' "$RUNNER_TEMP/pool.log"
           "$RUNNER_TEMP/history.test" -test.v -test.run '^TestScavengerTestSuite$/^TestCrossPageInspection$' | tee "$RUNNER_TEMP/pages.log"
           grep -F -- '--- PASS: TestScavengerTestSuite/TestCrossPageInspection' "$RUNNER_TEMP/pages.log"
+          "$RUNNER_TEMP/history.test" -test.v -test.run '^TestScavengerTestSuite$/^TestTransientHandoff$' | tee "$RUNNER_TEMP/send.log"
+          grep -F -- '--- PASS: TestScavengerTestSuite/TestTransientHandoff' "$RUNNER_TEMP/send.log"
           "$RUNNER_TEMP/history.test" -test.v -test.run '^TestRetentionBoundary$' | tee "$RUNNER_TEMP/boundary.log"
           grep -F -- '--- PASS: TestRetentionBoundary' "$RUNNER_TEMP/boundary.log"
           "$RUNNER_TEMP/history.test" -test.v -test.run '^TestScavengerTestSuite$/^TestRetentionPreview$' | tee "$RUNNER_TEMP/go.log"
@@ -61,6 +66,12 @@ jobs:
           grep -F 'live_minimum_age_protects_the_next_branch_on_the_same_page ... ok' "$RUNNER_TEMP/worker.log"
           grep -F 'inspection_pool_drains_or_cancels_without_advancing_the_checkpoint ... ok' "$RUNNER_TEMP/worker.log"
           grep -F 'cross_page_inspection_resumes_from_the_completed_prefix ... ok' "$RUNNER_TEMP/worker.log"
+          cargo test --locked -p temporal-worker --lib transient_handoff -- --ignored --nocapture | tee "$RUNNER_TEMP/handoff.log"
+          grep -F 'transient_handoff ... ok' "$RUNNER_TEMP/handoff.log"
+          for source in go-open rust-open go-closed rust-closed; do
+            CHECKPOINT_SOURCE="$source" "$RUNNER_TEMP/history.test" -test.v -test.run '^TestScavengerTestSuite$/^TestTransientHandoff$' | tee "$RUNNER_TEMP/$source.log"
+            grep -F -- "$source -> Go inspected" "$RUNNER_TEMP/$source.log"
+          done
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global.rs,global/isolation.rs,global/isolation/scanner_age.rs}
           rustfmt --edition 2024 --check crates/temporal-worker/src/scanner/history.rs crates/temporal-worker/tests/history_retention.rs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
