@@ -1,8 +1,5 @@
 name: Retained batch handoff accounting
 on:
-  push:
-    branches: [wip/dec29-6d9c48-batch-accounting-v2-replay]
-    paths: [.github/workflows/temporal-batch-accounting.yml]
   workflow_dispatch:
     inputs:
       handoff:
