@@ -43,6 +43,9 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		if err := check("live/" + id + "-before"); err != nil {
 			return err
 		}
+		if err := openSQL(ctx, dir, id, "before"); err != nil {
+			return err
+		}
 		if err := c.StopService(role); err != nil {
 			return err
 		}
@@ -52,6 +55,9 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 			return err
 		}
 		if err := check("live/" + id + "-after"); err != nil {
+			return err
+		}
+		if err := openSQL(ctx, dir, id, "after"); err != nil {
 			return err
 		}
 		if err := os.Rename(ready, filepath.Join(dir, id+".resume")); err != nil {
