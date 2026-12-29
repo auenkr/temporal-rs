@@ -43,3 +43,32 @@ other dedicated modes in the launcher and SQL reader.
 |---|---|---|
 | Go → Rust | `01a2c1d8-3b47-72ca-9836-edff7f58aa8e` | `01a2c1d8-3b47-7337-bda0-f2caca3d9149` |
 | Rust → Go | `b2dbe10f-5c77-4480-a5f4-3d08f4cd47a7` | `c4464df9-5949-4155-9434-4c720d0e6b12` |
+
+## Short timer due during downtime
+
+Select `expire_offline` on the same manual workflow. The default still
+checks both deadlines before and after an ordinary live replacement.
+The outage case keeps the same SDK workflow, activity timeout, 60-second
+and 180-second delays, two-minute workflow limit and five-minute client
+context. Only the client's barrier wait uses the outer context because
+the usual 40-second poll would end before the first deadline.
+
+After SIGTERM, StopService waits for a clean process exit. The launcher
+requires History to be absent from the process map and the short
+deadline still in the future. It waits until one second beyond the
+earlier persisted expiry and records a second SQL snapshot while
+History is still stopped. The open execution, event prefix, current
+pointer, branch, running visibility and two timer rows must remain
+unchanged. Only the short timer may be due. The second sample is named
+`stopped` in this mode. There is no requirement for two timers to remain
+pending after the new owner starts.
+
+The launcher saves three Unix nanosecond timestamps in `live/outage.json`
+before invoking StartStoppedHistory. The checker requires
+`stopped < short deadline < sample <= checked < long deadline`.
+It rejects three invalid boundaries per arm. The SDK requires event 13
+to be a fire after the stopped SQL check and replays all 18 events.
+The history checker binds that single fire to event 12 and cancellation
+to event 11. The closed SQL reader checks the original branch and zero
+remaining timer rows. This exercises a single graceful outage on one
+runner clock. It does not measure a recovery latency guarantee.
