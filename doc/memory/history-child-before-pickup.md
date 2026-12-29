@@ -1,5 +1,4 @@
-
-## Deterministic termination before pickup
+# Deterministic termination before pickup
 
 [Actions 52462162813](https://github.com/auenkr/temporal-rs/actions/runs/52462162813/job/162293404215)
 passed on `f7203d37c2e36a87b6d5165af76e20ed8279aea5` from `c8e1f8d55`,
