@@ -23,6 +23,7 @@ import (
 
 // Only standby uses this relay. Replica receives an independent direct stream.
 type cleanupGate struct {
+	cold                         *mappedColdProbe
 	repair                       *repairProbe
 	prefix, target, held, passed atomic.Int64
 	released                     atomic.Bool
@@ -186,6 +187,9 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 		return nil
 	}); err != nil {
 		return err
+	}
+	if g.cold != nil {
+		return g.cold.run(ctx, a, b, c, ns, d.NamespaceInfo.Id)
 	}
 	if mappedRepair() {
 		return verifyMissingStandalone(ctx, a, b, c, ns, d.NamespaceInfo.Id, g)
