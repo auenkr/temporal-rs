@@ -1,0 +1,27 @@
+name: Inspect pinned controller continuation and replay
+on:
+  push:
+    branches: [wip/dec30-controller-switch]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - working-directory: go
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          src=$(go mod download -json go.temporal.io/auto-scaled-workers | jq -er .Dir)
+          cd "$src/wci/workflow"
+          sed -n '1,391p;1060,1110p' workflow.go
+          grep -n -A45 'func .*continueAsNew' workflow.go || true
+          cat ../workercomponent/*.go | head -300
+          grep -n -A60 'func .*InvokeWorkersToRegisterTaskQueues(' *.go | head -100
