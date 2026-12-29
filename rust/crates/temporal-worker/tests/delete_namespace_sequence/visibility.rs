@@ -10,6 +10,8 @@ use temporal_workflow::{Duration, LocalActivityOptions};
 
 #[path = "visibility_pages.rs"]
 mod pages;
+#[path = "visibility_sql.rs"]
+mod sql;
 
 const NS: &str = "evals-reclaim-test";
 const ID: &str = "fixture-id";

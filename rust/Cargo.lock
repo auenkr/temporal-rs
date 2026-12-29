@@ -4645,6 +4645,8 @@ dependencies = [
  "temporal-namespace",
  "temporal-namespace-store",
  "temporal-persistence",
+ "temporal-persistence-visibility",
+ "temporal-persistence-visibility-manager",
  "temporal-proto",
  "temporal-rpc",
  "temporal-schedule",

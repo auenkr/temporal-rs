@@ -44,6 +44,8 @@ tracing.workspace = true
 tonic.workspace = true
 
 [dev-dependencies]
+temporal-persistence-visibility = { path = "../temporal-persistence-visibility" }
+temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
 temporal-client = { path = "../temporal-client" }
 flate2 = "1"
 temporal-config = { path = "../temporal-config" }

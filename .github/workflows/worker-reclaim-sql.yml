@@ -1,0 +1,88 @@
+name: Worker reclaim PostgreSQL visibility
+on:
+  push:
+    branches: [wip/dec29-reclaim-sql]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lookup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      PGHOST: 127.0.0.1
+      PGDATABASE: reclaim_visibility_eval
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Format fixture sources on runner
+        working-directory: rust
+        run: |
+          mkdir -p ../bin "$RESULTS"
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/tests/delete_namespace_sequence/visibility{,_sql}.rs
+          gofmt -w ../evals/scripts/worker-reclaim-sql.go.inc
+          git diff -- crates ../evals > "$RESULTS/format.patch"
+      - name: Seed disposable visibility and lock down both readers
+        env:
+          PGUSER: temporal
+          PGPASSWORD: temporal
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          createdb --maintenance-db=postgres "$PGDATABASE"
+          psql -X -v ON_ERROR_STOP=1 -f go/schema/postgresql/v12/visibility/schema.sql
+          psql -X -v ON_ERROR_STOP=1 -f evals/scripts/worker-reclaim-sql.sql
+          psql -X -v ON_ERROR_STOP=1 -c "CREATE ROLE reclaim_reader LOGIN PASSWORD 'reader' NOSUPERUSER NOCREATEDB NOCREATEROLE"
+          psql -X -v ON_ERROR_STOP=1 -c 'GRANT SELECT ON executions_visibility TO reclaim_reader'
+          psql -X -v ON_ERROR_STOP=1 -d postgres -c "ALTER DATABASE $PGDATABASE SET default_transaction_read_only=on"
+      - name: Scan each namespace and exchange continuation tokens
+        env:
+          PGUSER: reclaim_reader
+          PGPASSWORD: reader
+        run: |
+          read_sql() { psql -XAtq -v ON_ERROR_STOP=1 -c "$1"; }
+          test "$(read_sql 'SHOW transaction_read_only')" = on
+          test "$(read_sql "SELECT has_table_privilege('executions_visibility','INSERT,UPDATE,DELETE,TRUNCATE')")" = f
+          test "$(read_sql 'SELECT count(*) FROM executions_visibility')" = 7
+          snapshot() { read_sql 'SELECT row_to_json(v) FROM executions_visibility v ORDER BY namespace_id,run_id' > "$RESULTS/$1"; }
+          snapshot before
+          cd go
+          cp ../evals/scripts/worker-reclaim-sql.go.inc service/worker/deletenamespace/deleteexecutions/eval_reclaim_sql_test.go
+          go test -c -o ../bin/reads.test -tags disable_grpc_modules,test_dep -vet=off ./service/worker/deletenamespace/deleteexecutions
+          ../bin/reads.test -test.v -test.run '^TestReclaimSQL$'
+          snapshot after-go
+          cmp "$RESULTS/before" "$RESULTS/after-go"
+          cd ../rust
+          cargo test --locked -p temporal-worker --test delete_namespace_sequence visibility::sql::postgres -- --ignored --exact --nocapture
+          test -s "$RESULTS/rust.json"
+          snapshot after-rust
+          cmp "$RESULTS/before" "$RESULTS/after-rust"
+          REPLAY_RUST=1 ../bin/reads.test -test.v -test.run '^TestReclaimSQL$'
+          snapshot after-exchange
+          cmp "$RESULTS/before" "$RESULTS/after-exchange"
+          python3 ../evals/scripts/worker-reclaim-sql.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: reclaim-sql
+          path: results/
