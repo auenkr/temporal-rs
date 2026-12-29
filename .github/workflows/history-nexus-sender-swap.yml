@@ -1,7 +1,5 @@
 name: Native Nexus sender History replacement during persisted backoff
 on:
-  push:
-    branches: [wip/dec30-acb703-sender-swap]
   workflow_dispatch:
 permissions:
   contents: read
