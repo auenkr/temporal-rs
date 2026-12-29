@@ -424,7 +424,10 @@ impl Sender {
                                 })
                         });
                 if track {
-                    let info = snapshot.execution_info.as_ref().expect("checked transition");
+                    let info = snapshot
+                        .execution_info
+                        .as_ref()
+                        .expect("checked transition");
                     self.progress
                         .sent
                         .put(progress_key, info.transition_history.clone());

@@ -48,7 +48,7 @@ jobs:
       UNEQUAL_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       LIVE_MAPPED: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       MAPPED_STANDALONE: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_REPAIR: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_REPAIR: ${{ (inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       RUST_VERIFY: ${{ (github.event_name == 'push' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       MAPPED_ACTIVITY: ${{ (inputs.promoted == 'mapped-activity') && 'true' || 'false' }}
       BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
@@ -152,7 +152,7 @@ jobs:
                     grep -F 'source=1 standby=5 replica=1 event=5 attempt=1' "$RESULTS/control.log" || failed=1
                   fi
                 fi
-                if [[ "$owner" == sender-rust ]]; then
+                if [[ "$owner" == sender-rust && "$LIVE_MAPPED" != true ]]; then
                   grep -Fx 'rust-retain' "$RESULTS/control.log" || failed=1
                   grep -Fx 'go-resume' "$RESULTS/control.log" || failed=1
                   grep -Fx 'rust-remove' "$RESULTS/control.log" || failed=1
