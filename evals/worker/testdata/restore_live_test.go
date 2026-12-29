@@ -59,7 +59,7 @@ func TestRestoreLive(t *testing.T) {
 	default:
 		t.Fatal("unsupported restore path")
 	}
-	t.Logf("restore takeover %s -> %s", first, second)
+	t.Logf("restore path=%s first=%s second=%s", os.Getenv("RESTORE_PATH"), first, second)
 	start := func(owner string) int {
 		impl["worker"] = owner
 		must(c.StartService(ctx, "worker"))

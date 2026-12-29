@@ -32,7 +32,10 @@ pub async fn build_scoped(shared: &Shared, target: &str) -> Result<Box<dyn Servi
     }
     let current = shared.cluster.current_cluster_name();
     let registry = &shared.namespaces;
-    let owner = registry.by_name(&control).await.map_err(|e| e.to_string())?;
+    let owner = registry
+        .by_name(&control)
+        .await
+        .map_err(|e| e.to_string())?;
     let ns = registry.by_name(target).await.map_err(|e| e.to_string())?;
     if owner.id() == ns.id() {
         return Err("restore control and target share a namespace ID".into());
