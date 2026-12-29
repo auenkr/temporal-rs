@@ -142,7 +142,9 @@ jobs:
             test "$(grep -c '^ReapplyEvents peer=.* phase=0 events=1 code=Unimplemented .*non-pending updates' "$RESULTS/reapply.trace")" = 1
           fi
           if [[ "$REAPPLY_UPDATE_DELIVERY" == true ]]; then
-            expected=$((expected+4))
+            expected=$((expected+6))
+            test "$(grep -c '^warm control verified direct=false .* events=9 attempt=1$' "$RESULTS/reapply.trace")" = 2
+            test "$(grep -c '^warm control verified direct=true .* events=10 attempt=2$' "$RESULTS/reapply.trace")" = 2
             test "$(grep -c '^warm admission task retry ' "$RESULTS/reapply.trace")" = 2
             test "$(grep -c '^reapplied HTTP ' "$RESULTS/reapply.trace")" = 16
             test "$(grep -c '^delivered update SQL ' "$RESULTS/reapply.trace")" = 8
