@@ -40,7 +40,7 @@ def validate(data, arm, replaced=None, *, count=3, long_history=False, growing=F
         require(services == data["after.json"], "service replacement")
     else:
         rust_history = growing and long_history and replaced == "frontend" and arm == "grgg"
-        rust_frontend = growing and long_history and replaced == "history" and arm == "rggg"
+        rust_frontend = growing and long_history and replaced == "history" and arm in ("rggg", "rrgg")
         require(replaced in ROLES and (arm == "gggg" or rust_history or rust_frontend), "invalid live arm")
         after = data["after.json"]
         require(after[replaced]["pid"] != services[replaced]["pid"], "missing rollback")

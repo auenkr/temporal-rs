@@ -114,6 +114,8 @@ closed_transfer = os.getenv("CANARY_CURSOR") == "true"
 swap_history = os.getenv("CANARY_SWAP_HISTORY") == "true"
 crash_cursor = os.getenv("CANARY_CURSOR_CRASH") == "true"
 append_fault = os.getenv("CANARY_APPEND_FAULT") == "true"
+reverse = os.getenv("CANARY_REVERSE_APPEND") == "true"
+require(not reverse or append_fault, "reverse requires append faults")
 require(not append_fault or crash_cursor, "missing crash mode")
 require(not crash_cursor or swap_history, "cursor death requires History swap")
 require(not swap_history or (growing and not rust_history), "invalid History transfer")
@@ -128,6 +130,8 @@ for arm in arms:
     directory = root / arm
     data = sdk["read"](directory)
     initial = "rggg" if crash_cursor else "grgg" if rust_history else "gggg"
+    if reverse:
+        initial = "rrgg"
     args = (initial, role) if cursor else (arm, None)
     runs = sdk["validate"](data, *args, long_history=True, growing=growing)
     sdk["controls"](data, *args, long_history=True, growing=growing)
@@ -167,7 +171,8 @@ for arm in arms:
         verify(pages, size, ns, run, link, expected)
         if cursor:
             require(len(pages) > 5, "no rollback page")
-            for cut, target in ((2, "rust"), (5, "go")):
+            transfers = ((2, "go"), (5, "rust")) if reverse else ((2, "rust"), (5, "go"))
+            for cut, target in transfers:
                 transfer += 1
                 name = f"canary-{transfer:02}"
                 live = directory / "live"

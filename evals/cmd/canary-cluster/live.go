@@ -18,6 +18,9 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		return err
 	}
 	targets := []string{cluster.Rust, cluster.Go}
+	if os.Getenv("CANARY_REVERSE_APPEND") == "true" {
+		targets = []string{cluster.Go, cluster.Rust}
+	}
 	if os.Getenv("CANARY_CURSOR") == "true" {
 		targets = append(targets, cluster.Rust, cluster.Go)
 	} else if os.Getenv("CANARY_OPEN_CURSOR") != "true" {
