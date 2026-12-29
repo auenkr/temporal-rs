@@ -1,7 +1,5 @@
 name: SDK local activity restart and replay
 on:
-  push:
-    branches: [wip/dec29-sdk-local-loss]
   workflow_dispatch:
     inputs:
       loss:
@@ -24,7 +22,7 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_LOCAL_ACTIVITY: 'true'
-      CANARY_LOCAL_LOSS: ${{ (inputs.loss || github.event_name == 'push') && 'true' || 'false' }}
+      CANARY_LOCAL_LOSS: ${{ inputs.loss && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
