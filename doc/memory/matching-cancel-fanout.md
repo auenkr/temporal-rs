@@ -38,6 +38,32 @@ the fault is disarmed. Poll responses must be empty successes, and the
 matching poller histories must clear. The other worker must still have
 two pending calls before its own shutdown.
 
-Scope is direct Matching RPCs with a nonretryable peer rejection. This
-does not cover connection loss, a reply lost after applying the request,
-dynamic rescaling, or the public SDK's decision to retry shutdown.
+## Successful peer cancellation with a lost reply
+
+The [separate manual workflow](../../.github/workflows/matching-cancel-reply.yml)
+uses the same topology and worker controls. The Go peer invokes the real
+partition handler, saves the request and successful response, then replaces
+only its first response with Unavailable. Every later call returns its
+actual result. Each recorded request must match the expected grouped
+protobuf. The first must cancel one poll and every later one must cancel
+zero. Both target polls must finish successfully with empty responses
+and their identities must disappear before the explicit retry.
+
+[Actions 52522193553](https://github.com/auenkr/temporal-rs/actions/runs/52522193553/job/162494162599)
+passed at `6e39db5bf0c2538b90f5e2be68671a886dcd68d2` on 2026-12-29.
+Go and Rust roots each made one automatic retry for workflow and activity
+queues. In each of the four cases the peer applied counts 1, 0 during the
+initial root call, then 0 on explicit retry and 0 on replay. The caller
+observed OK with counts **1, 0, 0** even though the initial call ended
+both polls. The other worker retained both polls and canceled two on
+its own shutdown. No runtime difference was observed.
+
+[Artifact 18145912156](https://github.com/auenkr/temporal-rs/actions/runs/52522193553/artifacts/18145912156)
+retains the numbered request and response protobufs and logs for seven
+days. Zero-count responses serialize as empty protobufs. The temporary
+push trigger was removed. The test records automatic retry multiplicity
+and checks explicit retry and replay independently.
+
+This models loss of the successful response at the RPC boundary. Physical
+connection loss, dynamic rescaling, forwarded polls and SDK shutdown retry
+policy remain outside these direct Matching checks.

@@ -1,9 +1,6 @@
 name: Matching worker poll cancellation after lost peer reply
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-matching-cancel-reply]
-    paths: [.github/workflows/matching-cancel-reply.yml]
 permissions:
   contents: read
 jobs:
