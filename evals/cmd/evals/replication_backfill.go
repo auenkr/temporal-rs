@@ -289,6 +289,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				return
 			}
 			if r.cleanup != nil && stream != 0 && (!unequalCleanup() || strings.Join(md.Get("temporal-client-shard-id"), "") == "5") && r.cleanup.hold(req.GetSyncReplicationState().GetInclusiveLowWatermark()) {
+				if mappedStandalone() && r.cleanup.disconnected.CompareAndSwap(0, stream) {
+					fmt.Printf("mapped standalone disconnect stream=%d task=%d\n", stream, r.cleanup.target.Load())
+					return
+				}
 				continue
 			}
 			if r.buffered != nil && stream != 0 {
@@ -708,7 +712,12 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		} else if batch != nil && r.cleanup != nil {
 			if liveMapped() {
 				for _, task := range batch.ReplicationTasks {
-					r.cleanup.route(task, strings.Join(md.Get("temporal-server-shard-id"), ""), strings.Join(md.Get("temporal-client-shard-id"), ""))
+					source, target := strings.Join(md.Get("temporal-server-shard-id"), ""), strings.Join(md.Get("temporal-client-shard-id"), "")
+					if mappedStandalone() {
+						r.cleanup.standaloneRoute(task, source, target, stream)
+					} else {
+						r.cleanup.route(task, source, target)
+					}
 				}
 			}
 			if stream != 0 {

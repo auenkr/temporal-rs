@@ -129,6 +129,14 @@ impl Receiver {
                     let (namespace, workflow) = match &task.attributes {
                         Some(HistoryTaskAttributes(h)) => (&h.namespace_id, &h.workflow_id),
                         Some(SyncActivityTaskAttributes(a)) => (&a.namespace_id, &a.workflow_id),
+                        // The apply and verify paths below require the eventless
+                        // standalone activity archetype before touching state.
+                        Some(SyncVersionedTransitionTaskAttributes(s)) => {
+                            (&s.namespace_id, &s.workflow_id)
+                        }
+                        Some(VerifyVersionedTransitionTaskAttributes(v)) => {
+                            (&v.namespace_id, &v.workflow_id)
+                        }
                         _ => return Err(Error::NotPorted("unsupported mapped task")),
                     };
                     if workflow_shard(namespace, workflow, source_count) != server.shard_id {

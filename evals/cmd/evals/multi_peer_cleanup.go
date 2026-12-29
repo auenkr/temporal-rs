@@ -27,6 +27,7 @@ type cleanupGate struct {
 	released                     atomic.Bool
 	wrong                        atomic.Bool
 	fanin                        atomic.Int64
+	disconnected, replayed       atomic.Int32
 }
 
 func liveMapped() bool {
@@ -78,7 +79,7 @@ func faninReady(ctx context.Context, db *workerCluster, id int64) error {
 }
 
 func (g *cleanupGate) observe(task *rep.ReplicationTask) {
-	if mappedActivity() {
+	if mappedActivity() || mappedStandalone() {
 		return // Only heartbeat-bearing SyncActivity tasks arm this gate.
 	}
 	id := task.GetHistoryTaskAttributes().GetWorkflowId()
@@ -199,7 +200,13 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 			req.WorkflowId = "cleanup-" + label + "-" + uuid.NewString()
 		}
 		req.WorkflowExecutionTimeout = durationpb.New(10 * time.Minute)
-		if mappedActivity() {
+		if mappedStandalone() {
+			run, err := startMappedStandalone(ctx, req, a, b, c)
+			if err != nil {
+				return err
+			}
+			runs = append(runs, run)
+		} else if mappedActivity() {
 			probe, err := startFailoverActivity(ctx, a, ns, req)
 			if err != nil {
 				return err
@@ -232,6 +239,12 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 			events = 5
 		}
 		for _, run := range runs {
+			if mappedStandalone() {
+				if err := checkMappedStandalone(local, ns, d.NamespaceInfo.Id, run, a, b, c); err != nil {
+					return err
+				}
+				continue
+			}
 			h, err := fullLocalHistory(local, a.workflow, ns, run)
 			if err != nil || len(h.GetEvents()) != events {
 				return fmt.Errorf("source history %s: %v", run.RunId, err)
@@ -276,6 +289,9 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 		}
 		if mappedActivity() && (task.TaskType != enums.TASK_TYPE_REPLICATION_SYNC_ACTIVITY || task.ScheduledEventId != 5) {
 			return fmt.Errorf("target %d is not the scheduled activity sync", id)
+		}
+		if mappedStandalone() && (task.TaskType != enums.TASK_TYPE_REPLICATION_SYNC_VERSIONED_TRANSITION || task.ArchetypeId != standaloneType() || task.GetVersionedTransition().GetTransitionCount() != 2) {
+			return fmt.Errorf("target %d is not the standalone heartbeat transition", id)
 		}
 		expected = s.task
 		return nil
@@ -326,6 +342,9 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 				return fmt.Errorf("premature progress slow=%d target=%d", s.slow, id)
 			}
 			if !s.prefix && time.Since(start) >= 72*time.Second {
+				if mappedStandalone() && (g.disconnected.Load() <= 0 || g.replayed.Load() <= g.disconnected.Load()) {
+					return fmt.Errorf("no mapped standalone replay after disconnect")
+				}
 				if liveMapped() {
 					if err := faninReady(ctx, db, g.fanin.Load()); err != nil {
 						return err
