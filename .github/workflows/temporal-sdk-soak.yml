@@ -1,7 +1,5 @@
 name: Temporal bounded SDK soak
 on:
-  push:
-    branches: [wip/dec29-sdk-soak-sql]
   workflow_dispatch:
 permissions:
   contents: read
