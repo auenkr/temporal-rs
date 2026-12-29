@@ -97,13 +97,18 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 	}
 	const identity, reason = "batch-canceler", "scoped cancellation"
 	job := prefix + "cancel-job"
-	query := ""
+	query, filter := "", ""
 	if prefix != "" {
 		query = fmt.Sprintf("WorkflowId STARTS_WITH '%starget-' AND WorkflowType = 'BatchTarget'", prefix)
 		if err := preflightBatch(ctx, c, ns, dir, query, runs, count); err != nil {
 			return err
 		}
-		targets = nil
+		filter = query
+		if os.Getenv("CANARY_BATCH_EXPLICIT_SWAP") == "true" {
+			query = ""
+		} else {
+			targets = nil
+		}
 	}
 	svc := c.WorkflowService()
 	request := &api.StartBatchOperationRequest{
@@ -120,7 +125,7 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 		return err
 	}
 	if chain {
-		if err := observeCanceled(ctx, c, ns, dir, query, count, runs); err != nil {
+		if err := observeCanceled(ctx, c, ns, dir, filter, count, runs); err != nil {
 			return err
 		}
 	}
@@ -140,8 +145,8 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 		}
 	}
 	for i, target := range targets {
-		if !proto.Equal(target, desc.Executions[i]) {
-			return fmt.Errorf("wrong batch target %d: %v", i, desc.Executions[i])
+		if i >= len(desc.Executions) || !proto.Equal(target, desc.Executions[i]) {
+			return fmt.Errorf("wrong batch target %d", i)
 		}
 	}
 	save := func(name string, message proto.Message) error {

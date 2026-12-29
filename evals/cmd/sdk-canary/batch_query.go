@@ -98,6 +98,7 @@ func preflightBatch(ctx context.Context, c client.Client, ns, dir, query string,
 func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string, count int, runs []client.WorkflowRun) error {
 	filter := "(" + query + ") AND ExecutionStatus = 'Canceled'"
 	var samples [][2]int64
+	explicit := os.Getenv("CANARY_BATCH_EXPLICIT_SWAP") == "true"
 	pending := os.Getenv("CANARY_BATCH_SWAP") == "true"
 	err := poll(ctx, func() error {
 		resp, err := c.CountWorkflow(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns, Query: filter})
@@ -112,6 +113,11 @@ func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string
 			}
 			if resp.Count < 1 || resp.Count >= int64(count) {
 				return fmt.Errorf("no partial cancellations at heartbeat")
+			}
+			if explicit {
+				if _, err := os.Stat(filepath.Join(dir, "held-4")); err != nil || resp.Count != 3 {
+					return fmt.Errorf("waiting for three visible and fourth held")
+				}
 			}
 			point.Visible = resp.Count
 			if err := write(dir, "partial.json", point); err != nil {
@@ -141,10 +147,14 @@ func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string
 				return fmt.Errorf("batch no longer partial")
 			}
 			if os.Getenv("CANARY_BATCH_ALIGNED") == "true" {
-				if point.SuccessCount != 2 || point.Visible != 2 || stopped.SuccessCount != 2 || stopped.Visible != 2 {
-					return fmt.Errorf("expected matched 2/2 checkpoint")
+				saved, observed := 2, 2
+				if explicit {
+					saved, observed = 0, 3
 				}
-				if err := stoppedLedger(ctx, c, dir, runs); err != nil {
+				if point.SuccessCount != saved || point.Visible != int64(observed) || stopped.SuccessCount != saved || stopped.Visible != int64(observed) {
+					return fmt.Errorf("expected %d/%d checkpoint", saved, observed)
+				}
+				if err := stoppedLedger(ctx, c, dir, runs, observed); err != nil {
 					return err
 				}
 			}
@@ -194,25 +204,29 @@ func readCheckpoint(ctx context.Context, c client.Client, ns string, count int) 
 		return p, err
 	}
 	p.Attempt, p.Owner, p.Run = a.Attempt, a.LastWorkerIdentity, desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
-	if p.Attempt != 1 || p.Owner == "" || p.Run == "" || p.CurrentPage < 1 || len(p.PageToken) == 0 ||
+	validPage := p.CurrentPage >= 1 && len(p.PageToken) > 0
+	if os.Getenv("CANARY_BATCH_EXPLICIT_SWAP") == "true" {
+		validPage = p.CurrentPage == 0 && len(p.PageToken) == 0
+	}
+	if p.Attempt != 1 || p.Owner == "" || p.Run == "" || !validPage ||
 		p.SuccessCount != 2*p.CurrentPage || p.SuccessCount >= count || p.ErrorCount != 0 || p.TotalEstimate != count {
 		return p, fmt.Errorf("invalid partial progress %+v", p)
 	}
 	return p, nil
 }
 
-func stoppedLedger(ctx context.Context, c client.Client, dir string, runs []client.WorkflowRun) error {
+func stoppedLedger(ctx context.Context, c client.Client, dir string, runs []client.WorkflowRun, observed int) error {
 	if err := poll(ctx, func() error {
 		held, err := filepath.Glob(filepath.Join(dir, "held-*"))
 		if err != nil || len(held) == 0 {
 			return fmt.Errorf("missing held requests")
 		}
 		for i := range held {
-			key, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("held-%d", i+3)))
+			key, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("held-%d", i+observed+1)))
 			if err != nil || len(key) == 0 {
-				return fmt.Errorf("missing held request %d", i+3)
+				return fmt.Errorf("missing held request %d", i+observed+1)
 			}
-			abort, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("aborted-%d", i+3)))
+			abort, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("aborted-%d", i+observed+1)))
 			if err != nil || string(abort) != string(key) {
 				return fmt.Errorf("old request %s did not abort", key)
 			}
@@ -226,6 +240,7 @@ func stoppedLedger(ctx context.Context, c client.Client, dir string, runs []clie
 		return err
 	}
 	var requested []string
+	distinct := map[string]bool{}
 	for i, r := range runs {
 		h, err := collect(ctx, c, out, r.GetID(), r.GetRunID())
 		if err != nil {
@@ -236,11 +251,12 @@ func stoppedLedger(ctx context.Context, c client.Client, dir string, runs []clie
 				if i >= 11 {
 					return fmt.Errorf("control requested during outage")
 				}
+				distinct[r.GetRunID()] = true
 				requested = append(requested, r.GetID()+"/"+r.GetRunID())
 			}
 		}
 	}
-	if len(requested) != 2 || requested[0] == requested[1] {
+	if len(requested) != observed || len(distinct) != observed {
 		return fmt.Errorf("unexpected stopped ledger %v", requested)
 	}
 	fmt.Printf("outage checked=%d requested=%v\n", len(runs), requested)

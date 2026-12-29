@@ -45,6 +45,10 @@ func run() error {
 		return fmt.Errorf("restart control requires batch handoff")
 	}
 	aligned := os.Getenv("CANARY_BATCH_ALIGNED") == "true"
+	explicit := os.Getenv("CANARY_BATCH_EXPLICIT_SWAP") == "true"
+	if explicit && !aligned {
+		return fmt.Errorf("explicit handoff requires a request barrier")
+	}
 	if aligned && (!swap || os.Getenv("CANARY_BATCH_RESTART") == "true") {
 		return fmt.Errorf("aligned control requires cross-language handoff")
 	}
@@ -203,6 +207,9 @@ func run() error {
 	}
 	if aligned {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_ALIGNED=true")
+		if explicit {
+			cmd.Env = append(cmd.Env, "CANARY_BATCH_EXPLICIT_SWAP=true")
+		}
 	}
 	if swap {
 		return swapBatch(ctx, c, impl, dir, cmd, check)

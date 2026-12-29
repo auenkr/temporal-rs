@@ -53,6 +53,10 @@ if os.getenv('CANARY_BATCH_ALIGNED') == 'true':
         fmt.Printf("batch-forward %s %d %s %d\n", request.Namespace, seq, key, time.Now().UnixNano())
     }
 '''
+    if os.getenv('CANARY_BATCH_EXPLICIT_SWAP') == 'true':
+        gate = gate.replace('seq > 2', 'seq > 3').replace(
+            'batch-forward %s %d %s %d', 'batch-forward %s %d %s %d %s').replace(
+            'key, time.Now().UnixNano())', 'key, time.Now().UnixNano(), request.GetRequestId())')
     hook = '_, err = wh.historyClient.RequestCancelWorkflowExecution(ctx,'
     if text.count(hook) != 1:
         raise ValueError('unexpected cancellation handler')

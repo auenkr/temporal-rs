@@ -14,6 +14,8 @@ chain = os.getenv('CANARY_BATCH_CHAIN') == 'true'
 swap = os.getenv('CANARY_BATCH_SWAP') == 'true'
 restart = os.getenv('CANARY_BATCH_RESTART') == 'true'
 aligned = os.getenv('CANARY_BATCH_ALIGNED') == 'true'
+explicit = os.getenv('CANARY_BATCH_EXPLICIT_SWAP') == 'true'
+require(not explicit or aligned, 'explicit requires barrier')
 require(not aligned or (swap and not restart), 'aligned requires cross-language swap')
 require(not restart or swap, 'restart requires swap')
 require(not swap or chain, 'swap requires chain')
@@ -28,10 +30,11 @@ controls = ['control', 'targetX-1'] if query_mode else ['control']
 
 def aligned_ledger(data, ns, rows, expected):
     for p in (data['partial.json'], data['stopped.json']):
-        require((p['SuccessCount'], p['Visible']) == (2, 2), 'misaligned progress')
+        require((p['SuccessCount'], p['Visible']) == ((0, 3) if explicit else (2, 2)), 'misaligned progress')
     directory = root / arm
     requested = set(data['requested.json'])
-    require(len(requested) == len(data['requested.json']) == 2 and requested == set(rows[0][3].rstrip(',').split(','))
+    require(len(requested) == len(data['requested.json']) == (3 if explicit else 2)
+            and (explicit or requested == set(rows[0][3].rstrip(',').split(',')))
             and requested <= expected, 'outage page')
     ledger = sdk['read'](directory / 'outage')
     ids = data['runs.json']
@@ -45,6 +48,19 @@ def aligned_ledger(data, ns, rows, expected):
     aborted = {p.name[8:]: p.read_text() for p in directory.glob('aborted-*')}
     require(held and held == aborted and set(held.values()) <= expected - requested, 'aborted requests')
     forwarded = [line.split() for line in data['trace'] if line.startswith('batch-forward ')]
+    if explicit:
+        phases = [[], []]
+        for _, scope, seq, key, ts, request_id in forwarded:
+            require(scope == ns and seq not in held and key in expected, 'forward scope')
+            phase = int(int(ts) > data['stopped.json']['At'])
+            require(phase == int(int(seq) > 3), 'forward phase')
+            workflow, run = key.split('/')
+            want = uuid.uuid5(uuid.UUID(int=0), f'{ns}-cancel-job:cancel:{workflow}:{run}')
+            require(request_id == str(want), 'request ID')
+            phases[phase].append(key)
+        require(sorted(phases[0]) == sorted(requested) and sorted(phases[1]) == sorted(expected), 'explicit replay')
+        print(arm, 'saved=0 visible=3 cursor=empty forwarded=3+11 stable_ids=3 held_aborted=', len(held))
+        return
     require(len(forwarded) == count and {key for _, _, _, key, _ in forwarded} == expected, 'forward ledger')
     for _, scope, seq, key, ts in forwarded:
         require(scope == ns and seq not in held and (int(seq) <= 2) == (key in requested)
@@ -76,13 +92,24 @@ def handoff(data, arm, hostname):
     run = data['runs.json']['cancel-job']
     for p in (partial, stopped):
         require(p['Run'] == run and p['Owner'] == identity(old) and p['Attempt'] == 1
-                and p['TotalEstimate'] == count and p['ErrorCount'] == 0 and p['PageToken']
-                and 0 < p['SuccessCount'] == 2*p['CurrentPage'] < count, 'partial heartbeat')
+                and p['TotalEstimate'] == count and p['ErrorCount'] == 0, 'partial heartbeat')
+        if explicit:
+            require(p['CurrentPage'] == p['SuccessCount'] == 0 and not p['PageToken'], 'explicit checkpoint')
+        else:
+            require(p['PageToken'] and 0 < p['SuccessCount'] == 2*p['CurrentPage'] < count, 'query checkpoint')
     require(0 < stopped['Visible'] < count and partial['CurrentPage'] <= stopped['CurrentPage'], 'stopped progress')
     events = data[run + '.json']['events']
     activity, = [e['activityTaskStartedEventAttributes'] for e in events if 'activityTaskStartedEventAttributes' in e]
     query = data['preflight.json']['query']
     key = f"({query}) AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')".encode().hex()
+    if explicit:
+        require(not any(line.startswith(f'batch-page {ns} {key} ') for line in data['trace']), 'unexpected worker query')
+        require(activity['identity'] == identity(new) and activity['attempt'] == 2, 'retry owner')
+        expected = {f'{ns}-{t}/{data["runs.json"][t]}' for t in targets}
+        aligned_ledger(data, ns, [], expected)
+        data['second'] = identity(new)
+        print(arm, 'first=', identity(old), 'second=', identity(new), 'attempt=2 reported=', data['batch.json'].get('completeOperationCount', 0))
+        return
     groups = []
     for tag in ('batch-page', 'batch-cap', 'batch-at'):
         prefix = f'{tag} {ns} {key} '
@@ -201,13 +228,21 @@ def check(data, arm, hostname):
     if query_mode:
         proof = data['preflight.json']
         query = f"WorkflowId STARTS_WITH '{prefix}target-' AND WorkflowType = 'BatchTarget'"
-        require(job['query'] == proof['query'] == query and not job.get('executions')
-                and proof['namespace'] == ns and int(job['totalOperationCount']) == count, 'query')
+        require(proof['query'] == query and proof['namespace'] == ns and int(job['totalOperationCount']) == count, 'query')
+        if explicit:
+            require(not job.get('query') and [(x['businessId'], x['runId']) for x in job['executions']] ==
+                    [(prefix+t, ids[t]) for t in targets], 'explicit IDs')
+            samples = data['canceled-counts.json']
+            require(samples['filter'] == f"({query}) AND ExecutionStatus = 'Canceled'" and
+                    samples['samples'][-1][1] == count, 'final count')
+        else:
+            require(job['query'] == query and not job.get('executions'), 'query selector')
         for key, names in [('all', targets + controls), ('selected', targets)]:
             pages = proof[key]
             require([len(page) for page in pages] == [2] * (len(names) // 2) + [1], 'preflight pages')
             require({k: v for page in pages for k, v in page.items()} == {prefix+t: ids[t] for t in names}, 'targets')
-        data['before_fetch'] = verify_pages(arm, ns, query, ids, data)
+        if not explicit:
+            data['before_fetch'] = verify_pages(arm, ns, query, ids, data)
     else:
         require([(x['businessId'], x['runId']) for x in job['executions']] == [(t, ids[t]) for t in targets], 'targets')
     listed, = data['list.json']['operationInfo']
@@ -315,7 +350,17 @@ for arm in ('gggg', 'gggr'):
         else:
             raise ValueError('accepted ' + reason)
     print(arm, owner, f'batch=completed success={count} errors=0 requested={count} canceled={count} control=untouched controls=6')
-    if query_mode:
+    if explicit:
+        bad = copy.deepcopy(data)
+        bad['batch.json']['executions'][0]['runId'] = ids['control']
+        try:
+            check(bad, arm, hostname)
+        except ValueError as err:
+            require(str(err) == 'explicit IDs', 'wrong target rejection')
+        else:
+            raise ValueError('accepted wrong explicit run')
+        print(arm, 'wrong explicit run rejected exclusions=2')
+    elif query_mode:
         if arm == 'gggr' or capped:
             bad = copy.deepcopy(data)
             adjusted = f"({data['batch.json']['query']}) AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')"
