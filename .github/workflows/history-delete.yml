@@ -69,7 +69,7 @@ jobs:
       FRONTEND_IMPL: go
       EVALS_SCENARIO: ${{ inputs.scenario || 'history_delete' }}
       EAGER_RUST_RESTART_ONLY: ${{ inputs.eager_rust_restart_only && 'true' || 'false' }}
-      DYNAMIC_CONFIG: ${{ (inputs.scenario == 'history_completion_pages' || inputs.scenario == 'history_completion_replace') && 'config/history-completion-pages.yaml' || inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
+      DYNAMIC_CONFIG: ${{ (inputs.scenario == 'history_wft_routing' || inputs.scenario == 'history_activity_routing' || inputs.scenario == 'history_activity_ramp') && 'config/history-eager.yaml' || (inputs.scenario == 'history_completion_pages' || inputs.scenario == 'history_completion_replace') && 'config/history-completion-pages.yaml' || inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
       WORKER_IMPL: go
       MATCHING_IMPL: ${{ inputs.rust_matching_origin && 'rust' || 'go' }}
       MATCHING_RECEIVER: ${{ inputs.matching_receiver }}
@@ -89,7 +89,7 @@ jobs:
             go/go.sum
             evals/go.sum
       - name: Verify pinned History peers
-        if: startsWith(inputs.scenario, 'history_completion_') || inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch' || inputs.scenario == 'history_eager_timeouts' || inputs.scenario == 'history_eager_takeover' || inputs.scenario == 'history_eager_owner' || inputs.scenario == 'history_eager_heartbeat_cancel' || inputs.scenario == 'history_eager_heartbeat_retry'
+        if: inputs.scenario == 'history_wft_routing' || inputs.scenario == 'history_activity_routing' || inputs.scenario == 'history_activity_ramp' || startsWith(inputs.scenario, 'history_completion_') || inputs.scenario == 'history_heartbeat_capability' || inputs.scenario == 'history_heartbeat_dispatch' || inputs.scenario == 'history_eager_timeouts' || inputs.scenario == 'history_eager_takeover' || inputs.scenario == 'history_eager_owner' || inputs.scenario == 'history_eager_heartbeat_cancel' || inputs.scenario == 'history_eager_heartbeat_retry'
         run: test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
       - name: Configure physical drain observation
         if: inputs.matching_drain != ''
@@ -277,6 +277,28 @@ jobs:
               (.services | to_entries | all(.[]; (if .key == "history" then $side elif .key == "matching" then env.MATCHING_IMPL else "go" end) as $impl |
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
+          done
+      - name: Require every routing mode on each History owner
+        if: inputs.scenario == 'history_wft_routing' || inputs.scenario == 'history_activity_routing' || inputs.scenario == 'history_activity_ramp'
+        run: |
+          for side in go rust; do
+            trace=results/$side.trace
+            case "$EVALS_SCENARIO" in
+              history_wft_routing)
+                for mode in modern legacy precedence; do
+                  test "$(grep -Fxc "dispatch=$mode transition=routing:blue revision=17 started=3 replay=unchanged" "$trace")" = 1
+                done ;;
+              history_activity_routing)
+                for mode in modern legacy equal ahead current; do
+                  test "$(grep -c "^activity routing=$mode " "$trace")" = 1
+                done ;;
+              history_activity_ramp)
+                for mode in ramp-zero ramp-half-green ramp-half-blue ramp-full; do
+                  build=blue
+                  if [[ $mode == ramp-zero || $mode == ramp-half-green ]]; then build=green; fi
+                  test "$(grep -Ec "^ramp mode=$mode id=routing-$mode-[0-9]+ build=$build stamp=[0-9]+ old=obsolete start=9 completion=10 terminal=14$" "$trace")" = 1
+                done ;;
+            esac
           done
       - name: Verify standalone Nexus Describe across History replacement
         if: inputs.scenario == 'nexus_cancel_swap'
