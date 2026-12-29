@@ -9,7 +9,7 @@ route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
 1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
-contains twelve workflows with workflow_dispatch only. It includes the
+contains thirteen workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
 branches or validation triggers. No production service files changed.
 
@@ -34,6 +34,8 @@ branches or validation triggers. No production service files changed.
 | Temporal SDK open cursor across History replacements | none | Replace History gracefully behind Go Frontend after two settled appends |
 | Temporal SDK open cursor after History SIGKILL | none | Recover each History owner after abrupt loss behind Rust Frontend |
 | Temporal SDK in-flight append recovery | none | Retry identical signals interrupted before insert and after commit |
+| Temporal SDK in-flight append recovery | reverse | Interrupt Rust before insertion and Go after commit |
+| Temporal SDK history node before mutable state | none | Interrupt each History owner after the node commits and before mutable state records the signal |
 | Public workflow batch cancellation | none | Cancel three explicit workflow runs with Go or Rust system Worker and preserve the untargeted control |
 | Public workflow batch cancellation | visibility_query | Select three of five application workflows and trace the system Worker listing pages |
 | Public workflow batch cancellation | capped_query | Apply a namespace page cap of two and verify both system Workers follow the cursor |
@@ -463,7 +465,7 @@ not start a cluster or query a database.
 
 ## Six-page batch cancellation
 
-On 1adadcb3f take **2133f0506**, **db49000c8** and this note. These
+On 1adadcb3f take **2133f0506**, **db49000c8** and **e3618e35e**. These
 include 7ba448cfd and 4b2d49ad8 once. The [source run](worker-batch-public-chain.md)
 was 52483446917 at ed51fd6ac, artifact 18129296447. Explicit targets
 remain the default. chain_query implies both query and cap and takes
@@ -491,3 +493,51 @@ The replay rejected missing caps, mismatched ledger sizes and all
 20 invalid launcher configurations before startup. It started no
 services and queried no databases. SQL evidence belongs to the
 original jobs. Do not integrate the temporary replay workflow.
+
+## Reverse append and split transactions
+
+On e3618e35e take **d518476a3**, **29d62cd1a** and this note. These
+integrate 129d67e69 through 16e5bf3ba and c3be7e772 through 56c947633
+without the source branch triggers. The original direction remains the
+default. The reverse input starts Rust History behind Rust Frontend,
+then replaces History with Go and back to Rust. The separate split
+workflow starts Go History behind Rust Frontend. Both keep Matching
+and Worker on Go.
+
+| Mode | Run | Artifact | Revision | Additional flag |
+|---|---|---|---|---|
+| [Reverse](temporal-sdk-append-reverse.md) | 52484667839 | 18130046464 | 129d67e69 | CANARY_REVERSE_APPEND |
+| [Split](temporal-sdk-append-split.md) | 52501166256 | 18136473633 | c3be7e772 | CANARY_SPLIT_APPEND |
+
+Use the four original append flags plus exactly one additional flag
+for these sources. Both together are invalid. The reverse trace shows
+no request row or node at the first interruption and both at the
+second. The split trace shows a node without a signal ID at both
+interruptions. The exact retry requests each produced a single logical
+signal. This evidence concerns the two controlled writes in each run.
+
+The SQL checker maps columns by position. Held and stopped reads share
+the same six-column query, including Tx and Prev. The held query keeps
+its 65-row limit. Only the split History database takes the transaction
+selection path. For nodes 329 and 333 the superseded transaction must
+match the saved bytes and transaction ID at both observations. The next
+batch must link to the selected retry. Ordinary event comparison still
+checks the full selected history against the SDK.
+
+[Actions 52503085302, job 162429682606](https://github.com/auenkr/temporal-rs/actions/runs/52503085302/job/162429682606)
+passed at d2e30f0e3, which added only the temporary replay workflow
+to 29d62cd1a. It built the integrated binaries and checked formatting,
+13 manual-only workflows, the default forward direction and 23 retained
+sources. Forward, reverse and split each passed 18 closed runs and 70
+public or fixture controls. Their cursors resumed at 57 and 142. Wrong
+directions, incorrect split evidence and incompatible flags were rejected.
+The prior SDK, batch and launcher checks passed again.
+
+TestRetainedNodes checked the six-field projection, decoded the two
+saved interrupted nodes and compared transaction IDs and bytes before
+and after death. The retained SQL log linked 1049435 to retry 2097154
+and 2097165 to retry 3145730, with both successor references pointing
+to the retry. The six SQL mutation checks were verified from that log.
+No fresh SQL was executed and no services were started. Database
+reconciliation belongs to the source jobs. Separate experimental batch
+handoff failures are outside this passing suite.
