@@ -37,8 +37,15 @@ func run() error {
 		}
 	}
 	live := os.Getenv("CANARY_LIVE_ROLE")
+	cold := os.Getenv("CANARY_COLD_READ") == "true"
+	if cold && (live != "" || os.Getenv("CANARY_VERIFY_COLD") != "true" || os.Getenv("CANARY_SPLIT_APPEND") != "true" || (arm != "gggg" && arm != "rrrr")) {
+		return fmt.Errorf("unexpected cold reader %s", arm)
+	}
 	swapHistory := os.Getenv("CANARY_SWAP_HISTORY") == "true"
 	crashCursor := os.Getenv("CANARY_CURSOR_CRASH") == "true"
+	if os.Getenv("CANARY_SPLIT_APPEND") == "true" && (os.Getenv("CANARY_APPEND_FAULT") != "true" || os.Getenv("CANARY_REVERSE_APPEND") == "true") {
+		return fmt.Errorf("split requires forward append faults")
+	}
 	if os.Getenv("CANARY_APPEND_FAULT") == "true" && !crashCursor {
 		return fmt.Errorf("append fixture requires cursor crash")
 	}
@@ -47,7 +54,7 @@ func run() error {
 	}
 	if swapHistory && (os.Getenv("CANARY_OPEN_CURSOR") != "true" || os.Getenv("CANARY_RUST_HISTORY") == "true" ||
 		os.Getenv("CANARY_CRASH") == "true" || os.Getenv("CANARY_OPEN_SQL") == "true" ||
-		(live != "history" && (live != "" || arm != "gggg"))) {
+		(live != "history" && (live != "" || (arm != "gggg" && !cold)))) {
 		return fmt.Errorf("invalid History cursor transfer")
 	}
 	if os.Getenv("CANARY_OPEN_CURSOR") == "true" && (os.Getenv("CANARY_APP_LOSS") == "true" ||
@@ -61,6 +68,10 @@ func run() error {
 	}
 	batchQuery := os.Getenv("CANARY_BATCH_QUERY") == "true"
 	capped := os.Getenv("CANARY_BATCH_CAP") == "true"
+	chain := os.Getenv("CANARY_BATCH_CHAIN") == "true"
+	if chain && !capped {
+		return fmt.Errorf("successive continuations require scoped visibility cap")
+	}
 	if capped && !batchQuery {
 		return fmt.Errorf("visibility cap requires a scoped batch query")
 	}
@@ -90,8 +101,15 @@ func run() error {
 	}
 	if live != "" {
 		want := "gggg"
+		owner := cluster.Go
 		if crashCursor {
 			want = "rggg"
+		}
+		if os.Getenv("CANARY_REVERSE_APPEND") == "true" {
+			if want != "rggg" || os.Getenv("CANARY_APPEND_FAULT") != "true" {
+				return fmt.Errorf("reverse append requires History cursor faults")
+			}
+			want, owner = "rrgg", cluster.Rust
 		}
 		if os.Getenv("CANARY_RUST_HISTORY") == "true" {
 			if live != "frontend" || os.Getenv("CANARY_OPEN_CURSOR") != "true" {
@@ -99,13 +117,27 @@ func run() error {
 			}
 			want = "grgg"
 		}
-		if arm != want || impl[live] != cluster.Go {
+		if arm != want || impl[live] != owner {
 			return fmt.Errorf("invalid live replacement %q on %s", live, arm)
 		}
 		arm = live
 	}
 	dir := filepath.Join(os.Getenv("RESULTS"), arm)
 	ns := "evals-canary-" + uuid.NewString()
+	if cold {
+		parent := filepath.Join(os.Getenv("RESULTS"), "history")
+		raw, err := os.ReadFile(filepath.Join(parent, "after.json"))
+		if err != nil {
+			return err
+		}
+		var peers map[string]struct{ Namespace string }
+		if err := json.Unmarshal(raw, &peers); err != nil {
+			return err
+		}
+		ns = peers["frontend"].Namespace
+		dir = filepath.Join(parent, "cold-"+arm)
+		arm = "history"
+	}
 	config, err := filepath.Abs("config/dynamicconfig.yaml")
 	if err != nil {
 		return err
@@ -116,6 +148,9 @@ func run() error {
 		}
 		config = filepath.Join(dir, "visibility-cap.yaml")
 		settings := fmt.Sprintf("frontend.visibilityMaxPageSize:\n  - value: 2\n    constraints:\n      namespace: %s\n", ns)
+		if chain {
+			settings += fmt.Sprintf("worker.batcherConcurrency:\n  - value: 1\n    constraints:\n      namespace: %s\n", ns)
+		}
 		if err := os.WriteFile(config, []byte(settings), 0600); err != nil {
 			return err
 		}
@@ -205,6 +240,9 @@ func run() error {
 		if batchQuery {
 			cmd.Env = append(cmd.Env, "CANARY_BATCH_QUERY=true")
 		}
+		if chain {
+			cmd.Env = append(cmd.Env, "CANARY_BATCH_CHAIN=true")
+		}
 	}
 	if os.Getenv("CANARY_APP_LOSS") == "true" {
 		cmd.Env = append(cmd.Env, "CANARY_APP_LOSS=true")
@@ -212,7 +250,9 @@ func run() error {
 			cmd.Env = append(cmd.Env, "CANARY_APP_DEFAULTS=true")
 		}
 	}
-	if os.Getenv("CANARY_OPEN_CURSOR") == "true" {
+	if cold {
+		cmd.Env = append(cmd.Env, "CANARY_COLD_READ=true")
+	} else if os.Getenv("CANARY_OPEN_CURSOR") == "true" {
 		target := "frontend"
 		if os.Getenv("CANARY_SWAP_HISTORY") == "true" {
 			target = "history"

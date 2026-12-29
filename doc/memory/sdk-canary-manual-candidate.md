@@ -1,5 +1,8 @@
 # Manual SDK canary integration
 
+See the [canary runbook](sdk-canary-runbook.md) for dispatch prerequisites,
+workflow selection, artifact names and failure interpretation.
+
 From combined base 2a233fca8 take **9c94e59d7** and **ea67ff407** once.
 On ea67ff407 add **df5308a8f** for long history, then **fce5fae0d**
 for application worker loss and **f7c0108a5** for the earlier evidence.
@@ -9,7 +12,7 @@ route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
 1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
-contains twelve workflows with workflow_dispatch only. It includes the
+contains thirteen workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
 branches or validation triggers. No production service files changed.
 
@@ -34,9 +37,12 @@ branches or validation triggers. No production service files changed.
 | Temporal SDK open cursor across History replacements | none | Replace History gracefully behind Go Frontend after two settled appends |
 | Temporal SDK open cursor after History SIGKILL | none | Recover each History owner after abrupt loss behind Rust Frontend |
 | Temporal SDK in-flight append recovery | none | Retry identical signals interrupted before insert and after commit |
+| Temporal SDK in-flight append recovery | reverse | Interrupt Rust before insertion and Go after commit |
+| Temporal SDK history node before mutable state | none | Interrupt each History owner after the node commits and before mutable state records the signal |
 | Public workflow batch cancellation | none | Cancel three explicit workflow runs with Go or Rust system Worker and preserve the untargeted control |
 | Public workflow batch cancellation | visibility_query | Select three of five application workflows and trace the system Worker listing pages |
 | Public workflow batch cancellation | capped_query | Apply a namespace page cap of two and verify both system Workers follow the cursor |
+| Public workflow batch cancellation | chain_query | Cancel eleven targets over six pages and check all five continuation tokens |
 
 Long history and baseline application loss each use static all-Go and all-Rust
 server arms. The [history change](temporal-sdk-long-history.md) from
@@ -423,7 +429,7 @@ evidence. Exclude the temporary replay branch from integration.
 
 ## History ownership and append recovery
 
-On 8ea94de00 take **fb9a1319e** and this note. The first integrates
+On 8ea94de00 take **fb9a1319e** and **1adadcb3f**. The first integrates
 the net change from f082af208 through c48902727. Skip the individual
 development triggers. The live launcher preserves both held SQL hooks
 and the existing activity and signal-wait checks. The new modes use
@@ -459,3 +465,82 @@ soak, application loss and batch controls, including the eleven batch
 launcher exclusions. Eight further invalid History configurations were
 rejected before startup. The job used retained artifacts only and did
 not start a cluster or query a database.
+
+## Six-page batch cancellation
+
+On 1adadcb3f take **2133f0506**, **db49000c8** and **e3618e35e**. These
+include 7ba448cfd and 4b2d49ad8 once. The [source run](worker-batch-public-chain.md)
+was 52483446917 at ed51fd6ac, artifact 18129296447. Explicit targets
+remain the default. chain_query implies both query and cap and takes
+precedence over the smaller cases. For replay use CANARY_BATCH_QUERY,
+CANARY_BATCH_CAP and CANARY_BATCH_CHAIN together. Retain the Frontend
+observations, namespace settings and canceled-count samples.
+
+Both Workers requested 1000 rows and received five two-row pages followed
+by one row. The observed lower bounds on visible cancellations before
+each fetch were 0, 0, 1, 3, 5 and 7. The first continuation has no
+observed prior completion. These samples do not establish exact commit
+times or a guarantee that previous pages finished before the next fetch.
+
+[Actions 52501034724, job 162422733308](https://github.com/auenkr/temporal-rs/actions/runs/52501034724/job/162422733308)
+passed on 923a627bb, which added only the temporary replay workflow
+to db49000c8. It built the tools and servers, checked twelve manual
+triggers and the three disabled batch options, verified the source
+identities and archive digests, and reproduced all four comparisons.
+The two six-page arms each passed six target and ownership controls
+plus nine chain rejections. The two retained SQL reports each showed
+14 executions, current pointers, histories and visibility rows, with
+11 canceled and three completed. Both non-targets were preserved.
+
+The replay rejected missing caps, mismatched ledger sizes and all
+20 invalid launcher configurations before startup. It started no
+services and queried no databases. SQL evidence belongs to the
+original jobs. Do not integrate the temporary replay workflow.
+
+## Reverse append and split transactions
+
+On e3618e35e take **d518476a3**, **29d62cd1a** and this note. These
+integrate 129d67e69 through 16e5bf3ba and c3be7e772 through 56c947633
+without the source branch triggers. The original direction remains the
+default. The reverse input starts Rust History behind Rust Frontend,
+then replaces History with Go and back to Rust. The separate split
+workflow starts Go History behind Rust Frontend. Both keep Matching
+and Worker on Go.
+
+| Mode | Run | Artifact | Revision | Additional flag |
+|---|---|---|---|---|
+| [Reverse](temporal-sdk-append-reverse.md) | 52484667839 | 18130046464 | 129d67e69 | CANARY_REVERSE_APPEND |
+| [Split](temporal-sdk-append-split.md) | 52501166256 | 18136473633 | c3be7e772 | CANARY_SPLIT_APPEND |
+
+Use the four original append flags plus exactly one additional flag
+for these sources. Both together are invalid. The reverse trace shows
+no request row or node at the first interruption and both at the
+second. The split trace shows a node without a signal ID at both
+interruptions. The exact retry requests each produced a single logical
+signal. This evidence concerns the two controlled writes in each run.
+
+The SQL checker maps columns by position. Held and stopped reads share
+the same six-column query, including Tx and Prev. The held query keeps
+its 65-row limit. Only the split History database takes the transaction
+selection path. For nodes 329 and 333 the superseded transaction must
+match the saved bytes and transaction ID at both observations. The next
+batch must link to the selected retry. Ordinary event comparison still
+checks the full selected history against the SDK.
+
+[Actions 52503085302, job 162429682606](https://github.com/auenkr/temporal-rs/actions/runs/52503085302/job/162429682606)
+passed at d2e30f0e3, which added only the temporary replay workflow
+to 29d62cd1a. It built the integrated binaries and checked formatting,
+13 manual-only workflows, the default forward direction and 23 retained
+sources. Forward, reverse and split each passed 18 closed runs and 70
+public or fixture controls. Their cursors resumed at 57 and 142. Wrong
+directions, incorrect split evidence and incompatible flags were rejected.
+The prior SDK, batch and launcher checks passed again.
+
+TestRetainedNodes checked the six-field projection, decoded the two
+saved interrupted nodes and compared transaction IDs and bytes before
+and after death. The retained SQL log linked 1049435 to retry 2097154
+and 2097165 to retry 3145730, with both successor references pointing
+to the retry. The six SQL mutation checks were verified from that log.
+No fresh SQL was executed and no services were started. Database
+reconciliation belongs to the source jobs. Separate experimental batch
+handoff failures are outside this passing suite.

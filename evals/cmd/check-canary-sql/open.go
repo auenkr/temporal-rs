@@ -133,8 +133,7 @@ AND run_id=uuid_send($3::text::uuid) LIMIT 2`, s.Namespace, workflow, id)
 				return err
 			}
 		}
-		s.Nodes[id], err = query[node](ctx, tx, `SELECT shard_id,encode(branch_id,'hex')::uuid::text,node_id,data
-FROM history_node WHERE tree_id=uuid_send($1::text::uuid) ORDER BY node_id LIMIT 65`, id)
+		s.Nodes[id], err = query[node](ctx, tx, historyNodesSQL+" LIMIT 65", id)
 		return err
 	})
 	if err != nil {

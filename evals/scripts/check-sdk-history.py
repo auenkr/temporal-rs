@@ -31,6 +31,46 @@ def verify(pages, size, ns, run, successor, expected):
     require(events == expected, "iterator mismatch")
 
 
+def verify_cold(directory, data, used, ns):
+    wid, run, _, successor, _, result = data["canary-01.result"]
+    expected = data[run + ".json"]["events"]
+    boundaries = {}
+    for arm, impl in (("gggg", "go"), ("rrrr", "rust")):
+        path = directory / ("cold-" + arm)
+        peers = sdk["load"](path / "before.json")
+        require(peers == sdk["load"](path / "after.json") and set(peers) == set(sdk["ROLES"]),
+                "unstable cold cluster")
+        for peer in peers.values():
+            pid = peer["pid"]
+            require(type(pid) is int and pid > 0 and pid not in used and
+                    peer == dict(pid=pid, impl=impl, namespace=ns, path=os.environ[impl.upper() + "_SERVER"]),
+                    "wrong cold process")
+            used.add(pid)
+        require(sdk["load"](path / "replay.json") == [wid, run, len(expected), successor, result],
+                "missing cold SDK replay")
+        require(sdk["load"](path / (run + ".json"))["events"] == expected, "cold iterator mismatch")
+        for size in (1, 3, 17):
+            pages = sdk["load"](path / "history-pages" / f"{size}.json")
+            verify(pages, size, ns, run, successor, expected)
+            lengths = [len(r.get("history", {}).get("events", [])) for _, r in pages]
+            if impl == "go":
+                boundaries[size] = lengths
+            else:
+                require(lengths == boundaries[size], "cold page boundaries differ from Go")
+            empty = [i + 1 for i, (_, r) in enumerate(pages) if not r.get("history", {}).get("events")]
+            print("cold", impl, "size", size, "pages", len(pages), "empty pages", empty)
+            for node in (329, 333):
+                bad = copy.deepcopy(pages)
+                event = next(e for _, r in bad for e in r.get("history", {}).get("events", [])
+                             if e["eventId"] == str(node))
+                event["eventTime"] = "1970-01-01T00:00:00Z"
+                try:
+                    verify(bad, size, ns, run, successor, expected)
+                except ValueError:
+                    continue
+                raise ValueError("accepted changed transaction event")
+
+
 def verify_transfer(previous, before, after, proof, identity, target, used, role):
     require(before == previous, "changed processes before handoff")
     require(proof == identity and proof[-1], "wrong cursor at handoff")
@@ -56,10 +96,15 @@ def verify_append(records, ns, run, step, settled):
             and original["identity"] == "append-fixture", "changed request")
     require(records["ended"][0] == rid and records["ended"][1], "missing failed call")
     phase, request, start, boundary, signals, nodes, waiter = records["inflight"]
+    committed = 0 if split else step - 1
     require(records["stopped"] == records["inflight"] and request == rid
-            and start == 329 + 4 * (step - 1) and signals == nodes == step - 1,
+            and start == 329 + 4 * (step - 1) and signals == committed
+            and nodes == (1 if split else committed),
             "wrong SQL signal evidence")
-    if step == 1:
+    if split:
+        require(phase == "state-write-blocked" and waiter > 0 and boundary == start,
+                "missing mutable state barrier")
+    elif step == 1:
         require(phase == "node-insert-blocked" and waiter > 0 and boundary == start,
                 "missing blocked insert")
     else:
@@ -67,10 +112,10 @@ def verify_append(records, ns, run, step, settled):
                 "missing committed signal")
     prior = records["prior"]
     require(start - 1 <= len(prior) <= start + 3 and prior == settled[:len(prior)]
-            and (step == 2 or len(prior) == start - 1), "wrong pre-retry prefix")
+            and (committed or len(prior) == start - 1), "wrong pre-retry prefix")
     require(records["accepted"] == [rid, start + 4, 1] and len(settled) == start + 3,
             "missing signal after retry")
-    for events, count in ((prior, step - 1), (settled, 1)):
+    for events, count in ((prior, committed), (settled, 1)):
         matches = [e["workflowExecutionSignaledEventAttributes"] for e in events
                    if e.get("workflowExecutionSignaledEventAttributes", {}).get("signalName") == signal]
         require(len(matches) == count and all(a["input"] == original["input"] for a in matches),
@@ -114,6 +159,13 @@ closed_transfer = os.getenv("CANARY_CURSOR") == "true"
 swap_history = os.getenv("CANARY_SWAP_HISTORY") == "true"
 crash_cursor = os.getenv("CANARY_CURSOR_CRASH") == "true"
 append_fault = os.getenv("CANARY_APPEND_FAULT") == "true"
+split = os.getenv("CANARY_SPLIT_APPEND") == "true"
+cold_read = os.getenv("CANARY_VERIFY_COLD") == "true"
+require(not cold_read or split, "cold reads require split")
+require(not split or append_fault, "split requires append faults")
+reverse = os.getenv("CANARY_REVERSE_APPEND") == "true"
+require(not (split and reverse), "split requires forward append faults")
+require(not reverse or append_fault, "reverse requires append faults")
 require(not append_fault or crash_cursor, "missing crash mode")
 require(not crash_cursor or swap_history, "cursor death requires History swap")
 require(not swap_history or (growing and not rust_history), "invalid History transfer")
@@ -128,6 +180,8 @@ for arm in arms:
     directory = root / arm
     data = sdk["read"](directory)
     initial = "rggg" if crash_cursor else "grgg" if rust_history else "gggg"
+    if reverse:
+        initial = "rrgg"
     args = (initial, role) if cursor else (arm, None)
     runs = sdk["validate"](data, *args, long_history=True, growing=growing)
     sdk["controls"](data, *args, long_history=True, growing=growing)
@@ -167,7 +221,8 @@ for arm in arms:
         verify(pages, size, ns, run, link, expected)
         if cursor:
             require(len(pages) > 5, "no rollback page")
-            for cut, target in ((2, "rust"), (5, "go")):
+            transfers = ((2, "go"), (5, "rust")) if reverse else ((2, "rust"), (5, "go"))
+            for cut, target in transfers:
                 transfer += 1
                 name = f"canary-{transfer:02}"
                 live = directory / "live"
@@ -269,6 +324,8 @@ for arm in arms:
     outcomes = sdk["outcomes"](data, runs)
     if cursor:
         require(previous == data["after.json"] and len(used) == (6 if growing else 8), "missing final owner")
+        if cold_read:
+            verify_cold(directory, data, used, ns)
         if growing:
             require(outcomes == baseline, "open transfer outcomes differ")
     elif arm == "gggg":
@@ -277,4 +334,4 @@ for arm in arms:
         require(outcomes == baseline, "application event order or results differ")
 require(len(ids) == 9 * len(arms), "wrong run count")
 controls = 70 if append_fault else 62 if crash_cursor else 54 if growing else 48 if cursor else 64
-print(len(ids), "closed runs and", controls, "public rejection controls passed")
+print(len(ids), "closed runs and", controls + (12 if cold_read else 0), "public rejection controls passed")
