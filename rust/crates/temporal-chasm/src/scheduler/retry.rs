@@ -355,11 +355,8 @@ mod tests {
             if sent {
                 assert_eq!(request, expected_request, "{row}");
             }
-            tree.update::<Scheduler, _>(
-                &mut backend,
-                &reference,
-                Intent::Progress,
-                |ctx, root| match &error {
+            tree.update::<Scheduler, _>(&mut backend, &reference, Intent::Progress, |ctx, root| {
+                match &error {
                     Some(error) => {
                         let at = attempt.retry_at(error);
                         record_failure(ctx, root, &start.request_id, attempt.number, at)
@@ -374,8 +371,8 @@ mod tests {
                         };
                         invoker::record_successes(ctx, root, &[result]).map(|_| ())
                     }
-                },
-            )
+                }
+            })
             .unwrap();
             nodes.extend(tree.close(&mut backend, None).unwrap().updated);
             backend.commit();

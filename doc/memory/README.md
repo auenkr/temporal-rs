@@ -20,6 +20,7 @@ Read this directory before starting work; update it before finishing. One topic 
 - [matching.md](matching.md): design of the matching service, rules against lost tasks, concurrency, status
 - [schedule.md](schedule.md): schedule specs and time zones, for the scheduler workflow, CHASM and the frontend
 - [schedule-catchup-window.md](schedule-catchup-window.md): how V1 and CHASM resolve persisted catch-up windows, which differ, and the comparisons with Go
+- [schedule-retry-handover.md](schedule-retry-handover.md): how CHASM schedule starts are retried and dropped, and what Go and Rust can hand each other mid-retry
 - [workflow-runtime.md](workflow-runtime.md): the runtime for system workflows that Go and Rust workers can take over from each other, and the scheduler workflow on it
 - [history.md](history.md): history service architecture, invariants, stages of the port, gaps
 - [History RPC inventory](history-rpc-inventory.md) covers paired evidence and gaps at 64a6a9a5f.

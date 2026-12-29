@@ -126,10 +126,8 @@ relies on the shared settings code and was not run live, nor was a change of
 the setting while the servers run.
 
 The deadline of BUFFER_ONE starts with attempt -1 and of manual starts was read,
-not compared. Rust refuses a start that Go has already retried (attempt 2 or
-more), so one in backoff is not dispatched after a handover to Rust. Rust
-retries through the transfer queue, without Go's attempt count, backoff fields
-and limit of 10.
+not compared. Retried starts are covered in
+[schedule-retry-handover.md](schedule-retry-handover.md).
 
 The live check calls the scheduler service directly. No V1 workflow with a
 stored fractional, zero or negative window was run or replayed. Also untested:
