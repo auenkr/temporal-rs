@@ -146,6 +146,8 @@ type node struct {
 	Branch string
 	First  int64
 	Data   []byte
+	Tx     int64
+	Prev   int64
 }
 type visible struct {
 	ID, Workflow, Kind, Queue string
@@ -216,8 +218,8 @@ func collect(ctx context.Context, l *ledger) (*snapshot, error) {
 			return err
 		}
 		for id := range l.Runs {
-			s.Nodes[id], err = query[node](ctx, tx, `SELECT shard_id,encode(branch_id,'hex')::uuid::text,node_id,data
- FROM history_node WHERE tree_id=uuid_send($1::text::uuid) ORDER BY node_id`, id)
+			s.Nodes[id], err = query[node](ctx, tx, `SELECT shard_id,encode(branch_id,'hex')::uuid::text,node_id,data,-txn_id,prev_txn_id
+ FROM history_node WHERE tree_id=uuid_send($1::text::uuid) ORDER BY node_id,txn_id`, id)
 			if err != nil {
 				return err
 			}
@@ -306,6 +308,11 @@ func runCheck() error {
 	s, err := collect(ctx, l)
 	if err != nil {
 		return err
+	}
+	if os.Getenv("CANARY_SPLIT_APPEND") == "true" && os.Getenv("DBNAME") == "canary_history" {
+		if err := verifySplit(os.Args[1], s); err != nil {
+			return err
+		}
 	}
 	if err := validate(l, s); err != nil {
 		return err
