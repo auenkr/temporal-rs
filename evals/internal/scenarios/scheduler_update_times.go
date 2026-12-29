@@ -50,6 +50,9 @@ func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServic
 	replacement := proto.Clone(live.State.SchedulerState.Schedule).(*schedulepb.Schedule)
 	replacement.State.Notes = "replacement"
 	replacement.Spec.Interval[0].Interval = durationpb.New(15 * time.Minute)
+	// Stored as it is. Describe raises it to the minimum of ten seconds, after a handoff as well.
+	window := replacement.Policies.CatchupWindow
+	replacement.Policies.CatchupWindow = durationpb.New(9500 * time.Millisecond)
 	u := &workflowservice.UpdateScheduleRequest{Namespace: reserve.Namespace, ScheduleId: id, RequestId: uuid.NewString(), Schedule: replacement, Memo: &commonpb.Memo{Fields: map[string]*commonpb.Payload{"test": {Data: []byte("saved")}}}}
 	update := func() error {
 		r, e := c.UpdateSchedule(ctx, &schedulerpb.UpdateScheduleRequest{NamespaceId: ns, FrontendRequest: u})
@@ -146,6 +149,10 @@ func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServic
 	if e != nil || string(d.GetFrontendResponse().GetMemo().GetFields()["test"].GetData()) != "saved" || d.GetFrontendResponse().GetSchedule().GetState().GetNotes() != "replacement" {
 		return fmt.Errorf("describe %v %v", d, e)
 	}
+	if w := d.GetFrontendResponse().GetSchedule().GetPolicies().GetCatchupWindow(); !proto.Equal(w, durationpb.New(10*time.Second)) {
+		return fmt.Errorf("described catch-up window %v", w)
+	}
+	fmt.Printf("persisted catch-up window 9.5s described as 10s run=%s\n", run)
 	if e := schedulerTargetCount(ctx, ns, id, 0); e != nil {
 		return e
 	}
@@ -159,6 +166,7 @@ func checkScheduleUpdateTimes(ctx context.Context, c schedulerpb.SchedulerServic
 	u.Memo = &commonpb.Memo{}
 	replacement.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
 	replacement.Policies.OverlapPolicy = enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL
+	replacement.Policies.CatchupWindow = window
 	replacement.Spec.Interval[0].Interval = durationpb.New(period)
 	if e := update(); e != nil {
 		return fmt.Errorf("activate: %w", e)
