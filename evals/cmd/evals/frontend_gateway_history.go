@@ -73,10 +73,10 @@ func (r *gatewayHistoryRun) checkSDK(ctx context.Context, sdk client.Client) err
 }
 
 func (r *gatewayHistoryRun) page(ctx context.Context, token []byte, closeOnly bool) (*wf.GetWorkflowExecutionHistoryResponse, error) {
-	return r.fetch(ctx, token, closeOnly, false)
+	return r.fetch(ctx, token, closeOnly, "")
 }
 
-func (r *gatewayHistoryRun) fetch(ctx context.Context, token []byte, closeOnly, wait bool) (*wf.GetWorkflowExecutionHistoryResponse, error) {
+func (r *gatewayHistoryRun) fetch(ctx context.Context, token []byte, closeOnly bool, wait string) (*wf.GetWorkflowExecutionHistoryResponse, error) {
 	filter := "HISTORY_EVENT_FILTER_TYPE_ALL_EVENT"
 	if closeOnly {
 		filter = "HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT"
@@ -87,8 +87,10 @@ func (r *gatewayHistoryRun) fetch(ctx context.Context, token []byte, closeOnly, 
 		"maximumPageSize":        {"2"},
 		"noPayloadShorthand":     {""},
 	}
-	if wait {
-		params.Set("waitNewEvent", "true")
+	if wait != "" {
+		params.Set("waitNewEvent", wait)
+	}
+	if wait == "true" {
 		params.Set("maximumPageSize", "100")
 	}
 	if len(token) > 0 {
@@ -100,7 +102,7 @@ func (r *gatewayHistoryRun) fetch(ctx context.Context, token []byte, closeOnly, 
 		return nil, err
 	}
 	httpClient := http.DefaultClient
-	if wait {
+	if wait == "true" || closeOnly {
 		// A fresh connection prevents transparent retries on a reused socket.
 		httpClient = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	}
