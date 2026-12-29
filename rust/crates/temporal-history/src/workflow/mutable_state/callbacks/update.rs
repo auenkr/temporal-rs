@@ -209,7 +209,9 @@ impl MutableState {
     }
 
     pub(crate) fn has_update_attachment(&self, id: &str, request: &str) -> Result<bool> {
-        if self.chasm_nodes.contains_key(&path(&["Updates", id], true)?)
+        if self
+            .chasm_nodes
+            .contains_key(&path(&["Updates", id], true)?)
             && self
                 .callback_update(id)?
                 .callback_attachment_event_references
