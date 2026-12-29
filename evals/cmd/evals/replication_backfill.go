@@ -32,6 +32,7 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	buffered          *bufferedReplay
 	namespaceTarget   string
 	validityLag       atomic.Pointer[validityGate]
 	forkActivity      *activityFork
@@ -275,7 +276,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		connection = r.outbound.next.Add(1)
 	}
 	var stream int32
-	if r.disconnect != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
+	if (r.disconnect != nil || r.buffered != nil) && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
 		stream = r.streams.Add(1)
 		fmt.Printf("commit stream opened %d\n", stream)
 	}
@@ -285,6 +286,13 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
 			if down.RecvMsg(req) != nil {
 				return
+			}
+			if r.buffered != nil && stream != 0 {
+				state := req.GetSyncReplicationState()
+				ack := max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				if r.buffered.withhold(stream, ack) {
+					continue
+				}
 			}
 			if r.cold != nil {
 				state := req.GetSyncReplicationState()
@@ -692,6 +700,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					continue
 				}
 				batch.ReplicationTasks, pending = pending, nil
+			}
+		} else if batch != nil && r.buffered != nil {
+			if stream != 0 {
+				for _, task := range batch.ReplicationTasks {
+					if err := r.buffered.observe(stream, task); err != nil {
+						return err
+					}
+				}
 			}
 		} else if batch != nil && os.Getenv("RESET_REPLAY") == "true" {
 			for _, task := range batch.ReplicationTasks {

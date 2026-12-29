@@ -583,6 +583,10 @@ impl MutableState {
         self.history.next_event_id()
     }
 
+    pub(crate) fn persisted_buffer(&self) -> &[Stored<HistoryEvent>] {
+        &self.buffered_events_in_db
+    }
+
     pub fn has_buffered_events(&self) -> bool {
         self.history.has_buffer_events()
     }

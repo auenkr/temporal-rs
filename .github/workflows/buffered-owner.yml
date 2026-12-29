@@ -1,0 +1,126 @@
+name: Buffered signals from former History owner
+on:
+  workflow_dispatch:
+    inputs:
+      promoted:
+        description: Promoted owner, duplicate delivery by sender, or sender restart with Rust promoted
+        type: choice
+        options: [rust, go, duplicate, duplicate-rust, sender-restart]
+        default: rust
+permissions:
+  contents: read
+jobs:
+  conflict:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+      candidate:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5433:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_PLUGIN: postgres12
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      ACTIVE_REAPPLY_RESTART: 'true'
+      GAP_ORDER: prefix
+      FORMER_PREFIX: buffered
+      EVALS_SCENARIO: buffered_owner
+      BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
+      BUFFERED_SENDER_RESTART: ${{ inputs.promoted == 'sender-restart' && 'true' || 'false' }}
+      DYNAMIC_CONFIG: config/global-restore.yaml
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build pinned servers and relay
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p bin results
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -d evals/cmd/evals/{global_restore,buffered_owner,buffered_duplicate,replication_backfill}.go | tee results/format.patch
+          go -C evals build -o ../bin/evals ./cmd/evals
+          go -C go build -o "$GO_SERVER" ./cmd/server
+          go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build Rust History
+        working-directory: rust
+        run: |
+          rustfmt --check --edition 2024 --config skip_children=true crates/temporal-history/src/{engine/replication.rs,engine/replication/buffered.rs}
+          cargo build --locked -p temporal-server --bin temporal-server
+      - name: Compare retained and reapplied signals after cold restart
+        env:
+          PROMOTED: ${{ inputs.promoted }}
+        run: |
+          set -eo pipefail
+          cd evals
+          printf '\nhistory.shardUpdateMinInterval:\n  - value: 2s\nhistory.shardFirstUpdateInterval:\n  - value: 1s\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          failed=0
+          owners=(receiver sender-rust)
+          if [[ "$PROMOTED" == go ]]; then owners=(go sender); fi
+          if [[ "$PROMOTED" == duplicate ]]; then owners=(go receiver); fi
+          if [[ "$PROMOTED" == duplicate-rust ]]; then owners=(sender sender-rust); fi
+          for owner in "${owners[@]}"; do
+            export RESTORE_RUST_PEERS="$owner" RESULTS="$GITHUB_WORKSPACE/results/$owner"
+            if [[ "$owner" == "${owners[1]}" ]]; then export SQL_PORT=5433; fi
+            mkdir -p "$RESULTS"
+            scripts/setup-postgres.sh global_active visibility_active
+            scripts/setup-postgres.sh global_standby visibility_standby
+            ../bin/evals global-restore | tee "$RESULTS/control.log" || failed=1
+            if [[ "$BUFFERED_SENDER_RESTART" == true ]]; then
+              sender_binary="$GO_SERVER"
+              if [[ "$owner" == sender-rust ]]; then sender_binary="$RUST_SERVER"; fi
+              grep -F "buffered restart cell=active binary=$sender_binary " "$RESULTS/control.log" || failed=1
+              grep -F 'buffered sender restart verified fixed receiver pid=' "$RESULTS/control.log" || failed=1
+            elif [[ "$owner" == receiver || "$owner" == sender-rust ]]; then
+              grep -F "buffered restart cell=standby binary=$RUST_SERVER " "$RESULTS/control.log" || failed=1
+            elif [[ "$BUFFERED_DUPLICATE" == true ]]; then
+              grep -F "buffered restart cell=standby binary=$GO_SERVER " "$RESULTS/control.log" || failed=1
+            else
+              grep -F "buffered restart cell=active " "$RESULTS/control.log" || failed=1
+            fi
+            grep 'buffered cold restart verified' "$RESULTS/control.log" || failed=1
+            if [[ "$BUFFERED_DUPLICATE" == true ]]; then
+              if [[ "$PROMOTED" == duplicate-rust ]]; then
+                grep -F "buffered pair sender=$RUST_SERVER " "$RESULTS/control.log" || failed=1
+              fi
+              grep 'buffered duplicate verified both history trees unchanged' "$RESULTS/control.log" || failed=1
+            fi
+          done
+          test "$failed" = 0
+          test ! -s "$GITHUB_WORKSPACE/results/format.patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: buffered-owner
+          path: results

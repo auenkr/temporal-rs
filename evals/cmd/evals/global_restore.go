@@ -284,7 +284,7 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && os.Getenv("SNAPSHOT_TOKEN_CASE") == "restart" {
 		isolateHistory = true
 	}
-	if offset != 0 && (os.Getenv("NATIVE_CRASH") != "" || os.Getenv("DISPLACED_SOURCE_RESTART") == "true" || os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill" || os.Getenv("FAILBACK_COLD_RENEWALS") == "true") {
+	if offset != 0 && (os.Getenv("BUFFERED_DUPLICATE") == "true" || os.Getenv("NATIVE_CRASH") != "" || os.Getenv("DISPLACED_SOURCE_RESTART") == "true" || os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill" || os.Getenv("FAILBACK_COLD_RENEWALS") == "true") {
 		isolateHistory = true
 	}
 	goServices := []string{"worker"}
@@ -403,11 +403,18 @@ func globalRestore() (err error) {
 		return standaloneScheduleToStart(ctx, active)
 	}
 	var relay *gapRelay
-	if os.Getenv("FAILBACK_DIVERGENCE") == "true" || os.Getenv("FAILBACK_INCREMENTAL") == "true" || os.Getenv("HISTORY_BACKFILL") == "true" || os.Getenv("REMOTE_NAMESPACE") == "true" || os.Getenv("REPLICATION_POLL_LIVE") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" {
+	duplicate := os.Getenv("BUFFERED_DUPLICATE") == "true"
+	if duplicate && (os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_SCENARIO") != "buffered_owner" || os.Getenv("SQL_PLUGIN") != "postgres12") {
+		return fmt.Errorf("buffered duplicate requires isolated Actions PostgreSQL")
+	}
+	if duplicate || os.Getenv("FAILBACK_DIVERGENCE") == "true" || os.Getenv("FAILBACK_INCREMENTAL") == "true" || os.Getenv("HISTORY_BACKFILL") == "true" || os.Getenv("REMOTE_NAMESPACE") == "true" || os.Getenv("REPLICATION_POLL_LIVE") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" {
 		if os.Getenv("REMOTE_NAMESPACE") == "true" {
 			active.adminRounds = make(chan *adminRound)
 		}
 		relay = &gapRelay{source: active.conn, adminRounds: active.adminRounds}
+		if duplicate {
+			relay.buffered = &bufferedReplay{}
+		}
 		if os.Getenv("FAILBACK_DIVERGENCE") == "true" {
 			active.activityRelay = relay
 			relay.forkActivity = newActivityFork(1, 2)
@@ -600,6 +607,12 @@ func globalRestore() (err error) {
 	if os.Getenv("MIXED_REAPPLY") == "true" {
 		standby.conflict = &signalConflict{relay: relay}
 		return compareFailover(ctx, active, standby, nil, true, "reset-closed")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "buffered_owner" {
+		if err := waitForReplicationAcks(ctx, standby.name, streamEpoch, time.Time{}); err != nil {
+			return err
+		}
+		return bufferedOwner(ctx, active, standby, name, relay)
 	}
 	if mode := os.Getenv("FORMER_PREFIX"); mode != "" {
 		return formerPrefix(ctx, active, standby, name, mode)
