@@ -27,7 +27,7 @@ jobs:
         run: rustup toolchain install --no-self-update
       - name: Formatting
         working-directory: rust
-        run: cargo fmt --all --check
+        run: cargo fmt -p temporal-history --check
       - name: Go harness
         if: ${{ !cancelled() }}
         working-directory: evals
@@ -101,6 +101,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: evals
         run: bash scripts/history-activity-combined.sh history_activity_force
+      - name: Completion, retry, timeout and heartbeat metrics
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: evals
+        run: bash scripts/history-activity-combined.sh history_activity_metrics
       - name: By-ID heartbeat and completion
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: evals

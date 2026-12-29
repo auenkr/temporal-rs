@@ -1,12 +1,17 @@
 //! Activities that end without a result: failure, retry and cancellation.
 use super::*;
 use crate::time::to_proto_timestamp;
+use crate::workflow::activity_metrics::{self, Attempt, Outcome};
+use prost::Message;
+use temporal_common::metrics::defs::{self, names};
+use temporal_common::metrics::tags;
 use temporal_proto::temporal::api::common::v1::Payloads;
 use temporal_proto::temporal::api::enums::v1::RetryState;
 use temporal_proto::temporal::api::history::v1::ActivityTaskFailedEventAttributes;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::persistence::v1::ActivityInfo;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
+use temporal_worker_versioning::capabilities;
 
 const NOT_STARTED: &str = "ACTIVITY_ID_NOT_STARTED";
 
@@ -92,6 +97,7 @@ impl WorkflowApi {
         shard: &Arc<dyn ShardContext>,
         token: &mut Token,
         namespace_id: &str,
+        operation: &str,
     ) -> Result<Lease> {
         if !token.component_ref.is_empty() {
             return Err(Error::NotPorted("standalone activity completion"));
@@ -101,7 +107,8 @@ impl WorkflowApi {
         }
         Self::active_namespace(shard, namespace_id).await?;
         let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
-        self.running_activity(shard, key, token.clock.take(), token.scheduled_event_id)
+        let clock = token.clock.take();
+        self.running_activity(shard, key, clock, token.scheduled_event_id, operation)
             .await
     }
 
@@ -114,6 +121,7 @@ impl WorkflowApi {
         key: WorkflowKey,
         clock: Option<VectorClock>,
         scheduled_event_id: i64,
+        operation: &str,
     ) -> Result<Lease> {
         for _ in 0..2 {
             let mut lease = self.running(shard, key.clone(), clock).await?;
@@ -123,10 +131,33 @@ impl WorkflowApi {
             {
                 return Ok(lease);
             }
+            defs::STALE_MUTABLE_STATE_COUNTER
+                .with(&shard.services().metrics)
+                .record_with(1, &[tags::operation(operation)]);
             // Dropping the lease without releasing it evicts the cached state.
             drop(lease);
         }
         Err(ServiceError::unknown("cached mutable state could potentially be stale").into())
+    }
+
+    pub(super) fn record_attempt(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        attempt: &Attempt,
+        operation: &str,
+        outcome: Outcome,
+        closed: bool,
+    ) {
+        let services = shard.services();
+        let now = services.time_source.now();
+        attempt.record(
+            &services.metrics,
+            &self.dynamic,
+            now,
+            operation,
+            outcome,
+            closed,
+        );
     }
 
     pub(super) async fn persist_activity(
@@ -150,18 +181,26 @@ impl WorkflowApi {
         let request = req
             .failed_request
             .ok_or_else(|| Error::invalid_argument("Missing activity failure"))?;
+        let operation = names::HISTORY_RESPOND_ACTIVITY_TASK_FAILED_SCOPE;
         let shard = self.shard()?;
         let mut lease = self
-            .activity_lease(&shard, &mut token, &req.namespace_id)
+            .activity_lease(&shard, &mut token, &req.namespace_id, operation)
             .await?;
         let state = lease.state().expect("loaded");
         let ai = find(state, &token)?;
         let id = ai.scheduled_event_id;
-        let version = state.current_version();
+        let failover_version = state.current_version();
         let now = to_proto_timestamp(state.now());
+        let metrics = &shard.services().metrics;
+        let version = capabilities::deployment_version(request.deployment_options.as_ref());
+        // Taken before a retry clears the start time.
+        let attempt = Attempt::new(state, &ai, &token.activity_type, version);
+        if let Some(details) = &request.last_heartbeat_details {
+            activity_metrics::record_heartbeat(metrics, state.namespace().name(), Some(details));
+        }
         state.update_activity(id, |ai| {
             if let Some(details) = request.last_heartbeat_details {
-                ai.version = version;
+                ai.version = failover_version;
                 ai.last_heartbeat_details = Some(details);
                 ai.last_heartbeat_update_time = Some(now);
                 if !request.identity.is_empty() {
@@ -173,6 +212,9 @@ impl WorkflowApi {
         let retry_state = state.retry_activity(id, request.failure.as_ref())?;
         let ended = retry_state != RetryState::InProgress;
         if ended {
+            let name = state.namespace().name();
+            let size = request.failure.as_ref().map_or(0, Message::encoded_len);
+            activity_metrics::record_payload(metrics, name, operation, size);
             let attributes = ActivityTaskFailedEventAttributes {
                 failure: request.failure,
                 scheduled_event_id: id,
@@ -184,6 +226,7 @@ impl WorkflowApi {
             state.add_activity_task_failed(attributes, request.worker_version)?;
         }
         self.persist_activity(&shard, lease, ended).await?;
+        self.record_attempt(&shard, &attempt, operation, Outcome::Failed, ended);
         Ok(api::RespondActivityTaskFailedResponse::default())
     }
 
@@ -195,9 +238,10 @@ impl WorkflowApi {
         let request = req
             .cancel_request
             .ok_or_else(|| Error::invalid_argument("Missing activity cancellation"))?;
+        let operation = names::HISTORY_RESPOND_ACTIVITY_TASK_CANCELED_SCOPE;
         let shard = self.shard()?;
         let mut lease = self
-            .activity_lease(&shard, &mut token, &req.namespace_id)
+            .activity_lease(&shard, &mut token, &req.namespace_id, operation)
             .await?;
         let state = lease.state().expect("loaded");
         let ai = find(state, &token)?;
@@ -206,6 +250,8 @@ impl WorkflowApi {
                 "unable to mark activity as canceled without activity being request canceled first",
             ));
         }
+        let version = capabilities::deployment_version(request.deployment_options.as_ref());
+        let attempt = Attempt::new(state, &ai, &token.activity_type, version);
         state.add_activity_task_canceled(
             ai.scheduled_event_id,
             ai.started_event_id,
@@ -214,6 +260,7 @@ impl WorkflowApi {
             request.identity,
         )?;
         self.persist_activity(&shard, lease, true).await?;
+        self.record_attempt(&shard, &attempt, operation, Outcome::Canceled, true);
         Ok(api::RespondActivityTaskCanceledResponse::default())
     }
 }

@@ -2,9 +2,11 @@
 use super::*;
 use crate::tasks::{Task, TaskKind};
 use crate::workflow::activity::clear_started_state;
+use crate::workflow::activity_metrics::{self, Attempt, Outcome};
 use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::{ActivityStart, is_session_activity};
 use temporal_common::error::ErrorKind;
+use temporal_common::metrics::defs::names;
 use temporal_dynamicconfig::keys;
 use temporal_proto::temporal::api::common::v1::{RetryPolicy, WorkflowType};
 use temporal_proto::temporal::api::enums::v1::VersioningBehavior;
@@ -15,7 +17,7 @@ use temporal_proto::temporal::server::api::token::v1::Task as Token;
 use temporal_proto::temporal::server::api::persistence::v1::ActivityInfo;
 use temporal_proto::temporal::server::api::persistence::v1::activity_info::BuildIdInfo;
 use temporal_proto::temporal::server::api::taskqueue::v1::TaskVersionDirective;
-use temporal_validation::priorities;
+use temporal_validation::{priorities, size};
 use temporal_worker_versioning::{capabilities, version};
 
 fn build_directive(compatible: bool, assigned: &str, legacy: &str) -> Option<TaskVersionDirective> {
@@ -202,7 +204,15 @@ impl WorkflowApi {
             .ok_or_else(|| Error::invalid_argument("Missing activity poll"))?;
         let id = req.scheduled_event_id;
         let key = key(req.namespace_id, req.workflow_execution)?;
-        let mut lease = self.running_activity(&shard, key, req.clock, id).await?;
+        let mut lease = self
+            .running_activity(
+                &shard,
+                key,
+                req.clock,
+                id,
+                names::HISTORY_RECORD_ACTIVITY_TASK_STARTED_SCOPE,
+            )
+            .await?;
         let state = lease.state().expect("loaded");
         let ai = state.pending().activity(id).ok_or_else(|| {
             Error::not_found(
@@ -370,7 +380,13 @@ impl WorkflowApi {
         Self::active_namespace(&shard, &req.namespace_id).await?;
         let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
         let mut lease = self
-            .running_activity(&shard, key, token.clock.take(), token.scheduled_event_id)
+            .running_activity(
+                &shard,
+                key,
+                token.clock.take(),
+                token.scheduled_event_id,
+                names::HISTORY_RECORD_ACTIVITY_TASK_HEARTBEAT_SCOPE,
+            )
             .await?;
         let state = lease.state().expect("loaded");
         let ai = super::activity_failure::find(state, &token)?;
@@ -381,6 +397,11 @@ impl WorkflowApi {
         };
         let version = state.current_version();
         let now = crate::time::to_proto_timestamp(state.now());
+        activity_metrics::record_heartbeat(
+            &shard.services().metrics,
+            state.namespace().name(),
+            request.details.as_ref(),
+        );
         state.update_activity(ai.scheduled_event_id, |ai| {
             ai.version = version;
             ai.last_heartbeat_details = request.details;
@@ -410,13 +431,27 @@ impl WorkflowApi {
         let request = req
             .complete_request
             .ok_or_else(|| Error::invalid_argument("Missing activity completion"))?;
+        let operation = names::HISTORY_RESPOND_ACTIVITY_TASK_COMPLETED_SCOPE;
         let shard = self.shard()?;
         let mut lease = self
-            .activity_lease(&shard, &mut token, &req.namespace_id)
+            .activity_lease(&shard, &mut token, &req.namespace_id, operation)
             .await?;
         let state = lease.state().expect("loaded");
         let ai = super::activity_failure::find_for_completion(state, &token)?;
         let scheduled_event_id = ai.scheduled_event_id;
+        // Taken before the start is made up, so that it has no latency.
+        let attempt = Attempt::new(
+            state,
+            &ai,
+            &token.activity_type,
+            capabilities::deployment_version(request.deployment_options.as_ref()),
+        );
+        activity_metrics::record_payload(
+            &shard.services().metrics,
+            state.namespace().name(),
+            operation,
+            size::optional_payloads(request.result.as_ref()),
+        );
         if ai.started_event_id == EMPTY_EVENT_ID {
             state.add_activity_task_started(ActivityStart {
                 scheduled_event_id,
@@ -437,6 +472,7 @@ impl WorkflowApi {
         };
         state.add_activity_task_completed(attributes, request.worker_version)?;
         self.persist_activity(&shard, lease, true).await?;
+        self.record_attempt(&shard, &attempt, operation, Outcome::Succeeded, true);
         Ok(api::RespondActivityTaskCompletedResponse::default())
     }
 }
