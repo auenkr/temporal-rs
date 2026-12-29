@@ -37,6 +37,12 @@ func run() error {
 	live := os.Getenv("CANARY_LIVE_ROLE")
 	if live != "" {
 		want := "gggg"
+		if os.Getenv("CANARY_CURSOR_CRASH") == "true" {
+			if live != "history" || os.Getenv("CANARY_OPEN_CURSOR") != "true" || os.Getenv("CANARY_SWAP_HISTORY") != "true" {
+				return fmt.Errorf("cursor crash requires open History replacement")
+			}
+			want = "rggg"
+		}
 		if os.Getenv("CANARY_RUST_HISTORY") == "true" {
 			if live != "frontend" || os.Getenv("CANARY_OPEN_CURSOR") != "true" {
 				return fmt.Errorf("Rust History transfer requires open Frontend cursor mode")
@@ -116,6 +122,9 @@ func run() error {
 		cmd.Env = append(cmd.Env, "CANARY_LONG_HISTORY=true", "CANARY_OPEN_CURSOR=true")
 		if live == target {
 			cmd.Env = append(cmd.Env, "CANARY_CURSOR=true")
+			if os.Getenv("CANARY_CURSOR_CRASH") == "true" {
+				cmd.Env = append(cmd.Env, "CANARY_CURSOR_CRASH=true")
+			}
 		}
 	} else if os.Getenv("CANARY_CURSOR") == "true" {
 		if live != "frontend" || os.Getenv("CANARY_CRASH") == "true" || os.Getenv("CANARY_ACTIVITY_CRASH") == "true" {

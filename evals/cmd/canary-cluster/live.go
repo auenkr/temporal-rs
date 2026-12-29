@@ -56,7 +56,33 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		if err := check("live/" + id + "-before"); err != nil {
 			return err
 		}
-		if os.Getenv("CANARY_CRASH") == "true" {
+		crashCursor := os.Getenv("CANARY_CURSOR_CRASH") == "true"
+		if crashCursor {
+			raw, err := os.ReadFile(ready)
+			if err != nil {
+				return err
+			}
+			var barrier []any
+			if json.Unmarshal(raw, &barrier) != nil || len(barrier) != 5 || barrier[0] != "canary-01" ||
+				barrier[1] == "" || barrier[2] != float64(17) || barrier[3] != float64(2+3*i) || barrier[4] == "" {
+				return fmt.Errorf("invalid cursor barrier %s", id)
+			}
+			pid, err := c.CrashCanaryService(role)
+			if err != nil {
+				return err
+			}
+			proof, err := json.Marshal(map[string]any{
+				"role": role, "pid": pid, "signal": "SIGKILL", "barrier": barrier,
+				"from": impl[role], "to": next,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Printf("reaped %s PID %d on cursor page %v\n", role, pid, barrier[3])
+			if err := os.WriteFile(filepath.Join(dir, id+"-death.json"), proof, 0600); err != nil {
+				return err
+			}
+		} else if os.Getenv("CANARY_CRASH") == "true" {
 			var open []string
 			raw, err := os.ReadFile(ready)
 			if err != nil {
@@ -95,7 +121,11 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		} else if err := c.StopService(role); err != nil {
 			return err
 		}
-		if role == "history" && os.Getenv("CANARY_SWAP_HISTORY") == "true" {
+		if crashCursor {
+			if err := c.RecoverHistory(ctx, next); err != nil {
+				return err
+			}
+		} else if role == "history" && os.Getenv("CANARY_SWAP_HISTORY") == "true" {
 			// Wait for the old History host to leave the ring before reusing its address.
 			if err := c.StartStoppedHistory(ctx, next); err != nil {
 				return err

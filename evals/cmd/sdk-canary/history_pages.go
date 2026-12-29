@@ -132,6 +132,15 @@ func historyPages(ctx context.Context, c client.Client, dir, id, run string) err
 				}); err != nil {
 					return err
 				}
+				if os.Getenv("CANARY_CURSOR_CRASH") == "true" {
+					recovered := filepath.Join(path, fmt.Sprintf("recovered-%d", transfer))
+					if err := os.Mkdir(recovered, 0700); err != nil {
+						return err
+					}
+					if _, err := collect(ctx, c, recovered, id, run); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		if err := write(path, fmt.Sprintf("%d.json", size), pages); err != nil {

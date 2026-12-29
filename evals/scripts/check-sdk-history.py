@@ -41,6 +41,11 @@ def verify_transfer(previous, before, after, proof, identity, target, used, role
     require(after == {**before, role: replacement}, "wrong replacement or changed peer")
 
 
+def verify_recovery(death, expected, recovered, settled):
+    require(death == expected, "wrong History death or cursor")
+    require(recovered == settled, "lost settled events after recovery")
+
+
 def event_sequence(events):
     # Compare every position, including workflow tasks. IDs of separate
     # executions, worker identities and wall-clock timestamps differ.
@@ -76,6 +81,8 @@ rust_history = os.getenv("CANARY_RUST_HISTORY") == "true"
 require(not rust_history or growing, "Rust History requires open cursor comparison")
 closed_transfer = os.getenv("CANARY_CURSOR") == "true"
 swap_history = os.getenv("CANARY_SWAP_HISTORY") == "true"
+crash_cursor = os.getenv("CANARY_CURSOR_CRASH") == "true"
+require(not crash_cursor or swap_history, "cursor death requires History swap")
 require(not swap_history or (growing and not rust_history), "invalid History transfer")
 role = "history" if swap_history else "frontend"
 arms = ("gggg", role) if growing else (("frontend",) if closed_transfer else ("gggg", "rrrr"))
@@ -87,7 +94,8 @@ for arm in arms:
     cursor = arm == role
     directory = root / arm
     data = sdk["read"](directory)
-    args = ("grgg" if rust_history else "gggg", role) if cursor else (arm, None)
+    initial = "rggg" if crash_cursor else "grgg" if rust_history else "gggg"
+    args = (initial, role) if cursor else (arm, None)
     runs = sdk["validate"](data, *args, long_history=True, growing=growing)
     sdk["controls"](data, *args, long_history=True, growing=growing)
     previous = data["before.json"]
@@ -135,6 +143,24 @@ for arm in arms:
                 proof = sdk["load"](live / (name + ".resume"))
                 identity = ["canary-01", run, size, cut, pages[cut][0]["nextPageToken"]]
                 verify_transfer(previous, before, after, proof, identity, target, used, role)
+                if crash_cursor:
+                    death = sdk["load"](live / (name + "-death.json"))
+                    wanted = {"pid": before[role]["pid"], "signal": "SIGKILL", "role": role,
+                              "barrier": identity, "from": before[role]["impl"], "to": target}
+                    path = directory / "history-pages"
+                    settled = sdk["load"](path / f"prefix-{transfer}" / f"{run}.json")
+                    recovered = sdk["load"](path / f"recovered-{transfer}" / f"{run}.json")
+                    verify_recovery(death, wanted, recovered, settled)
+                    print("recovered", len(recovered["events"]), "events behind Rust Frontend",
+                          before["frontend"]["pid"], "after", death["signal"])
+                    for change in ({"signal": "SIGTERM"}, {"pid": after[role]["pid"]},
+                                   {"barrier": identity[:-1] + ["wrong"]}, {}):
+                        bad = recovered if change else {"events": recovered["events"][:-1]}
+                        try:
+                            verify_recovery({**death, **change}, wanted, bad, settled)
+                        except ValueError:
+                            continue
+                        raise ValueError("accepted incorrect History recovery")
                 for field in ("cursor", "pid", "peer", "impl"):
                     bad, row = copy.deepcopy(after), proof.copy()
                     if field == "cursor":
@@ -195,4 +221,5 @@ for arm in arms:
     else:
         require(outcomes == baseline, "application event order or results differ")
 require(len(ids) == 9 * len(arms), "wrong run count")
-print(len(ids), "closed runs and", 54 if growing else 48 if cursor else 64, "public rejection controls passed")
+controls = 62 if crash_cursor else 54 if growing else 48 if cursor else 64
+print(len(ids), "closed runs and", controls, "public rejection controls passed")
