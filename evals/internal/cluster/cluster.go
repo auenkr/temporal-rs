@@ -400,6 +400,27 @@ func (c *Cluster) CrashService(service string) error {
 	return nil
 }
 
+// CrashMatching verifies the child wait status before returning to the SQL probe.
+func (c *Cluster) CrashMatching(previous int) error {
+	process := c.processes["matching"]
+	if process == nil || previous <= 0 || process.cmd.Process.Pid != previous {
+		return fmt.Errorf("expected live Matching PID %d", previous)
+	}
+	if err := c.CrashService("matching"); err != nil {
+		return err
+	}
+	state := process.cmd.ProcessState
+	if state == nil || state.Pid() != previous {
+		return fmt.Errorf("missing Matching wait status for %d", previous)
+	}
+	status, ok := state.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+		return fmt.Errorf("expected Matching SIGKILL, got %v", state)
+	}
+	fmt.Printf("matching dead pid=%d signal=SIGKILL\n", previous)
+	return nil
+}
+
 // StartService starts a stopped service and waits for the whole cluster to be ready.
 func (c *Cluster) StartService(ctx context.Context, service string) error {
 	if c.processes[service] != nil {

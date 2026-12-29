@@ -12,6 +12,9 @@ on:
       partition_three:
         type: boolean
         default: false
+      partition_three_crash:
+        type: boolean
+        default: false
       ack_trace:
         type: boolean
         default: false
@@ -236,6 +239,8 @@ jobs:
       - name: Exercise public partition 3 pickup and Matching replacement
         if: inputs.partition_three
         working-directory: evals
+        env:
+          PARTITION_THREE_CRASH: ${{ inputs.partition_three_crash }}
         run: bash scripts/partition-three-restart.sh
       - name: Sample natural placements through the first same-partition pair
         if: inputs.ack_trace && !inputs.partition_three

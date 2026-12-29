@@ -280,7 +280,22 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 			}
 			// Actions checks exact counts independently after both public delivery cases.
 			deliveries = remaining
-			if err := env.Cluster.SwapMatching(ctx, receiver); err != nil {
+			if route != "" && os.Getenv("PARTITION_THREE_CRASH") == "true" {
+				pid := current["matching"]
+				if err := env.Cluster.CrashMatching(pid); err != nil {
+					return err
+				}
+				stored, err := physicalRows(ctx, query, deliveries, "dead")
+				if err != nil || len(stored) != len(deliveries) {
+					return fmt.Errorf("rows after Matching death %d, expected %d: %v", len(stored), len(deliveries), err)
+				}
+				if err := partitionThreeLevels(ctx, id, "dead"); err != nil {
+					return err
+				}
+				if err := env.Cluster.StartMatchingReplacement(ctx, receiver, pid); err != nil {
+					return err
+				}
+			} else if err := env.Cluster.SwapMatching(ctx, receiver); err != nil {
 				return err
 			}
 			next := env.Cluster.PIDs()

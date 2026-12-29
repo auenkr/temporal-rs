@@ -29,6 +29,22 @@ for receiver in go rust; do
     require_line '^pending go->rust run=.* starts=1 completions=1 duplicate=false result=verified$'
     require_line "^matching takeover impl=$receiver pid=[0-9]+ previous=[0-9]+$"
     require_line '^placement same=true '
+    if [[ ${PARTITION_THREE_CRASH:-false} == true ]]; then
+      require_line '^matching dead pid=[0-9]+ signal=SIGKILL$'
+      require_line '^partition3 phase=dead lease=1 (ack=0 sub0=0|ack=1 sub0=1)( |$)'
+      if [[ $(grep '^partition3 phase=dead ' "$trace" | cut -d' ' -f3-) != $(grep '^partition3 phase=replaced ' "$trace" | cut -d' ' -f3-) ]]; then
+        echo "::error::queue changed before replacement reader load"
+        failed=1
+      fi
+      if [[ $route == local ]]; then
+        require_line '^physical .* phase=dead rows=2$'
+        require_line '^partition3 phase=dead lease=1 ack=0 sub0=0'
+      else
+        require_line '^physical .* phase=dead rows=1$'
+        require_line '^physical .* phase=dead remaining=.*:2$'
+      fi
+      require_line '^partition3 phase=final lease=2 '
+    fi
     for phase in staged started replaced final; do
       require_line "^partition3 phase=$phase lease=[0-9]+ ack=[0-9]+ sub0="
     done

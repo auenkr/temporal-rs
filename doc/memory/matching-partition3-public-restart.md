@@ -60,3 +60,14 @@ The controlled local case reproduces the two-row symptom on both services.
 There is no demonstrated Rust divergence or reason to change GC. Keep the
 original default-routing checks separate. The focused caller triggers only
 on wip/dec29-acb703 and leaves the default acknowledgement trace untouched.
+
+## Abrupt replacement control
+
+The separate wip/dec29-acb703-crash branch starts from aff761d1d.
+Use the same public calls, route controls, timers and receiver warm-up.
+After the started checkpoint, kill only Matching and require wait status
+SIGKILL for its exact PID before reading the original task rows and
+watermarks with no Matching child. Start the replacement only after that
+read. Verify its PID and executable, the unchanged peers, the second
+public poll, completion on the original token, attempt audit and SQL cleanup.
+This covers a process death with PostgreSQL still available. Actions pending.

@@ -1,7 +1,7 @@
 name: Public partition 3 restart after lost acknowledgement
 on:
   push:
-    branches: [wip/dec29-acb703]
+    branches: [wip/dec29-acb703, wip/dec29-acb703-crash]
     paths: ['evals/**', 'rust/**', '.github/workflows/history-delete.yml', '.github/workflows/matching-partition3.yml']
 permissions:
   contents: read
@@ -19,3 +19,4 @@ jobs:
       rust_matching_origin: ${{ matrix.origin == 'rust' }}
       ack_trace: true
       partition_three: true
+      partition_three_crash: ${{ github.ref_name == 'wip/dec29-acb703-crash' }}
