@@ -1,14 +1,75 @@
 package history
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"strings"
 	"time"
 
+	"go.temporal.io/server/api/historyservice/v1"
 	p "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/persistence"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func (s *ScavengerTestSuite) TestInspectionPool() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var rows []persistence.HistoryBranchDetail
+	for i := range 11 {
+		rows = append(rows, persistence.HistoryBranchDetail{
+			BranchInfo: &p.HistoryBranch{TreeId: treeID1, BranchId: branchID1},
+			ForkTime:   timestamppb.New(time.Now().Add(-72 * time.Hour)),
+			Info:       fmt.Sprintf("ns:row-%d:run", i),
+		})
+	}
+	s.mockExecutionManager.EXPECT().GetAllHistoryTreeBranches(gomock.Any(), gomock.Any()).Return(
+		&persistence.GetAllHistoryTreeBranchesResponse{Branches: rows}, nil)
+	entered := make(chan string, len(rows))
+	release := make(chan struct{}, 1)
+	s.mockHistoryClient.EXPECT().DescribeMutableState(gomock.Any(), gomock.Any()).Times(len(rows)).DoAndReturn(
+		func(ctx context.Context, req *historyservice.DescribeMutableStateRequest, _ ...grpc.CallOption) (*historyservice.DescribeMutableStateResponse, error) {
+			entered <- req.Execution.WorkflowId
+			select {
+			case <-release:
+				return &historyservice.DescribeMutableStateResponse{}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+	done := make(chan ScavengerHeartbeatDetails, 1)
+	go func() {
+		counts, _ := s.scavenger.Run(ctx)
+		done <- counts
+	}()
+	seen := map[string]bool{}
+	read := func() {
+		select {
+		case id := <-entered:
+			s.Require().False(seen[id])
+			seen[id] = true
+		case <-ctx.Done():
+			s.T().Fatal("timed out waiting for an inspector")
+		}
+	}
+	s.Require().Equal(10, numWorker)
+	for range numWorker {
+		read()
+	}
+	s.Require().False(seen["row-10"])
+	release <- struct{}{}
+	read()
+	close(release)
+	select {
+	case counts := <-done:
+		s.Require().Equal(ScavengerHeartbeatDetails{SuccessCount: 11, CurrentPage: 1}, counts)
+	case <-ctx.Done():
+		s.T().Fatal("inspection pool did not drain")
+	}
+}
 
 func (s *ScavengerTestSuite) TestLiveMinimumAge() {
 	minimum := time.Hour

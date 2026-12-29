@@ -89,8 +89,27 @@ async fn live_minimum_age_protects_the_next_branch_on_the_same_page() {
     // Change the value after queue registration and twice during one activity.
     let key = &keys::HISTORY_SCANNER_DATA_MIN_AGE;
     let _initial = settings.override_setting(key, Duration::from_hours(1));
+    let context = history_context(namespace);
+    let result = registry
+        .dispatch_for_test(context, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let counts: serde_json::Value = value::from_json(value::first(result.as_ref())).unwrap();
+    assert_eq!(counts["SuccessCount"], 3);
+    assert_eq!(counts["SkipCount"], 1);
+    assert_eq!(counts["ErrorCount"], 0);
+    let eligible = inventory.described.lock().unwrap().join(",");
+    assert_eq!(eligible, "raise,lower,orphan");
+    if let Ok(path) = std::env::var("SCANNER_AGE_RESULT") {
+        assert_eq!(eligible, std::fs::read_to_string(path).unwrap());
+    }
+    assert_eq!(inventory.deleted.lock().unwrap().as_slice(), ["orphan"]);
+}
+
+fn history_context(namespace: &str) -> ActivityContext {
     let now = Utc::now();
-    let context = ActivityContext {
+    ActivityContext {
         info: ActivityInfo {
             activity_id: "1".into(),
             activity_type: history::ACTIVITY.into(),
@@ -108,20 +127,98 @@ async fn live_minimum_age_protects_the_next_branch_on_the_same_page() {
         },
         cancel: CancellationToken::new(),
         heartbeat: None,
-    };
-    let result = registry
-        .dispatch_for_test(context, None)
-        .await
-        .unwrap()
-        .unwrap();
-    let counts: serde_json::Value = value::from_json(value::first(result.as_ref())).unwrap();
-    assert_eq!(counts["SuccessCount"], 3);
-    assert_eq!(counts["SkipCount"], 1);
-    assert_eq!(counts["ErrorCount"], 0);
-    let eligible = inventory.described.lock().unwrap().join(",");
-    assert_eq!(eligible, "raise,lower,orphan");
-    if let Ok(path) = std::env::var("SCANNER_AGE_RESULT") {
-        assert_eq!(eligible, std::fs::read_to_string(path).unwrap());
     }
-    assert_eq!(inventory.deleted.lock().unwrap().as_slice(), ["orphan"]);
+}
+
+struct Blocked {
+    entered: tokio::sync::mpsc::UnboundedSender<String>,
+    release: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl history::Branches for Blocked {
+    async fn page(
+        &self,
+        size: i32,
+        token: Vec<u8>,
+    ) -> Result<GetAllHistoryTreeBranchesResponse, ServiceError> {
+        assert_eq!(size, 100);
+        assert!(token.is_empty());
+        Ok(GetAllHistoryTreeBranchesResponse {
+            branches: (0..11)
+                .map(|i| HistoryBranchDetail {
+                    info: format!("ns:row-{i}:run"),
+                    fork_time: Some(to_proto_timestamp(Utc::now() - TimeDelta::hours(72))),
+                    branch_info: Some(HistoryBranch::default()),
+                })
+                .collect(),
+            next_page_token: vec![],
+        })
+    }
+
+    async fn describe(&self, _: &str, workflow: &str, _: &str) -> Result<(), ServiceError> {
+        self.entered.send(workflow.into()).unwrap();
+        self.release.acquire().await.unwrap().forget();
+        Ok(())
+    }
+
+    async fn delete(&self, _: DeleteHistoryBranchRequest) -> Result<(), ServiceError> {
+        panic!("no missing executions")
+    }
+}
+
+#[tokio::test]
+async fn inspection_pool_drains_or_cancels_without_advancing_the_checkpoint() {
+    use std::time::Duration as StdDuration;
+
+    for cancel in [false, true] {
+        let (entered, mut rows) = tokio::sync::mpsc::unbounded_channel();
+        let inventory = Arc::new(Blocked {
+            entered,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let mut registry = Registry::new();
+        history::register_activities(
+            &mut registry,
+            inventory.clone(),
+            4.try_into().unwrap(),
+            StdDuration::ZERO,
+        );
+        let mut context = history_context("evals-inspectors");
+        let stop = context.cancel.clone();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        context.heartbeat = Some(tx);
+        let task = tokio::spawn(async move { registry.dispatch_for_test(context, None).await });
+        let run = async {
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..10 {
+                assert!(seen.insert(rows.recv().await.unwrap()));
+            }
+            assert!(!seen.contains("row-10"));
+            assert!(rows.try_recv().is_err());
+            inventory.release.add_permits(1);
+            assert_eq!(rows.recv().await.unwrap(), "row-10");
+            let saved: serde_json::Value =
+                value::from_json(value::first(rx.borrow().as_ref())).unwrap();
+            assert_eq!(saved["CurrentPage"], 0);
+            assert_eq!(saved["SuccessCount"], 0);
+            if cancel {
+                stop.cancel();
+                assert!(task.await.unwrap().unwrap().unwrap_err().is_canceled());
+            } else {
+                inventory.release.add_permits(10);
+                let result = task.await.unwrap().unwrap().unwrap();
+                let counts: serde_json::Value =
+                    value::from_json(value::first(result.as_ref())).unwrap();
+                assert_eq!(counts["SuccessCount"], 11);
+                assert_eq!(counts["CurrentPage"], 1);
+                assert_eq!(counts["ErrorCount"], 0);
+                assert_eq!(counts["SkipCount"], 0);
+            }
+            assert_eq!(Arc::strong_count(&inventory), 1);
+        };
+        tokio::time::timeout(StdDuration::from_secs(10), run)
+            .await
+            .unwrap();
+    }
 }
