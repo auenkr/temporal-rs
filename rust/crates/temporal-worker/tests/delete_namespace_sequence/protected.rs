@@ -23,7 +23,10 @@ async fn registered_protection() {
             ..Default::default()
         };
         let args = input.unwrap().payloads;
-        let result = ctx.execute_local_activity(options, NAME, args).get().await?;
+        let result = ctx
+            .execute_local_activity(options, NAME, args)
+            .get()
+            .await?;
         assert!(result.is_none());
         Ok(None)
     });
@@ -34,12 +37,14 @@ async fn registered_protection() {
         let _setting = client.override_setting(&keys::PROTECTED_NAMESPACES, names);
         let (mut task, _, _) = first_task();
         let start = &mut task.response.history.as_mut().unwrap().events[0];
-        let Some(Event::WorkflowExecutionStartedEventAttributes(attrs)) = &mut start.attributes else {
+        let Some(Event::WorkflowExecutionStartedEventAttributes(attrs)) = &mut start.attributes
+        else {
             panic!("missing start")
         };
         attrs.input = Some(value::single(value::json(&name)));
         let mut run = Run::new(registry.clone(), Default::default());
-        let Some(Completion::Task(request)) = run.process(&mut task, &Offline).await.unwrap() else {
+        let Some(Completion::Task(request)) = run.process(&mut task, &Offline).await.unwrap()
+        else {
             panic!("missing completion")
         };
         assert_eq!(request.commands.len(), 2);
