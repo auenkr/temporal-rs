@@ -139,7 +139,7 @@ mod tests {
             ("disabled".into(), cluster(4, 2, false)),
         ]);
         let mut info = pb::ShardInfo::default();
-        let limit = |info| boundary("local", &clusters, 2, info, 100);
+        let limit = |info: &pb::ShardInfo| boundary("local", &clusters, 2, info, 100);
         assert_eq!(limit(&info), None);
         let set = |info: &mut pb::ShardInfo, cluster, shard, id| {
             let queue = info.queue_states.entry(Category::REPLICATION.id).or_default();
