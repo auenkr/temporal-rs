@@ -191,7 +191,8 @@ impl WorkflowApi {
         // failover history. On the first promotion only, require the exact
         // shared task on disk instead of inferring ancestry from the sender.
         let epochs = &ns.replication_config().failover_history;
-        let initial_flush = former
+        let initial_epoch = version > 0
+            && former
             && !direct
             && origin == source
             && ns.active_cluster_name() == local
@@ -204,8 +205,39 @@ impl WorkflowApi {
                 .is_some_and(|peer| peer.initial_failover_version == version)
             && task.base_execution_info.is_none()
             && task.new_run_id.is_empty()
-            && task.new_run_events.is_none()
-            && buffered::is_flush(&batches);
+            && task.new_run_events.is_none();
+        // A sender restarting from an older durable cursor can replay
+        // the original start before its buffered failover batch. Prove
+        // every event against the stored current branch without starting
+        // a transaction or accepting any extension of that branch.
+        if initial_epoch
+            && batches.iter().flatten().all(|event| {
+                matches!(
+                    event.event_type(),
+                    EventType::WorkflowExecutionStarted
+                        | EventType::WorkflowTaskScheduled
+                        | EventType::WorkflowTaskStarted
+                )
+            })
+        {
+            Box::pin(backfill::verify_replay(
+                shard.as_ref(),
+                &key,
+                &history,
+                &batches,
+                &NewRun::default(),
+                None,
+            ))
+            .await?;
+            tracing::info!(
+                run_id = %key.run_id,
+                first = batches[0][0].event_id,
+                last = batches.last().unwrap().last().unwrap().event_id,
+                "verified persisted initial task replay"
+            );
+            return Ok(());
+        }
+        let initial_flush = initial_epoch && buffered::is_flush(&batches);
         if version <= 0
             || version > active_version
             || (!redrive && origin != source)

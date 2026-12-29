@@ -84,6 +84,9 @@ func (r *bufferedReplay) observe(stream int32, task *rep.ReplicationTask) error 
 		return r.failure
 	}
 	if batch.Events[0].EventId < 4 {
+		if r.restarting {
+			fmt.Printf("buffered prefix replay run=%s stream=%d task=%d events=%d..%d version=%d\n", r.run, stream, task.SourceTaskId, batch.Events[0].EventId, batch.Events[len(batch.Events)-1].EventId, batch.Events[0].Version)
+		}
 		return nil
 	}
 	if len(batch.Events) != 4 || batch.Events[0].EventId != 4 || batch.Events[0].Version != 1 ||
