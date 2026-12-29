@@ -6,6 +6,8 @@ The [combined revision](https://github.com/auenkr/temporal-rs/actions/runs/52598
 
 ## Focused comparisons
 
+- [PostgreSQL persistence](https://github.com/auenkr/temporal-rs/actions/runs/52603288043/job/162774447178) passed on combined source `07fd199c1`. The runner reported separate successes for TestRustVisibilityCamelCursor on postgres12 and postgres12_pgx. [Artifact 18179059372](https://github.com/auenkr/temporal-rs/actions/runs/52603288043/artifacts/18179059372) retains the suite log. This focused job omitted MySQL, SQLite and reset fences.
+
 - [Activity retries](https://github.com/auenkr/temporal-rs/actions/runs/52595048235/job/162746121162) passed on the activity candidate with a disposable trigger. [Artifact 18175953044](https://github.com/auenkr/temporal-rs/actions/runs/52595048235/artifacts/18175953044) contains the paired evidence.
 - [Matching describe](https://github.com/auenkr/temporal-rs/actions/runs/52597909677/job/162755936678) and [mapped HistoryV2](https://github.com/auenkr/temporal-rs/actions/runs/52597909702/job/162755937241) passed on the combined source at `d56ec9f6e`. These comparisons predate mapped SyncActivity and the further Matching waiting-task changes.
 - [Shared RPC checks](https://github.com/auenkr/temporal-rs/actions/runs/52602251809/job/162770867925) passed on `82872b1bc` with the disposable runtime job. Paused time exercises exhausted retry budget and a terminal error following a retry. The same job compared the heartbeat trace against pinned Go and ran Clippy. The live and broad suite jobs were skipped on this focused push.
