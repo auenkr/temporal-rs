@@ -677,6 +677,8 @@ mod history_inventory_tests {
             assert!(!isolated_history_sql(&sql));
             sql.connect_attributes.clear();
         }
+        sql.plugin_name = "postgres12_pgx".into();
+        assert!(!isolated_history_sql(&sql));
         sql.plugin_name = "mysql8".into();
         assert!(isolated_history_sql(&sql));
         sql.connect_protocol = "unix".into();

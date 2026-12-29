@@ -74,6 +74,9 @@ mod tests {
 
     #[test]
     fn accepts_disposable_fixtures_only() {
+        let mut pgx = fixture();
+        pgx.plugin_name = "postgres12_pgx".into();
+        assert!(enabled(&stores(pgx), true, true).is_err());
         assert_eq!(enabled(&stores(fixture()), true, true), Ok(true));
         for plugin in ["postgres12", "mysql8"] {
             let sql = Sql {
