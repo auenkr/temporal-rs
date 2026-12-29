@@ -21,6 +21,8 @@ pub(crate) async fn has_pollers(
 ) -> Result<bool, String> {
     let id = version::to_string_v32(args.worker_deployment_version.as_ref());
     for (name, types) in args.task_queues_and_types {
+        // Pinned Go Matching uses the enhanced version selector for this deletion check.
+        #[allow(deprecated)]
         let request = matching::DescribeTaskQueueRequest {
             namespace_id: namespace_id.to_owned(),
             desc_request: Some(DescribeTaskQueueRequest {
