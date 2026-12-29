@@ -27,8 +27,9 @@ import (
 // Both servers report a pool one minute after they opened it, and then every minute.
 const poolReportInterval = time.Minute
 
+// The Worker is always Go: the Rust server has none in its default build.
 var poolEndpoints = map[string]string{
-	"frontend": "127.0.0.1:9097", "history": "127.0.0.1:9098", "matching": "127.0.0.1:9099", "worker": "127.0.0.1:9100",
+	"frontend": "127.0.0.1:9097", "history": "127.0.0.1:9098", "matching": "127.0.0.1:9099",
 }
 
 type metricSample struct {
@@ -65,7 +66,7 @@ func TestPoolMetrics(t *testing.T) {
 	}
 	plugin := os.Getenv("STORE_PLUGIN")
 	goRun, rustRun := readPools(t, plugin, cluster.Go), readPools(t, plugin, cluster.Rust)
-	for _, service := range cluster.Services {
+	for _, service := range slices.Sorted(maps.Keys(poolEndpoints)) {
 		t.Run(service, func(t *testing.T) {
 			goPools, rustPools := goRun.services[service], rustRun.services[service]
 			logPools(t, "Go", goPools)
@@ -205,8 +206,8 @@ func readPools(t *testing.T, plugin, impl string) poolRun {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
-	impls, serviceEnv := map[string]string{}, map[string][]string{}
-	for _, service := range cluster.Services {
+	impls, serviceEnv := map[string]string{"worker": cluster.Go}, map[string][]string{}
+	for service := range poolEndpoints {
 		impls[service], serviceEnv[service] = impl, poolEnvironment(plugin, service)
 	}
 	c, err := cluster.Start(ctx, cluster.Config{
@@ -236,6 +237,7 @@ func readPools(t *testing.T, plugin, impl string) poolRun {
 	// All services opened their pools before they were ready.
 	run := poolRun{services: map[string]poolReading{}}
 	pids := c.PIDs()
+	delete(pids, "worker")
 	for time.Since(ready) < poolReportInterval+5*time.Second {
 		for service, pid := range pids {
 			count, err := databaseConnections(pid, os.Getenv("SQL_PORT"))
