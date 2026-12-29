@@ -16,10 +16,41 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Repeat a public request pinned to a completed base even after current moves.
-func publicResetRetry(ctx context.Context, active *restoreCluster, db *workerCluster, name, target string) error {
+// Complete the first task without closing the workflow or polling the fork.
+func runningResetBase(ctx context.Context, active *restoreCluster, start *wf.StartWorkflowExecutionRequest) (*common.WorkflowExecution, *history.History, error) {
+	resp, err := active.workflow.StartWorkflowExecution(ctx, start)
+	if err != nil {
+		return nil, nil, err
+	}
+	base := &common.WorkflowExecution{WorkflowId: start.WorkflowId, RunId: resp.RunId}
+	task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{
+		Namespace: start.Namespace, TaskQueue: start.TaskQueue, Identity: start.Identity,
+	})
+	if err != nil || !proto.Equal(task.GetWorkflowExecution(), base) || task.GetStartedEventId() != 3 {
+		return nil, nil, fmt.Errorf("base task %v: %v", task, err)
+	}
+	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+		Namespace: start.Namespace, TaskToken: task.TaskToken, Identity: start.Identity,
+	}); err != nil {
+		return nil, nil, err
+	}
+	h, err := fullLocalHistory(ctx, active.workflow, start.Namespace, base)
+	if err != nil || len(h.GetEvents()) != 4 || h.Events[3].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 3 {
+		return nil, nil, fmt.Errorf("running base %v: %v", h, err)
+	}
+	return base, h, nil
+}
+
+func publicResetRetry(ctx context.Context, active *restoreCluster, db *workerCluster, name, target string, current bool) error {
 	start := smokeStartRequest(name)
-	base, original, err := workflowSmokeRequest(ctx, active.workflow, active.workflow, name, active.httpPort, start)
+	var base *common.WorkflowExecution
+	var original *history.History
+	var err error
+	if current {
+		base, original, err = runningResetBase(ctx, active, start)
+	} else {
+		base, original, err = workflowSmokeRequest(ctx, active.workflow, active.workflow, name, active.httpPort, start)
+	}
 	if err != nil {
 		return err
 	}
@@ -28,6 +59,10 @@ func publicResetRetry(ctx context.Context, active *restoreCluster, db *workerClu
 		Namespace: name, WorkflowExecution: base, WorkflowTaskFinishEventId: 4,
 		RequestId: uuid.NewString(), Reason: "public reset retry",
 	}
+	if current {
+		req.WorkflowExecution = &common.WorkflowExecution{WorkflowId: start.WorkflowId}
+	}
+	parent := base.RunId
 	var previous string
 	var previousHistory *history.History
 	var previousRow string
@@ -49,7 +84,10 @@ func publicResetRetry(ctx context.Context, active *restoreCluster, db *workerClu
 			return fmt.Errorf("fork history %v: %v", h, err)
 		}
 		f := h.Events[3].GetWorkflowTaskFailedEventAttributes()
-		if f.GetCause() != enums.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW || f.GetBaseRunId() != base.RunId || f.GetNewRunId() != run || f.GetStartedEventId() != 3 {
+		if current && fresh && previous != "" {
+			parent = previous
+		}
+		if f.GetCause() != enums.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW || f.GetBaseRunId() != parent || f.GetNewRunId() != run || f.GetStartedEventId() != 3 {
 			return fmt.Errorf("fork identity %v", f)
 		}
 		for i := range 3 {
@@ -88,7 +126,7 @@ WHERE e.run_id=decode('%x','hex') AND e.next_event_id=6 AND c.status=1`, key[:])
 				return fmt.Errorf("superseded history %v: %v", old, err)
 			}
 		}
-		fmt.Printf("public reset mode=%s target=%s step=%d base=%s request=%s run=%s create=%s version=%d runs=%d\n", mode, target, step, base.RunId, req.RequestId, run, want, version, count)
+		fmt.Printf("public reset mode=%s target=%s step=%d base=%s request=%s run=%s create=%s version=%d runs=%d omitted=%t\n", mode, target, step, parent, req.RequestId, run, want, version, count, current)
 		previous, previousHistory, previousRow = run, h, row
 		if step == 2 {
 			swap := resetSwap{target: target, nextID: 6}
@@ -97,7 +135,14 @@ WHERE e.run_id=decode('%x','hex') AND e.next_event_id=6 AND c.status=1`, key[:])
 			}
 		}
 	}
-	if after, err := fullLocalHistory(ctx, active.workflow, name, base); err != nil || !proto.Equal(after, original) {
+	after, err := fullLocalHistory(ctx, active.workflow, name, base)
+	if current {
+		if err != nil || len(after.GetEvents()) != 5 || after.Events[4].GetWorkflowExecutionTerminatedEventAttributes() == nil {
+			return fmt.Errorf("running reset termination %v: %v", after, err)
+		}
+		after.Events = after.Events[:4]
+	}
+	if err != nil || !proto.Equal(after, original) {
 		return fmt.Errorf("changed public reset base: %v", err)
 	}
 	return nil
