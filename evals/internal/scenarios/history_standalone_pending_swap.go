@@ -107,6 +107,13 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 		TaskQueue: queue, ActivityType: &commonpb.ActivityType{Name: "pending"}, Input: input,
 		StartToCloseTimeout: durationpb.New(time.Minute), RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 1},
 	}
+	durablePrefix := os.Getenv("PARTITION_THREE_ACK1") == "true"
+	if durablePrefix {
+		if route != "forward" || os.Getenv("PARTITION_THREE_CRASH") != "true" || scenario != "history_standalone_lost_ack" {
+			return fmt.Errorf("durable prefix requires forwarded lost acknowledgement and crash")
+		}
+		request.StartToCloseTimeout = durationpb.New(2 * time.Minute)
+	}
 	var old *retiredActivity
 	waitSwap := scenario == "history_standalone_wait_swap"
 	if scenario == "history_standalone_reuse_swap" || waitSwap {
@@ -282,6 +289,30 @@ func pendingSwapCase(ctx context.Context, env *Env, api wf.WorkflowServiceClient
 			deliveries = remaining
 			if route != "" && os.Getenv("PARTITION_THREE_CRASH") == "true" {
 				pid := current["matching"]
+				if durablePrefix {
+					if len(deliveries) != 1 || deliveries[0].ID != 2 {
+						return fmt.Errorf("expected only ID 2 before durable prefix")
+					}
+					if err := eventually(ctx, 65*time.Second, func() error {
+						info, lease, err := partitionThreeInfo(ctx, id)
+						if err != nil {
+							return err
+						}
+						if lease != "1" || info.AckLevel != 1 || len(info.Subqueues) == 0 || info.Subqueues[0].GetAckLevel() != 1 {
+							return fmt.Errorf("waiting for persisted prefix lease=%s ack=%d", lease, info.AckLevel)
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
+					stored, err := physicalRows(ctx, query, deliveries, "durable")
+					if err != nil || len(stored) != 1 {
+						return fmt.Errorf("expected unchanged ID 2 at durable prefix: %v", err)
+					}
+					if err := partitionThreeLevels(ctx, id, "durable"); err != nil {
+						return err
+					}
+				}
 				if err := env.Cluster.CrashMatching(pid); err != nil {
 					return err
 				}

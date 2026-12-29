@@ -2,8 +2,13 @@ set -euo pipefail
 [[ $GITHUB_ACTIONS == true && $ACK_TRACE == true && $MATCHING_DRAIN == spaced ]]
 export HISTORY_IMPL=go
 failed=0
+routes=(forward local)
+if [[ ${PARTITION_THREE_ACK1:-false} == true ]]; then
+  [[ $PARTITION_THREE_CRASH == true ]]
+  routes=(forward)
+fi
 for receiver in go rust; do
-  for route in forward local; do
+  for route in "${routes[@]}"; do
     export PARTITION_THREE_ROUTE="$route" MATCHING_RECEIVER="$receiver"
     export DBNAME="temporal_p3_${receiver}_$route" VISIBILITY_DBNAME="visibility_p3_${receiver}_$route"
     out="../results/$MATCHING_IMPL-$receiver-$route"
@@ -44,6 +49,16 @@ for receiver in go rust; do
         require_line '^physical .* phase=dead remaining=.*:2$'
       fi
       require_line '^partition3 phase=final lease=2 '
+      if [[ ${PARTITION_THREE_ACK1:-false} == true ]]; then
+        for phase in durable dead replaced; do
+          require_line "^partition3 phase=$phase lease=1 ack=1 sub0=1( |$)"
+          require_line "^physical .* phase=$phase rows=1$"
+          require_line "^physical .* phase=$phase remaining=.*:2$"
+        done
+        require_line '^second FIFO ack .* id=2 watermark=100000 passed=1 '
+        require_line '^second FIFO delete .* exclusive=100001 (affected=1 error=<nil>|result=Ok\(Some\(1\)\))'
+        if grep -q '^second FIFO ack .* id=1 ' "$trace"; then failed=1; fi
+      fi
     fi
     for phase in staged started replaced final; do
       require_line "^partition3 phase=$phase lease=[0-9]+ ack=[0-9]+ sub0="

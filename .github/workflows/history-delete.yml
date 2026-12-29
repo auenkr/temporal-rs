@@ -15,6 +15,9 @@ on:
       partition_three_crash:
         type: boolean
         default: false
+      partition_three_ack1:
+        type: boolean
+        default: false
       ack_trace:
         type: boolean
         default: false
@@ -241,6 +244,7 @@ jobs:
         working-directory: evals
         env:
           PARTITION_THREE_CRASH: ${{ inputs.partition_three_crash }}
+          PARTITION_THREE_ACK1: ${{ inputs.partition_three_ack1 }}
         run: bash scripts/partition-three-restart.sh
       - name: Sample natural placements through the first same-partition pair
         if: inputs.ack_trace && !inputs.partition_three

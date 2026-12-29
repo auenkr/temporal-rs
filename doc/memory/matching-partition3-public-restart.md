@@ -104,3 +104,14 @@ Completion and final SQL reads showed zero physical tasks. No Go/Rust
 divergence was observed. This does not test a crash after a persisted
 watermark of 1 or loss of PostgreSQL. Keep the crash delta separate from
 the graceful evidence on aff761d1d.
+
+## Confirmed prefix before process death
+
+The isolated ACK 1 follow-up starts at 802ee4f3a. Run only forwarded
+pickup with both origins and both receivers. Wait for the unmodified
+periodic Matching flush. The activity start-to-close timeout alone is
+extended to two minutes. Require lease 1, queue and subqueue 0 ACK 1
+and the identical ID 2 before SIGKILL, while down and after replacement
+before load. Require the receiver to acknowledge ID 2 through 100000
+and delete one row below 100001. Keep the public duplicate, original
+completion, audit and empty-table checks. Actions result pending.
