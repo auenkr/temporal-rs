@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -108,6 +109,11 @@ func deploymentEager(ctx context.Context, e *Env, mode string, replace func(cont
 		}
 		if err := e.Client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "after-change", nil); err != nil {
 			return err
+		}
+		if os.Getenv("EVALS_SCENARIO") == "history_wft_routing" && behavior == enums.VERSIONING_BEHAVIOR_PINNED {
+			if err := rejectPinnedMove(ctx, e, run, ns.GetNamespaceInfo().GetId(), q, mode); err != nil {
+				return err
+			}
 		}
 	}
 	ids := []string{"inline", "queued"}

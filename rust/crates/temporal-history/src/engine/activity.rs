@@ -1,11 +1,13 @@
-//! Embedded, unversioned activity tasks.
+//! Workflow-backed activity dispatch and completion.
 use super::*;
 use crate::tasks::{Task, TaskKind};
 use crate::workflow::activity::clear_started_state;
 use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::{ActivityStart, is_session_activity};
 use temporal_common::error::ErrorKind;
+use temporal_dynamicconfig::keys;
 use temporal_proto::temporal::api::common::v1::{RetryPolicy, WorkflowType};
+use temporal_proto::temporal::api::enums::v1::VersioningBehavior;
 use temporal_proto::temporal::api::history::v1::ActivityTaskCompletedEventAttributes;
 use temporal_proto::temporal::server::api::matchingservice::v1::AddActivityTaskRequest;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
@@ -198,13 +200,6 @@ impl WorkflowApi {
         let poll = req
             .poll_request
             .ok_or_else(|| Error::invalid_argument("Missing activity poll"))?;
-        if poll
-            .worker_version_capabilities
-            .as_ref()
-            .is_some_and(|v| v.use_versioning && !v.deployment_series_name.is_empty())
-        {
-            return Err(Error::NotPorted("versioned activity poll"));
-        }
         let mut lease = self
             .running(
                 &shard,
@@ -225,7 +220,12 @@ impl WorkflowApi {
         if !duplicate && ai.stamp != req.stamp {
             return Err(ServiceError::new(
                 ErrorKind::ObsoleteMatchingTask,
-                "Activity stamp mismatch",
+                format!(
+                    "Activity task rejected; stamp has changed. Id: {},: type: {}, current stamp: {}",
+                    ai.activity_id,
+                    ai.activity_type.as_ref().map_or("", |t| t.name.as_str()),
+                    ai.stamp
+                ),
             )
             .into());
         }
@@ -260,6 +260,45 @@ impl WorkflowApi {
         };
         let event = loader.activity_scheduled_event(state, id).await?;
         if !duplicate {
+            let worker = capabilities::deployment(
+                poll.worker_version_capabilities.as_ref(),
+                poll.deployment_options.as_ref(),
+            )?;
+            let current = state.effective_deployment();
+            let behavior = state.effective_versioning_behavior();
+            capabilities::validate_directive(
+                req.version_directive.as_ref(),
+                behavior,
+                current.as_ref(),
+                req.scheduled_deployment.as_ref(),
+            )?;
+            if state.deployment_transition().is_some() {
+                return Err(ServiceError::activity_start_during_transition().into());
+            }
+            if worker != current && behavior != VersioningBehavior::Pinned {
+                let versions = self
+                    .reset_versions
+                    .as_ref()
+                    .ok_or_else(|| Error::unavailable("missing Matching routing client"))?;
+                let info = state.execution_info();
+                let (target, revision) = versions
+                    .workflow_target(state.namespace().id(), &info.task_queue, &info.workflow_id)
+                    .await?;
+                let newer = keys::USE_REVISION_NUMBER_FOR_WORKER_VERSIONING
+                    .get(&self.dynamic)
+                    .value(state.namespace().name())
+                    && req.task_dispatch_revision_number > revision
+                    && worker.as_ref().map_or("", |d| d.series_name.as_str())
+                        == target.as_ref().map_or("", |d| d.series_name.as_str());
+                if worker == target || newer {
+                    state.start_deployment_transition(
+                        worker.as_ref(),
+                        req.task_dispatch_revision_number,
+                    )?;
+                    Self::persist_request(shard.as_ref(), lease, true).await?;
+                    return Err(ServiceError::activity_start_during_transition().into());
+                }
+            }
             // Keep the original slots when Matching redelivers a start request.
             state.update_activity(id, |ai| ai.limiters = req.limiters)?;
             state.add_activity_task_started(ActivityStart {
@@ -273,8 +312,8 @@ impl WorkflowApi {
                 .filter(|stamp| stamp.use_versioning),
                 redirect_info: req.build_id_redirect_info,
                 worker_control_task_queue: poll.worker_control_task_queue,
+                deployment: worker,
                 started_clock: Some(shard.new_vector_clock()?),
-                ..Default::default()
             })?;
         }
         let ai = state.pending().activity(id).expect("activity started");
@@ -308,10 +347,9 @@ impl WorkflowApi {
                 .clone(),
             ..Default::default()
         };
-        if !duplicate {
-            lease = persist_active(lease, shard.as_ref()).await?;
-        }
-        lease.release()?;
+        // Go commits the workflow update even on a same-request replay. The
+        // activity itself retains its original clock, routing and start time.
+        persist_active(lease, shard.as_ref()).await?.release()?;
         Ok(response)
     }
 

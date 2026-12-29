@@ -326,7 +326,9 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	}
 	id := d.GetNamespaceInfo().GetId()
 	if os.Getenv("FAILBACK_PROMOTED_TIMEOUT") == "true" {
-		return promotedTimeout(ctx, active, standby, standalone, id, held, func() error { return move(standalone, id, 1, 2) })
+		return promotedTimeout(ctx, active, standby, standalone, id, held,
+			func() error { return move(standalone, id, 1, 2) },
+			func() error { return move(standalone, id, 0, 11) })
 	}
 	if terminal {
 		if os.Getenv("FAILBACK_RUN_CLOCK") == "true" {

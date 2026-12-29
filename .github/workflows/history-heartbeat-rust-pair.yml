@@ -1,0 +1,17 @@
+name: Rust History on both sides of promoted heartbeat replication
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [reverse-rust-pair-swap-promoted-heartbeat-retry, reverse-rust-pair-limit-promoted-heartbeat-retry]
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: ${{ matrix.fixture }}
+      global_restore: true
+      history_case: activity_failback_promoted_timeout

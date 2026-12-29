@@ -26,7 +26,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name, namespaceID string, held *failoverActivity, promote func() error) error {
+func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name, namespaceID string, held *failoverActivity, promote, failback func() error) error {
 	interval := 20 * time.Second
 	startTimeout := interval
 	var heartbeat *durationpb.Duration
@@ -175,7 +175,8 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		}
 		fmt.Printf("renewed run=%s count=%d original=%s recorded=%s due=%s\n", run, index+1, original, beat.AsTime(), due)
 	}
-	if cold {
+	receiver := os.Getenv("FAILBACK_REVERSE_RECEIVER")
+	if cold && receiver == "" {
 		if len(staleTimers) != 2 || len(standby.peers) != 2 || os.Getenv("GITHUB_ACTIONS") != "true" {
 			return fmt.Errorf("cold renewal requires two replicated checkpoints and isolated standby History")
 		}
@@ -263,6 +264,11 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 	if err := promote(); err != nil {
 		return err
 	}
+	if receiver != "" {
+		if err := restartHeartbeatReceiver(ctx, active, standby, receiver, query, details, recorded, original); err != nil {
+			return err
+		}
+	}
 	if !overdue && !time.Now().Before(original) {
 		return fmt.Errorf("promotion missed deadline %s", original)
 	}
@@ -292,7 +298,7 @@ func promotedTimeout(ctx context.Context, active, standby *restoreCluster, name,
 		fmt.Printf("renewed attempt still running run=%s after deadline %d by %s count=%d\n", run, n, time.Since(stale), len(offsets))
 	}
 	if policy.MaximumAttempts == 2 {
-		return promotedHeartbeatRetry(ctx, &db, active, query, poll, due, want, policy.InitialInterval.AsDuration())
+		return promotedHeartbeatRetry(ctx, &db, active, query, poll, due, want, policy.InitialInterval.AsDuration(), failback)
 	}
 	var timeoutClose time.Time
 	check := func(ctx context.Context) error {
@@ -367,7 +373,7 @@ func replacePromotedHistory(ctx context.Context, standby *restoreCluster, impl, 
 	return err
 }
 
-func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, source *restoreCluster, query *wf.DescribeActivityExecutionRequest, poll *wf.PollActivityTaskQueueRequest, due time.Time, want *failure.Failure, delay time.Duration) error {
+func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, source *restoreCluster, query *wf.DescribeActivityExecutionRequest, poll *wf.PollActivityTaskQueueRequest, due time.Time, want *failure.Failure, delay time.Duration, failback func() error) error {
 	client := db.restoreCluster.workflow
 	run := uuid.MustParse(query.RunId)
 	requestData, err := db.sql(ctx, fmt.Sprintf(`SELECT data_encoding,coalesce(octet_length(data),-1) FROM chasm_node_maps WHERE run_id=decode('%x','hex') AND chasm_path=convert_to('RequestData','UTF8')`, run[:]))
@@ -396,6 +402,12 @@ func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, source *rest
 	if os.Getenv("FAILBACK_HEARTBEAT_CANCEL") == "true" {
 		return cancelPromotedRetry(ctx, db, source, query, poll, dispatch, details, want)
 	}
+	reverse := os.Getenv("FAILBACK_HEARTBEAT_REVERSE") == "true"
+	if reverse {
+		if _, err := reverseHeartbeat(ctx, db.restoreCluster, source, query, "backoff", dispatch); err != nil {
+			return err
+		}
+	}
 	wait, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	var second *wf.PollActivityTaskQueueResponse
@@ -412,6 +424,11 @@ func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, source *rest
 	}
 	if err := retryStamp(ctx, db, run, dispatch, 2, 2); err != nil {
 		return err
+	}
+	if reverse {
+		if _, err := reverseHeartbeat(ctx, db.restoreCluster, source, query, "pickup", second.StartedTime.AsTime().Add(second.HeartbeatTimeout.AsDuration())); err != nil {
+			return err
+		}
 	}
 	result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("success-" + query.RunId)}}}
 	limit := os.Getenv("FAILBACK_HEARTBEAT_LIMIT") == "true"
@@ -464,12 +481,44 @@ func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, source *rest
 	if err != nil {
 		return err
 	}
+	var replica string
+	if reverse {
+		replica, err = reverseHeartbeat(ctx, db.restoreCluster, source, query, "closed", time.Now().Add(30*time.Second))
+		if err != nil {
+			return err
+		}
+	}
 	if err := noPromotedDelivery(ctx, client, poll, 12*time.Second); err != nil {
 		return err
 	}
 	after, err := check(ctx)
 	if err != nil || after != before {
 		return fmt.Errorf("unstable replacement outcome: %v %v", ctx.Err(), err)
+	}
+	if reverse {
+		if rows, err := standaloneRows(ctx, "global_"+source.name, run); err != nil || rows != replica {
+			return fmt.Errorf("reverse replica changed during duplicate observation: %v", err)
+		}
+		fmt.Printf("reverse heartbeat stable run=%s both databases unchanged for 12s\n", run)
+		if err := failback(); err != nil {
+			return err
+		}
+		if err := noPromotedDelivery(ctx, source.workflow, poll, 12*time.Second); err != nil {
+			return fmt.Errorf("after failback: %w", err)
+		}
+		if rows, err := check(ctx); err != nil || rows != before {
+			return fmt.Errorf("former promoted owner changed after failback: %v", err)
+		}
+		rows, err := reverseHeartbeat(ctx, db.restoreCluster, source, query, "closed", time.Now().Add(30*time.Second))
+		if err != nil || rows != replica {
+			return fmt.Errorf("returned owner changed after failback: %v", err)
+		}
+		if os.Getenv("FAILBACK_RUST_PAIR") == "true" {
+			if err := verifyHeartbeatPair(source, db.restoreCluster); err != nil {
+				return err
+			}
+		}
+		fmt.Printf("heartbeat failback version=11 run=%s terminal rows unchanged no extra token for 12s\n", run)
 	}
 	if limit {
 		fmt.Printf("promoted heartbeat limit run=%s started=%s due=%s closed=%s stamp=2 checkpoint=2 MaximumAttemptsReached exact cause no extra token for 12s\n", run, second.StartedTime.AsTime(), due, closed)
@@ -801,5 +850,168 @@ func compareCanceledNodes(stage, before, after string) error {
 		return fmt.Errorf("cancel %s changed other root metadata: %v -> %v", stage, &roots[0], &roots[1])
 	}
 	fmt.Printf("cancel %s record=%d->%d root transition=2:%d->2:%d data and children unchanged\n", stage, previous, version, previous-1, version-1)
+	return nil
+}
+
+// Check the original owner's local database as well as its public response.
+// Bound intermediate reads by the already scheduled dispatch or timeout.
+func reverseHeartbeat(ctx context.Context, owner, former *restoreCluster, query *wf.DescribeActivityExecutionRequest, phase string, deadline time.Time) (string, error) {
+	run := uuid.MustParse(query.RunId)
+	source, err := owner.workflow.DescribeActivityExecution(ctx, query)
+	if err != nil {
+		return "", err
+	}
+	want := source.GetInfo()
+	if want.GetRunId() != query.RunId || want.GetAttempt() != 2 || want.GetTotalHeartbeatCount() != 2 || (source.GetOutcome() != nil) != (phase == "closed") {
+		return "", fmt.Errorf("unexpected reverse source %s: %v", phase, source)
+	}
+	rows, err := standaloneRows(ctx, "global_"+owner.name, run)
+	if err != nil {
+		return "", err
+	}
+	paths := []string{"LastAttempt", "LastHeartbeat"}
+	if phase == "closed" {
+		paths = append(paths, "Outcome")
+	}
+	nodes := make(map[string]*persistence.ChasmNode)
+	for _, line := range strings.Split(rows, "\n") {
+		fields := strings.Split(line, "|")
+		if len(fields) != 3 {
+			continue
+		}
+		path, err := hex.DecodeString(fields[0])
+		if err != nil {
+			return "", err
+		}
+		for _, key := range paths {
+			if key != string(path) {
+				continue
+			}
+			var metadata persistence.ChasmNodeMetadata
+			raw, err := hex.DecodeString(fields[1])
+			if err != nil || proto.Unmarshal(raw, &metadata) != nil {
+				return "", fmt.Errorf("invalid %s metadata", key)
+			}
+			data, err := hex.DecodeString(fields[2])
+			if err != nil || len(data) == 0 {
+				return "", fmt.Errorf("empty %s data", key)
+			}
+			nodes[key] = &persistence.ChasmNode{Metadata: &metadata, Data: &common.DataBlob{Data: data}}
+		}
+	}
+	// Dispatch alone must not rewrite the scheduled activity between backoff and pickup.
+	count := map[string]int64{"backoff": 4, "pickup": 5, "closed": 6}[phase]
+	version := nodes["LastAttempt"].GetMetadata().GetLastUpdateVersionedTransition()
+	if phase == "closed" {
+		version = nodes["Outcome"].GetMetadata().GetLastUpdateVersionedTransition()
+	}
+	if len(nodes) != len(paths) || version.GetNamespaceFailoverVersion() != 2 || version.GetTransitionCount() != count {
+		return "", fmt.Errorf("invalid reverse %s source nodes=%d transition=%v", phase, len(nodes), version)
+	}
+	var replica string
+	err = awaitRestoreFor(ctx, time.Until(deadline), "reverse heartbeat "+phase, func(call context.Context) error {
+		local, err := standaloneRows(call, "global_"+former.name, run)
+		if err != nil {
+			return err
+		}
+		for _, key := range paths {
+			if err := checkOutboundRow(local, key, nodes[key]); err != nil {
+				return fmt.Errorf("reverse %s: %w", phase, err)
+			}
+		}
+		response, err := former.workflow.DescribeActivityExecution(call, query)
+		got := response.GetInfo()
+		if err != nil || got.GetRunId() != query.RunId || got.GetAttempt() != 2 || got.GetRunState() != want.GetRunState() || got.GetStatus() != want.GetStatus() ||
+			got.GetTotalHeartbeatCount() != 2 || !proto.Equal(got.GetHeartbeatDetails(), want.GetHeartbeatDetails()) || !proto.Equal(got.GetLastHeartbeatTime(), want.GetLastHeartbeatTime()) ||
+			!proto.Equal(got.GetLastStartedTime(), want.GetLastStartedTime()) || !proto.Equal(got.GetNextAttemptScheduleTime(), want.GetNextAttemptScheduleTime()) ||
+			!proto.Equal(got.GetCloseTime(), want.GetCloseTime()) || !proto.Equal(got.GetLastFailure(), want.GetLastFailure()) || !proto.Equal(response.GetOutcome(), source.GetOutcome()) {
+			return fmt.Errorf("reverse %s mismatch source=%v replica=%v err=%v", phase, source, response, err)
+		}
+		replica = local
+		fmt.Printf("reverse heartbeat run=%s phase=%s transition=%v nodes=%v matched\n", run, phase, version, paths)
+		return nil
+	})
+	return replica, err
+}
+
+func verifyHeartbeatPair(former, sender *restoreCluster) error {
+	for _, cell := range []*restoreCluster{former, sender} {
+		if _, err := verifiedExecutable(cell.peers[0].Process.Pid, "rust"); err != nil {
+			return err
+		}
+		if _, err := verifiedExecutable(cell.peers[1].Process.Pid, "go"); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("Rust History pair sender=%d receiver=%d Go peer groups=%d,%d\n", sender.peers[0].Process.Pid, former.peers[0].Process.Pid, sender.peers[1].Process.Pid, former.peers[1].Process.Pid)
+	return nil
+}
+
+// The namespace has moved to the promoted sender. Only restart the old
+// owner's History, leaving both databases and every other process in place.
+func restartHeartbeatReceiver(ctx context.Context, former, sender *restoreCluster, impl string, query *wf.DescribeActivityExecutionRequest, details *common.Payloads, recorded, original time.Time) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || (impl != "go" && impl != "rust") || len(former.peers) != 2 || len(sender.peers) != 2 {
+		return fmt.Errorf("reverse receiver needs two isolated History processes")
+	}
+	old := former.peers[0]
+	if _, err := verifiedExecutable(old.Process.Pid, "go"); err != nil {
+		return err
+	}
+	source := "go"
+	if os.Getenv("FAILBACK_RUST_PAIR") == "true" {
+		source = "rust"
+	}
+	if _, err := verifiedExecutable(sender.peers[0].Process.Pid, source); err != nil {
+		return err
+	}
+	run := uuid.MustParse(query.RunId)
+	db := workerCluster{restoreCluster: former}
+	timers := func() (string, error) {
+		return db.sql(ctx, fmt.Sprintf(`SELECT shard_id,visibility_timestamp,task_id,data_encoding,encode(data,'hex') FROM timer_tasks WHERE position(convert_to('%s','UTF8') IN data)>0 ORDER BY shard_id,visibility_timestamp,task_id`, run))
+	}
+	before, err := standaloneRows(ctx, "global_"+former.name, run)
+	if err != nil {
+		return err
+	}
+	pending, err := timers()
+	if err != nil || pending == "" {
+		return fmt.Errorf("missing former owner timers: %v", err)
+	}
+	if err := old.Process.Kill(); err != nil {
+		return err
+	}
+	former.peers[0] = nil
+	if err := old.Wait(); err == nil || old.ProcessState.Success() {
+		return fmt.Errorf("former owner did not crash")
+	}
+	next, err := former.launch(ctx, os.Getenv(strings.ToUpper(impl)+"_SERVER"), "reverse-receiver-"+impl, "history")
+	if err != nil {
+		return err
+	}
+	former.peers[0] = next
+	if _, err := verifiedExecutable(next.Process.Pid, impl); err != nil || next.Process.Pid == old.Process.Pid {
+		return fmt.Errorf("invalid reverse receiver pid=%d: %v", next.Process.Pid, err)
+	}
+	if err := awaitRestoreFor(ctx, time.Until(original), "reverse receiver reloaded before first deadline", func(call context.Context) error {
+		desc, err := former.workflow.DescribeActivityExecution(call, query)
+		i := desc.GetInfo()
+		if err != nil || i.GetRunId() != query.RunId || i.GetAttempt() != 1 || i.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || i.GetTotalHeartbeatCount() != 2 ||
+			!i.GetLastHeartbeatTime().AsTime().Equal(recorded) || !proto.Equal(i.GetHeartbeatDetails(), details) || desc.GetOutcome() != nil || i.GetCloseTime() != nil {
+			return fmt.Errorf("former owner checkpoint: %v %v", desc, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if after, err := standaloneRows(ctx, "global_"+former.name, run); err != nil || after != before {
+		return fmt.Errorf("receiver restart changed activity rows: %v", err)
+	}
+	if after, err := timers(); err != nil || after != pending {
+		return fmt.Errorf("receiver restart changed physical timer rows: %v", err)
+	}
+	fmt.Printf("reverse receiver=%s pid=%d->%d sender=%s pid=%d run=%s checkpoint=2 rows and timers unchanged\n", impl, old.Process.Pid, next.Process.Pid, source, sender.peers[0].Process.Pid, run)
+	if source == "rust" {
+		return verifyHeartbeatPair(former, sender)
+	}
 	return nil
 }

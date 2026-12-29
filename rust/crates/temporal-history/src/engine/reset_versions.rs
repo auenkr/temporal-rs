@@ -1,4 +1,4 @@
-//! History checks deployment membership before resetting a run or updating its options.
+//! Shared History deployment membership and workflow routing lookups.
 use super::*;
 use async_trait::async_trait;
 use matching::matching_service_server::MatchingService;
@@ -10,9 +10,11 @@ use temporal_proto::temporal::api::workflow::v1::VersioningOverride;
 use temporal_proto::temporal::api::workflowservice::v1::SignalWorkflowExecutionRequest;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_proto::temporal::server::api::matchingservice::v1 as matching;
+use temporal_worker_versioning::membership::MatchingClient;
 use temporal_worker_versioning::membership::{self, Membership, MembershipChecker, MembershipKey};
+use temporal_worker_versioning::routing_info::{RoutingInfo, RoutingInfoCache, RoutingInfoKey};
 use temporal_worker_versioning::{
-    WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX, overrides, version,
+    WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX, deployment_data, overrides, version,
 };
 use tonic::Request;
 use uuid::Uuid;
@@ -56,8 +58,22 @@ impl membership::Cache<MembershipKey, Membership> for Entries {
     }
 }
 
-/// One cache per History host, shared across shards.
+struct RoutingEntries(Lru<RoutingInfoKey, RoutingInfo>);
+
+impl membership::Cache<RoutingInfoKey, RoutingInfo> for RoutingEntries {
+    fn get(&self, key: &RoutingInfoKey) -> Option<RoutingInfo> {
+        self.0.get(key)
+    }
+
+    fn put(&self, key: RoutingInfoKey, value: RoutingInfo) {
+        self.0.put(key, value);
+    }
+}
+
+/// Host-level caches shared across History shards.
 pub struct ResetVersions {
+    client: Arc<Client>,
+    routing: RoutingInfoCache,
     checker: MembershipChecker,
     history: Arc<dyn HistoryService>,
     signaled: Arc<Lru<(String, String), i64>>,
@@ -79,8 +95,18 @@ impl ResetVersions {
             },
         ));
         let cache = membership::MembershipCache::new(Box::new(entries), metrics);
+        let client = Arc::new(Client(matching));
+        let routing = RoutingEntries(Lru::new(
+            keys::ROUTING_INFO_CACHE_MAX_SIZE.get(dynamic).get(),
+            Options {
+                ttl: keys::ROUTING_INFO_CACHE_TTL.get(dynamic).get(),
+                ..Default::default()
+            },
+        ));
         Self {
-            checker: MembershipChecker::new(Arc::new(Client(matching)), Arc::new(cache)),
+            checker: MembershipChecker::new(client.clone(), Arc::new(cache)),
+            client,
+            routing: RoutingInfoCache::new(Box::new(routing), metrics),
             history,
             signaled: Arc::new(Lru::new(
                 keys::REACTIVATION_SIGNAL_DEDUP_CACHE_MAX_SIZE
@@ -89,6 +115,54 @@ impl ResetVersions {
                 Options::default(),
             )),
         }
+    }
+
+    // Cache queue data, never the workflow-specific ramp decision.
+    pub(super) async fn workflow_target(
+        &self,
+        namespace: &str,
+        queue: &str,
+        workflow_id: &str,
+    ) -> Result<(Option<temporal_worker_versioning::Deployment>, i64)> {
+        let key = RoutingInfoKey {
+            namespace_id: namespace.to_owned(),
+            task_queue: queue.to_owned(),
+            task_queue_type: TaskQueueType::Workflow as i32,
+        };
+        let routing = if let Some(hit) = self.routing.get(&key) {
+            hit
+        } else {
+            let request = matching::GetTaskQueueUserDataRequest {
+                namespace_id: key.namespace_id.clone(),
+                task_queue: key.task_queue.clone(),
+                task_queue_type: key.task_queue_type,
+                ..Default::default()
+            };
+            let response = self.client.get_task_queue_user_data(request).await?;
+            let data = response
+                .user_data
+                .and_then(|u| u.data)
+                .and_then(|mut d| d.per_type.remove(&key.task_queue_type))
+                .and_then(|t| t.deployment_data);
+            let info = deployment_data::VersioningInfo::new(data.as_ref());
+            let routing = RoutingInfo {
+                current: info.current,
+                current_revision: info.current_revision,
+                ramping: info.ramping,
+                ramp_percentage: info.ramp_percentage,
+                ramping_revision: info.ramping_revision,
+            };
+            self.routing.put(key, routing.clone());
+            routing
+        };
+        let (target, revision) = deployment_data::target_version(
+            (routing.current.as_ref(), routing.current_revision),
+            (routing.ramping.as_ref(), routing.ramping_revision),
+            routing.ramp_percentage,
+            workflow_id,
+            false,
+        );
+        Ok((target.map(version::to_deployment), revision))
     }
 
     pub(super) async fn validate(

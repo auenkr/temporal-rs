@@ -1,0 +1,26 @@
+name: Versioned History routing
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [history_wft_routing, history_activity_routing, history_activity_ramp]
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: ${{ matrix.scenario }}
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: gofmt -w evals/internal/scenarios/{eager_deployment,history_wft_routing,history_activity_routing,history_activity_ramp}.go evals/cmd/evals/main.go
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-history/src/engine/{tasks,activity,reset_versions}.rs
+          git diff --exit-code
