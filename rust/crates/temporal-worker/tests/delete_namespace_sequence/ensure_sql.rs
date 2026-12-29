@@ -9,8 +9,6 @@ const ENSURE: &str = "EnsureNoExecutionsAdvVisibilityActivity";
 #[ignore = "disposable Actions SQL and loopback gRPC fixture"]
 async fn heartbeat_transport() {
     use temporal_rpc::client::{Connection, Target};
-    use temporal_workflow::worker::{self, Frontend, WorkerConfig};
-    use tokio_util::sync::CancellationToken;
     assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(), "true");
     let port: u16 = std::env::var("ENSURE_FIXTURE_PORT")
         .unwrap()
@@ -22,6 +20,35 @@ async fn heartbeat_transport() {
         Default::default(),
     )
     .unwrap();
+    run_transport(connection,4,"ensure-fixture","stop-rust").await;
+}
+
+#[tokio::test]
+#[ignore="isolated Actions Go Frontend and History"]
+async fn live_retry(){
+    use temporal_proto::temporal::api::workflowservice::v1::DescribeNamespaceRequest;
+    use temporal_rpc::client::{Connection, Target};
+    use temporal_workflow::worker::Frontend;
+    for (key,want) in [("GITHUB_ACTIONS","true"),("SQL_HOST","127.0.0.1"),("DBNAME","temporal_ensure_eval"),("VISIBILITY_DBNAME","temporal_visibility_ensure_eval")] {
+        assert_eq!(std::env::var(key).unwrap(),want);
+    }
+    let id=std::env::var("ENSURE_NS_ID").unwrap();
+    let nonce=std::env::var("ENSURE_NONCE").unwrap();
+    uuid::Uuid::parse_str(&id).unwrap();
+    uuid::Uuid::parse_str(&nonce).unwrap();
+    let connection=Connection::new(Target::Host("127.0.0.1:7233".into()),Default::default()).unwrap();
+    let info=Frontend::new(connection.clone()).describe_namespace(DescribeNamespaceRequest{
+        namespace:"evals-reclaim-full".into(),..Default::default()
+    }).await.unwrap().into_inner().namespace_info.unwrap();
+    assert_eq!(info.id,id);
+    assert_eq!(info.name,"evals-reclaim-full");
+    assert_eq!(info.description,nonce);
+    run_transport(connection,8,"ensure-rust","stop-live-rust").await;
+}
+
+async fn run_transport(connection:temporal_rpc::client::Connection,expected:usize,identity:&str,stop_file:&str){
+    use temporal_workflow::worker::{self, Frontend, WorkerConfig};
+    use tokio_util::sync::CancellationToken;
     let ns = "evals-reclaim-full";
     let counter = Arc::new(Traced(
         Reads(manager().await, Mutex::default()),
@@ -31,11 +58,12 @@ async fn heartbeat_transport() {
         ReclaimVisibility::new(ns, "11111111-1111-4111-8111-111111111111", counter.clone())
             .unwrap()
             .ensure_registry();
-    let mut config = WorkerConfig::new(ns, queue, "ensure-fixture");
+    let mut config = WorkerConfig::new(ns, queue, identity);
     config.activity_pollers = 1;
     config.concurrent_activities = 1;
     let stop = CancellationToken::new();
-    let signal = std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap()).join("stop-rust");
+    let signal = std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap()).join(stop_file);
+    assert!(!signal.exists());
     let shutdown = stop.clone();
     tokio::spawn(async move {
         while !signal.exists() {
@@ -47,7 +75,7 @@ async fn heartbeat_transport() {
         .await
         .unwrap();
     let calls = counter.1.lock().unwrap();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), expected);
     assert!(calls.iter().all(|r| r[5] == 6));
 }
 struct Traced(Reads, Mutex<Vec<Value>>);
