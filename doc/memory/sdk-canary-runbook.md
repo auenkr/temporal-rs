@@ -31,6 +31,9 @@ missing cases and the separate batch accounting failures.
   No external cluster, database or production credentials are needed.
 
 ## Choose a baseline and artifact
+The [History replacement reset follow-up](temporal-sdk-reset-handoff.md)
+adds a separate no-input workflow on `c7a49e537`. Its artifact is
+`temporal-sdk-reset-handoff`. Both directions keep Go peers fixed.
 
 Arm letters are **Frontend, History, Matching, system Worker** in that
 order. `g` means Go and `r` means Rust. Compare with `gggg` in the same
