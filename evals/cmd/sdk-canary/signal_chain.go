@@ -78,8 +78,12 @@ func SignalParent(ctx workflow.Context, packet echoPacket) (echoPacket, error) {
 
 func checkSignalEvents(h *history.History, child bool, peer, peerRun string, packet echoPacket) error {
 	in, out := []string{"begin", "from-activity", "from-child", "finish"}, "to-child"
+	// The child handle targets the current child by ID with ChildWorkflowOnly.
+	// The external reply explicitly targets the original parent run.
+	targetRun := ""
 	if child {
 		in, out = []string{"to-child"}, "from-child"
+		targetRun = peerRun
 	}
 	check := converter.GetDefaultDataConverter()
 	var initiated int64
@@ -110,13 +114,13 @@ func checkSignalEvents(h *history.History, child bool, peer, peerRun string, pac
 			a := e.GetSignalExternalWorkflowExecutionInitiatedEventAttributes()
 			var got echoPacket
 			if initiated != 0 || a.SignalName != out || a.ChildWorkflowOnly != !child || a.WorkflowExecution.GetWorkflowId() != peer ||
-				a.WorkflowExecution.GetRunId() != peerRun || check.FromPayloads(a.Input, &got) != nil || !reflect.DeepEqual(packet, got) {
+				a.WorkflowExecution.GetRunId() != targetRun || check.FromPayloads(a.Input, &got) != nil || !reflect.DeepEqual(packet, got) {
 				return fmt.Errorf("wrong outgoing %s %v", out, a)
 			}
 			initiated = e.EventId
 		case enum.EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_SIGNALED:
 			a := e.GetExternalWorkflowExecutionSignaledEventAttributes()
-			if initiated == 0 || a.InitiatedEventId != initiated || a.WorkflowExecution.GetWorkflowId() != peer || a.WorkflowExecution.GetRunId() != peerRun {
+			if initiated == 0 || a.InitiatedEventId != initiated || a.WorkflowExecution.GetWorkflowId() != peer || a.WorkflowExecution.GetRunId() != targetRun {
 				return fmt.Errorf("wrong acknowledgment %v", a)
 			}
 			ack++
