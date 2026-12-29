@@ -1,9 +1,6 @@
 name: Temporal SDK filtered visibility cursor across Frontend replacement
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-search-pages]
-    paths: [.github/workflows/temporal-sdk-search-pages.yml]
 permissions:
   contents: read
 jobs:
