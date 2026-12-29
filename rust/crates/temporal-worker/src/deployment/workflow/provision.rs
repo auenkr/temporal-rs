@@ -47,76 +47,147 @@ pub fn register_test_provisioning(
         let namespace = namespace.clone();
         let ns_id = ns_id.clone();
         registry.activity(action, move |ctx, input| {
-            dispatch(ctx,input,action,history.clone(),namespace.clone(),ns_id.clone())
+            dispatch(
+                ctx,
+                input,
+                action,
+                history.clone(),
+                namespace.clone(),
+                ns_id.clone(),
+            )
         });
     }
     Ok(())
 }
 
 async fn dispatch(
-    ctx:temporal_workflow::ActivityContext,
-    input:Option<Payloads>,
-    action:&'static str,
-    history:Arc<dyn HistoryService>,
-    namespace:String,
-    ns_id:String,
-)->Result<Option<Payloads>,Error>{
-                if ctx.info.namespace!=namespace{return Err(invalid("unexpected namespace"))}
-                let (version,identity,method,args)=if action==UPDATE{
-                    let req=decode::<UpdateWorkerControllerInstanceInput>(input.as_ref()).map_err(invalid)?;
-                    let args=update_args(&req)?;
-                    (req.version,req.identity,"update-worker-controller-instance",args)
-                }else{
-                    let req=decode::<DeleteWorkerControllerInstanceInput>(input.as_ref()).map_err(invalid)?;
-                    let args=json!({"identity":req.identity});
-                    (req.version,req.identity,"delete-worker-controller-instance",args)
-                };
-                let v=version.ok_or_else(||invalid("missing controller version"))?;
-                if ctx.info.workflow_execution.workflow_id!=format!("{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}",v.deployment_name){return Err(invalid("unexpected deployment parent"))}
-                versions::validate_field(versions::DEPLOYMENT_NAME_FIELD,&v.deployment_name,1000).map_err(invalid)?;
-                versions::validate_field(versions::BUILD_ID_FIELD,&v.build_id,1000).map_err(invalid)?;
-                let id=uuid::Uuid::new_v4().to_string();
-                let workflow_id=format!("temporal-sys-worker-controller-instance:{}:{}",v.deployment_name,v.build_id);
-                let update=api::UpdateWorkflowExecutionRequest{
-                    namespace:namespace.clone(),workflow_execution:Some(WorkflowExecution{workflow_id:workflow_id.clone(),..Default::default()}),
-                    request:Some(Request{meta:Some(Meta{update_id:id.clone(),identity:identity.clone()}),input:Some(Input{name:method.into(),args:Some(value::single(value::json(&args))),..Default::default()}),..Default::default()}),
-                    wait_policy:Some(WaitPolicy{lifecycle_stage:UpdateWorkflowExecutionLifecycleStage::Completed as i32}),..Default::default()
-                };
-                let start=(action==UPDATE).then(||{
+    ctx: temporal_workflow::ActivityContext,
+    input: Option<Payloads>,
+    action: &'static str,
+    history: Arc<dyn HistoryService>,
+    namespace: String,
+    ns_id: String,
+) -> Result<Option<Payloads>, Error> {
+    if ctx.info.namespace != namespace {
+        return Err(invalid("unexpected namespace"));
+    }
+    let (version, identity, method, args) = if action == UPDATE {
+        let req = decode::<UpdateWorkerControllerInstanceInput>(input.as_ref()).map_err(invalid)?;
+        let args = update_args(&req)?;
+        (
+            req.version,
+            req.identity,
+            "update-worker-controller-instance",
+            args,
+        )
+    } else {
+        let req = decode::<DeleteWorkerControllerInstanceInput>(input.as_ref()).map_err(invalid)?;
+        let args = json!({"identity":req.identity});
+        (
+            req.version,
+            req.identity,
+            "delete-worker-controller-instance",
+            args,
+        )
+    };
+    let v = version.ok_or_else(|| invalid("missing controller version"))?;
+    if ctx.info.workflow_execution.workflow_id
+        != format!(
+            "{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}",
+            v.deployment_name
+        )
+    {
+        return Err(invalid("unexpected deployment parent"));
+    }
+    versions::validate_field(versions::DEPLOYMENT_NAME_FIELD, &v.deployment_name, 1000)
+        .map_err(invalid)?;
+    versions::validate_field(versions::BUILD_ID_FIELD, &v.build_id, 1000).map_err(invalid)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let workflow_id = format!(
+        "temporal-sys-worker-controller-instance:{}:{}",
+        v.deployment_name, v.build_id
+    );
+    let update = api::UpdateWorkflowExecutionRequest {
+        namespace: namespace.clone(),
+        workflow_execution: Some(WorkflowExecution {
+            workflow_id: workflow_id.clone(),
+            ..Default::default()
+        }),
+        request: Some(Request {
+            meta: Some(Meta {
+                update_id: id.clone(),
+                identity: identity.clone(),
+            }),
+            input: Some(Input {
+                name: method.into(),
+                args: Some(value::single(value::json(&args))),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        wait_policy: Some(WaitPolicy {
+            lifecycle_stage: UpdateWorkflowExecutionLifecycleStage::Completed as i32,
+        }),
+        ..Default::default()
+    };
+    let start=(action==UPDATE).then(||{
                     let args=json!({"namespace_name":namespace,"namespace_id":ns_id,"deployment_name":v.deployment_name,"build_id":v.build_id,"state":null});
                     let mut start=start_workflow(&namespace,workflow_id,"temporal-sys-worker-controller-instance-workflow",&identity,&id,value::single(value::json(&args)));
                     start.priority=None;
                     start.search_attributes=Some(SearchAttributes{indexed_fields:[(TEMPORAL_NAMESPACE_DIVISION.into(),encode_keyword("TemporalWorkerControllerInstance"))].into()});
                     update_with_start(&ns_id,start,update.clone())
                 });
-                let request=history::UpdateWorkflowExecutionRequest{namespace_id:ns_id,request:Some(update)};
-                loop{
-                    let rpc=async{
-                        if let Some(start)=&start{
-                            history.execute_multi_operation(tonic::Request::new(start.clone())).await.map(|r|r.into_inner().responses.into_iter().find_map(|r|match r.response{Some(Response::UpdateWorkflow(u))=>u.response,_=>None}))
-                        }else{
-                            history.update_workflow_execution(tonic::Request::new(request.clone())).await.map(|r|r.into_inner().response)
-                        }
-                    };
-                    let result=tokio::select!{()=ctx.cancel.cancelled()=>return Err(Error::canceled(None)),r=rpc=>r};
-                    let response=match result{
-                        Err(e) if action==DELETE && e.code()==tonic::Code::NotFound=>return Ok(None),
-                        Err(e)=>return Err(crate::service_error(&e.into())),
-                        Ok(r)=>r.ok_or_else(||invalid("missing controller update response"))?,
-                    };
-                    if response.stage()!=UpdateWorkflowExecutionLifecycleStage::Completed{continue}
-                    return match response.outcome.and_then(|o|o.value){
-                        Some(Value::Success(_)) if action==DELETE=>Ok(None),
-                        Some(Value::Success(payloads))=>summary(&payloads),
-                        Some(Value::Failure(f))=> {
-                            use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;
-                            if matches!(f.failure_info,Some(FailureInfo::ApplicationFailureInfo(ref info)) if info.r#type=="InvalidArgument"){
-                                Err(invalid(f.message))
-                            }else{Err(Error::application(f.message,"Internal",false))}
-                        },
-                        None=>Err(invalid("missing controller outcome")),
-                    };
+    let request = history::UpdateWorkflowExecutionRequest {
+        namespace_id: ns_id,
+        request: Some(update),
+    };
+    loop {
+        let rpc = async {
+            if let Some(start) = &start {
+                history
+                    .execute_multi_operation(tonic::Request::new(start.clone()))
+                    .await
+                    .map(|r| {
+                        r.into_inner()
+                            .responses
+                            .into_iter()
+                            .find_map(|r| match r.response {
+                                Some(Response::UpdateWorkflow(u)) => u.response,
+                                _ => None,
+                            })
+                    })
+            } else {
+                history
+                    .update_workflow_execution(tonic::Request::new(request.clone()))
+                    .await
+                    .map(|r| r.into_inner().response)
+            }
+        };
+        let result =
+            tokio::select! {()=ctx.cancel.cancelled()=>return Err(Error::canceled(None)),r=rpc=>r};
+        let response = match result {
+            Err(e) if action == DELETE && e.code() == tonic::Code::NotFound => return Ok(None),
+            Err(e) => return Err(crate::service_error(&e.into())),
+            Ok(r) => r.ok_or_else(|| invalid("missing controller update response"))?,
+        };
+        if response.stage() != UpdateWorkflowExecutionLifecycleStage::Completed {
+            continue;
+        }
+        return match response.outcome.and_then(|o| o.value) {
+            Some(Value::Success(_)) if action == DELETE => Ok(None),
+            Some(Value::Success(payloads)) => summary(&payloads),
+            Some(Value::Failure(f)) => {
+                use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;
+                if matches!(f.failure_info,Some(FailureInfo::ApplicationFailureInfo(ref info)) if info.r#type=="InvalidArgument")
+                {
+                    Err(invalid(f.message))
+                } else {
+                    Err(Error::application(f.message, "Internal", false))
                 }
+            }
+            None => Err(invalid("missing controller outcome")),
+        };
+    }
 }
 
 fn update_args(req: &UpdateWorkerControllerInstanceInput) -> Result<Json, Error> {
@@ -200,40 +271,63 @@ fn summary(payloads: &Payloads) -> Result<Option<Payloads>, Error> {
 }
 
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
-    use temporal_proto::temporal::api::compute::v1::{ComputeConfigScalingGroup, ComputeConfigScalingGroupUpdate,ComputeProvider,ComputeScaler};
+    use temporal_proto::temporal::api::compute::v1::{
+        ComputeConfigScalingGroup, ComputeConfigScalingGroupUpdate, ComputeProvider, ComputeScaler,
+    };
 
-    fn input(provider:&str,endpoint:&str,scaler:&str)->UpdateWorkerControllerInstanceInput{
-        let group=ComputeConfigScalingGroup{
-            task_queue_types:vec![1],
-            provider:Some(ComputeProvider{r#type:provider.into(),nexus_endpoint:endpoint.into(),..Default::default()}),
-            scaler:Some(ComputeScaler{r#type:scaler.into(),..Default::default()}),
+    fn input(provider: &str, endpoint: &str, scaler: &str) -> UpdateWorkerControllerInstanceInput {
+        let group = ComputeConfigScalingGroup {
+            task_queue_types: vec![1],
+            provider: Some(ComputeProvider {
+                r#type: provider.into(),
+                nexus_endpoint: endpoint.into(),
+                ..Default::default()
+            }),
+            scaler: Some(ComputeScaler {
+                r#type: scaler.into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
-        UpdateWorkerControllerInstanceInput{
-            upsert_scaling_groups:[("primary".into(),ComputeConfigScalingGroupUpdate{scaling_group:Some(group),update_mask:None})].into(),
+        UpdateWorkerControllerInstanceInput {
+            upsert_scaling_groups: [(
+                "primary".into(),
+                ComputeConfigScalingGroupUpdate {
+                    scaling_group: Some(group),
+                    update_mask: None,
+                },
+            )]
+            .into(),
             ..Default::default()
         }
     }
 
     #[test]
-    fn local_provider_only(){
-        let request=input("test-invoke","","no-sync");
+    fn local_provider_only() {
+        let request = input("test-invoke", "", "no-sync");
         assert!(update_args(&request).is_ok());
-        for other in [input("other","","no-sync"),input("test-invoke","endpoint","no-sync"),input("test-invoke","","other")] {
+        for other in [
+            input("other", "", "no-sync"),
+            input("test-invoke", "endpoint", "no-sync"),
+            input("test-invoke", "", "other"),
+        ] {
             assert!(update_args(&other).is_err());
         }
     }
 
     #[test]
-    fn rejects_mutating_existing_groups(){
-        let mut request=input("test-invoke","","no-sync");
+    fn rejects_mutating_existing_groups() {
+        let mut request = input("test-invoke", "", "no-sync");
         request.remove_scaling_groups.push("secondary".into());
         assert!(update_args(&request).is_err());
         request.remove_scaling_groups.clear();
-        request.upsert_scaling_groups.get_mut("primary").unwrap().update_mask=Some(Default::default());
+        request
+            .upsert_scaling_groups
+            .get_mut("primary")
+            .unwrap()
+            .update_mask = Some(Default::default());
         assert!(update_args(&request).is_err());
     }
 }
-

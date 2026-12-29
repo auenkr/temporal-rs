@@ -1,0 +1,16 @@
+# Live test controller provisioning and rollback
+
+Integrate the cumulative delta from `ebbdfee53` on `wip/dec30-provision-live`. Keep the final manual-only deployment-provision-live workflow. The earlier source inspection and selective pushes are intermediate revisions.
+
+The isolated Rust parent uses History ExecuteMultiOperation to start or update a canonical controller with one request ID across short waits. It sends a JSON scaling group to the pinned Go controller, projects the reported summary into the version start and parent state, and sends the compensating delete through History if version startup fails. The driver uses loopback services, a UUID-scoped evals-deployment namespace, a private Rust parent queue, and a disposable PostgreSQL database. Go processes controller and version tasks. Only test-invoke and no-sync are selected. No normal server registration or stock activation changed.
+
+## Evidence
+
+* [Pinned contract](https://github.com/auenkr/temporal-rs/actions/runs/52594635447) and [admission rules](https://github.com/auenkr/temporal-rs/actions/runs/52595375675) came from the Go module pinned at 782664acf475 by server 6f1263af4e13f70502187053004d4680d582e043.
+* [Rust cases](https://github.com/auenkr/temporal-rs/actions/runs/52597309501/job/162753877891) at `05ec13c70` passed creation and rollback in [artifact 18178181232](https://github.com/auenkr/temporal-rs/actions/runs/52597309501/artifacts/18178181232). The overall run failed because public Frontend correctly rejected the Go parent's reserved queue before those two Go cases could start.
+* [Go cases](https://github.com/auenkr/temporal-rs/actions/runs/52599513716/job/162761471665) at `e9bcf3256` retained the rejection assertion and started the Go parent through History as the system client does. Both passed in [artifact 18178241664](https://github.com/auenkr/temporal-rs/actions/runs/52599513716/artifacts/18178241664).
+* [Guard checks](https://github.com/auenkr/temporal-rs/actions/runs/52600657054/job/162765379996) passed two focused tests and library Clippy after extracting dispatch from the registration closure. Runner formatting was applied. The final manual fixture runs both implementations. Live evidence is from separate runs before that extraction.
+
+Both successful cases completed controller update and version start. The test queried the actual controller provider type, payload, task types and scaler, checked the summary in parent and version start input, and retried the same creation request without replacing either chain. For rollback the Go checkout injects an activity error for the exact rollback deployment and the Rust fixture refuses the rollback start before forwarding to History. Both showed two completed activities and one failed start in order, empty parent versions, no version workflow and a completed controller. The fault is synthetic. Provisioning and cleanup RPCs are live.
+
+This is a test-only client. It does not implement the Go client's dynamic enablement or visibility count limit, general provider selection, scaling changes, cloud calls, production admission, or public create RPC. Keep stock paths disabled. The controller and version workflow implementations in both cases were Go.

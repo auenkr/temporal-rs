@@ -1,38 +1,10 @@
 name: Isolated controller provisioning
 on:
-  push:
-    branches: [wip/dec30-provision-live]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  guards:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          submodules: true
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: rust
-      - working-directory: rust
-        run: |
-          rustup toolchain install --no-self-update
-          rustfmt --edition 2024 crates/temporal-worker/src/deployment/workflow/provision.rs
-          git diff -- crates > ../format.patch
-          cargo test --locked -p temporal-worker --lib deployment::workflow::provision::tests
-          cargo clippy --locked -p temporal-worker --lib -- -D warnings
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: guards
-          path: format.patch
   lifecycle:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
