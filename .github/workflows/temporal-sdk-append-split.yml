@@ -1,7 +1,5 @@
 name: Temporal SDK history node before mutable state
 on:
-  push:
-    branches: [wip/dec29-sdk-append-split]
   workflow_dispatch:
 permissions:
   contents: read
