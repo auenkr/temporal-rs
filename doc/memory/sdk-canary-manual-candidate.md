@@ -12,9 +12,10 @@ route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
 1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
-contains thirteen workflows with workflow_dispatch only. It includes the
+contains fourteen workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
-branches or validation triggers. No production service files changed.
+branches or validation triggers. The cold replay adds one History runtime
+change after the thirteen-workflow suite.
 
 | Workflow | True inputs (all others default false) | Checks |
 |---|---|---|
@@ -39,6 +40,7 @@ branches or validation triggers. No production service files changed.
 | Temporal SDK in-flight append recovery | none | Retry identical signals interrupted before insert and after commit |
 | Temporal SDK in-flight append recovery | reverse | Interrupt Rust before insertion and Go after commit |
 | Temporal SDK history node before mutable state | none | Interrupt each History owner after the node commits and before mutable state records the signal |
+| Temporal SDK cold split replay | none | Compare fresh Go and Rust page boundaries and SDK replay on the same split History databases |
 | Public workflow batch cancellation | none | Cancel three explicit workflow runs with Go or Rust system Worker and preserve the untargeted control |
 | Public workflow batch cancellation | visibility_query | Select three of five application workflows and trace the system Worker listing pages |
 | Public workflow batch cancellation | capped_query | Apply a namespace page cap of two and verify both system Workers follow the cursor |
@@ -544,3 +546,46 @@ to the retry. The six SQL mutation checks were verified from that log.
 No fresh SQL was executed and no services were started. Database
 reconciliation belongs to the source jobs. Separate experimental batch
 handoff failures are outside this passing suite.
+
+## Cold replay after split writes
+
+On 0cda125b3 take **5891597a9** (runbook), **e9ce7b3f7** (manual
+fixture through f9459f719) and **7c41fcb58** (History page fill).
+Skip the last pick if 80767b680 or the equivalent Rust hunk from
+ccfd5c385 is present. Only the public History read changes. It fills
+pages across superseded storage transactions. Keep the experimental
+batch handoff diagnostic separate.
+
+The [source comparison](temporal-sdk-split-cold.md) used new server
+and SDK processes on the existing databases. The integrated launcher
+allows static rrrr in History transfer mode only for a verified cold
+split reader. Both readers reuse the History manifest and skip namespace
+registration. The ordinary all-Go control and live rggg interruption
+retain their original guards.
+
+| Source run | Artifact | Expected result under the integrated checker |
+|---|---|---|
+| 52503166233 | 18138250667 | Reject Rust empty intermediate pages 200 and 204 at size 1 |
+| 52505142754 | 18137358631 | Match all Go and Rust page lengths for sizes 1, 3 and 17 |
+
+[Separate focused tests](https://github.com/auenkr/temporal-rs/actions/runs/52506946736/job/162442800127)
+at c9ad34b89 passed all four WorkflowApi cases. Restoring the single
+read reproduced three failures involving empty intermediate pages,
+continuation at exhaustion and short reads. The exact-limit case
+passed both ways. Test-only pick 4b9b13812 remains separate.
+
+[Actions 52506982407, job 162442919518](https://github.com/auenkr/temporal-rs/actions/runs/52506982407/job/162442919518)
+passed at bdfec856, adding only the temporary verifier to 7c41fcb58.
+It built the Go and Rust binaries, checked all 14 manual triggers and
+replayed the previous 23 sources plus both cold archives with revision
+and digest checks. The original trace failed as expected. The corrected
+archive passed 18 closed runs and 82 public rejection controls. Both
+readers took 220, 74 and 14 pages respectively. Only sizes 1 and 17
+had empty terminal pages. SQL reports matched before and after both
+reads, including selected transactions at nodes 329 and 333, six split
+controls and 15 ordinary controls.
+
+Both valid launcher arms reached the missing-manifest check. Mixed
+readers, live readers, missing split or verification flags and ordinary
+static rrrr transfer were rejected before startup. This was an archive
+replay with no new services, database queries or live handoffs.
