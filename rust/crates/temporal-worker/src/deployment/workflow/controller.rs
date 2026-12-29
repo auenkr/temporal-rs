@@ -113,7 +113,10 @@ pub fn register_test_controller(
         let scope = namespace.clone();
         registry.activity(action, move |ctx, input| {
             let allowed = ctx.info.namespace == scope
-                && matches!(ctx.info.task_queue.as_str(), "eval-provision-parent" | SWITCH)
+                && matches!(
+                    ctx.info.task_queue.as_str(),
+                    "eval-provision-parent" | SWITCH
+                )
                 && ctx.info.workflow_type == CONTROLLER
                 && ctx
                     .info
@@ -185,19 +188,30 @@ async fn run_controller(
     let mut restored = Controller::default();
     let mut carried = args["state"].clone();
     if switching {
-        if workflow_version(&ctx, || 3) != 3 { return Err(invalid("unsupported controller revision").into()); }
+        if workflow_version(&ctx, || 3) != 3 {
+            return Err(invalid("unsupported controller revision").into());
+        }
         let now = ctx.now();
         if carried.is_null() {
             carried = json!({"create_time":{"seconds":now.timestamp(),"nanos":now.timestamp_subsec_nanos()},"scaling_state":null});
         } else {
-            if !carried["pending_task_add_signals"].is_null() || !carried["scaling_state"].is_null() && carried["scaling_state"] != json!({}) {
+            if !carried["pending_task_add_signals"].is_null()
+                || !carried["scaling_state"].is_null() && carried["scaling_state"] != json!({})
+            {
                 return Err(invalid("unsupported pending controller work").into());
             }
-            restored.groups = serde_json::from_value(carried["spec"]["scaling_group_specs"].clone()).map_err(invalid)?;
+            restored.groups =
+                serde_json::from_value(carried["spec"]["scaling_group_specs"].clone())
+                    .map_err(invalid)?;
             validate(&restored.groups)?;
             restored.validation = Some(carried["validation_state"].clone());
         }
-        restored.conflict = Some(carried["conflict_token"].as_str().map(str::to_owned).unwrap_or_else(||STANDARD.encode(token(&ctx))));
+        restored.conflict = Some(
+            carried["conflict_token"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| STANDARD.encode(token(&ctx))),
+        );
         ctx.upsert_memo(Memo{fields:[("WorkerControllerInstanceMemo".into(),value::json(&json!({"deployment_name":name,"build_id":build,"create_time":carried["create_time"]})))].into()});
     }
     let state = Arc::new(Mutex::new(restored));
@@ -214,11 +228,30 @@ async fn run_controller(
         "update-worker-controller-instance",
         decode_update,
         move |change| {
-            if change.upsert_scaling_groups.is_empty() && change.remove_scaling_groups.as_ref().is_none_or(Vec::is_empty) {
-                return Err(Error::application("no change found","FailedPrecondition",true));
+            if change.upsert_scaling_groups.is_empty()
+                && change
+                    .remove_scaling_groups
+                    .as_ref()
+                    .is_none_or(Vec::is_empty)
+            {
+                return Err(Error::application(
+                    "no change found",
+                    "FailedPrecondition",
+                    true,
+                ));
             }
-            if change.conflict_token.is_some() && change.conflict_token != check.lock().unwrap_or_else(PoisonError::into_inner).conflict {
-                return Err(Error::application("conflict token mismatch","FailedPrecondition",true));
+            if change.conflict_token.is_some()
+                && change.conflict_token
+                    != check
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .conflict
+            {
+                return Err(Error::application(
+                    "conflict token mismatch",
+                    "FailedPrecondition",
+                    true,
+                ));
             }
             Ok(())
         },
@@ -240,28 +273,48 @@ async fn run_controller(
         ctx.wait_until(|| false).await?;
         return Ok(None);
     }
-    ctx.get_version("taskAddSignalQueueLimit",-1,1);
-    ctx.get_version("timerSelector",-1,1);
+    ctx.get_version("taskAddSignalQueueLimit", -1, 1);
+    ctx.get_version("timerSelector", -1, 1);
     let now = ctx.now();
     let poll = &carried["next_poll_time"];
     let remaining = if let Some(seconds) = poll["seconds"].as_i64() {
-        let deadline = chrono::DateTime::from_timestamp(seconds,poll["nanos"].as_u64().unwrap_or_default() as u32).ok_or_else(||invalid("bad poll deadline"))?;
-        (deadline-now).num_nanoseconds().filter(|n|*n>0).ok_or_else(||invalid("poll outside test window"))?
+        let deadline = chrono::DateTime::from_timestamp(
+            seconds,
+            poll["nanos"].as_u64().unwrap_or_default() as u32,
+        )
+        .ok_or_else(|| invalid("bad poll deadline"))?;
+        (deadline - now)
+            .num_nanoseconds()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("poll outside test window"))?
     } else {
-        carried["next_poll_time"] = json!({"seconds":now.timestamp()+300,"nanos":now.timestamp_subsec_nanos()});
+        carried["next_poll_time"] =
+            json!({"seconds":now.timestamp()+300,"nanos":now.timestamp_subsec_nanos()});
         300_000_000_000
     };
-    let stats = ctx.new_timer(Duration::from_nanos(remaining),"");
-    let periodic = ctx.new_timer(Duration::from_secs(21600),"");
-    ctx.wait_until(|| stats.is_ready() || periodic.is_ready() || (ctx.all_handlers_finished() && finish.lock().unwrap_or_else(PoisonError::into_inner).dirty)).await?;
-    if stats.is_ready() || periodic.is_ready() {return Err(invalid("periodic controller work unsupported").into());}
+    let stats = ctx.new_timer(Duration::from_nanos(remaining), "");
+    let periodic = ctx.new_timer(Duration::from_secs(21600), "");
+    ctx.wait_until(|| {
+        stats.is_ready()
+            || periodic.is_ready()
+            || (ctx.all_handlers_finished()
+                && finish.lock().unwrap_or_else(PoisonError::into_inner).dirty)
+    })
+    .await?;
+    if stats.is_ready() || periodic.is_ready() {
+        return Err(invalid("periodic controller work unsupported").into());
+    }
     let data = finish.lock().unwrap_or_else(PoisonError::into_inner);
     carried["spec"] = json!({"scaling_group_specs":data.groups});
     carried["validation_state"] = json!(data.validation);
     carried["conflict_token"] = json!(data.conflict);
     let mut next = args;
     next["state"] = carried;
-    Err(Exit::ContinueAsNew(Box::new(ContinueAsNew{workflow_type:CONTROLLER.into(),input:Some(value::single(value::json(&next))),..Default::default()})))
+    Err(Exit::ContinueAsNew(Box::new(ContinueAsNew {
+        workflow_type: CONTROLLER.into(),
+        input: Some(value::single(value::json(&next))),
+        ..Default::default()
+    })))
 }
 
 async fn apply(
@@ -286,7 +339,10 @@ async fn apply(
             .await?;
         let receipt = ctx
             .execute_activity(
-                temporal_workflow::ActivityOptions {start_to_close:Duration::from_secs(30),..creation::activity_options(1)},
+                temporal_workflow::ActivityOptions {
+                    start_to_close: Duration::from_secs(30),
+                    ..creation::activity_options(1)
+                },
                 REGISTER,
                 [value::json(&next)],
             )
@@ -300,7 +356,7 @@ async fn apply(
         {
             return Err(invalid("incomplete test provider registration"));
         }
-        let status = json!({"last_validation_time":now.to_rfc3339(),"status":"success"});
+        let status = json!({"last_validation_time":now.to_rfc3339_opts(chrono::SecondsFormat::AutoSi,true),"status":"success"});
         {
             let mut data = state.lock().unwrap_or_else(PoisonError::into_inner);
             data.validation = Some(status.clone());

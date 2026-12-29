@@ -44,7 +44,12 @@ impl HistoryService for History {
                 .task_queue
                 .as_mut()
                 .ok_or_else(|| Status::invalid_argument("missing controller queue"))?
-                .name = if env::var("CONTROLLER_SWITCH").as_deref() == Ok("1") {"eval-controller-switch"} else {"eval-provision-parent"}.into();
+                .name = if env::var("CONTROLLER_SWITCH").as_deref() == Ok("1") {
+                "eval-controller-switch"
+            } else {
+                "eval-provision-parent"
+            }
+            .into();
         }
         self.0.clone().execute_multi_operation(request).await
     }
@@ -93,7 +98,9 @@ async fn main() -> anyhow::Result<()> {
     if controller.is_some() {
         anyhow::ensure!(switching && env::var("PROVISION_RUST_CONTROLLER")? == "1");
     }
-    if env::var("PROVISION_RUST_CONTROLLER").as_deref() == Ok("1") && (!switching || controller.is_some()) {
+    if env::var("PROVISION_RUST_CONTROLLER").as_deref() == Ok("1")
+        && (!switching || controller.is_some())
+    {
         anyhow::ensure!(env::var("PROVISION_SCALING")? == "1");
         temporal_worker::deployment::workflow::register_test_controller(
             &mut registry,
@@ -105,19 +112,34 @@ async fn main() -> anyhow::Result<()> {
     if let Some(identity) = controller {
         if identity == "replay" {
             use prost::Message;
-            use temporal_proto::temporal::api::{common::v1::WorkflowExecution,history::v1::History};
             use std::io::Read;
+            use temporal_proto::temporal::api::{
+                common::v1::WorkflowExecution, history::v1::History,
+            };
             let mut bytes = Vec::new();
             std::io::stdin().read_to_end(&mut bytes)?;
             let history = History::decode(bytes.as_slice())?;
-            let execution = WorkflowExecution{workflow_id:"temporal-sys-worker-controller-instance:eval-rust-created:created".into(),run_id:env::var("SWITCH_RUN")?};
-            temporal_workflow::replay(Arc::new(registry),&namespace,execution,history).await.map_err(|e|anyhow::anyhow!("{e:?}"))?;
+            let execution = WorkflowExecution {
+                workflow_id: "temporal-sys-worker-controller-instance:eval-rust-created:created"
+                    .into(),
+                run_id: env::var("SWITCH_RUN")?,
+            };
+            temporal_workflow::replay(Arc::new(registry), &namespace, execution, history)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
             return Ok(());
         }
         anyhow::ensure!(identity.starts_with("rust-switch-"));
-        let conn = Connection::new(Target::Host("127.0.0.1:7233".into()),Options::default()).map_err(anyhow::Error::msg)?;
-        let config = worker::WorkerConfig::new(&namespace,"eval-controller-switch",&identity);
-        worker::run(worker::Frontend::new(conn),config,Arc::new(registry),CancellationToken::new()).await?;
+        let conn = Connection::new(Target::Host("127.0.0.1:7233".into()), Options::default())
+            .map_err(anyhow::Error::msg)?;
+        let config = worker::WorkerConfig::new(&namespace, "eval-controller-switch", &identity);
+        worker::run(
+            worker::Frontend::new(conn),
+            config,
+            Arc::new(registry),
+            CancellationToken::new(),
+        )
+        .await?;
         return Ok(());
     }
     let history = History(HistoryServiceClient::connect("http://127.0.0.1:7234").await?);

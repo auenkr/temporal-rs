@@ -86,9 +86,11 @@ workercontroller.scaling_algorithms.enabled:
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	require.NoError(t, cmd.Start())
 	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
-	switching:=os.Getenv("CONTROLLER_SWITCH")=="1"
-    for _, owner := range []string{"go", "rust"} {
-        if switching && owner=="go" {continue}
+	switching := os.Getenv("CONTROLLER_SWITCH") == "1"
+	for _, owner := range []string{"go", "rust"} {
+		if switching && owner == "go" {
+			continue
+		}
 		for _, build := range []string{"created", "rollback"} {
 			if os.Getenv("PROVISION_SCALING") == "1" && build == "rollback" {
 				continue
@@ -106,12 +108,12 @@ workercontroller.scaling_algorithms.enabled:
 				}
 				absent(version)
 				absent(controller)
-                var sw *controllerSwitch
-                if switching {
-                    sw=&controllerSwitch{t:t,ctx:ctx,cli:cli,env:cmd.Env,id:controller}
-                    sw.start("rust-switch-create")
-                    defer func(){sw.stop()}()
-                }
+				var sw *controllerSwitch
+				if switching {
+					sw = &controllerSwitch{t: t, ctx: ctx, cli: cli, env: cmd.Env, id: controller}
+					sw.start("rust-switch-create")
+					defer func() { sw.stop() }()
+				}
 				queue := primitives.PerNSWorkerTaskQueue
 				if owner == "rust" {
 					queue = "eval-provision-parent"
@@ -217,8 +219,11 @@ workercontroller.scaling_algorithms.enabled:
 					require.Equal(t, vid, first(version))
 					require.Equal(t, cid, first(controller))
 					if os.Getenv("PROVISION_SCALING") == "1" {
-						if sw!=nil {sw.run=cid;sw.advance("go-switch-add")}
-                        verifyScaling(t, ctx, cli, owner, ns, name, build, parent, version, controller, expected, req.RequestId,sw)
+						if sw != nil {
+							sw.run = cid
+							sw.advance("go-switch-add")
+						}
+						verifyScaling(t, ctx, cli, owner, ns, name, build, parent, version, controller, expected, req.RequestId, sw)
 						if !switching && os.Getenv("PROVISION_RUST_CONTROLLER") == "1" && owner == "rust" {
 							it := cli.GetWorkflowHistory(ctx, controller, cid, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 							var updates, tasks, checks int
@@ -265,7 +270,7 @@ workercontroller.scaling_algorithms.enabled:
 	require.Equal(t, initial, servers.PIDs())
 }
 
-func verifyScaling(t *testing.T, ctx context.Context, cli client.Client, owner, ns, name, build, parent, version, controller string, expected *compute.ComputeConfigSummary, createID string,sw *controllerSwitch) {
+func verifyScaling(t *testing.T, ctx context.Context, cli client.Client, owner, ns, name, build, parent, version, controller string, expected *compute.ComputeConfigSummary, createID string, sw *controllerSwitch) {
 	t.Helper()
 	key := name + "." + build
 	current := func() string {
@@ -383,7 +388,9 @@ func verifyScaling(t *testing.T, ctx context.Context, cli client.Client, owner, 
 		require.Positive(t, after)
 		require.Equal(t, validation+1, signals)
 		t.Logf("summary counts step=%s total=%d validation=%d", step, signals, validation)
-		if sw!=nil {sw.advance(map[string]string{"add":"rust-switch-patch","patch":"go-switch-remove","remove":"rust-switch-final"}[step])}
-        t.Logf("verified scaling %s groups=%d completions=%d signals=%d", step, len(expected.ScalingGroups), completed, signals-validation)
+		if sw != nil {
+			sw.advance(map[string]string{"add": "rust-switch-patch", "patch": "go-switch-remove", "remove": "rust-switch-final"}[step])
+		}
+		t.Logf("verified scaling %s groups=%d completions=%d signals=%d", step, len(expected.ScalingGroups), completed, signals-validation)
 	}
 }
