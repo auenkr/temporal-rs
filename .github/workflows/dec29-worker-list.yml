@@ -82,7 +82,8 @@ jobs:
           failed=0
           target=rust
           if [[ "$LIST_HISTORY" == rust ]]; then target=go; fi
-          for frontend in go rust; do
+          # Only the two incomplete cases from 52513774744.
+          for frontend in "$target"; do
             export LIST_FRONTEND="$frontend" DBNAME="temporal_list_$frontend" VISIBILITY_DBNAME="temporal_visibility_list_$frontend"
             export RESULTS="$GITHUB_WORKSPACE/results/$frontend"
             mkdir "$RESULTS"
