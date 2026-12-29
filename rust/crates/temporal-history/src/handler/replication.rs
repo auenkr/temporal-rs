@@ -309,9 +309,12 @@ impl Sender {
             return Ok(None);
         }
         if self.target_count != services.config.shard_count
-            && !matches!(&task.kind, TaskKind::HistoryReplication(_))
+            && !matches!(
+                &task.kind,
+                TaskKind::HistoryReplication(_) | TaskKind::SyncActivity { .. }
+            )
         {
-            return Err(Error::NotPorted("unequal-shard non-HistoryV2 replication"));
+            return Err(Error::NotPorted("unsupported mapped task"));
         }
         if let TaskKind::SyncVersionedTransition(ref sync) = task.kind {
             use temporal_proto::temporal::server::api::replication::v1 as rep;

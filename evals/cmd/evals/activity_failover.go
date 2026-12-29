@@ -290,7 +290,10 @@ type failoverActivity struct {
 }
 
 func beginFailoverActivity(ctx context.Context, active *restoreCluster, name string) (*failoverActivity, error) {
-	r := smokeStartRequest(name)
+	return startFailoverActivity(ctx, active, name, smokeStartRequest(name))
+}
+
+func startFailoverActivity(ctx context.Context, active *restoreCluster, name string, r *wf.StartWorkflowExecutionRequest) (*failoverActivity, error) {
 	r.WorkflowExecutionTimeout = durationpb.New(8 * time.Minute)
 	var start *wf.StartWorkflowExecutionResponse
 	var err error
