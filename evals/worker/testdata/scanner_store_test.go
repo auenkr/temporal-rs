@@ -39,11 +39,47 @@ import (
 	"go.temporal.io/server/service/worker/scanner"
 	scannerhistory "go.temporal.io/server/service/worker/scanner/history"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// Only scanner clients use this loopback proxy. All cluster traffic stays
+// on the original History listener.
+type scannerFault struct {
+	historyservice.UnimplementedHistoryServiceServer
+	upstream historyservice.HistoryServiceClient
+	early    string
+	later    string
+	mu       sync.Mutex
+	phase    int
+	reads    [2][2]int
+}
+
+func (f *scannerFault) DescribeMutableState(ctx context.Context, req *historyservice.DescribeMutableStateRequest) (*historyservice.DescribeMutableStateResponse, error) {
+	run := req.GetExecution().GetRunId()
+	f.mu.Lock()
+	phase := f.phase
+	if run == f.early && phase == 0 && f.reads[0][0] == 0 {
+		f.reads[0][0]++
+		f.mu.Unlock()
+		return nil, status.Error(codes.Unavailable, "one transient scanner inspection")
+	}
+	f.mu.Unlock()
+	resp, err := f.upstream.DescribeMutableState(ctx, req)
+	if err == nil && (run == f.early || run == f.later) {
+		f.mu.Lock()
+		if run == f.early {
+			f.reads[phase][0]++
+		} else {
+			f.reads[phase][1]++
+		}
+		f.mu.Unlock()
+	}
+	return resp, err
+}
 
 func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side string, resume bool, cmd *exec.Cmd, server *cluster.Cluster) {
 	const inventory = "temporal_history_inventory_eval"
@@ -84,7 +120,15 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	must(err)
 	manager := persistence.NewExecutionManager(store, serialization.NewSerializer(), nil, log.NewNoopLogger(), func() int { return 4 << 20 }, func() bool { return false })
 	defer manager.Close()
-	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, resp any, cc *grpc.ClientConn, next grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	transient := os.Getenv("SCANNER_TRANSIENT") == "1"
+	endpoint := "127.0.0.1:7234"
+	if transient {
+		if !crash || plugin != "postgres12" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_PORT") != "5432" {
+			t.Fatal("transient scanner requires disposable PostgreSQL crash fixture")
+		}
+		endpoint = "127.0.0.1:17234"
+	}
+	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, resp any, cc *grpc.ClientConn, next grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if err := next(ctx, method, req, resp, cc, opts...); err != nil {
 			return serviceerror.FromStatus(status.Convert(err))
 		}
@@ -113,6 +157,28 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	}
 	live, closed := start("live"), start("closed")
 	must(cli.TerminateWorkflow(ctx, closed.GetID(), closed.GetRunID(), "fixture"))
+	var fault scannerFault
+	probes := map[int]client.WorkflowRun{}
+	if transient {
+		for _, i := range []int{2, 180} {
+			id := fmt.Sprintf("probe-%d", i)
+			for common.WorkflowIDToHistoryShard(nsid, id, 4) != 1 {
+				id += "x"
+			}
+			probes[i] = start(id)
+		}
+		fault.early, fault.later = probes[2].GetRunID(), probes[180].GetRunID()
+		upstream, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		must(err)
+		defer upstream.Close()
+		fault.upstream = historyservice.NewHistoryServiceClient(upstream)
+		listener, err := net.Listen("tcp", endpoint)
+		must(err)
+		proxy := grpc.NewServer()
+		historyservice.RegisterHistoryServiceServer(proxy, &fault)
+		go proxy.Serve(listener)
+		defer proxy.Stop()
+	}
 	bind := func(q string) string {
 		if plugin == "mysql8" {
 			return q
@@ -169,7 +235,9 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		for i := 1; i <= 200; i++ {
 			// Leave unrelated keys between the two deletes. InnoDB's
 			// range delete can also lock the next key after its range.
-			if i == first || i == first+49 {
+			if probe := probes[i]; probe != nil {
+				seed(i, probe.GetID(), nsid+":"+probe.GetID()+":"+probe.GetRunID(), 1, old, true)
+			} else if i == first || i == first+49 {
 				label := "committed"
 				if i > first {
 					label = "blocked"
@@ -207,7 +275,13 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	if len(page.Branches) != 100 || len(page.NextPageToken) == 0 {
 		t.Fatal("missing SQL cursor")
 	}
-	for _, b := range page.Branches {
+	for i, b := range page.Branches {
+		if transient && i == 1 {
+			if b.Info != nsid+":"+probes[2].GetID()+":"+fault.early {
+				t.Fatal("unexpected early inspection", b.Info)
+			}
+			continue
+		}
 		if (!crash || rustFirst) && b.Info != "young" {
 			t.Fatal("unexpected first page", b.Info)
 		}
@@ -265,6 +339,30 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 			waits = "SELECT count(*) FROM performance_schema.data_lock_waits w JOIN performance_schema.data_locks l ON w.REQUESTING_ENGINE_LOCK_ID=l.ENGINE_LOCK_ID WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='history_node'"
 		}
 		var checkpoint scannerhistory.ScavengerHeartbeatDetails
+		var primary *dbsql.DB
+		if transient {
+			primary, err = dbsql.Open(driver, strings.TrimSuffix(dsn, inventory)+"temporal_scanner_eval")
+			must(err)
+			defer primary.Close()
+		}
+		durable := func(identity string) {
+			var raw []byte
+			must(primary.QueryRowContext(ctx, `SELECT data FROM activity_info_maps
+				WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2 AND run_id=uuid_send($3::text::uuid)`,
+				nsid, run.GetID(), run.GetRunID()).Scan(&raw))
+			var info pb.ActivityInfo
+			must(proto.Unmarshal(raw, &info))
+			if info.Attempt != 1 || info.StartedIdentity != identity || info.LastHeartbeatUpdateTime == nil || len(info.LastHeartbeatDetails.GetPayloads()) != 1 {
+				t.Fatalf("unexpected durable activity attempt=%d issuer=%q", info.Attempt, info.StartedIdentity)
+			}
+			var saved scannerhistory.ScavengerHeartbeatDetails
+			must(json.Unmarshal(info.LastHeartbeatDetails.Payloads[0].Data, &saved))
+			if !reflect.DeepEqual(saved, checkpoint) {
+				t.Fatalf("SQL heartbeat %+v differs from API %+v", saved, checkpoint)
+			}
+			t.Logf("durable %s heartbeat page=%d success=%d error=%d skip=%d", identity, saved.CurrentPage, saved.SuccessCount, saved.ErrorCount, saved.SkipCount)
+		}
+		var issuer string
 		for deadline := time.Now().Add(35 * time.Second); ; time.Sleep(100 * time.Millisecond) {
 			var waiting, left int
 			must(db.QueryRowContext(ctx, waits).Scan(&waiting))
@@ -276,7 +374,23 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 				if a.Attempt == 1 && len(a.HeartbeatDetails.GetPayloads()) > 0 {
 					must(json.Unmarshal(a.HeartbeatDetails.Payloads[0].Data, &checkpoint))
 					if checkpoint.CurrentPage == 1 && bytes.Equal(checkpoint.NextPageToken, page.NextPageToken) {
-						if rustFirst && (a.LastWorkerIdentity != "rust" || checkpoint.SkipCount != 100) {
+						if transient {
+							fault.mu.Lock()
+							ready := fault.reads[0] == [2]int{1, 1}
+							fault.mu.Unlock()
+							if !ready {
+								continue
+							}
+							issuer = a.LastWorkerIdentity
+							durable(issuer)
+							if rustFirst && (checkpoint.ErrorCount != 1 || checkpoint.SkipCount != 99 || checkpoint.SuccessCount != 0) {
+								t.Fatalf("missing transient error in completed prefix %+v", checkpoint)
+							}
+							if !rustFirst && (checkpoint.ErrorCount != 0 || checkpoint.SkipCount != 0 || checkpoint.SuccessCount != 0) {
+								t.Fatalf("unexpected Go read-ahead %+v", checkpoint)
+							}
+						}
+						if rustFirst && (a.LastWorkerIdentity != "rust" || (!transient && checkpoint.SkipCount != 100)) {
 							t.Fatalf("unsafe Rust cursor %+v", checkpoint)
 						}
 						if !rustFirst && a.LastWorkerIdentity != "go" {
@@ -295,6 +409,12 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		var exit *exec.ExitError
 		if !errors.As(killed.Wait(), &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 			t.Fatal("expected SIGKILL")
+		}
+		if transient {
+			durable(issuer)
+			fault.mu.Lock()
+			fault.phase = 1
+			fault.mu.Unlock()
 		}
 		must(lock.Rollback())
 		// Both SQL stores delete the tree row first in the same transaction.
@@ -418,7 +538,28 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	if baseline {
 		successes, skips = 2, 101
 	}
-	if !started || counts.CurrentPage != pages || counts.SuccessCount != successes || counts.SkipCount != skips || counts.ErrorCount != 2 || len(counts.NextPageToken) != 0 {
+	wantErrors := 2
+	if transient {
+		expected := [2][2]int{{1, 1}, {0, 1}}
+		successes++
+		skips--
+		if rustFirst {
+			wantErrors++
+			skips--
+		} else if !baseline {
+			expected[1][0] = 1
+			successes++
+			skips--
+		}
+		fault.mu.Lock()
+		reads := fault.reads
+		fault.mu.Unlock()
+		if reads != expected {
+			t.Fatalf("unexpected early and later reads %v want %v", reads, expected)
+		}
+		t.Logf("early and later reads by attempt %v", reads)
+	}
+	if !started || counts.CurrentPage != pages || counts.SuccessCount != successes || counts.SkipCount != skips || counts.ErrorCount != wantErrors || len(counts.NextPageToken) != 0 {
 		t.Errorf("unexpected SQL scan or owner %v %+v", started, counts)
 	}
 	for _, table := range tables {
