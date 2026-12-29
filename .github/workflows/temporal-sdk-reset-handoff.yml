@@ -1,8 +1,5 @@
 name: Temporal SDK reset after History replacement
 on:
-  push:
-    branches: [wip/dec29-6d9c48-reset-live-check]
-    paths: [.github/workflows/temporal-sdk-reset-handoff.yml]
   workflow_dispatch:
 permissions:
   contents: read
