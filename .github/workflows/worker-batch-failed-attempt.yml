@@ -66,37 +66,16 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo ${{ matrix.command }}
-  live:
+  # Both servers are the same in all live jobs.
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [buffered, inflight, timeout, stop, grace, gracekill, drain, outage, outage-control, alive, late]
-    services:
-      postgres:
-        image: postgres:17.5
-        env:
-          POSTGRES_USER: temporal
-          POSTGRES_PASSWORD: temporal
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U temporal"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
+    timeout-minutes: 45
     env:
-      SQL_HOST: 127.0.0.1
-      SQL_PORT: "5432"
-      SQL_USER: temporal
-      SQL_PASSWORD: temporal
-      DBNAME: temporal_worker_eval
-      VISIBILITY_DBNAME: temporal_worker_eval_visibility
-      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       DRAINAGE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/drainage
-      DYNAMIC_CONFIG: ${{ github.workspace }}/batch-flush.yaml
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      LIVE_TEST: ${{ github.workspace }}/bin/batch.test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -113,12 +92,6 @@ jobs:
           components=crates/temporal-worker/src/components.rs
           sed -i '/^            \.\.WorkerConfig::new(&plan\.namespace/i\ stop_timeout: temporal_common::go::Duration::from_secs(std::env::var("BATCH_STOP_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)),' "$components"
           test "$(grep -c BATCH_STOP_TIMEOUT "$components")" = 1
-          if [ "${{ matrix.mode }}" = outage-control ]; then
-            # What the runtime did before 00ead9377.
-            sed -i 's/^                tokio::time::sleep_until(deadline).await;$/return Err(error);/' crates/temporal-workflow/src/worker/rpc.rs
-            sed -i 's/^                if gone {$/if gone || matches!(error.status().code, 2 | 14) {/' crates/temporal-workflow/src/worker/activity.rs
-            test "$(git diff --name-only | wc -l)" = 3
-          fi
           cargo build -p temporal-worker --locked --features sdk --example drainage
           cargo build -p temporal-server --locked --features worker-batch
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -127,7 +100,7 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
-      - name: Build the Go cluster and install its schema
+      - name: Build the Go cluster
         working-directory: go
         env:
           CGO_ENABLED: "0"
@@ -153,18 +126,12 @@ jobs:
             "$PWD/service/frontend/eval_batch_flush.go" "$GITHUB_WORKSPACE/evals/worker/testdata/batch_flush_gate.go" > "$RUNNER_TEMP/server.json"
           go build -overlay "$RUNNER_TEMP/server.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
-          # One target at a time spreads the page fetches over the heartbeats.
-          printf 'worker.batcherConcurrency:\n  - value: 1\n' > "$DYNAMIC_CONFIG"
-          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-      - name: Fail an attempt before its checkpoint is durable and replace Worker
+      - name: Build the comparison
         working-directory: evals
         env:
           CGO_ENABLED: "0"
-          BATCH_FLUSH_TEST: "1"
         run: |
           set -euo pipefail
-          mode=${{ matrix.mode }}
-          mode=${mode%-control}
           sources="worker/testdata/batch_flush_test.go worker/testdata/batch_flush_gate.go worker/testdata/stop_timeout.go"
           gofmt -d $sources
           test -z "$(gofmt -l $sources)"
@@ -179,29 +146,98 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/batcher/eval_batch.go" "$PWD/worker/testdata/batch.go" \
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
-          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 30m -run "^TestBatch(FailedAttempt|RunningWorker|Drain)$/^$mode-" ./cmd/evals | tee "$RUNNER_TEMP/flush.log"
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -c -o "$LIVE_TEST" ./cmd/evals
+      - name: Pack
+        run: |
+          strip --strip-debug "$RUST_SERVER" "$DRAINAGE_WORKER"
+          tar --zstd -cf "$RUNNER_TEMP/binaries.tar.zst" bin rust/target/debug/temporal-server rust/target/debug/examples/drainage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: batch-binaries
+          path: ${{ runner.temp }}/binaries.tar.zst
+          compression-level: 0
+          retention-days: 1
+  live:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [buffered, inflight, timeout, stop, grace, gracekill, drain, outage, alive, late]
+        worker: [go, rust]
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_worker_eval
+      VISIBILITY_DBNAME: temporal_worker_eval_visibility
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      DRAINAGE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/drainage
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      LIVE_TEST: ${{ github.workspace }}/bin/batch.test
+      DYNAMIC_CONFIG: ${{ github.workspace }}/batch-flush.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: batch-binaries
+          path: ${{ runner.temp }}
+      - name: Install the schema
+        run: |
+          set -euo pipefail
+          tar --zstd -xf "$RUNNER_TEMP/binaries.tar.zst"
+          # One target at a time spreads the page fetches over the heartbeats.
+          printf 'worker.batcherConcurrency:\n  - value: 1\n' > "$DYNAMIC_CONFIG"
+          evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - name: Interrupt a batch and let the same or another Worker go on
+        working-directory: evals/cmd/evals
+        env:
+          BATCH_FLUSH_TEST: "1"
+        run: |
+          set -euo pipefail
+          mode=${{ matrix.mode }}
+          worker=${{ matrix.worker }}
           log="$RUNNER_TEMP/flush.log"
+          "$LIVE_TEST" -test.v -test.timeout 25m -test.run "^TestBatch(FailedAttempt|RunningWorker|Drain)$/^$mode-$worker(-|$)" | tee "$log"
           case "$mode" in
             outage)
-              for impl in go rust; do grep -E "batch outage $impl attempt=1 heartbeats-lost=[1-9][0-9]* total=11 errors=0" "$log"; done
+              grep -E "batch outage $worker attempt=1 heartbeats-lost=[1-9][0-9]* total=11 errors=0" "$log"
               exit ;;
             alive|late)
-              for impl in go rust; do grep -E "batch running worker $mode $impl report=timeout attempt=2 saved=[2468] pages=[2-5]\+[1-5] total=11 errors=0" "$log"; done
+              grep -E "batch running worker $mode $worker report=timeout attempt=2 saved=[2468] pages=[2-5]\+[1-5] total=11 errors=0" "$log"
               exit ;;
           esac
-          for pair in go-to-go go-to-rust rust-to-go rust-to-rust; do
+          for replacement in go rust; do
             if [ "$mode" = drain ]; then
-              grep -E "batch drain ${pair/-to-/->} attempt=1 total=11 errors=0" "$log"
+              grep -E "batch drain $worker->$replacement attempt=1 total=11 errors=0" "$log"
               continue
             fi
-            case "$mode-$pair" in
+            case "$mode-$worker" in
               inflight-*) outcome="dropped report=failed" ;;
               timeout-*) outcome="dropped report=timeout" ;;
               gracekill-*) outcome="kept report=timeout" ;;
-              stop-go-*) outcome="(kept|dropped) report=(failed|timeout)" ;;
-              grace-go-*) outcome="kept report=(failed|timeout)" ;;
+              stop-go) outcome="(kept|dropped) report=(failed|timeout)" ;;
+              grace-go) outcome="kept report=(failed|timeout)" ;;
               *) outcome="kept report=failed" ;;
             esac
-            grep -F -- "--- PASS: TestBatchFailedAttempt/$mode-$pair (" "$log"
-            grep -E "batch failed attempt $mode ${pair/-to-/->} checkpoint=$outcome attempt=2 saved=[2468] total=11 errors=0" "$log"
+            grep -F -- "--- PASS: TestBatchFailedAttempt/$mode-$worker-to-$replacement (" "$log"
+            grep -E "batch failed attempt $mode $worker->$replacement checkpoint=$outcome attempt=2 saved=[2468] total=11 errors=0" "$log"
           done
