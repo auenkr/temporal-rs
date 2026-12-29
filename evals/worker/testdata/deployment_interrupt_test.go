@@ -22,12 +22,12 @@ type gatedController struct{interceptor.WorkflowInboundInterceptorBase}
 func (*deletionGate) InterceptWorkflow(_ workflow.Context,next interceptor.WorkflowInboundInterceptor) interceptor.WorkflowInboundInterceptor{
 return &gatedController{interceptor.WorkflowInboundInterceptorBase{Next:next}}
 }
-func (g *gatedController) HandleUpdate(ctx workflow.Context,in *interceptor.UpdateInput)(any,error){
+func (g *gatedController) ExecuteUpdate(ctx workflow.Context,in *interceptor.UpdateInput)(any,error){
 if in.Name=="delete-worker-controller-instance" {
 var release bool
 workflow.GetSignalChannel(ctx,"eval-release-delete").Receive(ctx,&release)
 }
-return g.Next.HandleUpdate(ctx,in)
+return g.Next.ExecuteUpdate(ctx,in)
 }
 
 type deletionSwap struct{
