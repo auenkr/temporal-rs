@@ -139,6 +139,63 @@ func transferRestore(t *testing.T, ctx context.Context, a *restoreCluster, owner
 	return nextID, schedule, hb.RefreshStartTime
 }
 
+// Replace the scoped process only after the second checkpoint survives rejoin.
+// A fresh directory prevents the successor from observing either prior release.
+func replaceRejoinedWorker(t *testing.T, ctx context.Context, a *restoreCluster, owner *exec.Cmd, identity, runID, targetID string) (string, int64) {
+	t.Helper()
+	must := func(err error) { t.Helper(); require.NoError(t, err) }
+	dir := os.Getenv("RESULTS")
+	db, err := pgx.Connect(ctx, "host=127.0.0.1 port=5432 user=temporal password=temporal sslmode=disable dbname=global_active")
+	must(err)
+	defer db.Close(ctx)
+	var schedule int64
+	var raw []byte
+	must(db.QueryRow(ctx, "SELECT schedule_id,data FROM activity_info_maps WHERE run_id=uuid_send($1::text::uuid)", runID).Scan(&schedule, &raw))
+	var info persistence.ActivityInfo
+	var hb restore.RefreshHeartbeat
+	must(proto.Unmarshal(raw, &info))
+	require.Equal(t, identity, info.StartedIdentity)
+	require.Equal(t, int32(1), info.Attempt)
+	must(converter.GetDefaultDataConverter().FromPayloads(info.LastHeartbeatDetails, &hb))
+	token, err := os.ReadFile(filepath.Join(dir, "evals-restore-target.second.token"))
+	must(err)
+	require.NotEmpty(t, token)
+	require.Equal(t, token, hb.PageToken)
+	require.False(t, hb.ListingDone)
+	require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 2, RefreshStartTime: hb.RefreshStartTime}, hb.RefreshStats)
+	must(owner.Process.Kill())
+	require.Error(t, owner.Wait())
+	nextDir := filepath.Join(dir, "successor")
+	must(os.Mkdir(nextDir, 0700))
+	a.env = append(a.env, "WORKER_GRPC_PORT=9240", "WORKER_MEMBERSHIP_PORT=8938", "RESTORE_DIR="+nextDir)
+	side := "rust"
+	if os.Getenv("RESTORE_PATH") == "rust" {
+		side = "go"
+		must(os.WriteFile(filepath.Join(nextDir, "target.id"), []byte(targetID), 0600))
+	} else {
+		a.env = append(a.env, "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1", "TEMPORAL_WORKER_RESTORE_EVAL_TARGET=evals-restore-target", "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVER_PEERS=true")
+	}
+	next, err := a.launch(ctx, os.Getenv(strings.ToUpper(side)+"_SERVER"), "scoped-next", "worker")
+	must(err)
+	a.peers = append(a.peers, next)
+	require.NotEqual(t, owner.Process.Pid, next.Process.Pid)
+	_, err = verifiedExecutable(next.Process.Pid, side)
+	must(err)
+	nextID := fmt.Sprintf("restore-go-%d@evals-restore-control", next.Process.Pid)
+	if side == "rust" {
+		host, err := os.Hostname()
+		must(err)
+		nextID = "temporal-system@" + host
+	}
+	require.Eventually(t, func() bool {
+		got, err := os.ReadFile(filepath.Join(nextDir, "evals-restore-target.token"))
+		return err == nil && string(got) == string(token)
+	}, 110*time.Second, 250*time.Millisecond)
+	t.Logf("killed %s pid=%d successor=%s pid=%d resumed schedule=%d exact token=%d bytes", identity, owner.Process.Pid, nextID, next.Process.Pid, schedule, len(token))
+	must(os.WriteFile(filepath.Join(nextDir, "evals-restore-target.release"), nil, 0600))
+	return nextID, schedule
+}
+
 // Retire all HTTP/2 connections along with the old address, including cached clients.
 func restoreRelay(t *testing.T, destination string) (string, context.CancelFunc) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -304,7 +361,9 @@ func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side
 		checkSecond()
 		must(os.WriteFile(filepath.Join(dir, "rejoined.pb"), raw, 0600))
 		t.Logf("rejoined while running checkpoint=2/3 schedule=%d token=%d bytes excluded=%s", schedule, len(hb.PageToken), missed)
-		must(os.WriteFile(base+".second.release", nil, 0600))
+		if os.Getenv("RESTORE_MIDTAKEOVER") != "true" {
+			must(os.WriteFile(base+".second.release", nil, 0600))
+		}
 		return saved.RefreshStartTime
 	}
 	old := b.frontend.Process.Pid
@@ -555,6 +614,7 @@ func TestRestoreTransport(t *testing.T) {
 	pending()
 	a.env = append(a.env, "WORKER_GRPC_PORT=9239", "WORKER_MEMBERSHIP_PORT=8939", "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
 	startup := os.Getenv("RESTORE_REMOTE_STARTUP") == "true"
+	takeover := os.Getenv("RESTORE_MIDTAKEOVER") == "true"
 	midjoin := os.Getenv("RESTORE_MIDJOIN") == "true"
 	exclude := os.Getenv("RESTORE_EXCLUDE") == "true"
 	outage := os.Getenv("RESTORE_OUTAGE") == "true"
@@ -696,6 +756,10 @@ func TestRestoreTransport(t *testing.T) {
 		identity, schedule, start = transferRestore(t, ctx, a, owner, selected, successor, controlID, first, run.GetRunID())
 	} else if outage {
 		start = outageRestore(t, ctx, a, b, side, identity, run.GetRunID(), job, runs, retire)
+		if takeover {
+			require.True(t, midjoin && exclude)
+			identity, schedule = replaceRejoinedWorker(t, ctx, a, owner, first, run.GetRunID(), id)
+		}
 	}
 	var result restore.RefreshStats
 	must(run.Get(ctx, &result))
@@ -720,7 +784,7 @@ func TestRestoreTransport(t *testing.T) {
 		}
 		if x := e.GetActivityTaskStartedEventAttributes(); x != nil {
 			require.Equal(t, identity, x.Identity)
-			if transfer && started == 0 {
+			if (transfer || takeover) && started == 0 {
 				require.Equal(t, schedule, x.ScheduledEventId)
 				require.Equal(t, int32(2), x.Attempt)
 				require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, x.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())
