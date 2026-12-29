@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dgryski/go-farm"
 	common "go.temporal.io/api/common/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
@@ -45,10 +46,14 @@ func (g *cleanupGate) hold(ack int64) bool {
 	return false
 }
 
+func unequalCleanup() bool {
+	return os.Getenv("MULTI_PEER_CLEANUP") == "true" && os.Getenv("UNEQUAL_CLEANUP") == "true"
+}
+
 type cleanupSample struct {
-	slow, fast int64
-	prefix     bool
-	task       string
+	slow, fast, sibling, epoch int64
+	prefix                     bool
+	task                       string
 }
 
 func cleanupRead(ctx context.Context, db *workerCluster, prefix, target int64) (cleanupSample, error) {
@@ -66,12 +71,21 @@ func cleanupRead(ctx context.Context, db *workerCluster, prefix, target int64) (
 	if err != nil || proto.Unmarshal(data, &shard) != nil {
 		return s, fmt.Errorf("invalid shard checkpoint")
 	}
-	for peer, cursor := range map[int64]*int64{2: &s.slow, 3: &s.fast} {
-		scopes := shard.QueueStates[3].GetReaderStates()[peer<<32|1].GetScopes()
+	s.epoch = shard.RangeId
+	readers := map[int64]*int64{2<<32 | 1: &s.slow, 3<<32 | 1: &s.fast}
+	if unequalCleanup() {
+		readers[2<<32|1] = &s.sibling
+		readers[2<<32|5] = &s.slow
+	}
+	for peer, cursor := range readers {
+		scopes := shard.QueueStates[3].GetReaderStates()[peer].GetScopes()
 		if len(scopes) != 1 {
 			return s, fmt.Errorf("missing reader %d", peer)
 		}
 		*cursor = scopes[0].GetRange().GetInclusiveMin().GetTaskId()
+	}
+	if !unequalCleanup() {
+		s.sibling = s.fast
 	}
 	s.prefix, s.task = fields[1] == "t", fields[2]
 	return s, nil
@@ -79,12 +93,13 @@ func cleanupRead(ctx context.Context, db *workerCluster, prefix, target int64) (
 
 func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g *cleanupGate) error {
 	binary := os.Getenv("GO_SERVER")
-	if os.Getenv("RESTORE_RUST_PEERS") == "sender-rust" {
+	takeover := unequalCleanup() && os.Getenv("RESTORE_RUST_PEERS") == "sender-rust"
+	if !unequalCleanup() && os.Getenv("RESTORE_RUST_PEERS") == "sender-rust" {
 		binary = os.Getenv("RUST_SERVER")
 	}
 	for _, cell := range []*restoreCluster{a, b, c} {
 		want := os.Getenv("RUST_SERVER")
-		if cell == a {
+		if cell == a || unequalCleanup() {
 			want = binary
 		}
 		if len(cell.peers) != 2 || cell.peers[0].Path != want {
@@ -99,7 +114,7 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 	db := &workerCluster{restoreCluster: a}
 	if err := awaitRestore(ctx, "both readers durable", func(ctx context.Context) error {
 		s, err := cleanupRead(ctx, db, 0, 0)
-		if err != nil || s.slow <= 0 || s.fast <= 0 {
+		if err != nil || s.slow <= 0 || s.fast <= 0 || s.sibling <= 0 {
 			return fmt.Errorf("readers not initialized: %v", err)
 		}
 		return nil
@@ -110,6 +125,10 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 	for _, label := range []string{"prefix", "target"} {
 		req := smokeStartRequest(ns)
 		req.WorkflowId = shardOnePrefixed(d.NamespaceInfo.Id, "cleanup-"+label+"-")
+		// Source shard 1 maps to standby shards 1 and 5. Hold only 5.
+		for unequalCleanup() && farm.Fingerprint32([]byte(d.NamespaceInfo.Id+"_"+req.WorkflowId))%8 != 4 {
+			req.WorkflowId = shardOnePrefixed(d.NamespaceInfo.Id, "cleanup-"+label+"-")
+		}
 		req.WorkflowExecutionTimeout = durationpb.New(10 * time.Minute)
 		res, err := a.workflow.StartWorkflowExecution(ctx, req)
 		if err != nil {
@@ -120,7 +139,7 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 			if err := awaitRestore(ctx, "prefix acknowledged by both readers", func(ctx context.Context) error {
 				id := g.prefix.Load()
 				s, err := cleanupRead(ctx, db, id, 0)
-				if err != nil || id <= 0 || s.fast <= id || s.slow <= id || !s.prefix {
+				if err != nil || id <= 0 || s.fast <= id || s.sibling <= id || s.slow <= id || !s.prefix {
 					return fmt.Errorf("prefix=%d fast=%d slow=%d present=%t err=%v", id, s.fast, s.slow, s.prefix, err)
 				}
 				return nil
@@ -153,7 +172,7 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 	if err := awaitRestore(ctx, "one durable ACK and one held", func(ctx context.Context) error {
 		id := g.target.Load()
 		s, err := cleanupRead(ctx, db, prefix, id)
-		if err != nil || id <= prefix || g.held.Load() <= id || s.fast <= id || s.slow <= prefix || s.slow > id || !s.prefix {
+		if err != nil || id <= prefix || g.held.Load() <= id || s.fast <= id || s.sibling <= id || s.slow <= prefix || s.slow > id || !s.prefix {
 			return fmt.Errorf("prefix=%d target=%d held=%d fast=%d slow=%d prefixPresent=%t err=%v", prefix, id, g.held.Load(), s.fast, s.slow, s.prefix, err)
 		}
 		data, err := hex.DecodeString(s.task)
@@ -167,11 +186,42 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 		return err
 	}
 	id := g.target.Load()
+	// Go owns the live unequal-shard streams. Require the new owner to
+	// acquire the same database with the exact target still present.
+	replace := func(binary, label string, prefixPresent, acknowledged bool) error {
+		before, err := cleanupRead(ctx, db, prefix, id)
+		if err != nil {
+			return err
+		}
+		if err := stopRestoreServer(a.peers[0]); err != nil {
+			return err
+		}
+		a.peers[0], err = a.launch(ctx, binary, label, "history")
+		if err != nil {
+			return err
+		}
+		return awaitRestore(ctx, label, func(ctx context.Context) error {
+			if _, err := a.workflow.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: runs[1]}); err != nil {
+				return err
+			}
+			s, err := cleanupRead(ctx, db, prefix, id)
+			if err != nil || s.epoch <= before.epoch || s.task != expected || s.prefix != prefixPresent || (s.slow > id) != acknowledged || s.sibling <= id || s.fast <= id {
+				return fmt.Errorf("handoff epoch=%d prefix=%t slow=%d sibling=%d fast=%d err=%v", s.epoch, s.prefix, s.slow, s.sibling, s.fast, err)
+			}
+			fmt.Printf("cleanup handoff binary=%s pid=%d epoch=%d slow=%d sibling=%d fast=%d prefix=%t target=%d\n", binary, a.peers[0].Process.Pid, s.epoch, s.slow, s.sibling, s.fast, s.prefix, id)
+			return nil
+		})
+	}
+	if takeover {
+		if err := replace(os.Getenv("RUST_SERVER"), "rust-retain", true, false); err != nil {
+			return err
+		}
+	}
 	start := time.Now()
 	var released, ack time.Time
 	for {
 		s, err := cleanupRead(ctx, db, prefix, id)
-		if err != nil || s.fast <= id || s.slow <= prefix || (s.task != expected && s.task != "absent") {
+		if err != nil || s.fast <= id || s.sibling <= id || s.slow <= prefix || (s.task != expected && s.task != "absent") {
 			return fmt.Errorf("invalid cleanup state fast=%d slow=%d: %v", s.fast, s.slow, err)
 		}
 		if released.IsZero() {
@@ -179,7 +229,15 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 				return fmt.Errorf("premature progress slow=%d target=%d", s.slow, id)
 			}
 			if !s.prefix && time.Since(start) >= 72*time.Second {
+				if unequalCleanup() {
+					fmt.Printf("cleanup mapped 4-to-8 shard1=%d shard5=%d 4-to-2 shard1=%d\n", s.sibling, s.slow, s.fast)
+				}
 				fmt.Printf("cleanup retained prefix=%d removed=true target=%d fast=%d slow=%d held=%d elapsed=%s\n", prefix, id, s.fast, s.slow, g.held.Load(), time.Since(start))
+				if takeover {
+					if err := replace(os.Getenv("GO_SERVER"), "go-resume", false, false); err != nil {
+						return err
+					}
+				}
 				released = time.Now()
 				g.released.Store(true)
 			} else if time.Since(start) > 150*time.Second {
@@ -192,6 +250,11 @@ func multiPeerCleanup(ctx context.Context, a, b, c *restoreCluster, ns string, g
 			if ack.IsZero() && s.slow > id && g.passed.Load() > id {
 				ack = time.Now()
 				fmt.Printf("cleanup both acknowledged target=%d slow=%d fast=%d present=%t\n", id, s.slow, s.fast, s.task != "absent")
+				if takeover {
+					if err := replace(os.Getenv("RUST_SERVER"), "rust-remove", false, true); err != nil {
+						return err
+					}
+				}
 			}
 			if s.task == "absent" {
 				if ack.IsZero() || s.slow <= id {

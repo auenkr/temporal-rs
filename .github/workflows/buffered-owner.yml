@@ -1,11 +1,13 @@
 name: Buffered signals from former History owner
 on:
+  push:
+    branches: [wip/dec29-8fbc44-unequal-cleanup]
   workflow_dispatch:
     inputs:
       promoted:
         description: Promoted owner, duplicate delivery by sender, or sender restart with Rust promoted
         type: choice
-        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup]
+        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup]
         default: rust
 permissions:
   contents: read
@@ -42,7 +44,8 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      MULTI_PEER_CLEANUP: ${{ inputs.promoted == 'multi-cleanup' && 'true' || 'false' }}
+      MULTI_PEER_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup') && 'true' || 'false' }}
+      UNEQUAL_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'unequal-cleanup') && 'true' || 'false' }}
       BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
       BUFFERED_SENDER_RESTART: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart') && 'true' || 'false' }}
       BUFFERED_SENDER_KILL: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill') && 'true' || 'false' }}
@@ -112,6 +115,14 @@ jobs:
               grep -F 'cleanup retained prefix=' "$RESULTS/control.log" || failed=1
               grep -F 'cleanup both acknowledged target=' "$RESULTS/control.log" || failed=1
               grep -F 'cleanup verified target=' "$RESULTS/control.log" || failed=1
+              if [[ "$UNEQUAL_CLEANUP" == true ]]; then
+                grep -F 'cleanup mapped 4-to-8' "$RESULTS/control.log" || failed=1
+                if [[ "$owner" == sender-rust ]]; then
+                  grep -Fx 'rust-retain' "$RESULTS/control.log" || failed=1
+                  grep -Fx 'go-resume' "$RESULTS/control.log" || failed=1
+                  grep -Fx 'rust-remove' "$RESULTS/control.log" || failed=1
+                fi
+              fi
               continue
             fi
             if [[ "$BUFFERED_SENDER_RESTART" == true ]]; then
