@@ -99,7 +99,13 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		require.False(t, strings.HasPrefix(entry, "TEMPORAL_WORKER_MIGRATION_COUNTS="))
 	}
 	env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_LIST=1")
-	impl := map[string]string{"frontend": frontend, "matching": cluster.Go, "history": cluster.Go, "worker": cluster.Go}
+	history := os.Getenv("LIST_HISTORY")
+	if history == "" {
+		history = cluster.Go
+	}
+	require.Contains(t, []string{cluster.Go, cluster.Rust}, history)
+	impl := map[string]string{"frontend": frontend, "matching": cluster.Go, "history": history, "worker": cluster.Go}
+	t.Logf("listing frontend=%s history=%s matching=%s", frontend, history, cluster.Go)
 	original := cluster.Services
 	cluster.Services = []string{"matching", "history", "frontend"}
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: os.Getenv("RESULTS"),
@@ -128,6 +134,10 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		}, 45*time.Second, 250*time.Millisecond)
 	}
 	wait(0)
+	if chasmKind == "activity" && (os.Getenv("LIST_PREPUBLICATION") == "1" || os.Getenv("LIST_PENDING_TERMINAL") == "1") {
+		checkPendingVisibility(t, ctx, c, cli.WorkflowService(), ns, frontend, history, wait)
+		return
+	}
 	const queue = "isolated-list-driver"
 	driver := worker.New(cli, queue, worker.Options{LocalActivityWorkerOnly: true, DisableEagerActivities: true})
 	driver.RegisterWorkflow(listSeed)
@@ -149,6 +159,39 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		}
 	}
 	wait(3)
+	if chasmKind == "activity" && os.Getenv("LIST_HISTORY_SWAP") == "1" {
+		target := cluster.Rust
+		if history == cluster.Rust {
+			target = cluster.Go
+		}
+		before := c.PIDs()
+		for _, svc := range []string{"history", "frontend", "matching"} {
+			_, err := verifiedExecutable(before[svc], impl[svc])
+			require.NoError(t, err)
+		}
+		checkListActivityLifecycle(t, ctx, cli.WorkflowService(), ns, seeds, func() {
+			require.NoError(t, c.SwapHistory(ctx, target))
+			after := c.PIDs()
+			require.NotEqual(t, before["history"], after["history"])
+			for _, svc := range []string{"frontend", "matching"} {
+				require.Equal(t, before[svc], after[svc])
+			}
+		})
+		wait(6)
+		desc, err := cli.WorkflowService().DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: ns})
+		require.NoError(t, err)
+		require.Equal(t, enums.NAMESPACE_STATE_REGISTERED, desc.NamespaceInfo.State)
+		for id, run := range seeds {
+			require.Equal(t, run, listChasmRoot(t, ctx, desc.NamespaceInfo.Id, id))
+		}
+		t.Logf("verified visibility handoff frontend=%s from=%s to=%s roots=6", frontend, history, target)
+		return
+	}
+	if chasmKind == "activity" && os.Getenv("LIST_LIFECYCLE_ONLY") == "1" {
+		require.Equal(t, cluster.Go, history)
+		checkListActivityLifecycle(t, ctx, cli.WorkflowService(), ns, seeds, nil)
+		return
+	}
 	since := time.Now()
 	type reference struct {
 		input listProbeInput
@@ -323,7 +366,10 @@ func TestReadOnlyMigrationList(t *testing.T) {
 				require.Zero(t, d.Info.ActionCount)
 			}
 		}
-		t.Logf("verified CHASM frontend=%s kind=%s archetype=%d roots=3", frontend, chasmKind, archetype)
+		t.Logf("verified CHASM frontend=%s kind=%s history=%s matching=%s archetype=%d roots=3", frontend, chasmKind, history, cluster.Go, archetype)
+		if chasmKind == "activity" {
+			checkListActivityLifecycle(t, ctx, cli.WorkflowService(), ns, seeds, nil)
+		}
 	}
 	t.Logf("verified list-only frontend=%s pages=12 guards=8 counts-disabled=4", frontend)
 }

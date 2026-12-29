@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
 	schedule "go.temporal.io/api/schedule/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflow/v1"
@@ -58,6 +60,7 @@ func seedListChasm(t *testing.T, ctx context.Context, api ws.WorkflowServiceClie
 			seeds[id] = listChasmRoot(t, ctx, nsID, id)
 			require.Equal(t, started.RunId, seeds[id])
 		case "scheduler":
+			id = "eval-paused-" + id
 			_, err := api.CreateSchedule(ctx, &ws.CreateScheduleRequest{
 				Namespace: ns, ScheduleId: id, RequestId: uuid.NewString(),
 				Schedule: &schedule.Schedule{
@@ -76,4 +79,79 @@ func seedListChasm(t *testing.T, ctx context.Context, api ws.WorkflowServiceClie
 		t.Logf("persisted CHASM kind=%s id=%s run=%s", kind, id, seeds[id])
 	}
 	return seeds
+}
+
+// Only the disposable seed driver closes its own records. The migration
+// Workers never receive a write capability.
+func checkListActivityLifecycle(t *testing.T, ctx context.Context, api ws.WorkflowServiceClient, ns string, seeds map[string]string, swap func()) {
+	t.Helper()
+	require.True(t, strings.HasPrefix(ns, "evals-migration-"))
+	require.Len(t, seeds, 3)
+	want := map[string]enums.ActivityExecutionStatus{}
+	var ids []string
+	for id := range seeds {
+		ids = append(ids, id)
+		want[id] = enums.ACTIVITY_EXECUTION_STATUS_RUNNING
+	}
+	times := map[string][2]time.Time{}
+	check := func() {
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			res, err := api.ListActivityExecutions(ctx, &ws.ListActivityExecutionsRequest{
+				Namespace: ns, Query: "ActivityType = 'UnpolledListSeed'", PageSize: 10,
+			})
+			require.NoError(c, err)
+			require.Empty(c, res.NextPageToken)
+			require.Len(c, res.Executions, len(seeds))
+			seen := map[string]enums.ActivityExecutionStatus{}
+			for _, a := range res.Executions {
+				require.Equal(c, seeds[a.ActivityId], a.RunId)
+				require.Equal(c, "UnpolledListSeed", a.ActivityType.GetName())
+				require.True(c, strings.HasPrefix(a.TaskQueue, "unpolled-"), "%q", a.TaskQueue)
+				require.NotNil(c, a.ScheduleTime)
+				require.NotNil(c, a.ExecutionTime)
+				stamp := [2]time.Time{a.ScheduleTime.AsTime(), a.ExecutionTime.AsTime()}
+				require.False(c, stamp[1].Before(stamp[0]))
+				if previous, ok := times[a.ActivityId]; ok {
+					require.Equal(c, previous, stamp)
+				} else {
+					times[a.ActivityId] = stamp
+				}
+				if a.CloseTime != nil {
+					require.False(c, a.CloseTime.AsTime().Before(stamp[1]))
+				}
+				require.Equal(c, want[a.ActivityId] == enums.ACTIVITY_EXECUTION_STATUS_RUNNING, a.CloseTime == nil)
+				seen[a.ActivityId] = a.Status
+			}
+			require.Equal(c, want, seen)
+		}, 45*time.Second, 250*time.Millisecond)
+	}
+	check()
+	if swap != nil {
+		swap()
+		check()
+		t.Log("pre-replacement records retained their identities and timestamps")
+		fresh := seedListChasm(t, ctx, api, ns, "activity")
+		require.Len(t, fresh, 3)
+		for id, run := range fresh {
+			require.NotContains(t, seeds, id)
+			seeds[id] = run
+			want[id] = enums.ACTIVITY_EXECUTION_STATUS_RUNNING
+			ids = append(ids, id)
+		}
+		check()
+	}
+	for i := 0; i < len(ids); i += 3 {
+		_, err := api.TerminateActivityExecution(ctx, &ws.TerminateActivityExecutionRequest{
+			Namespace: ns, ActivityId: ids[i], RunId: seeds[ids[i]], RequestId: uuid.NewString(), Reason: "disposable listing test",
+		})
+		require.NoError(t, err)
+		want[ids[i]] = enums.ACTIVITY_EXECUTION_STATUS_TERMINATED
+		_, err = api.RequestCancelActivityExecution(ctx, &ws.RequestCancelActivityExecutionRequest{
+			Namespace: ns, ActivityId: ids[i+1], RunId: seeds[ids[i+1]], RequestId: uuid.NewString(), Reason: "disposable listing test",
+		})
+		require.NoError(t, err)
+		want[ids[i+1]] = enums.ACTIVITY_EXECUTION_STATUS_CANCELED
+		check()
+		t.Logf("verified standalone lifecycle frontend=%s history=%s running=1 canceled=1 terminated=1 batch=%d", os.Getenv("LIST_FRONTEND"), os.Getenv("LIST_HISTORY"), i/3)
+	}
 }
