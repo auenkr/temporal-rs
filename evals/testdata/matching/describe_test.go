@@ -395,6 +395,88 @@ func TestMatchingDescribeParity(t *testing.T) {
 	check(err)
 	defer direct.Close()
 	handover.finishHandover(t, ctx, direct, cluster.Go)
+	inspectCrash(t, ctx, servers, frontend, cluster.Go, cluster.Rust, namespace, id)
+	inspectCrash(t, ctx, servers, frontend, cluster.Rust, cluster.Go, namespace, id)
+	for service, pid := range original {
+		if service != "matching" && servers.PIDs()[service] != pid {
+			t.Fatalf("peer changed: %s", service)
+		}
+	}
+}
+
+// inspectCrash kills Matching while tasks wait and others were just started, and lets the other
+// implementation take over. The ack level is saved about once a minute, so the new owner reads the
+// started tasks again and offers them to a poller, but History refuses to start them and no worker
+// may see them. These partitions keep the default idle time, so they are not unloaded meanwhile.
+func inspectCrash(t *testing.T, ctx context.Context, servers *cluster.Cluster, frontend wf.WorkflowServiceClient, victim, successor, namespace, id string) {
+	t.Helper()
+	t.Setenv("MATCHING_TRACE_DIR", "")
+	dial := func() (matching.MatchingServiceClient, func() error) {
+		t.Helper()
+		conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return matching.NewMatchingServiceClient(conn), conn.Close
+	}
+	client, closeClient := dial()
+	d := newDelivery(t, ctx, frontend, client, victim, "crash-"+victim, "crash-"+victim, namespace, id)
+	setCurrentVersion(t, ctx, client, id, d.queue)
+	d.addWorkflowTasks(t, ctx, 3)
+	d.addPinnedActivities(t, ctx, 2)
+	d.registerActivities(t, ctx)
+	time.Sleep(2 * time.Second)
+	moved := 4 // The crash also loses that these have left the default queue, so they move again.
+	d.addPinnedActivities(t, ctx, 2)
+	started := d.poll(t, ctx, true)
+	kinds := map[string]bool{}
+	for _, task := range started {
+		if d.want[task] != 1 {
+			t.Errorf("%s: unexpected task before the crash: %s", victim, task)
+		}
+		delete(d.want, task) // From here on a worker must not get it.
+		kinds[strings.Fields(task)[0]] = true
+	}
+	if len(kinds) != 2 {
+		t.Errorf("%s: expected workflow and activity tasks before the crash: %v", victim, started)
+	}
+	// These activities only move after the takeover.
+	late := &delivery{
+		client: client, owner: victim, namespace: namespace, id: id, queue: "crash-late-" + victim,
+		pinned: d.pinned, nextActivity: d.nextActivity, want: map[string]int{},
+	}
+	late.addPinnedActivities(t, ctx, 2)
+	t.Logf("%s crash: started %v, waiting %v and %v", victim, started, d.want, late.want)
+	previous := servers.PIDs()["matching"]
+	if err := servers.CrashService("matching"); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeClient(); err != nil {
+		t.Fatal(err)
+	}
+	if err := servers.StartMatchingReplacement(ctx, successor, previous); err != nil {
+		t.Fatal(err)
+	}
+	client, closeClient = dial()
+	defer closeClient()
+	for _, tasks := range []*delivery{d, late} {
+		tasks.client, tasks.owner = client, successor
+	}
+	late.registerActivities(t, ctx)
+	d.deliver(t, ctx, "after crash")
+	late.deliver(t, ctx, "after crash")
+	// Nothing may come later either.
+	d.deliver(t, ctx, "again after crash")
+	late.deliver(t, ctx, "again after crash")
+	count := d.redelivered(t, ctx, "after crash")
+	if count == 0 || count > float64(len(started)+moved) {
+		t.Errorf("%s: %v tasks offered again after a crash, with %d started and %d moved", successor, count, len(started), moved)
+	}
+	if count := late.redelivered(t, ctx, "after crash"); count != 0 {
+		t.Errorf("%s: %v tasks offered again that were not started before the crash", successor, count)
+	}
+	d.checkBacklog(t, ctx, "after crash")
+	late.checkBacklog(t, ctx, "after crash")
 }
 
 // inspectVersionQueues covers loaded queues whose report is not simply their own backlog.
@@ -1067,6 +1149,7 @@ func (d *delivery) redelivered(t *testing.T, ctx context.Context, label string) 
 			if labels["reason"] != "invalid" {
 				t.Errorf("%s %s %s: dropped tasks: %v", d.owner, d.queue, label, sample)
 			}
+			t.Logf("%s %s %s: %s partition %s: %v", d.owner, d.queue, label, labels["task_type"], labels["partition"], sample.GetCounter().GetValue())
 			count += sample.GetCounter().GetValue()
 		}
 	}
@@ -1086,19 +1169,14 @@ func (d *delivery) finishHandover(t *testing.T, ctx context.Context, direct *grp
 	d.redelivered(t, ctx, "after takeover")
 }
 
-// inspectDelivery checks that each task reaches a poller once after its partition was unloaded and
-// loaded again. It returns tasks for the next owner of the partitions. describe.yaml sets the idle
-// time and the number of partitions.
-func inspectDelivery(t *testing.T, ctx context.Context, frontend wf.WorkflowServiceClient, direct *grpc.ClientConn, owner, namespace, id string) *delivery {
+// newDelivery starts the executions of a delivery. The label makes their names unique.
+func newDelivery(t *testing.T, ctx context.Context, frontend wf.WorkflowServiceClient, client matching.MatchingServiceClient, owner, label, queue, namespace, id string) *delivery {
 	t.Helper()
-	// The number of calls and errors depends on timing.
-	t.Setenv("MATCHING_TRACE_DIR", "")
-	client := matching.NewMatchingServiceClient(direct)
-	parked := &queuepb.TaskQueue{Name: "parked-" + owner, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	parked := &queuepb.TaskQueue{Name: "parked-" + label, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
 	setCurrentVersion(t, ctx, client, id, parked.Name)
 	start := func(name string) *commonpb.WorkflowExecution {
 		t.Helper()
-		workflowID := name + "-" + owner
+		workflowID := name + "-" + label
 		response, err := frontend.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
 			Namespace: namespace, WorkflowId: workflowID, RequestId: uuid.NewString(), TaskQueue: parked,
 			WorkflowType: &commonpb.WorkflowType{Name: "delivery"}, WorkflowTaskTimeout: durationpb.New(2 * time.Minute),
@@ -1141,11 +1219,22 @@ func inspectDelivery(t *testing.T, ctx context.Context, frontend wf.WorkflowServ
 	for index := range 10 {
 		workflows = append(workflows, start(fmt.Sprintf("w%d", index)))
 	}
-	stored := workflows[0]
-	d := &delivery{
-		client: client, owner: owner, namespace: namespace, id: id, queue: "delivery-" + owner,
+	return &delivery{
+		client: client, owner: owner, namespace: namespace, id: id, queue: queue,
 		workflows: workflows, pinned: pinned, want: map[string]int{},
 	}
+}
+
+// inspectDelivery checks that each task reaches a poller once after its partition was unloaded and
+// loaded again. It returns tasks for the next owner of the partitions. describe.yaml sets the idle
+// time and the number of partitions.
+func inspectDelivery(t *testing.T, ctx context.Context, frontend wf.WorkflowServiceClient, direct *grpc.ClientConn, owner, namespace, id string) *delivery {
+	t.Helper()
+	// The number of calls and errors depends on timing.
+	t.Setenv("MATCHING_TRACE_DIR", "")
+	client := matching.NewMatchingServiceClient(direct)
+	d := newDelivery(t, ctx, frontend, client, owner, owner, "delivery-"+owner, namespace, id)
+	stored := d.workflows[0]
 
 	// Workflow tasks wait for a poller of the current version, and some are started before the unload.
 	setCurrentVersion(t, ctx, client, id, d.queue)
@@ -1174,7 +1263,7 @@ func inspectDelivery(t *testing.T, ctx context.Context, frontend wf.WorkflowServ
 	d.checkBacklog(t, ctx, "nothing")
 	before := d.redelivered(t, ctx, "nothing")
 	// A second copy of a task that was started has to be counted.
-	if _, err = client.AddWorkflowTask(ctx, &matching.AddWorkflowTaskRequest{
+	if _, err := client.AddWorkflowTask(ctx, &matching.AddWorkflowTaskRequest{
 		NamespaceId: id, TaskQueue: d.taskQueue(5), Execution: stored, ScheduledEventId: 2,
 	}); err != nil {
 		t.Fatal(err)
@@ -1187,7 +1276,7 @@ func inspectDelivery(t *testing.T, ctx context.Context, frontend wf.WorkflowServ
 	// These activities move to the queue of their version while the partitions are loaded.
 	next := &delivery{
 		client: client, owner: owner, namespace: namespace, id: id, queue: "handover-" + owner,
-		workflows: d.workflows, pinned: pinned, nextActivity: d.nextActivity, want: map[string]int{},
+		workflows: d.workflows, pinned: d.pinned, nextActivity: d.nextActivity, want: map[string]int{},
 	}
 	setCurrentVersion(t, ctx, client, id, next.queue)
 	next.addWorkflowTasks(t, ctx, 2)
