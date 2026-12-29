@@ -8,7 +8,9 @@ use temporal_persistence_visibility_manager::{
     CountWorkflowExecutionsRequest, ListWorkflowExecutionsRequest, VisibilityManager,
 };
 use temporal_proto::temporal::api::enums::v1::NamespaceState;
-use temporal_worker::restore_namespace::{Job, Page, Provider, RestoreActivities, Stats, Visibility};
+use temporal_worker::restore_namespace::{
+    Job, Page, Provider, RestoreActivities, Stats, Visibility,
+};
 use temporal_workflow::{ActivityContext, Error};
 
 fn dedicated(name: &str) -> bool {
@@ -43,14 +45,26 @@ impl Targets {
     async fn select(&self, job: &Job) -> Result<&Provider, Error> {
         let invalid = || Error::application("invalid restore namespace", "InvalidArgument", true);
         let (name, provider) = self.providers.get(&job.namespace_id).ok_or_else(invalid)?;
-        let ns = self.registry.by_id(&job.namespace_id).await.map_err(|e| {
-            Error::application(e.to_string(), "RestoreNamespaceLookup", false)
-        })?;
+        let ns = self
+            .registry
+            .by_id(&job.namespace_id)
+            .await
+            .map_err(Provider::lookup_error)?;
         if ns.id() != job.namespace_id || !eligible(&ns, name, &self.local) {
             return Err(invalid());
         }
         Ok(provider)
     }
+}
+
+#[test]
+fn restore_target_lookup_retry_policy() {
+    let missing = Provider::lookup_error(ServiceError::namespace_not_found("gone"));
+    let info = missing.application_info().unwrap();
+    assert_eq!(info.r#type, "NamespaceRestoreStopped");
+    assert!(info.non_retryable);
+    let transient = Provider::lookup_error(ServiceError::unavailable("registry"));
+    assert!(!transient.application_info().unwrap().non_retryable);
 }
 
 #[async_trait]
@@ -69,7 +83,9 @@ pub async fn build_targets(shared: &Shared, targets: &[&str]) -> Result<Box<dyn 
     let control = std::env::var(GLOBAL_NAMESPACE).map_err(|e| e.to_string())?;
     if !dedicated(&control)
         || targets.is_empty()
-        || targets.iter().any(|&name| !dedicated(name) || name == control)
+        || targets
+            .iter()
+            .any(|&name| !dedicated(name) || name == control)
         || std::env::var_os(BATCH_NAMESPACE).is_some()
         || std::env::var_os(REPLICATION).is_some()
     {
@@ -89,7 +105,9 @@ pub async fn build_targets(shared: &Shared, targets: &[&str]) -> Result<Box<dyn 
         let ns = registry.by_name(target).await.map_err(|e| e.to_string())?;
         if !eligible(&ns, target, current)
             || owner.id() == ns.id()
-            || allowed.insert(ns.id().to_owned(), target.to_owned()).is_some()
+            || allowed
+                .insert(ns.id().to_owned(), target.to_owned())
+                .is_some()
         {
             return Err("restore needs distinct registered local targets".into());
         }
