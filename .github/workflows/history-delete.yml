@@ -15,6 +15,9 @@ on:
       ack_trace:
         type: boolean
         default: false
+      rust_inbound_frontend:
+        type: boolean
+        default: false
       rust_matching_origin:
         type: boolean
         default: false
@@ -69,7 +72,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      FRONTEND_IMPL: go
+      FRONTEND_IMPL: ${{ inputs.scenario == 'nexus_inbound' && inputs.rust_inbound_frontend && 'rust' || 'go' }}
       EVALS_SCENARIO: ${{ inputs.scenario || 'history_delete' }}
       EAGER_RUST_RESTART_ONLY: ${{ inputs.eager_rust_restart_only && 'true' || 'false' }}
       DYNAMIC_CONFIG: ${{ (inputs.scenario == 'history_wft_routing' || inputs.scenario == 'history_activity_routing' || inputs.scenario == 'history_activity_ramp') && 'config/history-eager.yaml' || (inputs.scenario == 'history_completion_pages' || inputs.scenario == 'history_completion_replace') && 'config/history-completion-pages.yaml' || inputs.scenario == 'history_heartbeat_dispatch' && 'config/history-heartbeat-dispatch.yaml' || inputs.scenario == 'history_mutable_poll' && 'config/history-mutable-poll.yaml' || 'config/matrix.yaml' }}
@@ -315,7 +318,7 @@ jobs:
               .status == "passed" and (.scenarios | map(.name)) == [env.EVALS_SCENARIO] and
               (.services | keys) == ["frontend","history","matching","worker"] and
               ([.services[].pid] | unique | length) == 4 and
-              (.services | to_entries | all(.[]; (if .key == "history" then $side elif .key == "matching" then env.MATCHING_IMPL else "go" end) as $impl |
+              (.services | to_entries | all(.[]; (if .key == "history" then $side elif .key == "matching" then env.MATCHING_IMPL elif .key == "frontend" then env.FRONTEND_IMPL else "go" end) as $impl |
                 .value.impl == $impl and .value.pid > 0 and .value.executable == (if $impl == "go" then $go else $rust end)))
             ' "../results/$side.json"
           done

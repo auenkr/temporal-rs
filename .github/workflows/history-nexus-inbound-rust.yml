@@ -1,0 +1,43 @@
+name: Rust Frontend inbound Nexus callback parity
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: nexus_inbound
+      rust_inbound_frontend: true
+  compare:
+    needs: candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Compare all twelve callback outcomes with the pinned Go Frontend traces
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$api/artifacts/18160919171" | jq -e '.workflow_run.id == 52561912506 and .workflow_run.head_sha == "3a96cee12142d2f6a1f6134a213af5bacbd1fc98" and .name == "nexus_inbound" and .expired == false'
+          gh api "$api/artifacts/18160919171/zip" > baseline.zip
+          echo '9979c822d2745293e7be119cfc5dcc76be395cbe18a3ef97e9536bc26ad66e13  baseline.zip' | sha256sum --check
+          candidate=$(gh api "$api/runs/$GITHUB_RUN_ID/artifacts" --jq '[.artifacts[] | select(.name == "nexus_inbound" and .expired == false)] | if length == 1 then .[0].id else error("expected one candidate") end')
+          gh api "$api/artifacts/$candidate/zip" > candidate.zip
+          for side in go rust; do
+            for source in baseline candidate; do
+              frontend=go
+              if [[ $source == candidate ]]; then frontend=rust; fi
+              unzip -p "$source.zip" "$side.json" | jq -e --arg f "$frontend" --arg h "$side" '
+                .status == "passed" and [.scenarios[].name] == ["nexus_inbound"] and
+                .services.frontend.impl == $f and .services.history.impl == $h and
+                .services.worker.impl == "go" and .services.matching.impl == "go"'
+              unzip -p "$source.zip" "$side.trace" | grep '^Nexus inbound ' > "$source.$side"
+            done
+            diff -u "baseline.$side" "candidate.$side"
+          done
+          cat candidate.go candidate.rust
+          test "$(cat candidate.go candidate.rust | sort -u | wc -l)" = 12
