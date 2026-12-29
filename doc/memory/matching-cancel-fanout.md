@@ -101,3 +101,33 @@ the healthy worker. This case repeats that control unchanged. The
 three-poll target extends coverage beyond that baseline. No wire
 interceptor counts physical RPCs here. The evidence concerns observable
 shutdown behavior with forwarding disabled and no peer fault.
+
+## Default poll forwarding across real hosts
+
+[Actions 52526123051](https://github.com/auenkr/temporal-rs/actions/runs/52526123051/job/162507525833)
+passed at `fa0410aef33b29fca7174b875f1ee5c34ed3ad65` on 2026-12-29.
+The [manual workflow](../../.github/workflows/matching-cancel-forward.yml)
+uses unmodified servers and the default forwarding configuration. Labels
+give the root first and the child host second. Go/Go, Go/Rust, Rust/Go
+and Rust/Rust each passed workflow and activity shutdown. Other services
+stayed on pinned Go. The temporary push trigger was removed after verification.
+
+The [probe](../../evals/internal/scenarios/matching_cancel_forward.go)
+submits exactly one poll per worker to distinct children on the peer.
+Neither worker polls the root directly. Before shutdown each unique
+identity must appear on both its child and the root. The primary's
+`forwarded_per_tl` counter must advance from 1 to 2 on the same namespace,
+queue, operation, task type and partition 0. All 16 registrations were
+observed. The mixed Rust-root/Go-peer workflow case used children 1 and
+3, while the reverse used 1 and 2.
+
+One original poll yielded **two cancellations** across both hosts in
+every case. Retry and replay returned zero. The second worker stayed
+pending through the first shutdown and independently returned 2/0/0.
+All original calls returned empty OK, both histories cleared and all
+16 late polls returned empty within two seconds. No runtime divergence
+was observed. These counts describe registered calls on this two-host
+path. They do not measure unique workers. This run does not combine
+forwarding with peer faults or simultaneous task delivery.
+[Artifact 18147431508](https://github.com/auenkr/temporal-rs/actions/runs/52526123051/artifacts/18147431508)
+retains the logs, counters and process evidence for seven days.

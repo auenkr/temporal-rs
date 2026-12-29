@@ -1,9 +1,6 @@
 name: Matching shutdown with forwarded worker polls
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-matching-cancel-forward]
-    paths: [.github/workflows/matching-cancel-forward.yml]
 permissions:
   contents: read
 jobs:
