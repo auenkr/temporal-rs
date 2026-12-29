@@ -63,6 +63,26 @@ def overlay(tmp):
     dest = tmp / 'history-grpc.go'
     # SchedulerService has its own generated package and request types.
     trace = wrapper.replace('    // HISTORY_WORKFLOW_ID\n', '' if scheduler else workflow_id)
+    if active in ('all', 'history_peer_sidecars'):
+        text = text.replace('import (', 'import (\n "fmt"\n "go.temporal.io/api/serviceerror"\n tokenpb "go.temporal.io/server/api/token/v1"', 1)
+        fields = ''.join(Path(__file__).with_name(f'history-{name}.go.inc').read_text()
+                         for name in ('child', 'describe'))
+        trace = trace.replace('    var p peer.Peer', '''
+    observe := string(window) == "queue_executors" && c.caller == "frontend"
+    var finished chan error
+    if _, ok := args.(*DescribeWorkflowExecutionRequest); ok && observe {
+        finished = make(chan error, 1)
+        opts = append(opts, grpc.OnFinish(func(e error) { finished <- e }))
+    }
+    var p peer.Peer''').replace('    return err', fields + '\n    return err')
+        trace += '''
+func writePeerSidecar(dir, name string, record any) {
+    f, err := os.OpenFile(dir+"/"+name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+    if err != nil { panic(err) }
+    if err = json.NewEncoder(f).Encode(record); err != nil { panic(err) }
+    if err = f.Close(); err != nil { panic(err) }
+}
+'''
     if active == "history_eager_peers":
         text = text.replace("import (", 'import (\n "go.temporal.io/api/serviceerror"\n tokenpb "go.temporal.io/server/api/token/v1"', 1)
         fields = Path(__file__).with_name("history-eager.go.inc").read_text()

@@ -1,0 +1,14 @@
+name: History peer sidecar controls
+on:
+  push:
+    branches: [wip/dec29-acb703-peers]
+    paths: [.github/workflows/history-peer-sidecars.yml, .github/workflows/evals.yml, 'evals/**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: history_peer_sidecars
+      iterations: '1'

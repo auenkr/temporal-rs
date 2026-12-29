@@ -345,6 +345,10 @@ func (e *Env) countVisible(ctx context.Context, namespace, id string) (int64, er
 
 // wantDeleted waits until neither the run nor its visibility record is left.
 func (e *Env) wantDeleted(ctx context.Context, namespace, id, runID string) error {
+	return e.observeDeleted(ctx, namespace, id, runID, nil)
+}
+
+func (e *Env) observeDeleted(ctx context.Context, namespace, id, runID string, before map[string]any) error {
 	return eventually(ctx, 45*time.Second, func() error {
 		_, err := e.Client.WorkflowService().DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: namespace,
@@ -357,6 +361,9 @@ func (e *Env) wantDeleted(ctx context.Context, namespace, id, runID string) erro
 		count, err := e.countVisible(ctx, namespace, id)
 		if err != nil {
 			return err
+		}
+		if before != nil && count == 0 {
+			return writeDeleted(ctx, before, id, runID, notFound, count)
 		}
 		return equal("visibility records", count, 0)
 	})
@@ -385,6 +392,13 @@ func deleteWorkflow(ctx context.Context, e *Env, running bool) error {
 	if err != nil {
 		return err
 	}
+	var before map[string]any
+	if HistorySidecars() {
+		before, err = readBeforeDelete(ctx, e.Namespace, run.GetID(), run.GetRunID(), running)
+		if err != nil {
+			return err
+		}
+	}
 	_, err = e.Client.WorkflowService().DeleteWorkflowExecution(ctx, &workflowservice.DeleteWorkflowExecutionRequest{
 		Namespace:         e.Namespace,
 		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
@@ -392,7 +406,7 @@ func deleteWorkflow(ctx context.Context, e *Env, running bool) error {
 	if err != nil {
 		return err
 	}
-	return e.wantDeleted(ctx, e.Namespace, run.GetID(), run.GetRunID())
+	return e.observeDeleted(ctx, e.Namespace, run.GetID(), run.GetRunID(), before)
 }
 
 var UpdateClose = Scenario{Name: "history_update_close", Run: speculativeTimeout}
