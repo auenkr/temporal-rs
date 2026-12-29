@@ -38,7 +38,12 @@ func TestGlobalWorkerLease(t *testing.T) {
 		ns = "evals-global-" + uuid.NewString()
 		env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns)
 	}
-	impl := map[string]string{"frontend": "go", "history": os.Getenv("INITIAL_HISTORY"), "matching": "go", "worker": owner}
+	peers := os.Getenv("GLOBAL_PEERS")
+	if peers == "" {
+		peers = "go"
+	}
+	require.Contains(t, []string{"go", "rust"}, peers)
+	impl := map[string]string{"frontend": peers, "history": os.Getenv("INITIAL_HISTORY"), "matching": peers, "worker": owner}
 	servers, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: os.Getenv("RESULTS"), Binaries: map[string]string{"go": os.Getenv("GO_SERVER"), "rust": os.Getenv("RUST_SERVER")}})
 	require.NoError(t, err)
 	defer servers.Kill()
