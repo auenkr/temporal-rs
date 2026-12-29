@@ -42,7 +42,12 @@ func run() error {
 	search := os.Getenv("CANARY_SEARCH_ATTRIBUTES") == "true"
 	swapSearch := os.Getenv("CANARY_SEARCH_SWAP") == "true"
 	searchPages := os.Getenv("CANARY_SEARCH_PAGES") == "true"
-	if searchPages && (!swapSearch || (arm != "gggg" && arm != "rrgg")) {
+	change := os.Getenv("CANARY_SEARCH_CHANGE")
+	if change != "" && (!searchPages || (change != "control" && change != "swap") ||
+		(arm != "gggg" && (change != "swap" || arm != "rggg"))) {
+		return fmt.Errorf("invalid search membership arm")
+	}
+	if searchPages && (!swapSearch || (change == "" && arm != "gggg" && arm != "rrgg")) {
 		return fmt.Errorf("search pages require Frontend replacement")
 	}
 	if swapSearch && !search {
@@ -53,6 +58,9 @@ func run() error {
 			return fmt.Errorf("invalid search configuration")
 		}
 		for _, setting := range os.Environ() {
+			if change != "" && setting == "CANARY_SEARCH_CHANGE="+change {
+				continue
+			}
 			if searchPages && setting == "CANARY_SEARCH_PAGES=true" {
 				continue
 			}
@@ -145,8 +153,13 @@ func run() error {
 		}
 		arm = live
 	}
+	if change == "control" {
+		arm = "frontend"
+	}
 	dir := filepath.Join(os.Getenv("RESULTS"), arm)
-	if swapSearch {
+	if change != "" {
+		live = "frontend"
+	} else if swapSearch {
 		switch arm {
 		case "gggg", "rrgg":
 			live = "frontend"
@@ -272,6 +285,9 @@ func run() error {
 		cmd.Env = append(cmd.Env, "CANARY_SEARCH_ATTRIBUTES=true")
 		if searchPages {
 			cmd.Env = append(cmd.Env, "CANARY_SEARCH_PAGES=true")
+			if change != "" {
+				cmd.Env = append(cmd.Env, "CANARY_SEARCH_CHANGE="+change)
+			}
 		}
 	}
 	if batchCancel {

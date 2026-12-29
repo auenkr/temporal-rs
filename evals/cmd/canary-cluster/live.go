@@ -24,7 +24,7 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	swapSearch := os.Getenv("CANARY_SEARCH_SWAP") == "true"
 	if swapSearch {
 		targets = []string{cluster.Rust}
-		if impl[role] == cluster.Rust {
+		if impl[role] == cluster.Rust || os.Getenv("CANARY_SEARCH_CHANGE") == "control" {
 			targets[0] = cluster.Go
 		}
 		cmd.Env = append(cmd.Env, "CANARY_SEARCH_SWAP=true")

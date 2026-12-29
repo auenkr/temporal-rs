@@ -14,14 +14,39 @@ import (
 
 // Persist the public response before shutdown and resume from its opaque token.
 func searchPages(ctx context.Context, c client.Client, ns, dir, stage string) error {
-	const query = "ProbeLabel IN ('red', 'green') AND ProbeScore >= 1"
+	query := "ProbeLabel IN ('red', 'green') AND ProbeScore >= 1"
+	change := os.Getenv("CANARY_SEARCH_CHANGE") != ""
+	want := 2
+	if change {
+		query = "ProbeLabel IN ('red', 'green', 'done-blue') AND ProbeScore >= 1"
+		if stage == "after" {
+			want = 3
+		}
+	}
 	req := &api.ListWorkflowExecutionsRequest{Namespace: ns, Query: query, PageSize: 1}
-	count, err := c.CountWorkflow(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns, Query: query})
-	if err != nil {
+	var observed int64
+	checkCount := func() error {
+		count, err := c.CountWorkflow(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns, Query: query})
+		if err != nil {
+			return err
+		}
+		observed = count.Count
+		if observed != int64(want) {
+			return fmt.Errorf("filtered count %d, want %d", count.Count, want)
+		}
+		return nil
+	}
+	if change && stage == "after" {
+		if err := poll(ctx, checkCount); err != nil {
+			return err
+		}
+	} else if err := checkCount(); err != nil {
 		return err
 	}
-	if count.Count != 2 {
-		return fmt.Errorf("filtered count %d", count.Count)
+	if change {
+		if err := write(dir, stage+"-count.json", observed); err != nil {
+			return err
+		}
 	}
 	first := 0
 	if stage == "after" {
@@ -36,7 +61,7 @@ func searchPages(ctx context.Context, c client.Client, ns, dir, stage string) er
 		req.NextPageToken = saved.NextPageToken
 		first = 1
 	}
-	for i := first; i <= 2; i++ {
+	for i := first; i <= want; i++ {
 		if i > 0 && len(req.NextPageToken) == 0 {
 			return fmt.Errorf("missing cursor for page %d", i)
 		}
@@ -58,7 +83,7 @@ func searchPages(ctx context.Context, c client.Client, ns, dir, stage string) er
 		if err := write(dir, fmt.Sprintf("page-%d.json", i), json.RawMessage(raw)); err != nil {
 			return err
 		}
-		if i < 2 && len(page.Executions) != 1 {
+		if i < want && len(page.Executions) != 1 {
 			return fmt.Errorf("page %d size %d", i, len(page.Executions))
 		}
 		if stage == "before" {

@@ -118,6 +118,7 @@ func searchCanary(ctx context.Context, c client.Client, ns, dir string) error {
 		return write(dir, phase+".json", evidence)
 	}
 	openErr := check("open", "", 0, enum.WORKFLOW_EXECUTION_STATUS_RUNNING)
+	change := os.Getenv("CANARY_SEARCH_CHANGE") != ""
 	if os.Getenv("CANARY_SEARCH_SWAP") == "true" {
 		if openErr != nil {
 			return openErr
@@ -135,7 +136,7 @@ func searchCanary(ctx context.Context, c client.Client, ns, dir string) error {
 					return err
 				}
 			}
-			if pages {
+			if pages && !(change && stage == "after") {
 				if err := searchPages(ctx, c, ns, dir, stage); err != nil {
 					return fmt.Errorf("%s pagination: %w", stage, err)
 				}
@@ -163,7 +164,11 @@ func searchCanary(ctx context.Context, c client.Client, ns, dir string) error {
 			}
 		}
 	}
-	for _, id := range labels {
+	finishOrder := labels
+	if change {
+		finishOrder = []string{"blue", "red", "green"}
+	}
+	for _, id := range finishOrder {
 		if err := c.SignalWorkflow(ctx, id, runs[id], "advance", "done-"+id); err != nil {
 			return fmt.Errorf("open=%v signal=%w", openErr, err)
 		}
@@ -173,6 +178,11 @@ func searchCanary(ctx context.Context, c client.Client, ns, dir string) error {
 		}
 		if _, err := collect(ctx, c, dir, id, runs[id]); err != nil {
 			return err
+		}
+		if change && id == "blue" {
+			if err := searchPages(ctx, c, ns, dir, "after"); err != nil {
+				return fmt.Errorf("changed pagination: %w", err)
+			}
 		}
 	}
 	closedErr := check("closed", "done-", 10, enum.WORKFLOW_EXECUTION_STATUS_COMPLETED)
