@@ -160,3 +160,47 @@ This covers graceful receiver replacement after commit. It leaves
 sender restart, changed payloads and mid-transaction crashes untested.
 The final manual selector is duplicate-rust. The tested push trigger
 was removed without repeating the comparison.
+
+## Restart the sender with the ACK withheld
+
+The sender-restart selector keeps promoted Rust History running and
+replaces the former owner's History process with the same binary.
+The sender is stopped gracefully after convergence and before the
+reader can durably acknowledge the buffered task. The relay compares
+the complete HistoryTaskAttributes and task ID on the second stream.
+Read-only SQL checks the original task bytes before and after shutdown,
+the shard lease, persisted reader position and both history trees.
+
+[First run 52573241004](https://github.com/auenkr/temporal-rs/actions/runs/52573241004)
+at b9d13047c passed the Rust sender arm. The Go sender reacquired shard
+1 from cursor 1048576. The receiver logged 45 source-version rejections
+and the 90-second replay check timed out before the buffered task reached
+the relay again. Registration can omit epoch 1 from failover history.
+The earlier first-promotion proof only covered the signal flush itself.
+
+The receiver now uses read-only verify_replay for the initial workflow
+start, workflow task schedule and start. This requires the configured
+initial peer version, local ownership of the single recorded promotion,
+stream delivery, no reset base or successor, matching version ancestry
+and exact stored events on the current branch. It cannot append events.
+The separate buffered batch validation still applies.
+
+[Paired run 52575352037](https://github.com/auenkr/temporal-rs/actions/runs/52575352037)
+at 423cca9f3 passed with the same timeout. The buffered-owner artifact
+contains receiver/control.log and sender-rust/control.log.
+
+| Sender | Run | Sender PIDs | Fixed Rust PID | SQL before | SQL after |
+| --- | --- | --- | --- | --- | --- |
+| Go | 01a2c2df-f838-79dd-b0b9-2840915c11e2 | 25284 → 25637 | 25386 | 1048576 | 2097152 |
+| Rust | b93c784d-c08f-44f7-8377-bbbe362faa02 | 26121 → 26460 | 26225 | 1048589 | 1048598 |
+
+The Go sender replayed tasks 1048582 (events 1–2) and 1048588 (event 3).
+Receiver logs confirm both stored-prefix checks. Both senders replayed
+task 1048597 (events 4–7) on stream 2 after reacquiring range 2 from 1.
+The forwarded ACK reached 2097152 for each. Both durable cursors passed
+the task. All physical history rows on both clusters were unchanged,
+and both public histories retained exactly two ordered signals.
+
+The task row was still present at both final samples. No cleanup timing,
+abrupt crash, changed payload rejection or Go receiver result is inferred.
+The final commit restores manual dispatch without rerunning the pair.
