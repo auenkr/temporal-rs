@@ -204,3 +204,41 @@ and both public histories retained exactly two ordered signals.
 The task row was still present at both final samples. No cleanup timing,
 abrupt crash, changed payload rejection or Go receiver result is inferred.
 The final commit restores manual dispatch without rerunning the pair.
+
+## Abrupt sender exit before durable acknowledgement
+
+[Actions 52577194925](https://github.com/auenkr/temporal-rs/actions/runs/52577194925)
+passed at 79713a327 with pinned Go 6f1263af4e13f70502187053004d4680d582e043,
+separate disposable PostgreSQL fixtures and Rust promoted in both arms.
+The manual selector is `sender-kill`. The format patch was empty.
+
+| Sender | Run | Sender PID | Fixed receiver | Durable cursor before and after | Relaunch to observed ACK |
+| --- | --- | --- | --- | --- | --- |
+| Go | 01a2c2eb-739a-73de-8a9a-b84625b43772 | 28590 → 28930 | 28694 | 1048576 → 2097152 | 7.345 s |
+| Rust | 323be4e1-5561-48b2-80d6-401b74d85cc6 | 30754 → 31112 | 30855 | 1048591 → 2097152 | 4.192 s |
+
+The relay withheld the first ACK. After confirmed SIGKILL and before
+relaunch, the source task bytes and cursor remained unchanged. Both
+senders reacquired range 2 from 1 and redelivered task 1048597 (events
+4–7) with identical payload on stream 2. Go also replayed the prefix
+1–2 and 3. Both physical trees were unchanged. After cold restart and
+again after observation, both histories had seven events with the two
+signals in order and no duplicates.
+
+### Natural cleanup observed separately
+
+Read-only SQL samples measured from the first verified durable ACK
+found the Go row present at 54.407 s and absent at 55.445 s. Rust
+still had the unchanged row at 150.024 s despite the advanced cursor.
+Cleanup is observational and retention emits a warning. The successful
+recovery check does not establish cleanup parity or indefinite retention.
+
+Go's service/history/replication/task_processor_manager.go periodically
+range-completes below the minimum reader bound with a one-minute default
+and 0.15 jitter. Rust's History replication handler persists reader state.
+The corresponding cleanup interval is declared in dynamic configuration,
+but inspection found no equivalent periodic consumer for replication.
+Check that path before attributing retention to crash recovery. No
+synthetic deletion, tuning, Go receiver or production change was involved.
+The manual-only workflow restoration and carry onto b4d3a0548 were not
+rerun. The four affected paths matched a1ec7cbff on that base.

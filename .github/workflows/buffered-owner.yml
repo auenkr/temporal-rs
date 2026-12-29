@@ -5,7 +5,7 @@ on:
       promoted:
         description: Promoted owner, duplicate delivery by sender, or sender restart with Rust promoted
         type: choice
-        options: [rust, go, duplicate, duplicate-rust, sender-restart]
+        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill]
         default: rust
 permissions:
   contents: read
@@ -42,8 +42,9 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
-      BUFFERED_SENDER_RESTART: ${{ inputs.promoted == 'sender-restart' && 'true' || 'false' }}
+      BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
+      BUFFERED_SENDER_RESTART: ${{ (inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart') && 'true' || 'false' }}
+      BUFFERED_SENDER_KILL: ${{ inputs.promoted == 'sender-kill' && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -110,6 +111,15 @@ jobs:
               grep -F "buffered restart cell=active " "$RESULTS/control.log" || failed=1
             fi
             grep 'buffered cold restart verified' "$RESULTS/control.log" || failed=1
+            if [[ "$BUFFERED_SENDER_KILL" == true ]]; then
+              grep -F 'buffered sender SIGKILL pid=' "$RESULTS/control.log" || failed=1
+              grep -F 'buffered post-observation histories verified' "$RESULTS/control.log" || failed=1
+              echo "### $sender_binary" >> "$GITHUB_STEP_SUMMARY"
+              grep -E '^buffered cleanup (removed|retained) ' "$RESULTS/control.log" >> "$GITHUB_STEP_SUMMARY" || failed=1
+              if grep -q '^buffered cleanup retained ' "$RESULTS/control.log"; then
+                echo "::warning::$owner task still present after 150s. Cleanup not verified."
+              fi
+            fi
             if [[ "$BUFFERED_DUPLICATE" == true ]]; then
               if [[ "$PROMOTED" == duplicate-rust ]]; then
                 grep -F "buffered pair sender=$RUST_SERVER " "$RESULTS/control.log" || failed=1

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -156,6 +157,10 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 	restart := a
 	mode := os.Getenv("RESTORE_RUST_PEERS")
 	senderRestart := os.Getenv("BUFFERED_SENDER_RESTART") == "true"
+	abrupt := os.Getenv("BUFFERED_SENDER_KILL") == "true"
+	if abrupt && (!senderRestart || os.Getenv("SQL_PLUGIN") != "postgres12") {
+		return fmt.Errorf("abrupt sender requires isolated PostgreSQL sender restart")
+	}
 	if senderRestart && (replay == nil || (mode != "receiver" && mode != "sender-rust")) {
 		return fmt.Errorf("sender restart requires duplicate relay and promoted Rust History")
 	}
@@ -202,7 +207,21 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 	oldPID := restart.peers[0].Process.Pid
 	// Preserve the selected History implementation across the restart.
 	binary := restart.peers[0].Path
-	if err := stopRestoreServer(restart.peers[0]); err != nil {
+	if abrupt {
+		cmd := restart.peers[0]
+		if restart != a || cmd.Process.Pid == receiverPID || os.Getenv("GITHUB_ACTIONS") != "true" {
+			return fmt.Errorf("expected isolated sender process")
+		}
+		if err := cmd.Process.Kill(); err != nil {
+			return err
+		}
+		_ = cmd.Wait()
+		restart.peers[0] = nil
+		if cmd.ProcessState == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			return fmt.Errorf("unexpected sender exit %v", cmd.ProcessState)
+		}
+		fmt.Printf("buffered sender SIGKILL pid=%d receiver=%d\n", oldPID, receiverPID)
+	} else if err := stopRestoreServer(restart.peers[0]); err != nil {
 		return err
 	}
 	restart.peers[0] = nil
@@ -219,11 +238,13 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 		replay.restarting = true
 		replay.mu.Unlock()
 	}
+	launch := time.Now()
 	restart.peers[0], err = restart.launch(ctx, binary, "buffered-cold", "history")
 	if err != nil {
 		return err
 	}
 	fmt.Printf("buffered restart cell=%s binary=%s old=%d new=%d\n", restart.name, binary, oldPID, restart.peers[0].Process.Pid)
+	var durable time.Time
 	if replay != nil {
 		if restart.peers[0].Process.Pid == oldPID || restart.peers[0].Path != binary {
 			return fmt.Errorf("History process was not replaced with the expected binary")
@@ -233,6 +254,7 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 		}); err != nil {
 			return err
 		}
+		durable = time.Now()
 		after, err := bufferedSnapshot(ctx, a, b, key)
 		if err != nil || snapshot != after {
 			return fmt.Errorf("stored buffered history changed after retry: %v", err)
@@ -248,7 +270,23 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay
 			fmt.Printf("buffered sender restart verified fixed receiver pid=%d\n", receiverPID)
 		}
 	}
-	return awaitRestore(ctx, "buffered cold restart verified", check)
+	if err := awaitRestore(ctx, "buffered cold restart verified", check); err != nil {
+		return err
+	}
+	if abrupt {
+		if err := replay.observeCleanup(ctx, a, launch, durable); err != nil {
+			return err
+		}
+		if err := replay.checkpoint(ctx, a, true); err != nil {
+			return err
+		}
+		after, err := bufferedSnapshot(ctx, a, b, key)
+		if err != nil || after != snapshot {
+			return fmt.Errorf("history changed during cleanup observation: %v", err)
+		}
+		return awaitRestore(ctx, "buffered post-observation histories verified", check)
+	}
+	return nil
 }
 
 func bufferedBatches(rows string) ([]*history.HistoryEvent, error) {
