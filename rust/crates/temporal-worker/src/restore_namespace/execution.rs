@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use temporal_common::{
     error::{ErrorKind, ServiceError},
     headers::{CallerInfo, caller_type},
-    quotas::{RateLimiter, WaitError},
+    quotas::RateLimiter,
 };
 use temporal_namespace::{Namespace, Registry};
 use temporal_proto::temporal::{
@@ -17,9 +17,9 @@ use tokio_util::sync::CancellationToken;
 mod tests;
 
 pub struct ExecutionRefresher {
-    registry: Arc<dyn Lookup>,
-    admin: Dial,
-    limiter: Arc<dyn RateLimiter>,
+    pub(super) registry: Arc<dyn Lookup>,
+    pub(super) admin: Dial,
+    pub(super) limiter: Arc<dyn RateLimiter>,
 }
 
 fn next_cluster<'a>(ns: &'a Namespace, done: &[String]) -> Option<&'a str> {
@@ -54,9 +54,7 @@ impl ExecutionRefresher {
         tokio::select! {
             biased;
             () = stop.cancelled() => Err(temporal_workflow::Error::canceled(None)),
-            result = self.run(job, execution, archetype_id) => result.map_err(|e| {
-                temporal_workflow::Error::application(e.to_string(), "", false)
-            }),
+            result = self.run(job, execution, archetype_id) => result,
         }
     }
 
@@ -65,13 +63,20 @@ impl ExecutionRefresher {
         job: &Job,
         execution: &WorkflowExecution,
         archetype_id: u32,
-    ) -> Result<bool, WaitError> {
+    ) -> Result<bool, temporal_workflow::Error> {
         let mut done = Vec::new();
         let mut skipped = false;
         let mut cluster = String::new();
         let mut delay = Duration::from_secs(1);
         loop {
             if let Ok(ns) = self.registry.lookup(&job.namespace_id).await {
+                if ns.id() != job.namespace_id {
+                    return Err(temporal_workflow::Error::application(
+                        "namespace registry returned a different namespace",
+                        "NamespaceRestoreStopped",
+                        true,
+                    ));
+                }
                 let Some(next) = next_cluster(&ns, &done) else {
                     return Ok(skipped);
                 };
@@ -79,7 +84,9 @@ impl ExecutionRefresher {
                     cluster = next.to_owned();
                     delay = Duration::from_secs(1);
                 }
-                self.limiter.wait_n(1, None).await?;
+                self.limiter.wait_n(1, None).await.map_err(|e| {
+                    temporal_workflow::Error::application(e.to_string(), "", false)
+                })?;
                 let result = self
                     .send(job, execution, archetype_id, &cluster, ns.name())
                     .await;

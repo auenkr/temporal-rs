@@ -7,8 +7,10 @@ use temporal_workflow::{ActivityOptions, Duration, Error, Registry, value};
 
 mod completion;
 mod execution;
+mod pages;
 pub use completion::{Provider, RefreshExecutions};
 pub use execution::ExecutionRefresher;
+pub use pages::{Page, Visibility};
 
 pub const WORKFLOW: &str = "temporal-sys-restore-namespace";
 pub const REFRESH: &str = "RefreshExecutions";

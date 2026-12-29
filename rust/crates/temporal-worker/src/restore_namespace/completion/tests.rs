@@ -130,7 +130,7 @@ async fn completion_trace() {
                 "active"
             }
             .into(),
-            refresh: fixture.clone(),
+            refresh: Refresh::Injected(fixture.clone()),
         };
         let mut registry = temporal_workflow::Registry::new();
         register(&mut registry, Arc::new(provider));

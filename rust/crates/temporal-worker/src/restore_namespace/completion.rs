@@ -1,5 +1,5 @@
 //! Explicit composition only. A refresh implementation is required before registration.
-use super::{Error, Job, RestoreActivities, Stats};
+use super::{Error, Job, RestoreActivities, Stats, pages::Pages};
 use crate::{dlq::Dial, service_error};
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -32,10 +32,15 @@ impl Lookup for Registry {
 }
 
 pub struct Provider {
-    registry: Arc<dyn Lookup>,
-    admin: Dial,
-    current: String,
-    refresh: Arc<dyn RefreshExecutions>,
+    pub(super) registry: Arc<dyn Lookup>,
+    pub(super) admin: Dial,
+    pub(super) current: String,
+    pub(super) refresh: Refresh,
+}
+
+pub(super) enum Refresh {
+    Injected(Arc<dyn RefreshExecutions>),
+    Pages(Pages),
 }
 
 fn stopped(message: impl Into<String>) -> Error {
@@ -53,7 +58,7 @@ impl Provider {
             registry,
             admin,
             current,
-            refresh,
+            refresh: Refresh::Injected(refresh),
         }
     }
 
@@ -72,6 +77,7 @@ impl Provider {
     async fn finish(&self, job: &Job) -> Result<(), Error> {
         // The first lookup only recognizes retries of this exact completed restore.
         if let Ok(ns) = self.registry.lookup(&job.namespace_id).await
+            && ns.id() == job.namespace_id
             && ns
                 .info()
                 .restore_info
@@ -80,6 +86,24 @@ impl Provider {
         {
             return Ok(());
         }
+        self.check_running(job, false).await?;
+        self.close(job, &self.current, State::Completed)
+            .await
+            .map_err(|e| {
+                if matches!(e.kind(), ErrorKind::FailedPrecondition) {
+                    stopped(e.message()).with_cause(service_error(&e))
+                } else {
+                    service_error(&e)
+                }
+            })
+    }
+
+    // Only the initial refresh wait may defer a stale registry read.
+    pub(super) async fn check_running(
+        &self,
+        job: &Job,
+        allow_lag: bool,
+    ) -> Result<Option<Arc<Namespace>>, Error> {
         let ns = self.registry.lookup(&job.namespace_id).await.map_err(|e| {
             if matches!(e.kind(), ErrorKind::NamespaceNotFound(_)) {
                 stopped("namespace not found").with_cause(service_error(&e))
@@ -87,7 +111,13 @@ impl Provider {
                 service_error(&e)
             }
         })?;
+        if ns.id() != job.namespace_id {
+            return Err(stopped("namespace registry returned a different namespace"));
+        }
         if ns.config_version() < job.restore_version {
+            if allow_lag {
+                return Ok(None);
+            }
             return Err(Error::application(
                 format!(
                     "namespace registry is behind the restore: config version {}, restore version {}",
@@ -125,26 +155,32 @@ impl Provider {
                 ns.name()
             )));
         }
-        self.close(job, active, State::Completed)
-            .await
-            .map_err(|e| {
-                if matches!(e.kind(), ErrorKind::FailedPrecondition) {
-                    stopped(e.message()).with_cause(service_error(&e))
-                } else {
-                    service_error(&e)
-                }
-            })
+        Ok(Some(ns))
     }
 }
 
 #[async_trait]
 impl RestoreActivities for Provider {
     async fn refresh(&self, ctx: ActivityContext, job: Job) -> Result<Stats, Error> {
-        self.refresh.refresh(ctx, job).await
+        match &self.refresh {
+            Refresh::Injected(refresh) => refresh.refresh(ctx, job).await,
+            Refresh::Pages(pages) => {
+                pages.check_scope(&job)?;
+                tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => Err(Error::canceled(None)),
+                    result = pages.run(self, &ctx, &job) => result,
+                }
+            }
+        }
     }
 
     async fn complete(&self, ctx: ActivityContext, job: Job) -> Result<(), Error> {
+        if let Refresh::Pages(pages) = &self.refresh {
+            pages.check_scope(&job)?;
+        }
         tokio::select! {
+            biased;
             () = ctx.cancel.cancelled() => Err(Error::canceled(None)),
             result = self.finish(&job) => result,
         }
