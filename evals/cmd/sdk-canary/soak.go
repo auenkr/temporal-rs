@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -66,11 +67,21 @@ func soak(ctx context.Context, c client.Client, ns, dir string) error {
 	if err := poll(ctx, func() error {
 		req := &api.ListWorkflowExecutionsRequest{Namespace: ns, PageSize: 100}
 		all := &api.ListWorkflowExecutionsResponse{}
+		var pages [][2]json.RawMessage
 		for {
+			request, err := protojson.Marshal(req)
+			if err != nil {
+				return err
+			}
 			page, err := c.ListWorkflow(ctx, req)
 			if err != nil {
 				return err
 			}
+			response, err := protojson.Marshal(page)
+			if err != nil {
+				return err
+			}
+			pages = append(pages, [2]json.RawMessage{request, response})
 			all.Executions = append(all.Executions, page.Executions...)
 			if len(page.NextPageToken) == 0 {
 				break
@@ -95,7 +106,7 @@ func soak(ctx context.Context, c client.Client, ns, dir string) error {
 				return fmt.Errorf("open run %v", row.Execution)
 			}
 		}
-		return nil
+		return write(path, "pages.json", pages)
 	}); err != nil {
 		return err
 	}

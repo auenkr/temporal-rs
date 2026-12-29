@@ -28,6 +28,21 @@ def check(ledger, samples, intervals):
     return peak
 
 
+def verify_pages(pages, ns, expected):
+    require(len(pages) >= 4, "short visibility traversal")
+    token, seen, rows = "", set(), []
+    for i, (req, resp) in enumerate(pages):
+        require(req["namespace"] == ns and req["pageSize"] == 100
+                and req.get("nextPageToken", "") == token, "wrong visibility request")
+        batch = resp["executions"]
+        require(0 < len(batch) <= 100, "invalid page length")
+        rows.extend(batch)
+        token = resp.get("nextPageToken", "")
+        require(bool(token) == (i + 1 < len(pages)) and token not in seen, "invalid cursor")
+        seen.add(token)
+    require(rows == expected, "visibility page contents differ")
+
+
 root = Path(sys.argv[1])
 require(not os.path.samefile(os.environ["GO_SERVER"], os.environ["RUST_SERVER"]), "same binary")
 require({p.name for p in root.iterdir() if p.is_dir()} == {"gggg", "rrrr"}, "wrong arms")
@@ -48,6 +63,20 @@ for arm in ("gggg", "rrrr"):
                  for r in data["visibility.json"]["executions"]
                  if r["status"] == "WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW"]
     peak = check(ledger, samples, intervals)
+    pages = load(directory / "soak/pages.json")
+    rows = data["visibility.json"]["executions"]
+    verify_pages(pages, ns, rows)
+    for mutate in (lambda p: p.pop(), lambda p: p[1][0].update(nextPageToken="wrong"),
+                   lambda p: p[-1][1].update(nextPageToken="extra"),
+                   lambda p: p[-1][1]["executions"].__setitem__(0, p[0][1]["executions"][0])):
+        bad = copy.deepcopy(pages)
+        mutate(bad)
+        try:
+            verify_pages(bad, ns, rows)
+        except ValueError:
+            continue
+        raise ValueError("accepted invalid visibility traversal")
+    print(arm, "visibility page sizes", [len(resp["executions"]) for _, resp in pages])
     for mutate in (lambda l, s, t: l.pop(), lambda l, s, t: l[0].update(Start=500),
                    lambda l, s, t: l[1].update(Error="failed"),
                    lambda l, s, t: s[-1].__setitem__(1, 1),
@@ -68,4 +97,4 @@ for arm in ("gggg", "rrrr"):
     print(arm, "closed", len(runs), "peak open roots", peak, "max launch lag ms",
           max(r["Start"] - r["Due"] for r in ledger), "drain samples", samples[-3:])
 require(len(ids) == 720, "wrong total")
-print("720 distinct closed runs and 42 rejection controls passed")
+print("720 distinct closed runs and 50 rejection controls passed")
