@@ -77,3 +77,45 @@ publication settles and compare against the expected history. Event IDs
 alone cannot distinguish these versions. Explicit version selection here
 is a filestore control. No public service was started and this fixture
 does not establish how often multiple versions coexist in production.
+
+## Can a public request return the older history?
+
+**Yes, conditionally.** If mutable state is already missing and only the
+older file is visible at version selection, a normal first-page request
+can return that version with `archived=true`. The request alone cannot
+create that storage condition. No production overlap was demonstrated.
+
+1. The pinned [public request schema](https://github.com/temporalio/api/blob/13ddbfdd06c1d987be9e07c2820150f6500b5655/temporal/api/workflowservice/v1/request_response.proto#L265-L279)
+   has no close failover version selector. Use a valid namespace, workflow
+   and explicit run ID, omit the first token and leave skip_archival false.
+   The direct probe's explicit version 10 control is unavailable via this RPC.
+2. [Go routing](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/service/frontend/workflow_handler.go#L1023-L1036)
+   and [Rust routing](../../rust/crates/temporal-frontend/src/workflow_handler/histories.rs#L56-L97)
+   require enabled archive reads and a mutable-state NotFound. An omitted
+   run ID, a successful state lookup or a different lookup error takes the
+   normal History path. With reads disabled and a run ID supplied, Go still
+   probes mutable state unless archival is skipped. Rust short-circuits
+   before that probe. This changes internal RPC traffic. Neither selects
+   an archive in that case.
+3. For a namespace with a configured file URI, [Go](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/service/frontend/workflow_handler.go#L7099-L7173)
+   and [Rust](../../rust/crates/temporal-frontend/src/workflow_handler/histories/archived.rs#L28-L99)
+   forward IDs, page size and token. The [Rust provider](../../rust/crates/temporal-persistence/src/archival.rs#L225-L258)
+   preserves the absent version. [Go filestore](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/common/archiver/filestore/history_archiver.go#L208-L233)
+   and [Rust filestore](../../rust/crates/temporal-common/src/archival.rs#L325-L375)
+   prefer the token to a new directory scan. Both Frontends flatten batches
+   and return the token without checking for a newer close version. Each
+   continuation must still pass the archive routing checks.
+
+The [Go archival task](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/service/history/archival_queue_task_executor.go#L92-L120)
+loads the run before writing and schedules deletion after successful
+archival. [Rust](../../rust/crates/temporal-history/src/engine/delete.rs#L467-L527)
+also writes and revalidates before scheduling retention deletion. During
+an ordinary single publication the live run therefore normally shields
+the reader from the write interval. A real stale read requires two versions
+for the same IDs and the higher one absent when the archive path is already
+eligible. The earlier post-publication run retained live rows at the outage
+and did not establish those conditions. The direct probe used synthetic
+IDs and batches, not a public RPC. The [public handoff](sdk-archive-history-token.md)
+verified token forwarding after deletion on stable files. Neither test
+demonstrates an end-to-end stale read. No version-selection discrepancy
+was found, so this source audit required no additional Actions run.
