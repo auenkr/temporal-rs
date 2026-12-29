@@ -13,6 +13,8 @@ import (
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 
@@ -247,9 +249,16 @@ func retryWarm(ctx context.Context, env *Env, ns string) error {
 	})
 }
 
+// retrySchedule has its own connection. That of env can still be backing off after Frontend was down.
 func retrySchedule(ctx context.Context, env *Env, id string, period time.Duration, actions int64) error {
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	c := workflowservice.NewWorkflowServiceClient(conn)
 	return eventually(ctx, 5*time.Second, func() error {
-		_, err := env.Client.WorkflowService().CreateSchedule(ctx, &workflowservice.CreateScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: id, Schedule: &schedulepb.Schedule{
+		_, err := c.CreateSchedule(ctx, &workflowservice.CreateScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: id, Schedule: &schedulepb.Schedule{
 			Spec:     &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(period)}}},
 			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
 			State:    &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: actions},
