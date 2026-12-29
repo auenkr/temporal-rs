@@ -1,6 +1,7 @@
 name: Matching describe parity
 on:
   push:
+    branches: [wip/dec30-check-mapped-matching]
     paths:
       - .github/workflows/matching-describe.yml
       - evals/testdata/matching/describe*
