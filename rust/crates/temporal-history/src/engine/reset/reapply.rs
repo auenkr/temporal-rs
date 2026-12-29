@@ -1,9 +1,46 @@
-//! Active-side signal recovery for stale remote history branches.
+//! Active-side recovery for stale remote history branches.
 use super::*;
 use crate::history_builder::EventAttributes;
 use temporal_persistence::serialization::deserialize_events;
 use temporal_proto::temporal::api::enums::v1::EncodingType;
-use temporal_proto::temporal::api::history::v1::WorkflowExecutionSignaledEventAttributes;
+use temporal_proto::temporal::api::history::v1::{
+    WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionSignaledEventAttributes,
+    WorkflowExecutionTerminatedEventAttributes,
+};
+use temporal_proto::temporal::api::workflowservice::v1::RequestCancelWorkflowExecutionRequest;
+
+fn apply_remote_event(state: &mut MutableState, event: &HistoryEvent) -> Result<()> {
+    match event.event_type() {
+        EventType::WorkflowExecutionCancelRequested => {
+            let attrs = WorkflowExecutionCancelRequestedEventAttributes::of(event)?;
+            state.add_workflow_execution_cancel_requested(
+                api::RequestCancelWorkflowExecutionRequest {
+                    cancel_request: Some(RequestCancelWorkflowExecutionRequest {
+                        reason: attrs.cause.clone(),
+                        identity: attrs.identity.clone(),
+                        links: event.links.clone(),
+                        ..Default::default()
+                    }),
+                    external_initiated_event_id: attrs.external_initiated_event_id,
+                    external_workflow_execution: attrs.external_workflow_execution.clone(),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        }
+        EventType::WorkflowExecutionTerminated => {
+            let attrs = WorkflowExecutionTerminatedEventAttributes::of(event)?;
+            state.terminate_workflow(
+                &attrs.reason,
+                attrs.details.clone(),
+                &attrs.identity,
+                false,
+                event.links.clone(),
+            )
+        }
+        _ => state.reapply_event(event, &BTreeSet::new()),
+    }
+}
 
 impl WorkflowApi {
     pub async fn reapply_events(
@@ -32,7 +69,10 @@ impl WorkflowApi {
         let namespace = Self::active_namespace(&shard, &key.namespace_id).await?;
         let mut lease = self.request_lease(&shard, key).await?;
         let state = loaded(&mut lease);
-        let mut signals = Vec::new();
+        // Validate the entire batch before changing the cached run. Only signals
+        // can reach the reset path below: a reset must not close its own new run.
+        let mut selected = Vec::new();
+        let mut cancel_requested = state.execution_info().cancel_requested;
         let mut ids = BTreeSet::new();
         for event in events {
             if !namespace.is_global() && event.version != 0 {
@@ -46,24 +86,49 @@ impl WorkflowApi {
                 continue;
             }
             let id = (source.clone(), event.event_id, event.version);
-            if state.reapplied.contains(&id) || (!source.is_empty() && !ids.insert(id)) {
+            if state.reapplied.contains(&id) || ids.contains(&id) {
                 continue;
             }
-            if event.event_type() != EventType::WorkflowExecutionSignaled {
-                return Err(Error::NotPorted("reapplying non-signal events"));
+            match event.event_type() {
+                EventType::WorkflowExecutionSignaled => {
+                    WorkflowExecutionSignaledEventAttributes::of(&event)?;
+                }
+                EventType::WorkflowExecutionCancelRequested => {
+                    if !state.is_running() || cancel_requested {
+                        continue;
+                    }
+                    WorkflowExecutionCancelRequestedEventAttributes::of(&event)?;
+                    cancel_requested = true;
+                }
+                EventType::WorkflowExecutionTerminated => {
+                    if !state.is_running() {
+                        continue;
+                    }
+                    let attrs = WorkflowExecutionTerminatedEventAttributes::of(&event)?;
+                    if matches!(attrs.identity.as_str(), "history-service" | "history-resetter") {
+                        continue;
+                    }
+                }
+                _ => return Err(Error::NotPorted("unsupported reapplication event")),
             }
-            WorkflowExecutionSignaledEventAttributes::of(&event)?;
-            signals.push(event);
+            if !source.is_empty() {
+                ids.insert(id);
+            }
+            selected.push(event);
         }
-        if signals.is_empty() {
+        if selected.is_empty() {
             lease.release()?;
         } else if state.is_running() {
             let schedule = !super::super::signal::waits_for_first_task(state);
-            for event in signals {
-                state.reapply_event(&event, &BTreeSet::new())?;
+            for event in selected {
+                apply_remote_event(state, &event)?;
             }
             state.reapplied.extend(ids);
-            Self::persist_request(shard.as_ref(), lease, schedule).await?;
+            if state.is_running() {
+                Self::persist_request(shard.as_ref(), lease, schedule).await?;
+            } else {
+                self.close_terminated(&shard, lease).await?;
+            }
         } else {
             let base = Branch::of(state)?;
             let mut last = state
@@ -104,7 +169,7 @@ impl WorkflowApi {
                 request_id: Uuid::new_v4().to_string(),
                 excluded: BTreeSet::new(),
                 updates: Vec::new(),
-                extra_signals: signals,
+                extra_signals: selected,
             };
             let runs = Runs {
                 base: lease,
