@@ -337,6 +337,7 @@ fn isolated(namespace: &str) -> Result<Global, String> {
     );
     Global::isolated(
         namespace.into(),
+        "127.0.0.1:7239",
         frontend,
         config.clone(),
         Handler::noop(),

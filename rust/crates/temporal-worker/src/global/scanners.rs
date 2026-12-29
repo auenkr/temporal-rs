@@ -111,6 +111,7 @@ mod tests {
         let config = Collection::noop();
         let mut global = Global::isolated(
             "evals-scanner-queues".into(),
+            "127.0.0.1:7239",
             Frontend::new(
                 Connection::new(Target::Host("127.0.0.1:1".into()), Options::default()).unwrap(),
             ),
