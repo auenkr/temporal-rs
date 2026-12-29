@@ -22,6 +22,7 @@ CRATES = "rust/crates/"
 SERVER = "temporal-server"
 PROTO = "temporal-proto"
 AFFECTED = ".github/workflows/affected.yml"
+EVALS = (".github/workflows/evals.yml", ".github/workflows/evals-matrix.yml")
 DEPENDENCY_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
@@ -101,7 +102,7 @@ def find_affected(base, head):
             continue
         if path.startswith("evals/"):
             proto = evals = True
-        elif path == ".github/workflows/evals.yml":
+        elif path in EVALS:
             evals = True
         elif path.startswith(".github/workflows/") and path != ".github/workflows/ci.yml":
             continue
@@ -162,7 +163,7 @@ def main():
         print(f"This workflow: {'yes' if component else 'NOT run'}")
     else:
         print(f"Protobuf comparison with Go: {'yes' if proto else 'NOT run'}")
-        print(f"Evals: {'yes, if the checks pass' if evals else 'NOT run'}")
+        print(f"Evals: {'yes' if evals else 'NOT run'}")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         print(f"packages={packages}", file=output)
         print(f"proto={str(proto).lower()}", file=output)

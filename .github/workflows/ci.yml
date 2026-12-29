@@ -3,7 +3,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "worker/**"]
+    branches: [main, "worker/**", wip/dec29-ci-parallel]
     paths-ignore: ["doc/**", "**.md"]
   pull_request:
     paths-ignore: ["doc/**", "**.md"]
@@ -30,18 +30,17 @@ defaults:
     working-directory: rust
 
 jobs:
-  # One job, because each further one pays again for a runner, the checkout and the cache.
-  check:
+  # Apart from the checks, so that the evals do not wait for them.
+  affected:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 10
     outputs:
+      packages: ${{ steps.affected.outputs.packages }}
+      proto: ${{ steps.affected.outputs.proto }}
       evals: ${{ steps.affected.outputs.evals }}
-    env:
-      PROTODIFF_DIR: ${{ github.workspace }}/protodiff
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: true
           persist-credentials: false
       - name: Find out what the branch affects
         id: affected
@@ -57,6 +56,19 @@ jobs:
               "$(git rev-parse HEAD)" +refs/heads/main:refs/remotes/origin/main
           fi
           .github/scripts/affected.py $base | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # One job, because each further one pays again for a runner, the checkout and the cache.
+  check:
+    needs: affected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PROTODIFF_DIR: ${{ github.workspace }}/protodiff
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
       - name: Check that the API protos match go.mod
         run: ../.github/scripts/check-api-pin.sh
         env:
@@ -79,31 +91,33 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           workspaces: rust
+          # Other branches can read only main's caches. Saving one per branch evicts those.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
-        if: ${{ !cancelled() && steps.affected.outputs.packages != '' }}
+        if: ${{ !cancelled() && needs.affected.outputs.packages != '' }}
         env:
-          PACKAGES: ${{ steps.affected.outputs.packages }}
+          PACKAGES: ${{ needs.affected.outputs.packages }}
         run: cargo clippy $PACKAGES --all-targets --locked -- -D warnings
       - name: Build
         id: build
-        if: ${{ !cancelled() && steps.affected.outputs.packages != '' }}
+        if: ${{ !cancelled() && needs.affected.outputs.packages != '' }}
         env:
-          PACKAGES: ${{ steps.affected.outputs.packages }}
+          PACKAGES: ${{ needs.affected.outputs.packages }}
         run: cargo build $PACKAGES --all-targets --locked
       - name: Test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
-          PACKAGES: ${{ steps.affected.outputs.packages }}
+          PACKAGES: ${{ needs.affected.outputs.packages }}
         run: cargo test $PACKAGES --locked
         # A hanging test must not hold up the queue on main.
         timeout-minutes: 10
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: ${{ !cancelled() && steps.affected.outputs.proto == 'true' }}
+        if: ${{ !cancelled() && needs.affected.outputs.proto == 'true' }}
         with:
           go-version-file: evals/go.mod
           cache-dependency-path: evals/go.sum
       - name: Check and test the Go harness
-        if: ${{ !cancelled() && steps.affected.outputs.proto == 'true' }}
+        if: ${{ !cancelled() && needs.affected.outputs.proto == 'true' }}
         working-directory: evals
         run: |
           if ! test -z "$(gofmt -l . | tee /dev/stderr)"; then
@@ -126,18 +140,14 @@ jobs:
           test "$(wc -l < "$RUNNER_TEMP/expected")" = 5
           diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/actual"
       - name: Compare protobuf encodings with Go
-        if: ${{ !cancelled() && steps.affected.outputs.proto == 'true' }}
+        if: ${{ !cancelled() && needs.affected.outputs.proto == 'true' }}
         run: |
           (cd ../evals && go run ./cmd/protodiff generate -dir "$PROTODIFF_DIR")
           cargo test -p temporal-proto --test go_compat --locked -- --ignored --nocapture
           (cd ../evals && go run ./cmd/protodiff verify -dir "$PROTODIFF_DIR")
 
-  # Shown as skipped if the checks fail or the branch cannot change the result.
+  # Runs beside the checks. The run is green only if both are. Skipped if the branch cannot change the result.
   evals:
-    needs: check
-    if: needs.check.outputs.evals == 'true'
-    # The reusable workflow declares a dispatch-only trace artifact reader.
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/evals.yml
+    needs: affected
+    if: needs.affected.outputs.evals == 'true'
+    uses: ./.github/workflows/evals-matrix.yml
