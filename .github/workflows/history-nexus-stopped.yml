@@ -1,5 +1,7 @@
 name: Nexus callback during History outage and replay after recovery
 on:
+  push:
+    branches: [wip/dec29-acb703-nexus-stopped]
   workflow_dispatch:
 permissions:
   contents: read
