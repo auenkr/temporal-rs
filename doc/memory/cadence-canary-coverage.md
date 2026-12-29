@@ -1,7 +1,7 @@
 # Temporal manual canaries against the Cadence case list
 
-**2026-12-29.** The 33 manual workflows cover all 15 reference
-families to some degree. Eleven have equivalent observable checks and four
+**2026-12-29.** The 34 manual workflows cover all 15 reference
+families to some degree. Twelve have equivalent observable checks and three
 have partial coverage. Batch accounting after Worker loss remains failed.
 
 ## What was compared
@@ -16,8 +16,8 @@ open that implementation. Its checker needs at least one completion per
 enabled type, permits continued predecessors and rejects other required
 closes. Expected cancellation or termination of nested targets is separate.
 
-The Temporal snapshot is [02466d9b7](https://github.com/auenkr/temporal-rs/tree/02466d9b71bfaf564520237ccf94e68b6403085b/evals/cmd/sdk-canary)
-with [33 manual workflows](sdk-canary-runbook.md), Go server
+The Temporal snapshot is [24e195670](https://github.com/auenkr/temporal-rs/tree/24e195670fd6e759b7115d355b08a0e3462e1363/evals/cmd/sdk-canary)
+with [34 manual workflows](sdk-canary-runbook.md), Go server
 `6f1263af4e13f70502187053004d4680d582e043`, Go SDK v1.51.0 and disposable
 PostgreSQL. The [root](../../evals/cmd/sdk-canary/main.go) combines
 several behaviors. The [checker](../../evals/scripts/check-sdk-canary.py)
@@ -35,6 +35,7 @@ verified 25 manual triggers, 14 archives and 16 offline SDK replays.
 The [consolidated launcher check](https://github.com/auenkr/temporal-rs/actions/runs/52529460368/job/162518857838)
 verified 30 manual triggers, 22 artifacts and 54 offline SDK replays.
 The [latest combined check](https://github.com/auenkr/temporal-rs/actions/runs/52541403226/job/162559877594) verified 33 manual triggers, 29 retained artifacts and 88 SDK histories without starting services.
+The [retry check](https://github.com/auenkr/temporal-rs/actions/runs/52543900762/job/162568479337) verified 34 manual triggers and eight negative controls on retained retry evidence.
 See [integration details](sdk-canary-manual-candidate.md#consolidated-public-sdk-coverage-on-91ec31a0e).
 
 **Equivalent** means the main observable behavior was checked with the
@@ -55,7 +56,7 @@ Other repository tests and Cadence's completion totals do not count here.
 | [timeout](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/timeout.go) | Equivalent · [Timer probe](sdk-timer-timeout.md) catches terminal StartToClose and rejects spurious success. [Application loss][loss] checks a successful retry. | [Timer handoff](sdk-timer-handoff.md) covers pending and offline expiry. The terminal activity timeout precedes replacement. |
 | [localactivity](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/localactivity.go) | Equivalent · [Local decisions][local] select odd and even remote echoes. The even case retries locally. The replacement worker and offline replay reuse persisted markers. | [Loss before persistence](sdk-local-loss.md) repeats local work. [History replacement](sdk-local-history-handoff.md) preserves the stored marker. These are separate windows. |
 | [cancellation](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/cancellation.go) | Equivalent · [Child cancellation](sdk-child-cancel.md) checks context, activity and external requests, typed errors in the parent and an unaffected sibling. [Explicit cancellation][cancel] covers batch targets. | [Live cancellation](sdk-child-history.md) and [parent close](sdk-parent-close-history.md) cover both History directions with four children below the processor threshold. |
-| [retry](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/retry.go) | Partial · [Static matrix][static] forces failure then attempt two. [Application loss][loss] covers timeout recovery across 16 mixes in two source runs. | No parallel failure and heartbeat-timeout retries carrying durable progress through multiple attempts. |
+| [retry](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/retry.go) | Equivalent · [Parallel retries](sdk-parallel-retries.md) restore distinct checkpoints on attempts two and three after failure and heartbeat timeout. An exhausted third activity returns typed timeout details. | Static all-Go and all-Rust only. Pending SDK callbacks model heartbeat expiry. Late completion remains open. |
 | [reset](https://github.com/cadence-workflow/cadence/blob/1942827eba428917911824b8b701d0ff9861fb73/canary/reset.go) | Partial · [Reset][reset] and [mixed reset][mixed] verify the saved task, shared prefix, reapplied signal, new current ID and terminal histories. | [History replacement](temporal-sdk-reset-handoff.md) also passed on an open top-level run. The Cadence child and pending-activity sequence remains open. |
 
 ## Advanced cases
@@ -80,6 +81,7 @@ identify artifacts and checks beyond the seven-day retention window.
 
 | Evidence | Tested SHA | Record |
 |---|---|---|
+| [Parallel retries](https://github.com/auenkr/temporal-rs/actions/runs/52542454198/job/162563474051) | `89cb5d87a` | [Progress, typed errors and SQL](sdk-parallel-retries.md) |
 | [Activity window](https://github.com/auenkr/temporal-rs/actions/runs/52530420321/job/162522130257) | `5e8434654` | [Two cursor traversals and SQL](sdk-activity-window.md) |
 | [Graceful window](https://github.com/auenkr/temporal-rs/actions/runs/52532273593/job/162528515829) | `247fb481f` | [25 held callbacks](sdk-activity-window.md) |
 | [Abrupt window](https://github.com/auenkr/temporal-rs/actions/runs/52534517891/job/162536219923) | `e70b29b75` | [SIGKILL baseline](sdk-activity-window.md) |
@@ -134,9 +136,7 @@ The batch still reported 10 while histories and SQL confirmed 11.
    eleven-success gate and both exclusions. Compare pinned Go first.
 2. **Reset a child with pending work.** Verify cancellation of old work,
    inherited signals, stale callback rejection and parent observation.
-3. **Exercise activity failure paths.** Combine failure and heartbeat timeout retries in one
-   workflow and restore heartbeat progress
-   on retry. Check typed errors, paginated replay and each result.
+3. **Extend retries.** Replace History between a persisted heartbeat and redelivery. Verify restored progress and reject a late completion from the prior attempt.
 4. **Extend parent close.** The [eleven-child case](sdk-parent-close-threshold.md) verifies automatic dispatch with a Go system Worker. Prove automatic consumption by the Rust system Worker without copying the signal to another namespace.
 5. **Extend advanced coverage.** Check custom time filters and large
    multi-page archived histories. Validate provider-specific behavior
