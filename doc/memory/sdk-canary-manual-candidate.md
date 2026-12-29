@@ -1,14 +1,13 @@
 # Manual SDK canary integration
 
-For the combined base 2a233fca8 with no canary picks, take **9c94e59d7**
-and this note. It adds only the manual workflows, evaluation code and
-evidence notes. Alternatively on the existing manual base 3fd3f7728,
-take **934c9b71b** and this note. The two routes have identical canary
-files. Use just one route.
+From combined base 2a233fca8 take **9c94e59d7** and **ea67ff407** once.
+On ea67ff407 add **df5308a8f** for long history, then **fce5fae0d**
+for application worker loss and this note. The alternative earlier
+route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
 1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
-contains three workflows with workflow_dispatch only. It includes the
+contains five workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
 branches or validation triggers. No production service files changed.
 
@@ -22,6 +21,18 @@ branches or validation triggers. No production service files changed.
 | Temporal live SDK rollback | activity_crash | Kill during attempt two with SDK activity barriers and stopped SQL |
 | Temporal live SDK rollback | activity_crash, crash_open_sql | Also reconcile the held retry row before and after SIGKILL |
 | Temporal bounded SDK soak | none | 120 roots per arm, overlap, visibility pagination, backlog samples and stopped SQL |
+| Temporal public SDK long history | none | First root with 64 additional timers, public history pagination and stopped SQL |
+| SDK application worker crash recovery | none | Replace the Go SDK application process during attempt one and reconcile the retry and stopped SQL |
+
+The two new workflows each use separate static all-Go and all-Rust
+server arms. The [history change](temporal-sdk-long-history.md) from
+6bdb5cc37 passes the long flag explicitly at start and continue-as-new.
+The [worker loss baseline](sdk-canary-application-worker-loss.md) from
+c481f1d2d and 66ba60524 starts the worker subprocess before namespace
+registration in the child path. Only the parent registers the namespace.
+The launcher keeps worker loss separate from live swaps, long histories
+and soak. Sticky caching and eager dispatch stay disabled for this
+baseline. SDK defaults and Frontend cursor changes remain separate.
 
 Activity mode implies crash. The graceful open_sql input cannot accompany
 either crash mode. The crash_open_sql input requires at least one crash
@@ -133,3 +144,30 @@ pending-attempt controls still passed. No services or databases were
 launched. Direct SQL comparisons belong to the original service runs.
 The earlier soak source lacked pages.json and cannot stand in for this
 pagination check. Do not pick the separate validation workflow.
+
+## Eight-source verification on fce5fae0d
+
+[Actions 52472459129, job 162327152754](https://github.com/auenkr/temporal-rs/actions/runs/52472459129/job/162327152754)
+passed on e657a2f25. Its only difference from the candidate was the
+temporary replay workflow. The job built the Go and Rust servers, SDK
+application, launcher and SQL checker, checked formatting and confirmed
+that all five workflows accept only workflow_dispatch.
+
+The replay checked source run IDs, revisions, archive digests and embedded
+revisions for the six sources used in 52470493543 plus these two.
+
+| Source run | Artifact | Revision | Replayed evidence |
+|---|---|---|---|
+| 52469385146 | 18122438473 | 1387ed94b | 6 application worker recoveries, 18 closed runs, 52 rejection controls |
+| 52469548891 | 18123427416 | 996ffc13f | 18 closed runs, 64 public history rejection controls |
+
+Each new arm's retained SQL log matched its namespace and reported nine
+executions, six current pointers, nine histories, nine visibility rows
+and 15 rejected mutations. All eight sources together supplied 42 stopped
+SQL summaries and 48 held snapshots. The ledger loader accepted all 16
+sampled arms and rejected the opposite soak setting for each. The earlier
+wrong-mode and pending-attempt controls passed again.
+
+This job replayed retained evidence only. It started no services and
+queried no databases. End-to-end results apply to the source revisions.
+Exclude the temporary validation workflow from integration.
