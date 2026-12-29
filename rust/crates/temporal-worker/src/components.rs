@@ -17,6 +17,7 @@ use temporal_proto::temporal::{
     server::api::{
         adminservice::v1::admin_service_server::AdminService,
         historyservice::v1::history_service_server::HistoryService,
+        matchingservice::v1::matching_service_server::MatchingService,
     },
 };
 use temporal_schedule::SpecBuilder;
@@ -37,6 +38,12 @@ use crate::{
 mod deployment;
 pub use deployment::MockDeploymentStarts;
 const DEPLOYMENT: &str = "deployment-startup-probe";
+const REGISTRATION: &str = "deployment-registration";
+
+enum Deployment {
+    Probe(Arc<dyn MockDeploymentStarts>),
+    Registration(Arc<dyn MatchingService>),
+}
 
 const SCHEDULER: &str = "scheduler";
 const BATCHER: &str = "batcher";
@@ -66,7 +73,7 @@ pub struct Dependencies {
 }
 
 pub struct Components {
-    deployment: Option<Arc<dyn MockDeploymentStarts>>,
+    deployment: Option<Deployment>,
     dependencies: Dependencies,
     specs: Arc<SpecBuilder>,
     cache: Arc<WorkflowCache>,
@@ -95,7 +102,29 @@ impl Components {
         providers: Arc<dyn MockDeploymentStarts>,
     ) -> Result<Self, String> {
         deployment::validate(&self.dependencies.namespace)?;
-        self.deployment = Some(providers);
+        self.bind_deployment(Deployment::Probe(providers))?;
+        Ok(self)
+    }
+
+    fn bind_deployment(&mut self, provider: Deployment) -> Result<(), String> {
+        if self.deployment.is_some() {
+            return Err("deployment provider already selected".into());
+        }
+        self.deployment = Some(provider);
+        Ok(())
+    }
+
+    /// Real registration and propagation for a dedicated evaluation namespace.
+    pub fn with_deployment_registration(mut self, matching: Arc<dyn MatchingService>) -> Result<Self, String> {
+        let Dependencies { namespace, config, .. } = &self.dependencies;
+        deployment::validate(namespace)?;
+        if keys::MATCHING_DEPLOYMENT_WORKFLOW_VERSION.get(config).value(namespace) != 2
+            || keys::MATCHING_MAX_VERSIONS_IN_DEPLOYMENT.get(config).value(namespace) != 100
+            || keys::MATCHING_ENABLE_WORKER_DEPLOYMENT_VERSION_DEMOTION_SIGNAL.get(config).get()
+        {
+            return Err("deployment registration requires revision 2 and default routing settings".into());
+        }
+        self.bind_deployment(Deployment::Registration(matching))?;
         Ok(self)
     }
 
@@ -220,8 +249,11 @@ impl NamespaceRuntime for Components {
         if keys::ENABLE_BATCHER_NAMESPACE.get(config).value(name) {
             components.push(BATCHER);
         }
-        if self.deployment.is_some() {
-            components.push(DEPLOYMENT);
+        if let Some(provider) = &self.deployment {
+            components.push(match provider {
+                Deployment::Probe(_) => DEPLOYMENT,
+                Deployment::Registration(_) => REGISTRATION,
+            });
         }
         components.push(DUMMY);
         components
@@ -246,7 +278,7 @@ impl NamespaceRuntime for Components {
                     plan.allocation,
                 )),
                 BATCHER => self.register_batcher(&mut registry, &namespace),
-                DEPLOYMENT => {
+                DEPLOYMENT | REGISTRATION => {
                     if namespace.name() != self.dependencies.namespace
                         || plan.namespace != namespace.name()
                         || plan.task_queue != temporal_common::primitives::PER_NS_WORKER_TASK_QUEUE
@@ -255,16 +287,23 @@ impl NamespaceRuntime for Components {
                             "deployment worker scope mismatch".into(),
                         ));
                     }
-                    let provider = self
-                        .deployment
-                        .clone()
-                        .ok_or_else(|| RuntimeError::Fatal("missing deployment mocks".into()))?;
+                    use crate::deployment::workflow;
+                    match &self.deployment {
+                    Some(Deployment::Registration(matching)) if component == REGISTRATION => {
+                        workflow::register(&mut registry, || 2);
+                        workflow::register_routing(&mut registry, self.dependencies.history.clone(), namespace.id().to_owned(), keys::MAX_ID_LENGTH_LIMIT.get(&self.dependencies.config).get());
+                        workflow::register_matching(&mut registry, matching.clone(), namespace.id().to_owned());
+                    }
+                    Some(Deployment::Probe(provider)) if component == DEPLOYMENT => {
                     let discovery = crate::deployment::workflow::reads::VersionDiscovery::new(
                         self.dependencies.history.clone(),
                         &namespace,
                         self.dependencies.config.clone(),
                     );
-                    deployment::register(&mut registry, provider, discovery);
+                    deployment::register(&mut registry, provider.clone(), discovery);
+                    }
+                    _ => return Err(RuntimeError::Fatal("deployment provider mismatch".into())),
+                    }
                 }
                 DUMMY => dummy::register(&mut registry),
                 other => {

@@ -38,7 +38,26 @@ pub(super) fn register(
     namespace_id: String,
     max: i64,
 ) {
-    for action in [REGISTER, SYNC, DELETE, WCI] {
+    register_actions(registry, history, namespace_id, max, &[REGISTER, SYNC, DELETE, WCI]);
+}
+
+pub(crate) fn register_routing(
+    registry: &mut Registry,
+    history: Arc<dyn HistoryService>,
+    namespace_id: String,
+    max: i64,
+) {
+    register_actions(registry, history, namespace_id, max, &[REGISTER, SYNC]);
+}
+
+fn register_actions(
+    registry: &mut Registry,
+    history: Arc<dyn HistoryService>,
+    namespace_id: String,
+    max: i64,
+    actions: &[&'static str],
+) {
+    for &action in actions {
         let history = history.clone();
         let namespace_id = namespace_id.clone();
         registry.activity(action, move |ctx, args| {
