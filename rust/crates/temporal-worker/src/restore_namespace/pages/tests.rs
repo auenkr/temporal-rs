@@ -29,6 +29,7 @@ const TOKEN: &[u8] = &[0, 255, 193, 17];
 const ID: &str = "ns-id";
 
 struct Fixture {
+    metrics: Arc<temporal_common::metrics::Capture>,
     mode: &'static str,
     reads: AtomicUsize,
     counts: AtomicUsize,
@@ -39,6 +40,7 @@ struct Fixture {
 
 fn setup(mode: &'static str) -> (Arc<Fixture>, Provider) {
     let f = Arc::new(Fixture {
+        metrics: Default::default(),
         mode,
         reads: Default::default(),
         counts: Default::default(),
@@ -55,6 +57,7 @@ fn setup(mode: &'static str) -> (Arc<Fixture>, Provider) {
             namespace_id: ID.into(),
             visibility: f.clone(),
             config: Collection::noop(),
+            metrics: f.metrics.handler(),
         }),
     };
     (f, provider)
@@ -261,6 +264,10 @@ async fn resume_page() {
     let saved = snapshot(&rx);
     assert_eq!(saved.stats.processed_count, 1);
     assert_eq!(saved.stats.skipped_count, 1);
+    let records = first.metrics.recordings();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].name, "namespace_restore_skipped");
+    assert_eq!(records[0].tags["target_cluster"], "active");
     assert_eq!(first.counts.load(Ordering::SeqCst), 1);
     assert_eq!(*first.lists.lock().unwrap(), [Vec::new(), TOKEN.to_vec()]);
     assert_eq!(*first.calls.lock().unwrap(), ["active-bad", "standby-bad"]);
@@ -285,6 +292,10 @@ async fn resume_page() {
         let stats = driver.refresh(ctx, job()).await.unwrap();
         assert_eq!(start.elapsed(), Duration::from_millis(1500));
         assert_eq!(stats.refresh_start_time, prior.stats.refresh_start_time);
+        let records = f.metrics.recordings();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].name, "namespace_restore_refresh_failure");
+        assert_eq!(records[0].tags["target_cluster"], "standby");
         assert_eq!(
             (
                 stats.total_estimate,

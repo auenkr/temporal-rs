@@ -61,6 +61,11 @@ jobs:
           diff -u "$RESTORE_RESULTS/go.txt" "$RESTORE_RESULTS/rust.txt"
           test "$(wc -l < "$RESTORE_RESULTS/rust-refresh.txt")" = 12
           diff -u "$RESTORE_RESULTS/go-refresh.txt" "$RESTORE_RESULTS/rust-refresh.txt"
+          test "$(wc -l < "$RESTORE_RESULTS/rust-counters.txt")" = 12
+          diff -u "$RESTORE_RESULTS/go-counters.txt" "$RESTORE_RESULTS/rust-counters.txt"
+      - name: Check scoped Worker provider composition
+        working-directory: rust
+        run: cargo check --locked -p temporal-server --features worker-batch
       - name: Decode Rust heartbeat and complete the resumed activity in Go
         working-directory: go
         env:
