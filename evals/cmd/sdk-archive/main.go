@@ -165,6 +165,7 @@ func run() error {
 	}); err != nil {
 		return err
 	}
+	firstPages := map[string]*history.History{}
 	stages := []string{""}
 	if os.Getenv("CANARY_ARCHIVE_SWAP") == "true" {
 		stages = append(stages, "replacement-")
@@ -225,6 +226,11 @@ func run() error {
 		}
 		for _, id := range ids {
 			e := executions[id]
+			if os.Getenv("CANARY_ARCHIVE_HISTORY") == "true" {
+				if err := historyTransfer(ctx, c, ns, dir, stage, e, firstPages, live[id], save); err != nil {
+					return err
+				}
+			}
 			h, err := read(e, true)
 			if err != nil || !proto.Equal(h, live[id]) {
 				return fmt.Errorf("archive history %s differs: %v", e, err)
@@ -339,4 +345,61 @@ func listArchive(ctx context.Context, c client.Client, req *api.ListArchivedWork
 		}
 	}
 	return c.WorkflowService().ListArchivedWorkflowExecutions(ctx, req)
+}
+
+// Filestore returns complete batches even when the requested size is one.
+func historyTransfer(ctx context.Context, c client.Client, ns, dir, stage string, e *common.WorkflowExecution, first map[string]*history.History, live *history.History, save func(string, proto.Message) error) error {
+	id := e.WorkflowId
+	path := filepath.Join(dir, id+".token")
+	req := &api.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: e, MaximumPageSize: 1}
+	full := &history.History{}
+	start := 1
+	if stage != "" {
+		b, err := os.ReadFile(path)
+		if err != nil || len(b) == 0 || first[id] == nil {
+			return fmt.Errorf("missing first page for %s: %v", id, err)
+		}
+		req.NextPageToken = b
+		full.Events = append(full.Events, first[id].Events...)
+		start = 2
+	}
+	seen := map[string]bool{}
+	var lengths []int
+	for i := start; i <= 32; i++ {
+		key := fmt.Sprintf("%s%s-events-%d", stage, id, i)
+		if err := save(key+"-request", req); err != nil {
+			return err
+		}
+		resp, err := c.WorkflowService().GetWorkflowExecutionHistory(ctx, req)
+		if err != nil || !resp.GetArchived() || len(resp.GetHistory().GetEvents()) == 0 {
+			return fmt.Errorf("missing archived events %s: %v", key, err)
+		}
+		if err := save(key, resp); err != nil {
+			return err
+		}
+		if i == 1 {
+			if len(resp.NextPageToken) == 0 {
+				return fmt.Errorf("no archived history continuation for %s", id)
+			}
+			first[id] = resp.History
+			if err := os.WriteFile(path, resp.NextPageToken, 0600); err != nil {
+				return err
+			}
+		}
+		lengths = append(lengths, len(resp.History.Events))
+		full.Events = append(full.Events, resp.History.Events...)
+		if len(resp.NextPageToken) == 0 {
+			if !proto.Equal(live, full) {
+				return fmt.Errorf("archive history join mismatch for %s", id)
+			}
+			fmt.Printf("archive events %s start=%d pages=%v terminal=true equal=%d\n", id, start, lengths, len(full.Events))
+			return nil
+		}
+		seen[string(req.NextPageToken)] = true
+		if seen[string(resp.NextPageToken)] {
+			return fmt.Errorf("repeated token for %s", id)
+		}
+		req.NextPageToken = resp.NextPageToken
+	}
+	return fmt.Errorf("archive history page bound for %s", id)
 }
