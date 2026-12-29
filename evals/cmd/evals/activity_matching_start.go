@@ -2,8 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
-	"strconv"
+	"strings"
 	"time"
 
 	"github.com/dgryski/go-farm"
@@ -37,9 +38,10 @@ type retriedActivity struct {
 //
 // The second attempt of "moved" waits in Matching of the first owner when the namespace
 // fails over, and its third attempt in Matching of the second owner when it fails back. The
-// failover comes long after the second attempt was due, when the inactive cluster looks at its
-// timer only rarely: it must dispatch the attempt as soon as it becomes active. The backoff of
-// "waiting" ends after the failover, and its second attempt outlasts the failback.
+// moves come long after these attempts were due, when the inactive cluster looks at its timer
+// only rarely: it must dispatch the attempt as soon as it becomes active. The backoff of
+// "waiting" ends after the failover, and its second attempt outlasts the failback. That attempt
+// starts before its backoff ends, in Go as well: see dispatches.
 func activityMatchingStart(ctx context.Context, active, standby *restoreCluster, name, ns string, clients []hs.HistoryServiceClient, read func(context.Context, int, *commonpb.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
 	cells := []*restoreCluster{active, standby}
 	r := smokeStartRequest(name)
@@ -98,24 +100,46 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		}
 		return nil, nil
 	}
-	// The newest task that Matching of a cluster has stored for an activity. Matching of an
-	// inactive cluster answers polls only with queries: it neither starts nor stores a task.
-	stored := func(cell int, a *retriedActivity) (int64, error) {
-		row, err := (&workerCluster{restoreCluster: cells[cell]}).sql(ctx, fmt.Sprintf("SELECT coalesce(max(task_id), 0) FROM tasks WHERE position(convert_to('%s', 'UTF8') IN task_queue_id) > 0", a.queue.Name))
+	// The tasks after mark that Matching of a cluster has stored for an activity.
+	rows := func(cell int, a *retriedActivity, mark int64) (tasks []*pb.AllocatedTaskInfo, err error) {
+		out, err := (&workerCluster{restoreCluster: cells[cell]}).sql(ctx, fmt.Sprintf("SELECT encode(data, 'hex') FROM tasks WHERE position(convert_to('%s', 'UTF8') IN task_queue_id) > 0 AND task_id > %d ORDER BY task_id", a.queue.Name, mark))
 		if err != nil {
+			return nil, err
+		}
+		for _, row := range strings.Fields(out) {
+			data, err := hex.DecodeString(row)
+			if err != nil {
+				return nil, err
+			}
+			task := &pb.AllocatedTaskInfo{}
+			if err := proto.Unmarshal(data, task); err != nil {
+				return nil, err
+			}
+			if task.GetData().GetScheduledEventId() != a.event {
+				return nil, fmt.Errorf("unexpected task of %s: %v", a.id, task)
+			}
+			tasks = append(tasks, task)
+		}
+		return tasks, nil
+	}
+	// The newest one. Matching of an inactive cluster answers polls only with queries: it
+	// neither starts nor stores a task.
+	stored := func(cell int, a *retriedActivity) (int64, error) {
+		tasks, err := rows(cell, a, 0)
+		if err != nil || len(tasks) == 0 {
 			return 0, err
 		}
-		return strconv.ParseInt(row, 10, 64)
+		return tasks[len(tasks)-1].TaskId, nil
 	}
-	newer := func(cell int, a *retriedActivity, mark int64) (id int64, err error) {
-		err = awaitRestore(ctx, fmt.Sprintf("Matching of %s stored %s", cells[cell].name, a.id), func(context.Context) error {
-			id, err = stored(cell, a)
-			if err == nil && id <= mark {
-				err = fmt.Errorf("newest task is %d", id)
+	newer := func(cell int, a *retriedActivity, mark int64) (tasks []*pb.AllocatedTaskInfo, err error) {
+		err = awaitRestoreFor(ctx, 3*time.Minute, fmt.Sprintf("Matching of %s stored %s", cells[cell].name, a.id), func(context.Context) error {
+			tasks, err = rows(cell, a, mark)
+			if err == nil && len(tasks) == 0 {
+				err = fmt.Errorf("no task after %d", mark)
 			}
 			return err
 		})
-		return id, err
+		return tasks, err
 	}
 	// Waits until a cluster has an attempt.
 	settled := func(cell int, a *retriedActivity, attempt int32, started bool, version int64) (info *pb.ActivityInfo, err error) {
@@ -157,7 +181,11 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 			return fmt.Errorf("%s attempt %d stored %v, delivered %v", a.id, attempt, info, got)
 		}
 		due := old.GetScheduledTime().AsTime()
-		fmt.Printf("%s took %s attempt=%d version=%d after polling %v, %v after it was due\n", cells[cell].name, a.id, attempt, version, time.Since(asked), got.GetStartedTime().AsTime().Sub(due))
+		late := got.GetStartedTime().AsTime().Sub(due)
+		fmt.Printf("%s took %s attempt=%d version=%d after polling %v, %v after it was due\n", cells[cell].name, a.id, attempt, version, time.Since(asked), late)
+		if late < 0 {
+			fmt.Printf("early start: %s began %s attempt=%d %v before its backoff ended\n", cells[cell].name, a.id, attempt, -late)
+		}
 		if attempt == 1 {
 			a.first = got
 		}
@@ -182,7 +210,9 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	for shard(missing) != shard(ex.WorkflowId) {
 		missing = uuid.NewString()
 	}
+	var moving time.Time
 	move := func(owner int, version int64) error {
+		moving = time.Now()
 		if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: cells[owner].name}}); err != nil {
 			return err
 		}
@@ -207,6 +237,52 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 			}); err != nil {
 				return err
 			}
+		}
+		return nil
+	}
+	// Moves the namespace long after an attempt was due, and measures until Matching of the new
+	// owner created its task. The time includes the refresh of the namespaces, every second.
+	overdue := func(owner int, a *retriedActivity, attempt int32, due time.Time, version int64) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Until(due.Add(90 * time.Second))):
+		}
+		mark, err := stored(owner, a)
+		if err != nil {
+			return err
+		}
+		if attempt == 2 && mark != 0 {
+			return fmt.Errorf("the inactive cluster dispatched task %d", mark)
+		}
+		if err := move(owner, version); err != nil {
+			return err
+		}
+		tasks, err := newer(owner, a, mark)
+		if err != nil {
+			return err
+		}
+		created := tasks[0].GetData().GetCreateTime().AsTime()
+		took := created.Sub(moving)
+		fmt.Printf("overdue: %s dispatched %s attempt=%d %v after the move to version %d, %v after it was due\n", cells[owner].name, a.id, attempt, took, version, created.Sub(due))
+		if took < 0 || took > 10*time.Second {
+			return fmt.Errorf("an overdue attempt was dispatched %v after the namespace moved", took)
+		}
+		return nil
+	}
+	// Prints when Matching got each task of an attempt. More than one, or one before the end of
+	// the backoff, comes from the first attempt: its transfer task waited in the inactive cluster.
+	dispatches := func(cell int, a *retriedActivity, due time.Time) error {
+		tasks, err := newer(cell, a, 0)
+		if err != nil {
+			return err
+		}
+		for _, task := range tasks {
+			created := task.GetData().GetCreateTime().AsTime()
+			fmt.Printf("task %d of %s on %s: %v after the move, %v after it was due\n", task.TaskId, a.id, cells[cell].name, created.Sub(moving), created.Sub(due))
+		}
+		if first := tasks[0].GetData().GetCreateTime().AsTime(); a == waiting && !first.Before(due) {
+			return fmt.Errorf("the transfer task of %s did not survive until the failover", a.id)
 		}
 		return nil
 	}
@@ -261,6 +337,20 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		return nil
 	}
 
+	// The inactive cluster looks at the transfer tasks of the first attempts as soon as it has
+	// them, and again after 2.4 to 3 seconds. A transfer task that finds its activity started
+	// goes away; one that finds it unstarted, in any attempt, stays until the failover. So let it
+	// look once before the attempts start, and let them fail before it looks again.
+	for _, a := range both {
+		if _, err := settled(1, a, 1, false, 1); err != nil {
+			return err
+		}
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(500 * time.Millisecond):
+	}
 	for _, a := range both {
 		if err := take(0, a, 1, 1); err != nil {
 			return err
@@ -270,15 +360,16 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	if err != nil {
 		return err
 	}
-	if err := fail(0, moved); err != nil {
+	for _, a := range both {
+		if err := fail(0, a); err != nil {
+			return err
+		}
+	}
+	tasks, err := newer(0, moved, mark)
+	if err != nil {
 		return err
 	}
-	if mark, err = newer(0, moved, mark); err != nil {
-		return err
-	}
-	if err := fail(0, waiting); err != nil {
-		return err
-	}
+	mark = tasks[len(tasks)-1].TaskId
 	due := map[*retriedActivity]time.Time{}
 	for _, a := range both {
 		var source *pb.ActivityInfo
@@ -296,25 +387,8 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		due[a] = source.ScheduledTime.AsTime()
 	}
 
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(time.Until(due[moved].Add(90 * time.Second))):
-	}
-	if early, err := stored(1, moved); err != nil || early != 0 {
-		return fmt.Errorf("the inactive cluster dispatched task %d: %w", early, err)
-	}
-	if err := move(1, 2); err != nil {
+	if err := overdue(1, moved, 2, due[moved], 2); err != nil {
 		return err
-	}
-	promoted := time.Now()
-	if _, err := newer(1, moved, 0); err != nil {
-		return err
-	}
-	late := time.Since(promoted)
-	fmt.Printf("standby dispatched moved attempt=2 %v after the failover\n", late)
-	if late > 10*time.Second {
-		return fmt.Errorf("an overdue attempt waited %v after the failover", late)
 	}
 	if ahead := time.Until(due[waiting]); ahead <= 0 {
 		return fmt.Errorf("the backoff ended %v before the failover", -ahead)
@@ -323,6 +397,9 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		return err
 	}
 	for _, a := range both {
+		if err := dispatches(1, a, due[a]); err != nil {
+			return err
+		}
 		if err := take(1, a, 2, 2); err != nil {
 			return err
 		}
@@ -338,18 +415,20 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	if err := fail(1, moved); err != nil {
 		return err
 	}
-	if mark, err = newer(1, moved, mark); err != nil {
+	if tasks, err = newer(1, moved, mark); err != nil {
 		return err
 	}
 	for cell := range cells {
-		if _, err := settled(cell, moved, 3, false, 2); err != nil {
+		info, err := settled(cell, moved, 3, false, 2)
+		if err != nil {
 			return err
 		}
+		due[moved] = info.ScheduledTime.AsTime()
 	}
-	if err := move(0, 11); err != nil {
+	if err := overdue(0, moved, 3, due[moved], 11); err != nil {
 		return err
 	}
-	if err := keeps(1, moved, 3, 2, mark); err != nil {
+	if err := keeps(1, moved, 3, 2, tasks[len(tasks)-1].TaskId); err != nil {
 		return err
 	}
 	if err := take(0, moved, 3, 11); err != nil {

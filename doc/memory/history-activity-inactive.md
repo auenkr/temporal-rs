@@ -49,7 +49,7 @@ The next section covers retried attempts through Matching.
 ## Retried attempts through Matching: waiting tasks now run at once after a failover
 
 `ACTIVITY_MATCHING_START=true` (`activity_matching_start.go`, probe `matching` of the same
-workflow) polls Go Matching in both clusters while retried activities fail over and back.
+workflow) polls Matching in both clusters while retried activities fail over and back.
 
 **Divergence, fixed.** A queue task of an inactive namespace waits with a growing backoff of up
 to 3 minutes. When a namespace becomes active, Go makes all its waiting tasks due
@@ -66,15 +66,48 @@ Equal on both sides, and easy to mistake for a defect:
   therefore only come from a poll that races with the failover;
 - heartbeat details, attempt, failure and scheduled time survive both moves. Tokens of older
   attempts are NotFound, and history gets one start and one completion for each activity;
-- an attempt can start **before its backoff ends** after a failover, about 42 s early here. The
-  likely cause is the transfer task of attempt 1. It can still wait on the inactive cluster, and
-  both sides check only its version and stamp, not the attempt. It happened with Go and with
-  Rust as the new owner, but not in the run with Rust on both clusters, probably because it
-  depends on whether that task ran while attempt 1 was started. Comparisons must not require
-  the backoff after a failover.
+- an attempt can start **before its backoff ends** after a failover, see below.
 
-Limits: Matching and Frontend are Go, with one partition and unversioned workers. The delay is
-only checked for the first failover, where the attempt was long overdue.
+### Overdue retries in both directions, also with Rust Matching
+
+The probe lets a retry become 90 s overdue before the failover and again before the failback. It
+measures from the call of `UpdateNamespace` to the `CreateTime` of the task that Matching of the
+new owner stored. That includes the refresh of the namespaces, every second in this fixture.
+Seconds in runs `52613645097`, `52618234670` and `52620687737`:
+
+| Rust services, in both clusters | Failover | Failback |
+|---|---|---|
+| none | 1.00, 1.03, 1.69 | 0.78, 0.77, 0.19 |
+| Matching | 0.78, 0.83, 1.46 | 0.59, 0.60, 0.08 |
+| History | 1.26, 1.20, 1.64 | 0.03, 0.94, 0.42 |
+| History and Matching | 1.30, 1.13, 0.74 | 0.87, not reached, 0.53 |
+
+The refresh dominates, so do not rank the modes by these numbers. They only show that nothing
+waits for a backoff (at most 10 s is accepted). Rust Matching needed no change. Before the fix of
+History only the failover was measured, not the failback.
+
+### Early start: the same in Go and Rust
+
+The transfer task of attempt 1 waits on the inactive cluster while the activity is not started.
+It is looked at when it arrives and again after 2.4 to 3 s. If the activity is started then, the
+task goes away. If attempt 1 has failed by then, the activity is not started again, and the task
+stays, because both sides check its stamp and version but not the attempt. At the failover it
+becomes due and dispatches attempt 2 at once, whatever is left of the backoff.
+
+Matching of the new owner got such a task 56 to 57 s before the backoff ended, about a second
+after the failover, and a worker started the attempt 40 s early (the probe polls later). An
+overdue attempt gets two tasks at the same moment, from the transfer task and the retry timer;
+Matching starts one and drops the other. All four modes do this in run `52620687737`, and the
+probe now requires it.
+
+Whether the transfer task survives is a race. In earlier runs the early start was missing with
+Rust History in both clusters (`52607825187`, `52613645097`, and `52618234670` with Rust Matching
+as well), because the activity was seen as started at one of these looks. That looked like a
+divergence but was timing: the probe now lets the inactive cluster look before attempt 1 starts,
+and fails it before the second look. Comparisons must not require the backoff after a failover.
+
+Limits: Frontend and Worker are Go, with one partition and unversioned workers. Rust Matching runs
+in both clusters or in neither.
 
 ## Timeout loop: no change
 
@@ -112,3 +145,9 @@ passed with Go as the new owner and failed with Rust, by the delay above. Run `5
 Run `52607824893` on the same commit passed Clippy, 498 tests of `temporal-history` and all six
 one-cluster comparisons, but its format check failed on one line, corrected afterwards.
 Run `52611124102` on `24b8a225f` passed format, Clippy and the tests of `temporal-history`.
+
+Rust Matching: in run `52613645097` on `cb18b1d11` the probe passed in all modes, but the jobs
+without Rust Matching failed on a wrong count of servers in the workflow. Run `52618234670` on
+`579f2c70a` passed except with Rust History and Matching together, by the race of the early start.
+Run `52620687737` on `37eb55d17` passed in all four modes. No Rust code changed since
+`24b8a225f`, so format, Clippy and unit tests were not repeated.
