@@ -768,10 +768,10 @@ func TestRestoreTransport(t *testing.T) {
 		return info.HistoryLength
 	}
 	length := checkClosed()
-	completed, err := admin.NewAdminServiceClient(a.conn).GetNamespace(ctx, get)
+	closedNamespace, err := admin.NewAdminServiceClient(a.conn).GetNamespace(ctx, get)
 	must(err)
-	require.Equal(t, job.RestoreVersion+2, completed.ConfigVersion)
-	require.Equal(t, enums.NAMESPACE_RESTORE_STATE_COMPLETED, completed.RestoreInfo.State)
+	require.Equal(t, job.RestoreVersion+2, closedNamespace.ConfigVersion)
+	require.Equal(t, enums.NAMESPACE_RESTORE_STATE_COMPLETED, closedNamespace.RestoreInfo.State)
 	rejoin := time.Now()
 	_, err = a.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: target, ReplicationConfig: &replication.NamespaceReplicationConfig{Clusters: clusters}})
 	must(err)
@@ -780,7 +780,7 @@ func TestRestoreTransport(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if ns.ConfigVersion != completed.ConfigVersion+1 || !proto.Equal(ns.RestoreInfo, completed.RestoreInfo) {
+		if ns.ConfigVersion != closedNamespace.ConfigVersion+1 || !proto.Equal(ns.RestoreInfo, closedNamespace.RestoreInfo) {
 			return fmt.Errorf("%s version=%d restore=%v", c.name, ns.ConfigVersion, ns.RestoreInfo)
 		}
 		require.Equal(t, id, ns.Info.Id)
@@ -796,7 +796,7 @@ func TestRestoreTransport(t *testing.T) {
 		must(awaitRestore(ctx, c.name+" rejoined", func(ctx context.Context) error {
 			return checkReplica(ctx, c)
 		}))
-		t.Logf("%s converged version=%d restore=%v elapsed=%s", c.name, completed.ConfigVersion+1, completed.RestoreInfo, time.Since(rejoin))
+		t.Logf("%s converged version=%d restore=%v elapsed=%s", c.name, closedNamespace.ConfigVersion+1, closedNamespace.RestoreInfo, time.Since(rejoin))
 	}
 	// Keep both receivers and the scoped Worker alive beyond convergence.
 	for sample := 0; sample < 3; sample++ {
