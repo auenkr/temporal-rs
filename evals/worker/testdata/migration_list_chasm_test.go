@@ -546,7 +546,8 @@ func pausedCommitObserver(t *testing.T, ctx context.Context, nsID, frontend stri
 			expected = snapshot(observe)
 			waitVisibilityCheckpoint(t, observe, store, fresh, 3)
 			for run, task := range tasks {
-				require.NoFile(t, filepath.Join(os.Getenv("EVAL_VISIBILITY_ACK_DIR"), fmt.Sprintf("%d-%s-%d", pid, run, task.task.TaskId)))
+				_, err := os.Stat(filepath.Join(os.Getenv("EVAL_VISIBILITY_ACK_DIR"), fmt.Sprintf("%d-%s-%d", pid, run, task.task.TaskId)))
+				require.ErrorIs(t, err, os.ErrNotExist)
 			}
 		}
 		waitVisibilityCheckpoint(t, observe, store, tasks, 3)
