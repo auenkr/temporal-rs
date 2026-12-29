@@ -15,6 +15,12 @@ on:
       ack_trace:
         type: boolean
         default: false
+      lost_sender_ack:
+        type: boolean
+        default: false
+      swap_callback_sender:
+        type: boolean
+        default: false
       rust_callback_sender:
         type: boolean
         default: false
@@ -87,6 +93,8 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      NEXUS_LOST_ACK: ${{ inputs.lost_sender_ack && 'true' || 'false' }}
+      NEXUS_SENDER_SWAP: ${{ inputs.swap_callback_sender && 'true' || 'false' }}
       NEXUS_RUST_SENDER: ${{ inputs.rust_callback_sender && 'true' || 'false' }}
       NEXUS_AUTOMATIC: ${{ inputs.automatic_callback && 'true' || 'false' }}
       NEXUS_STOPPED_CALLBACK: ${{ inputs.stopped_callback && 'true' || 'false' }}
@@ -316,9 +324,11 @@ jobs:
           if [[ $NEXUS_AUTOMATIC == true ]]; then
             test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
             dir="$RUNNER_TEMP/nexus-history-tls"
-            if [[ $NEXUS_RUST_SENDER != true ]]; then
+            if [[ $NEXUS_RUST_SENDER != true || $NEXUS_SENDER_SWAP == true ]]; then
+              output=sender
+              if [[ $NEXUS_SENDER_SWAP == true ]]; then output=sender-go; fi
               python3 ../evals/nexus/observe-sender.py "$dir"
-              go build -overlay "$dir/sender.json" -o "$dir/sender" ./cmd/server
+              go build -overlay "$dir/sender.json" -o "$dir/$output" ./cmd/server
             fi
           fi
       - name: Check pinned Go heartbeat capture assertions without the Matching overlay
@@ -461,6 +471,21 @@ jobs:
             pairs=1
             if [[ $side == rust ]]; then pairs=3; fi
             trace=results/$side.trace
+            if [[ $NEXUS_LOST_ACK == true ]]; then
+              test "$(grep -c '^Lost ACK committed ' "$trace")" = "$pairs"
+              test "$(grep -c '^Lost ACK duplicate ' "$trace")" = "$pairs"
+              test "$(grep -c '^Lost ACK sender=' "$trace")" = "$pairs"
+            elif [[ $NEXUS_SENDER_SWAP == true ]]; then
+              test "$(grep -c '^Sender takeover ' "$trace")" = "$pairs"
+              test "$(grep -Fxc 'Sender SQL and Describe state=BackingOff attempt=1 equal=true' "$trace")" = "$((2*pairs))"
+              test "$(grep -Fxc 'Sender SQL and Describe state=Succeeded attempt=2 equal=true' "$trace")" = "$pairs"
+              if [[ $side == go ]]; then
+                test "$(grep -c '^Sender takeover go->rust ' "$trace")" = 1
+              else
+                test "$(grep -c '^Sender takeover rust->go ' "$trace")" = 2
+                test "$(grep -c '^Sender takeover go->rust ' "$trace")" = 1
+              fi
+            fi
             for role in wrong foreign; do
               test "$(grep -Ec "^Nexus TLS control $role hellos=[1-9][0-9]* requests=0 backoff=1$" "$trace")" = "$((2*pairs))"
             done
@@ -480,7 +505,14 @@ jobs:
               test "$(grep -Fxc "Recovered callback ${pair%:*}->${pair#*:} retry=200 duplicate=400 db=3->4 transition=2->3 cold=equal" "$trace")" = 1
               test "$(grep -Ec "^Stopped callback ${pair%:*}->${pair#*:} http=5[0-9]{2} retryable=(absent|true) sql=unchanged$" "$trace")" = 1
             fi
-            if [[ $NEXUS_AUTOMATIC == true ]]; then
+            if [[ $NEXUS_LOST_ACK == true ]]; then
+              case "$pair" in
+                go:go) sender=go ;;
+                rust:go|go:rust) sender=rust ;;
+                rust:rust) sender=go ;;
+              esac
+              test "$(grep -Fxc "Lost ACK sender=$sender->${pair#*:} state=Failed attempt=1 requests=2 target=${pair%:*}->${pair#*:} db=3->4 transition=2->3 cold=equal" "$trace")" = 1
+            elif [[ $NEXUS_AUTOMATIC == true ]]; then
               test "$(grep -Fxc "Native sender ${pair%:*}->${pair#*:} http=503,200 retryHeaders=0 attempts=2 db=3->4 transition=2->3 cold=equal" "$trace")" = 1
             fi
             for phase in original successor; do

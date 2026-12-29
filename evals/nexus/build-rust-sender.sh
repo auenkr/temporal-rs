@@ -5,6 +5,9 @@ set -euo pipefail
 src=crates/temporal-server/src/services/history/callback.rs
 dir="$RUNNER_TEMP/nexus-history-tls"
 test "$(grep -Fc 'let mut response = match response {' "$src")" = 1
+if [[ ${NEXUS_LOST_ACK:-false} == true ]]; then
+  sed -i 's/Some(7243)/Some(17443)/' fixtures/nexus_sender_response.rs
+fi
 cp "$src" "$dir/callback.rs"
 trap 'cp "$dir/callback.rs" "$src"' EXIT
 sed -i '/let mut response = match response {/i\        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/nexus_sender_response.rs"));' "$src"

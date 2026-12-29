@@ -22,6 +22,7 @@ import (
 
 // Only the independent Go History callback executor submits this operation.
 type automaticCallback struct {
+	history  *senderHistory
 	op       inboundOperation
 	sender   client.Client
 	worker   worker.Worker
@@ -141,21 +142,9 @@ func (a *automaticCallback) start(ctx context.Context, env *Env) error {
 	if env.Cluster.PIDs()["history"] != 0 {
 		return fmt.Errorf("target History still running")
 	}
-	callback := &commonpb.Callback_Nexus{Url: a.op.receiver.callback, Header: map[string]string{
-		"temporal-callback-token": a.op.token, "nexus-operation-token": "async-token",
-	}}
-	start, err := a.sender.WorkflowService().StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
-		Namespace:           "temporal-system",
-		WorkflowId:          a.workflow,
-		RequestId:           uuid.NewString(),
-		WorkflowType:        &commonpb.WorkflowType{Name: "automaticResult"},
-		TaskQueue:           &taskqueuepb.TaskQueue{Name: a.workflow},
-		CompletionCallbacks: []*commonpb.Callback{{Variant: &commonpb.Callback_Nexus_{Nexus: callback}}},
-	})
-	if err != nil {
+	if err := a.startWorkflow(ctx, a.op.receiver.callback); err != nil {
 		return err
 	}
-	a.run = start.RunId
 	if err := a.observe(ctx, enums.CALLBACK_STATE_BACKING_OFF, 1); err != nil {
 		return err
 	}
@@ -169,6 +158,9 @@ func (a *automaticCallback) start(ctx context.Context, env *Env) error {
 		return err
 	}
 	fmt.Println("Native sender stopped http=503 retryHeaders=0 attempt=1 backingOff=true sql=unchanged")
+	if a.history != nil {
+		return a.replaceSender(ctx, env)
+	}
 	return nil
 }
 
@@ -194,6 +186,14 @@ func (a *automaticCallback) recovered(ctx context.Context, env *Env) error {
 }
 
 func (a *automaticCallback) cold(ctx context.Context, env *Env) error {
+	if a.history != nil {
+		if err := a.history.check(ctx); err != nil {
+			return err
+		}
+		if _, err := a.stored(ctx, 2); err != nil {
+			return err
+		}
+	}
 	if err := a.responses(true); err != nil {
 		return err
 	}
@@ -209,5 +209,24 @@ func (a *automaticCallback) cold(ctx context.Context, env *Env) error {
 	if r.invalid != "" || r.tlsCalls != 1 || len(r.hits) != 1 || r.hits[externalPath+"capture"] != 1 {
 		return fmt.Errorf("unexpected automatic operation starts")
 	}
+	return nil
+}
+
+func (a *automaticCallback) startWorkflow(ctx context.Context, url string) error {
+	callback := &commonpb.Callback_Nexus{Url: url, Header: map[string]string{
+		"temporal-callback-token": a.op.token, "nexus-operation-token": "async-token",
+	}}
+	start, err := a.sender.WorkflowService().StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
+		Namespace:           "temporal-system",
+		WorkflowId:          a.workflow,
+		RequestId:           uuid.NewString(),
+		WorkflowType:        &commonpb.WorkflowType{Name: "automaticResult"},
+		TaskQueue:           &taskqueuepb.TaskQueue{Name: a.workflow},
+		CompletionCallbacks: []*commonpb.Callback{{Variant: &commonpb.Callback_Nexus_{Nexus: callback}}},
+	})
+	if err != nil {
+		return err
+	}
+	a.run = start.RunId
 	return nil
 }

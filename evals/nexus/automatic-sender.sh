@@ -39,6 +39,13 @@ callback.retryPolicy.initialInterval:
 callback.retryPolicy.maxInterval:
   - value: 15s
 YAML
+if [[ ${NEXUS_SENDER_SWAP:-false} == true ]]; then
+  sed -i 's/value: 15s/value: 28s/g' "$dir/sender.yaml"
+fi
+if [[ ${NEXUS_LOST_ACK:-false} == true ]]; then
+  # Only this fixture sends through the response gate.
+  sed -i 's/127.0.0.1:7243/127.0.0.1:17443/' "$dir/sender.yaml"
+fi
 : > "$dir/responses"
 sender_env=(env -i PATH="$PATH" HOME="$HOME" DB=postgres12 POSTGRES_SEEDS=127.0.0.1 DB_PORT=15432
   POSTGRES_USER="$SQL_USER" POSTGRES_PWD="$SQL_PASSWORD" NUM_HISTORY_SHARDS=4
@@ -50,6 +57,11 @@ if [[ ${NEXUS_RUST_SENDER:-false} == true ]]; then
   "${sender_env[@]}" "$GO_SERVER" --allow-no-auth start --service matching --service frontend --service worker > "$dir/companion.log" 2>&1 &
   companion_pid=$!
   timeout 60 bash -c 'until (echo >/dev/tcp/127.0.0.2/7235) 2>/dev/null; do sleep 1; done'
+  if [[ ${NEXUS_SENDER_SWAP:-false} == true ]]; then
+    test "/proc/$companion_pid/exe" -ef "$GO_SERVER"
+    # The eval owns, stops and reaps each independent History process.
+    return 0
+  fi
   roles=(--service history)
 fi
 "${sender_env[@]}" RESPONSE_FILE="$dir/responses" "$dir/sender" --allow-no-auth start "${roles[@]}" > "$dir/sender.log" 2>&1 &

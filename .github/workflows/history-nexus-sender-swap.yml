@@ -1,0 +1,20 @@
+name: Native Nexus sender History replacement during persisted backoff
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  callbacks:
+    strategy:
+      fail-fast: false
+      matrix:
+        frontend: [go, rust]
+    uses: ./.github/workflows/history-delete.yml
+    with:
+      scenario: nexus_tls_successor
+      native_https: true
+      continuous_tls: true
+      automatic_callback: true
+      rust_callback_sender: true
+      swap_callback_sender: true
+      rust_inbound_frontend: ${{ matrix.frontend == 'rust' }}
