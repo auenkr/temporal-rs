@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,15 +18,20 @@ import (
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/server/api/historyservice/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	servercommon "go.temporal.io/server/common"
+	scannerhistory "go.temporal.io/server/service/worker/scanner/history"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestHistoryRetentionLive(t *testing.T) {
@@ -148,6 +155,97 @@ func TestHistoryRetentionLive(t *testing.T) {
 		}
 	}
 	check(0)
+	if os.Getenv("RETENTION_POLLER") == "1" {
+		inventory := open("temporal_history_inventory_eval")
+		trees := map[string]uuid.UUID{}
+		for label, e := range controls {
+			tree, branch := uuid.New(), uuid.New()
+			trees[label] = tree
+			shard := servercommon.WorkflowIDToHistoryShard(id, e.WorkflowId, 4)
+			data, err := proto.Marshal(&pb.HistoryTreeInfo{
+				BranchInfo: &pb.HistoryBranch{TreeId: tree.String(), BranchId: branch.String()},
+				ForkTime:   timestamppb.New(time.Now().Add(-72 * time.Hour)),
+				Info:       id + ":" + e.WorkflowId + ":" + e.RunId,
+			})
+			must(err)
+			_, err = inventory.ExecContext(ctx, "INSERT INTO history_tree (shard_id,tree_id,branch_id,data,data_encoding) VALUES ($1,$2,$3,$4,'Proto3')", shard, tree[:], branch[:], data)
+			must(err)
+			_, err = inventory.ExecContext(ctx, "INSERT INTO history_node (shard_id,tree_id,branch_id,node_id,txn_id,data,data_encoding) VALUES ($1,$2,$3,1,-1,$4,'Proto3')", shard, tree[:], branch[:], []byte{1})
+			must(err)
+		}
+		for pass := 1; pass <= 3; pass++ {
+			cmd := exec.CommandContext(ctx, os.Getenv("RETENTION_TEST"), "--ignored", "--exact", "live_retention", "--nocapture")
+			cmd.Env = append(os.Environ(), "SEEDS="+dir, "FIXTURE_NAMESPACE="+env.Namespace, "FIXTURE_ID="+id,
+				"TARGET_WORKFLOW="+target.WorkflowId, "TARGET_RUN="+target.RunId, fmt.Sprintf("PASS=%d", pass))
+			var output bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &output, &output
+			must(cmd.Start())
+			t.Cleanup(func() {
+				if cmd.ProcessState == nil {
+					cmd.Process.Kill()
+					cmd.Wait()
+					t.Log(output.String())
+				}
+			})
+			owner := fmt.Sprintf("retention-poller-%d", pass)
+			queue := "temporal-sys-history-scanner-taskqueue-0"
+			scan, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, "temporal-sys-history-scanner-workflow")
+			must(err)
+			wait, stop := context.WithTimeout(ctx, 40*time.Second)
+			err = scan.Get(wait, nil)
+			stop()
+			must(err)
+			it := env.Client.GetWorkflowHistory(ctx, scan.GetID(), scan.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			var started, completed, workflows int
+			var progress scannerhistory.ScavengerHeartbeatDetails
+			for it.HasNext() {
+				event, err := it.Next()
+				must(err)
+				if a := event.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+					if a.Identity != owner {
+						t.Fatalf("unexpected workflow owner %s", a.Identity)
+					}
+					workflows++
+				}
+				if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
+					if a.Identity != owner || a.Attempt != 1 {
+						t.Fatalf("unexpected activity start %v", a)
+					}
+					started++
+				}
+				if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
+					must(json.Unmarshal(a.Result.Payloads[0].Data, &progress))
+					completed++
+				}
+			}
+			if workflows == 0 || started != 1 || completed != 1 || progress.SuccessCount != 3 || progress.ErrorCount != 0 || progress.SkipCount != 0 || progress.CurrentPage != 1 {
+				t.Fatalf("pass %d workflow=%d activity=%d/%d progress=%+v", pass, workflows, started, completed, progress)
+			}
+			must(os.WriteFile(filepath.Join(dir, fmt.Sprintf("done-%d", pass)), nil, 0600))
+			err = cmd.Wait()
+			t.Log(output.String())
+			must(err)
+			if !strings.Contains(output.String(), "verified retention poller") {
+				t.Fatal("poller checks missing")
+			}
+			for label, tree := range trees {
+				want := 1
+				if pass == 3 && label == "target" {
+					want = 0
+				}
+				var branches, nodes int
+				must(inventory.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM history_tree WHERE tree_id=$1), (SELECT count(*) FROM history_node WHERE tree_id=$1)", tree[:]).Scan(&branches, &nodes))
+				if branches != want || nodes != want {
+					t.Fatalf("pass %d %s inventory tree=%d nodes=%d expected %d", pass, label, branches, nodes, want)
+				}
+				t.Logf("pass=%d %s inventory=%d/%d", pass, label, branches, nodes)
+			}
+			check(pass - 1)
+			serviceOwners(t, c, "history", 7234, impl["history"], owners, false)
+			t.Logf("verified scoped pass=%d run=%s owner=%s", pass, scan.GetRunID(), owner)
+		}
+		return
+	}
 	for pass := 1; pass <= 2; pass++ {
 		cmd := exec.CommandContext(ctx, os.Getenv("RETENTION_TEST"), "--ignored", "--exact", "live_retention", "--nocapture")
 		cmd.Env = append(os.Environ(), "SEEDS="+dir, "FIXTURE_NAMESPACE="+env.Namespace, "FIXTURE_ID="+id,
