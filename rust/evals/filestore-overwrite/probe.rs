@@ -56,3 +56,15 @@ fn probe() {
         }
     }
 }
+
+#[test]
+fn cursor() {
+    use std::fs;
+    let root = PathBuf::from(env::var_os("ROOT").unwrap());
+    let input = fs::read(env::var_os("INPUT").unwrap()).unwrap();
+    let size = env::var("SIZE").unwrap().parse().unwrap();
+    let page = read_visibility_page(&root, "filters", size, &input).unwrap();
+    let ids: Vec<_> = page.records.iter().map(|r| &r.run_id).collect();
+    fs::write(env::var_os("IDS").unwrap(), serde_json::to_vec(&ids).unwrap()).unwrap();
+    fs::write(env::var_os("OUTPUT").unwrap(), page.next_page_token).unwrap();
+}

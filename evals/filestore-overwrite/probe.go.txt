@@ -64,3 +64,34 @@ func TestOverwriteProbe(t *testing.T) {
 	require.Len(t, got.Executions, 1)
 	require.True(t, proto.Equal(got.Executions[0], want.Executions[0]))
 }
+
+func TestCursorProbe(t *testing.T) {
+	root := os.Getenv("ROOT")
+	if os.Getenv("PHASE") == "write" {
+		path := filepath.Join(root, "filters", os.Getenv("TARGET"))
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.NoError(t, writeFile(path, data, 0600))
+		return
+	}
+	uri, err := archiver.NewURI("file://" + root)
+	require.NoError(t, err)
+	store := &visibilityArchiver{logger: log.NewNoopLogger(), queryParser: NewQueryParser()}
+	token, err := os.ReadFile(os.Getenv("INPUT"))
+	require.NoError(t, err)
+	size := 2
+	if os.Getenv("SIZE") == "3" {
+		size = 3
+	}
+	req := &archiver.QueryVisibilityRequest{NamespaceID: "filters", PageSize: size, NextPageToken: token}
+	page, err := store.Query(t.Context(), uri, req, searchattribute.TestNameTypeMap())
+	require.NoError(t, err)
+	ids := []string{}
+	for _, info := range page.Executions {
+		ids = append(ids, info.Execution.RunId)
+	}
+	data, err := json.Marshal(ids)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(os.Getenv("IDS"), data, 0600))
+	require.NoError(t, os.WriteFile(os.Getenv("OUTPUT"), page.NextPageToken, 0600))
+}
