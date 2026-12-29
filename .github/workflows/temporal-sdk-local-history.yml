@@ -1,7 +1,5 @@
 name: SDK local marker History handoff
 on:
-  push:
-    branches: [wip/dec29-local-history-handoff]
   workflow_dispatch:
 permissions:
   contents: read
