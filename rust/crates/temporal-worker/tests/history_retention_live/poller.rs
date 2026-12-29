@@ -157,7 +157,13 @@ pub(super) async fn run(admin: SeedOnly, namespace: String, target: String) {
     let _age = settings.override_setting(age, Duration::from_hours(48));
     let _qps = settings.override_setting(&keys::SCANNER_PERSISTENCE_MAX_QPS, 20);
     let config = Collection::new(settings);
-    let branches = branches.with_retention(namespaces, admin.clone(), config.clone());
+    let branches = branches
+        .configured(
+            namespaces,
+            Some((namespace.clone(), admin.clone())),
+            config.clone(),
+        )
+        .unwrap();
     let mut registry = Registry::new();
     history::register_configured(&mut registry, branches, 4.try_into().unwrap(), &config);
     registry.run_activities_as(scanner::activity_caller());
