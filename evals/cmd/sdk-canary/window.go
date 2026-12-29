@@ -33,6 +33,7 @@ type windowGate struct {
 	resume chan struct{}
 	bad    bool
 	runs   [windowWidth]string
+	refill chan struct{}
 }
 
 func (g *windowGate) WindowEcho(ctx context.Context, index int) (int, error) {
@@ -49,7 +50,10 @@ func (g *windowGate) WindowEcho(ctx context.Context, index int) (int, error) {
 		return 0, fmt.Errorf("invalid or repeated activity %d", index)
 	}
 	g.seen[index] = true
-	if index < windowWidth {
+	if g.refill != nil && index == windowWidth {
+		g.runs[0] = info.WorkflowExecution.RunID
+		close(g.refill)
+	} else if index < windowWidth {
 		g.runs[index] = info.WorkflowExecution.RunID
 	}
 	g.count++
@@ -62,7 +66,7 @@ func (g *windowGate) WindowEcho(ctx context.Context, index int) (int, error) {
 		return 0, ctx.Err()
 	case <-g.ready:
 	}
-	if g.resume != nil {
+	if g.resume != nil && (g.refill == nil || index != 0) {
 		select {
 		case <-ctx.Done():
 			return 0, ctx.Err()
@@ -118,6 +122,9 @@ func windowCanary(ctx context.Context, c client.Client, dir string) error {
 	gate := &windowGate{ready: make(chan struct{}), permit: ticker.C}
 	if os.Getenv("CANARY_WINDOW_HISTORY") == "true" {
 		gate.resume = make(chan struct{})
+		if os.Getenv("CANARY_WINDOW_LOSS") == "true" {
+			gate.refill = make(chan struct{})
+		}
 	}
 	w := worker.New(c, "sdk-canary", worker.Options{DisableEagerActivities: true})
 	w.RegisterActivity(gate)
@@ -181,10 +188,30 @@ func (g *windowGate) swap(ctx context.Context, c client.Client, dir, id, run str
 	case <-g.ready:
 	}
 	live := filepath.Join(dir, "live")
+	length := 4 + windowWidth
+	if g.refill != nil {
+		length += 6
+		select {
+		case <-g.refill:
+		case <-time.After(20 * time.Second):
+			return fmt.Errorf("first slot was not replenished")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err := poll(ctx, func() error {
+			_, err := os.Stat(filepath.Join(live, "ack.json"))
+			return err
+		}); err != nil {
+			return err
+		}
+	}
 	callbacks := map[string]string{}
 	for i, rid := range g.runs {
 		if rid != run {
 			return fmt.Errorf("wrong callback run at %d", i)
+		}
+		if i == 0 && g.refill != nil {
+			i = windowWidth
 		}
 		callbacks[fmt.Sprintf("echo-%03d", i)] = rid
 	}
@@ -202,7 +229,7 @@ func (g *windowGate) swap(ctx context.Context, c client.Client, dir, id, run str
 			if err != nil {
 				return err
 			}
-			if len(h.Events) != 4+windowWidth {
+			if len(h.Events) != length {
 				return fmt.Errorf("unexpected held history length %d", len(h.Events))
 			}
 			if prefix != nil && !proto.Equal(prefix, h) {

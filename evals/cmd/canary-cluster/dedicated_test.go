@@ -128,3 +128,16 @@ func TestDedicatedModeWindowSubmit(t *testing.T) {
 		}
 	}
 }
+
+func TestDedicatedModeWindowLoss(t *testing.T) {
+	for _, arm := range []string{"gggg", "grgg"} {
+		if mode, err := dedicatedMode(arm, "", []string{windowHistory, windowCrash, windowLoss}); err != nil || mode != windowHistory {
+			t.Fatal(arm, mode, err)
+		}
+	}
+	for _, flags := range [][]string{{windowLoss}, {windowHistory, windowLoss}, {windowHistory, windowCrash, windowSubmit, windowLoss}} {
+		if _, err := dedicatedMode("gggg", "", flags); err == nil {
+			t.Fatal("accepted incompatible reply loss", flags)
+		}
+	}
+}

@@ -2,6 +2,10 @@ name: SDK activity window across History handoff
 on:
   workflow_dispatch:
     inputs:
+      lose_reply:
+        description: Hide one committed completion reply until History is replaced (implies crash)
+        type: boolean
+        default: false
       submit_offline:
         description: Send the first 25 completions while History is down (implies crash)
         type: boolean
@@ -27,8 +31,9 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_WINDOW_HISTORY: 'true'
-      CANARY_WINDOW_CRASH: ${{ (inputs.crash_history || inputs.submit_offline) && 'true' || 'false' }}
+      CANARY_WINDOW_CRASH: ${{ (inputs.crash_history || inputs.submit_offline || inputs.lose_reply) && 'true' || 'false' }}
       CANARY_WINDOW_SUBMIT: ${{ inputs.submit_offline && 'true' || 'false' }}
+      CANARY_WINDOW_LOSS: ${{ inputs.lose_reply && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -81,6 +86,7 @@ jobs:
           failed=0
           snapshots=2
           if [[ "$CANARY_WINDOW_CRASH" == true ]]; then snapshots=3; fi
+          if [[ "$CANARY_WINDOW_LOSS" == true ]]; then snapshots=4; fi
           for arm in gggg grgg; do
             sha256sum -c results/binaries.sha256
             export DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm"
@@ -99,7 +105,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ env.CANARY_WINDOW_SUBMIT == 'true' && 'sdk-window-submit' || env.CANARY_WINDOW_CRASH == 'true' && 'sdk-window-crash' || 'sdk-window-history' }}
+          name: ${{ env.CANARY_WINDOW_LOSS == 'true' && 'sdk-window-loss' || env.CANARY_WINDOW_SUBMIT == 'true' && 'sdk-window-submit' || env.CANARY_WINDOW_CRASH == 'true' && 'sdk-window-crash' || 'sdk-window-history' }}
           path: results
           if-no-files-found: error
           retention-days: 7

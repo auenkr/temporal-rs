@@ -257,6 +257,9 @@ func run() error {
 	if mode == windowHistory {
 		if os.Getenv("CANARY_WINDOW_CRASH") == "true" {
 			cmd.Env = append(cmd.Env, windowCrash)
+			if os.Getenv("CANARY_WINDOW_LOSS") == "true" {
+				cmd.Env = append(cmd.Env, windowLoss)
+			}
 			if os.Getenv("CANARY_WINDOW_SUBMIT") == "true" {
 				cmd.Env = append(cmd.Env, windowSubmit)
 			}
@@ -378,6 +381,7 @@ const (
 	windowHistory = "CANARY_WINDOW_HISTORY=true"
 	windowCrash   = "CANARY_WINDOW_CRASH=true"
 	windowSubmit  = "CANARY_WINDOW_SUBMIT=true"
+	windowLoss    = "CANARY_WINDOW_LOSS=true"
 	signalHistory = "CANARY_SIGNAL_HISTORY=true"
 	timerExpiry   = "CANARY_TIMER_EXPIRY=true"
 	searchSwap    = "CANARY_SEARCH_SWAP=true"
@@ -403,12 +407,14 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	const reset = "CANARY_RESET_SIGNALS=true"
 	const search = "CANARY_SEARCH_ATTRIBUTES=true"
 	var mode string
-	var swap, loss, pages, expiry, crashWindow, submit bool
+	var swap, loss, pages, expiry, crashWindow, submit, lostReply bool
 	var change string
 	for _, entry := range env {
 		switch entry {
 		case "CANARY_WINDOW=true", "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, windowHistory, signalHistory, localHistory, childHistory, policyHistory:
 			mode = entry
+		case windowLoss:
+			lostReply = true
 		case windowSubmit:
 			submit = true
 		case windowCrash:
@@ -432,6 +438,9 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	}
 	if pages && (!swap || (change == "" && arm != "gggg" && arm != "rrgg")) {
 		return "", fmt.Errorf("search pages require Frontend replacement")
+	}
+	if lostReply && (!crashWindow || submit) {
+		return "", fmt.Errorf("lost reply requires isolated window crash")
 	}
 	if submit && !crashWindow {
 		return "", fmt.Errorf("offline submission requires a window crash")
@@ -460,7 +469,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 		return "", fmt.Errorf("unsupported arm %s for %s", arm, mode)
 	}
 	for _, entry := range env {
-		if (submit && entry == windowSubmit) || (crashWindow && entry == windowCrash) || (expiry && entry == timerExpiry) || (swap && entry == searchSwap) || (loss && entry == localLoss) ||
+		if (lostReply && entry == windowLoss) || (submit && entry == windowSubmit) || (crashWindow && entry == windowCrash) || (expiry && entry == timerExpiry) || (swap && entry == searchSwap) || (loss && entry == localLoss) ||
 			(pages && entry == searchPages) || (change != "" && entry == "CANARY_SEARCH_CHANGE="+change) {
 			continue
 		}

@@ -212,6 +212,11 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 				return err
 			}
 		}
+		if os.Getenv("CANARY_WINDOW_LOSS") == "true" {
+			if err := retryCommitted(ctx, dir, id); err != nil {
+				return err
+			}
+		}
 		if err := os.Rename(ready, filepath.Join(dir, id+".resume")); err != nil {
 			return err
 		}

@@ -96,15 +96,29 @@ func verifyWindow(dir, stage string, p openProof, h *history.History, rows []act
 	if err := read(dir, "callbacks.json", &callbacks); err != nil {
 		return err
 	}
-	if len(rows) != 25 || len(callbacks) != 25 || len(h.Events) != 29 || p.Next != 30 {
+	loss := os.Getenv("CANARY_WINDOW_LOSS") == "true"
+	length, offset := 29, 0
+	if loss {
+		length, offset = 35, 1
+		if len(h.Events) != length || h.Events[29].GetActivityTaskStartedEventAttributes().GetScheduledEventId() != 5 ||
+			h.Events[30].GetActivityTaskCompletedEventAttributes().GetScheduledEventId() != 5 ||
+			h.Events[30].GetActivityTaskCompletedEventAttributes().GetStartedEventId() != 30 {
+			return fmt.Errorf("missing committed first completion")
+		}
+	}
+	if len(rows) != 25 || len(callbacks) != 25 || len(h.Events) != length || p.Next != int64(length+1) {
 		return fmt.Errorf("held window rows=%d callbacks=%d next=%d", len(rows), len(callbacks), p.Next)
 	}
 	var proof []pendingProof
 	for i, row := range rows {
-		id := fmt.Sprintf("echo-%03d", i)
-		a := h.Events[4+i].GetActivityTaskScheduledEventAttributes()
+		id := fmt.Sprintf("echo-%03d", i+offset)
+		schedule := 5 + i + offset
+		if loss && i == 24 {
+			schedule = 35
+		}
+		a := h.Events[schedule-1].GetActivityTaskScheduledEventAttributes()
 		var info persistence.ActivityInfo
-		if row.Schedule != int64(i+5) || row.Shard != p.Shard || a.GetActivityId() != id || callbacks[id] != p.Run ||
+		if row.Schedule != int64(schedule) || row.Shard != p.Shard || a.GetActivityId() != id || callbacks[id] != p.Run ||
 			proto.Unmarshal(row.Data, &info) != nil || info.ScheduledEventId != row.Schedule || info.ActivityId != id ||
 			info.ActivityType.GetName() != "WindowEcho" || info.TaskQueue != "sdk-canary" || !info.HasRetryPolicy ||
 			info.Attempt != 1 || info.StartedEventId != -124 || !info.StartedTime.IsValid() || info.StartedTime.Seconds <= 0 ||

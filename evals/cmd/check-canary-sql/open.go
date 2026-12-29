@@ -150,7 +150,8 @@ func checkOpen(dir, workflow, stage string) error {
 		second = "stopped"
 	}
 	reaped := workflow == "activity-window" && os.Getenv("CANARY_WINDOW_CRASH") == "true" && stage == "reaped"
-	if !valid || (stage != "before" && stage != second && !reaped) {
+	retried := workflow == "activity-window" && os.Getenv("CANARY_WINDOW_LOSS") == "true" && stage == "retried"
+	if !valid || (stage != "before" && stage != second && !reaped && !retried) {
 		return fmt.Errorf("unexpected open stage")
 	}
 	arm := filepath.Base(filepath.Dir(dir))
@@ -272,7 +273,7 @@ FROM executions_visibility WHERE namespace_id=$1 AND workflow_id=$2 LIMIT 2`, s.
 			return err
 		}
 	}
-	if stage == second || reaped {
+	if stage == second || reaped || retried {
 		var before openProof
 		if err := read(dir, workflow+"-before-sql.json", &before); err != nil {
 			return err
