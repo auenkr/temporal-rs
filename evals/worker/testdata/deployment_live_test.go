@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/dgryski/go-farm"
-deployment "go.temporal.io/api/deployment/v1"
+	deployment "go.temporal.io/api/deployment/v1"
 	e "go.temporal.io/api/enums/v1"
 	h "go.temporal.io/api/history/v1"
 	"go.temporal.io/sdk/client"
@@ -25,8 +25,8 @@ deployment "go.temporal.io/api/deployment/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func deploymentTask(ctx workflow.Context) (string,error) {
-return workflow.GetInfo(ctx).TaskQueueName,nil
+func deploymentTask(ctx workflow.Context) (string, error) {
+	return workflow.GetInfo(ctx).TaskQueueName, nil
 }
 
 func TestDeploymentLive(t *testing.T) {
@@ -82,63 +82,78 @@ func TestDeploymentLive(t *testing.T) {
 			must(r.Get(&resp))
 			return resp.State
 		}
-		fromPoll:=os.Getenv("DEPLOYMENT_FROM_POLL")=="1"
-base,versionRev:=int64(7),int64(4)
-batchSize,wantSignals:=1,4
-families:=[]string{"live-z","live-a"}
-first:=map[string]string{}
-var token []byte
-const active=e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT
-if fromPoll {
-base,versionRev,batchSize,wantSignals=1,1,2,5
-// Only the parent is placed on the isolated queue. Matching registers each
-// queue through the real poll path and the resulting activity creates the version.
-first[parent]=start(parent,wd.WorkerDeploymentWorkflowType,&d.WorkerDeploymentWorkflowArgs{NamespaceName:p.namespace,NamespaceId:p.namespaceID,DeploymentName:name})
-initial:=state()
-if len(initial.Versions)!=0||initial.RoutingConfig.CurrentVersion!="__unversioned__"||initial.RoutingConfig.RevisionNumber!=0||len(initial.ConflictToken)==0{t.Fatal(initial)}
-switchTo(p.startRust)
-for _,q:=range families{
-w:=worker.New(cli,q,worker.Options{Identity:"poll-"+q,LocalActivityWorkerOnly:true,DeploymentOptions:worker.DeploymentOptions{UseVersioning:true,Version:worker.WorkerDeploymentVersion{DeploymentName:name,BuildID:build},DefaultVersioningBehavior:workflow.VersioningBehaviorPinned}})
-w.RegisterWorkflow(deploymentTask)
-must(w.Start())
-defer w.Stop()
-await("inactive poller "+q,func()bool{
-r,err:=p.matching.GetTaskQueueUserData(ctx,&m.GetTaskQueueUserDataRequest{NamespaceId:p.namespaceID,TaskQueue:q,TaskQueueType:e.TASK_QUEUE_TYPE_WORKFLOW})
-must(err)
-stored:=r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[name]
-return stored.GetVersions()[build].GetStatus()==e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE && stored.GetRoutingConfig().GetRevisionNumber()==0 && state().Versions[key].GetStatus()==e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE
-})
-}
-info,err:=cli.DescribeWorkflowExecution(ctx,version,"");must(err)
-first[version]=info.WorkflowExecutionInfo.FirstRunId
-if first[version]==""{t.Fatal("no first version run")}
-r,err:=cli.QueryWorkflow(ctx,version,"",wd.QueryDescribeVersion);must(err)
-var resp d.QueryDescribeVersionResponse;must(r.Get(&resp))
-v:=resp.VersionState
-if v.Status!=e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE||v.RevisionNumber!=0||v.SyncBatchSize!=25||len(v.TaskQueueFamilies)!=2||v.CurrentSinceTime!=nil{t.Fatal(v)}
-for _,q:=range families{
-if v.TaskQueueFamilies[q].GetTaskQueues()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)]==nil{t.Fatal("missing workflow family",q)}
-}
-before:=state()
-if before.RoutingConfig.CurrentVersion!="__unversioned__"||!bytes.Equal(initial.ConflictToken,before.ConflictToken){t.Fatal(before)}
-var promoted d.SetCurrentVersionResponse
-update(parent,wd.SetCurrentVersion,&d.SetCurrentVersionArgs{Identity:"operator",Version:key,ConflictToken:before.ConflictToken},&promoted)
-if promoted.PreviousVersion!="__unversioned__"||len(promoted.ConflictToken)==0||bytes.Equal(promoted.ConflictToken,before.ConflictToken){t.Fatal(&promoted)}
-token=promoted.ConflictToken
-t.Log("registered two inactive workflow families by poll")
-} else {
-since := timestamppb.Now()
-		cfg := &deployment.RoutingConfig{CurrentVersion: key, CurrentDeploymentVersion: &deployment.WorkerDeploymentVersion{DeploymentName: name, BuildId: build}, CurrentVersionChangedTime: since, RevisionNumber: 7}
-		token = []byte("initial")
-		first[parent] = start(parent, wd.WorkerDeploymentWorkflowType, &d.WorkerDeploymentWorkflowArgs{NamespaceName: p.namespace, NamespaceId: p.namespaceID, DeploymentName: name, State: &d.WorkerDeploymentLocalState{RoutingConfig: cfg, CreateTime: since, ConflictToken: token, Versions: map[string]*d.WorkerDeploymentVersionSummary{key: {Version: key, Status: active, CreateTime: since, FirstActivationTime: since, CurrentSinceTime: since, LastCurrentTime: since, RoutingUpdateTime: since}}}})
-		first[version] = start(version, wd.WorkerDeploymentVersionWorkflowType, &d.WorkerDeploymentVersionWorkflowArgs{NamespaceName: p.namespace, NamespaceId: p.namespaceID, VersionState: &d.VersionLocalState{Version: &d.WorkerDeploymentVersion{DeploymentName: name, BuildId: build}, CreateTime: since, Status: active, FirstActivationTime: since, CurrentSinceTime: since, LastCurrentTime: since, RoutingUpdateTime: since, RevisionNumber: 4, SyncBatchSize: 1}})
-		for _, q := range families {
-			old := current(version)
-			update(version, wd.RegisterWorkerInDeploymentVersion, &d.RegisterWorkerInVersionArgs{Version: key, TaskQueueName: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 10, RoutingConfig: cfg}, nil)
-			await("registration", func() bool { return current(version) != old })
+		fromPoll := os.Getenv("DEPLOYMENT_FROM_POLL") == "1"
+		base, versionRev := int64(7), int64(4)
+		batchSize, wantSignals := 1, 4
+		families := []string{"live-z", "live-a"}
+		first := map[string]string{}
+		var token []byte
+		const active = e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT
+		if fromPoll {
+			base, versionRev, batchSize, wantSignals = 1, 1, 2, 5
+			// Only the parent is placed on the isolated queue. Matching registers each
+			// queue through the real poll path and the resulting activity creates the version.
+			first[parent] = start(parent, wd.WorkerDeploymentWorkflowType, &d.WorkerDeploymentWorkflowArgs{NamespaceName: p.namespace, NamespaceId: p.namespaceID, DeploymentName: name})
+			initial := state()
+			if len(initial.Versions) != 0 || initial.RoutingConfig.CurrentVersion != "__unversioned__" || initial.RoutingConfig.RevisionNumber != 0 || len(initial.ConflictToken) == 0 {
+				t.Fatal(initial)
+			}
+			switchTo(p.startRust)
+			for _, q := range families {
+				w := worker.New(cli, q, worker.Options{Identity: "poll-" + q, LocalActivityWorkerOnly: true, DeploymentOptions: worker.DeploymentOptions{UseVersioning: true, Version: worker.WorkerDeploymentVersion{DeploymentName: name, BuildID: build}, DefaultVersioningBehavior: workflow.VersioningBehaviorPinned}})
+				w.RegisterWorkflow(deploymentTask)
+				must(w.Start())
+				defer w.Stop()
+				await("inactive poller "+q, func() bool {
+					r, err := p.matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: p.namespaceID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
+					must(err)
+					stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[name]
+					return stored.GetVersions()[build].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE && stored.GetRoutingConfig().GetRevisionNumber() == 0 && state().Versions[key].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE
+				})
+			}
+			info, err := cli.DescribeWorkflowExecution(ctx, version, "")
+			must(err)
+			first[version] = info.WorkflowExecutionInfo.FirstRunId
+			if first[version] == "" {
+				t.Fatal("no first version run")
+			}
+			r, err := cli.QueryWorkflow(ctx, version, "", wd.QueryDescribeVersion)
+			must(err)
+			var resp d.QueryDescribeVersionResponse
+			must(r.Get(&resp))
+			v := resp.VersionState
+			if v.Status != e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE || v.RevisionNumber != 0 || v.SyncBatchSize != 25 || len(v.TaskQueueFamilies) != 2 || v.CurrentSinceTime != nil {
+				t.Fatal(v)
+			}
+			for _, q := range families {
+				if v.TaskQueueFamilies[q].GetTaskQueues()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)] == nil {
+					t.Fatal("missing workflow family", q)
+				}
+			}
+			before := state()
+			if before.RoutingConfig.CurrentVersion != "__unversioned__" || !bytes.Equal(initial.ConflictToken, before.ConflictToken) {
+				t.Fatal(before)
+			}
+			var promoted d.SetCurrentVersionResponse
+			update(parent, wd.SetCurrentVersion, &d.SetCurrentVersionArgs{Identity: "operator", Version: key, ConflictToken: before.ConflictToken}, &promoted)
+			if promoted.PreviousVersion != "__unversioned__" || len(promoted.ConflictToken) == 0 || bytes.Equal(promoted.ConflictToken, before.ConflictToken) {
+				t.Fatal(&promoted)
+			}
+			token = promoted.ConflictToken
+			t.Log("registered two inactive workflow families by poll")
+		} else {
+			since := timestamppb.Now()
+			cfg := &deployment.RoutingConfig{CurrentVersion: key, CurrentDeploymentVersion: &deployment.WorkerDeploymentVersion{DeploymentName: name, BuildId: build}, CurrentVersionChangedTime: since, RevisionNumber: 7}
+			token = []byte("initial")
+			first[parent] = start(parent, wd.WorkerDeploymentWorkflowType, &d.WorkerDeploymentWorkflowArgs{NamespaceName: p.namespace, NamespaceId: p.namespaceID, DeploymentName: name, State: &d.WorkerDeploymentLocalState{RoutingConfig: cfg, CreateTime: since, ConflictToken: token, Versions: map[string]*d.WorkerDeploymentVersionSummary{key: {Version: key, Status: active, CreateTime: since, FirstActivationTime: since, CurrentSinceTime: since, LastCurrentTime: since, RoutingUpdateTime: since}}}})
+			first[version] = start(version, wd.WorkerDeploymentVersionWorkflowType, &d.WorkerDeploymentVersionWorkflowArgs{NamespaceName: p.namespace, NamespaceId: p.namespaceID, VersionState: &d.VersionLocalState{Version: &d.WorkerDeploymentVersion{DeploymentName: name, BuildId: build}, CreateTime: since, Status: active, FirstActivationTime: since, CurrentSinceTime: since, LastCurrentTime: since, RoutingUpdateTime: since, RevisionNumber: 4, SyncBatchSize: 1}})
+			for _, q := range families {
+				old := current(version)
+				update(version, wd.RegisterWorkerInDeploymentVersion, &d.RegisterWorkerInVersionArgs{Version: key, TaskQueueName: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 10, RoutingConfig: cfg}, nil)
+				await("registration", func() bool { return current(version) != old })
+			}
 		}
-		}
-check := func(rev int64, status e.WorkerDeploymentVersionStatus, versionRev int64) {
+		check := func(rev int64, status e.WorkerDeploymentVersionStatus, versionRev int64) {
 			t.Helper()
 			await("settled routing", func() bool {
 				s := state()
@@ -159,23 +174,25 @@ check := func(rev int64, status e.WorkerDeploymentVersionStatus, versionRev int6
 			t.Logf("settled two families routing=%d version=%d status=%v", rev, versionRev, status)
 		}
 		check(base, active, versionRev)
-if fromPoll {
-for _,q:=range families{
-probe,cancel:=context.WithTimeout(ctx,30*time.Second)
-run,err:=cli.ExecuteWorkflow(probe,client.StartWorkflowOptions{ID:"probe-"+q,TaskQueue:q},deploymentTask)
-must(err)
-var delivered string
-err=run.Get(probe,&delivered)
-cancel()
-must(err)
-if delivered!=q{t.Fatalf("delivery %q expected %q",delivered,q)}
-t.Logf("delivered by promoted poller %s",q)
-}
-}
+		if fromPoll {
+			for _, q := range families {
+				probe, cancel := context.WithTimeout(ctx, 30*time.Second)
+				run, err := cli.ExecuteWorkflow(probe, client.StartWorkflowOptions{ID: "probe-" + q, TaskQueue: q}, deploymentTask)
+				must(err)
+				var delivered string
+				err = run.Get(probe, &delivered)
+				cancel()
+				must(err)
+				if delivered != q {
+					t.Fatalf("delivery %q expected %q", delivered, q)
+				}
+				t.Logf("delivered by promoted poller %s", q)
+			}
+		}
 		for i, percent := range []float32{25, 50, 0} {
 			if i == 1 {
 				switchTo(p.startGo)
-			} else if i!=0 || !fromPoll {
+			} else if i != 0 || !fromPoll {
 				switchTo(p.startRust)
 			}
 			target := "__unversioned__"
@@ -232,8 +249,8 @@ t.Logf("delivered by promoted poller %s",q)
 		signals := map[string]int{}
 		writes := map[int64][]string{}
 		completed := map[int64]int{}
-registrations:=map[string]int{}
-accepted:=map[string]int{}
+		registrations := map[string]int{}
+		accepted := map[string]int{}
 		for id, run := range first {
 			last := current(id)
 			count := 0
@@ -252,21 +269,25 @@ accepted:=map[string]int{}
 					if event.GetWorkflowTaskFailedEventAttributes() != nil || event.GetActivityTaskFailedEventAttributes() != nil || event.GetSignalExternalWorkflowExecutionFailedEventAttributes() != nil {
 						t.Fatal(event)
 					}
-					if a:=event.GetWorkflowExecutionUpdateAcceptedEventAttributes();fromPoll && a.GetAcceptedRequest().GetInput().GetName()==wd.RegisterWorkerInWorkerDeployment{
-request:=a.AcceptedRequest
-var args d.RegisterWorkerInWorkerDeploymentArgs
-must(sdk.PreferProtoDataConverter.FromPayloads(request.Input.Args,&args))
-want:=fmt.Sprintf("%s%d-%d-%d",wd.AutoCreateRequestIDPrefix,farm.Fingerprint64([]byte(build)),farm.Fingerprint64([]byte(args.TaskQueueName)),e.TASK_QUEUE_TYPE_WORKFLOW)
-if id!=parent || request.Meta.UpdateId!=want || args.Version.GetDeploymentName()!=name || args.Version.GetBuildId()!=build || args.TaskQueueType!=e.TASK_QUEUE_TYPE_WORKFLOW{t.Fatal(a)}
-accepted[args.TaskQueueName]++
-}
-if a:=event.GetActivityTaskScheduledEventAttributes();fromPoll && a.GetActivityType().GetName()=="RegisterWorkerInVersion"{
-var args d.RegisterWorkerInVersionArgs
-must(sdk.PreferProtoDataConverter.FromPayloads(a.Input,&args))
-if id!=parent || args.Version!=key || args.TaskQueueType!=e.TASK_QUEUE_TYPE_WORKFLOW{t.Fatal(&args)}
-registrations[args.TaskQueueName]++
-}
-if a := event.GetActivityTaskScheduledEventAttributes(); a.GetActivityType().GetName() == "SyncDeploymentVersionUserData" {
+					if a := event.GetWorkflowExecutionUpdateAcceptedEventAttributes(); fromPoll && a.GetAcceptedRequest().GetInput().GetName() == wd.RegisterWorkerInWorkerDeployment {
+						request := a.AcceptedRequest
+						var args d.RegisterWorkerInWorkerDeploymentArgs
+						must(sdk.PreferProtoDataConverter.FromPayloads(request.Input.Args, &args))
+						want := fmt.Sprintf("%s%d-%d-%d", wd.AutoCreateRequestIDPrefix, farm.Fingerprint64([]byte(build)), farm.Fingerprint64([]byte(args.TaskQueueName)), e.TASK_QUEUE_TYPE_WORKFLOW)
+						if id != parent || request.Meta.UpdateId != want || args.Version.GetDeploymentName() != name || args.Version.GetBuildId() != build || args.TaskQueueType != e.TASK_QUEUE_TYPE_WORKFLOW {
+							t.Fatal(a)
+						}
+						accepted[args.TaskQueueName]++
+					}
+					if a := event.GetActivityTaskScheduledEventAttributes(); fromPoll && a.GetActivityType().GetName() == "RegisterWorkerInVersion" {
+						var args d.RegisterWorkerInVersionArgs
+						must(sdk.PreferProtoDataConverter.FromPayloads(a.Input, &args))
+						if id != parent || args.Version != key || args.TaskQueueType != e.TASK_QUEUE_TYPE_WORKFLOW {
+							t.Fatal(&args)
+						}
+						registrations[args.TaskQueueName]++
+					}
+					if a := event.GetActivityTaskScheduledEventAttributes(); a.GetActivityType().GetName() == "SyncDeploymentVersionUserData" {
 						var req d.SyncDeploymentVersionUserDataRequest
 						must(sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
 						rev := req.GetUpdateRoutingConfig().GetRevisionNumber()
@@ -274,7 +295,9 @@ if a := event.GetActivityTaskScheduledEventAttributes(); a.GetActivityType().Get
 							if len(req.Sync) != batchSize {
 								t.Fatal(&req)
 							}
-							for _,entry:=range req.Sync{writes[rev] = append(writes[rev], entry.Name)}
+							for _, entry := range req.Sync {
+								writes[rev] = append(writes[rev], entry.Name)
+							}
 							owners[event.EventId] = rev
 						}
 					}
@@ -316,9 +339,13 @@ if a := event.GetActivityTaskScheduledEventAttributes(); a.GetActivityType().Get
 			}
 			t.Logf("dual replay %s %d closed histories", id, count)
 		}
-		if fromPoll && (len(accepted)!=2 || accepted["live-a"]!=1 || accepted["live-z"]!=1){t.Fatal(accepted)}
-if fromPoll && (len(registrations)!=2 || registrations["live-a"]!=1 || registrations["live-z"]!=1){t.Fatal(registrations)}
-for rev := base+1; rev <= base+3; rev++ {
+		if fromPoll && (len(accepted) != 2 || accepted["live-a"] != 1 || accepted["live-z"] != 1) {
+			t.Fatal(accepted)
+		}
+		if fromPoll && (len(registrations) != 2 || registrations["live-a"] != 1 || registrations["live-z"] != 1) {
+			t.Fatal(registrations)
+		}
+		for rev := base + 1; rev <= base+3; rev++ {
 			if strings.Join(writes[rev], ",") != "live-a,live-z" || completed[rev] != 2/batchSize {
 				t.Fatal(writes, completed)
 			}
