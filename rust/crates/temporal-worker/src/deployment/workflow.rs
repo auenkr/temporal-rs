@@ -67,7 +67,15 @@ pub fn register_with_drainage(
         version::run(ctx, input, version, settings, false)
     });
     registry.workflow(WORKFLOW_TYPE, move |ctx, input| {
-        run(ctx, input, version, settings.signal_demotion)
+        run(ctx, input, version, settings.signal_demotion, false)
+    });
+}
+
+/// Isolated parent for command replay with controller activities supplied by the fixture.
+/// The server registry stays disabled until the external controller client is available.
+pub fn register_provisioning_parent(registry: &mut Registry, version: fn() -> i64) {
+    registry.workflow(WORKFLOW_TYPE, move |ctx, input| {
+        run(ctx, input, version, false, true)
     });
 }
 
@@ -96,6 +104,7 @@ struct State {
     dirty: bool,
     revision: i64,
     signal_demotion: bool,
+    provisioning: bool,
     deleted: bool,
 }
 
@@ -251,6 +260,7 @@ async fn run(
     input: Option<Payloads>,
     version: fn() -> i64,
     signal_demotion: bool,
+    provisioning: bool,
 ) -> WorkflowResult {
     let mut args: WorkerDeploymentWorkflowArgs =
         decode(input.as_ref()).map_err(|e| Error::application(e.to_string(), "", false))?;
@@ -273,6 +283,7 @@ async fn run(
         data,
         revision,
         signal_demotion,
+        provisioning,
         ..Default::default()
     }));
     queries(&ctx, &state);
@@ -392,7 +403,7 @@ pub fn version_replay_registry(version: fn() -> i64) -> Registry {
 
 pub(crate) fn register_startup_probe(registry: &mut Registry) {
     register_legacy_version(registry, || 1);
-    registry.workflow(WORKFLOW_TYPE, |ctx, input| run(ctx, input, || 1, false));
+    registry.workflow(WORKFLOW_TYPE, |ctx, input| run(ctx, input, || 1, false, false));
 }
 
 fn register_legacy_version(registry: &mut Registry, version: fn() -> i64) {

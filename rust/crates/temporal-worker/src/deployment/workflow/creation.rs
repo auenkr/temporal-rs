@@ -5,12 +5,14 @@ use temporal_common::timestamp::to_proto_duration;
 use temporal_proto::temporal::{
     api::{
         common::v1::RetryPolicy,
+        compute::v1::{ComputeConfigScalingGroupUpdate, ComputeConfigSummary},
         deployment::v1::worker_deployment_info::WorkerDeploymentVersionSummary as PublicSummary,
         enums::v1::WorkerDeploymentVersionStatus as Status,
     },
     server::api::{
         deployment::v1::{
             CreateWorkerDeploymentVersionArgs as Create, CreateWorkerDeploymentVersionResponse,
+            DeleteWorkerControllerInstanceInput, UpdateWorkerControllerInstanceInput,
             StartWorkerDeploymentVersionRequest, WorkerDeploymentVersionSummary as Summary,
         },
         historyservice::v1::history_service_server::HistoryService,
@@ -132,7 +134,11 @@ async fn create(ctx: &Context, state: &Shared, name: &str, args: Create) -> Resu
         }
     }
     let limit = recorded(ctx, "getMaxVersions", || 100);
-    if read(state).data.versions.len() as i64 >= limit || args.compute_config.is_some() {
+    let supported = {
+        let s = read(state);
+        (s.data.versions.len() as i64) < limit && (args.compute_config.is_none() || s.provisioning)
+    };
+    if !supported {
         return Err(Error::application(
             "version eviction and compute controllers are not implemented",
             "Unimplemented",
@@ -148,28 +154,62 @@ async fn create(ctx: &Context, state: &Shared, name: &str, args: Create) -> Resu
             )
         })?
         .ok_or_else(|| Error::application("invalid version string", "InvalidArgument", false))?;
+    let controller = args.compute_config.map(|config| UpdateWorkerControllerInstanceInput {
+        version: Some(version::to_external(&version)),
+        identity: args.identity.clone(),
+        upsert_scaling_groups: config.scaling_groups.into_iter().map(|(name,group)| {
+            (name,ComputeConfigScalingGroupUpdate{scaling_group:Some(group),update_mask:None})
+        }).collect(),
+        remove_scaling_groups: Vec::new(),
+    });
+    let summary = if let Some(input) = &controller {
+        let result = ctx.execute_activity(activity_options(5), "UpdateWorkerControllerInstanceFromDeployment", [value::message(input)]).get().await.map_err(controller_error)?;
+        match value::first(result.as_ref()) {
+            None => None,
+            Some(payload) if payload.metadata.get(temporal_common::payload::ENCODING).is_some_and(|encoding| &encoding[..]==temporal_common::payload::encoding::NIL.as_bytes()) => None,
+            Some(payload) => Some(value::to_message::<ComputeConfigSummary>(Some(payload)).map_err(|e|Error::application(e.to_string(),"Internal",false))?),
+        }
+    } else { None };
     let request = StartWorkerDeploymentVersionRequest {
         deployment_name: version.deployment_name,
         build_id: version.build_id,
         identity: args.identity,
         request_id: args.request_id.clone(),
-        ..Default::default()
+        compute_config: summary.clone(),
     };
-    let options = activity_options(5);
-    ctx.execute_activity(options, START, [value::message(&request)])
-        .get()
-        .await?;
+    if let Err(error) = ctx.execute_activity(activity_options(5), START, [value::message(&request)]).get().await {
+        if let Some(input) = controller {
+            let cleanup = DeleteWorkerControllerInstanceInput{version:input.version,identity:input.identity};
+            if let Err(cleanup_error) = ctx.execute_activity(activity_options(5), "DeleteWorkerControllerInstanceFromDeployment", [value::message(&cleanup)]).get().await {
+                tracing::warn!(?cleanup_error, "failed to delete worker controller instance");
+            }
+        }
+        return Err(error);
+    }
     let summary = Summary {
         version: args.version.clone(),
         create_time: Some(to_proto_timestamp(ctx.now())),
         status: Status::Created as i32,
         create_request_id: args.request_id,
+        compute_config: summary,
         ..Default::default()
     };
     let mut state = read(state);
     state.data.versions.insert(args.version, summary);
     memo(ctx, name, &state.data);
     Ok(())
+}
+
+fn controller_error(error: Error) -> Error {
+    use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;
+    let mut current = Some(error.failure());
+    while let Some(failure) = current {
+        if matches!(failure.failure_info, Some(FailureInfo::ApplicationFailureInfo(_))) {
+            return failure.clone().into();
+        }
+        current = failure.cause.as_deref();
+    }
+    Error::application(format!("update worker controller instance: {error}"),"Internal",false)
 }
 
 pub(super) async fn install(ctx: &Context, state: &Shared, name: &str) {

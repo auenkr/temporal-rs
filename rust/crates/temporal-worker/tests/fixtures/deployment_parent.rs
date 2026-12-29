@@ -37,9 +37,13 @@ fn load<T: Message + Default>(path: &Path, name: &str) -> T {
 }
 use temporal_proto::temporal::server::api::deployment::v1::WorkerDeploymentWorkflowArgs;
 use temporal_workflow::value;
-fn parent_registry(get: fn() -> i64) -> temporal_workflow::Registry {
+fn parent_registry(case: &str, get: fn() -> i64) -> temporal_workflow::Registry {
     let mut r = temporal_workflow::Registry::new();
-    temporal_worker::deployment::workflow::register(&mut r, get);
+    if case.starts_with("provision_") {
+        temporal_worker::deployment::workflow::register_provisioning_parent(&mut r, get);
+    } else {
+        temporal_worker::deployment::workflow::register(&mut r, get);
+    }
     r
 }
 
@@ -57,6 +61,15 @@ scenario!(failed);
 scenario!(duplicate);
 scenario!(summary);
 scenario!(force);
+
+#[tokio::test]
+#[ignore = "requires pinned controller provisioning histories"]
+async fn provisioning() {
+    if std::env::var("DEPLOY_PROVISION").as_deref()!=Ok("1"){return;}
+    for case in ["provision_ok","provision_nil","provision_update_failed","provision_start_failed","provision_cleanup_failed","provision_duplicate"] {
+        compare_parent(case).await;
+    }
+}
 
 #[tokio::test]
 #[ignore = "requires pinned synchronous ramp histories"]
@@ -107,7 +120,7 @@ async fn compare_parent(case: &str) {
         run_id: "11111111-2222-4333-8444-555555555555".into(),
     };
     replay(
-        Arc::new(parent_registry(|| panic!("revision must be recorded"))),
+        Arc::new(parent_registry(case, || panic!("revision must be recorded"))),
         "fixture",
         exec,
         hist,
@@ -116,6 +129,9 @@ async fn compare_parent(case: &str) {
     .unwrap();
     println!("replayed {case}");
     let turns = match case {
+        "provision_ok" | "provision_nil" => 4,
+        "provision_update_failed" => 3,
+        "provision_start_failed" | "provision_cleanup_failed" => 5,
         "async_set" | "async_change" | "async_clear" | "async_sync_failed" | "version_empty" => 3,
         "version_batches" => 7,
         "version_wait_error" | "version_write_error" => 6,
@@ -142,7 +158,7 @@ async fn compare_parent(case: &str) {
         } else {
             || 2
         };
-        let mut run = Run::new(Arc::new(parent_registry(revision)), Arc::new(options));
+        let mut run = Run::new(Arc::new(parent_registry(case,revision)), Arc::new(options));
         let Some(Completion::Task(mut reply)) = run.process(&mut task, &Offline).await.unwrap()
         else {
             panic!("no completion")
