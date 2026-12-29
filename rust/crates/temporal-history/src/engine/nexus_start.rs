@@ -136,8 +136,8 @@ impl WorkflowApi {
         else {
             return Err(Error::NotPorted("external Nexus start"));
         };
-        if worker.namespace_id != namespace {
-            return Err(Error::NotPorted("cross-namespace Nexus start"));
+        if worker.namespace_id.is_empty() || worker.task_queue.is_empty() {
+            return Err(Error::invalid_argument("invalid Nexus worker target"));
         }
         if !start.completion_callbacks.is_empty() {
             use temporal_dynamicconfig::{converters::CallbackKind, keys::nexus_operation};

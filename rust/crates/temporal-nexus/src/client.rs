@@ -238,6 +238,16 @@ impl CallError {
         Self::Handler(Box::new(error))
     }
 
+    /// The destination namespace did not authorize dispatch through this endpoint.
+    pub fn dispatch_denied() -> Self {
+        Self::Handler(Box::new(WireError::handler(
+            "UNAUTHORIZED",
+            None,
+            "permission denied",
+            None,
+        )))
+    }
+
     /// An error of the connection, as the HTTP client of Go reports it.
     pub fn of_request(url: &Url, error: impl fmt::Display) -> Self {
         Self::Other(request_error(url, error))

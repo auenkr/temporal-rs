@@ -23,7 +23,6 @@ pub enum Outcome {
 
 pub struct Delivery {
     pub endpoint_id: String,
-    pub endpoint: String,
     pub variant: request::Variant,
     pub header: BTreeMap<String, String>,
     pub start_to_close: Option<Duration>,
@@ -101,8 +100,8 @@ impl WorkflowApi {
         else {
             return Err(Error::NotPorted("external Nexus cancellation"));
         };
-        if worker.namespace_id != namespace_id {
-            return Err(Error::NotPorted("cross-namespace Nexus cancellation"));
+        if worker.namespace_id.is_empty() || worker.task_queue.is_empty() {
+            return Err(Error::invalid_argument("invalid Nexus worker target"));
         }
         persist_cancel(lease, shard.as_ref()).await
     }

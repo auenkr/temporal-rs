@@ -811,8 +811,8 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "nexus_operation_close" {
 		selected = []scenarios.Scenario{scenarios.NexusOperationClose(impl["history"])}
 	}
-	if os.Getenv("EVALS_SCENARIO") == "nexus_cancel_swap" {
-		selected = []scenarios.Scenario{scenarios.NexusCancelSwap(impl["history"])}
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "nexus_cancel_swap" || focus == "nexus_cross_namespace" {
+		selected = []scenarios.Scenario{scenarios.NexusCancelSwap(impl["history"], focus)}
 	}
 	if focus := os.Getenv("EVALS_SCENARIO"); focus == "nexus_backoff" || focus == "nexus_overdue" || focus == "nexus_cancel_pending" {
 		selected = []scenarios.Scenario{scenarios.NexusBackoff(impl["history"], focus)}
