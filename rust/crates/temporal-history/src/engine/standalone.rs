@@ -984,7 +984,6 @@ impl WorkflowApi {
             started: true,
             eager_activity_task: task,
             link: Some(link),
-            ..Default::default()
         })
     }
 
