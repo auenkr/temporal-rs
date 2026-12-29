@@ -140,6 +140,10 @@ if [[ ${HISTORY_TRACE:-} == true ]]; then
     python3 scripts/history-eager.py "$RESULTS"
     exit 0
   fi
+  if [[ ${DESCRIBE_PROBE:-} == true ]]; then
+    python3 scripts/describe-probe.py "$RESULTS"
+    exit 0
+  fi
   python3 scripts/history-peers.py report "$RESULTS"
   exit 0
 fi

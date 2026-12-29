@@ -1,0 +1,15 @@
+name: Focused deleted execution status comparison
+on:
+  push:
+    branches: [wip/dec29-acb703-describe]
+    paths: [.github/workflows/describe-probe.yml, .github/workflows/evals.yml, evals/internal/scenarios/queue_executors.go, evals/scripts/describe-probe.py, evals/scripts/history-peers.py, evals/scripts/production-matrix.sh]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    uses: ./.github/workflows/evals.yml
+    with:
+      scenario: queue_executors
+      iterations: '1'
+      describe_probe: true

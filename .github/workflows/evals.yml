@@ -4,6 +4,9 @@ name: Evals
 on:
   workflow_call:
     inputs:
+      describe_probe:
+        type: boolean
+        default: false
       scheduler_target_start_fault:
         type: boolean
         default: false
@@ -253,7 +256,8 @@ jobs:
       RUST_SDK_CLIENT: ${{ github.workspace }}/rust/target/release/examples/official_sdk
       ACTIVE_SCHEDULE: ${{ github.workspace }}/rust/target/release/examples/active_schedule
       RUST_APPLICATION: ${{ github.workspace }}/rust/target/release/examples/application_worker
-      HISTORY_TRACE: ${{ inputs.history_trace || inputs.scenario == 'history_eager_peers' || inputs.scenario == 'scheduler_public_id_reuse' }}
+      DESCRIBE_PROBE: ${{ inputs.describe_probe && inputs.scenario == 'queue_executors' }}
+      HISTORY_TRACE: ${{ inputs.history_trace || (inputs.describe_probe && inputs.scenario == 'queue_executors') || inputs.scenario == 'history_eager_peers' || inputs.scenario == 'scheduler_public_id_reuse' }}
       ITERATIONS: ${{ inputs.scenario == 'history_eager_peers' && '1' || inputs.iterations || '10' }}
       MATCHING_SHUTDOWN_CONTROL: ${{ inputs.matching_shutdown_control || 'false' }}
       MATCHING_SDK_REPOLL: ${{ inputs.matching_sdk_repoll || 'false' }}
@@ -325,7 +329,7 @@ jobs:
             [[ "$HISTORY_TRACE" == true ]]
           fi
           if [[ "$HISTORY_TRACE" == true && "$EVALS_SCENARIO" != nexus_standalone ]]; then
-            [[ ( "$EVALS_SCENARIO" == all || "$EVALS_SCENARIO" == history_eager_peers || "$EVALS_SCENARIO" == scheduler_public_trace || "$EVALS_SCENARIO" == scheduler_public_id_reuse || "$EVALS_SCENARIO" == scheduler_catchup || "$EVALS_SCENARIO" == scheduler_unlimited || "$EVALS_SCENARIO" == scheduler_recurring || "$EVALS_SCENARIO" == scheduler_once || "$EVALS_SCENARIO" == scheduler_restart || "$EVALS_SCENARIO" == scheduler_create ) && "${{ inputs.matching_trace }}" != true ]]
+            [[ ( "$EVALS_SCENARIO" == all || "$DESCRIBE_PROBE" == true || "$EVALS_SCENARIO" == history_eager_peers || "$EVALS_SCENARIO" == scheduler_public_trace || "$EVALS_SCENARIO" == scheduler_public_id_reuse || "$EVALS_SCENARIO" == scheduler_catchup || "$EVALS_SCENARIO" == scheduler_unlimited || "$EVALS_SCENARIO" == scheduler_recurring || "$EVALS_SCENARIO" == scheduler_once || "$EVALS_SCENARIO" == scheduler_restart || "$EVALS_SCENARIO" == scheduler_create ) && "${{ inputs.matching_trace }}" != true ]]
             python3 ../evals/scripts/history-peers.py overlay "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/history.json")
           fi

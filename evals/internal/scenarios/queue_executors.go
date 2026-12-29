@@ -2,8 +2,11 @@ package scenarios
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -26,6 +29,27 @@ import (
 // queueExecutors covers the timer and transfer tasks that no other scenario needs. The cases mostly
 // wait for timers, so they run at the same time.
 func queueExecutors(ctx context.Context, e *Env) error {
+	if os.Getenv("DESCRIBE_PROBE") == "true" {
+		if os.Getenv("GITHUB_ACTIONS") != "true" || missingTraceDir() == "" || os.Getenv("SQL_HOST") != "127.0.0.1" {
+			return fmt.Errorf("requires isolated History trace")
+		}
+		for _, running := range []bool{false, true} {
+			if err := deleteWorkflow(ctx, e, running); err != nil {
+				return err
+			}
+		}
+		for _, pair := range [][2]string{
+			{"38067496-fb5a-4c8b-8f83-16994e4ae5e2", "01a2c025-328f-7e58-948d-ef1e24d71d2d"},
+			{"e2898d84-63f7-4588-b702-7e8ee11831f5", "01a2c025-3290-767f-b376-9f2f6e8f254d"},
+			{"400e58b8-ab77-42b9-b4e8-a258436096be", "83ff0237-22a5-4f82-8b43-6143b8042a23"},
+			{"bf3bedb0-17ff-423d-8b36-1f0dbddf74dc", "c4b4b4b6-8d7e-4a87-9e7b-21ed1196c1d5"},
+		} {
+			if err := e.wantDeleted(ctx, e.Namespace, pair[0], pair[1]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	cases := []struct {
 		name string
 		run  func(context.Context, *Env) error
@@ -354,12 +378,34 @@ func (e *Env) wantDeleted(ctx context.Context, namespace, id, runID string) erro
 		if !errors.As(err, &notFound) {
 			return fmt.Errorf("describe returned %v, want NotFound", err)
 		}
+		if dir := missingTraceDir(); dir != "" {
+			rows, err := chainSQL(ctx, id, `SELECT (SELECT count(*) FROM executions WHERE workflow_id=:'wid'),(SELECT count(*) FROM current_executions WHERE workflow_id=:'wid');`)
+			if err != nil || rows != "0|0" {
+				return fmt.Errorf("expected absent execution and pointer, got %q: %v", rows, err)
+			}
+			st := serviceerror.ToStatus(notFound)
+			data, err := json.Marshal(map[string]any{"namespace": namespace, "workflow": id, "run": runID,
+				"type": fmt.Sprintf("%T", notFound), "code": st.Code().String(), "message": st.Message(), "details": st.Proto().Details})
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(dir, runID+".json"), data, 0600); err != nil {
+				return err
+			}
+		}
 		count, err := e.countVisible(ctx, namespace, id)
 		if err != nil {
 			return err
 		}
 		return equal("visibility records", count, 0)
 	})
+}
+
+func missingTraceDir() string {
+	if os.Getenv("EVALS_SCENARIO") == "queue_executors" && os.Getenv("DESCRIBE_PROBE") == "true" {
+		return os.Getenv("HISTORY_PEERS")
+	}
+	return ""
 }
 
 func deleteWorkflow(ctx context.Context, e *Env, running bool) error {
@@ -385,6 +431,18 @@ func deleteWorkflow(ctx context.Context, e *Env, running bool) error {
 	if err != nil {
 		return err
 	}
+	if missingTraceDir() != "" {
+		before, err := e.Client.WorkflowService().DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: e.Namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
+		})
+		want := enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+		if running {
+			want = enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+		}
+		if err != nil || before.GetWorkflowExecutionInfo().GetStatus() != want {
+			return fmt.Errorf("before delete expected %v: %v", want, err)
+		}
+	}
 	_, err = e.Client.WorkflowService().DeleteWorkflowExecution(ctx, &workflowservice.DeleteWorkflowExecutionRequest{
 		Namespace:         e.Namespace,
 		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
@@ -392,7 +450,13 @@ func deleteWorkflow(ctx context.Context, e *Env, running bool) error {
 	if err != nil {
 		return err
 	}
-	return e.wantDeleted(ctx, e.Namespace, run.GetID(), run.GetRunID())
+	if err := e.wantDeleted(ctx, e.Namespace, run.GetID(), run.GetRunID()); err != nil {
+		return err
+	}
+	if dir := missingTraceDir(); dir != "" {
+		return os.WriteFile(filepath.Join(dir, fmt.Sprintf("running-%t", running)), []byte(run.GetRunID()), 0600)
+	}
+	return nil
 }
 
 var UpdateClose = Scenario{Name: "history_update_close", Run: speculativeTimeout}
