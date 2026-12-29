@@ -1,6 +1,7 @@
 //! Lets history start activities on the worker that completes a workflow task, if no other task has
 //! to go first.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use temporal_common::metrics::{Handler, defs, tags};
@@ -77,6 +78,7 @@ impl Engine {
                 .config
                 .clip_priority(item.priority.as_ref().map_or(0, |p| p.priority_key))
         };
+        let mut backlog = batch_priorities(backlog_priority);
         let (granted, outcomes) = grant(
             items,
             priority,
@@ -84,7 +86,7 @@ impl Engine {
                 let target = &targets[index];
                 let default = target.check_default.then(|| manager.queue());
                 let queues = std::iter::once(&target.queue).chain(default);
-                queues.filter_map(|q| backlog_priority(q)).min()
+                queues.filter_map(&mut backlog).min()
             },
             |item| {
                 let queue = manager.queue();
@@ -100,6 +102,19 @@ impl Engine {
         Ok(GrantEagerDispatchResponse {
             items: items.collect(),
         })
+    }
+}
+
+// Go snapshots even an empty backlog on first use per physical queue. Targets
+// and the partition manager keep those queues alive throughout this batch.
+fn batch_priorities<Q>(
+    mut read: impl FnMut(&Q) -> Option<i32>,
+) -> impl FnMut(&Arc<Q>) -> Option<i32> {
+    let mut priorities = HashMap::new();
+    move |queue| {
+        *priorities
+            .entry(Arc::as_ptr(queue))
+            .or_insert_with(|| read(queue))
     }
 }
 
@@ -144,7 +159,7 @@ impl Manager {
 fn grant(
     items: &[Item],
     priority: impl Fn(&Item) -> i32,
-    backlog_priority: impl Fn(usize) -> Option<i32>,
+    mut backlog_priority: impl FnMut(usize) -> Option<i32>,
     mut take_tokens: impl FnMut(&Item) -> i32,
 ) -> (Vec<i32>, Outcomes) {
     let mut granted = vec![0; items.len()];
@@ -183,6 +198,29 @@ mod tests {
 
     fn key(item: &Item) -> i32 {
         item.priority.as_ref().unwrap().priority_key
+    }
+
+    #[test]
+    fn eager_batch_reads_each_physical_queue_once() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        let first = Arc::new(AtomicI32::new(0));
+        let alias = first.clone();
+        let second = Arc::new(AtomicI32::new(2));
+        let priority = |queue: &AtomicI32| {
+            let key = queue.load(Ordering::Relaxed);
+            (key != 0).then_some(key)
+        };
+        let mut read = batch_priorities(priority);
+        assert_eq!(read(&first), None);
+        first.store(1, Ordering::Relaxed);
+        assert_eq!(read(&alias), None);
+        assert_eq!(read(&second), Some(2));
+        second.store(0, Ordering::Relaxed);
+        assert_eq!(read(&second), Some(2));
+        let mut next = batch_priorities(priority);
+        assert_eq!(next(&first), Some(1));
+        assert_eq!(next(&second), None);
     }
 
     #[test]
