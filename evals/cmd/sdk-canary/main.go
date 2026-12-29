@@ -137,6 +137,11 @@ func round(ctx context.Context, c client.Client, dir, id string) error {
 	if err != nil || state != "waiting/"+id {
 		return fmt.Errorf("query %q: %v", state, err)
 	}
+	if os.Getenv("CANARY_HANDOFF") == "true" && (id == "canary-01" || id == "canary-02") {
+		if err := handoff(ctx, c, dir, id, first); err != nil {
+			return err
+		}
+	}
 	if err := c.SignalWorkflow(ctx, id, first, "release", id); err != nil {
 		return err
 	}

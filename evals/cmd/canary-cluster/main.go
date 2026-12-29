@@ -34,6 +34,13 @@ func run() error {
 			return fmt.Errorf("unknown implementation for %s in %q", role, arm)
 		}
 	}
+	live := os.Getenv("CANARY_LIVE_ROLE")
+	if live != "" {
+		if arm != "gggg" || impl[live] != cluster.Go {
+			return fmt.Errorf("invalid live replacement %q on %s", live, arm)
+		}
+		arm = live
+	}
 	dir := filepath.Join(os.Getenv("RESULTS"), arm)
 	ns := "evals-canary-" + uuid.NewString()
 	config, err := filepath.Abs("config/dynamicconfig.yaml")
@@ -48,7 +55,7 @@ func run() error {
 		"NUM_HISTORY_SHARDS=4", "BIND_ON_IP=127.0.0.1", "TEMPORAL_BROADCAST_ADDRESS=127.0.0.1",
 		"DYNAMIC_CONFIG_FILE_PATH=" + config, "LOG_LEVEL=info",
 	}
-	if impl["worker"] == cluster.Rust {
+	if impl["worker"] == cluster.Rust || live == "worker" {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+ns)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
@@ -61,8 +68,8 @@ func run() error {
 		return err
 	}
 	defer c.Kill()
-	pids := c.PIDs()
 	check := func(stage string) error {
+		pids := c.PIDs()
 		rows := map[string]any{}
 		for role, implementation := range impl {
 			binary := binaries[implementation]
@@ -91,6 +98,12 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
+	if live != "" {
+		if err := replace(ctx, c, impl, live, dir, cmd, check); err != nil {
+			return err
+		}
+		return check("after")
+	}
 	if err := cmd.Run(); err != nil {
 		return err
 	}

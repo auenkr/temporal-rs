@@ -1,0 +1,75 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	enum "go.temporal.io/api/enums/v1"
+	api "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"google.golang.org/protobuf/encoding/protojson"
+)
+
+// The SDK process and application worker remain alive while the launcher
+// replaces one server. Observe the same open run from both sides.
+func handoff(ctx context.Context, c client.Client, dir, id, run string) error {
+	dir = filepath.Join(dir, "live")
+	for _, phase := range []string{"before", "after"} {
+		if phase == "after" {
+			if err := poll(ctx, func() error {
+				_, err := os.Stat(filepath.Join(dir, id+".resume"))
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+		path := filepath.Join(dir, id+"-"+phase+"-open")
+		if err := os.Mkdir(path, 0700); err != nil {
+			return err
+		}
+		err := poll(ctx, func() error {
+			page, err := c.ListWorkflow(ctx, &api.ListWorkflowExecutionsRequest{Namespace: os.Args[1], Query: "WorkflowId = '" + id + "'"})
+			if err != nil {
+				return err
+			}
+			if len(page.NextPageToken) != 0 || len(page.Executions) != 1 || page.Executions[0].Execution.GetRunId() != run || page.Executions[0].Status != enum.WORKFLOW_EXECUTION_STATUS_RUNNING {
+				return fmt.Errorf("expected open %s/%s", id, run)
+			}
+			data, err := protojson.Marshal(page)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(path, "visibility.json"), data, 0600)
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := collect(ctx, c, path, id, run); err != nil {
+			return err
+		}
+		if err := poll(ctx, func() error {
+			answer, err := c.QueryWorkflow(ctx, id, run, "state")
+			if err != nil {
+				return err
+			}
+			var value string
+			if err := answer.Get(&value); err != nil {
+				return err
+			}
+			if value != "waiting/"+id {
+				return fmt.Errorf("wrong query result %q", value)
+			}
+			return write(path, "query.json", []string{id, run, value})
+		}); err != nil {
+			return err
+		}
+		if phase == "before" {
+			if err := write(dir, id+".ready", []string{id, run}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
