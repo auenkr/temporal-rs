@@ -55,8 +55,8 @@ jobs:
       - name: Run all-Go baseline
         working-directory: evals
         run: |
-          bash scripts/setup-postgres.sh canary_go canary_visibility_go
-          ../bin/canary-cluster go
+          bash scripts/setup-postgres.sh canary_gggg canary_visibility_gggg
+          ../bin/canary-cluster gggg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -65,16 +65,27 @@ jobs:
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --features worker-batch
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
-      - name: Run all-Rust candidate and reconcile both ledgers
-        run: |
-          sha256sum -c results/binaries.sha256
-          cd evals
-          bash scripts/setup-postgres.sh canary_rust canary_visibility_rust
-          ../bin/canary-cluster rust
-          python3 scripts/check-sdk-canary.py "$RESULTS" | tee "$RESULTS/summary.txt"
-          cat "$RESULTS/summary.txt" >> "$GITHUB_STEP_SUMMARY"
-          test ! -s "$RESULTS/format.patch"
+      - name: Run the remaining 15 combinations against the Go baseline
         shell: bash
+        run: |
+          failed=0
+          for arm in {g,r}{g,r}{g,r}{g,r}; do
+            if [[ "$arm" == gggg ]]; then continue; fi
+            echo "::group::$arm (Frontend, History, Matching, system Worker)"
+            sha256sum -c results/binaries.sha256
+            bash evals/scripts/setup-postgres.sh "canary_$arm" "canary_visibility_$arm"
+            (cd evals && ../bin/canary-cluster "$arm") || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Reconcile every history, result, service and visibility row
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          python3 evals/scripts/check-sdk-canary.py "$RESULTS" | tee "$RESULTS/summary.txt"
+          echo 'Role order is Frontend, History, Matching, system Worker. g = Go and r = Rust.' >> "$GITHUB_STEP_SUMMARY"
+          grep -E 'negative controls passed$' "$RESULTS/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          test ! -s "$RESULTS/format.patch"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

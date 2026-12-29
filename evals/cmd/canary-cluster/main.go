@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -20,8 +19,20 @@ func run() error {
 		return fmt.Errorf("requires disposable Actions PostgreSQL")
 	}
 	arm := os.Args[1]
-	if arm != cluster.Go && arm != cluster.Rust {
+	roles := []string{"frontend", "history", "matching", "worker"}
+	if len(arm) != len(roles) {
 		return fmt.Errorf("unknown arm %q", arm)
+	}
+	impl := make(map[string]string)
+	for i, role := range roles {
+		switch arm[i] {
+		case 'g':
+			impl[role] = cluster.Go
+		case 'r':
+			impl[role] = cluster.Rust
+		default:
+			return fmt.Errorf("unknown implementation for %s in %q", role, arm)
+		}
 	}
 	dir := filepath.Join(os.Getenv("RESULTS"), arm)
 	ns := "evals-canary-" + uuid.NewString()
@@ -37,15 +48,14 @@ func run() error {
 		"NUM_HISTORY_SHARDS=4", "BIND_ON_IP=127.0.0.1", "TEMPORAL_BROADCAST_ADDRESS=127.0.0.1",
 		"DYNAMIC_CONFIG_FILE_PATH=" + config, "LOG_LEVEL=info",
 	}
-	if arm == cluster.Rust {
+	if impl["worker"] == cluster.Rust {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+ns)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
 	defer cancel()
-	binary := os.Getenv(strings.ToUpper(arm) + "_SERVER")
-	impl := map[string]string{"frontend": arm, "history": arm, "matching": arm, "worker": arm}
+	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	c, err := cluster.Start(ctx, cluster.Config{
-		Impl: impl, Binaries: map[string]string{arm: binary}, Env: env, LogDir: dir,
+		Impl: impl, Binaries: binaries, Env: env, LogDir: dir,
 	})
 	if err != nil {
 		return err
@@ -54,7 +64,8 @@ func run() error {
 	pids := c.PIDs()
 	check := func(stage string) error {
 		rows := map[string]any{}
-		for role := range impl {
+		for role, implementation := range impl {
+			binary := binaries[implementation]
 			pid := pids[role]
 			base := fmt.Sprintf("/proc/%d", pid)
 			path, err := os.Readlink(base + "/exe")
@@ -65,7 +76,7 @@ func run() error {
 			if err != nil || string(cmd) != binary+"\x00--allow-no-auth\x00start\x00--service\x00"+role+"\x00" {
 				return fmt.Errorf("wrong %s command %q: %v", role, cmd, err)
 			}
-			rows[role] = map[string]any{"impl": arm, "pid": pid, "path": path, "namespace": ns}
+			rows[role] = map[string]any{"impl": implementation, "pid": pid, "path": path, "namespace": ns}
 		}
 		data, err := json.Marshal(rows)
 		if err != nil {

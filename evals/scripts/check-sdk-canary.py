@@ -1,10 +1,14 @@
 """Reconcile public SDK outcomes, raw histories, visibility and process identities."""
 import copy
+import itertools
 import json
 import os
 import sys
 import uuid
 from pathlib import Path
+
+ROLES = ("frontend", "history", "matching", "worker")
+ARMS = ["".join(bits) for bits in itertools.product("gr", repeat=4)]
 
 
 def require(ok, reason):
@@ -36,9 +40,11 @@ def validate(data, arm):
     require(set(services) == {"frontend", "history", "matching", "worker"}, "service set")
     require(len({p["pid"] for p in services.values()}) == 4, "shared process")
     require(len({p["namespace"] for p in services.values()}) == 1, "namespace mismatch")
-    for proc in services.values():
-        require(proc["impl"] == arm and proc["path"] == os.environ[arm.upper() + "_SERVER"]
-                and type(proc["pid"]) is int and proc["pid"] > 0, "fallback")
+    for role, code in zip(ROLES, arm, strict=True):
+        proc = services[role]
+        impl = {"g": "go", "r": "rust"}[code]
+        require(proc["impl"] == impl and proc["path"] == os.environ[impl.upper() + "_SERVER"]
+                and type(proc["pid"]) is int and proc["pid"] > 0, f"{role} fallback")
     expected = {}
     for root in plan:
         name, first, child, last, query, result = data[root + ".result"]
@@ -123,13 +129,50 @@ def controls(data, arm):
         except (ValueError, KeyError):
             continue
         raise ValueError(f"accepted {label} evidence")
+    for role in ROLES:
+        bad = copy.deepcopy(data)
+        other = "rust" if data["before.json"][role]["impl"] == "go" else "go"
+        for stage in ("before.json", "after.json"):
+            bad[stage][role].update(impl=other, path=os.environ[other.upper() + "_SERVER"])
+        try:
+            validate(bad, arm)
+        except ValueError as err:
+            require(str(err) == f"{role} fallback", "wrong rejection")
+            continue
+        raise ValueError(f"accepted fallback for {role}")
+
+
+def outcomes(data, runs):
+    # Task scheduling can differ between services. Compare application events
+    # in order and retain every raw event in the evidence.
+    return (
+        [data[root + ".result"][4:] for root in data["plan.json"]],
+        sorted((identity, [e["eventType"] for e in data[rid + ".json"]["events"]
+                           if not e["eventType"].startswith("EVENT_TYPE_WORKFLOW_TASK_")])
+               for rid, identity in runs.items()),
+    )
 
 
 if __name__ == "__main__":
-    for side in ("go", "rust"):
-        evidence = read(Path(sys.argv[1]) / side)
+    directory = Path(sys.argv[1])
+    require({p.name for p in directory.iterdir() if p.is_dir()} == set(ARMS), "incomplete matrix")
+    require(not os.path.samefile(os.environ["GO_SERVER"], os.environ["RUST_SERVER"]), "same binary")
+    namespaces, ids = set(), set()
+    for side in ARMS:
+        evidence = read(directory / side)
         runs = validate(evidence, side)
         controls(evidence, side)
-        print(f"{side}: 3 rounds, {len(runs)} closed runs, 10 negative controls passed")
+        namespace = evidence["before.json"]["frontend"]["namespace"]
+        require(namespace.startswith("evals-canary-") and namespace not in namespaces, "namespace reuse")
+        require(ids.isdisjoint(runs), "reused run evidence")
+        namespaces.add(namespace)
+        ids.update(runs)
+        observed = outcomes(evidence, runs)
+        if side == "gggg":
+            baseline = observed
+        require(observed == baseline, f"{side} differs from Go baseline: {observed} vs {baseline}")
+        print(f"{side}: 3 rounds, {len(runs)} closed runs, 14 negative controls passed")
         for rid, values in runs.items():
             print(side, rid, *values)
+    require(len(ids) == 144, "wrong run total")
+    print("16 service combinations, 48 rounds, 144 distinct closed runs, 224 negative controls passed")
