@@ -17,7 +17,8 @@ pub(super) fn validate(queues: &[(&str, Registry)], enabled: bool) -> Result<(),
                     "invalid parent-close workflow or activity registration".into(),
                 ));
             }
-        } else if registry.workflow_names().any(reserved) || registry.activity_names().any(reserved) {
+        } else if registry.workflow_names().any(reserved) || registry.activity_names().any(reserved)
+        {
             return Err(RuntimeError::Fatal(format!(
                 "parent-close handler registered on {queue}"
             )));

@@ -27,10 +27,10 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 mod deletion;
-mod parent_registration;
 #[cfg(test)]
 mod isolation;
 pub mod migration;
+mod parent_registration;
 mod scanners;
 pub use deletion::{
     ReclaimVisibility, register_cache_refresh_interval, register_namespace_lookup,
