@@ -644,3 +644,28 @@ Both reached cursor 1048586 after the follow-up and observed natural
 cleanup. No state or ACK divergence was observed. Both runs had empty
 format patches. Manual trigger restoration and documentation were
 not rerun.
+
+## Lost delta and repeated Verify on a warm sender
+
+[52623539282](https://github.com/auenkr/temporal-rs/actions/runs/52623539282)
+passed at 11cb7a25b on faf6a0d5b with pinned Go
+6f1263af4e13f70502187053004d4680d582e043. Manual selector `mapped-loss`
+first repaired transition 2 from 1. The relay dropped the next delta
+before standby apply and disconnected again after receiving its first
+Verify, before forwarding it. Go → Rust used streams 3, 4 and 5 for
+task 1048583. Rust → Go used 5, 6 and 7 for that same task ID.
+
+Both warm senders remembered transition 3 while the standby still
+stored heartbeat transition 2. The second Verify caused a real
+SyncWorkflowState request from 2. Both returned a mutation. The source
+still held task 1048583 with durable reader cursor 1048582 and no
+covering ACK at repair. SQL and local Describe agreed across all three
+clusters before ACK release. Cursor 1048584 followed, then task 1048585
+used base 3. Both reached 1048586 and naturally removed the two
+faulted tasks with three heartbeats at transition 4.
+
+This exercises repair with a valid older base and warm sender progress.
+It does not force a history breakpoint, cache expiry or a failed repair
+RPC. Cold snapshot fallback remains covered by 52618742123. No runtime
+or generic CHASM changes. Both format patches were empty. Documentation
+and manual trigger restoration were not rerun.

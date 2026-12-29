@@ -23,11 +23,13 @@ import (
 )
 
 // Transitions 1 and 4 are controls. Lose 2 before delivery on a warm
-// sender, then either deliver 3 or stop History before SendMsg.
+// sender, then deliver 3, lose it on a warm stream or stop History.
 type mappedColdProbe struct {
 	source, receiver *restoreCluster
 	offline          chan struct{}
 	deltaBytes       atomic.Int64
+	lostVerify       atomic.Int32
+	verifyAgain      atomic.Bool
 	tasks            [5]atomic.Int64
 	streams          [5]atomic.Int32
 	held             [5]atomic.Int64
@@ -93,6 +95,9 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 				return p.fail("expected post-repair heartbeat mutation from transition 2")
 			}
 			p.deltaBytes.Store(int64(proto.Size(task)))
+			if loseMappedDelta() {
+				return fmt.Errorf("fixture dropped delta before standby apply")
+			}
 			if deliverMappedDelta() {
 				return nil
 			}
@@ -101,6 +106,10 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 			case <-ctx.Done():
 			}
 			return fmt.Errorf("fixture withheld heartbeat across sender stop")
+		case 4:
+			if loseMappedDelta() && (base.GetNamespaceFailoverVersion() != 1 || base.GetTransitionCount() != 3) {
+				return p.fail("missing follow-up mutation from repaired transition 3")
+			}
 		}
 		return nil
 	}
@@ -114,6 +123,19 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 		}
 		p.verify.Store(true)
 	case 3:
+		if loseMappedDelta() {
+			if v == nil {
+				return p.fail("warm sender did not Verify lost delta")
+			}
+			if p.lostVerify.CompareAndSwap(0, stream) {
+				return fmt.Errorf("fixture disconnected after receiving Verify before forwarding")
+			}
+			if stream <= p.lostVerify.Load() {
+				return p.fail("expected another stream after Verify loss")
+			}
+			p.verifyAgain.Store(true)
+			return nil
+		}
 		if !p.restarted.Load() || full.GetExecutionState().GetRunId() != first.RunId || full.GetChasmNodes()["LastHeartbeat"] == nil {
 			return p.fail("cold replay missing complete activity snapshot")
 		}
@@ -131,7 +153,11 @@ func (p *mappedColdProbe) repair(ctx context.Context, down grpc.ServerStream) er
 		return err
 	}
 	first := p.initial.Load()
-	if first == nil || !p.verify.Load() || req.TargetClusterId != 2 || req.NamespaceId != first.NamespaceId || req.GetExecution().GetRunId() != first.RunId || req.GetExecution().GetWorkflowId() != first.WorkflowId || req.ArchetypeId != standaloneType() || req.VersionedTransition.GetTransitionCount() != 1 || req.VersionedTransition.GetNamespaceFailoverVersion() != 1 {
+	step := int64(2)
+	if loseMappedDelta() && p.verifyAgain.Load() {
+		step = 3
+	}
+	if first == nil || !p.verify.Load() || req.TargetClusterId != 2 || req.NamespaceId != first.NamespaceId || req.GetExecution().GetRunId() != first.RunId || req.GetExecution().GetWorkflowId() != first.WorkflowId || req.ArchetypeId != standaloneType() || req.VersionedTransition.GetTransitionCount() != step-1 || req.VersionedTransition.GetNamespaceFailoverVersion() != 1 {
 		return p.fail("unexpected intermediate repair request")
 	}
 	resp, err := admin.NewAdminServiceClient(p.source.conn).SyncWorkflowState(ctx, req)
@@ -144,24 +170,33 @@ func (p *mappedColdProbe) repair(ctx context.Context, down grpc.ServerStream) er
 	nodes := delta.GetStateMutation().GetUpdatedChasmNodes()
 	if full := art.GetSyncWorkflowStateSnapshotAttributes().GetState(); full != nil {
 		nodes = full.ChasmNodes
-	} else if base.GetTransitionCount() != 1 || base.GetNamespaceFailoverVersion() != 1 {
+	} else if base.GetTransitionCount() != step-1 || base.GetNamespaceFailoverVersion() != 1 {
 		return p.fail("incorrect repair base")
 	}
-	if nodes["LastHeartbeat"].GetMetadata().GetLastUpdateVersionedTransition().GetTransitionCount() != 2 {
+	if nodes["LastHeartbeat"].GetMetadata().GetLastUpdateVersionedTransition().GetTransitionCount() != step {
 		return p.fail("missing intermediate heartbeat")
 	}
 	id := uuid.MustParse(first.RunId)
 	row, err := (&workerCluster{restoreCluster: p.receiver}).sql(ctx, fmt.Sprintf("SELECT count(*), count(*) FILTER (WHERE chasm_path=convert_to('LastHeartbeat','UTF8')) FROM chasm_node_maps WHERE shard_id=5 AND run_id=decode('%x','hex') AND (octet_length(chasm_path)=0 OR chasm_path=convert_to('LastHeartbeat','UTF8'))", id[:]))
-	if err != nil || row != "1|0" {
-		return p.fail("expected existing root and absent heartbeat before repair")
+	if err != nil || (step == 2 && row != "1|0") || (step == 3 && row != "2|1") {
+		return p.fail("unexpected standby rows before repair")
 	}
-	task := p.tasks[2].Load()
+	if step == 3 {
+		if err := p.checkPriorHeartbeat(ctx, id); err != nil {
+			return p.fail(err.Error())
+		}
+	}
+	task := p.tasks[step].Load()
 	s, err := cleanupRead(ctx, &workerCluster{restoreCluster: p.source}, 0, task)
-	if err != nil || s.task == "absent" || s.slow <= p.tasks[1].Load() || s.slow > task || p.held[2].Load() != 0 {
+	if err != nil || s.task == "absent" || s.slow <= p.tasks[step-1].Load() || s.slow > task || p.held[step].Load() != 0 {
 		return p.fail("unsafe progress before intermediate repair")
 	}
-	fmt.Printf("cold intermediate requestBase=1 snapshot=%t task=%d cursor=%d rows=%s\n", delta == nil, task, s.slow, row)
-	p.repaired.Store(true)
+	fmt.Printf("cold intermediate requestBase=%d snapshot=%t task=%d cursor=%d rows=%s\n", step-1, delta == nil, task, s.slow, row)
+	if step == 3 {
+		p.replayed.Store(true)
+	} else {
+		p.repaired.Store(true)
+	}
 	return down.SendMsg(resp)
 }
 
@@ -191,14 +226,8 @@ func (p *mappedColdProbe) restart(ctx context.Context, a *restoreCluster, db *wo
 	if err != nil || s.epoch != before.epoch || s.slow != before.slow || s.task != before.task || p.held[3].Load() != 0 {
 		return fmt.Errorf("offline task or cursor changed: %v", err)
 	}
-	rows, err := (&workerCluster{restoreCluster: p.receiver}).sql(ctx, fmt.Sprintf("SELECT encode(metadata,'hex') FROM chasm_node_maps WHERE shard_id=5 AND run_id=decode('%x','hex') AND chasm_path=convert_to('LastHeartbeat','UTF8')", key[:]))
-	if err != nil || rows == "" {
-		return fmt.Errorf("missing prior standby heartbeat: %v", err)
-	}
-	raw, err := hex.DecodeString(rows)
-	var meta pb.ChasmNodeMetadata
-	if err != nil || proto.Unmarshal(raw, &meta) != nil || meta.GetLastUpdateVersionedTransition().GetTransitionCount() != 2 || meta.GetLastUpdateVersionedTransition().GetNamespaceFailoverVersion() != 1 {
-		return fmt.Errorf("unexpected offline standby heartbeat transition")
+	if err := p.checkPriorHeartbeat(ctx, key); err != nil {
+		return err
 	}
 	p.restarted.Store(true)
 	a.peers[0], err = a.launch(ctx, old.Path, "mapped-cold", "history")
@@ -216,6 +245,23 @@ func (p *mappedColdProbe) restart(ctx context.Context, a *restoreCluster, db *wo
 		}
 		return nil
 	})
+}
+
+func (p *mappedColdProbe) checkPriorHeartbeat(ctx context.Context, key uuid.UUID) error {
+	rows, err := (&workerCluster{restoreCluster: p.receiver}).sql(ctx, fmt.Sprintf("SELECT encode(metadata,'hex') FROM chasm_node_maps WHERE shard_id=5 AND run_id=decode('%x','hex') AND chasm_path=convert_to('LastHeartbeat','UTF8')", key[:]))
+	if err != nil || rows == "" {
+		return fmt.Errorf("missing prior standby heartbeat: %v", err)
+	}
+	raw, err := hex.DecodeString(rows)
+	var meta pb.ChasmNodeMetadata
+	if err != nil || proto.Unmarshal(raw, &meta) != nil || meta.GetLastUpdateVersionedTransition().GetTransitionCount() != 2 || meta.GetLastUpdateVersionedTransition().GetNamespaceFailoverVersion() != 1 {
+		return fmt.Errorf("unexpected standby heartbeat transition")
+	}
+	return nil
+}
+
+func loseMappedDelta() bool {
+	return os.Getenv("MAPPED_LOSS") == "true"
 }
 
 func deliverMappedDelta() bool {
@@ -247,7 +293,7 @@ func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name
 				return err
 			}
 		}
-		if step == 3 && !deliverMappedDelta() {
+		if step == 3 && !deliverMappedDelta() && !loseMappedDelta() {
 			if err := p.restart(ctx, a, db, uuid.MustParse(run.RunId)); err != nil {
 				return err
 			}
