@@ -13,6 +13,7 @@ import (
 	update "go.temporal.io/api/update/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
+	server "go.temporal.io/server/common"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 )
@@ -68,8 +69,9 @@ WHERE e.run_id=decode('%x','hex') AND c.status=1`, id[:]))
 			if req == b {
 				origin = enums.UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY
 			}
+			// Go snapshots the admission pointer before assigning public event IDs.
 			ptr := info.UpdateInfos[req.Meta.UpdateId].GetAdmission().GetHistoryPointer()
-			if !proto.Equal(attrs.GetRequest(), req) || attrs.GetOrigin() != origin || ptr.GetEventId() != event.EventId || ptr.GetEventBatchId() < 1 || ptr.GetEventBatchId() > event.EventId {
+			if !proto.Equal(attrs.GetRequest(), req) || attrs.GetOrigin() != origin || ptr.GetEventId() != server.BufferedEventID || ptr.GetEventBatchId() != server.EmptyEventID {
 				return 0, fmt.Errorf("update admission %v pointer=%v", event, ptr)
 			}
 		}
