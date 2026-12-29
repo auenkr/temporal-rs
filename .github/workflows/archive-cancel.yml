@@ -1,5 +1,7 @@
 name: Enabled archive caller cancellation
 on:
+  push:
+    branches: [wip/dec29-acb703-archive-cancel]
   workflow_dispatch:
 permissions:
   contents: read
