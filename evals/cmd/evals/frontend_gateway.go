@@ -128,6 +128,53 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 	if observed["nested-bool"].Status != 200 || observed["duplicate-bool"].Status != 400 || observed["duplicate-bool"].Code != 3 {
 		return fmt.Errorf("unexpected nested or duplicate boolean response")
 	}
+	// Collect both conversion families even if an earlier observation differs.
+	var numericErrors []error
+	checkNumber := func(label, path, message string) error {
+		if err := probe(label, "GET", path, "", ""); err != nil {
+			return err
+		}
+		status, code := 200, 0
+		if message != "" {
+			status, code = 400, 3
+		}
+		got := observed[label]
+		if got.Status != status || got.Code != code || got.Message != message {
+			numericErrors = append(numericErrors, fmt.Errorf("%s: got %+v, want HTTP %d code %d %q", label, got, status, code, message))
+		}
+		return nil
+	}
+	for i, raw := range []string{"1.5", "2147483648", "-2147483649", "", "0x1", "1_0", " 1", "+1", "001", "0"} {
+		message := ""
+		if _, err := strconv.ParseInt(raw, 10, 32); err != nil {
+			message = fmt.Sprintf("parsing field %q: %v", "page_size", err)
+		}
+		if err := checkNumber(fmt.Sprintf("int-%d", i), "/api/v1/namespaces?pageSize="+url.QueryEscape(raw), message); err != nil {
+			return err
+		}
+	}
+	const queue = namespace + "/task-queues/gateway-numbers?"
+	for i, test := range []struct {
+		raw   string
+		valid bool
+	}{
+		{"Workflow", false}, {"99", false}, {"-1", false}, {"9223372036854775808", false}, {"", false},
+		{"TASK_QUEUE_TYPE_WORKFLOW", true}, {"1", true}, {"+1", true}, {"4294967297", true},
+	} {
+		message := ""
+		if !test.valid {
+			message = fmt.Sprintf("parsing field %q: %q is not a valid value", "task_queue_type", test.raw)
+		}
+		if err := checkNumber(fmt.Sprintf("enum-%d", i), queue+"taskQueueType="+url.QueryEscape(test.raw), message); err != nil {
+			return err
+		}
+	}
+	if err := checkNumber("enum-list", queue+"taskQueueTypes=1&taskQueueTypes=99", `parsing list "task_queue_types": "99" is not a valid value`); err != nil {
+		return err
+	}
+	if err := errors.Join(numericErrors...); err != nil {
+		return err
+	}
 	if err := start("frontend-gateway", true); err != nil {
 		return err
 	}
