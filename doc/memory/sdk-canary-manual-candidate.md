@@ -9,7 +9,7 @@ route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
 1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
-contains eight workflows with workflow_dispatch only. It includes the
+contains nine workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
 branches or validation triggers. No production service files changed.
 
@@ -31,6 +31,7 @@ branches or validation triggers. No production service files changed.
 | Temporal SDK Frontend cursor transfer | none | Resume the saved public history cursor across four graceful Frontend replacements |
 | Temporal SDK open cursor transfer | none | Append twice during traversal and replace Frontend with Go History held fixed |
 | Temporal SDK open cursor with Rust History | none | Compare pinned Go with Frontend replacement and a fixed Rust History owner |
+| Public workflow batch cancellation | none | Cancel three explicit workflow runs with Go or Rust system Worker and preserve the untargeted control |
 
 Long history and baseline application loss each use static all-Go and all-Rust
 server arms. The [history change](temporal-sdk-long-history.md) from
@@ -274,7 +275,7 @@ databases were started for the replay.
 
 ## Open cursor integration
 
-On 4d5913e29 take **a29555613** and this note. The code integrates the
+On 4d5913e29 take **a29555613** and **0d08f4276**. The code integrates the
 net change from 0835a0306 through f082af208 without the temporary triggers.
 Keep the earlier recovery and combined branches at their tested revisions.
 The launcher isolates open traversal from soak, application loss, activity
@@ -319,3 +320,37 @@ again passed 32 single-role comparisons and 55 matrix rejections.
 The validation job used retained evidence without starting servers
 or querying databases. The source runs establish the service behavior.
 Exclude the temporary replay branch from integration.
+
+## Public batch cancellation with explicit targets
+
+On 0d08f4276 take **095d7fe2a**, **74e48d96f** and this note.
+These adapt 9f56d4615 and c560c38fe to the existing manual suite.
+The [source comparison](worker-batch-public-cancel.md) used
+[52478162903](https://github.com/auenkr/temporal-rs/actions/runs/52478162903),
+artifact 18127211521 at 728b9b58e. The system Worker changes between
+gggg and gggr. Frontend, History and Matching stay on Go. The SDK
+application polls its own queue separately from the batch job.
+
+The launcher keeps the batch case separate from the live, recovery,
+cursor and soak cases. The ordinary SQL path still requires three runs
+and two current pointers per root, with completed current executions.
+Only the stopped batch path allows canceled current executions and the
+system job queue. It expects five workflow histories per arm, including
+the batch job and control. Held snapshots use their existing path.
+
+[Actions 52480420256, job 162353341189](https://github.com/auenkr/temporal-rs/actions/runs/52480420256/job/162353341189)
+passed at 521c5d57a, which added only a temporary verification workflow
+to 74e48d96f. The job built both servers and the evaluation programs,
+checked formatting and verified all nine manual-only triggers. The
+replayed public comparison matched the saved result. Both Workers
+canceled three requested runs with zero errors, left the control
+untouched and passed six rejection checks apiece. Both retained SQL
+logs reported five executions, current pointers, histories and visibility
+rows, with three canceled and two completed. The integrated checker
+rejected a batch invocation with held snapshot arguments.
+
+Across 15 retained sources the job also replayed the static, live, soak,
+history, cursor and recovery checks. Fourteen sampled ledgers loaded
+at their expected root count and rejected the opposite soak setting.
+This was a build and artifact replay. No new service runs or SQL reads
+were performed. Query selection is separate from this revision.
