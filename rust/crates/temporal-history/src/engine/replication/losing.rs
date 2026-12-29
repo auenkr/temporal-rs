@@ -63,7 +63,9 @@ pub(super) async fn retain(
         None => return Err(Error::unavailable("missing former input fork")),
     };
     if !registry.is_empty() {
-        return Err(Error::NotPorted("live updates during former input backfill"));
+        return Err(Error::NotPorted(
+            "live updates during former input backfill",
+        ));
     }
     let services = shard.services();
     let manager = &services.execution_manager;
@@ -111,7 +113,8 @@ pub(super) async fn retain(
                 }
             }
             (EventType::WorkflowExecutionSignaled, EventType::WorkflowTaskStarted, 1) => {
-                if WorkflowTaskStartedEventAttributes::of(event)?.scheduled_event_id != shared.event_id
+                if WorkflowTaskStartedEventAttributes::of(event)?.scheduled_event_id
+                    != shared.event_id
                 {
                     return Err(Error::invalid_argument("former task schedule mismatch"));
                 }
@@ -149,7 +152,8 @@ pub(super) async fn retain(
     }
     for event in batches.iter().flatten() {
         if event.event_type() == EventType::WorkflowExecutionUpdateAccepted {
-            let id = &WorkflowExecutionUpdateAcceptedEventAttributes::of(event)?.protocol_instance_id;
+            let id =
+                &WorkflowExecutionUpdateAcceptedEventAttributes::of(event)?.protocol_instance_id;
             if state.execution_info().update_infos.contains_key(id) {
                 continue;
             }
