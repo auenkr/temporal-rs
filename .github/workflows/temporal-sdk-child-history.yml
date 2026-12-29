@@ -1,7 +1,5 @@
 name: SDK child cancellation across History handoff
 on:
-  push:
-    branches: [wip/dec29-sdk-child-cancel-history]
   workflow_dispatch:
 permissions:
   contents: read
