@@ -21,7 +21,8 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	reset := os.Getenv("CANARY_RESET_HANDOFF") == "true"
 	local := os.Getenv("CANARY_LOCAL_HISTORY") == "true"
 	search := os.Getenv("CANARY_SEARCH_SWAP") == "true"
-	single := reset || local || search
+	timer := os.Getenv("CANARY_TIMER_HANDOFF") == "true"
+	single := timer || reset || local || search
 	if single {
 		targets = []string{cluster.Rust}
 		if impl[role] == cluster.Rust || os.Getenv("CANARY_SEARCH_CHANGE") == "control" {
@@ -33,7 +34,7 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	}
 	if os.Getenv("CANARY_CURSOR") == "true" {
 		targets = append(targets, cluster.Rust, cluster.Go)
-	} else if !reset && !search && os.Getenv("CANARY_OPEN_CURSOR") != "true" {
+	} else if !timer && !reset && !search && os.Getenv("CANARY_OPEN_CURSOR") != "true" {
 		cmd.Env = append(cmd.Env, "CANARY_HANDOFF=true")
 	}
 	held := os.Getenv("CANARY_ACTIVITY_CRASH") == "true"
@@ -53,6 +54,8 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		id := fmt.Sprintf("canary-%02d", i+1)
 		if reset {
 			id = "reset-signals"
+		} else if timer {
+			id = "timer-timeout"
 		} else if local {
 			id = "local-42"
 		}

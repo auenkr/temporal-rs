@@ -314,7 +314,7 @@ func runCheck() error {
 	if len(os.Args) == 2 && os.Getenv("CANARY_SIGNAL_CHAIN") == "true" {
 		return checkSignalChain(os.Args[1])
 	}
-	if len(os.Args) == 2 && os.Getenv("CANARY_TIMER_TIMEOUT") == "true" {
+	if len(os.Args) == 2 && (os.Getenv("CANARY_TIMER_TIMEOUT") == "true" || os.Getenv("CANARY_TIMER_HANDOFF") == "true") {
 		return checkTimer(os.Args[1])
 	}
 	if os.Getenv("CANARY_RESET_HANDOFF") == "true" {

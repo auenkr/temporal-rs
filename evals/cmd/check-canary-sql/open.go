@@ -41,6 +41,8 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 	kind, queue := "Root", "sdk-canary"
 	if workflow == "reset-signals" {
 		kind = "ResetSignals"
+	} else if workflow == "timer-timeout" && os.Getenv("CANARY_TIMER_HANDOFF") == "true" {
+		kind = "TimerHandoff"
 	} else if workflow == "local-42" && os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
 		kind, queue = "LocalDecision", "sdk-local"
 	}
@@ -89,6 +91,8 @@ func checkOpen(dir, workflow, stage string) error {
 	valid := workflow == "canary-01" || workflow == "canary-02"
 	if reset {
 		valid = workflow == "reset-signals"
+	} else if os.Getenv("CANARY_TIMER_HANDOFF") == "true" {
+		valid = workflow == "timer-timeout" && (filepath.Base(filepath.Dir(dir)) == "gggg" || filepath.Base(filepath.Dir(dir)) == "grgg")
 	} else if os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
 		valid = workflow == "local-42"
 	}
@@ -133,6 +137,7 @@ func checkOpen(dir, workflow, stage string) error {
 	defer cancel()
 	s := &snapshot{Nodes: map[string][]node{}}
 	var activities []activityRow
+	var timers []timerRow
 	err := inspect(ctx, db, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, "SELECT encode(id,'hex')::uuid::text FROM namespaces WHERE name=$1", peers["frontend"].Namespace).Scan(&s.Namespace); err != nil {
 			return err
@@ -152,6 +157,12 @@ FROM current_executions WHERE namespace_id=uuid_send($1::text::uuid) AND workflo
 			activities, err = query[activityRow](ctx, tx, `SELECT shard_id,schedule_id,data
 FROM activity_info_maps WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2
 AND run_id=uuid_send($3::text::uuid) LIMIT 2`, s.Namespace, workflow, id)
+			if err != nil {
+				return err
+			}
+		}
+		if workflow == "timer-timeout" {
+			timers, err = readTimers(ctx, tx, s.Namespace, id)
 			if err != nil {
 				return err
 			}
@@ -183,6 +194,11 @@ FROM executions_visibility WHERE namespace_id=$1 AND workflow_id=$2 LIMIT 2`, s.
 	if heldActivity() {
 		proof.Pending, err = checkPending(dir, &proof, &sdk, activities)
 		if err != nil {
+			return err
+		}
+	}
+	if workflow == "timer-timeout" {
+		if err := verifyTimers(dir, stage, proof.Shard, &sdk, timers); err != nil {
 			return err
 		}
 	}

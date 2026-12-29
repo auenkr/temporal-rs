@@ -8,6 +8,7 @@ import runpy
 import sys
 import uuid
 
+live = os.environ.get("CANARY_TIMER_HANDOFF") == "true"
 sdk = runpy.run_path(str(Path(__file__).with_name("check-sdk-canary.py")))
 require = sdk["require"]
 task = ["WORKFLOW_TASK_SCHEDULED", "WORKFLOW_TASK_STARTED", "WORKFLOW_TASK_COMPLETED"]
@@ -21,7 +22,7 @@ def check(events):
     require([(int(e["eventId"]), e["eventType"]) for e in events] ==
             [(i, "EVENT_TYPE_" + t) for i, t in enumerate(types, 1)], "sequence")
     start = events[0]["workflowExecutionStartedEventAttributes"]
-    require(start["workflowType"]["name"] == "TimerTimeout" and
+    require(start["workflowType"]["name"] == ("TimerHandoff" if live else "TimerTimeout") and
             start["taskQueue"]["name"] == "sdk-canary", "start")
     activity = events[4]["activityTaskScheduledEventAttributes"]
     begun = events[5]["activityTaskStartedEventAttributes"]
@@ -34,7 +35,8 @@ def check(events):
     long, short = [e["timerStartedEventAttributes"] for e in events[10:12]]
     fired = events[12]["timerFiredEventAttributes"]
     canceled = events[16]["timerCanceledEventAttributes"]
-    require(long["startToFireTimeout"] == "60s" and short["startToFireTimeout"] == "2s" and
+    require(long["startToFireTimeout"] == ("180s" if live else "60s") and
+            short["startToFireTimeout"] == ("60s" if live else "2s") and
             long["workflowTaskCompletedEventId"] == short["workflowTaskCompletedEventId"] == "10" and
             long["timerId"] != short["timerId"] and fired["timerId"] == short["timerId"] and
             fired["startedEventId"] == "12" and canceled["timerId"] == long["timerId"] and
@@ -43,24 +45,51 @@ def check(events):
     require(json.loads(base64.b64decode(payload["data"], validate=True)) == "StartToClose/fired/canceled", "result")
 
 
+def check_handoff(before, after, arm, run, events, read):
+    prefix = "live/timer-timeout"
+    require(read(prefix+"-before.json") == before and read(prefix+"-after.json") == after, "manifests")
+    pid = after["history"]["pid"]
+    impl = "rust" if arm == "gggg" else "go"
+    new = dict(before["history"], pid=pid, impl=impl, path=os.environ[impl.upper()+"_SERVER"])
+    require(pid > 0 and pid not in {p["pid"] for p in before.values()} and
+            after == dict(before, history=new), "replacement")
+    require(read(prefix+".resume") == ["timer-timeout", run] and
+            read(prefix+"-before-open/"+run+".json")["events"] == events[:12], "prefix")
+    held = read(prefix+"-before-sql.json")
+    require(held == read(prefix+"-after-sql.json") and held["Next"] == 13 and held["Run"] == run and
+            held["Workflow"] == "timer-timeout" and uuid.UUID(held["Branch"]).int and
+            held["Shard"] > 0 and len(held["HistorySHA256"]) == 64, "open SQL")
+    deadlines = read("live/before-deadlines.json")
+    long, short = [e["timerStartedEventAttributes"]["timerId"] for e in events[10:12]]
+    require(deadlines == read("live/after-deadlines.json") and set(deadlines) == {long, short} and
+            deadlines[long] > deadlines[short] > 0, "deadlines")
+    require(f'timer branch={held["Branch"]} next=13 pending=2/2/0' in
+            (root / f"sql-{arm}.txt").read_text().splitlines(), "timer SQL")
+    print(arm, before["history"]["impl"], "->", impl, "pending=2/2/0 branch", held["Branch"])
+
+
 root = Path(sys.argv[1])
 runs = set()
-for arm in ("gggg", "rrrr"):
+for arm in ("gggg", "grgg" if live else "rrrr"):
     def read(name):
         return json.loads((root / arm / name).read_text())
 
     peers = read("before.json")
-    require(peers == read("after.json") and set(peers) == set(sdk["ROLES"]) and
+    require((live or peers == read("after.json")) and set(peers) == set(sdk["ROLES"]) and
             len({p["pid"] for p in peers.values()}) == 4, "peers")
-    impl = "go" if arm == "gggg" else "rust"
-    require(all(p["impl"] == impl and p["pid"] > 0 and p["path"] == os.environ[impl.upper()+"_SERVER"]
-                and p["namespace"] == peers["frontend"]["namespace"] for p in peers.values()), "fallback")
+    for role, letter in zip(sdk["ROLES"], arm, strict=True):
+        p = peers[role]
+        impl = "go" if letter == "g" else "rust"
+        require(p["impl"] == impl and p["pid"] > 0 and p["path"] == os.environ[impl.upper()+"_SERVER"]
+                and p["namespace"] == peers["frontend"]["namespace"], "fallback")
     receipt = read("timer.json")
     run = receipt["run"]
     require(uuid.UUID(run).int and run not in runs and receipt["result"] == "StartToClose/fired/canceled", "identity")
     runs.add(run)
     events = read(run + ".json")["events"]
     check(events)
+    if live:
+        check_handoff(peers, read("after.json"), arm, run, events, read)
     require(f"{arm} SQL run={run} events=18 current=1 visibility=1 stale=rejected" in
             (root / f"sql-{arm}.txt").read_text().splitlines(), "SQL")
     for i, attr, key, value, reason in [

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	enum "go.temporal.io/api/enums/v1"
@@ -23,6 +25,14 @@ func SlowTimerActivity(ctx context.Context) error {
 }
 
 func TimerTimeout(ctx workflow.Context) (string, error) {
+	return timerSequence(ctx, 2*time.Second, time.Minute)
+}
+
+func TimerHandoff(ctx workflow.Context) (string, error) {
+	return timerSequence(ctx, time.Minute, 3*time.Minute)
+}
+
+func timerSequence(ctx workflow.Context, shortDelay, longDelay time.Duration) (string, error) {
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: 2 * time.Second,
 		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
@@ -34,8 +44,8 @@ func TimerTimeout(ctx workflow.Context) (string, error) {
 		return "", fmt.Errorf("expected terminal StartToClose, got %v", err)
 	}
 	long, cancel := workflow.WithCancel(ctx)
-	pending := workflow.NewTimer(long, time.Minute)
-	if err := workflow.Sleep(ctx, 2*time.Second); err != nil {
+	pending := workflow.NewTimer(long, longDelay)
+	if err := workflow.Sleep(ctx, shortDelay); err != nil {
 		return "", err
 	}
 	cancel()
@@ -48,7 +58,12 @@ func TimerTimeout(ctx workflow.Context) (string, error) {
 func timerProbe(ctx context.Context, c client.Client, dir string) error {
 	const id = "timer-timeout"
 	w := worker.New(c, "sdk-canary", worker.Options{})
-	w.RegisterWorkflow(TimerTimeout)
+	probe := TimerTimeout
+	live := os.Getenv("CANARY_TIMER_HANDOFF") == "true"
+	if live {
+		probe = TimerHandoff
+	}
+	w.RegisterWorkflow(probe)
 	w.RegisterActivity(SlowTimerActivity)
 	if err := w.Start(); err != nil {
 		return err
@@ -56,9 +71,14 @@ func timerProbe(ctx context.Context, c client.Client, dir string) error {
 	defer w.Stop()
 	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID: id, TaskQueue: "sdk-canary", WorkflowExecutionTimeout: 2 * time.Minute,
-	}, TimerTimeout)
+	}, probe)
 	if err != nil {
 		return err
+	}
+	if live {
+		if err := awaitTimerSwap(ctx, c, dir, id, r.GetRunID()); err != nil {
+			return err
+		}
 	}
 	var result string
 	err = r.Get(ctx, &result)
@@ -69,4 +89,35 @@ func timerProbe(ctx context.Context, c client.Client, dir string) error {
 		return fmt.Errorf("timer result %q: %v", result, err)
 	}
 	return write(dir, "timer.json", map[string]string{"run": r.GetRunID(), "result": result})
+}
+
+func awaitTimerSwap(ctx context.Context, c client.Client, dir, id, run string) error {
+	live := filepath.Join(dir, "live")
+	open := filepath.Join(live, id+"-before-open")
+	if err := os.Mkdir(open, 0700); err != nil {
+		return err
+	}
+	if err := poll(ctx, func() error {
+		h, err := collect(ctx, c, open, id, run)
+		if err != nil {
+			return err
+		}
+		if len(h.Events) != 12 || h.Events[6].GetActivityTaskTimedOutEventAttributes() == nil ||
+			h.Events[10].GetTimerStartedEventAttributes() == nil || h.Events[11].GetTimerStartedEventAttributes() == nil {
+			return fmt.Errorf("waiting for both timers, events=%d", len(h.Events))
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := write(live, "pending", []string{id, run}); err != nil {
+		return err
+	}
+	if err := os.Rename(filepath.Join(live, "pending"), filepath.Join(live, id+".ready")); err != nil {
+		return err
+	}
+	return poll(ctx, func() error {
+		_, err := os.Stat(filepath.Join(live, id+".resume"))
+		return err
+	})
 }
