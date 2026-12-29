@@ -77,6 +77,10 @@ func (r *gatewayHistoryRun) page(ctx context.Context, token []byte, closeOnly bo
 }
 
 func (r *gatewayHistoryRun) fetch(ctx context.Context, token []byte, closeOnly bool, wait string) (*wf.GetWorkflowExecutionHistoryResponse, error) {
+	return r.fetchTimed(ctx, token, closeOnly, wait, "")
+}
+
+func (r *gatewayHistoryRun) fetchTimed(ctx context.Context, token []byte, closeOnly bool, wait, timeout string) (*wf.GetWorkflowExecutionHistoryResponse, error) {
 	filter := "HISTORY_EVENT_FILTER_TYPE_ALL_EVENT"
 	if closeOnly {
 		filter = "HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT"
@@ -102,6 +106,9 @@ func (r *gatewayHistoryRun) fetch(ctx context.Context, token []byte, closeOnly b
 		return nil, err
 	}
 	httpClient := http.DefaultClient
+	if timeout != "" {
+		req.Header.Set("Grpc-Timeout", timeout)
+	}
 	if wait == "true" || closeOnly {
 		// A fresh connection prevents transparent retries on a reused socket.
 		httpClient = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
