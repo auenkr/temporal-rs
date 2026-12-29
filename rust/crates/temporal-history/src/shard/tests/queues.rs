@@ -30,6 +30,27 @@ impl Executor for Attempts {
     }
 }
 
+/// Waits like a task of a standby namespace, then succeeds.
+#[derive(Default)]
+struct WaitsOnce(Mutex<Vec<i64>>);
+
+#[async_trait]
+impl Executor for WaitsOnce {
+    async fn execute(&self, task: &dyn Executable) -> ExecuteResponse {
+        let attempt = task.attempt();
+        lock(&self.0).push(attempt);
+        ExecuteResponse {
+            metric_tags: Vec::new(),
+            executed_as_active: false,
+            result: if attempt == 1 {
+                Err(history_queues::TaskError::Retry)
+            } else {
+                Ok(())
+            },
+        }
+    }
+}
+
 mod restart;
 mod sequences;
 
@@ -133,4 +154,44 @@ async fn transfer_retries_then_checkpoints_and_releases_shard() {
     let weak = Arc::downgrade(&shard);
     drop(shard);
     eventually("queue released shard", || weak.upgrade().is_none()).await;
+}
+
+/// The clock of the shard stands still, so the backoff alone never ends.
+#[tokio::test(start_paused = true)]
+async fn waiting_tasks_run_when_their_namespace_fails_over() {
+    let executor = Arc::new(WaitsOnce::default());
+    let (host, workers) = queue_host(FakeStore::new(), executor.clone()).await;
+    let namespaces = &host.services.namespaces;
+    assert!(
+        !namespaces
+            .by_id(STANDBY_NS)
+            .await
+            .unwrap()
+            .is_active_in(ACTIVE)
+    );
+    let shard = host.start_shard("queue-owner");
+    acquired(&shard).await;
+    let mut task = transfer_task();
+    task.workflow_key.namespace_id = STANDBY_NS.into();
+    let mut request = add_request([task]);
+    request.namespace_id = STANDBY_NS.into();
+    shard.add_tasks(request).await.unwrap();
+    eventually("first attempt", || !lock(&executor.0).is_empty()).await;
+
+    // Other namespaces change nothing.
+    namespaces.start().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+    assert_eq!(*lock(&executor.0), [1]);
+
+    host.namespace_store
+        .failed_over
+        .store(true, Ordering::Relaxed);
+    namespaces.start().await.unwrap();
+    eventually("second attempt", || *lock(&executor.0) == [1, 2]).await;
+
+    let engine = shard.engine().await.unwrap();
+    shard.finish_stop().await;
+    engine.stop().await;
+    workers.stop().await;
+    namespaces.stop();
 }

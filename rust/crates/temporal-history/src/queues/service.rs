@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use futures_util::FutureExt;
 use temporal_common::backoff::{Exponential, RetryPolicy, jitter};
 use temporal_common::headers::{CallerInfo, scope};
+use temporal_namespace::{CallbackId, Registry};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -52,6 +53,8 @@ struct QueueEngine {
     memory: Option<Arc<QueueContext>>,
     stopped: CancellationToken,
     workers: TaskTracker,
+    namespaces: Arc<Registry>,
+    failover: CallbackId,
 }
 
 #[async_trait]
@@ -60,13 +63,18 @@ where
     F: Fn(&Arc<dyn ShardContext>) -> BTreeMap<Category, QueueOptions> + Send + Sync,
 {
     async fn create_engine(&self, shard: Arc<dyn ShardContext>) -> Arc<dyn Engine> {
+        let queues = (self.0)(&shard);
+        let services = shard.services();
+        let namespaces = services.namespaces.clone();
         let mut engine = QueueEngine {
             wakes: BTreeMap::new(),
             memory: None,
             stopped: CancellationToken::new(),
             workers: TaskTracker::new(),
+            failover: on_failover(&namespaces, services.clusters.current_cluster_name(), &queues),
+            namespaces,
         };
-        for (category, options) in (self.0)(&shard) {
+        for (category, options) in queues {
             if category == Category::MEMORY_TIMER {
                 engine.memory = Some(options.context);
                 continue;
@@ -120,7 +128,29 @@ impl Engine for QueueEngine {
     async fn stop(&self) {
         self.stopped.cancel();
         self.workers.wait().await;
+        self.namespaces.unregister_callback(self.failover);
     }
+}
+
+/// Tasks that waited for another cluster run at once when their namespace becomes active here
+/// (`registerNamespaceStateChangeCallback`).
+fn on_failover(
+    namespaces: &Registry,
+    current_cluster: &str,
+    queues: &BTreeMap<Category, QueueOptions>,
+) -> CallbackId {
+    let current_cluster = current_cluster.to_owned();
+    let reschedulers: Vec<_> = queues
+        .values()
+        .map(|options| options.context.rescheduler.clone())
+        .collect();
+    namespaces.register_callback("history queues", move |namespace, deleted| {
+        if !deleted && namespace.is_replicated() && namespace.is_active_in(&current_cluster) {
+            for rescheduler in &reschedulers {
+                rescheduler.reschedule_namespace(namespace.id());
+            }
+        }
+    })
 }
 
 impl QueueEngine {
