@@ -55,6 +55,16 @@ func TestRestoreLive(t *testing.T) {
 	if startup {
 		env = append(env, selector+target)
 	}
+	const eager = "TEMPORAL_WORKER_RESTORE_EVAL_TARGETS="
+	const discover = "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVERY_TARGETS="
+	const targets = target + ",evals-restore-second"
+	multi := os.Getenv("RESTORE_PATH") == "startup-eager"
+	late := os.Getenv("RESTORE_PATH") == "startup-discovery"
+	if multi {
+		env = append(env, eager+targets)
+	} else if late {
+		env = append(env, discover+targets)
+	}
 	if os.Getenv("RESTORE_CASE") == "discovery" {
 		env = append(env, "RESTORE_DISCOVERY=1", "RESTORE_OVERLAP=1")
 	}
@@ -80,7 +90,7 @@ func TestRestoreLive(t *testing.T) {
 		first = cluster.Go
 	case "rust-go":
 		second = cluster.Go
-	case "", "rust-rust", "compose", "route-rust", "startup":
+	case "", "rust-rust", "compose", "route-rust", "startup", "startup-eager", "startup-discovery":
 	default:
 		t.Fatal("unsupported restore path")
 	}
@@ -121,8 +131,43 @@ func TestRestoreLive(t *testing.T) {
 	defer sys.Close()
 	scoped := dial(control)
 	defer scoped.Close()
-	if path := os.Getenv("RESTORE_PATH"); path == "route-go" || path == "route-rust" {
+	reject := func(setting, reason string) {
+		t.Helper()
+		attempt, stop := context.WithTimeout(ctx, 20*time.Second)
+		defer stop()
+		cmd := exec.CommandContext(attempt, os.Getenv("RUST_SERVER"), "--allow-no-auth", "start", "--service", "worker")
+		cmd.Env = append(append([]string{}, env...), setting)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, attempt.Err(), setting)
+		require.Error(t, err, setting)
+		require.Contains(t, string(out), reason, setting)
+		t.Logf("startup rejected %s", setting)
+	}
+	if path := os.Getenv("RESTORE_PATH"); path == "route-go" || path == "route-rust" || multi || late {
 		checkRestoreRouting(t, ctx, sys, scoped, dial, first, func() *restoreHosts {
+			if multi || late {
+				list, other := eager, discover
+				if late {
+					list, other = discover, eager
+				}
+				invalid := map[string]string{
+					selector + target:                    "restore target selectors are mutually exclusive",
+					other + targets:                      "restore target selectors are mutually exclusive",
+					list + target + "," + target:         "restore needs distinct isolated",
+					list + target + ",":                  "restore needs distinct isolated",
+					list + target + ",temporal-system":   "restore needs distinct isolated",
+					list + target + "," + control:        "restore needs distinct isolated",
+					list + target + ",evals-restore-*":   "restore needs distinct isolated",
+					"TEMPORAL_WORKER_NAMESPACE_REPLICATION=true": "restore needs distinct isolated",
+					"TEMPORAL_WORKER_BATCH_NAMESPACE=evals-test": "restore needs distinct isolated",
+				}
+				if multi {
+					invalid[list+target+",evals-restore-missing"] = "evals-restore-missing"
+				}
+				for setting, reason := range invalid {
+					reject(setting, reason)
+				}
+			}
 			pid := start(first)
 			hosts := &restoreHosts{pids: map[string]int{identity(first, pid): pid}, seen: map[string]map[string]bool{}}
 			if compete {
