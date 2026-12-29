@@ -230,7 +230,11 @@ func collect(ctx context.Context, l *ledger) (*snapshot, error) {
 }
 
 func validate(l *ledger, s *snapshot) error {
-	if len(s.Executions) != len(l.Runs) || len(s.Current) != 6 || len(s.Visibility) != len(l.Runs) {
+	return validateClosed(l, s, 6, func(run) string { return "sdk-canary" }, false)
+}
+
+func validateClosed(l *ledger, s *snapshot, pointers int, queue func(run) string, allowCanceled bool) error {
+	if len(s.Executions) != len(l.Runs) || len(s.Current) != pointers || len(s.Visibility) != len(l.Runs) {
 		return fmt.Errorf("row counts")
 	}
 	shards := map[string]int32{}
@@ -240,7 +244,7 @@ func validate(l *ledger, s *snapshot) error {
 		var state persistence.WorkflowExecutionState
 		if !ok || shards[x.ID] != 0 || x.Shard <= 0 || x.Workflow != r.Workflow || x.Next != int64(len(r.Events)+1) ||
 			proto.Unmarshal(x.Data, &info) != nil || proto.Unmarshal(x.State, &state) != nil ||
-			info.NamespaceId != s.Namespace || info.WorkflowId != r.Workflow || info.WorkflowTypeName != r.Kind || info.TaskQueue != "sdk-canary" || info.CloseTime == nil ||
+			info.NamespaceId != s.Namespace || info.WorkflowId != r.Workflow || info.WorkflowTypeName != r.Kind || info.TaskQueue != queue(r) || info.CloseTime == nil ||
 			state.RunId != x.ID || state.Status != r.Status || state.State != server.WORKFLOW_EXECUTION_STATE_COMPLETED {
 			return fmt.Errorf("execution %s", x.ID)
 		}
@@ -270,7 +274,8 @@ func validate(l *ledger, s *snapshot) error {
 	seen := map[string]bool{}
 	for _, c := range s.Current {
 		r, ok := l.Runs[c.ID]
-		if !ok || seen[c.Workflow] || c.Workflow != r.Workflow || c.Shard != shards[c.ID] || c.State != int32(server.WORKFLOW_EXECUTION_STATE_COMPLETED) || r.Status != enum.WORKFLOW_EXECUTION_STATUS_COMPLETED || c.Status != int32(r.Status) {
+		terminal := r.Status == enum.WORKFLOW_EXECUTION_STATUS_COMPLETED || (allowCanceled && r.Status == enum.WORKFLOW_EXECUTION_STATUS_CANCELED)
+		if !ok || seen[c.Workflow] || c.Workflow != r.Workflow || c.Shard != shards[c.ID] || c.State != int32(server.WORKFLOW_EXECUTION_STATE_COMPLETED) || !terminal || c.Status != int32(r.Status) {
 			return fmt.Errorf("current %s", c.ID)
 		}
 		seen[c.Workflow] = true
@@ -278,7 +283,7 @@ func validate(l *ledger, s *snapshot) error {
 	seen = map[string]bool{}
 	for _, v := range s.Visibility {
 		r, ok := l.Runs[v.ID]
-		if !ok || seen[v.ID] || v.Workflow != r.Workflow || v.Kind != r.Kind || v.Queue != "sdk-canary" || v.Status != int32(r.Status) || !v.Closed || v.Length != int64(len(r.Events)) {
+		if !ok || seen[v.ID] || v.Workflow != r.Workflow || v.Kind != r.Kind || v.Queue != queue(r) || v.Status != int32(r.Status) || !v.Closed || v.Length != int64(len(r.Events)) {
 			return fmt.Errorf("visibility %s", v.ID)
 		}
 		seen[v.ID] = true
@@ -289,6 +294,9 @@ func validate(l *ledger, s *snapshot) error {
 func runCheck() error {
 	if len(os.Args) != 2 || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
 		return fmt.Errorf("requires disposable Actions PostgreSQL and one ledger directory")
+	}
+	if os.Getenv("CANARY_BATCH_CANCEL") == "true" {
+		return checkBatch(os.Args[1])
 	}
 	l, err := load(os.Args[1])
 	if err != nil {

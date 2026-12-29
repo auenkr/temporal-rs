@@ -36,6 +36,10 @@ func run() error {
 		}
 	}
 	live := os.Getenv("CANARY_LIVE_ROLE")
+	batchCancel := os.Getenv("CANARY_BATCH_CANCEL") == "true"
+	if batchCancel && (live != "" || (arm != "gggg" && arm != "gggr") || os.Getenv("CANARY_APP_LOSS") == "true" || os.Getenv("CANARY_CRASH") == "true") {
+		return fmt.Errorf("batch cancellation requires a static Worker-only comparison")
+	}
 	rustWorker := os.Getenv("CANARY_APP_RUST_WORKER") == "true"
 	if rustWorker && (os.Getenv("CANARY_APP_LOSS") != "true" || os.Getenv("CANARY_APP_MIXED") != "true") {
 		return fmt.Errorf("Rust worker comparison requires mixed application loss")
@@ -102,7 +106,7 @@ func run() error {
 				return fmt.Errorf("wrong %s command %q: %v", role, cmd, err)
 			}
 			row := map[string]any{"impl": implementation, "pid": pid, "path": path, "namespace": ns}
-			if rustWorker && role == "worker" {
+			if (rustWorker || batchCancel) && role == "worker" && implementation == cluster.Rust {
 				// Retain only the canary namespace from our own disposable child.
 				raw, err := os.ReadFile(base + "/environ")
 				if err != nil {
@@ -134,6 +138,9 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
+	if batchCancel {
+		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")
+	}
 	if os.Getenv("CANARY_APP_LOSS") == "true" {
 		cmd.Env = append(cmd.Env, "CANARY_APP_LOSS=true")
 		if os.Getenv("CANARY_APP_DEFAULTS") == "true" {

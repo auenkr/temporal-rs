@@ -279,6 +279,8 @@ func run() error {
 		if err := os.Mkdir(filepath.Join(dir, "application"), 0700); err != nil {
 			return err
 		}
+	} else if os.Getenv("CANARY_BATCH_CANCEL") == "true" {
+		return batchCancel(ctx, c, ns, dir)
 	} else {
 		w := worker.New(c, "sdk-canary", worker.Options{})
 		w.RegisterWorkflow(Root)
