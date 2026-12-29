@@ -9,6 +9,7 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/dgryski/go-farm"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,6 +48,46 @@ func checkPendingVisibility(t *testing.T, ctx context.Context, c *cluster.Cluste
 	before := c.PIDs()
 	_, err = verifiedExecutable(before["history"], source)
 	require.NoError(t, err)
+	terminal := os.Getenv("LIST_PENDING_TERMINAL") == "1"
+	seeds := map[string]string{}
+	initial := map[string]int64{}
+	stamps := map[string][2]time.Time{}
+	want := map[string]enums.ActivityExecutionStatus{}
+	expectedWrites := 3
+	version := func(id, run string) int64 {
+		t.Helper()
+		var v int64
+		require.NoError(t, vis.QueryRow(ctx, "SELECT _version FROM executions_visibility WHERE namespace_id=$1 AND workflow_id=$2 AND run_id=$3", nsID, id, run).Scan(&v))
+		return v
+	}
+	list := func() *ws.ListActivityExecutionsResponse {
+		t.Helper()
+		res, err := api.ListActivityExecutions(ctx, &ws.ListActivityExecutionsRequest{
+			Namespace: ns, Query: "ActivityType = 'UnpolledListSeed'", PageSize: 10,
+		})
+		require.NoError(t, err)
+		require.Empty(t, res.NextPageToken)
+		require.Len(t, res.Executions, 3)
+		return res
+	}
+	if terminal {
+		expectedWrites = 2
+		seeds = seedListChasm(t, ctx, api, ns, "activity")
+		wait(3)
+		for _, a := range list().Executions {
+			require.Equal(t, seeds[a.ActivityId], a.RunId)
+			require.Nil(t, a.CloseTime)
+			require.Equal(t, enums.ACTIVITY_EXECUTION_STATUS_RUNNING, a.Status)
+			require.NotNil(t, a.ScheduleTime)
+			require.NotNil(t, a.ExecutionTime)
+			require.False(t, a.ExecutionTime.AsTime().Before(a.ScheduleTime.AsTime()))
+			stamps[a.RunId] = [2]time.Time{a.ScheduleTime.AsTime(), a.ExecutionTime.AsTime()}
+			initial[a.RunId] = version(a.ActivityId, a.RunId)
+			require.Positive(t, initial[a.RunId])
+		}
+		require.Len(t, initial, 3)
+		t.Logf("published running versions=%v", initial)
+	}
 
 	// A rejected statement cannot publish. Sequences survive rollback, so
 	// the first counter proves the source really reached the write boundary.
@@ -67,7 +108,35 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_gate();
 CREATE TRIGGER eval_write AFTER INSERT OR UPDATE ON executions_visibility
 FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 	require.NoError(t, err)
-	seeds := seedListChasm(t, ctx, api, ns, "activity")
+	if terminal {
+		for id, run := range seeds {
+			switch len(want) {
+			case 0:
+				_, err = api.RequestCancelActivityExecution(ctx, &ws.RequestCancelActivityExecutionRequest{
+					Namespace: ns, ActivityId: id, RunId: run, RequestId: uuid.NewString(), Reason: "pending visibility",
+				})
+				require.NoError(t, err)
+				want[run] = enums.ACTIVITY_EXECUTION_STATUS_CANCELED
+			case 1:
+				_, err = api.TerminateActivityExecution(ctx, &ws.TerminateActivityExecutionRequest{
+					Namespace: ns, ActivityId: id, RunId: run, RequestId: uuid.NewString(), Reason: "pending visibility",
+				})
+				require.NoError(t, err)
+				want[run] = enums.ACTIVITY_EXECUTION_STATUS_TERMINATED
+			default:
+				want[run] = enums.ACTIVITY_EXECUTION_STATUS_RUNNING
+			}
+			d, err := api.DescribeActivityExecution(ctx, &ws.DescribeActivityExecutionRequest{Namespace: ns, ActivityId: id, RunId: run})
+			require.NoError(t, err)
+			require.Equal(t, want[run], d.GetInfo().GetStatus())
+			t.Logf("source History run=%s status=%s", run, want[run])
+		}
+	} else {
+		seeds = seedListChasm(t, ctx, api, ns, "activity")
+		for _, run := range seeds {
+			want[run] = enums.ACTIVITY_EXECUTION_STATUS_RUNNING
+		}
+	}
 	require.Len(t, seeds, 3)
 	require.EventuallyWithT(t, func(check *assert.CollectT) {
 		var blocked bool
@@ -78,8 +147,15 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 	pending := func() map[string]int64 {
 		t.Helper()
 		var count int
-		require.NoError(t, vis.QueryRow(ctx, "SELECT count(*) FROM executions_visibility").Scan(&count))
+		require.NoError(t, vis.QueryRow(ctx, "SELECT count(*) FROM executions_visibility WHERE close_time IS NOT NULL").Scan(&count))
 		require.Zero(t, count)
+		require.NoError(t, vis.QueryRow(ctx, "SELECT count(*) FROM executions_visibility").Scan(&count))
+		require.Equal(t, len(initial), count)
+		if terminal {
+			for id, run := range seeds {
+				require.Equal(t, initial[run], version(id, run))
+			}
+		}
 		rows, err := store.Query(ctx, "SELECT task_id, data FROM visibility_tasks")
 		require.NoError(t, err)
 		defer rows.Close()
@@ -97,6 +173,10 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 			require.Equal(t, seeds[task.WorkflowId], task.RunId)
 			require.Positive(t, key)
 			require.Equal(t, key, task.TaskId)
+			// Already published tasks may await queue cleanup.
+			if terminal && key <= initial[task.RunId] {
+				continue
+			}
 			require.Equal(t, server.TASK_TYPE_CHASM, task.TaskType)
 			info := task.GetChasmTaskInfo()
 			require.Equal(t, farm.Fingerprint32([]byte("activity.activity")), info.GetArchetypeId())
@@ -105,16 +185,25 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 			var payload persistence.ChasmVisibilityTaskData
 			require.NoError(t, proto.Unmarshal(info.GetData().GetData(), &payload))
 			require.Positive(t, payload.TransitionCount)
+			if terminal {
+				require.NotEqual(t, enums.ACTIVITY_EXECUTION_STATUS_RUNNING, want[task.RunId])
+				require.Greater(t, payload.TransitionCount, int64(1))
+			}
 			require.NotContains(t, found, task.RunId)
 			found[task.RunId] = key
 		}
 		require.NoError(t, rows.Err())
-		require.Len(t, found, 3)
-		t.Logf("durable visibility tasks=%v published=0", found)
+		require.Len(t, found, expectedWrites)
+		t.Logf("durable visibility tasks=%v published=%d closed=0", found, count)
 		return found
 	}
 	tasks := pending()
-	wait(0)
+	wait(int64(len(initial)))
+	if terminal {
+		for _, a := range list().Executions {
+			require.Equal(t, enums.ACTIVITY_EXECUTION_STATUS_RUNNING, a.Status)
+		}
+	}
 	require.NoError(t, c.CrashService("history"))
 	require.Equal(t, tasks, pending())
 	_, err = vis.Exec(ctx, "DROP TRIGGER eval_gate ON executions_visibility")
@@ -125,30 +214,38 @@ FOR EACH ROW EXECUTE FUNCTION eval_visibility_write();`)
 	require.Equal(t, before["frontend"], after["frontend"])
 	require.Equal(t, before["matching"], after["matching"])
 	wait(3)
+	if terminal {
+		require.EventuallyWithT(t, func(check *assert.CollectT) {
+			var closed int
+			require.NoError(check, vis.QueryRow(ctx, "SELECT count(*) FROM executions_visibility WHERE close_time IS NOT NULL").Scan(&closed))
+			require.Equal(check, 2, closed)
+		}, 45*time.Second, 250*time.Millisecond)
+	}
 	check := func() {
 		t.Helper()
-		res, err := api.ListActivityExecutions(ctx, &ws.ListActivityExecutionsRequest{
-			Namespace: ns, Query: "ActivityType = 'UnpolledListSeed'", PageSize: 10,
-		})
-		require.NoError(t, err)
-		require.Empty(t, res.NextPageToken)
-		require.Len(t, res.Executions, 3)
 		seen := map[string]string{}
-		for _, a := range res.Executions {
-			require.Equal(t, enums.ACTIVITY_EXECUTION_STATUS_RUNNING, a.Status)
-			require.Nil(t, a.CloseTime)
+		for _, a := range list().Executions {
+			require.Equal(t, want[a.RunId], a.Status)
+			require.Equal(t, a.Status == enums.ACTIVITY_EXECUTION_STATUS_RUNNING, a.CloseTime == nil)
 			seen[a.ActivityId] = a.RunId
-			var version int64
-			require.NoError(t, vis.QueryRow(ctx, "SELECT _version FROM executions_visibility WHERE namespace_id=$1 AND workflow_id=$2 AND run_id=$3", nsID, a.ActivityId, a.RunId).Scan(&version))
-			require.Equal(t, tasks[a.RunId], version)
+			expected := tasks[a.RunId]
+			if terminal {
+				require.Equal(t, stamps[a.RunId], [2]time.Time{a.ScheduleTime.AsTime(), a.ExecutionTime.AsTime()})
+				if a.CloseTime == nil {
+					expected = initial[a.RunId]
+				} else {
+					require.False(t, a.CloseTime.AsTime().Before(a.ExecutionTime.AsTime()))
+				}
+			}
+			require.Equal(t, expected, version(a.ActivityId, a.RunId))
 		}
 		require.Equal(t, seeds, seen)
 		var writes int64
 		require.NoError(t, vis.QueryRow(ctx, "SELECT last_value FROM eval_writes").Scan(&writes))
-		require.Equal(t, int64(3), writes)
+		require.Equal(t, int64(expectedWrites), writes)
 	}
 	check()
 	time.Sleep(5 * time.Second)
 	check()
-	t.Logf("verified pending visibility frontend=%s from=%s to=%s writes=3", frontend, source, target)
+	t.Logf("verified pending visibility frontend=%s from=%s to=%s writes=%d terminal=%t", frontend, source, target, expectedWrites, terminal)
 }

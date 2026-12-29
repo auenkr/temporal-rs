@@ -134,7 +134,7 @@ func TestReadOnlyMigrationList(t *testing.T) {
 		}, 45*time.Second, 250*time.Millisecond)
 	}
 	wait(0)
-	if chasmKind == "activity" && os.Getenv("LIST_PREPUBLICATION") == "1" {
+	if chasmKind == "activity" && (os.Getenv("LIST_PREPUBLICATION") == "1" || os.Getenv("LIST_PENDING_TERMINAL") == "1") {
 		checkPendingVisibility(t, ctx, c, cli.WorkflowService(), ns, frontend, history, wait)
 		return
 	}

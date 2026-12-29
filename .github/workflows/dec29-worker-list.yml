@@ -1,7 +1,7 @@
-name: Standalone visibility before first publication
+name: Pending terminal activity visibility at History crash
 on:
   push:
-    branches: [wip/dec29-8fbc44-prepublication]
+    branches: [wip/dec29-8fbc44-terminal-visibility]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
     env:
       LIST_CHASM: activity
       LIST_HISTORY: ${{ matrix.history }}
-      LIST_PREPUBLICATION: '1'
+      LIST_PENDING_TERMINAL: '1'
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -69,7 +69,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --features worker-batch
-      - name: Crash History before publication and verify successor writes
+      - name: Crash History with cancellation and termination pending
         working-directory: evals
         run: |
           set -euo pipefail
@@ -82,7 +82,7 @@ jobs:
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
             if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
-               ! grep -Fq "verified pending visibility frontend=$frontend from=$LIST_HISTORY to=$target writes=3" "$RESULTS/test.log"; then
+               ! grep -Fq "verified pending visibility frontend=$frontend from=$LIST_HISTORY to=$target writes=2 terminal=true" "$RESULTS/test.log"; then
               failed=1
               PGPASSWORD="$SQL_PASSWORD" PGOPTIONS='-c default_transaction_read_only=on' \
                 psql -X -h "$SQL_HOST" -U "$SQL_USER" -d "$VISIBILITY_DBNAME" -v ON_ERROR_STOP=1 \
