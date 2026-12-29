@@ -15,19 +15,41 @@ import (
 )
 
 func TestScannerInFlight(t *testing.T) {
+	checkScannerInterruption(t, false)
+}
+
+func TestScannerPartial(t *testing.T) {
+	if os.Getenv("SCANNER_HOSTS") == "" {
+		t.Skip("mixed scanner partial commit")
+	}
+	require.Contains(t, []string{"rust-go", "go-rust"}, os.Getenv("SCANNER_HOSTS"))
+	checkScannerInterruption(t, true)
+}
+
+func checkScannerInterruption(t *testing.T, partial bool) {
 	exerciseScannerHosts(t, func(ctx context.Context, cli client.Client, owner string) (func(), func(string)) {
 		seed, state := scannerInventory(ctx, scannerTasks(t))
 		id := uuid.NewString()
 		expired := scannerQueueFixture{name: "inflight-expired", idle: 49, expiries: hours(-1, 48), firstID: lockedTasks}
+		committed := 0
+		final := scannerQueueState{}
+		if partial {
+			committed = 16
+			// Both scanners retain the whole batch when any task is live.
+			expired.expiries = append(expired.expiries, -1, 0, -1)
+			final = scannerQueueState{Exists: true, RangeID: 7, Tasks: []int64{lockedTasks + 48, lockedTasks + 49, lockedTasks + 50}}
+		}
 		live := scannerQueueFixture{name: "inflight-live", idle: 49, expiries: []int{0}}
 		seed(t, id, expired)
 		seed(t, id, live)
 		control := scannerQueueState{Exists: true, RangeID: 7, Tasks: []int64{1}}
 		before := scannerQueueState{Exists: true, RangeID: 7}
-		for i := range 48 {
+		for i := range expired.expiries {
 			before.Tasks = append(before.Tasks, lockedTasks+int64(i))
 		}
 		require.Equal(t, before, state(t, id, expired))
+		pending := before
+		pending.Tasks = before.Tasks[committed:]
 		require.Equal(t, control, state(t, id, live))
 		dsn := fmt.Sprintf("postgres://%s:%s@127.0.0.1:5432/temporal_scanner_eval?sslmode=disable", os.Getenv("SQL_USER"), os.Getenv("SQL_PASSWORD"))
 		db, err := sql.Open("pgx", dsn)
@@ -38,11 +60,11 @@ func TestScannerInFlight(t *testing.T) {
 		t.Cleanup(func() { tx.Rollback() })
 		var locker int
 		require.NoError(t, tx.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&locker))
-		result, err := tx.ExecContext(ctx, "SELECT task_id FROM tasks WHERE task_id BETWEEN $1 AND $2 FOR UPDATE", lockedTasks, lockedTasks+47)
+		result, err := tx.ExecContext(ctx, "SELECT task_id FROM tasks WHERE task_id BETWEEN $1 AND $2 FOR UPDATE", lockedTasks+committed, lockedTasks+47)
 		require.NoError(t, err)
 		count, err := result.RowsAffected()
 		require.NoError(t, err)
-		require.EqualValues(t, 48, count)
+		require.EqualValues(t, 48-committed, count)
 		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "inflight-" + id, TaskQueue: scannerQueue}, scannerWorkflow)
 		require.NoError(t, err)
 		var observed time.Time
@@ -61,14 +83,17 @@ func TestScannerInFlight(t *testing.T) {
 				a := d.PendingActivities[0]
 				return a.LastHeartbeatTime != nil && a.Attempt == 1 && a.LastWorkerIdentity == owner
 			}, time.Minute, 100*time.Millisecond)
+			require.Equal(t, pending, state(t, id, expired))
+			require.Equal(t, control, state(t, id, live))
 			observed = time.Now()
 			t.Logf("blocked run=%s attempt=1 owner=%s locker=%d", run.GetRunID(), owner, locker)
 		}
 		blocked()
 		return blocked, func(survivor string) {
 			require.NotEqual(t, owner, survivor)
-			require.Equal(t, before, state(t, id, expired))
+			require.Equal(t, pending, state(t, id, expired))
 			require.Equal(t, control, state(t, id, live))
+			t.Logf("after exit committed=%d remaining=%v", committed, pending.Tasks)
 			require.NoError(t, tx.Rollback())
 			wait, cancel := context.WithTimeout(ctx, 8*time.Minute)
 			defer cancel()
@@ -111,9 +136,41 @@ func TestScannerInFlight(t *testing.T) {
 				}
 			}
 			require.Equal(t, []int{1, 1, 1, 1}, []int{scheduled, started, completed, closed})
-			require.Equal(t, scannerQueueState{}, state(t, id, expired))
+			require.Equal(t, final, state(t, id, expired))
 			require.Equal(t, control, state(t, id, live))
-			t.Logf("verified recovery run=%s removed=48 retained=1 range=7", run.GetRunID())
+			t.Logf("verified recovery run=%s removed=48 tail=%v control=1 range=7", run.GetRunID(), final.Tasks)
+			if partial {
+				// Prove the repeat performed real cleanup, even though the
+				// recovered queue and independent control must be unchanged.
+				marker := scannerQueueFixture{name: "repeat-expired", idle: 49, expiries: []int{-1}}
+				seed(t, id, marker)
+				require.Equal(t, control, state(t, id, marker))
+				repeat, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "repeat-" + id, TaskQueue: scannerQueue}, scannerWorkflow)
+				require.NoError(t, err)
+				require.NotEqual(t, run.GetRunID(), repeat.GetRunID())
+				require.NoError(t, repeat.Get(ctx, nil))
+				history := cli.GetWorkflowHistory(ctx, repeat.GetID(), repeat.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				var attempts, completions int
+				for history.HasNext() {
+					e, err := history.Next()
+					require.NoError(t, err)
+					if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
+						require.Equal(t, survivor, a.Identity)
+						require.EqualValues(t, 1, a.Attempt)
+						require.Nil(t, a.LastFailure)
+						attempts++
+					}
+					if e.GetActivityTaskCompletedEventAttributes() != nil {
+						completions++
+					}
+				}
+				require.Equal(t, 1, attempts)
+				require.Equal(t, 1, completions)
+				require.Equal(t, scannerQueueState{}, state(t, id, marker))
+				require.Equal(t, final, state(t, id, expired))
+				require.Equal(t, control, state(t, id, live))
+				t.Logf("verified repeat run=%s owner=%s tail=%v control=1 range=7", repeat.GetRunID(), survivor, final.Tasks)
+			}
 		}
 	})
 }
