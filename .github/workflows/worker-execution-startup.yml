@@ -1,9 +1,6 @@
 name: Isolated executions scanner startup
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-scanner-execution-startup]
-    paths: [rust/crates/temporal-worker/src/global.rs]
 permissions:
   contents: read
 jobs:
@@ -16,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          submodules: ${{ github.event_name == 'workflow_dispatch' }}
+          submodules: true
           persist-credentials: false
       - name: Check scanner formatting
         working-directory: rust
@@ -24,16 +21,13 @@ jobs:
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global.rs,global/scanners.rs,scanner.rs,scanner/executions.rs,scanner/tests.rs}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        if: github.event_name == 'workflow_dispatch'
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: github.event_name == 'workflow_dispatch'
         with:
           workspaces: rust
       - name: Pinned scanner eligibility, shutdown and SDK options
-        if: github.event_name == 'workflow_dispatch'
         working-directory: go
         shell: bash
         run: |
@@ -49,7 +43,6 @@ jobs:
           test -s "$GO_EXECUTION_OPTIONS"
           cat "$GO_EXECUTION_OPTIONS"
       - name: Compare isolated registration and retry behavior
-        if: github.event_name == 'workflow_dispatch'
         working-directory: rust
         shell: bash
         run: |
