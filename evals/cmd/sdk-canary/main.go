@@ -252,6 +252,9 @@ func run() error {
 		return err
 	}
 	defer w.Stop()
+	if os.Getenv("CANARY_SOAK") == "true" {
+		return soak(ctx, c, ns, dir)
+	}
 	ids := []string{"canary-01", "canary-02", "canary-03"}
 	if err := write(dir, "plan.json", ids); err != nil {
 		return err

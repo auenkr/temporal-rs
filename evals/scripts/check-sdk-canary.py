@@ -32,8 +32,8 @@ def read(directory):
     return {p.name: load(p) for p in directory.iterdir() if p.suffix in (".result", ".json")}
 
 
-def validate(data, arm, replaced=None):
-    plan = [f"canary-{n:02}" for n in range(1, 4)]
+def validate(data, arm, replaced=None, *, count=3):
+    plan = [f"canary-{n:02}" for n in range(1, count + 1)]
     require(data["plan.json"] == plan, "unexpected plan")
     services = data["before.json"]
     if replaced is None:
@@ -115,7 +115,7 @@ def validate(data, arm, replaced=None):
     return expected
 
 
-def controls(data, arm, replaced=None):
+def controls(data, arm, replaced=None, *, count=3):
     first = data["canary-01.result"][1]
     for label, mutate in {
         "empty": lambda d: d["plan.json"].clear(),
@@ -132,7 +132,7 @@ def controls(data, arm, replaced=None):
         bad = copy.deepcopy(data)
         mutate(bad)
         try:
-            validate(bad, arm, replaced)
+            validate(bad, arm, replaced, count=count)
         except (ValueError, KeyError):
             continue
         raise ValueError(f"accepted {label} evidence")
@@ -142,7 +142,7 @@ def controls(data, arm, replaced=None):
         for stage in ("before.json", "after.json"):
             bad[stage][role].update(impl=other, path=os.environ[other.upper() + "_SERVER"])
         try:
-            validate(bad, arm, replaced)
+            validate(bad, arm, replaced, count=count)
         except ValueError as err:
             require(str(err) == f"{role} fallback", "wrong rejection")
             continue

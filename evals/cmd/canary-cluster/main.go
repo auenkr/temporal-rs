@@ -98,6 +98,12 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
+	if os.Getenv("CANARY_SOAK") == "true" {
+		if live != "" || (arm != "gggg" && arm != "rrrr") {
+			return fmt.Errorf("unsupported soak arm %s", arm)
+		}
+		cmd.Env = append(cmd.Env, "CANARY_SOAK=true")
+	}
 	if live != "" {
 		if err := replace(ctx, c, impl, live, dir, cmd, check); err != nil {
 			return err
