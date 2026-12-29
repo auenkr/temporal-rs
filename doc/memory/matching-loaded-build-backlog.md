@@ -113,6 +113,39 @@ Limits:
   calls Matching directly, not through History.
 - A ramping version and rejections caused by assignment rules or version sets were
   only compared by reading.
-- Found by reading, not changed or tested: `add_spooled_task` in `engine.rs` marks
-  the default queue through `physical` when it moves a backlog task to a versioned
-  queue. Go's `AddSpooledTask` does not.
+
+## Waiting tasks
+
+Branch `t3/claude-matching-moved-task-liveness`, on top of the branch above.
+
+A task for the current version is stored in the default queue and moved to the
+queue of that version by `AddSpooledTask`. While it has no poller, it gets there
+again after each forward attempt (child partitions) or validation (root), at most
+`matching.backlogTaskForwardTimeout` (60 seconds) apart. The default idle time is 5
+minutes. Go's `AddSpooledTask` marks nothing alive. Rust marked the default queue
+each time through `physical`, so one waiting task kept its partition loaded.
+`add_spooled_task` now uses `physical_unmarked` for both of its lookups.
+
+So `physical` is only for new tasks, queries, Nexus tasks and polls.
+
+The check stores a task without a poller in partition 5 of a family with a current
+version, with 2 seconds between forward attempts and 8 seconds idle time. The task
+must count for the version, the partition must unload, and the task must still be
+counted after it is loaded again.
+
+Results on Actions:
+
+- 52597918234, `67de8bcd9`, new check without the fix: Go unloaded after 8.1
+  seconds. Rust stayed loaded for the full 30 seconds and failed only that.
+- 52597963823, `398087d7a`: comparison passed. Go unloaded after 8.1 seconds and
+  Rust after 8.2, and both kept the task.
+- 52597972377, `398087d7a`: Clippy, unit tests, Go reference cases and backlog
+  interop on SQLite, PostgreSQL and MySQL passed.
+
+Limits:
+
+- One Matching host, called directly, on PostgreSQL. Only a child partition and a
+  current version were run; validation on the root uses the same function.
+- The other lookup, which stores the task of a pinned activity again in the queue of
+  its version, was changed to match Go by reading only.
+- Delivery to a poller after the partition is loaded again is not part of this check.
