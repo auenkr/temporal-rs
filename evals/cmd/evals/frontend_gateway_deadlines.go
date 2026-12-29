@@ -9,12 +9,12 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/stats"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -68,9 +68,10 @@ func cancelSDKRead(ctx context.Context, service wf.WorkflowServiceClient, req *w
 	}
 	cancel()
 	err := <-done
-	if status.Code(err) != codes.Canceled && !errors.Is(err, context.Canceled) {
-		return fmt.Errorf("expected SDK cancellation, got %v", err)
+	if serviceerror.ToStatus(err).Code() != codes.Canceled {
+		return fmt.Errorf("expected SDK cancellation, got %T %v", err, err)
 	}
+	fmt.Printf("gateway-sdk-cancel type=%T code=%s\n", err, serviceerror.ToStatus(err).Code())
 	return nil
 }
 
