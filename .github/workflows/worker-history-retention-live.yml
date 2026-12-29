@@ -1,0 +1,72 @@
+name: History retention against disposable Admin
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_scanner_eval
+      VISIBILITY_DBNAME: temporal_scanner_eval_visibility
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scanner.yaml
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build the isolated retention client
+        shell: bash
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-worker --test history_retention_live --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          exe=$(jq -ser '[.[] | select(.target.name=="history_retention_live" and .executable!=null) | .executable] | last' "$RUNNER_TEMP/build.json")
+          test -x "$exe"
+          echo "RETENTION_TEST=$exe" >> "$GITHUB_ENV"
+      - name: Provision pinned Go services on disposable PostgreSQL
+        working-directory: go
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - name: Verify seeded cleanup and repeat against the same snapshot
+        working-directory: evals
+        shell: bash
+        run: |
+          fixture="$PWD/worker/testdata/history_retention_live_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/cmd/evals/retention_live_test.go" "$fixture" > "$RUNNER_TEMP/overlay.json"
+          go test -mod=mod -overlay="$RUNNER_TEMP/overlay.json" -count=1 -timeout=5m -v -run '^TestHistoryRetentionLive$' ./cmd/evals | tee "$RUNNER_TEMP/live.log"
+          grep -F -- '--- PASS: TestHistoryRetentionLive' "$RUNNER_TEMP/live.log"
+          test "$(grep -c 'verified Admin response' "$RUNNER_TEMP/live.log")" = 2
+          gofmt -d "$fixture"
+          cd ../rust
+          rustfmt --edition 2024 --check crates/temporal-worker/tests/history_retention_live.rs
