@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	errorpb "go.temporal.io/api/errordetails/v1"
 	failure "go.temporal.io/api/failure/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	serverenums "go.temporal.io/server/api/enums/v1"
@@ -431,6 +432,9 @@ func promotedHeartbeatRetry(ctx context.Context, db *workerCluster, source *rest
 		}
 	}
 	result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("success-" + query.RunId)}}}
+	if os.Getenv("FAILBACK_HEARTBEAT_INFLIGHT") == "true" {
+		return inflightHeartbeat(ctx, db.restoreCluster, source, query, poll, second, result, failback)
+	}
 	limit := os.Getenv("FAILBACK_HEARTBEAT_LIMIT") == "true"
 	var closed time.Time
 	if limit {
@@ -856,6 +860,10 @@ func compareCanceledNodes(stage, before, after string) error {
 // Check the original owner's local database as well as its public response.
 // Bound intermediate reads by the already scheduled dispatch or timeout.
 func reverseHeartbeat(ctx context.Context, owner, former *restoreCluster, query *wf.DescribeActivityExecutionRequest, phase string, deadline time.Time) (string, error) {
+	return reverseHeartbeatAt(ctx, owner, former, query, phase, deadline, 2)
+}
+
+func reverseHeartbeatAt(ctx context.Context, owner, former *restoreCluster, query *wf.DescribeActivityExecutionRequest, phase string, deadline time.Time, expectedVersion int64) (string, error) {
 	run := uuid.MustParse(query.RunId)
 	source, err := owner.workflow.DescribeActivityExecution(ctx, query)
 	if err != nil {
@@ -905,7 +913,7 @@ func reverseHeartbeat(ctx context.Context, owner, former *restoreCluster, query 
 	if phase == "closed" {
 		version = nodes["Outcome"].GetMetadata().GetLastUpdateVersionedTransition()
 	}
-	if len(nodes) != len(paths) || version.GetNamespaceFailoverVersion() != 2 || version.GetTransitionCount() != count {
+	if len(nodes) != len(paths) || version.GetNamespaceFailoverVersion() != expectedVersion || version.GetTransitionCount() != count {
 		return "", fmt.Errorf("invalid reverse %s source nodes=%d transition=%v", phase, len(nodes), version)
 	}
 	var replica string
@@ -1013,5 +1021,86 @@ func restartHeartbeatReceiver(ctx context.Context, former, sender *restoreCluste
 	if source == "rust" {
 		return verifyHeartbeatPair(former, sender)
 	}
+	return nil
+}
+
+func inflightHeartbeat(ctx context.Context, outgoing, returning *restoreCluster, query *wf.DescribeActivityExecutionRequest, poll *wf.PollActivityTaskQueueRequest, second *wf.PollActivityTaskQueueResponse, result *common.Payloads, failback func() error) error {
+	run := uuid.MustParse(query.RunId)
+	due := second.StartedTime.AsTime().Add(55 * time.Second)
+	if second.GetHeartbeatTimeout().AsDuration() != 55*time.Second || !time.Now().Before(due) {
+		return fmt.Errorf("invalid live retry deadline %v", due)
+	}
+	snapshot := func() ([2]string, error) {
+		var rows [2]string
+		for i, cell := range []*restoreCluster{outgoing, returning} {
+			data, err := standaloneRows(ctx, "global_"+cell.name, run)
+			if err != nil || data == "" {
+				return rows, fmt.Errorf("snapshot %s: %v", cell.name, err)
+			}
+			rows[i] = data
+		}
+		return rows, nil
+	}
+	live, err := snapshot()
+	if err != nil {
+		return err
+	}
+	if err := failback(); err != nil {
+		return err
+	}
+	complete := &wf.RespondActivityTaskCompletedRequest{Namespace: query.Namespace, Identity: poll.Identity, TaskToken: second.TaskToken, Result: result}
+	stale := proto.Clone(complete).(*wf.RespondActivityTaskCompletedRequest)
+	stale.Result.Payloads[0].Data = []byte("stale")
+	_, err = outgoing.workflow.RespondActivityTaskCompleted(ctx, stale)
+	if status.Code(err) != codes.FailedPrecondition || len(status.Convert(err).Details()) != 1 {
+		return fmt.Errorf("outgoing completion: %v", err)
+	}
+	d, ok := status.Convert(err).Details()[0].(*errorpb.NamespaceNotActiveFailure)
+	if !ok || d.Namespace != query.Namespace || d.CurrentCluster != outgoing.name || d.ActiveCluster != returning.name {
+		return fmt.Errorf("outgoing ownership detail: %v", status.Convert(err).Details())
+	}
+	if err := noPromotedDelivery(ctx, returning.workflow, poll, 12*time.Second); err != nil {
+		return err
+	}
+	if rows, err := snapshot(); err != nil || rows != live {
+		return fmt.Errorf("in-flight rows changed: %v", err)
+	}
+	desc, err := returning.workflow.DescribeActivityExecution(ctx, query)
+	info := desc.GetInfo()
+	if err != nil || info.GetRunId() != query.RunId || info.GetAttempt() != 2 || info.GetRunState() != enums.PENDING_ACTIVITY_STATE_STARTED || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_RUNNING || !proto.Equal(info.GetLastStartedTime(), second.StartedTime) || !proto.Equal(info.GetHeartbeatDetails(), second.HeartbeatDetails) || info.GetTotalHeartbeatCount() != 2 || desc.GetOutcome() != nil || !time.Now().Before(due) {
+		return fmt.Errorf("returned live retry due=%v state=%v: %v", due, desc, err)
+	}
+	if _, err := returning.workflow.RespondActivityTaskCompleted(ctx, complete); err != nil {
+		return fmt.Errorf("returned completion: %w", err)
+	}
+	desc, err = returning.workflow.DescribeActivityExecution(ctx, query)
+	info = desc.GetInfo()
+	if err != nil || info.GetStatus() != enums.ACTIVITY_EXECUTION_STATUS_COMPLETED || info.GetCloseTime().AsTime().Before(second.StartedTime.AsTime()) || !info.GetCloseTime().AsTime().Before(due) || !proto.Equal(info.GetHeartbeatDetails(), second.HeartbeatDetails) || !proto.Equal(desc.GetOutcome().GetResult(), result) || desc.GetOutcome().GetFailure() != nil {
+		return fmt.Errorf("returned outcome %v: %v", desc, err)
+	}
+	if _, err := reverseHeartbeatAt(ctx, returning, outgoing, query, "closed", time.Now().Add(30*time.Second), 11); err != nil {
+		return err
+	}
+	closed, err := snapshot()
+	if err != nil {
+		return err
+	}
+	_, err = returning.workflow.RespondActivityTaskCompleted(ctx, complete)
+	replay := status.Convert(err)
+	if status.Code(err) != codes.NotFound || replay.Message() != "activity not found for ID: "+query.ActivityId || len(replay.Details()) != 1 || !replay.Proto().Details[0].MessageIs(&errorpb.NotFoundFailure{}) || len(replay.Proto().Details[0].Value) != 0 {
+		return fmt.Errorf("returned replay: %v", err)
+	}
+	if err := noPromotedDelivery(ctx, returning.workflow, poll, 12*time.Second); err != nil {
+		return err
+	}
+	if rows, err := snapshot(); err != nil || rows != closed {
+		return fmt.Errorf("returned terminal rows changed: %v", err)
+	}
+	if os.Getenv("FAILBACK_RUST_PAIR") == "true" {
+		if err := verifyHeartbeatPair(returning, outgoing); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("in-flight failback run=%s stamp=2 checkpoint=2 original token completed before %v stale and replay rejected both databases stable no extra token for 12s live and 12s closed\n", run, due)
 	return nil
 }
