@@ -177,33 +177,49 @@ func activityInactiveStart(ctx context.Context, active, standby *restoreCluster,
 		if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &rep.NamespaceReplicationConfig{ActiveClusterName: cells[owner].name}}); err != nil {
 			return err
 		}
+		// A workflow loaded just before the new owner learns of the failover passes the check of
+		// the namespace, but not the one of its version at the end, which names the namespace ID.
+		late := serviceerror.NewNamespaceNotActive(ns, cells[owner].name, cells[old].name)
 		var left, taken time.Duration
+		var asked time.Time
+		probes, crossed := 0, 0
 		for stable := 0; stable < 20; {
 			if time.Since(sent) > 90*time.Second {
 				return fmt.Errorf("failover to %s: left=%v taken=%v", cells[owner].name, left, taken)
 			}
-			_, err := start(old, held, heldRequest)
-			if err != nil {
-				if e := same(err, inactive(old)); e != nil {
-					return fmt.Errorf("old owner during failover: %w", e)
+			// The old owner writes for each replay, so it is asked less often.
+			if time.Since(asked) > 100*time.Millisecond {
+				asked = time.Now()
+				_, err := start(old, held, heldRequest)
+				if err != nil {
+					if e := same(err, inactive(old)); e != nil {
+						return fmt.Errorf("old owner during failover: %w", e)
+					}
+					if left == 0 {
+						left = time.Since(sent)
+					}
+				} else if left != 0 {
+					return errors.New("the old owner accepted a start after rejecting one")
 				}
-				if left == 0 {
-					left = time.Since(sent)
-				}
-			} else if left != 0 {
-				return errors.New("the old owner accepted a start after rejecting one")
 			}
-			_, err = start(owner, pending, request)
+			_, err := start(owner, pending, request)
+			probes++
 			if err == nil {
 				if taken == 0 {
 					taken = time.Since(sent)
 				}
+			} else if taken != 0 {
+				return fmt.Errorf("the new owner rejected a start after accepting one: %w", err)
+			} else if same(err, late) == nil {
+				crossed++
 			} else if e := same(err, inactive(owner)); e != nil {
 				return fmt.Errorf("new owner during failover: %w", e)
-			} else if taken != 0 {
-				return errors.New("the new owner rejected a start after accepting one")
 			}
-			if left != 0 && taken != 0 {
+			if taken == 0 {
+				// Ask again at once, to meet the moment of the failover.
+				continue
+			}
+			if left != 0 {
 				stable++
 			}
 			select {
@@ -212,7 +228,7 @@ func activityInactiveStart(ctx context.Context, active, standby *restoreCluster,
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
-		fmt.Printf("failover version=%d owner=%s old rejects after %v, new accepts after %v\n", version, cells[owner].name, left, taken)
+		fmt.Printf("failover version=%d owner=%s old rejects after %v, new accepts after %v, probes=%d crossed=%d\n", version, cells[owner].name, left, taken, probes, crossed)
 		for _, cell := range cells {
 			if err := awaitRestore(ctx, fmt.Sprintf("%s observed version %d", cell.name, version), func(ctx context.Context) error {
 				d, err := cell.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
