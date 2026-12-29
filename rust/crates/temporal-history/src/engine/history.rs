@@ -125,10 +125,12 @@ impl WorkflowApi {
             lease.release()?;
             let mut events = Vec::new();
             if !waiting && token.first_event_id < token.next_event_id {
+                // Superseded transactions can leave a storage page with no
+                // visible events. Fill the public page as Go ReadFullPageEvents does.
                 let page = shard
                     .services()
                     .execution_manager
-                    .read_history_branch(&ReadHistoryBranchRequest {
+                    .read_full_page_events(&mut ReadHistoryBranchRequest {
                         shard_id: shard.shard_id(),
                         branch_token: branch.clone(),
                         min_event_id: if close {
