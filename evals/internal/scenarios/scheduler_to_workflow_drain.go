@@ -130,6 +130,8 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	longOutage := os.Getenv("SCHEDULER_LONG_OUTAGE") == "true"
 	var watcher *persistencepb.ActivityInfo
 	var heartbeat, waitStart, restarted, second time.Time
+	var blockerBegin, blockerEnd, observed time.Time
+	var strictElapsed time.Duration
 	block := i.BufferedStarts[0]
 	w := env.Client.GetWorkflow(ctx, block.WorkflowId, block.RunId)
 	if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {
@@ -406,10 +408,12 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	readCtx := ctx
 	if longOutage {
 		readCtx = context.WithValue(ctx, blockerRead{}, terminal)
+		blockerBegin = time.Now()
 	}
 	closeEvent, err := env.Client.GetWorkflowHistory(readCtx, block.WorkflowId, terminal, false, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
 	if longOutage {
-		fmt.Printf("blocker-return run=%s at=%s err=%v\n", terminal, time.Now().UTC().Format(time.RFC3339Nano), err)
+		blockerEnd = time.Now()
+		fmt.Printf("blocker-return run=%s at=%s err=%v\n", terminal, blockerEnd.UTC().Format(time.RFC3339Nano), err)
 	}
 	if err != nil || closeEvent.GetEventTime() == nil {
 		return fmt.Errorf("blocker completion %v %v", closeEvent, err)
@@ -484,26 +488,44 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 	for n := range i.BufferedStarts[1:] {
 		target := targetID(n)
 		var rid string
+		lookupCtx := ctx
 		lookup := func() error {
 			var err error
-			rid, err = legacyOwner(ctx, ns, target)
+			rid, err = legacyOwner(lookupCtx, ns, target)
 			if err != nil || rid == "" {
 				return fmt.Errorf("waiting for deferred %s %v", target, err)
 			}
+			observed = time.Now()
 			return nil
 		}
+		var lookupErr error
 		if longOutage && n == 1 {
 			if watcher == nil {
 				return fmt.Errorf("long outage requires an overdue callback with a persisted watcher")
 			}
 			waitStart = time.Now()
+			// eventually checks its timer only after a failed call. Bound the
+			// SQL read too, and reject a late success even if cancellation races it.
+			var cancel context.CancelFunc
+			lookupCtx, cancel = context.WithDeadline(ctx, waitStart.Add(30*time.Second))
+			lookupErr = eventually(lookupCtx, 30*time.Second, lookup)
+			strictElapsed = observed.Sub(waitStart)
+			if lookupErr != nil {
+				strictElapsed = time.Since(waitStart)
+			} else if strictElapsed > 30*time.Second {
+				lookupErr = fmt.Errorf("deferred target observed after %s, limit 30s", strictElapsed)
+			}
+			cancel()
+			lookupCtx = ctx
+		} else {
+			lookupErr = eventually(ctx, 30*time.Second, lookup)
 		}
-		if err := eventually(ctx, 30*time.Second, lookup); err != nil {
+		if lookupErr != nil {
 			if !longOutage || n != 1 {
-				return err
+				return lookupErr
 			}
 			// Keep the failed assertion even if the watcher later recovers.
-			missed = err
+			missed = fmt.Errorf("strict target two lookup at %s: %w", strictElapsed, lookupErr)
 			traceWatcher(ctx, wid, "missed-30s")
 			if eventually(ctx, 30*time.Second, lookup) != nil {
 				traceWatcher(ctx, wid, "still-missing")
@@ -615,6 +637,10 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		path := filepath.Join(os.Getenv("RESULTS"), os.Getenv("DBNAME")+"-watcher.txt")
 		if err := os.WriteFile(path, []byte(row), 0600); err != nil {
 			return err
+		}
+		timing := fmt.Sprintf("%d %d %d %d %d %d %s %s\n", backoff.NextAttemptScheduleTime.AsTime().UnixNano(), recoveryStart.UnixNano(), blockerBegin.UnixNano(), blockerEnd.UnixNano(), strictElapsed.Nanoseconds(), observed.UnixNano(), uuid.MustParse(heldRun), terminal)
+		if err := os.WriteFile(path+".timing", []byte(timing), 0600); err != nil {
+			return errors.Join(missed, err)
 		}
 	}
 	if os.Getenv("SCHEDULER_TARGET_START_FAULT") == "true" {
