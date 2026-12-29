@@ -1,3 +1,5 @@
+mod ensure;
+
 use crate::delete_namespace::{
     GENERATE_DELETED_NAMESPACE_NAME, MARK_NAMESPACE_DELETED, RENAME_NAMESPACE,
     generate_deleted_namespace_name, mark_namespace_deleted, rename_namespace,
