@@ -1,10 +1,12 @@
 name: Scoped restore heartbeat recovery
 on:
+  push:
+    branches: [wip/dec30-restore-transport]
   workflow_dispatch:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport]
         default: rust-rust
 permissions:
   contents: read
@@ -35,7 +37,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ inputs.path || 'compete' }}
+      RESTORE_CASE: ${{ inputs.path || 'transport' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -50,6 +52,12 @@ jobs:
       - working-directory: evals
         run: |
           mkdir -p ../bin "$RESULTS"
+          if [[ "$RESTORE_CASE" == transport ]]; then
+            gofmt -w worker/testdata/restore_transport_test.go
+            cat worker/testdata/restore_transport_test.go
+            cp worker/testdata/restore_transport_test.go cmd/evals/
+            cp worker/testdata/restore_transport_test.go "$RESULTS/"
+          fi
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
@@ -94,7 +102,10 @@ jobs:
             grep -F 'let size = overlap_page_size' "$adapter"
             cat "$barrier" >> "$adapter"
           fi
-          if [[ "$RESTORE_CASE" == discovery ]]; then
+          if [[ "$RESTORE_CASE" == transport ]]; then
+            sed -i '/build_with_restore(shared, None).await/c\    restore_visibility::build_replicated(shared, "evals-restore-target", "standby").await' "$worker"
+            grep -F 'restore_visibility::build_replicated' "$worker"
+          elif [[ "$RESTORE_CASE" == discovery ]]; then
             sed -i '/build_with_restore(shared, None).await/c\    let a = "evals-restore-target";\n    let b = "evals-restore-second";\n    assert!(restore_visibility::build_targets(shared, &[a,b]).await.is_err());\n    for invalid in [&[][..], &[b,b], &[a,"temporal-system"], &[a,"evals-restore-control"], &[a,"evals-restore-*"]] { assert!(restore_visibility::build_discovering(shared, invalid).await.is_err()); }\n    restore_visibility::build_discovering(shared, &[a,b]).await' "$worker"
             grep -F 'restore_visibility::build_discovering' "$worker"
           elif [[ "$RESTORE_CASE" == routing || "$RESTORE_CASE" == overlap || "$RESTORE_CASE" == shared || "$RESTORE_CASE" == compete ]]; then
@@ -117,6 +128,15 @@ jobs:
           if [[ "$RESTORE_CASE" != rust-rust && "$RESTORE_CASE" != compose ]]; then
             cp ../evals/worker/testdata/restore_owner.go service/worker/
             cp ../evals/worker/testdata/restore_barrier.go service/worker/restorenamespace/
+            if [[ "$RESTORE_CASE" == transport ]]; then
+              # Park only the original Operator job while bootstrap Workers replicate.
+              sed -i 's/primitives.DefaultWorkerTaskQueue/primitives.DefaultWorkerTaskQueue + "-parked"/' service/frontend/operator_handler_restore.go
+              grep -F 'DefaultWorkerTaskQueue + "-parked"' service/frontend/operator_handler_restore.go
+              sed -i '/return \&adminservice.RefreshWorkflowTasksResponse{}, nil/i\    println("RESTORE_RECEIVED", request.NamespaceId, request.Execution.WorkflowId, request.Execution.RunId, request.MinNamespaceConfigVersion)' service/frontend/admin_handler.go
+              grep -F 'RESTORE_RECEIVED' service/frontend/admin_handler.go
+              # Use the real Go Bean and visibility manager without the local page barrier.
+              sed -i 's/temporal_restore_live_visibility/visibility_active/g;s/temporal_restore_live/global_active/g;s/if r, ok := component/if _, ok := component/;/r.BindRestoreEval(dir, id)/d' service/worker/restore_owner.go
+            fi
             sed -i '/sdkClient := wm.sdkClientFactory.GetSystemClient()/i if wm.startRestoreEval(defaultWorkerOptions) { return }' service/worker/worker.go
             grep -F 'wm.startRestoreEval' service/worker/worker.go
             test -z "$(gofmt -l service/worker/{restore_owner.go,restorenamespace/restore_barrier.go})"
@@ -126,6 +146,29 @@ jobs:
       - working-directory: evals
         run: |
           set -euo pipefail
+          if [[ "$RESTORE_CASE" == transport ]]; then
+            export DYNAMIC_CONFIG=config/global-restore.yaml
+            root="$RESULTS"
+            failed=0
+            for side in go rust; do
+              export RESTORE_PATH="$side" RESULTS="$root/$side"
+              mkdir "$RESULTS"
+              for cluster in active standby; do
+                scripts/setup-postgres.sh "global_$cluster" "visibility_$cluster"
+              done
+              if ! ../bin/lifecycle.test -test.v -test.timeout=8m -test.run '^TestRestoreTransport$' 2>&1 | tee "$RESULTS/lifecycle.log" ||
+                 ! grep -F -- '--- PASS: TestRestoreTransport' "$RESULTS/lifecycle.log"; then
+                failed=1
+                tail -n 12 "$RESULTS"/namespace-logs/*scoped* || true
+              fi
+              if [[ "$side" == go ]]; then
+                for db in global_active visibility_active global_standby visibility_standby; do
+                  PGPASSWORD=temporal dropdb --force -h 127.0.0.1 -p 5432 -U temporal "$db"
+                done
+              fi
+            done
+            exit "$failed"
+          fi
           case "$RESTORE_CASE" in
             compete) paths=(route-go) ;;
             routing|overlap|shared|discovery) paths=(route-go route-rust) ;;
