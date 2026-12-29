@@ -76,10 +76,9 @@ func (p *mappedColdProbe) observeExhaustion(ctx context.Context, db *workerClust
 		if err := p.checkPriorHeartbeat(ctx, uuid.MustParse(run.RunId)); err != nil && !p.replayed.Load() {
 			return false, err
 		}
-		if elapsed >= 30*time.Second {
-			if !dead || p.held[3].Load() <= task {
-				return false, fmt.Errorf("no recovery or durable DLQ with covering ACK after release")
-			}
+		// Release promptly once the exact task is durable in DLQ. A prolonged
+		// ACK hold can itself cause a new stream and duplicate delivery.
+		if dead && p.held[3].Load() > task {
 			p.released.Store(3)
 			return true, awaitRestoreFor(ctx, 150*time.Second, "exhaust DLQ retained after source cleanup", func(ctx context.Context) error {
 				after, err := cleanupRead(ctx, db, 0, task)
@@ -90,8 +89,14 @@ func (p *mappedColdProbe) observeExhaustion(ctx context.Context, db *workerClust
 				if err != nil || !ok || p.replayed.Load() || p.unsafe.Load() {
 					return fmt.Errorf("unexpected final DLQ disposition: %v", err)
 				}
+				if time.Since(*p.exhausted.Load()) < 30*time.Second {
+					return fmt.Errorf("observing post-release standby state")
+				}
 				return p.checkPriorHeartbeat(ctx, uuid.MustParse(run.RunId))
 			})
+		}
+		if elapsed >= 30*time.Second {
+			return false, fmt.Errorf("no recovery or durable DLQ with covering ACK after release")
 		}
 		select {
 		case <-ctx.Done():

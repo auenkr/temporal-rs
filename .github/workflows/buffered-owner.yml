@@ -123,6 +123,7 @@ jobs:
           owners=(receiver sender-rust)
           if [[ "$LIVE_MAPPED" == true ]]; then owners=(receiver sender); fi
           if [[ "$MAPPED_EXHAUST" == true ]]; then owners=(receiver sender go); fi
+          if [[ "${{ github.event_name }}" == push ]]; then owners=(go); fi
           if [[ "$MAPPED_REPAIR" == true ]]; then owners=(go receiver); fi
           if [[ "$RUST_VERIFY" == true ]]; then owners=(sender sender-rust); fi
           if [[ "$PROMOTED" == go ]]; then owners=(go sender); fi
