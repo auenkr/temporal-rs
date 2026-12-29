@@ -20,7 +20,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string) error {
+func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string, relay *gapRelay) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("FORMER_PREFIX") != "buffered" || b.reverse == nil || len(a.peers) != 2 {
 		return fmt.Errorf("requires isolated former-owner relay")
 	}
@@ -37,6 +37,13 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string) error
 		return err
 	}
 	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: res.RunId}
+	var replay *bufferedReplay
+	if relay != nil && relay.buffered != nil {
+		replay = relay.buffered
+		replay.mu.Lock()
+		replay.run = run.RunId
+		replay.mu.Unlock()
+	}
 	id := uuid.MustParse(run.RunId)
 	key := fmt.Sprintf("decode('%x','hex')", id[:])
 	poll, cancel := context.WithTimeout(ctx, 45*time.Second)
@@ -148,7 +155,19 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string) error
 	}
 	restart := a
 	mode := os.Getenv("RESTORE_RUST_PEERS")
-	if mode == "receiver" || mode == "sender-rust" {
+	var snapshot string
+	if replay != nil {
+		if err := awaitRestore(ctx, "buffered ACK withheld", func(ctx context.Context) error {
+			return replay.checkpoint(ctx, a, false)
+		}); err != nil {
+			return err
+		}
+		snapshot, err = bufferedSnapshot(ctx, a, b, key)
+		if err != nil {
+			return err
+		}
+	}
+	if replay != nil || mode == "receiver" || mode == "sender-rust" {
 		restart = b
 	}
 	if len(restart.peers) != 2 {
@@ -160,14 +179,34 @@ func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string) error
 	}
 	restart.peers[0] = nil
 	binary := os.Getenv("GO_SERVER")
-	if mode == "sender" || restart == b {
+	if mode == "sender" || mode == "receiver" || mode == "sender-rust" {
 		binary = os.Getenv("RUST_SERVER")
+	}
+	if replay != nil {
+		if err := replay.checkpoint(ctx, a, false); err != nil {
+			return err
+		}
+		replay.mu.Lock()
+		replay.restarting = true
+		replay.mu.Unlock()
 	}
 	restart.peers[0], err = restart.launch(ctx, binary, "buffered-cold", "history")
 	if err != nil {
 		return err
 	}
 	fmt.Printf("buffered restart cell=%s binary=%s old=%d new=%d\n", restart.name, binary, oldPID, restart.peers[0].Process.Pid)
+	if replay != nil {
+		if err := awaitRestore(ctx, "buffered retry durably acknowledged", func(ctx context.Context) error {
+			return replay.checkpoint(ctx, a, true)
+		}); err != nil {
+			return err
+		}
+		after, err := bufferedSnapshot(ctx, a, b, key)
+		if err != nil || snapshot != after {
+			return fmt.Errorf("stored buffered history changed after retry: %v", err)
+		}
+		fmt.Println("buffered duplicate verified both history trees unchanged")
+	}
 	return awaitRestore(ctx, "buffered cold restart verified", check)
 }
 
