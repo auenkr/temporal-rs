@@ -1,9 +1,6 @@
 name: Guarded Worker scanner registration
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-sql-scanner-owner]
-    paths: [.github/workflows/scanner-registration.yml]
 permissions:
   contents: read
 jobs:
