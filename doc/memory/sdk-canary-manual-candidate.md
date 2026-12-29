@@ -32,6 +32,7 @@ branches or validation triggers. No production service files changed.
 | Temporal SDK open cursor transfer | none | Append twice during traversal and replace Frontend with Go History held fixed |
 | Temporal SDK open cursor with Rust History | none | Compare pinned Go with Frontend replacement and a fixed Rust History owner |
 | Public workflow batch cancellation | none | Cancel three explicit workflow runs with Go or Rust system Worker and preserve the untargeted control |
+| Public workflow batch cancellation | visibility_query | Select three of five application workflows and trace the system Worker listing pages |
 
 Long history and baseline application loss each use static all-Go and all-Rust
 server arms. The [history change](temporal-sdk-long-history.md) from
@@ -323,7 +324,7 @@ Exclude the temporary replay branch from integration.
 
 ## Public batch cancellation with explicit targets
 
-On 0d08f4276 take **095d7fe2a**, **74e48d96f** and this note.
+On 0d08f4276 take **095d7fe2a**, **74e48d96f** and **28c4aef1a**.
 These adapt 9f56d4615 and c560c38fe to the existing manual suite.
 The [source comparison](worker-batch-public-cancel.md) used
 [52478162903](https://github.com/auenkr/temporal-rs/actions/runs/52478162903),
@@ -354,3 +355,29 @@ history, cursor and recovery checks. Fourteen sampled ledgers loaded
 at their expected root count and rejected the opposite soak setting.
 This was a build and artifact replay. No new service runs or SQL reads
 were performed. Query selection is separate from this revision.
+
+## Optional visibility query follow-up
+
+On 28c4aef1a take **1bd9c4fd1**, **527b32266** and this note. These
+integrate f6b970303 and dd5727aa5 while keeping the launcher exclusions.
+The visibility_query input defaults to false. Its [source run](worker-batch-public-query.md)
+was 52479929192 at feaedc36e, artifact 18128585729. Retain the Go
+Frontend log, hostname, preflight pages, public records and SQL summaries.
+The query workflow uses an observation overlay on the pinned Go Frontend
+to record the Worker listing exchanges. Explicit mode builds without it.
+The query matches three namespace-prefixed targets and excludes both
+the control and the similarly named targetX-1.
+
+[Actions 52481743367, job 162357755694](https://github.com/auenkr/temporal-rs/actions/runs/52481743367/job/162357755694)
+passed at 0103c53da, which added only a temporary verifier to 527b32266.
+The job built the observer overlay and integrated programs, checked
+manual triggers and replayed both artifacts. Both public comparison
+files matched. Each Worker passed six controls per mode. Rust requested
+two rows and followed the cursor for the third. Removing the continuation
+was rejected. Go requested 1000 rows and got three at once, so this
+run does not establish Go Worker continuation. Both public replays and
+all four SQL ledger checks rejected the opposite mode before any database
+access. Each retained query SQL summary covered six executions, current
+pointers, histories and visibility rows, with three canceled and three
+completed. No services or databases ran in this replay. The later
+Frontend page-cap experiment is separate.
