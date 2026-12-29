@@ -66,7 +66,7 @@ pub(super) fn validate(
                     .activities
                     .extend(sharded_names.iter().map(String::as_str));
             }
-            None=>{}
+            None => {}
             Some(reads) => {
                 if matches!(reads, Reads::Counts | Reads::CountsAndLists) {
                     classic.activities.insert("CountWorkflow");
@@ -78,7 +78,7 @@ pub(super) fn validate(
                 }
             }
         }
-        if binding.metadata.is_some(){
+        if binding.metadata.is_some() {
             classic.activities.insert("GetMetadata");
             sharded.activities.insert("ShardedGetMetadata");
         }

@@ -162,15 +162,18 @@ impl Global {
     }
 
     /// Add local metadata to an isolated read group without registering migration workflows.
-    pub fn with_migration_metadata(mut self,metadata:migration::Metadata)->Result<Self,String>{
-        let provider:Arc<dyn migration::Activities>=Arc::new(metadata.scoped());
-        let mut binding=match self.migration.take(){
-            Some(binding) if binding.reads.is_some() && binding.metadata.is_none()=>binding,
-            Some(_)=>return Err("migration already configured".into()),
-            None=>migration::Bindings::new(&self.namespace,provider.clone(),provider.clone())?,
+    pub fn with_migration_metadata(
+        mut self,
+        metadata: migration::Metadata,
+    ) -> Result<Self, String> {
+        let provider: Arc<dyn migration::Activities> = Arc::new(metadata.scoped());
+        let mut binding = match self.migration.take() {
+            Some(binding) if binding.reads.is_some() && binding.metadata.is_none() => binding,
+            Some(_) => return Err("migration already configured".into()),
+            None => migration::Bindings::new(&self.namespace, provider.clone(), provider.clone())?,
         };
-        binding.metadata=Some(provider);
-        self.migration=Some(binding);
+        binding.metadata = Some(provider);
+        self.migration = Some(binding);
         Ok(self)
     }
 

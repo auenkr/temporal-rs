@@ -20,10 +20,7 @@ impl Bindings {
         Ok(bindings)
     }
 
-    pub(super) fn read_queues(
-        &self,
-        default: &mut Registry,
-    ) -> [(&'static str, Registry); 2] {
+    pub(super) fn read_queues(&self, default: &mut Registry) -> [(&'static str, Registry); 2] {
         [
             (
                 MIGRATION_ACTIVITY_TASK_QUEUE,
@@ -50,9 +47,9 @@ impl Bindings {
             if matches!(self.reads, Some(Reads::Lists | Reads::CountsAndLists)) {
                 register(list);
             }
-            if let Some(provider)=&self.metadata {
-                self.activity(default,metadata,provider);
-                self.activity(&mut registry,metadata,provider);
+            if let Some(provider) = &self.metadata {
+                self.activity(default, metadata, provider);
+                self.activity(&mut registry, metadata, provider);
             }
             registry.run_activities_as(CallerInfo::background("", caller_type::PREEMPTABLE));
             (queue, registry)
