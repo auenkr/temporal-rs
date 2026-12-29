@@ -1,7 +1,9 @@
 // Overlaid into the pinned Go Frontend. Fails one page fetch of a batch while its latest
 // checkpoint is still in the Worker (buffered) or on its way to History (inflight). Or keeps the
 // batch waiting for the page until its Worker stops (stop), or until the server gives up on the
-// attempt because the next heartbeat gets no answer (timeout).
+// attempt because the next heartbeat gets no answer (timeout, alive). With a stop timeout the Worker
+// stops (grace) or crashes (gracekill) during that fetch, or gets the page once the checkpoint
+// arrived (drain). Or only the second heartbeat reaches History too late (late).
 package frontend
 
 import (
@@ -16,6 +18,7 @@ import (
 
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type flushGate struct {
@@ -36,25 +39,49 @@ func flushDir(namespace string) string {
 	return dir
 }
 
+// batchHeartbeatTimeout is what a batch input can have, but not what a request can ask for.
+func batchHeartbeatTimeout() *durationpb.Duration {
+	timeout, err := time.ParseDuration(os.Getenv("BATCH_HEARTBEAT_TIMEOUT"))
+	if err != nil {
+		return nil
+	}
+	return durationpb.New(timeout)
+}
+
 // batchFlushList holds a continuation of the batch until a heartbeat is held, then refuses it.
 func batchFlushList(ctx context.Context, request *workflowservice.ListWorkflowExecutionsRequest) error {
 	dir := flushDir(request.GetNamespace())
 	if dir == "" || len(request.GetNextPageToken()) == 0 || !strings.Contains(request.GetQuery(), ") AND (ExecutionStatus='Running'") {
 		return nil
 	}
+	mode := os.Getenv("BATCH_FLUSH_MODE")
+	if mode == "late" || mode == "outage" {
+		return nil
+	}
+	// By then at least one tick is buffered behind the first heartbeat.
+	buffered := 3 * time.Second
+	if timeout := batchHeartbeatTimeout(); timeout != nil {
+		buffered = timeout.AsDuration() * 3 / 10
+	}
 	g := &batchFlush
 	g.Lock()
-	// After three seconds at least one tick is buffered behind the first heartbeat.
-	ready := !g.fetching && !g.firstBeat.IsZero() && time.Since(g.firstBeat) > 3*time.Second
+	ready := !g.fetching && !g.firstBeat.IsZero() && time.Since(g.firstBeat) > buffered
 	g.fetching = g.fetching || ready
 	g.Unlock()
 	if !ready {
 		return nil
 	}
-	mode := os.Getenv("BATCH_FLUSH_MODE")
-	if mode == "stop" || mode == "timeout" {
+	if mode != "buffered" && mode != "inflight" {
 		if err := os.WriteFile(filepath.Join(dir, "list-held"), nil, 0600); err != nil {
 			return err
+		}
+		if mode == "drain" {
+			select {
+			case <-ctx.Done():
+				return errors.Join(ctx.Err(), os.WriteFile(filepath.Join(dir, "list-expired"), nil, 0600))
+			case <-g.arrived:
+				return nil
+			}
 		}
 		<-ctx.Done()
 		return ctx.Err()
@@ -85,12 +112,17 @@ func batchFlushBeat(ctx context.Context, request *workflowservice.RecordActivity
 	if json.Unmarshal(data, &progress) != nil || progress.TotalEstimate == 0 {
 		return nil
 	}
+	mode := os.Getenv("BATCH_FLUSH_MODE")
 	g := &batchFlush
 	g.Lock()
+	hold := g.fetching || mode == "late" && !g.firstBeat.IsZero()
 	if g.firstBeat.IsZero() {
 		g.firstBeat = time.Now()
+		if err := os.WriteFile(filepath.Join(dir, "first"), data, 0600); err != nil {
+			g.Unlock()
+			return err
+		}
 	}
-	hold := g.fetching
 	if hold {
 		select {
 		case <-g.arrived:
@@ -108,12 +140,19 @@ func batchFlushBeat(ctx context.Context, request *workflowservice.RecordActivity
 		return nil
 	}
 	name := "forwarded"
-	switch os.Getenv("BATCH_FLUSH_MODE") {
+	switch mode {
+	case "late":
+		// The first one came at 2.5 seconds and this one at 10.5. The attempt times out in between.
+		select {
+		case <-ctx.Done():
+			name = "abandoned"
+		case <-time.After(3500 * time.Millisecond):
+		}
 	case "stop":
 		if ctx.Err() != nil {
 			name = "abandoned"
 		}
-	case "timeout":
+	case "timeout", "alive":
 		<-ctx.Done()
 		name = "abandoned"
 	case "inflight":
