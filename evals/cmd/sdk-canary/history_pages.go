@@ -53,6 +53,9 @@ func historyPages(ctx context.Context, c client.Client, dir, id, run string) err
 	}
 	transfer := 0
 	sizes := []int32{3, 17}
+	if os.Getenv("CANARY_COLD_READ") == "true" {
+		sizes = []int32{1, 3, 17}
+	}
 	growing := os.Getenv("CANARY_OPEN_CURSOR") == "true"
 	if growing {
 		sizes = []int32{17}

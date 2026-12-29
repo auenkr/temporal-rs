@@ -31,6 +31,46 @@ def verify(pages, size, ns, run, successor, expected):
     require(events == expected, "iterator mismatch")
 
 
+def verify_cold(directory, data, used, ns):
+    wid, run, _, successor, _, result = data["canary-01.result"]
+    expected = data[run + ".json"]["events"]
+    boundaries = {}
+    for arm, impl in (("gggg", "go"), ("rrrr", "rust")):
+        path = directory / ("cold-" + arm)
+        peers = sdk["load"](path / "before.json")
+        require(peers == sdk["load"](path / "after.json") and set(peers) == set(sdk["ROLES"]),
+                "unstable cold cluster")
+        for peer in peers.values():
+            pid = peer["pid"]
+            require(type(pid) is int and pid > 0 and pid not in used and
+                    peer == dict(pid=pid, impl=impl, namespace=ns, path=os.environ[impl.upper() + "_SERVER"]),
+                    "wrong cold process")
+            used.add(pid)
+        require(sdk["load"](path / "replay.json") == [wid, run, len(expected), successor, result],
+                "missing cold SDK replay")
+        require(sdk["load"](path / (run + ".json"))["events"] == expected, "cold iterator mismatch")
+        for size in (1, 3, 17):
+            pages = sdk["load"](path / "history-pages" / f"{size}.json")
+            verify(pages, size, ns, run, successor, expected)
+            lengths = [len(r.get("history", {}).get("events", [])) for _, r in pages]
+            if impl == "go":
+                boundaries[size] = lengths
+            else:
+                require(lengths == boundaries[size], "cold page boundaries differ from Go")
+            empty = [i + 1 for i, (_, r) in enumerate(pages) if not r.get("history", {}).get("events")]
+            print("cold", impl, "size", size, "pages", len(pages), "empty pages", empty)
+            for node in (329, 333):
+                bad = copy.deepcopy(pages)
+                event = next(e for _, r in bad for e in r.get("history", {}).get("events", [])
+                             if e["eventId"] == str(node))
+                event["eventTime"] = "1970-01-01T00:00:00Z"
+                try:
+                    verify(bad, size, ns, run, successor, expected)
+                except ValueError:
+                    continue
+                raise ValueError("accepted changed transaction event")
+
+
 def verify_transfer(previous, before, after, proof, identity, target, used, role):
     require(before == previous, "changed processes before handoff")
     require(proof == identity and proof[-1], "wrong cursor at handoff")
@@ -120,6 +160,8 @@ swap_history = os.getenv("CANARY_SWAP_HISTORY") == "true"
 crash_cursor = os.getenv("CANARY_CURSOR_CRASH") == "true"
 append_fault = os.getenv("CANARY_APPEND_FAULT") == "true"
 split = os.getenv("CANARY_SPLIT_APPEND") == "true"
+cold_read = os.getenv("CANARY_VERIFY_COLD") == "true"
+require(not cold_read or split, "cold reads require split")
 require(not split or append_fault, "split requires append faults")
 reverse = os.getenv("CANARY_REVERSE_APPEND") == "true"
 require(not (split and reverse), "split requires forward append faults")
@@ -282,6 +324,8 @@ for arm in arms:
     outcomes = sdk["outcomes"](data, runs)
     if cursor:
         require(previous == data["after.json"] and len(used) == (6 if growing else 8), "missing final owner")
+        if cold_read:
+            verify_cold(directory, data, used, ns)
         if growing:
             require(outcomes == baseline, "open transfer outcomes differ")
     elif arm == "gggg":
@@ -290,4 +334,4 @@ for arm in arms:
         require(outcomes == baseline, "application event order or results differ")
 require(len(ids) == 9 * len(arms), "wrong run count")
 controls = 70 if append_fault else 62 if crash_cursor else 54 if growing else 48 if cursor else 64
-print(len(ids), "closed runs and", controls, "public rejection controls passed")
+print(len(ids), "closed runs and", controls + (12 if cold_read else 0), "public rejection controls passed")
