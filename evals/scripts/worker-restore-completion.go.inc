@@ -16,6 +16,7 @@ import (
 	admin "go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/common/namespace"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 )
 
 func TestCompletionTrace(t *testing.T) {
@@ -56,7 +57,7 @@ func TestCompletionTrace(t *testing.T) {
 				}
 				return testNamespace(t, version, r), nil
 			}).AnyTimes()
-			te.clients[testActive].EXPECT().CloseNamespaceRestore(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *admin.CloseNamespaceRestoreRequest) (*admin.CloseNamespaceRestoreResponse, error) {
+			te.clients[testActive].EXPECT().CloseNamespaceRestore(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *admin.CloseNamespaceRestoreRequest, _ ...grpc.CallOption) (*admin.CloseNamespaceRestoreResponse, error) {
 				require.Equal(t, testNamespaceID, req.NamespaceId)
 				require.Equal(t, testRestoreID, req.RestoreId)
 				state, target = int(req.State), testActive

@@ -3,7 +3,9 @@ use crate::restore_namespace::{COMPLETE, WORKFLOW, register};
 use std::sync::Mutex;
 use temporal_proto::temporal::server::api::{
     adminservice::v1::{CloseNamespaceRestoreResponse, admin_service_server::AdminService},
-    persistence::v1::{NamespaceDetail, NamespaceInfo, NamespaceReplicationConfig, NamespaceRestoreInfo},
+    persistence::v1::{
+        NamespaceDetail, NamespaceInfo, NamespaceReplicationConfig, NamespaceRestoreInfo,
+    },
 };
 use temporal_workflow::{ActivityInfo, Duration, value};
 use tonic::{Request, Response, Status};
@@ -50,7 +52,11 @@ impl Lookup for Fixture {
                 active_cluster_name: "active".into(),
                 ..Default::default()
             }),
-            config_version: if matches!(self.0, "behind" | "completed") { 9 } else { 10 },
+            config_version: if matches!(self.0, "behind" | "completed") {
+                9
+            } else {
+                10
+            },
             ..Default::default()
         };
         Ok(Arc::new(Namespace::new(detail, true, 1)))
@@ -86,18 +92,44 @@ impl AdminService for Fixture {
 async fn completion_trace() {
     let mut out = String::new();
     for mode in [
-        "ok", "completed", "failed", "superseded", "missing", "behind", "lookup", "first-error",
-        "close-race", "unavailable", "failover", "failover-race", "failover-down", "changed", "absent",
+        "ok",
+        "completed",
+        "failed",
+        "superseded",
+        "missing",
+        "behind",
+        "lookup",
+        "first-error",
+        "close-race",
+        "unavailable",
+        "failover",
+        "failover-race",
+        "failover-down",
+        "changed",
+        "absent",
     ] {
         let fixture = Arc::new(Fixture(mode, Mutex::default()));
         let client = fixture.clone();
         let provider = Provider {
             registry: fixture.clone(),
             admin: Arc::new(move |target| {
-                assert!(client.1.lock().unwrap().target.replace(target.into()).is_none());
+                assert!(
+                    client
+                        .1
+                        .lock()
+                        .unwrap()
+                        .target
+                        .replace(target.into())
+                        .is_none()
+                );
                 Ok(client.clone())
             }),
-            current: if mode.starts_with("failover") { "standby" } else { "active" }.into(),
+            current: if mode.starts_with("failover") {
+                "standby"
+            } else {
+                "active"
+            }
+            .into(),
             refresh: fixture.clone(),
         };
         let mut registry = temporal_workflow::Registry::new();
@@ -121,17 +153,28 @@ async fn completion_trace() {
                 heartbeat_details: None,
             },
         };
-        let job = Job { namespace_id: "ns-id".into(), restore_id: "restore-1".into(), restore_version: 10 };
+        let job = Job {
+            namespace_id: "ns-id".into(),
+            restore_id: "restore-1".into(),
+            restore_version: 10,
+        };
         let input = Some(value::single(value::json(&job)));
         let outcome = match registry.dispatch_for_test(ctx, input).await.unwrap() {
             Ok(None) => "ok".to_owned(),
             Ok(Some(_)) => panic!("unexpected completion payload"),
             Err(e) if e.is_retryable(&[]) => "retry".to_owned(),
-            Err(e) => format!("{}/{}", e.application_info().unwrap().r#type, e.failure().message),
+            Err(e) => format!(
+                "{}/{}",
+                e.application_info().unwrap().r#type,
+                e.failure().message
+            ),
         };
         let trace = fixture.1.lock().unwrap();
         let target = trace.target.as_deref().unwrap_or("-");
-        out.push_str(&format!("{mode} {} {target} {} {outcome}\n", trace.reads, trace.state));
+        out.push_str(&format!(
+            "{mode} {} {target} {} {outcome}\n",
+            trace.reads, trace.state
+        ));
     }
     assert!(out.contains("completed 1 - 0 ok\n"));
     assert!(out.contains("ok 2 active 2 ok\n"));
