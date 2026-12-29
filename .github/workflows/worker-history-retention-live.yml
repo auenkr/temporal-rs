@@ -1,5 +1,8 @@
 name: History retention against disposable Admin
 on:
+  push:
+    branches: [wip/dec30-retention-server-rust]
+    paths: [.github/workflows/worker-history-retention-live.yml]
   workflow_dispatch:
     inputs:
       server:
@@ -49,11 +52,11 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      RETENTION_HISTORY: ${{ inputs.history }}
-      RETENTION_FRONTEND: ${{ inputs.frontend }}
-      RETENTION_SERVER: ${{ inputs.server && '1' || '0' }}
-      RETENTION_POLLER: ${{ (inputs.poller || inputs.persisted || inputs.server) && '1' || '0' }}
-      RETENTION_PERSISTED: ${{ (inputs.persisted || inputs.server) && '1' || '0' }}
+      RETENTION_HISTORY: ${{ inputs.history || 'rust' }}
+      RETENTION_FRONTEND: ${{ inputs.frontend || 'rust' }}
+      RETENTION_SERVER: ${{ (inputs.server || github.event_name == 'push') && '1' || '0' }}
+      RETENTION_POLLER: ${{ (inputs.poller || inputs.persisted || inputs.server || github.event_name == 'push') && '1' || '0' }}
+      RETENTION_PERSISTED: ${{ (inputs.persisted || inputs.server || github.event_name == 'push') && '1' || '0' }}
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scanner.yaml
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
