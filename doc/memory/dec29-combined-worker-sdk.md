@@ -9,6 +9,10 @@ This candidate starts at `wip/dec29-combined-matching` (`6e5c15197`). Neither th
 
 No per-host builder, stock queue activation or live cross-cluster handover is included.
 
+## Corrected full CI
+
+[Checks](https://github.com/auenkr/temporal-rs/actions/runs/52545147761/job/162572817858) passed on `e3132821b5e0a95ef1bd37b57fbb004242f81faa`, including Clippy. [PostgreSQL evaluations](https://github.com/auenkr/temporal-rs/actions/runs/52545147761/job/162580510003) passed the Go baseline, service swaps, unported service and production guards, and all eight isolated Worker comparisons. [Artifact 18160513461](https://github.com/auenkr/temporal-rs/actions/runs/52545147761/artifacts/18160513461) retains the output. Matching acceptance, Matching coverage and timing audit were skipped. The later per-host revision has separate evidence.
+
 ## First combined check
 
 [Job 162564117587](https://github.com/auenkr/temporal-rs/actions/runs/52542635601/job/162564117587) on `cf1f2520d` failed Clippy at system_namespace/tests.rs line 88. The invalid protobuf test borrowed an array that already implements the required trait. Formatting, build, Rust tests, Go harness, cleanup parity and protobuf comparison passed. Evaluations were skipped. The separate correction removes only the needless borrow and retains the malformed byte and expected failure.
