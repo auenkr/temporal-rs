@@ -1,0 +1,64 @@
+name: History retained retry deadline comparison
+on:
+  push:
+    branches: [t3/history-activity-retry-deadlines]
+    paths: [.github/workflows/history-retry-deadline-evidence.yml]
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify retained archives and extract only clocks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fetch_clocks() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$2/zip" > "$1.zip"
+            echo "$3  $1.zip" | sha256sum -c -
+            unzip -p "$1.zip" clocks.json > "$1.json"
+          }
+          # 52549414875 and 52557626778
+          fetch_clocks none 18157473423 d91b1218ec3ad5419767236ebe9a1d08b9319decd564ca1ba1cdd8870798dc20
+          fetch_clocks same 18156144401 9bcd4142d181be03cb7df55e3ba5d3752ae61fed4e06459a7ca62306e7eac492
+          fetch_clocks swap 18157363095 134c1159fed9790a6094d146f04e45aba5def27cd4a4a415456e9ec89cce1493
+          fetch_clocks stamped 18160767043 e31a3baa841267db606782efe119a6b080d25a695126e11a0312e056d459252f
+      - name: Require exact historical failures and detect a one-sided early start
+        shell: bash
+        run: |
+          compare_clocks() {
+            status=0
+            python3 evals/scripts/compare-retry-deadlines.py none.json same.json swap.json "$1" > rows 2> errors || status=$?
+            cat rows errors
+            test "$status" = 1
+            test "$(wc -l < rows)" = 24
+            diff -u expected errors
+          }
+          for mode in same swap; do
+            for lane in failure timeout exhaust; do
+              for arm in gggg grgg; do
+                echo "$mode stamp=0 $lane $arm expected a fresh retry at or after due"
+              done
+            done
+          done > expected
+          compare_clocks stamped.json
+          test "$(grep -c 'transfer reused_clock=True delta_ns=-' rows)" = 12
+          test "$(grep -c 'retry reused_clock=False delta_ns=[0-9]' rows)" = 12
+          # Python preserves the integer nanosecond timestamps.
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          rows = json.loads(Path("stamped.json").read_text())
+          row, = [r for r in rows if r["arm"] == "grgg" and r["lane"] == "failure"]
+          row.update(start=row["due"] - 1, delta_ns=-1)
+          Path("early.json").write_text(json.dumps(rows))
+          PY
+          echo 'swap stamp=1 failure grgg expected a fresh retry at or after due' >> expected
+          echo 'swap stamp=1 failure Go/Rust outcome mismatch' >> expected
+          compare_clocks early.json
