@@ -17,7 +17,7 @@ use temporal_proto::temporal::api::{
     },
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{Mutex, mpsc, oneshot, watch},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -140,21 +140,33 @@ impl Shared {
         let run = tokio::spawn(CHECKPOINT.scope(checkpoint, activity(context, task.input.take())));
 
         let requested = AtomicBool::new(false);
+        // Held while a heartbeat is on its way that was not held back.
+        let sending = Mutex::new(());
         let result = {
             let sends = async {
+                let mut held_back = false;
                 // Ends with the activity, which holds the sender.
                 while beats.changed().await.is_ok() {
+                    let guard = if held_back {
+                        None
+                    } else {
+                        Some(sending.lock().await)
+                    };
                     let details = beats.borrow_and_update().clone();
                     let answer = self
                         .beat(&task, &resource, details, interval, &cancel)
                         .await;
                     requested.fetch_or(answer.cancel_requested, Ordering::Relaxed);
+                    drop(guard);
+                    held_back = false;
                     if answer.is_final {
                         tokio::time::sleep(interval).await;
+                        held_back = beats.has_changed().unwrap_or(false);
                     }
                 }
                 std::future::pending::<()>().await;
             };
+            tokio::pin!(sends);
             let checkpoints = async {
                 while let Some(done) = checks.recv().await {
                     let answer = self.beat(&task, &resource, None, interval, &cancel).await;
@@ -163,7 +175,7 @@ impl Shared {
                 }
                 std::future::pending::<()>().await;
             };
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
                 result = run => result.unwrap_or_else(|error| Err(local::panicked(error))),
                 () = tokio::time::sleep_until(deadline) => {
@@ -172,9 +184,18 @@ impl Shared {
                     tracing::info!(activity_type = name, "Activity ran into its timeout");
                     return;
                 }
-                () = sends => return,
+                () = &mut sends => return,
                 () = checkpoints => return,
+            };
+            // In Go, `RecordHeartbeat` returns after the server's answer unless it holds the
+            // details back. Those are sent with the context of the activity, which ends here.
+            tokio::select! {
+                biased;
+                _ = sending.lock() => {}
+                () = cancel.cancelled() => {}
+                () = &mut sends => {}
             }
+            result
         };
         // The next attempt can go on from what was held back. A server that ended the activity does
         // not need it. The receiver itself reports no change after the activity dropped the sender.
