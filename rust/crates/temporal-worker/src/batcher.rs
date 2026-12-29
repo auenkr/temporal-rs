@@ -11,7 +11,8 @@ mod targets;
 
 use std::sync::Arc;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::Engine;
+use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use temporal_common::{
@@ -71,8 +72,15 @@ pub(crate) struct Progress {
     pub error_count: i64,
 }
 
+// Go's encoding/json uses base64.StdEncoding for []byte. Padding is required,
+// but the unused low bits of the last sextet are ignored on decode.
+const PAGE_TOKEN_ENCODING: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
+
 fn write_bytes<S: Serializer>(bytes: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
-    let encoded = (!bytes.is_empty()).then(|| STANDARD.encode(bytes));
+    let encoded = (!bytes.is_empty()).then(|| PAGE_TOKEN_ENCODING.encode(bytes));
     encoded.serialize(serializer)
 }
 
@@ -89,7 +97,7 @@ fn read_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Er
         Some(Token::Array(bytes)) => Ok(bytes.into()),
         Some(Token::Encoded(mut encoded)) => {
             encoded.retain(|ch| ch != '\r' && ch != '\n');
-            STANDARD
+            PAGE_TOKEN_ENCODING
                 .decode(encoded)
                 .map(Bytes::from)
                 .map_err(de::Error::custom)
