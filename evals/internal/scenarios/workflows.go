@@ -30,6 +30,7 @@ func register(w worker.Worker) {
 	w.RegisterWorkflow(timeChainWorkflow)
 	w.RegisterWorkflow(parentWorkflow)
 	w.RegisterWorkflow(policyParent)
+	w.RegisterWorkflow(unpolledChildParent)
 	w.RegisterWorkflow(cronParent)
 	w.RegisterWorkflow(policyChild)
 	w.RegisterWorkflow(continueWorkflow)

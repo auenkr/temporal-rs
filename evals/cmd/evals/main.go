@@ -889,6 +889,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = scenarios.SchedulerCreate(os.Getenv("EVALS_SCENARIO") == "scheduler_restart")
 		iterations = 1
 	}
+	if os.Getenv("EVALS_SCENARIO") == "history_peer_sidecars" && os.Getenv("CHILD_BEFORE_PICKUP") == "true" {
+		selected = []scenarios.Scenario{{Name: "child_workflow", Run: scenarios.ChildBeforePickup}}
+	}
 	for _, scenario := range selected {
 		if os.Getenv("EVALS_SCENARIO") == "history_peer_sidecars" && scenario.Name != "queue_executors" && scenario.Name != "child_workflow" {
 			continue

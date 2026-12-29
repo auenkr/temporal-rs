@@ -1,6 +1,7 @@
 """Correlate ordinary child_workflow completions without altering the strict inventory."""
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -23,6 +24,16 @@ def check(folder, side):
     assert Counter(map(key, calls)) == Counter(key(t['call']) for t in tasks)
     by_run = {child['run']: child for child in children}
     assert len(by_run) == len(children)
+    if '--before-pickup' in sys.argv:
+        target = json.loads((folder / 'child_workflow' / 'history-baseline' / side / 'target.json').read_text())
+        assert target['commit'] == os.environ['GITHUB_SHA']
+        assert target['listener']['address'] == '127.0.0.1:7234'
+        for service in ('history', 'frontend', 'matching', 'worker'):
+            assert target['services'][service]['impl'] == (side if service == 'history' else 'go')
+        assert len(children) == int(os.environ['ITERATIONS'])
+        for child in children:
+            assert child['close'] == 3 and child['run'] and child['workflow'].startswith('unpolled-')
+            assert not any(t['workflow'] == child['workflow'] for t in tasks)
     for task in tasks:
         assert set(task) == {'workflow', 'run', 'scheduled', 'started', 'attempt', 'call', 'service_code'}
         call = task['call']

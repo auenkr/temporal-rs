@@ -4,6 +4,9 @@ name: Evals
 on:
   workflow_call:
     inputs:
+      child_before_pickup:
+        type: boolean
+        default: false
       scheduler_target_start_fault:
         type: boolean
         default: false
@@ -243,6 +246,7 @@ jobs:
       SCHEDULER_TARGET_START_FAULT: ${{ inputs.scheduler_target_start_fault }}
       HISTORY_UNHEALTHY: ${{ inputs.history_unhealthy && inputs.scenario == 'history_handoff' && 'true' || 'false' }}
       CHILD_MYSQL: ${{ matrix.store == 'mysql8' && '1' || '0' }}
+      CHILD_BEFORE_PICKUP: ${{ inputs.child_before_pickup && inputs.scenario == 'history_peer_sidecars' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: ${{ matrix.store == 'mysql8' && '33306' || '5432' }}
       SQL_USER: ${{ matrix.store == 'mysql8' && 'root' || 'temporal' }}
