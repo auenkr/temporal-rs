@@ -49,6 +49,9 @@ func TestRestoreLive(t *testing.T) {
 	env, err := serverEnvironment()
 	must(err)
 	env = append(env, "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
+	if os.Getenv("RESTORE_CASE") == "discovery" {
+		env = append(env, "RESTORE_DISCOVERY=1", "RESTORE_OVERLAP=1")
+	}
 	if compete {
 		env = append(env, "RESTORE_COMPETE=1")
 	}

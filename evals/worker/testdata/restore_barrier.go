@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	admin "go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/client"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/primitives"
 	"google.golang.org/grpc"
@@ -21,6 +23,17 @@ type evalVisibility struct {
 	dir     string
 	targets map[string]string
 	resume  bool
+	lateID func() string
+}
+
+func (v *evalVisibility) target(id string) string {
+	if name := v.targets[id]; name != "" {
+		return name
+	}
+	if v.lateID != nil && v.lateID() == id {
+		return "evals-restore-second"
+	}
+	return ""
 }
 
 type evalBean struct {
@@ -40,7 +53,17 @@ func (c *component) BindRestoreEval(dir, id string) {
 		panic(err)
 	}
 	a := c.activities
-	v := &evalVisibility{a.visibilityManager, dir, map[string]string{id: "evals-restore-target"}, err == nil}
+	v := &evalVisibility{VisibilityManager: a.visibilityManager, dir: dir, targets: map[string]string{id: "evals-restore-target"}, resume: err == nil}
+	if os.Getenv("RESTORE_DISCOVERY") == "1" {
+		// Guard the oracle's outgoing calls independently of its own job-ID lookup.
+		v.lateID = sync.OnceValue(func() string {
+			ns, err := a.namespaceRegistry.GetNamespace(namespace.Name("evals-restore-second"))
+			if err != nil || ns.IsGlobalNamespace() || ns.ID().String() == primitives.SystemNamespaceID || ns.ID().String() == id {
+				panic("unexpected late namespace")
+			}
+			return ns.ID().String()
+		})
+	}
 	if data, readErr := os.ReadFile(filepath.Join(dir, "second.id")); readErr == nil {
 		second := string(data)
 		if uuid.Validate(second) != nil || second == id || second == primitives.SystemNamespaceID {
@@ -55,17 +78,17 @@ func (c *component) BindRestoreEval(dir, id string) {
 }
 
 func (v *evalVisibility) CountWorkflowExecutions(ctx context.Context, req *manager.CountWorkflowExecutionsRequest) (*manager.CountWorkflowExecutionsResponse, error) {
-	if name, ok := v.targets[string(req.NamespaceID)]; v.resume || !ok || string(req.Namespace) != name {
+	if name := v.target(string(req.NamespaceID)); v.resume || name == "" || string(req.Namespace) != name {
 		panic("unexpected restore count")
 	}
 	return v.VisibilityManager.CountWorkflowExecutions(ctx, req)
 }
 
 func (v *evalVisibility) ListWorkflowExecutions(ctx context.Context, req *manager.ListWorkflowExecutionsRequestV2) (*manager.ListWorkflowExecutionsResponse, error) {
-	if name, ok := v.targets[string(req.NamespaceID)]; !ok || string(req.Namespace) != name || req.PageSize != 1000 {
+	if name := v.target(string(req.NamespaceID)); name == "" || string(req.Namespace) != name || req.PageSize != 1000 {
 		panic("wrong restore list scope")
 	}
-	if len(v.targets) > 1 {
+	if len(v.targets) > 1 || v.lateID != nil {
 		if os.Getenv("RESTORE_OVERLAP") == "1" {
 			page := *req
 			page.PageSize = 1
@@ -130,14 +153,14 @@ func (b *evalBean) GetRemoteAdminClient(cluster string) (admin.AdminServiceClien
 }
 
 func (a *evalAdmin) CloseNamespaceRestore(ctx context.Context, req *admin.CloseNamespaceRestoreRequest, opts ...grpc.CallOption) (*admin.CloseNamespaceRestoreResponse, error) {
-	if a.scope.targets[req.NamespaceId] == "" {
+	if a.scope.target(req.NamespaceId) == "" {
 		panic("unexpected restore close")
 	}
 	return a.AdminServiceClient.CloseNamespaceRestore(ctx, req, opts...)
 }
 
 func (a *evalAdmin) RefreshWorkflowTasks(ctx context.Context, req *admin.RefreshWorkflowTasksRequest, opts ...grpc.CallOption) (*admin.RefreshWorkflowTasksResponse, error) {
-	if a.scope.targets[req.NamespaceId] == "" || uuid.Validate(req.Execution.RunId) != nil {
+	if a.scope.target(req.NamespaceId) == "" || uuid.Validate(req.Execution.RunId) != nil {
 		panic("unexpected refresh")
 	}
 	resp, err := a.AdminServiceClient.RefreshWorkflowTasks(ctx, req, opts...)
