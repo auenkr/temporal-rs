@@ -38,16 +38,9 @@ func run() error {
 		}
 	}
 	live := os.Getenv("CANARY_LIVE_ROLE")
-	reset := os.Getenv("CANARY_RESET_SIGNALS") == "true"
-	if reset {
-		if live != "" || (arm != "gggg" && arm != "rrrr" && arm != "rggg" && arm != "grgg" && arm != "rrgg") {
-			return fmt.Errorf("reset requires static homogeneous or Frontend/History comparison")
-		}
-		for _, key := range os.Environ() {
-			if strings.HasPrefix(key, "CANARY_") && strings.HasSuffix(key, "=true") && key != "CANARY_RESET_SIGNALS=true" {
-				return fmt.Errorf("reset requires a separate SDK mode")
-			}
-		}
+	mode, err := dedicatedMode(arm, live, os.Environ())
+	if err != nil {
+		return err
 	}
 	cold := os.Getenv("CANARY_COLD_READ") == "true"
 	if cold && (live != "" || os.Getenv("CANARY_VERIFY_COLD") != "true" || os.Getenv("CANARY_SPLIT_APPEND") != "true" || (arm != "gggg" && arm != "rrrr")) {
@@ -247,8 +240,8 @@ func run() error {
 	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
-	if reset {
-		cmd.Env = append(cmd.Env, "CANARY_RESET_SIGNALS=true")
+	if mode != "" {
+		cmd.Env = append(cmd.Env, mode)
 	}
 	if batchCancel {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")
@@ -319,4 +312,32 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// dedicatedMode validates isolated probes before any server starts. Other
+// scenarios keep their own option combinations and subprocess environment.
+func dedicatedMode(arm, live string, env []string) (string, error) {
+	const reset = "CANARY_RESET_SIGNALS=true"
+	const search = "CANARY_SEARCH_ATTRIBUTES=true"
+	const local = "CANARY_LOCAL_ACTIVITY=true"
+	var mode string
+	for _, entry := range env {
+		switch entry {
+		case reset, search, local:
+			mode = entry
+		}
+	}
+	if mode == "" {
+		return "", nil
+	}
+	mixed := mode == reset && (arm == "grgg" || arm == "rggg" || arm == "rrgg")
+	if live != "" || (arm != "gggg" && arm != "rrrr" && !mixed) {
+		return "", fmt.Errorf("unsupported static arm %s for %s", arm, mode)
+	}
+	for _, entry := range env {
+		if entry != mode && strings.HasPrefix(entry, "CANARY_") && (mode == search || strings.HasSuffix(entry, "=true")) {
+			return "", fmt.Errorf("%s requires isolated flags", mode)
+		}
+	}
+	return mode, nil
 }

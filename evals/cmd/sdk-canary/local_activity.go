@@ -1,0 +1,210 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	enum "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+)
+
+type localChoice struct {
+	Value   int
+	Even    bool
+	Attempt int32
+}
+
+func recordCall(ctx context.Context, name string) error {
+	info := activity.GetInfo(ctx)
+	path := filepath.Join(os.Args[2], info.WorkflowExecution.ID+".calls")
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = fmt.Fprintf(f, "%s %s %d %d\n", info.WorkflowExecution.RunID, name, info.Attempt, os.Getpid())
+	return err
+}
+
+func DecideLocal(ctx context.Context, value int) (localChoice, error) {
+	if err := recordCall(ctx, "local"); err != nil {
+		return localChoice{}, err
+	}
+	attempt := activity.GetInfo(ctx).Attempt
+	if value == 42 && attempt == 1 {
+		return localChoice{}, errors.New("retry local decision once")
+	}
+	return localChoice{value, value%2 == 0, attempt}, nil
+}
+
+func EchoEven(ctx context.Context, choice localChoice) (localChoice, error) {
+	return choice, recordCall(ctx, "EchoEven")
+}
+
+func EchoOdd(ctx context.Context, choice localChoice) (localChoice, error) {
+	return choice, recordCall(ctx, "EchoOdd")
+}
+
+func LocalDecision(ctx workflow.Context, value int) (localChoice, error) {
+	var choice localChoice
+	local := workflow.WithLocalActivityOptions(ctx, workflow.LocalActivityOptions{
+		ScheduleToCloseTimeout: 15 * time.Second,
+		RetryPolicy:            &temporal.RetryPolicy{InitialInterval: 100 * time.Millisecond, MaximumAttempts: 2},
+	})
+	if err := workflow.ExecuteLocalActivity(local, DecideLocal, value).Get(ctx, &choice); err != nil {
+		return localChoice{}, err
+	}
+	var resume bool
+	workflow.GetSignalChannel(ctx, "resume").Receive(ctx, &resume)
+	action := EchoOdd
+	if choice.Even {
+		action = EchoEven
+	}
+	remote := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: 15 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1}})
+	var result localChoice
+	err := workflow.ExecuteActivity(remote, action, choice).Get(ctx, &result)
+	return result, err
+}
+
+func localWorker(c client.Client) error {
+	w := worker.New(c, "sdk-local", worker.Options{Identity: appIdentity(os.Getpid())})
+	w.RegisterWorkflow(LocalDecision)
+	w.RegisterActivity(DecideLocal)
+	w.RegisterActivity(EchoEven)
+	w.RegisterActivity(EchoOdd)
+	if err := w.Start(); err != nil {
+		return err
+	}
+	defer w.Stop()
+	_, err := io.Copy(io.Discard, os.Stdin)
+	return err
+}
+
+func localCanary(ctx context.Context, c client.Client, dir string) error {
+	if err := os.Mkdir(filepath.Join(dir, "application"), 0700); err != nil {
+		return err
+	}
+	for _, want := range []localChoice{{41, false, 1}, {42, true, 2}} {
+		if err := localRound(ctx, c, dir, want); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func localRound(ctx context.Context, c client.Client, dir string, want localChoice) error {
+	id := fmt.Sprintf("local-%d", want.Value)
+	first, err := startApp(ctx, id, 1)
+	if err != nil {
+		return err
+	}
+	defer first.stop()
+	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "sdk-local", WorkflowExecutionTimeout: 90 * time.Second}, LocalDecision, want.Value)
+	if err != nil {
+		return err
+	}
+	rid := run.GetRunID()
+	if err := poll(ctx, func() error {
+		it := c.GetWorkflowHistory(ctx, id, rid, false, enum.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for it.HasNext() {
+			e, err := it.Next()
+			if err != nil {
+				return err
+			}
+			if e.GetMarkerRecordedEventAttributes().GetMarkerName() == "LocalActivity" {
+				return nil
+			}
+		}
+		return errors.New("waiting for local marker")
+	}); err != nil {
+		return err
+	}
+	first.stop()
+	if !first.cmd.ProcessState.Success() {
+		return fmt.Errorf("first worker failed: %v", first.cmd.ProcessState)
+	}
+	second, err := startApp(ctx, id, 2)
+	if err != nil {
+		return err
+	}
+	defer second.stop()
+	if first.cmd.Process.Pid == second.cmd.Process.Pid {
+		return errors.New("worker PID reused")
+	}
+	if err := c.SignalWorkflow(ctx, id, rid, "resume", true); err != nil {
+		return err
+	}
+	var result localChoice
+	if err := run.Get(ctx, &result); err != nil || result != want {
+		return fmt.Errorf("%s result %+v expected %+v: %v", id, result, want, err)
+	}
+	second.stop()
+	if !second.cmd.ProcessState.Success() {
+		return fmt.Errorf("replacement worker failed: %v", second.cmd.ProcessState)
+	}
+	h, err := collect(ctx, c, dir, id, rid)
+	if err != nil {
+		return err
+	}
+	action := "EchoOdd"
+	if want.Even {
+		action = "EchoEven"
+	}
+	var trace string
+	dc := converter.GetDefaultDataConverter()
+	for _, e := range h.Events {
+		switch e.EventType {
+		case enum.EVENT_TYPE_MARKER_RECORDED:
+			m := e.GetMarkerRecordedEventAttributes()
+			var choice localChoice
+			if m.MarkerName != "LocalActivity" || dc.FromPayloads(m.Details["result"], &choice) != nil || choice != want || m.Failure != nil {
+				return fmt.Errorf("invalid local marker %v", m)
+			}
+			trace += "marker "
+		case enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
+			trace += "resume "
+		case enum.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
+			a := e.GetActivityTaskScheduledEventAttributes()
+			var input localChoice
+			if a.ActivityType.Name != action || dc.FromPayloads(a.Input, &input) != nil || input != want {
+				return fmt.Errorf("wrong remote action %v", a)
+			}
+			trace += "remote "
+		case enum.EVENT_TYPE_ACTIVITY_TASK_COMPLETED:
+			trace += "echo "
+		case enum.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED:
+			trace += "closed"
+		case enum.EVENT_TYPE_WORKFLOW_TASK_FAILED, enum.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT, enum.EVENT_TYPE_TIMER_STARTED:
+			return fmt.Errorf("unexpected event %v", e)
+		}
+	}
+	if trace != "marker resume remote echo closed" {
+		return fmt.Errorf("unexpected trace %q", trace)
+	}
+	replayer := worker.NewWorkflowReplayer()
+	replayer.RegisterWorkflow(LocalDecision)
+	if err := replayer.ReplayWorkflowHistory(nil, h); err != nil {
+		return err
+	}
+	var expected string
+	for i := int32(1); i <= want.Attempt; i++ {
+		expected += fmt.Sprintf("%s local %d %d\n", rid, i, first.cmd.Process.Pid)
+	}
+	expected += fmt.Sprintf("%s %s 1 %d\n", rid, action, second.cmd.Process.Pid)
+	actual, err := os.ReadFile(filepath.Join(dir, id+".calls"))
+	if err != nil || string(actual) != expected {
+		return fmt.Errorf("callback ledger %q expected %q: %v", actual, expected, err)
+	}
+	fmt.Printf("%s %s %+v %s %s replay passed\n", id, rid, result, action, trace)
+	return write(dir, id+".result", []any{result, action, trace})
+}

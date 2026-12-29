@@ -295,6 +295,9 @@ func run() error {
 		return err
 	}
 	defer c.Close()
+	if os.Getenv("CANARY_LOCAL_ACTIVITY") == "true" && os.Getenv("CANARY_APP_ROUND") != "" {
+		return localWorker(c)
+	}
 	if appLoss() && os.Getenv("CANARY_APP_ROUND") != "" {
 		return runApp(c)
 	}
@@ -316,10 +319,15 @@ func run() error {
 	if os.Getenv("CANARY_RESET_SIGNALS") == "true" {
 		return resetSignals(ctx, c, ns, dir)
 	}
+	if os.Getenv("CANARY_LOCAL_ACTIVITY") == "true" {
+		return localCanary(ctx, c, dir)
+	}
 	if appLoss() {
 		if err := os.Mkdir(filepath.Join(dir, "application"), 0700); err != nil {
 			return err
 		}
+	} else if os.Getenv("CANARY_SEARCH_ATTRIBUTES") == "true" {
+		return searchCanary(ctx, c, ns, dir)
 	} else if os.Getenv("CANARY_BATCH_CANCEL") == "true" {
 		return batchCancel(ctx, c, ns, dir)
 	} else {
