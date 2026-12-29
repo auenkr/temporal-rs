@@ -53,8 +53,7 @@ jobs:
         run: |
           mkdir -p ../bin "$RESULTS"
           if [[ "$RESTORE_CASE" == transport ]]; then
-            gofmt -w worker/testdata/restore_transport_test.go
-            cat worker/testdata/restore_transport_test.go
+            test -z "$(gofmt -l worker/testdata/restore_transport_test.go)"
             cp worker/testdata/restore_transport_test.go cmd/evals/
             cp worker/testdata/restore_transport_test.go "$RESULTS/"
           fi
@@ -160,6 +159,8 @@ jobs:
                  ! grep -F -- '--- PASS: TestRestoreTransport' "$RESULTS/lifecycle.log"; then
                 failed=1
                 tail -n 12 "$RESULTS"/namespace-logs/*scoped* || true
+                grep -hiE 'replication.*(error|failed)|"level":"error"' "$RESULTS"/namespace-logs/*peers* | tail -n 10 | cut -c1-460 || true
+                grep -h '^RESTORE_RECEIVED' "$RESULTS"/namespace-logs/*go.log || true
               fi
               if [[ "$side" == go ]]; then
                 for db in global_active visibility_active global_standby visibility_standby; do
