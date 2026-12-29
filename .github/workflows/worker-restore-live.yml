@@ -1,7 +1,5 @@
 name: Scoped restore heartbeat recovery
 on:
-  push:
-    branches: [wip/dec29-restore-takeover]
   workflow_dispatch:
     inputs:
       path:
@@ -80,7 +78,7 @@ jobs:
             cp ../evals/worker/testdata/restore_barrier.go service/worker/restorenamespace/
             sed -i '/sdkClient := wm.sdkClientFactory.GetSystemClient()/i if wm.startRestoreEval(defaultWorkerOptions) { return }' service/worker/worker.go
             grep -F 'wm.startRestoreEval' service/worker/worker.go
-            gofmt -d service/worker/{restore_owner.go,restorenamespace/restore_barrier.go}
+            test -z "$(gofmt -l service/worker/{restore_owner.go,restorenamespace/restore_barrier.go})"
           fi
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
