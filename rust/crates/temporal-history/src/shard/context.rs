@@ -578,6 +578,9 @@ impl ShardImpl {
         self.notify_all_queues();
         self.metrics_started.call_once(|| {
             tokio::spawn(self.clone().monitor_queue_metrics());
+            if self.services.clusters.is_global_namespace_enabled() {
+                tokio::spawn(self.clone().monitor_replication_cleanup());
+            }
         });
         self.resolve_pending_handovers();
         Ok(())
