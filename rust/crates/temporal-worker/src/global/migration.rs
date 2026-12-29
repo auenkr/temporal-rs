@@ -1,6 +1,7 @@
 //! Opt-in migration queues for a dedicated test namespace.
 mod catchup;
 mod count;
+mod list;
 pub use catchup::Catchup;
 mod metadata;
 use crate::migration::{classic, handover, register_catchup, sharded, user_data};
@@ -24,8 +25,15 @@ pub trait Activities: Send + Sync {
     ) -> Result<Option<Payloads>, Error>;
 }
 
+#[derive(Clone, Copy)]
+pub enum Reads {
+    Counts,
+    Lists,
+    CountsAndLists,
+}
+
 pub struct Bindings {
-    counts_only: bool,
+    reads: Option<Reads>,
     namespace: String,
     classic: Arc<dyn Activities>,
     sharded: Arc<dyn Activities>,
@@ -64,7 +72,7 @@ impl Bindings {
             return Err("migration requires a dedicated evals-migration- namespace".into());
         }
         Ok(Self {
-            counts_only: false,
+            reads: None,
             namespace: namespace.into(),
             classic,
             sharded,
@@ -74,8 +82,8 @@ impl Bindings {
     /// Add the compatibility registrations to the default worker and return
     /// both dedicated queues. Rust polls each task kind separately.
     pub fn bind(&self, default: &mut Registry) -> [(&'static str, Registry); 2] {
-        if self.counts_only {
-            return self.count_queues(default);
+        if let Some(reads) = self.reads {
+            return self.read_queues(default, reads);
         }
         register_catchup(default);
         classic::register(default);
