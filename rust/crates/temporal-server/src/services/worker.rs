@@ -87,10 +87,37 @@ pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
 /// The parts of the worker that the environment turns on.
 #[cfg(feature = "worker-batch")]
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    // Restore selectors never enable the Worker by themselves. Only the discovery
+    // list may reserve an exact name that is absent at construction.
+    const TARGET: &str = "TEMPORAL_WORKER_RESTORE_EVAL_TARGET";
+    const TARGETS: &str = "TEMPORAL_WORKER_RESTORE_EVAL_TARGETS";
+    const DISCOVERY: &str = "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVERY_TARGETS";
+    let mut selectors = [TARGET, TARGETS, DISCOVERY]
+        .into_iter()
+        .filter_map(|key| std::env::var_os(key).map(|value| (key, value)));
+    if let Some((key, value)) = selectors.next() {
+        if selectors.next().is_some() {
+            return Err("restore target selectors are mutually exclusive".into());
+        }
+        let value = value
+            .to_str()
+            .ok_or_else(|| format!("{key} must be valid UTF-8"))?;
+        let result = if key == TARGET {
+            restore_visibility::build_scoped(shared, value).await
+        } else {
+            let names = value.split(',').collect::<Vec<_>>();
+            if key == DISCOVERY {
+                restore_visibility::build_discovering(shared, &names).await
+            } else {
+                restore_visibility::build_targets(shared, &names).await
+            }
+        };
+        return result.map_err(|e| format!("{key}: {e}"));
+    }
     build_with_restore(shared, None).await
 }
 
-/// Explicit dependency injection only. Normal startup never enables restore.
+/// Shared construction for scoped providers. Stock startup supplies no restore activities.
 #[cfg(feature = "worker-batch")]
 pub async fn build_with_restore(
     shared: &Shared,

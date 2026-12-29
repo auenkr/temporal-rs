@@ -44,8 +44,9 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 	compete := os.Getenv("RESTORE_CASE") == "compete"
 	var seeds [2]map[string]string
 	shared := os.Getenv("RESTORE_CASE") == "shared" || compete
-	discovery := os.Getenv("RESTORE_CASE") == "discovery"
-	overlap := os.Getenv("RESTORE_CASE") == "overlap" || shared || discovery
+	barrierDiscovery := os.Getenv("RESTORE_CASE") == "discovery"
+	discovery := barrierDiscovery || os.Getenv("RESTORE_PATH") == "startup-discovery"
+	overlap := os.Getenv("RESTORE_CASE") == "overlap" || shared || barrierDiscovery
 	var hosts *restoreHosts
 	if overlap {
 		counts = []int64{3, 5, 2}
