@@ -337,6 +337,9 @@ async fn compare_and_replay() {
     }
 }
 
+#[path = "delete_namespace_sequence/visibility.rs"]
+mod visibility;
+
 #[path = "delete_namespace_sequence/interval.rs"]
 mod interval;
 
