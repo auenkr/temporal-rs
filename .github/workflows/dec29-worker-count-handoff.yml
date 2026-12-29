@@ -1,0 +1,98 @@
+name: Worker migration count handoff
+on:
+  push:
+    branches: [wip/dec29-8fbc44-count-handoff]
+    paths-ignore: ['doc/**']
+permissions:
+  contents: read
+jobs:
+  handoff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build the disposable probe and pinned Go service overlays
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          mkdir -p bin results
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          cd evals
+          gofmt -w worker/testdata/count_handoff*.go
+          git diff -- worker/testdata/count_handoff*.go
+          cp worker/testdata/{migration_count_test,count_handoff_test}.go cmd/evals/
+          go test -mod=mod -c -o ../bin/count.test ./cmd/evals
+          cd ../go
+          worker="$PWD/service/worker/worker.go"
+          frontend="$PWD/service/frontend/workflow_handler.go"
+          sed 's/NewWorker(sdkClient, activityWorkerOptions.TaskQueue,/NewWorker(wm.countClient(activityWorkerOptions.TaskQueue, sdkClient), activityWorkerOptions.TaskQueue,/' "$worker" > "$RUNNER_TEMP/worker.go"
+          test "$(grep -c 'wm.countClient(' "$RUNNER_TEMP/worker.go")" = 1
+          sed '/^func .* CountWorkflowExecutions(/,/^}/ { /return resp, nil/i\    if err := holdCountReply(ctx, request.GetNamespace(), request.GetQuery(), resp.Count); err != nil { return nil, err }
+          }' "$frontend" > "$RUNNER_TEMP/frontend.go"
+          test "$(grep -c 'holdCountReply(' "$RUNNER_TEMP/frontend.go")" = 1
+          jq -n --arg w "$worker" --arg f "$frontend" --arg go "$PWD" --arg tmp "$RUNNER_TEMP" --arg src "$GITHUB_WORKSPACE/evals/worker/testdata" \
+            '{Replace:{($w):($tmp+"/worker.go"),($f):($tmp+"/frontend.go"),($go+"/service/worker/eval_count.go"):($src+"/count_handoff_worker.go"),($go+"/service/frontend/eval_count.go"):($src+"/count_handoff_gate.go")}}' > "$RUNNER_TEMP/count.json"
+          go build -overlay "$RUNNER_TEMP/count.json" -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Build the unmodified opt-in Rust service
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server --features worker-batch
+      - name: Replace only the Worker after a held read
+        working-directory: evals
+        run: |
+          set -euo pipefail
+          failed=0
+          for history in go rust; do
+            for first in go rust; do
+              for mode in classic sharded; do
+                suffix="${history}_${first}_$mode"
+                export COUNT_HISTORY="$history" COUNT_FIRST="$first" COUNT_MODE="$mode"
+                export DBNAME="temporal_handoff_$suffix" VISIBILITY_DBNAME="temporal_visibility_handoff_$suffix"
+                export RESULTS="$GITHUB_WORKSPACE/results/$suffix"
+                mkdir "$RESULTS"
+                scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
+                if ! ../bin/count.test -test.v -test.timeout=4m -test.run '^TestCountHandoff$' | tee "$RESULTS/test.log" || ! grep -Fq "verified handoff $mode history=$history worker=$first->" "$RESULTS/test.log"; then
+                  failed=1
+                fi
+              done
+            done
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: count-handoff
+          path: results
