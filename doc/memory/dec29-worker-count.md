@@ -35,3 +35,17 @@ Follow-up branch `wip/dec29-8fbc44-count-handoff` starts at `0ebf0f7dd`. [Run 52
 Each case used separate disposable PostgreSQL databases. A Go Frontend overlay held the first matching reply after visibility returned one record. Describe showed attempt 1 started under the expected owner. The test killed and reaped only that Worker and waited for History to report the same activity scheduled for attempt 2 with a start-to-close timeout. No retry read had occurred. Only then did the replacement start. The three other service PIDs stayed fixed. The retry repeated the same namespace and query, returned one record and completed once with the expected JSON. History retained one schedule and the linked attempt 2 start and completion. The namespace stayed registered under the original ID.
 
 The pinned Go Worker's dedicated migration pollers normally use temporal-system. An Actions-only overlay points just those pollers to the fresh evals-migration UUID namespace using the existing SDK factory. Go activity logic and the Rust binary are unmodified. The test keeps Go Frontend and Matching fixed. It covers the two dedicated count queues and a lost reply to a read-only request. It does not establish safe retries for writes, default-queue takeover or production namespace switching. The fresh 16-combination suite was not repeated.
+
+## Rust Frontend and Matching handoffs
+
+[Run 52452355849, job 162261300325](https://github.com/auenkr/temporal-rs/actions/runs/52452355849/job/162261300325) passed at `c56cc8cec35640209b3a64685e9446ea2bc1befb`. The [artifact](https://github.com/auenkr/temporal-rs/actions/runs/52452355849/artifacts/18117195885) contains per-case logs indexed by Frontend, Matching, History, original Worker and queue variant. This run explicitly excluded Go Frontend with Go Matching, already covered by 52450869262.
+
+| Frontend | Matching | Unique handoffs passed |
+| --- | --- | ---: |
+| Rust | Go | 8 |
+| Go | Rust | 8 |
+| Rust | Rust | 8 |
+
+Each pair covered Go and Rust History, both Worker replacement directions and both dedicated migration count queues. All 24 cases logged a held first read, a different replacement PID, two reads and one completion. The three non-Worker service PIDs stayed fixed. The same workflow run and activity survived the crash through a persisted start-to-close timeout and a successful second attempt. The namespace retained its ID and registered state.
+
+The Actions checkout inserts rust/evals/count_handoff_gate.rs into Rust Frontend immediately after the visibility manager returns. The hook holds only the armed query in the selected disposable namespace, as does the Go Frontend hook. No production source or default configuration changed. No interoperability failure was observed across the 32 cases from both runs. These results cover read-only activity retries with the described test hooks, not a single execution of the underlying read or replacement of Frontend, Matching or History during a task.
