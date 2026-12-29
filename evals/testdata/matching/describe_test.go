@@ -1043,29 +1043,35 @@ func (d *delivery) checkBacklog(t *testing.T, ctx context.Context, label string)
 	}
 }
 
-// checkDropped compares how many tasks were dropped. History refuses to start a task twice, so a
-// second delivery does not reach a poller and only shows up here.
-func (d *delivery) checkDropped(t *testing.T, ctx context.Context, label string, want float64) {
+// redelivered counts the tasks that were dispatched again after their start. History refuses to start
+// a task twice, so a second delivery does not reach a poller and only shows up here. Both servers may
+// do this: a task that waits in a versioned queue can load it again before the old instance has saved
+// what was started. Any other reason to drop a task would lose it.
+func (d *delivery) redelivered(t *testing.T, ctx context.Context, label string) float64 {
 	t.Helper()
 	families, err := matchingMetrics(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	queue := strings.ReplaceAll(d.queue, "-", "_") // As the metrics reporters do.
-	var got float64
+	var count float64
 	for _, name := range []string{"tasks_dropped", "tasks_dropped_total"} {
 		for _, sample := range families[name].GetMetric() {
+			labels := map[string]string{}
 			for _, tag := range sample.GetLabel() {
-				if tag.GetName() == "taskqueue" && tag.GetValue() == queue {
-					t.Logf("%s %s %s: %v", d.owner, d.queue, label, sample)
-					got += sample.GetCounter().GetValue()
-				}
+				labels[tag.GetName()] = tag.GetValue()
 			}
+			if labels["taskqueue"] != queue {
+				continue
+			}
+			if labels["reason"] != "invalid" {
+				t.Errorf("%s %s %s: dropped tasks: %v", d.owner, d.queue, label, sample)
+			}
+			count += sample.GetCounter().GetValue()
 		}
 	}
-	if got != want {
-		t.Errorf("%s %s %s: dropped %v tasks, want %v", d.owner, d.queue, label, got, want)
-	}
+	t.Logf("%s %s %s: %v tasks redelivered", d.owner, d.queue, label, count)
+	return count
 }
 
 // finishHandover delivers the tasks another implementation has stored.
@@ -1077,7 +1083,7 @@ func (d *delivery) finishHandover(t *testing.T, ctx context.Context, direct *grp
 	d.waitUnloaded(t, ctx, "after takeover")
 	d.deliver(t, ctx, "again after takeover")
 	d.checkBacklog(t, ctx, "after takeover")
-	d.checkDropped(t, ctx, "after takeover", 0)
+	d.redelivered(t, ctx, "after takeover")
 }
 
 // inspectDelivery checks that each task reaches a poller once after its partition was unloaded and
@@ -1166,7 +1172,7 @@ func inspectDelivery(t *testing.T, ctx context.Context, frontend wf.WorkflowServ
 	d.waitUnloaded(t, ctx, "nothing")
 	d.deliver(t, ctx, "nothing")
 	d.checkBacklog(t, ctx, "nothing")
-	d.checkDropped(t, ctx, "nothing", 0)
+	before := d.redelivered(t, ctx, "nothing")
 	// A second copy of a task that was started has to be counted.
 	if _, err = client.AddWorkflowTask(ctx, &matching.AddWorkflowTaskRequest{
 		NamespaceId: id, TaskQueue: d.taskQueue(5), Execution: stored, ScheduledEventId: 2,
@@ -1174,7 +1180,9 @@ func inspectDelivery(t *testing.T, ctx context.Context, frontend wf.WorkflowServ
 		t.Fatal(err)
 	}
 	d.deliver(t, ctx, "copy")
-	d.checkDropped(t, ctx, "copy", 1)
+	if count := d.redelivered(t, ctx, "copy") - before; count != 1 {
+		t.Errorf("%s: a copy of a started task counts as %v", owner, count)
+	}
 
 	// These activities move to the queue of their version while the partitions are loaded.
 	next := &delivery{
