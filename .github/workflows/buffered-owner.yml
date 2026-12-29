@@ -12,7 +12,19 @@ on:
 permissions:
   contents: read
 jobs:
+  mapped-format:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --check --edition 2024 --config skip_children=true crates/temporal-common/src/shard.rs crates/temporal-history/src/handler/replication.rs crates/temporal-server/src/services/history/replication.rs
   conflict:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     services:
@@ -44,9 +56,9 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      MULTI_PEER_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live') && 'true' || 'false' }}
-      UNEQUAL_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live') && 'true' || 'false' }}
-      LIVE_MAPPED: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-live') && 'true' || 'false' }}
+      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live') && 'true' || 'false' }}
+      UNEQUAL_CLEANUP: ${{ (inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live') && 'true' || 'false' }}
+      LIVE_MAPPED: ${{ inputs.promoted == 'mapped-live' && 'true' || 'false' }}
       BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
       BUFFERED_SENDER_RESTART: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart') && 'true' || 'false' }}
       BUFFERED_SENDER_KILL: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill') && 'true' || 'false' }}

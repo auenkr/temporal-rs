@@ -290,8 +290,11 @@ impl Sender {
         // Each mapped reader scans the source range, but only the destination
         // that owns this workflow receives its payload.
         if self.target_count != services.config.shard_count {
-            if workflow_shard(&key.namespace_id, &key.workflow_id, services.config.shard_count)
-                != self.shard.shard_id()
+            if workflow_shard(
+                &key.namespace_id,
+                &key.workflow_id,
+                services.config.shard_count,
+            ) != self.shard.shard_id()
             {
                 return Err(Error::invalid_argument("wrong replication source shard"));
             }
