@@ -20,33 +20,51 @@ async fn heartbeat_transport() {
         Default::default(),
     )
     .unwrap();
-    run_transport(connection,4,"ensure-fixture","stop-rust").await;
+    run_transport(connection, 4, "ensure-fixture", "stop-rust").await;
 }
 
 #[tokio::test]
-#[ignore="isolated Actions Go Frontend and History"]
-async fn live_retry(){
+#[ignore = "isolated Actions Go Frontend and History"]
+async fn live_retry() {
     use temporal_proto::temporal::api::workflowservice::v1::DescribeNamespaceRequest;
     use temporal_rpc::client::{Connection, Target};
     use temporal_workflow::worker::Frontend;
-    for (key,want) in [("GITHUB_ACTIONS","true"),("SQL_HOST","127.0.0.1"),("DBNAME","temporal_ensure_eval"),("VISIBILITY_DBNAME","temporal_visibility_ensure_eval")] {
-        assert_eq!(std::env::var(key).unwrap(),want);
+    for (key, want) in [
+        ("GITHUB_ACTIONS", "true"),
+        ("SQL_HOST", "127.0.0.1"),
+        ("DBNAME", "temporal_ensure_eval"),
+        ("VISIBILITY_DBNAME", "temporal_visibility_ensure_eval"),
+    ] {
+        assert_eq!(std::env::var(key).unwrap(), want);
     }
-    let id=std::env::var("ENSURE_NS_ID").unwrap();
-    let nonce=std::env::var("ENSURE_NONCE").unwrap();
+    let id = std::env::var("ENSURE_NS_ID").unwrap();
+    let nonce = std::env::var("ENSURE_NONCE").unwrap();
     uuid::Uuid::parse_str(&id).unwrap();
     uuid::Uuid::parse_str(&nonce).unwrap();
-    let connection=Connection::new(Target::Host("127.0.0.1:7233".into()),Default::default()).unwrap();
-    let info=Frontend::new(connection.clone()).describe_namespace(DescribeNamespaceRequest{
-        namespace:"evals-reclaim-full".into(),..Default::default()
-    }).await.unwrap().into_inner().namespace_info.unwrap();
-    assert_eq!(info.id,id);
-    assert_eq!(info.name,"evals-reclaim-full");
-    assert_eq!(info.description,nonce);
-    run_transport(connection,8,"ensure-rust","stop-live-rust").await;
+    let connection =
+        Connection::new(Target::Host("127.0.0.1:7233".into()), Default::default()).unwrap();
+    let info = Frontend::new(connection.clone())
+        .describe_namespace(DescribeNamespaceRequest {
+            namespace: "evals-reclaim-full".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .namespace_info
+        .unwrap();
+    assert_eq!(info.id, id);
+    assert_eq!(info.name, "evals-reclaim-full");
+    assert_eq!(info.description, nonce);
+    run_transport(connection, 8, "ensure-rust", "stop-live-rust").await;
 }
 
-async fn run_transport(connection:temporal_rpc::client::Connection,expected:usize,identity:&str,stop_file:&str){
+async fn run_transport(
+    connection: temporal_rpc::client::Connection,
+    expected: usize,
+    identity: &str,
+    stop_file: &str,
+) {
     use temporal_workflow::worker::{self, Frontend, WorkerConfig};
     use tokio_util::sync::CancellationToken;
     let ns = "evals-reclaim-full";
