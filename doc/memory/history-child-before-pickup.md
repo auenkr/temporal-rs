@@ -61,3 +61,35 @@ The Go client overlay observes Frontend completion calls. It does not
 instrument Rust Matching internals. The delivery evidence comes from
 worker polls and persisted histories. These bounded checks leave the
 strict inventory and unmatched rows unchanged.
+
+## Live Matching replacement between termination and polling
+
+[Actions 52467182970](https://github.com/auenkr/temporal-rs/actions/runs/52467182970/job/162309920176)
+passed at `32ae06913b7e078dd5d40a93470d407821477046` on
+`wip/dec29-child-matching-replacement`, artifact 18122063751.
+The prior static controls kept Matching unchanged. This isolated run
+enabled `child_matching_swap` alongside both flags above and used one
+fresh database pair for each direction. The temporary caller was removed.
+
+| History | Matching replacement | Old PID | New PID |
+| --- | --- | ---: | ---: |
+| Go | Go to Rust | 34864 | 35030 |
+| Rust | Go to Rust | 35254 | 35449 |
+| Go | Rust to Go | 35632 | 35823 |
+| Rust | Rust to Go | 35997 | 36195 |
+
+For every run the parent linked initiation 5 and start 6 to the expected
+child. The harness observed child termination 3 before stopping Matching
+gracefully, then started the opposite implementation against the same
+store. The before and replacement proofs bind executables, arguments,
+PIDs and listener sockets. Matching changed PID and socket inode on 7235.
+History retained its listener and all other process identities stayed
+fixed. The replacement proof was checked again after polling.
+
+Each queue was quiet for five seconds. A fresh workflow on that same
+queue then delivered a token for the expected new run at start event 3.
+The probe was terminated and each original child still had exactly three
+events and zero completion replies. This covers graceful replacement
+and bounded worker delivery. It does not prove that a stale queue row
+was present at shutdown, simulate a crash or exclude later delivery.
+The strict inventory and original unmatched rows remain unchanged.
