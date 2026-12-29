@@ -1,43 +1,68 @@
 name: Rust Frontend inbound Nexus callback parity
 on:
   workflow_dispatch:
+    inputs:
+      replay:
+        description: Verify the original Go and Rust archives without launching services
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   candidate:
+    if: ${{ !inputs.replay }}
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: nexus_inbound
       rust_inbound_frontend: true
   compare:
     needs: candidate
+    if: ${{ always() && (needs.candidate.result == 'success' || (inputs.replay && needs.candidate.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      contents: read
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
+      REPLAY: ${{ inputs.replay }}
     steps:
-      - name: Compare all twelve callback outcomes with the pinned Go Frontend traces
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compare all twelve callback outcomes with the sanitized Go Frontend fixture
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY/actions"
-          gh api "$api/artifacts/18160919171" | jq -e '.workflow_run.id == 52561912506 and .workflow_run.head_sha == "3a96cee12142d2f6a1f6134a213af5bacbd1fc98" and .name == "nexus_inbound" and .expired == false'
-          gh api "$api/artifacts/18160919171/zip" > baseline.zip
-          echo '9979c822d2745293e7be119cfc5dcc76be395cbe18a3ef97e9536bc26ad66e13  baseline.zip' | sha256sum --check
-          candidate=$(gh api "$api/runs/$GITHUB_RUN_ID/artifacts" --jq '[.artifacts[] | select(.name == "nexus_inbound" and .expired == false)] | if length == 1 then .[0].id else error("expected one candidate") end')
-          gh api "$api/artifacts/$candidate/zip" > candidate.zip
-          for side in go rust; do
-            for source in baseline candidate; do
-              frontend=go
-              if [[ $source == candidate ]]; then frontend=rust; fi
-              unzip -p "$source.zip" "$side.json" | jq -e --arg f "$frontend" --arg h "$side" '
+          archive() {
+            local id=$1 run=$2 sha=$3 digest=$4 file=$5
+            gh api "$api/artifacts/$id" | jq -e --argjson run "$run" --arg sha "$sha" '
+              .workflow_run.id == $run and .workflow_run.head_sha == $sha and .name == "nexus_inbound" and .expired == false'
+            gh api "$api/artifacts/$id/zip" > "$file"
+            echo "$digest  $file" | sha256sum --check
+          }
+          compare() {
+            local file=$1 frontend=$2
+            for side in go rust; do
+              unzip -p "$file" "$side.json" | jq -e --arg f "$frontend" --arg h "$side" '
                 .status == "passed" and [.scenarios[].name] == ["nexus_inbound"] and
                 .services.frontend.impl == $f and .services.history.impl == $h and
                 .services.worker.impl == "go" and .services.matching.impl == "go"'
-              unzip -p "$source.zip" "$side.trace" | grep '^Nexus inbound ' > "$source.$side"
+              unzip -p "$file" "$side.trace" | grep '^Nexus inbound ' > "$side.markers"
             done
-            diff -u "baseline.$side" "candidate.$side"
-          done
-          cat candidate.go candidate.rust
-          test "$(cat candidate.go candidate.rust | sort -u | wc -l)" = 12
+            test "$(wc -l < go.markers)" = 3
+            test "$(wc -l < rust.markers)" = 9
+            cat go.markers rust.markers > observed.txt
+            test "$(sort -u observed.txt | wc -l)" = 12
+            diff -u evals/nexus/inbound-go.txt observed.txt
+            echo "$frontend Frontend matched all 12 pinned outcomes"
+          }
+          if [[ $REPLAY == true ]]; then
+            archive 18160919171 52561912506 3a96cee12142d2f6a1f6134a213af5bacbd1fc98 9979c822d2745293e7be119cfc5dcc76be395cbe18a3ef97e9536bc26ad66e13 baseline.zip
+            archive 18162853129 52564435985 905c64f5238e6722c2807a6865d34cad785de7f7 a3b48acb2e2a4ebc0e22edff92e0307831026e70449575bf73fac2c7aa1434a8 candidate.zip
+            compare baseline.zip go
+          else
+            candidate=$(gh api "$api/runs/$GITHUB_RUN_ID/artifacts" --jq '[.artifacts[] | select(.name == "nexus_inbound" and .expired == false)] | if length == 1 then .[0].id else error("expected one candidate") end')
+            gh api "$api/artifacts/$candidate/zip" > candidate.zip
+          fi
+          compare candidate.zip rust
