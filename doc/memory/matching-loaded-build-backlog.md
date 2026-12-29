@@ -148,4 +148,55 @@ Limits:
   current version were run; validation on the root uses the same function.
 - The other lookup, which stores the task of a pinned activity again in the queue of
   its version, was changed to match Go by reading only.
-- Delivery to a poller after the partition is loaded again is not part of this check.
+- Delivery to a poller, the root and the move of pinned activities are covered by the
+  next section.
+
+## Delivery after a reload
+
+Branch `t3/claude-matching-reload-delivery`, on top of the branch above. It only adds
+a check (`inspectDelivery`). No mismatch was found that needs a change in Rust.
+
+The check uses real workflows and activities, since History has to accept the start
+of a task. They belong to a parked task queue without pollers, and the test adds their
+tasks to the root and partition 5 of another family. It waits until all four
+partitions (workflow and activity) are unloaded, and then polls with a versioned
+worker. The family has one read partition, so that a root does not load others.
+
+| Tasks | Stored in | Go | Rust |
+| --- | --- | --- | --- |
+| Workflow tasks for the current version, two of six started before the unload | default queue | each once | each once |
+| Pinned activities, version registered while unloaded | default queue, moved to the pinned queue after the reload | each once | each once |
+| Pinned activities, version known | pinned queue | each once | each once |
+| Nothing left, loaded again | | empty, backlog 0 | empty, backlog 0 |
+| Workflow tasks and moved activities stored by the other server | both | each once | each once |
+
+History refuses to start a task twice, so a second dispatch never reaches a poller. It
+only shows in `tasks_dropped` with reason `invalid`. The check adds a copy of a started
+task on purpose to see that this is counted.
+
+Go dispatches two started activities again, in each of the four runs. Rust did so in
+none. In the first run the Go log shows a second instance of the pinned queue of
+partition 5 starting while the idle one stops, and `Activity task already started`
+twice after the next reload. Go removes a versioned queue from its partition before it
+saves the ack level, and its matcher still runs meanwhile. That a waiting task then
+loads the queue again, and the new instance keeps the old ack level, is inferred from
+the code. Rust uses the same order, so it may redeliver too. Why it did not here was
+not traced. No task is lost by this, so Rust was not changed, and the check logs the
+number instead of comparing it. A steady rise in Rust would only show in the log.
+
+Do not poll for activities before the version should be registered: the poll itself
+registers it.
+
+Results on Actions:
+
+- 52601443464, `ae6112da8`: all deliveries correct. Failed because the check wanted
+  no redelivery from Go either.
+- 52603483590, 52603482670 and 52603488053, `c7c71aa74`: comparison passed.
+
+Limits:
+
+- One Matching host on PostgreSQL. Tasks are added and polled directly in Matching.
+  Frontend, History and Worker are Go.
+- Takeover is a graceful stop, not a crash. At most 6 tasks of a type wait at once.
+- Pinned workflow tasks, ramping versions, sticky queues and the fair backlog were
+  not run.
