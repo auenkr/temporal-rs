@@ -27,7 +27,7 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
-      RESTORE_RUST_PEERS: go
+      RESTORE_RUST_PEERS: sender
       STREAM_COMMIT: cold
       GAP_ORDER: prefix
       FORMER_PREFIX: stream
@@ -56,6 +56,17 @@ jobs:
           go -C evals build -o ../bin/evals ./cmd/evals
           go -C go build -o "$GO_SERVER" ./cmd/server
           go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build Rust History
+        working-directory: rust
+        run: |
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/engine/replication{.rs,/losing.rs}
+          git diff > "$RESULTS/rustfmt.patch"
+          cargo build --locked -p temporal-server --bin temporal-server
       - name: Compare branch retention and cold redelivery
         run: |
           set -eo pipefail

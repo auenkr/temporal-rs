@@ -4,6 +4,7 @@ mod completion;
 pub(crate) use completion::closing_task;
 mod divergent;
 mod import;
+mod losing;
 mod raw_history;
 mod reapply;
 mod reset;
@@ -367,6 +368,17 @@ impl WorkflowApi {
                         {
                             return Box::pin(self.delayed_reset_signal(lease, history, batches))
                                 .await;
+                        }
+                        if !direct
+                            && task.base_execution_info.is_none()
+                            && info.base_execution_info.is_none()
+                            && info.reset_run_id.is_empty()
+                            && state.has_pending_workflow_task()
+                            && !state.has_started_workflow_task()
+                            && (first.event_type() != EventType::WorkflowTaskCompleted
+                                || !completion::closing_task(batches[0].iter().map(|e| &**e)))
+                        {
+                            return Box::pin(losing::retain(self, lease, history, batches)).await;
                         }
                         if !direct
                             && task.base_execution_info.is_none()
