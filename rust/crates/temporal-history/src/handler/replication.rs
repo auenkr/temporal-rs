@@ -308,16 +308,13 @@ impl Sender {
         if !ns.is_global() || !ns.cluster_names().contains(&self.remote) {
             return Ok(None);
         }
-        if self.target_count != services.config.shard_count
-            && !matches!(
-                &task.kind,
-                TaskKind::HistoryReplication(_) | TaskKind::SyncActivity { .. }
-            )
-        {
-            return Err(Error::NotPorted("unsupported mapped task"));
-        }
         if let TaskKind::SyncVersionedTransition(ref sync) = task.kind {
             use temporal_proto::temporal::server::api::replication::v1 as rep;
+            if self.target_count != services.config.shard_count
+                && sync.archetype_id != crate::workflow::mutable_state::standalone::archetype()
+            {
+                return Err(Error::NotPorted("unsupported mapped transition"));
+            }
             if !sync.target_clusters.is_empty() && !sync.target_clusters.contains(&self.remote) {
                 return Ok(None);
             }
