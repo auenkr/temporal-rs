@@ -7,9 +7,7 @@ use temporal_history::engine::nexus_cancel::{CancelResult, Delivery, InvocationR
 use temporal_history::error::Error;
 use temporal_history::queues::TaskError;
 use temporal_history::time::Duration;
-use temporal_nexus::client::{
-    CallError, StartFailure, WireError, add_operation_timeout,
-};
+use temporal_nexus::client::{CallError, StartFailure, WireError, add_operation_timeout};
 use temporal_nexus::failure::NexusFailure;
 use temporal_persistence::{PersistenceError, manager::NexusEndpointManager, time};
 use temporal_proto::temporal::api::enums::v1::TimeoutType;
@@ -115,18 +113,27 @@ fn request_budget(
     Ok(operation.map_or(task_left, |(left, _)| task_left.min(left)))
 }
 
+pub(super) struct DispatchClients<'a> {
+    pub matching: &'a dyn MatchingClient,
+    pub endpoints: &'a NexusEndpointManager,
+    pub http: &'a reqwest::Client,
+}
+
 #[allow(deprecated)]
 pub(super) async fn dispatch(
-    matching: &dyn MatchingClient,
-    endpoints: &NexusEndpointManager,
+    clients: DispatchClients<'_>,
     config: &Arc<Collection>,
     source: &temporal_namespace::Namespace,
     shard: &dyn temporal_history::shard::ShardContext,
     authorizer: &dyn Authorizer,
-    http: &reqwest::Client,
     started: tokio::time::Instant,
     mut delivery: Delivery,
 ) -> Result<Outcome, TaskError> {
+    let DispatchClients {
+        matching,
+        endpoints,
+        http,
+    } = clients;
     let starting = matches!(delivery.variant, request::Variant::StartOperation(_));
     let failed = |error| {
         if matches!(error, CallError::TimedOut(_)) {
@@ -155,7 +162,10 @@ pub(super) async fn dispatch(
     let Some(spec) = entry.endpoint.spec.as_ref() else {
         return failed(CallError::endpoint_not_registered());
     };
-    let target = spec.target.as_ref().and_then(|target| target.variant.as_ref());
+    let target = spec
+        .target
+        .as_ref()
+        .and_then(|target| target.variant.as_ref());
     if spec.name.is_empty() {
         return failed(CallError::endpoint_not_registered());
     }
@@ -165,9 +175,8 @@ pub(super) async fn dispatch(
     let buffer = nexus_operation::STATE_ACCESS_BUFFER
         .get(config)
         .value(source.name());
-    let task_left = Duration::from_secs(11)
-        - Duration::from(started.elapsed())
-        - buffer.max(Duration::ZERO);
+    let task_left =
+        Duration::from_secs(11) - Duration::from(started.elapsed()) - buffer.max(Duration::ZERO);
     if starting {
         add_operation_timeout(
             &mut delivery.header,
@@ -199,7 +208,10 @@ pub(super) async fn dispatch(
             };
         }
         Some(Variant::Worker(worker))
-            if !worker.namespace_id.is_empty() && !worker.task_queue.is_empty() => worker,
+            if !worker.namespace_id.is_empty() && !worker.task_queue.is_empty() =>
+        {
+            worker
+        }
         _ => return failed(CallError::endpoint_not_registered()),
     };
     let deadline = tokio::time::Instant::now() + timeout.to_std();
@@ -208,7 +220,9 @@ pub(super) async fn dispatch(
     if target.state() != temporal_proto::temporal::api::enums::v1::NamespaceState::Registered
         || !target.is_active_in(services.clusters.current_cluster_name())
     {
-        return failed(CallError::Other("Nexus target namespace unavailable".into()));
+        return failed(CallError::Other(
+            "Nexus target namespace unavailable".into(),
+        ));
     }
     let mut request = tonic::Request::new(DispatchNexusTaskRequest {
         namespace_id: worker.namespace_id.clone(),
@@ -431,16 +445,21 @@ async fn send_external(
         .get(config)
         .value(namespace);
     let result_limit = BLOB_SIZE_LIMIT_ERROR.get(config).value(namespace);
-    Ok(Outcome::Start(match client::read_start(response, token_limit, result_limit)? {
-        StartResponse::Started { operation_token, links } => InvocationResult::Started {
-            token: operation_token,
-            links: to_links(&links),
+    Ok(Outcome::Start(
+        match client::read_start(response, token_limit, result_limit)? {
+            StartResponse::Started {
+                operation_token,
+                links,
+            } => InvocationResult::Started {
+                token: operation_token,
+                links: to_links(&links),
+            },
+            StartResponse::Succeeded { result, links } => InvocationResult::Succeeded {
+                result: Some(result),
+                links: to_links(&links),
+            },
         },
-        StartResponse::Succeeded { result, links } => InvocationResult::Succeeded {
-            result: Some(result),
-            links: to_links(&links),
-        },
-    }))
+    ))
 }
 
 #[cfg(test)]

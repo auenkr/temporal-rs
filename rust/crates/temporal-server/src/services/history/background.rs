@@ -187,13 +187,15 @@ impl Background {
                         .by_id(&task.workflow_key.namespace_id)
                         .await?;
                     let outcome = super::nexus_cancel::dispatch(
-                        self.matching.as_ref(),
-                        &self.endpoints,
+                        super::nexus_cancel::DispatchClients {
+                            matching: self.matching.as_ref(),
+                            endpoints: &self.endpoints,
+                            http: &self.callbacks.http,
+                        },
                         &self.config,
                         namespace.as_ref(),
                         shard.as_ref(),
                         self.authorizer.as_ref(),
-                        &self.callbacks.http,
                         started,
                         delivery,
                     )
