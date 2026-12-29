@@ -88,6 +88,43 @@ func resetSignals(ctx context.Context, c client.Client, ns, dir string) error {
 	if _, err := settle(old, "ready/A/B"); err != nil {
 		return err
 	}
+	if os.Getenv("CANARY_RESET_HANDOFF") == "true" {
+		live := filepath.Join(dir, "live")
+		if err := poll(ctx, func() error {
+			page, err := c.ListWorkflow(ctx, &api.ListWorkflowExecutionsRequest{Namespace: ns, PageSize: 10})
+			if err != nil {
+				return err
+			}
+			if len(page.Executions) != 1 || page.Executions[0].Execution.GetRunId() != old ||
+				page.Executions[0].Status != enum.WORKFLOW_EXECUTION_STATUS_RUNNING {
+				return fmt.Errorf("missing running reset base")
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := os.Rename(filepath.Join(dir, old+".json"), filepath.Join(live, "committed.json")); err != nil {
+			return err
+		}
+		if err := write(live, "pending", []string{id, old}); err != nil {
+			return err
+		}
+		if err := os.Rename(filepath.Join(live, "pending"), filepath.Join(live, id+".ready")); err != nil {
+			return err
+		}
+		if err := poll(ctx, func() error {
+			_, err := os.Stat(filepath.Join(live, id+".resume"))
+			return err
+		}); err != nil {
+			return err
+		}
+		if _, err := settle(old, "ready/A/B"); err != nil {
+			return err
+		}
+		if err := os.Rename(filepath.Join(dir, old+".json"), filepath.Join(live, "recovered.json")); err != nil {
+			return err
+		}
+	}
 	req := &api.ResetWorkflowExecutionRequest{
 		Namespace: ns, WorkflowExecution: &common.WorkflowExecution{WorkflowId: id, RunId: old},
 		RequestId: uuid.NewString(), Reason: "canary signal boundary", WorkflowTaskFinishEventId: point,

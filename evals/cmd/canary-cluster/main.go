@@ -243,6 +243,13 @@ func run() error {
 	if mode != "" {
 		cmd.Env = append(cmd.Env, mode)
 	}
+	if mode == "CANARY_RESET_HANDOFF=true" {
+		cmd.Env = append(cmd.Env, "CANARY_RESET_SIGNALS=true")
+		if err := replace(ctx, c, impl, "history", dir, cmd, check); err != nil {
+			return err
+		}
+		return check("after")
+	}
 	if batchCancel {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")
 		if batchQuery {
@@ -318,12 +325,13 @@ func main() {
 // scenarios keep their own option combinations and subprocess environment.
 func dedicatedMode(arm, live string, env []string) (string, error) {
 	const reset = "CANARY_RESET_SIGNALS=true"
+	const handoff = "CANARY_RESET_HANDOFF=true"
 	const search = "CANARY_SEARCH_ATTRIBUTES=true"
 	const local = "CANARY_LOCAL_ACTIVITY=true"
 	var mode string
 	for _, entry := range env {
 		switch entry {
-		case reset, search, local:
+		case reset, search, local, handoff:
 			mode = entry
 		}
 	}
@@ -331,6 +339,10 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 		return "", nil
 	}
 	mixed := mode == reset && (arm == "grgg" || arm == "rggg" || arm == "rrgg")
+	if mode == handoff && arm != "gggg" && arm != "grgg" {
+		return "", fmt.Errorf("reset handoff requires Go peers")
+	}
+	mixed = mixed || (mode == handoff && arm == "grgg")
 	if live != "" || (arm != "gggg" && arm != "rrrr" && !mixed) {
 		return "", fmt.Errorf("unsupported static arm %s for %s", arm, mode)
 	}

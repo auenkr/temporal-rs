@@ -57,6 +57,24 @@ func checkReset(dir string) error {
 	if err := validateReset(l, s, old, next, point); err != nil {
 		return err
 	}
+	if os.Getenv("CANARY_RESET_HANDOFF") == "true" {
+		var held openProof
+		if err := read(dir, "live/reset-signals-after-sql.json", &held); err != nil {
+			return err
+		}
+		if held.Run != old || held.Namespace != s.Namespace || held.Next != 13 ||
+			held.Shard != s.Current[0].Shard || held.Branch != s.Nodes[old][0].Branch {
+			return fmt.Errorf("held branch changed before reset")
+		}
+		var fork string
+		for _, b := range s.Nodes[old] {
+			if b.Branch != held.Branch {
+				fork = b.Branch
+				break
+			}
+		}
+		fmt.Fprintf(os.Stderr, "reset tree=%s original=%s forked=%s\n", old, held.Branch, fork)
+	}
 	s.Current[0].ID = old
 	if err := validateReset(l, s, old, next, point); err == nil || err.Error() != "reset current" {
 		return fmt.Errorf("stale current control: %v", err)

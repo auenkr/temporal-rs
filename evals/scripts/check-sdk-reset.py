@@ -22,9 +22,9 @@ def decode(payloads):
     return json.loads(base64.b64decode(payload["data"], validate=True))
 
 
-def check(d, arm):
+def check(d, arm, live=None):
     before = d["before.json"]
-    require(before == d["after.json"] and set(before) == set(sdk["ROLES"]) and
+    require((live is not None or before == d["after.json"]) and set(before) == set(sdk["ROLES"]) and
             len({row["pid"] for row in before.values()}) == 4, "processes")
     req = d["request.json"]
     ns = req["namespace"]
@@ -40,6 +40,8 @@ def check(d, arm):
     require(point == len(prefix) + 1 and not req.get("resetReapplyExcludeTypes")
             and not req.get("resetReapplyType"), "reset point")
     base, reset = (d[x + ".json"]["events"] for x in (old, new))
+    if live is not None:
+        verify_swap(live, before, d["after.json"], arm, old, base)
     for events, types in ((base, base_types), (reset, reset_types)):
         require([(int(e["eventId"]), e["eventType"]) for e in events] ==
                 list(enumerate(["EVENT_TYPE_" + t for t in types], 1)), "history sequence")
@@ -70,7 +72,45 @@ def check(d, arm):
     return ns, old, new
 
 
-def controls(d, arm, old, new):
+def verify_swap(live, before, after, arm, old, base):
+    require(live["reset-signals-before.json"] == before and live["reset-signals-after.json"] == after,
+            "handoff manifests")
+    impl = "rust" if arm == "gggg" else "go"
+    pid = after["history"]["pid"]
+    replacement = dict(before["history"], impl=impl, pid=pid, path=os.environ[impl.upper() + "_SERVER"])
+    require(arm in ("gggg", "grgg") and type(pid) is int and pid > 0 and
+            pid not in {p["pid"] for p in before.values()} and after == dict(before, history=replacement),
+            "replacement identity")
+    require(live["resume"] == ["reset-signals", old] and
+            live["committed.json"]["events"] == live["recovered.json"]["events"] == base[:12],
+            "handoff history")
+    held = live["reset-signals-before-sql.json"]
+    require(held == live["reset-signals-after-sql.json"] and held["Workflow"] == "reset-signals" and
+            held["Run"] == old and held["Next"] == 13 and uuid.UUID(held["Branch"]).int and
+            held["Shard"] > 0 and len(held["HistorySHA256"]) == 64, "held SQL")
+
+
+def swap_controls(d, arm, live, old):
+    for reason, mutate in [
+        ("handoff manifests", lambda b: b["reset-signals-before.json"]["frontend"].update(pid=0)),
+        ("replacement identity", lambda b: b["reset-signals-after.json"]["history"].update(
+            pid=d["before.json"]["history"]["pid"])),
+        ("replacement identity", lambda b: b["reset-signals-after.json"]["matching"].update(pid=0)),
+        ("handoff history", lambda b: b["recovered.json"]["events"].pop()),
+        ("handoff history", lambda b: b["resume"].reverse()),
+        ("held SQL", lambda b: b["reset-signals-after-sql.json"].update(Branch=old+"-wrong")),
+    ]:
+        bad = copy.deepcopy(live)
+        mutate(bad)
+        try:
+            verify_swap(bad, d["before.json"], bad["reset-signals-after.json"], arm, old, d[old+".json"]["events"])
+        except ValueError as error:
+            require(str(error) == reason, f"unexpected swap rejection {error}")
+        else:
+            raise ValueError(f"accepted {reason}")
+
+
+def controls(d, arm, old, new, live=None):
     for reason, mutate in [
         ("reset point", lambda b: b["request.json"].update(workflowTaskFinishEventId="4")),
         ("changed prefix", lambda b: b[new+".json"]["events"][0].update(eventTime="invalid")),
@@ -84,7 +124,7 @@ def controls(d, arm, old, new):
         bad = copy.deepcopy(d)
         mutate(bad)
         try:
-            check(bad, arm)
+            check(bad, arm, live)
         except ValueError as error:
             require(str(error) == reason, f"unexpected rejection {error}")
         else:
@@ -106,12 +146,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("--mixed", action="store_true")
+    parser.add_argument("--handoff", action="store_true")
     parser.add_argument("--homogeneous", type=Path, help="separate verified baseline archive")
     args = parser.parse_args()
     require(args.mixed or not args.homogeneous, "separate baseline requires mixed mode")
+    require(not (args.mixed and args.handoff), "handoff and mixed are separate")
     seen = set()
     failures = []
-    arms = ["gggg", "rrrr"]
+    arms = ["gggg", "grgg"] if args.handoff else ["gggg", "rrrr"]
     if args.mixed:
         arms.extend(["grgg", "rggg", "rrgg"])
     for arm in arms:
@@ -121,12 +163,23 @@ if __name__ == "__main__":
                 require(not (root / arm).exists(), "ambiguous baseline")
                 root = args.homogeneous
             data = sdk["read"](root / arm)
-            ns, old, new = check(data, arm)
+            live = None
+            if args.handoff:
+                path = root / arm / "live"
+                live = sdk["read"](path)
+                live["resume"] = sdk["load"](path / "reset-signals.resume")
+            ns, old, new = check(data, arm, live)
             summary = (root / f"sql-{arm}.txt").read_text()
             sql_ns = sql_identity(summary, arm, old, new)
             require(seen.isdisjoint((ns, old, new, sql_ns)), "shared evidence")
             seen.update((ns, old, new, sql_ns))
-            controls(data, arm, old, new)
+            controls(data, arm, old, new, live)
+            if live is not None:
+                held = live["reset-signals-before-sql.json"]
+                require(str(sql_ns) == held["Namespace"], "SQL namespace changed")
+                swap_controls(data, arm, live, old)
+                print(arm, "History", data["before.json"]["history"]["pid"], "->",
+                      data["after.json"]["history"]["pid"], "branch", held["Branch"], "handoff_controls=6")
             try:
                 sql_identity(summary.replace(f"current={new}", f"current={old}"), arm, old, new)
             except ValueError as error:
