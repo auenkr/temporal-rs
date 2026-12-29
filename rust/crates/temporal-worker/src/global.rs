@@ -32,6 +32,7 @@ pub use reclaim_pages::VisibilityPages;
 #[cfg(test)]
 mod isolation;
 pub mod migration;
+mod parent_registration;
 mod scanners;
 pub use deletion::{
     ReclaimVisibility, register_cache_refresh_interval, register_namespace_lookup,
@@ -326,6 +327,9 @@ impl NamespaceRuntime for Global {
         let signal = wake.clone();
         let (_, _subscription) = enabled.subscribe((), move |_| signal.notify_one());
         while !stop.is_cancelled() {
+            let parent_enabled = enabled.get();
+            let queues = self.queues(parent_enabled);
+            parent_registration::validate(&queues, parent_enabled)?;
             // Drain the startup RPC before winding down the queue workers.
             let group = CancellationToken::new();
             let startup = stop.child_token();
@@ -355,7 +359,6 @@ impl NamespaceRuntime for Global {
                 })
             });
             let mut tasks = JoinSet::new();
-            let queues = self.queues(enabled.get());
             let leases = worker::HeartbeatGroup::new(&self.namespace, queues.len());
             for (queue, registry) in queues {
                 let mut options = self.options(queue, &plan.options.identity);

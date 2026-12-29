@@ -84,6 +84,16 @@ impl Registry {
         self.caller = Some(caller);
     }
 
+    /// Inspect workflow registrations without dispatching user code.
+    pub fn workflow_names(&self) -> impl Iterator<Item = &str> {
+        self.workflows.keys().map(String::as_str)
+    }
+
+    /// Inspect activity registrations independently of workflow registrations.
+    pub fn activity_names(&self) -> impl Iterator<Item = &str> {
+        self.activities.keys().map(String::as_str)
+    }
+
     pub(crate) fn has_workflows(&self) -> bool {
         !self.workflows.is_empty()
     }

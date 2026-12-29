@@ -13,6 +13,46 @@ use temporal_workflow::{ActivityContext, Error};
 
 struct Offline;
 
+#[tokio::test]
+async fn parent_registration_tracks_enablement_and_rejects_queue_aliases() {
+    let global = isolated("evals-parent-registration");
+    let mut queues = global.queues(false);
+    let check = parent_registration::validate;
+    check(&queues, false).unwrap();
+    assert!(check(&queues, true).is_err());
+    queues = global.queues(true);
+    check(&queues, true).unwrap();
+    assert!(check(&queues, false).is_err());
+    let parent = queues
+        .iter()
+        .find(|(name, _)| *name == parent_close::TASK_QUEUE)
+        .unwrap()
+        .clone();
+    queues.push(parent.clone());
+    assert!(check(&queues, true).is_err());
+    queues.pop();
+    queues.push(("another-queue", parent.1));
+    assert!(check(&queues, true).is_err());
+}
+
+#[test]
+fn parent_registration_requires_exact_handlers_by_poll_kind() {
+    let queue = parent_close::TASK_QUEUE;
+    let mut registry = Registry::new();
+    let check = |r: &Registry| parent_registration::validate(&[(queue, r.clone())], true);
+    assert!(check(&registry).is_err());
+    parent_close::register_workflow(&mut registry);
+    assert!(check(&registry).is_err());
+    registry.activity(parent_close::ACTIVITY, |_, _| async { Ok(None) });
+    check(&registry).unwrap();
+    registry.activity("alias", |_, _| async { Ok(None) });
+    assert!(check(&registry).is_err());
+    let mut swapped = Registry::new();
+    swapped.workflow(parent_close::ACTIVITY, |_, _| async { Ok(None) });
+    swapped.activity(parent_close::WORKFLOW, |_, _| async { Ok(None) });
+    assert!(check(&swapped).is_err());
+}
+
 #[async_trait]
 impl temporal_worker_versioning::search_attributes::WorkflowCounter for Offline {
     async fn count_workflows(
