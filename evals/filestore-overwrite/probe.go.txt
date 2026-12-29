@@ -1,0 +1,66 @@
+
+func TestOverwriteProbe(t *testing.T) {
+	root := os.Getenv("ROOT")
+	seed := os.Getenv("SEED")
+	phase := os.Getenv("PHASE")
+	history := os.Getenv("KIND") == "history"
+	if phase == "write" {
+		name := constructHistoryFilename("ns", "workflow/雪", "run", 10)
+		if !history {
+			name = filepath.Join("ns", constructVisibilityFilename(time.Unix(1700000001, 123456789), "run"))
+		}
+		data, err := os.ReadFile(filepath.Join(seed, name))
+		require.NoError(t, err)
+		require.NoError(t, writeFile(filepath.Join(root, name), data, 0600))
+		return
+	}
+	uri, err := archiver.NewURI("file://" + root)
+	require.NoError(t, err)
+	ref, err := archiver.NewURI("file://" + seed)
+	require.NoError(t, err)
+	if history {
+		version := int64(10)
+		req := &archiver.GetHistoryRequest{NamespaceID: "ns", WorkflowID: "workflow/雪", RunID: "run", PageSize: 10, CloseFailoverVersion: &version}
+		store := &historyArchiver{}
+		got, err := store.Get(t.Context(), uri, req)
+		if phase == "removed" || phase == "empty" {
+			require.Error(t, err)
+			t.Logf("Get %v", err)
+			if phase == "removed" {
+				require.Equal(t, codes.NotFound, serviceerror.ToStatus(err).Code())
+			} else {
+				require.Equal(t, codes.Internal, serviceerror.ToStatus(err).Code())
+			}
+			return
+		}
+		require.NoError(t, err)
+		want, err := store.Get(t.Context(), ref, req)
+		require.NoError(t, err)
+		require.Len(t, got.HistoryBatches, 3)
+		require.Empty(t, got.NextPageToken)
+		for i, batch := range got.HistoryBatches {
+			require.True(t, proto.Equal(batch, want.HistoryBatches[i]))
+		}
+		return
+	}
+	store := &visibilityArchiver{logger: log.NewNoopLogger(), queryParser: NewQueryParser()}
+	req := &archiver.QueryVisibilityRequest{NamespaceID: "ns", PageSize: 10}
+	got, err := store.Query(t.Context(), uri, req, searchattribute.TestNameTypeMap())
+	if phase == "empty" {
+		require.Error(t, err)
+		t.Logf("Query %v", err)
+		require.Equal(t, codes.Internal, serviceerror.ToStatus(err).Code())
+		return
+	}
+	require.NoError(t, err)
+	require.Empty(t, got.NextPageToken)
+	if phase == "removed" {
+		require.Empty(t, got.Executions)
+		t.Log("Query returned zero executions")
+		return
+	}
+	want, err := store.Query(t.Context(), ref, req, searchattribute.TestNameTypeMap())
+	require.NoError(t, err)
+	require.Len(t, got.Executions, 1)
+	require.True(t, proto.Equal(got.Executions[0], want.Executions[0]))
+}

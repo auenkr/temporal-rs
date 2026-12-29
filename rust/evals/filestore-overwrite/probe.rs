@@ -1,0 +1,58 @@
+use std::{env, path::PathBuf};
+use temporal_common::{archival::*, error::ErrorKind};
+
+#[test]
+fn probe() {
+    let seed = PathBuf::from(env::var_os("SEED").unwrap());
+    let root = PathBuf::from(env::var_os("ROOT").unwrap());
+    let phase = env::var("PHASE").unwrap();
+    if env::var("KIND").unwrap() == "history" {
+        let req = HistoryRequest {
+            namespace_id: "ns", workflow_id: "workflow/雪", run_id: "run",
+            close_failover_version: Some(10), next_page_token: None, page_size: 10,
+        };
+        let want = read_history_page(&seed, &req).unwrap().batches;
+        assert_eq!(want.len(), 3);
+        if phase == "write" {
+            let archive = ArchiveRequest {
+                namespace_id: "ns", workflow_id: "workflow/雪", run_id: "run",
+                close_failover_version: 10, next_event_id: 5,
+            };
+            write_history(&root, &archive, &want).unwrap();
+            return;
+        }
+        let got = read_history_page(&root, &req);
+        if phase == "removed" || phase == "empty" {
+            let err = got.err().unwrap();
+            println!("history {:?}", err.kind());
+            assert!(matches!((phase.as_str(), err.kind()),
+                ("removed", ErrorKind::NotFound(_)) | ("empty", ErrorKind::Internal)));
+        } else {
+            let page = got.unwrap();
+            assert_eq!(page.batches, want);
+            assert!(page.next_page_token.is_none());
+        }
+    } else {
+        let want = read_visibility_page(&seed, "ns", 10, &[]).unwrap().records;
+        assert_eq!(want.len(), 1);
+        if phase == "write" {
+            write_visibility(&root, &want[0], 0o600, 0o700).unwrap();
+            return;
+        }
+        let got = read_visibility_page(&root, "ns", 10, &[]);
+        if phase == "empty" {
+            let err = got.err().unwrap();
+            println!("visibility {:?}", err.kind());
+            assert!(matches!(err.kind(), ErrorKind::Internal));
+        } else {
+            let page = got.unwrap();
+            assert!(page.next_page_token.is_empty());
+            if phase == "removed" {
+                assert!(page.records.is_empty());
+                println!("visibility returned zero records");
+            } else {
+                assert_eq!(page.records, want);
+            }
+        }
+    }
+}
