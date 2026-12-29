@@ -35,11 +35,12 @@ func SchedulerRetryHandoff(owner string) []Scenario {
 			return schedulerRetry(ctx, env, from, to, limit)
 		}}
 	}
+	// The cluster stops after the last one. Those with a limit have only just restarted Frontend by then.
 	return []Scenario{
-		scenario("scheduler_retry_return", owner, cluster.Go, false),
-		scenario("scheduler_retry_takeover", cluster.Go, owner, false),
 		scenario("scheduler_retry_limit_return", owner, cluster.Go, true),
 		scenario("scheduler_retry_limit_takeover", cluster.Go, owner, true),
+		scenario("scheduler_retry_return", owner, cluster.Go, false),
+		scenario("scheduler_retry_takeover", cluster.Go, owner, false),
 	}
 }
 
