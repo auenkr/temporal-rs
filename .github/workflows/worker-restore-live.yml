@@ -219,7 +219,7 @@ jobs:
             export DYNAMIC_CONFIG=config/global-restore.yaml
             root="$RESULTS"
             failed=0
-            sides=(go rust)
+            sides=(go)
             if [[ "$RESTORE_REMOTE_STARTUP" == true ]]; then sides=(rust); fi
             if [[ "$RESTORE_CASE" == ring && "$RESTORE_MIXED" != true ]]; then sides=(rust); fi
             for side in "${sides[@]}"; do

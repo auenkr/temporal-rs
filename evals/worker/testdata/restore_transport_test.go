@@ -615,6 +615,21 @@ func TestRestoreTransport(t *testing.T) {
 	a.env = append(a.env, "WORKER_GRPC_PORT=9239", "WORKER_MEMBERSHIP_PORT=8939", "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
 	startup := os.Getenv("RESTORE_REMOTE_STARTUP") == "true"
 	takeover := os.Getenv("RESTORE_MIDTAKEOVER") == "true"
+	if takeover {
+		// The standby History cache may still be at version zero on the first RPC.
+		must(awaitRestore(ctx, "standby running before takeover workload", func(ctx context.Context) error {
+			ns, err := admin.NewAdminServiceClient(b.conn).GetNamespace(ctx, get)
+			if err != nil {
+				return err
+			}
+			if ns.Info.Id != id || ns.ConfigVersion != job.RestoreVersion || !proto.Equal(ns.RestoreInfo, before.RestoreInfo) {
+				return fmt.Errorf("standby version=%d restore=%v", ns.ConfigVersion, ns.RestoreInfo)
+			}
+			return nil
+		}))
+		// Allow two configured one-second namespace registry refresh intervals.
+		time.Sleep(2 * time.Second)
+	}
 	midjoin := os.Getenv("RESTORE_MIDJOIN") == "true"
 	exclude := os.Getenv("RESTORE_EXCLUDE") == "true"
 	outage := os.Getenv("RESTORE_OUTAGE") == "true"
