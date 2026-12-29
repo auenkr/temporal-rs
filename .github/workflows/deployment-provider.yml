@@ -1,7 +1,13 @@
 name: Isolated deployment provider
 on:
+  push:
+    branches: [wip/dec29-deployment-interrupt]
   workflow_dispatch:
     inputs:
+      interrupt:
+        description: Crash the Worker during public deletion and replace it with the other implementation
+        type: boolean
+        default: false
       public_delete:
         description: Exercise Frontend deletion instead of direct updates
         type: boolean
@@ -32,7 +38,8 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       DEPLOYMENT_DELETE: '1'
-      DEPLOYMENT_PUBLIC_DELETE: ${{ inputs.public_delete && '1' || '0' }}
+      DEPLOYMENT_INTERRUPT: ${{ (github.event_name == 'push' || inputs.interrupt) && '1' || '0' }}
+      DEPLOYMENT_PUBLIC_DELETE: ${{ (github.event_name == 'push' || inputs.interrupt || inputs.public_delete) && '1' || '0' }}
       EVALS_SCENARIO: deployment_provider
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
@@ -52,8 +59,8 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/deployment_{provider,delete}_test.go
-          cp worker/testdata/deployment_{provider,delete}_test.go cmd/evals/
+          gofmt -w worker/testdata/deployment_{provider,delete,interrupt}_test.go
+          cp worker/testdata/deployment_{provider,delete,interrupt}_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provider.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -87,15 +94,22 @@ jobs:
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/provider.test -test.v -test.timeout=7m -test.run '^TestDeploymentProvider$' | tee "$RESULTS/provider.log"
             grep -F -- '--- PASS: TestDeploymentProvider' "$RESULTS/provider.log"
-            test "$(grep -c 'verified deletion controller=' "$RESULTS/provider.log")" = 2
-            if [[ "$DEPLOYMENT_PUBLIC_DELETE" == 1 ]]; then
-              test "$(grep -c 'verified public FailedPrecondition' "$RESULTS/provider.log")" = 2
-              test "$(grep -c 'verified public repeat' "$RESULTS/provider.log")" = 2
+            local spares=2 denials=2
+            if [[ "$DEPLOYMENT_INTERRUPT" == 1 ]]; then
+              spares=1
+              denials=3
+              grep -F 'verified interruption accepted=true attempt=2 timeout=start_to_close completions=1' "$RESULTS/provider.log"
             fi
-            grep -oE 'verified (provider|deletion|public) .*' "$RESULTS/provider.log" > "$RESULTS/outcome"
+            test "$(grep -c 'verified deletion controller=' "$RESULTS/provider.log")" = "$spares"
+            if [[ "$DEPLOYMENT_PUBLIC_DELETE" == 1 ]]; then
+              test "$(grep -c 'verified public FailedPrecondition' "$RESULTS/provider.log")" = "$denials"
+              test "$(grep -c 'verified public repeat' "$RESULTS/provider.log")" = "$spares"
+            fi
+            grep -oE 'verified (provider|deletion|public|interruption) .*' "$RESULTS/provider.log" > "$RESULTS/outcome"
             diff -u "$root/go-go/outcome" "$RESULTS/outcome"
           }
           for frontend in go rust; do
+            if [[ "$frontend" == rust && "$DEPLOYMENT_INTERRUPT" == 1 ]]; then break; fi
             if [[ "$frontend" == rust && "$DEPLOYMENT_PUBLIC_DELETE" != 1 ]]; then break; fi
             for impl in go rust; do
               run_case "$impl" "$frontend"

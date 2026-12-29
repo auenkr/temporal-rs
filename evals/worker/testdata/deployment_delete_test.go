@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	controller "go.temporal.io/auto-scaled-workers/wci/workflow"
 	wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	d "go.temporal.io/server/api/deployment/v1"
@@ -28,11 +30,15 @@ func deletePublicVersion(t *testing.T, ctx context.Context, cli client.Client, n
 	build, ok := strings.CutPrefix(key, name+".")
 	require.True(t, ok)
 	require.NotEmpty(t, build)
+	return requestPublicDelete(ctx,cli,ns,name,build)
+}
+
+func requestPublicDelete(ctx context.Context,cli client.Client,ns,name,build string)error{
 	resp, err := cli.WorkflowService().DeleteWorkerDeploymentVersion(ctx, &workflowservice.DeleteWorkerDeploymentVersionRequest{
 		Namespace: ns, Identity: "operator", DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: name, BuildId: build},
 	})
-	if err == nil {
-		require.NotNil(t, resp)
+	if err == nil && resp==nil {
+		return errors.New("missing public deletion response")
 	}
 	return err
 }
@@ -43,15 +49,21 @@ func spareController(ctx workflow.Context, args *wci.WorkerControllerInstanceWor
 	}, func() bool { return false }, func() int { return 100 }, func() time.Duration { return time.Hour }, args, &controller.Activities{})
 }
 
-func deleteSpares(t *testing.T, ctx context.Context, cli client.Client, queues matching.MatchingServiceClient, ns, nsID, name, parent string, remove func(string) error, state func() *d.WorkerDeploymentLocalState) {
+func deleteSpares(t *testing.T, ctx context.Context, cli client.Client, queues matching.MatchingServiceClient, ns, nsID, name, parent string, remove func(string) error, state func() *d.WorkerDeploymentLocalState, swap *deletionSwap) {
 	t.Helper()
 	require.True(t, strings.HasPrefix(ns, "evals-deployment-"))
 	const cq = "eval-delete-controller"
-	cw := worker.New(cli, cq, worker.Options{})
+	options:=worker.Options{}
+	builds:=[]string{"absent","attached"}
+	if swap!=nil{
+		options.Interceptors=[]interceptor.WorkerInterceptor{&deletionGate{}}
+		builds=[]string{"attached"}
+	}
+	cw := worker.New(cli, cq, options)
 	cw.RegisterWorkflowWithOptions(spareController, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
 	require.NoError(t, cw.Start())
 	defer cw.Stop()
-	for _, build := range []string{"absent", "attached"} {
+	for _, build := range builds {
 		q := "never-polled-" + build
 		key := name + "." + build
 		id := wd.GenerateVersionWorkflowID(name, build)
@@ -78,7 +90,15 @@ func deleteSpares(t *testing.T, ctx context.Context, cli client.Client, queues m
 			_, err = cli.QueryWorkflow(ctx, controllerID, cr.GetRunID(), wci.QueryDescribeWorkerControllerInstance)
 			require.NoError(t, err)
 		}
-		require.NoError(t, remove(key))
+		if swap!=nil{
+			swap.interrupt(t,ctx,cli,ns,name,build,id,cr)
+			for deadline:=time.Now().Add(45*time.Second);state().Versions[key]!=nil;{
+				require.True(t,time.Now().Before(deadline),"parent deletion stalled")
+				time.Sleep(200*time.Millisecond)
+			}
+		} else {
+			require.NoError(t, remove(key))
+		}
 		require.NoError(t, cli.GetWorkflow(ctx, id, "").Get(ctx, nil))
 		if cr != nil {
 			require.NoError(t, cr.Get(ctx, nil))
