@@ -1,9 +1,6 @@
 name: Matching live eager backlog
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-matching-eager-live]
-    paths: [.github/workflows/matching-eager-live.yml]
 permissions:
   contents: read
 jobs:

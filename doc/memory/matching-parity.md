@@ -61,6 +61,34 @@ and 1/1/0 for default/1/5. Immediate repeats yielded zero throughout
 within one second. The next live check should exercise a versioned queue
 sharing the default backlog with an actively ramping deployment.
 
+### Live backlog change during an eager grant
+
+[Actions 52542269722](https://github.com/auenkr/temporal-rs/actions/runs/52542269722/job/162562843736)
+passed at `6158d00a8` with the fix from `835f49249`.
+[Artifact 18154551085](https://github.com/auenkr/temporal-rs/actions/runs/52542269722/artifacts/18154551085)
+retains the binary hashes, service identities, queue and run IDs and results
+for seven days. The [manual workflow](../../.github/workflows/matching-eager-live.yml)
+uses disposable PostgreSQL databases and Go peers. The Go overlay and
+runner-only Rust edit pause four-item requests after the first decision.
+Neither changes the priority lookup, grant count or queue state.
+
+On each fresh queue the client added a priority-2 activity through
+`AddActivityTask` while the equal-priority (3) grants were paused. A separate
+two-item grant had to return 0/1 for default/version before release and
+again after completion. The five-second negligible backlog age stayed
+at its default. The paused request had to remain outstanding until release.
+
+| Physical queue order | Go Matching | Rust Matching |
+|---|---|---|
+| default, version, default, version | 1/1/1/1 | 1/1/1/1 |
+| version, default, version, default | 1/0/1/0 | 1/0/1/0 |
+
+The first order shows that an initially empty default queue retained its
+decision. The reverse order shows that the default queue was sampled
+independently when first reached. The version was outside current and
+ramping deployments. Shared default backlog during ramping, actual History
+activity execution and the pre-fix live behavior remain untested.
+
 ## Runtime evidence
 
 Main CI 51923683157, artifact 17905079949, records `baseline.json` and `rust_matching.json`. Both passed 22 scenarios. Matching PID 10163 used temporal-server-go in the baseline. Candidate PID 16628 used rust/target/release/temporal-server alongside Go Frontend 16645, History 16644 and Worker 16646. Fresh databases isolate each run. Neither the mixed swaps nor the opt-in Rust Worker count here.
