@@ -55,3 +55,9 @@ injected, so the paired probe covers the final status, not a successful reload.
 
 `history-activity-retry-parity.yml` runs rustfmt, Clippy, the History tests and
 the start, force, by-ID and terminal comparisons from one build.
+
+Run `52585323110` on `7bc1ea189`: the start, force, by-ID and terminal comparisons
+passed on all-Go and with Rust History, including the backoff and event-six cases.
+Clippy and the History tests passed. Its formatting step failed only on
+`nexus_cancel.rs`, which is the same on main; the workflow now checks the format of
+`temporal-history` alone.
