@@ -38,6 +38,14 @@ func preflightBatch(ctx context.Context, c client.Client, ns, dir, query string,
 			seen := map[string]string{}
 			tokens := map[string]bool{}
 			for {
+				// Keep the SDK scans from consuming the Worker's visibility burst.
+				if os.Getenv("CANARY_BATCH_ALIGNED") == "true" {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(500 * time.Millisecond):
+					}
+				}
 				page, err := c.ListWorkflow(ctx, request)
 				if err != nil {
 					return err
@@ -73,6 +81,13 @@ func preflightBatch(ctx context.Context, c client.Client, ns, dir, query string,
 		})
 		if err != nil {
 			return err
+		}
+	}
+	if os.Getenv("CANARY_BATCH_ALIGNED") == "true" {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
 		}
 	}
 	return write(dir, "preflight.json", proof)
