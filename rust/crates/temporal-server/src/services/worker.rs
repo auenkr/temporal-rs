@@ -26,9 +26,9 @@ use temporal_membership::ServiceName;
 #[cfg(feature = "worker-batch")]
 use temporal_membership::ServiceResolver;
 #[cfg(feature = "worker-batch")]
-use temporal_proto::temporal::server::api::adminservice::v1::admin_service_server::AdminService;
-#[cfg(feature = "worker-batch")]
 use temporal_namespace_store::replication::TaskExecutor;
+#[cfg(feature = "worker-batch")]
+use temporal_proto::temporal::server::api::adminservice::v1::admin_service_server::AdminService;
 use temporal_worker::replicator;
 use temporal_worker::runtime::{NamespaceManager, NamespaceRuntime};
 #[cfg(feature = "worker-batch")]
@@ -520,7 +520,9 @@ async fn with_history_inventory(
             .get()
             <= 0
     {
-        return Err("history scanner requires isolated loopback SQL and positive scanner QPS".into());
+        return Err(
+            "history scanner requires isolated loopback SQL and positive scanner QPS".into(),
+        );
     }
     let shards = std::num::NonZeroU32::new(
         u32::try_from(persistence.num_history_shards).map_err(|e| e.to_string())?,
@@ -561,7 +563,9 @@ fn history_inventory_enabled(
             return Err("retention requires the exact enabled history scanner namespace".into());
         }
     } else if active && verify {
-        return Err("history scanner requires disabled retention verification without Admin".into());
+        return Err(
+            "history scanner requires disabled retention verification without Admin".into(),
+        );
     }
     Ok(active)
 }
@@ -593,7 +597,8 @@ mod history_inventory_tests {
         for opt in [false, true] {
             for enabled in [false, true] {
                 for verify in [false, true] {
-                    let check = |scope| history_inventory_enabled(name, scope, opt, enabled, verify);
+                    let check =
+                        |scope| history_inventory_enabled(name, scope, opt, enabled, verify);
                     assert!(check(Some("evals-other")).is_err());
                     let authorized = opt && enabled && verify;
                     assert_eq!(check(Some(name)).ok(), authorized.then_some(true));
