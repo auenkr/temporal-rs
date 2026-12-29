@@ -182,9 +182,9 @@ func (s *controllerSwitch) advance(next string) {
 	require.Equal(t, s.identity, last)
 	require.Equal(t, 1, updates)
 	if timerMode() && (s.identity == "go-switch-add" || s.identity == "rust-switch-patch") {
-		require.Equal(t, 4, checks)
+		require.Equal(t, len(timerCalls())+2, checks)
 		require.Equal(t, 4, timers)
-		require.Equal(t, []string{"PullStats", "ValidateSpec", "ValidateSpec", "InvokeWorkersToRegisterTaskQueues"}, actions)
+		require.Equal(t, append(timerCalls(), "ValidateSpec", "InvokeWorkersToRegisterTaskQueues"), actions)
 	} else {
 		require.Equal(t, 2, checks)
 		require.Equal(t, 2, timers)

@@ -2,6 +2,10 @@ name: Isolated controller provisioning
 on:
   workflow_dispatch:
     inputs:
+      controller_actions:
+        description: Exercise bounded no-sync scaling decisions on the private timer queue
+        type: boolean
+        default: false
       controller_timers:
         description: Fire private controller timers across both replacements
         type: boolean
@@ -46,11 +50,12 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
-      CONTROLLER_TIMERS: ${{ inputs.controller_timers && '1' || '0' }}
+      CONTROLLER_ACTIONS: ${{ inputs.controller_actions && '1' || '0' }}
+      CONTROLLER_TIMERS: ${{ (inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
       CONTROLLER_INTERRUPT: ${{ inputs.controller_interrupt && '1' || '0' }}
-      CONTROLLER_SWITCH: ${{ (inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
-      PROVISION_SCALING: ${{ (inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
-      PROVISION_RUST_CONTROLLER: ${{ (inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
+      CONTROLLER_SWITCH: ${{ (inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
+      PROVISION_SCALING: ${{ (inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
+      PROVISION_RUST_CONTROLLER: ${{ (inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results
@@ -72,10 +77,13 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/{deployment_provision,controller_switch,controller_interrupt,controller_timers}_test.go
+          gofmt -w worker/testdata/{deployment_provision,controller_switch,controller_interrupt,controller_timers,controller_actions}_test.go
           git diff -- worker/testdata > "$RESULTS/go-format.patch"
-          cp worker/testdata/{deployment_provision,controller_switch,controller_interrupt,controller_timers}_test.go cmd/evals/
+          cp worker/testdata/{deployment_provision,controller_switch,controller_interrupt,controller_timers,controller_actions}_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provision.test ./cmd/evals
+          if [[ "$CONTROLLER_ACTIONS" == 1 ]]; then
+            ../bin/provision.test -test.run '^TestControllerBounds$' -test.v
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -87,6 +95,9 @@ jobs:
           cp crates/temporal-worker/{tests/fixtures,examples}/provision_live.rs
           cargo test --locked -p temporal-worker --lib deployment::workflow::provision::tests
           cargo test --locked -p temporal-worker --lib deployment::workflow::controller::tests
+          if [[ "$CONTROLLER_ACTIONS" == 1 ]]; then
+            cargo test --locked -p temporal-worker --lib deployment::workflow::controller::tests::pinned_bounds -- --ignored
+          fi
           cargo build --locked -p temporal-worker --features sdk --example provision_live
           cargo clippy --locked -p temporal-worker --lib -- -D warnings
       - working-directory: go
@@ -108,6 +119,10 @@ jobs:
             test "$(grep -c 'verified switch ' "$RESULTS/live.log")" = 4
             if [[ "$CONTROLLER_TIMERS" == 1 ]]; then
               test "$(grep -c 'verified fired timers ' "$RESULTS/live.log")" = 2
+            fi
+            if [[ "$CONTROLLER_ACTIONS" == 1 ]]; then
+              test "$(grep -c 'verified bounded invocation ' "$RESULTS/live.log")" = 2
+              test "$(find "$RESULTS" -name '*.invoke' | wc -l)" = 2
             fi
             expected=4
             if [[ "$CONTROLLER_INTERRUPT" == 1 ]]; then

@@ -104,7 +104,11 @@ async fn main() -> anyhow::Result<()> {
         anyhow::ensure!(env::var("PROVISION_SCALING")? == "1");
         let register = if env::var("CONTROLLER_TIMERS").as_deref() == Ok("1") {
             anyhow::ensure!(switching && env::var("CONTROLLER_INTERRUPT").as_deref() != Ok("1"));
-            temporal_worker::deployment::workflow::register_test_controller_timers
+            if env::var("CONTROLLER_ACTIONS").as_deref() == Ok("1") {
+                temporal_worker::deployment::workflow::register_test_controller_actions
+            } else {
+                temporal_worker::deployment::workflow::register_test_controller_timers
+            }
         } else {
             temporal_worker::deployment::workflow::register_test_controller
         };
@@ -132,6 +136,53 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         anyhow::ensure!(identity.starts_with("rust-switch-"));
+        if env::var("CONTROLLER_ACTIONS").as_deref() == Ok("1") {
+            anyhow::ensure!(env::var("CONTROLLER_TIMERS")? == "1");
+            let scope = namespace.clone();
+            registry.activity("InvokeWorker", move |ctx, input| {
+                let allowed = ctx.info.namespace == scope
+                    && ctx.info.task_queue == "eval-controller-switch"
+                    && ctx.info.workflow_type == "temporal-sys-worker-controller-instance-workflow"
+                    && ctx.info.workflow_execution.workflow_id
+                        == "temporal-sys-worker-controller-instance:eval-rust-created:created"
+                    && ctx.info.attempt == 1;
+                async move {
+                    use base64::{Engine, engine::general_purpose::STANDARD};
+                    use std::io::Write;
+                    use temporal_workflow::{Error, value};
+                    let invalid = || {
+                        Error::application("invalid simulated invocation", "ProviderFixture", true)
+                    };
+                    let req: serde_json::Value =
+                        value::from_json(value::first(input.as_ref())).map_err(|_| invalid())?;
+                    let compute = &req["compute_config"];
+                    if !allowed
+                        || compute["provider_type"] != "test-invoke"
+                        || !compute["nexus_endpoint"].is_null()
+                    {
+                        return Err(invalid());
+                    }
+                    let bytes = STANDARD
+                        .decode(compute["config"]["data"].as_str().ok_or_else(invalid)?)
+                        .map_err(|_| invalid())?;
+                    let payload: serde_json::Value =
+                        serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                    let file = match payload["note"].as_str() {
+                        Some("eval-local") => "eval-local.invoke",
+                        Some("scaling-add") => "scaling-add.invoke",
+                        _ => return Err(invalid()),
+                    };
+                    let path =
+                        std::path::PathBuf::from(env::var_os("RESULTS").ok_or_else(invalid)?)
+                            .join(file);
+                    let mut effect = std::fs::File::create_new(path).map_err(|_| invalid())?;
+                    effect
+                        .write_all(ctx.info.workflow_execution.run_id.as_bytes())
+                        .map_err(|_| invalid())?;
+                    Ok(None)
+                }
+            });
+        }
         if env::var("CONTROLLER_INTERRUPT").as_deref() == Ok("1") {
             let mut inner = Registry::new();
             temporal_worker::deployment::workflow::register_test_controller(

@@ -4,7 +4,9 @@
 mod activities;
 pub(crate) use activities::register_routing;
 mod controller;
-pub use controller::{register_test_controller, register_test_controller_timers};
+pub use controller::{
+    register_test_controller, register_test_controller_actions, register_test_controller_timers,
+};
 mod creation;
 mod parent;
 mod provision;

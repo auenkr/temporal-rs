@@ -56,7 +56,10 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 			}
 			if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
 				calls = append(calls, a.ActivityType.Name)
-				if a.ActivityType.Name == "PullStats" {
+				if actionMode() && a.ActivityType.Name == "InvokeWorker" {
+					require.EqualValues(t, 2, a.RetryPolicy.GetMaximumAttempts())
+					require.Equal(t, 2*time.Minute, a.StartToCloseTimeout.AsDuration())
+				} else if a.ActivityType.Name == "PullStats" {
 					require.EqualValues(t, 1, a.RetryPolicy.GetMaximumAttempts())
 				} else {
 					require.EqualValues(t, 3, a.RetryPolicy.GetMaximumAttempts())
@@ -80,7 +83,7 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 	require.Equal(t, 4, armed)
 	require.Equal(t, 2, fired)
 	require.Equal(t, 1, signals)
-	require.Equal(t, []string{"PullStats", "ValidateSpec"}, calls)
+	require.Equal(t, timerCalls(), calls)
 	after := s.dump()
 	require.Equal(t, prior.Spec, after.Spec)
 	require.Equal(t, prior.ConflictToken, after.ConflictToken)
@@ -95,19 +98,52 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 		}
 		require.Equal(t, want, after.ScalingStatus[name]["polls"])
 	}
+	if actionMode() {
+		s.checkEffect(run, prior, after)
+	}
 	t.Logf("verified fired timers worker=%s groups=%d status=%v actions=%v registration=0", s.identity, len(after.ScalingStatus), after.ScalingStatus, calls)
 }
 
+func timerCalls() []string {
+	if actionMode() {
+		return []string{"PullStats", "InvokeWorker", "ValidateSpec"}
+	}
+	return []string{"PullStats", "ValidateSpec"}
+}
+
 func registerPoll(w worker.Worker) {
+	if actionMode() {
+		registerInvoke(w)
+	}
 	w.RegisterActivityWithOptions(func(ctx context.Context, r *instance.PullStatsActivityRequest) (*instance.PullStatsActivityResponse, error) {
 		if _, err := assignments(*r.Spec); err != nil {
 			return nil, err
 		}
 		status := map[string]wci.ScalingAlgorithmStatus{}
+		result := &instance.PullStatsActivityResponse{UpdatedScalingStatus: status, NextPollSeconds: 80}
 		for name := range r.Spec.ScalingGroupSpecs {
 			v, _ := r.ScalingStatus[name]["polls"].(float64)
-			status[name] = wci.ScalingAlgorithmStatus{"polls": v + 1}
+			if actionMode() {
+				backlog := int64(3)
+				if name == "secondary" {
+					backlog = 1000000
+				} else if v > 0 {
+					backlog = 2
+				}
+				resp, err := decision(ctx, backlog, r.ScalingStatus[name], name == "secondary")
+				if err != nil {
+					return nil, err
+				}
+				for _, a := range resp.Actions {
+					a.ScalingGroupKey = name
+					result.Actions = append(result.Actions, a)
+				}
+				status[name] = resp.Status
+				status[name]["polls"] = v + 1
+			} else {
+				status[name] = wci.ScalingAlgorithmStatus{"polls": v + 1}
+			}
 		}
-		return &instance.PullStatsActivityResponse{UpdatedScalingStatus: status, NextPollSeconds: 80}, nil
+		return result, nil
 	}, activity.RegisterOptions{Name: "PullStats"})
 }
