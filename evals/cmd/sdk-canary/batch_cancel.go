@@ -100,7 +100,17 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 	query, filter := "", ""
 	if prefix != "" {
 		query = fmt.Sprintf("WorkflowId STARTS_WITH '%starget-' AND WorkflowType = 'BatchTarget'", prefix)
+		if os.Getenv("CANARY_BATCH_MEMBERSHIP") == "true" {
+			var literals []string
+			for _, r := range runs[:count] {
+				literals = append(literals, "'"+r.GetID()+"'")
+			}
+			query = "WorkflowId IN (" + strings.Join(literals, ", ") + ")"
+		}
 		if err := preflightBatch(ctx, c, ns, dir, query, runs, count); err != nil {
+			return err
+		}
+		if err := membershipSnapshot(ctx, c, ns, dir, query, "before"); err != nil {
 			return err
 		}
 		filter = query
@@ -239,6 +249,9 @@ func batchCancel(ctx context.Context, c client.Client, ns, dir string) error {
 		return save("visibility", page)
 	})
 	if err != nil {
+		return err
+	}
+	if err := membershipSnapshot(ctx, c, ns, dir, query, "final"); err != nil {
 		return err
 	}
 	return resultErr

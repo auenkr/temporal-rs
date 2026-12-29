@@ -99,6 +99,7 @@ func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string
 	filter := "(" + query + ") AND ExecutionStatus = 'Canceled'"
 	var samples [][2]int64
 	explicit := os.Getenv("CANARY_BATCH_EXPLICIT_SWAP") == "true"
+	membership := os.Getenv("CANARY_BATCH_MEMBERSHIP") == "true"
 	pending := os.Getenv("CANARY_BATCH_SWAP") == "true"
 	err := poll(ctx, func() error {
 		resp, err := c.CountWorkflow(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns, Query: filter})
@@ -114,7 +115,7 @@ func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string
 			if resp.Count < 1 || resp.Count >= int64(count) {
 				return fmt.Errorf("no partial cancellations at heartbeat")
 			}
-			if explicit {
+			if explicit || membership {
 				if _, err := os.Stat(filepath.Join(dir, "held-4")); err != nil || resp.Count != 3 {
 					return fmt.Errorf("waiting for three visible and fourth held")
 				}
@@ -148,6 +149,9 @@ func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string
 			}
 			if os.Getenv("CANARY_BATCH_ALIGNED") == "true" {
 				saved, observed := 2, 2
+				if membership {
+					observed = 3
+				}
 				if explicit {
 					saved, observed = 0, 3
 				}
@@ -157,6 +161,9 @@ func observeCanceled(ctx context.Context, c client.Client, ns, dir, query string
 				if err := stoppedLedger(ctx, c, dir, runs, observed); err != nil {
 					return err
 				}
+			}
+			if err := membershipSnapshot(ctx, c, ns, dir, query, "stopped"); err != nil {
+				return err
 			}
 			if err := write(dir, "stopped.json", stopped); err != nil {
 				return err
@@ -261,4 +268,47 @@ func stoppedLedger(ctx context.Context, c client.Client, dir string, runs []clie
 	}
 	fmt.Printf("outage checked=%d requested=%v\n", len(runs), requested)
 	return write(dir, "requested.json", requested)
+}
+
+func membershipSnapshot(ctx context.Context, c client.Client, ns, dir, query, stage string) error {
+	if os.Getenv("CANARY_BATCH_MEMBERSHIP") != "true" {
+		return nil
+	}
+	for _, filter := range []struct{ name, query string }{
+		{"base", query},
+		{"adjusted", "(" + query + ") AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')"},
+	} {
+		entries := map[string]string{}
+		req := &api.ListWorkflowExecutionsRequest{Namespace: ns, Query: filter.query, PageSize: 2}
+		for page := 0; ; page++ {
+			if page >= 7 {
+				return fmt.Errorf("too many membership pages")
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(350 * time.Millisecond):
+			}
+			resp, err := c.ListWorkflow(ctx, req)
+			if err != nil {
+				return err
+			}
+			for _, row := range resp.Executions {
+				pair := row.Execution.WorkflowId + "/" + row.Execution.RunId
+				if entries[pair] != "" {
+					return fmt.Errorf("duplicate membership %s", pair)
+				}
+				entries[pair] = row.Status.String()
+			}
+			if len(resp.NextPageToken) == 0 {
+				break
+			}
+			req.NextPageToken = resp.NextPageToken
+		}
+		fmt.Printf("membership %s %s rows=%d\n", stage, filter.name, len(entries))
+		if err := write(dir, stage+"-"+filter.name+".json", map[string]any{"query": filter.query, "entries": entries}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

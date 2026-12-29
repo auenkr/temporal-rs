@@ -15,6 +15,8 @@ swap = os.getenv('CANARY_BATCH_SWAP') == 'true'
 restart = os.getenv('CANARY_BATCH_RESTART') == 'true'
 aligned = os.getenv('CANARY_BATCH_ALIGNED') == 'true'
 explicit = os.getenv('CANARY_BATCH_EXPLICIT_SWAP') == 'true'
+membership = os.getenv('CANARY_BATCH_MEMBERSHIP') == 'true'
+require(not membership or (aligned and not explicit), 'membership requires query barrier')
 require(not explicit or aligned, 'explicit requires barrier')
 require(not aligned or (swap and not restart), 'aligned requires cross-language swap')
 require(not restart or swap, 'restart requires swap')
@@ -30,11 +32,11 @@ controls = ['control', 'targetX-1'] if query_mode else ['control']
 
 def aligned_ledger(data, ns, rows, expected):
     for p in (data['partial.json'], data['stopped.json']):
-        require((p['SuccessCount'], p['Visible']) == ((0, 3) if explicit else (2, 2)), 'misaligned progress')
+        require((p['SuccessCount'], p['Visible']) == ((0, 3) if explicit else (2, 3) if membership else (2, 2)), 'misaligned progress')
     directory = root / arm
     requested = set(data['requested.json'])
-    require(len(requested) == len(data['requested.json']) == (3 if explicit else 2)
-            and (explicit or requested == set(rows[0][3].rstrip(',').split(',')))
+    require(len(requested) == len(data['requested.json']) == (3 if explicit or membership else 2)
+            and (explicit or membership or requested == set(rows[0][3].rstrip(',').split(',')))
             and requested <= expected, 'outage page')
     ledger = sdk['read'](directory / 'outage')
     ids = data['runs.json']
@@ -48,7 +50,7 @@ def aligned_ledger(data, ns, rows, expected):
     aborted = {p.name[8:]: p.read_text() for p in directory.glob('aborted-*')}
     require(held and held == aborted and set(held.values()) <= expected - requested, 'aborted requests')
     forwarded = [line.split() for line in data['trace'] if line.startswith('batch-forward ')]
-    if explicit:
+    if explicit or membership:
         phases = [[], []]
         for _, scope, seq, key, ts, request_id in forwarded:
             require(scope == ns and seq not in held and key in expected, 'forward scope')
@@ -58,6 +60,11 @@ def aligned_ledger(data, ns, rows, expected):
             want = uuid.uuid5(uuid.UUID(int=0), f'{ns}-cancel-job:cancel:{workflow}:{run}')
             require(request_id == str(want), 'request ID')
             phases[phase].append(key)
+        if membership:
+            require(sorted(phases[0]) == sorted(requested) and sorted(phases[1]) == sorted(expected - requested),
+                    'membership forwarding')
+            print(arm, 'forwarded=3+8 replayed=0 held_aborted=', len(held))
+            return
         require(sorted(phases[0]) == sorted(requested) and sorted(phases[1]) == sorted(expected), 'explicit replay')
         print(arm, 'saved=0 visible=3 cursor=empty forwarded=3+11 stable_ids=3 held_aborted=', len(held))
         return
@@ -66,6 +73,33 @@ def aligned_ledger(data, ns, rows, expected):
         require(scope == ns and seq not in held and (int(seq) <= 2) == (key in requested)
                 and (int(ts) < data['stopped.json']['At']) == (key in requested), 'forward phase')
     print(arm, 'outage=2 held_aborted=', len(held), 'forwarded=2+9 exclusions=2')
+
+
+def membership_proof(data, ns, expected, rows, split):
+    query = 'WorkflowId IN (' + ', '.join(f"'{ns}-{t}'" for t in targets) + ')'
+    require(data['batch.json']['query'] == data['preflight.json']['query'] == query
+            and not data['batch.json'].get('executions'), 'membership selector')
+    adjusted = f"({query}) AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')"
+    requested = set(data['requested.json'])
+    for stage, closed in [('before', set()), ('stopped', requested), ('final', expected)]:
+        base = data[stage+'-base.json']
+        active = data[stage+'-adjusted.json']
+        require(base['query'] == query and active['query'] == adjusted, 'snapshot query')
+        require(base['entries'] == {k: 'Canceled' if k in closed else 'Running' for k in expected}, 'base set')
+        require(active['entries'] == {k: 'Running' for k in expected - closed}, 'active set')
+    saved = set(rows[0][3].rstrip(',').split(','))
+    require(len(saved) == 2 and saved < requested, 'checkpoint set')
+    retry = []
+    token = rows[0][2]
+    for size, incoming, outgoing, items in rows[split:]:
+        require(size == '1000' and token and incoming == token, 'retry cursor')
+        token = outgoing
+        retry.extend(items.rstrip(',').split(',') if items else [])
+    require(not token and sorted(retry) == sorted(expected - requested), 'retry set')
+    omitted, = requested - saved
+    require(omitted in rows[1][3].rstrip(',').split(',') and split > 1, 'missing speculative row')
+    print(arm, 'base=11/11/11 adjusted=11/8/0 saved=', sorted(saved), 'omitted=', omitted,
+          'retry=8 accounted=', len(saved) + len(retry), 'reported=', data['batch.json']['completeOperationCount'])
 
 
 def handoff(data, arm, hostname):
@@ -115,6 +149,10 @@ def handoff(data, arm, hostname):
         prefix = f'{tag} {ns} {key} '
         groups.append([line for line in data['trace'] if line.startswith(prefix)])
     pages, caps, stamps = groups
+    if membership:
+        # SDK snapshot reads request two. Worker requests are capped from 1000.
+        pages = [line for line in pages if line.split(' ')[3] == '1000']
+        groups[0] = pages
     rows = [line.split(' ')[3:] for line in pages]
     require(len(pages) == len(stamps) == len(caps) and
             [line.split(' ')[3:] for line in caps] == [[r[0], '2', *r[1:]] for r in rows], 'raw cap')
@@ -150,6 +188,8 @@ def handoff(data, arm, hostname):
     require(len(set(issued)) == len(issued) and set(issued) <= expected, 'first selection')
     if aligned:
         aligned_ledger(data, ns, rows, expected)
+    if membership:
+        membership_proof(data, ns, expected, rows, split)
     # Discard only speculative reads after the durable checkpoint. The
     # committed prefix plus retry must still account for all eleven targets.
     data['trace'] = [line for group in groups for line in group[:cut] + group[split:]]
@@ -228,6 +268,8 @@ def check(data, arm, hostname):
     if query_mode:
         proof = data['preflight.json']
         query = f"WorkflowId STARTS_WITH '{prefix}target-' AND WorkflowType = 'BatchTarget'"
+        if membership:
+            query = 'WorkflowId IN (' + ', '.join(f"'{ns}-{t}'" for t in targets) + ')'
         require(proof['query'] == query and proof['namespace'] == ns and int(job['totalOperationCount']) == count, 'query')
         if explicit:
             require(not job.get('query') and [(x['businessId'], x['runId']) for x in job['executions']] ==

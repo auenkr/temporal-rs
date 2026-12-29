@@ -2,6 +2,10 @@ name: Public workflow batch cancellation
 on:
   workflow_dispatch:
     inputs:
+      membership:
+        type: boolean
+        description: Compare exact ID membership and Worker eligibility across a 2/3 handoff
+        default: false
       explicit_handoff:
         type: boolean
         description: Replay eleven explicit workflow IDs after three visible cancellations
@@ -45,14 +49,15 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
+      CANARY_BATCH_MEMBERSHIP: ${{ inputs.membership && 'true' || 'false' }}
       CANARY_BATCH_EXPLICIT_SWAP: ${{ inputs.explicit_handoff && 'true' || 'false' }}
-      CANARY_BATCH_ALIGNED: ${{ (inputs.explicit_handoff || inputs.aligned) && 'true' || 'false' }}
+      CANARY_BATCH_ALIGNED: ${{ (inputs.membership || inputs.explicit_handoff || inputs.aligned) && 'true' || 'false' }}
       CANARY_BATCH_RESTART: ${{ inputs.restart_control && 'true' || 'false' }}
-      CANARY_BATCH_SWAP: ${{ ((inputs.explicit_handoff || inputs.aligned) || inputs.restart_control || inputs.handoff) && 'true' || 'false' }}
+      CANARY_BATCH_SWAP: ${{ ((inputs.membership || inputs.explicit_handoff || inputs.aligned) || inputs.restart_control || inputs.handoff) && 'true' || 'false' }}
       CANARY_BATCH_CANCEL: 'true'
-      CANARY_BATCH_QUERY: ${{ ((((inputs.explicit_handoff || inputs.aligned) || inputs.restart_control || inputs.handoff) || inputs.chain_query) || inputs.visibility_query || inputs.capped_query) && 'true' || 'false' }}
-      CANARY_BATCH_CHAIN: ${{ (((inputs.explicit_handoff || inputs.aligned) || inputs.restart_control || inputs.handoff) || inputs.chain_query) && 'true' || 'false' }}
-      CANARY_BATCH_CAP: ${{ ((((inputs.explicit_handoff || inputs.aligned) || inputs.restart_control || inputs.handoff) || inputs.chain_query) || inputs.capped_query) && 'true' || 'false' }}
+      CANARY_BATCH_QUERY: ${{ ((((inputs.membership || inputs.explicit_handoff || inputs.aligned) || inputs.restart_control || inputs.handoff) || inputs.chain_query) || inputs.visibility_query || inputs.capped_query) && 'true' || 'false' }}
+      CANARY_BATCH_CHAIN: ${{ (((inputs.membership || inputs.explicit_handoff || inputs.aligned) || inputs.restart_control || inputs.handoff) || inputs.chain_query) && 'true' || 'false' }}
+      CANARY_BATCH_CAP: ${{ ((((inputs.membership || inputs.explicit_handoff || inputs.aligned) || inputs.restart_control || inputs.handoff) || inputs.chain_query) || inputs.capped_query) && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -138,7 +143,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ env.CANARY_BATCH_EXPLICIT_SWAP == 'true' && 'temporal-worker-batch-explicit-handoff' || env.CANARY_BATCH_ALIGNED == 'true' && 'temporal-worker-batch-aligned' || env.CANARY_BATCH_RESTART == 'true' && 'temporal-worker-batch-restart' || env.CANARY_BATCH_SWAP == 'true' && 'temporal-worker-batch-handoff' || env.CANARY_BATCH_CHAIN == 'true' && 'temporal-worker-batch-chain' || env.CANARY_BATCH_CAP == 'true' && 'temporal-worker-batch-pages' || env.CANARY_BATCH_QUERY == 'true' && 'temporal-worker-batch-query' || 'temporal-worker-batch-cancel' }}
+          name: ${{ env.CANARY_BATCH_MEMBERSHIP == 'true' && 'temporal-worker-batch-membership' || env.CANARY_BATCH_EXPLICIT_SWAP == 'true' && 'temporal-worker-batch-explicit-handoff' || env.CANARY_BATCH_ALIGNED == 'true' && 'temporal-worker-batch-aligned' || env.CANARY_BATCH_RESTART == 'true' && 'temporal-worker-batch-restart' || env.CANARY_BATCH_SWAP == 'true' && 'temporal-worker-batch-handoff' || env.CANARY_BATCH_CHAIN == 'true' && 'temporal-worker-batch-chain' || env.CANARY_BATCH_CAP == 'true' && 'temporal-worker-batch-pages' || env.CANARY_BATCH_QUERY == 'true' && 'temporal-worker-batch-query' || 'temporal-worker-batch-cancel' }}
           path: results
           if-no-files-found: error
           retention-days: 7

@@ -53,7 +53,7 @@ if os.getenv('CANARY_BATCH_ALIGNED') == 'true':
         fmt.Printf("batch-forward %s %d %s %d\n", request.Namespace, seq, key, time.Now().UnixNano())
     }
 '''
-    if os.getenv('CANARY_BATCH_EXPLICIT_SWAP') == 'true':
+    if os.getenv('CANARY_BATCH_EXPLICIT_SWAP') == 'true' or os.getenv('CANARY_BATCH_MEMBERSHIP') == 'true':
         gate = gate.replace('seq > 2', 'seq > 3').replace(
             'batch-forward %s %d %s %d', 'batch-forward %s %d %s %d %s').replace(
             'key, time.Now().UnixNano())', 'key, time.Now().UnixNano(), request.GetRequestId())')

@@ -46,6 +46,10 @@ func run() error {
 	}
 	aligned := os.Getenv("CANARY_BATCH_ALIGNED") == "true"
 	explicit := os.Getenv("CANARY_BATCH_EXPLICIT_SWAP") == "true"
+	membership := os.Getenv("CANARY_BATCH_MEMBERSHIP") == "true"
+	if membership && (!aligned || explicit) {
+		return fmt.Errorf("membership requires gated query handoff")
+	}
 	if explicit && !aligned {
 		return fmt.Errorf("explicit handoff requires a request barrier")
 	}
@@ -207,6 +211,9 @@ func run() error {
 	}
 	if aligned {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_ALIGNED=true")
+		if membership {
+			cmd.Env = append(cmd.Env, "CANARY_BATCH_MEMBERSHIP=true")
+		}
 		if explicit {
 			cmd.Env = append(cmd.Env, "CANARY_BATCH_EXPLICIT_SWAP=true")
 		}
