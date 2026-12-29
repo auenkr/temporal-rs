@@ -28,7 +28,13 @@ impl Visibility for Barrier {
         Ok(count)
     }
 
-    async fn list(&self, ns: &Namespace, query: &str, size: i32, token: &[u8]) -> Result<Page, ServiceError> {
+    async fn list(
+        &self,
+        ns: &Namespace,
+        query: &str,
+        size: i32,
+        token: &[u8],
+    ) -> Result<Page, ServiceError> {
         assert_eq!(size, 1000);
         if !self.resume && !token.is_empty() {
             std::fs::write(self.dir.join("blocked.token"), token).unwrap();
@@ -54,23 +60,38 @@ struct Admin {
 
 #[async_trait]
 impl AdminService for Admin {
-    async fn refresh_workflow_tasks(&self, request: Request<RefreshWorkflowTasksRequest>) -> Result<Response<RefreshWorkflowTasksResponse>, Status> {
+    async fn refresh_workflow_tasks(
+        &self,
+        request: Request<RefreshWorkflowTasksRequest>,
+    ) -> Result<Response<RefreshWorkflowTasksResponse>, Status> {
         assert_eq!(request.get_ref().namespace_id, self.target);
         let ex = request.get_ref().execution.as_ref().unwrap().clone();
         let response = self.inner.refresh_workflow_tasks(request).await?;
-        let file = self.dir.join(format!("refresh-{}", uuid::Uuid::parse_str(&ex.run_id).unwrap()));
-        std::fs::OpenOptions::new().create_new(true).write(true).open(&file).unwrap();
+        let file = self.dir.join(format!(
+            "refresh-{}",
+            uuid::Uuid::parse_str(&ex.run_id).unwrap()
+        ));
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&file)
+            .unwrap();
         std::fs::write(file, format!("{} {}", std::process::id(), ex.workflow_id)).unwrap();
         Ok(response)
     }
 
-    async fn close_namespace_restore(&self, request: Request<CloseNamespaceRestoreRequest>) -> Result<Response<CloseNamespaceRestoreResponse>, Status> {
+    async fn close_namespace_restore(
+        &self,
+        request: Request<CloseNamespaceRestoreRequest>,
+    ) -> Result<Response<CloseNamespaceRestoreResponse>, Status> {
         assert_eq!(request.get_ref().namespace_id, self.target);
         self.inner.close_namespace_restore(request).await
     }
 }
 
-pub(super) async fn provider(shared: &Shared) -> Result<Option<Arc<dyn RestoreActivities>>, String> {
+pub(super) async fn provider(
+    shared: &Shared,
+) -> Result<Option<Arc<dyn RestoreActivities>>, String> {
     for (name, expected) in [
         ("GITHUB_ACTIONS", "true"),
         (GLOBAL_NAMESPACE, "evals-restore-control"),
@@ -86,9 +107,15 @@ pub(super) async fn provider(shared: &Shared) -> Result<Option<Arc<dyn RestoreAc
     let dir = PathBuf::from(std::env::var("RESTORE_DIR").map_err(|e| e.to_string())?);
     let id = std::fs::read_to_string(dir.join("target.id")).map_err(|e| e.to_string())?;
     let manager = schedule_invariants::store(
-        &shared.config.persistence, &shared.dynamic_config, shared.namespaces.clone(), shared.metrics.clone(),
-    ).await?;
-    assert!(RestoreVisibility::new(manager.clone(), SYSTEM_NAMESPACE_ID.into(), TARGET.into()).is_err());
+        &shared.config.persistence,
+        &shared.dynamic_config,
+        shared.namespaces.clone(),
+        shared.metrics.clone(),
+    )
+    .await?;
+    assert!(
+        RestoreVisibility::new(manager.clone(), SYSTEM_NAMESPACE_ID.into(), TARGET.into()).is_err()
+    );
     assert!(RestoreVisibility::new(manager.clone(), id.clone(), "temporal-system".into()).is_err());
     let visibility = Barrier {
         inner: RestoreVisibility::new(manager, id.clone(), TARGET.into())?,

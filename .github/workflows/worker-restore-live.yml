@@ -1,7 +1,5 @@
 name: Scoped restore heartbeat recovery
 on:
-  push:
-    branches: [wip/dec29-restore-live]
   workflow_dispatch:
 permissions:
   contents: read
@@ -49,7 +47,6 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/restore_live_test.go
           cp worker/testdata/restore_live_test.go cmd/evals/
           cp cmd/evals/restore_live_test.go "$RESULTS/"
           test -z "$(gofmt -l cmd/evals/restore_live_test.go)"
@@ -60,8 +57,7 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-server/{src/services/worker/restore_visibility.rs,tests/fixtures/restore_live.rs}
-          git diff -- crates ../evals/worker/testdata | tee "$RESULTS/format.patch"
+          rustfmt --check --edition 2024 --config skip_children=true crates/temporal-server/{src/services/worker/restore_visibility.rs,tests/fixtures/restore_live.rs}
           cp crates/temporal-server/{tests/fixtures/restore_live.rs,src/services/worker/restore_live.rs}
           sed -i '/mod scanner_target;/a #[cfg(feature = "worker-batch")] mod restore_live;' crates/temporal-server/src/services/worker.rs
           sed -i 's/build_with_restore(shared, None)/build_with_restore(shared, restore_live::provider(shared).await?)/' crates/temporal-server/src/services/worker.rs
