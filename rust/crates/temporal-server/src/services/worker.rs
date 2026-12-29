@@ -87,10 +87,21 @@ pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
 /// The parts of the worker that the environment turns on.
 #[cfg(feature = "worker-batch")]
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    // This selector never enables the Worker by itself. The scoped constructor
+    // validates the control namespace and pins an existing local target UUID.
+    const TARGET: &str = "TEMPORAL_WORKER_RESTORE_EVAL_TARGET";
+    if let Some(target) = std::env::var_os(TARGET) {
+        let target = target
+            .to_str()
+            .ok_or_else(|| format!("{TARGET} must be valid UTF-8"))?;
+        return restore_visibility::build_scoped(shared, target)
+            .await
+            .map_err(|e| format!("{TARGET}: {e}"));
+    }
     build_with_restore(shared, None).await
 }
 
-/// Explicit dependency injection only. Normal startup never enables restore.
+/// Shared construction for scoped providers. Stock startup supplies no restore activities.
 #[cfg(feature = "worker-batch")]
 pub async fn build_with_restore(
     shared: &Shared,

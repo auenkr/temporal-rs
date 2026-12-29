@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -49,6 +50,11 @@ func TestRestoreLive(t *testing.T) {
 	env, err := serverEnvironment()
 	must(err)
 	env = append(env, "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
+	startup := os.Getenv("RESTORE_PATH") == "startup"
+	const selector = "TEMPORAL_WORKER_RESTORE_EVAL_TARGET="
+	if startup {
+		env = append(env, selector+target)
+	}
 	if os.Getenv("RESTORE_CASE") == "discovery" {
 		env = append(env, "RESTORE_DISCOVERY=1", "RESTORE_OVERLAP=1")
 	}
@@ -67,14 +73,14 @@ func TestRestoreLive(t *testing.T) {
 	defer c.Kill()
 	peers := c.PIDs()
 	must(c.StopService("worker"))
-	compose := os.Getenv("RESTORE_PATH") == "compose"
+	compose := os.Getenv("RESTORE_PATH") == "compose" || startup
 	first, second := cluster.Rust, cluster.Rust
 	switch os.Getenv("RESTORE_PATH") {
 	case "go-rust", "route-go":
 		first = cluster.Go
 	case "rust-go":
 		second = cluster.Go
-	case "", "rust-rust", "compose", "route-rust":
+	case "", "rust-rust", "compose", "route-rust", "startup":
 	default:
 		t.Fatal("unsupported restore path")
 	}
@@ -171,6 +177,35 @@ func TestRestoreLive(t *testing.T) {
 	db, err := pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:5432/temporal_restore_live?sslmode=disable")
 	must(err)
 	defer db.Close(ctx)
+	if startup {
+		for i, settings := range [][]string{
+			{selector},
+			{selector + "temporal-system"},
+			{selector + control},
+			{selector + "evals-restore-*"},
+			{selector + "evals-restore-missing"},
+			{"TEMPORAL_WORKER_BATCH_NAMESPACE=evals-restore-batch"},
+			{"TEMPORAL_WORKER_NAMESPACE_REPLICATION=true"},
+			{"TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE=temporal-system"},
+		} {
+			attempt, stop := context.WithTimeout(ctx, 20*time.Second)
+			cmd := exec.CommandContext(attempt, os.Getenv("RUST_SERVER"), "--allow-no-auth", "start", "--service", "worker")
+			cmd.Env = append(append([]string{}, env...), settings...)
+			out, err := cmd.CombinedOutput()
+			write(fmt.Sprintf("rejected-%d.log", i), out)
+			require.NoError(t, attempt.Err(), settings)
+			stop()
+			require.Error(t, err, settings)
+			require.Contains(t, string(out), "TEMPORAL_WORKER_RESTORE_EVAL_TARGET:", settings)
+			if i != 4 {
+				require.Contains(t, string(out), "restore needs distinct isolated control and target namespaces", settings)
+			} else {
+				require.Contains(t, string(out), "evals-restore-missing")
+			}
+			t.Logf("startup rejected %v", settings)
+		}
+		require.Equal(t, job, pending())
+	}
 	a := start(first)
 	if compose {
 		wrong := job

@@ -1,10 +1,12 @@
 name: Scoped restore heartbeat recovery
 on:
+  push:
+    branches: [wip/dec30-restore-startup]
   workflow_dispatch:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, startup]
         default: rust-rust
 permissions:
   contents: read
@@ -35,7 +37,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ inputs.path == 'transfer' && 'ring' || inputs.path || 'compete' }}
+      RESTORE_CASE: ${{ inputs.path == 'transfer' && 'ring' || inputs.path || 'startup' }}
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -118,6 +120,9 @@ jobs:
           elif [[ "$RESTORE_CASE" == routing || "$RESTORE_CASE" == overlap || "$RESTORE_CASE" == shared || "$RESTORE_CASE" == compete ]]; then
             sed -i '/build_with_restore(shared, None).await/c\    let a = "evals-restore-target";\n    for invalid in [&[][..], &[a, a], &[a, "temporal-system"], &[a, "evals-restore-control"], &[a, "evals-restore-missing"]] { assert!(restore_visibility::build_targets(shared, invalid).await.is_err()); }\n    restore_visibility::build_targets(shared, &[a, "evals-restore-second"]).await' "$worker"
             grep -F 'restore_visibility::build_targets' "$worker"
+          elif [[ "$RESTORE_CASE" == startup ]]; then
+            git diff --exit-code HEAD -- crates
+            rustfmt --check --edition 2024 --config skip_children=true "$worker"
           elif [[ "$RESTORE_CASE" == compose ]]; then
             sed -i '/build_with_restore(shared, None).await/c\    for target in ["temporal-system", "evals-restore-control", "evals-restore-", "evals-restore-missing"] { assert!(restore_visibility::build_scoped(shared, target).await.is_err()); }\n    restore_visibility::build_scoped(shared, "evals-restore-target").await' "$worker"
             grep -F 'restore_visibility::build_scoped' "$worker"
@@ -132,7 +137,9 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          if [[ "$RESTORE_CASE" != rust-rust && "$RESTORE_CASE" != compose ]]; then
+          if [[ "$RESTORE_CASE" == startup ]]; then
+            git diff --exit-code HEAD -- service
+          elif [[ "$RESTORE_CASE" != rust-rust && "$RESTORE_CASE" != compose ]]; then
             cp ../evals/worker/testdata/restore_owner.go service/worker/
             cp ../evals/worker/testdata/restore_barrier.go service/worker/restorenamespace/
             if [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
@@ -185,7 +192,7 @@ jobs:
             compete) paths=(route-go) ;;
             routing|overlap|shared|discovery) paths=(route-go route-rust) ;;
             both) paths=(go-rust rust-go) ;;
-            rust-rust|go-rust|rust-go|compose) paths=("$RESTORE_CASE") ;;
+            rust-rust|go-rust|rust-go|compose|startup) paths=("$RESTORE_CASE") ;;
             *) exit 2 ;;
           esac
           root="$RESULTS"
