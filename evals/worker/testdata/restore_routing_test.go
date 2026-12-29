@@ -38,6 +38,10 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 	before := make([]*admin.GetNamespaceResponse, len(names))
 	jobs := make([]restore.RestoreJobInput, len(names))
 	counts := []int64{1, 3, 2}
+	overlap := os.Getenv("RESTORE_CASE") == "overlap"
+	if overlap {
+		counts = []int64{3, 5, 2}
+	}
 	for i, name := range names {
 		dest := dial(name)
 		defer dest.Close()
@@ -74,11 +78,15 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 		require.True(t, proto.Equal(before[i].RestoreInfo, now.RestoreInfo))
 		require.Equal(t, before[i].ConfigVersion, now.ConfigVersion)
 	}
-	execute := func(id string, job restore.RestoreJobInput, failure string, count int64) {
+	submit := func(id string, job restore.RestoreJobInput) client.WorkflowRun {
 		run, err := scoped.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "default-worker-tq"}, restore.WorkflowName, job)
 		must(err)
+		return run
+	}
+	var checkpoints [2]restore.RefreshHeartbeat
+	verify := func(run client.WorkflowRun, job restore.RestoreJobInput, failure string, i int) {
 		var result restore.RefreshStats
-		err = run.Get(ctx, &result)
+		err := run.Get(ctx, &result)
 		want := []string{restore.RefreshExecutionsActivityName}
 		if failure != "" {
 			require.Error(t, err)
@@ -86,7 +94,10 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 			must(err)
 			want = append(want, restore.CompleteRestoreActivityName)
 			require.False(t, result.RefreshStartTime.IsZero())
-			require.Equal(t, restore.RefreshStats{TotalEstimate: count, ProcessedCount: count, RefreshStartTime: result.RefreshStartTime}, result)
+			require.Equal(t, restore.RefreshStats{TotalEstimate: counts[i], ProcessedCount: counts[i], RefreshStartTime: result.RefreshStartTime}, result)
+			if overlap {
+				require.Equal(t, checkpoints[i].RefreshStartTime, result.RefreshStartTime)
+			}
 			desc, err := scoped.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
 			must(err)
 			var memo restore.RefreshStats
@@ -128,24 +139,40 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 		require.Equal(t, len(want), started)
 		require.Equal(t, started, failed+completed)
 		require.Equal(t, failure != "", failed == 1)
-		t.Logf("owner=%s case=%s failure=%q processed=%d", owner, id, failure, result.ProcessedCount)
+		t.Logf("owner=%s case=%s failure=%q processed=%d", owner, run.GetID(), failure, result.ProcessedCount)
 	}
 	for i := range 2 {
 		crossed := jobs[i]
 		crossed.RestoreID = jobs[1-i].RestoreID
-		execute(fmt.Sprintf("crossed-%d", i), crossed, "NamespaceRestoreStopped", 0)
+		verify(submit(fmt.Sprintf("crossed-%d", i), crossed), crossed, "NamespaceRestoreStopped", i)
 		for j := range jobs {
 			unchanged(j)
 		}
 	}
 	if side == cluster.Rust {
-		execute("excluded", jobs[2], "InvalidArgument", 0)
+		verify(submit("excluded", jobs[2]), jobs[2], "InvalidArgument", 2)
+		for j := range jobs {
+			unchanged(j)
+		}
+	}
+	var runs [2]client.WorkflowRun
+	var advance func(int)
+	if overlap {
+		for i := range runs {
+			runs[i] = submit(names[i], jobs[i])
+		}
+		checkpoints, advance = restoreOverlap(t, ctx, owner, runs, counts)
 		for j := range jobs {
 			unchanged(j)
 		}
 	}
 	for _, i := range []int{1, 0} {
-		execute(names[i], jobs[i], "", counts[i])
+		if overlap {
+			advance(i)
+		} else {
+			runs[i] = submit(names[i], jobs[i])
+		}
+		verify(runs[i], jobs[i], "", i)
 		if i == 1 {
 			unchanged(0)
 		}
@@ -155,6 +182,9 @@ func checkRestoreRouting(t *testing.T, ctx context.Context, sys, scoped client.C
 		require.Equal(t, enums.NAMESPACE_RESTORE_STATE_COMPLETED, after.RestoreInfo.State)
 		require.NotNil(t, after.RestoreInfo.CloseTime)
 		require.Greater(t, after.ConfigVersion, before[i].ConfigVersion)
+	}
+	if overlap {
+		advance(-1)
 	}
 	for _, job := range jobs {
 		id := restore.WorkflowID(job.NamespaceID, job.RestoreID)

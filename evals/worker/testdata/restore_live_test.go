@@ -42,6 +42,9 @@ func TestRestoreLive(t *testing.T) {
 	env, err := serverEnvironment()
 	must(err)
 	env = append(env, "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+control)
+	if os.Getenv("RESTORE_CASE") == "overlap" {
+		env = append(env, "RESTORE_OVERLAP=1")
+	}
 	impl := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Go}
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}})
 	must(err)

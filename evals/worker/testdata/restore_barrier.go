@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/google/uuid"
 	admin "go.temporal.io/server/api/adminservice/v1"
@@ -65,6 +66,34 @@ func (v *evalVisibility) ListWorkflowExecutions(ctx context.Context, req *manage
 		panic("wrong restore list scope")
 	}
 	if len(v.targets) > 1 {
+		if os.Getenv("RESTORE_OVERLAP") == "1" {
+			page := *req
+			page.PageSize = 1
+			if req.Namespace == "evals-restore-second" {
+				page.PageSize = 2
+			}
+			base := filepath.Join(v.dir, string(req.Namespace))
+			if len(req.NextPageToken) > 0 {
+				if _, err := os.Stat(base + ".release"); os.IsNotExist(err) {
+					if err := os.WriteFile(base+".token", req.NextPageToken, 0600); err != nil {
+						return nil, err
+					}
+					for {
+						if _, err := os.Stat(base + ".release"); err == nil {
+							break
+						} else if !os.IsNotExist(err) {
+							return nil, err
+						}
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-time.After(50 * time.Millisecond):
+						}
+					}
+				}
+			}
+			return v.VisibilityManager.ListWorkflowExecutions(ctx, &page)
+		}
 		return v.VisibilityManager.ListWorkflowExecutions(ctx, req)
 	}
 	if v.resume {
