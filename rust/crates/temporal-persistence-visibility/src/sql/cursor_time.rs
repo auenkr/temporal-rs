@@ -346,7 +346,10 @@ mod tests {
                 "2025-03-01T09:00:00+25:00",
                 ": time zone offset hour out of range".into(),
             ),
-            ("2025-03-01T09:00:00Zé", ": extra text: \"\\xc3\\xa9\"".into()),
+            (
+                "2025-03-01T09:00:00Zé",
+                ": extra text: \"\\xc3\\xa9\"".into(),
+            ),
         ] {
             assert_eq!(
                 CursorTime::parse(text),
