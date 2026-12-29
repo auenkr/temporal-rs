@@ -140,7 +140,13 @@ if [[ ${HISTORY_TRACE:-} == true ]]; then
     python3 scripts/history-eager.py "$RESULTS"
     exit 0
   fi
-  python3 scripts/history-peers.py report "$RESULTS"
+  if [[ ${EVALS_SCENARIO:-} != history_peer_sidecars ]]; then
+    python3 scripts/history-peers.py report "$RESULTS"
+  fi
+  if [[ ${EVALS_SCENARIO:-} == all || ${EVALS_SCENARIO:-} == history_peer_sidecars ]]; then
+    python3 scripts/history-describe-check.py "$RESULTS"
+    python3 scripts/history-child-check.py "$RESULTS"
+  fi
   exit 0
 fi
 if [[ ( ${EVALS_SCENARIO:-} == history_handoff || ${EVALS_SCENARIO:-} == history_sync ) && $frontend == go && $history == rust && $matching == go && $worker == go ]]; then

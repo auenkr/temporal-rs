@@ -890,6 +890,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		iterations = 1
 	}
 	for _, scenario := range selected {
+		if os.Getenv("EVALS_SCENARIO") == "history_peer_sidecars" && scenario.Name != "queue_executors" && scenario.Name != "child_workflow" {
+			continue
+		}
 		if scenario.Name == "scheduler_catchup_replay" || scenario.Name == "scheduler_unlimited_replay" || scenario.Name == "scheduler_recurring_replay" || scenario.Name == "scheduler_once_replay" || scenario.Name == "scheduler_replay" || strings.HasPrefix(scenario.Name, "scheduler_probe_") {
 			started := time.Now()
 			if err := c.SwapHistory(ctx, impl["history"]); err != nil {
@@ -951,7 +954,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 				if err := historyPeerProof(ctx, dir, proofName, impl["history"], "after", c.PIDs()); err != nil {
 					return err
 				}
-				if scenario.Name == "child_workflow" && s.Status == report.Passed {
+				if scenario.Name == "child_workflow" && s.Status == report.Passed && scenarios.HistorySidecars() {
 					if err := env.WriteChildEvents(ctx, dir, n); err != nil {
 						return err
 					}
