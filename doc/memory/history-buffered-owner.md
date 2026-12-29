@@ -431,3 +431,42 @@ All three shard 1 readers reached 1048626 before observed removal.
 This extends only the existing SyncActivity conversion and apply paths.
 No retry, failover or standalone transition is inferred. The manual
 trigger restoration and documentation were not rerun.
+
+## Mapped standalone activity SyncVersionedTransition and Verify
+
+[52603520661](https://github.com/auenkr/temporal-rs/actions/runs/52603520661)
+passed at be26468d9 on d8ab16020, including both format checks and the
+handler tests. Manual selector `mapped-standalone` enables transition
+history only in this disposable case. The 4/8/2 topology used Go
+6f1263af4e13f70502187053004d4680d582e043 opposite Rust in each direction.
+
+The relay observed initial state and transition 2 on routes 1→1, 1→5
+and 3→7. Standby and replica had committed the initial root before the
+source sent the heartbeat. On the first covering ACK from standby 5,
+the relay disconnected without forwarding that ACK. Both sources
+redelivered task 1048587 after reconnect.
+
+| Source → receivers | Streams | Redelivery | Held | Removal observed after durable ACK |
+| --- | --- | --- | --- | --- |
+| Go → Rust | 2 → 3 | Verify | 73.018 s | 27.999 s |
+| Rust → Go | 4 → 5 | Sync with heartbeat state | 72.033 s | 25.964 s |
+
+The Rust receiver logged `verified covered standalone transition` for
+run 01a2c376-b432-7053-a701-b29cc26cf0f5 at count 2. The Rust sender
+replayed run b7ad6055-12ca-43bb-aaff-bc80fff9f802 with the same task
+ID and the expected LastHeartbeat node. Neither direction required
+synthetic progress or manual deletion. Standby 5 held cursor 1048586
+while standby 1 and replica 1 advanced to 1048588. The earlier task
+1048581 disappeared while the pending row retained its original bytes.
+Independent shard 3 readers progressed beyond their task 1048581.
+All three source shard 1 readers passed the target before removal.
+
+Before release and after natural cleanup the LastHeartbeat rows were on
+the expected shards, had failover version 1 and transition count 2, and
+matched the source payload and timestamp. Local Describe with redirection
+disabled reported a single heartbeat on all three clusters for each run.
+The sender restricts mapped versioned transitions to activity.activity.
+The receiver checks source and destination and reuses the eventless
+standalone apply and verify guards. This does not cover missing-state
+repair, generic CHASM, successor artifacts or workflow transition history.
+The manual trigger restoration and documentation were not rerun.
