@@ -1,7 +1,5 @@
 name: Scoped restore heartbeat recovery
 on:
-  push:
-    branches: [wip/dec30-restore-peer-exclusion]
   workflow_dispatch:
     inputs:
       path:
@@ -37,11 +35,11 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation' || inputs.path == 'peer-exclusion') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'transport' }}
-      RESTORE_EXCLUDE: ${{ github.event_name == 'push' || inputs.path == 'peer-exclusion' }}
+      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation' || inputs.path == 'peer-exclusion') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_EXCLUDE: ${{ inputs.path == 'peer-exclusion' }}
       RESTORE_ROTATE: ${{ inputs.path == 'peer-rotation' }}
       RESTORE_DISCOVER_PEERS: ${{ inputs.path == 'peer-discovery' }}
-      RESTORE_OUTAGE: ${{ github.event_name == 'push' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
+      RESTORE_OUTAGE: ${{ inputs.path == 'peer-exclusion' || inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
       RESTORE_REMOTE_STARTUP: ${{ inputs.path == 'startup-remote' }}
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
       RESTORE_MIXED: ${{ inputs.path == 'mixed-transfer' }}
