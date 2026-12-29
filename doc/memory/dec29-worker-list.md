@@ -113,3 +113,19 @@ LIST_VISIBILITY_PREACK=1 with LIST_PENDING_TERMINAL=1 uses a Go build overlay an
 The driver published three real unpolled activities. It removed the rejection trigger before requesting cancellation and termination, leaving an AFTER INSERT OR UPDATE counter. While both source calls were held, independent SQL and public reads confirmed two terminal rows at their matching durable task versions and one open control. Both newer core.visTask entries survived killing and reaping the source. The opposite binary reported success for both original run/task pairs. All three complete SQL row snapshots matched before the crash, without an owner, after replay and five seconds later. The counter stayed at two changes, including the original two terminal writes. Public outcomes, stable times, versions and the open control also matched.
 
 This demonstrates idempotent equal-version replay for these operations in the observed window. It does not establish exactly-once queue delivery, final acknowledgement checkpoint persistence, queue row cleanup or indefinite behavior. The hooks instrument disposable builds only. No service source changes in the branch, synthetic records, backfill or manual task replay.
+
+## Persisted visibility checkpoint and natural cleanup after replay
+
+[Run 52475592256](https://github.com/auenkr/temporal-rs/actions/runs/52475592256) passed at 49fe8f7bf. Go was pinned to 6f1263af4e13f70502187053004d4680d582e043. Each case replayed a cancellation and termination after killing the source between commit and acknowledgement. Go Matching stayed in place. The Go control uses the same instrumented Go binary on both sides, with the successor released by a fixture file created after the old PID was reaped.
+
+| History replacement | Frontend | Last tracked row gone | Both durably acknowledged | Job and artifact |
+| --- | --- | --- | --- | --- |
+| Go to Go | Go | 21s | 5m27s | [162337418417](https://github.com/auenkr/temporal-rs/actions/runs/52475592256/job/162337418417) / 18126635684 |
+| Go to Rust | Go | 19s | 5m18s | [162337417954](https://github.com/auenkr/temporal-rs/actions/runs/52475592256/job/162337417954) / 18126139146 |
+| Go to Rust | Rust | 22s | 5m21s | [162337417954](https://github.com/auenkr/temporal-rs/actions/runs/52475592256/job/162337417954) / 18126139146 |
+| Rust to Go | Go | 25s | 5m23s | [162337418324](https://github.com/auenkr/temporal-rs/actions/runs/52475592256/job/162337418324) / 18126781253 |
+| Rust to Go | Rust | 19s | 5m24s | [162337418324](https://github.com/auenkr/temporal-rs/actions/runs/52475592256/job/162337418324) / 18126781253 |
+
+LIST_CHECKPOINT_TARGET selects read-only observation. Both observer connections set default_transaction_read_only=on. No fixture triggers, sequences, synthetic deletes, queue writes, backfill or tuning of checkpoint intervals. A single SELECT per task reads persisted shards.data and checks visibility_tasks by shard_id and task_id. The driver reconstructs the actual CHASM task from its durable protobuf and uses pinned Go queues.IsTaskAcked on category 4, including reader scopes. Before takeover both tasks were present and unacknowledged in every case. After successor replay all ten tasks were absent and acknowledged at exclusive high watermark 2097152. Complete visibility snapshots including xmin and ctid were unchanged through final observation.
+
+Pinned Go queue_base.go runs range completion before updating queue state. Shard persistence can lag queue cleanup by minutes. Never infer durable acknowledgement solely from row absence. Times are one-second samples starting after the five-second replay check, not performance guarantees. The observer allowed seven minutes separately from the existing 45-second RPC checks to cover the default five-minute shard update minimum. This checks the two exact terminal tasks per case, not unrelated queue contents or another restart after checkpoint.
