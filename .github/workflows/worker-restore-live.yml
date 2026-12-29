@@ -1,7 +1,5 @@
 name: Scoped restore heartbeat recovery
 on:
-  push:
-    branches: [wip/dec30-restore-peer-discovery]
   workflow_dispatch:
     inputs:
       path:
@@ -37,8 +35,8 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'transport' }}
-      RESTORE_DISCOVER_PEERS: ${{ github.event_name == 'push' || inputs.path == 'peer-discovery' }}
+      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_DISCOVER_PEERS: ${{ inputs.path == 'peer-discovery' }}
       RESTORE_OUTAGE: ${{ inputs.path == 'peer-outage' }}
       RESTORE_REMOTE_STARTUP: ${{ inputs.path == 'startup-remote' }}
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
@@ -75,8 +73,6 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-server/src/services/worker{,/restore_visibility}.rs
-          git diff -- crates | tee "$RESULTS/format.patch"
           rustfmt --check --edition 2024 --config skip_children=true crates/temporal-server/{src/services/worker/restore_visibility.rs,tests/fixtures/restore_live.rs} crates/temporal-worker/src/restore_namespace/completion.rs
           worker=crates/temporal-server/src/services/worker.rs
           grep -F 'build_with_restore(shared, None).await' "$worker"
@@ -124,6 +120,8 @@ jobs:
             git diff --exit-code HEAD -- "$worker" crates/temporal-worker/src/global.rs
             git diff HEAD -- crates > "$RESULTS/outage-rust.patch"
           elif [[ "$RESTORE_DISCOVER_PEERS" == true ]]; then
+            git diff --exit-code HEAD -- crates
+            rustfmt --check --edition 2024 --config skip_children=true "$worker"
             cargo test --locked -p temporal-server --features worker-batch --lib services::worker::restore_visibility:: | tee "$RESULTS/scope.log"
             grep -F 'restore_remote_scope ... ok' "$RESULTS/scope.log"
           elif [[ "$RESTORE_REMOTE_STARTUP" == true ]]; then

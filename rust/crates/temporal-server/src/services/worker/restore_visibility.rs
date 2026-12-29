@@ -228,7 +228,10 @@ async fn build(
                 .is_some()
         {
             return Err(match remote {
-                Routing::Named(_) => "restore needs a registered global target active here with the named peer".into(),
+                Routing::Named(_) => {
+                    "restore needs a registered global target active here with the named peer"
+                        .into()
+                }
                 Routing::Replicas => "restore needs a registered global target active here".into(),
                 Routing::Local => "restore needs distinct registered local targets".into(),
             });
@@ -260,11 +263,16 @@ async fn build(
             return Ok(admin.clone());
         }
         let permitted = match &routing {
-            Routing::Local => return Err(ServiceError::invalid_argument("non-local restore request")),
+            Routing::Local => {
+                return Err(ServiceError::invalid_argument("non-local restore request"));
+            }
             Routing::Named(peer) => peer == cluster,
             Routing::Replicas => scope.as_ref().is_some_and(|(registry, id, name)| {
                 registry.cached(Lookup::Id(id)).is_some_and(|ns| {
-                    ns.id() == id && ns.name() == name && target_allowed(&ns, &local, &routing, false) && ns.is_on_cluster(cluster)
+                    ns.id() == id
+                        && ns.name() == name
+                        && target_allowed(&ns, &local, &routing, false)
+                        && ns.is_on_cluster(cluster)
                 })
             }),
         };
@@ -350,8 +358,18 @@ fn restore_remote_scope() {
     let failover = make("peer", pair, true);
     assert!(!target_allowed(&failover, "local", &named, true));
     assert!(target_allowed(&failover, "local", &named, false));
-    assert!(!target_allowed(&failover, "local", &Routing::Replicas, true));
-    assert!(target_allowed(&failover, "local", &Routing::Replicas, false));
+    assert!(!target_allowed(
+        &failover,
+        "local",
+        &Routing::Replicas,
+        true
+    ));
+    assert!(target_allowed(
+        &failover,
+        "local",
+        &Routing::Replicas,
+        false
+    ));
     for blocked in [
         make("local", pair, false),
         make("peer", &["peer"], true),
@@ -359,7 +377,12 @@ fn restore_remote_scope() {
         make("local", &["local", ""], true),
     ] {
         assert!(!target_allowed(&blocked, "local", &named, false));
-        assert!(!target_allowed(&blocked, "local", &Routing::Replicas, false));
+        assert!(!target_allowed(
+            &blocked,
+            "local",
+            &Routing::Replicas,
+            false
+        ));
     }
     let removed = make("local", &["local"], true);
     assert!(!target_allowed(&removed, "local", &named, true));
