@@ -7,6 +7,8 @@ use temporal_membership::ChangedEvent;
 use temporal_namespace::{NamespacePage, NamespacePersistence, NamespaceRecord};
 use temporal_proto::temporal::server::api::persistence::v1 as pb;
 
+mod per_host;
+
 struct Namespaces;
 
 #[async_trait]
@@ -169,7 +171,10 @@ async fn retries_start_and_namespace_errors_but_stops_after_fatal_error() {
         stop.cancel();
     };
     tokio::time::timeout(Duration::from_secs(15), async {
-        tokio::join!(manager.manage("id", &signal, &stop, &limiter), check);
+        tokio::join!(
+            manager.manage("id", &signal, &stop, Placement::Ring(&limiter)),
+            check
+        );
     })
     .await
     .unwrap();
