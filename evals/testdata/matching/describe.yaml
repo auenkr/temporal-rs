@@ -1,7 +1,43 @@
 matching.numTaskqueueWritePartitions:
   - value: 2
+  - value: 1
+    constraints:
+      taskQueueName: parked-go
+  - value: 1
+    constraints:
+      taskQueueName: parked-rust
+  - value: 1
+    constraints:
+      taskQueueName: delivery-go
+  - value: 1
+    constraints:
+      taskQueueName: delivery-rust
+  - value: 1
+    constraints:
+      taskQueueName: handover-go
+  - value: 1
+    constraints:
+      taskQueueName: handover-rust
 matching.numTaskqueueReadPartitions:
   - value: 3
+  - value: 1
+    constraints:
+      taskQueueName: parked-go
+  - value: 1
+    constraints:
+      taskQueueName: parked-rust
+  - value: 1
+    constraints:
+      taskQueueName: delivery-go
+  - value: 1
+    constraints:
+      taskQueueName: delivery-rust
+  - value: 1
+    constraints:
+      taskQueueName: handover-go
+  - value: 1
+    constraints:
+      taskQueueName: handover-rust
 matching.backlogMetricsEmitInterval:
   - value: 1s
 matching.maxTaskQueueIdleTime:
@@ -29,6 +65,18 @@ matching.maxTaskQueueIdleTime:
   - value: 8s
     constraints:
       taskQueueName: waiting-rust
+  - value: 5s
+    constraints:
+      taskQueueName: delivery-go
+  - value: 5s
+    constraints:
+      taskQueueName: delivery-rust
+  - value: 5s
+    constraints:
+      taskQueueName: handover-go
+  - value: 5s
+    constraints:
+      taskQueueName: handover-rust
 matching.backlogTaskForwardTimeout:
   - value: 2s
     constraints:
@@ -36,3 +84,15 @@ matching.backlogTaskForwardTimeout:
   - value: 2s
     constraints:
       taskQueueName: waiting-rust
+  - value: 2s
+    constraints:
+      taskQueueName: delivery-go
+  - value: 2s
+    constraints:
+      taskQueueName: delivery-rust
+  - value: 2s
+    constraints:
+      taskQueueName: handover-go
+  - value: 2s
+    constraints:
+      taskQueueName: handover-rust
