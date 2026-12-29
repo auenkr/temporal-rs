@@ -4,6 +4,7 @@ use super::*;
 use temporal_proto::temporal::api::workflowservice::v1::{
     CountWorkflowExecutionsRequest, workflow_service_server::WorkflowService,
 };
+use temporal_workflow::value;
 use tonic::Request;
 
 struct Counts(Arc<dyn WorkflowService>);
