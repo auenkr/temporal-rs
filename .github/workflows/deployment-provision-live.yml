@@ -1,0 +1,26 @@
+name: Isolated controller provisioning
+on:
+  push:
+    branches: [wip/dec30-provision-live]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - working-directory: go
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          src=$(go mod download -json go.temporal.io/auto-scaled-workers | jq -er .Dir)
+          cd "$src/wci"
+          ls client workflow/iface
+          grep -h -A140 '^func .* UpdateWorkerControllerInstance(' client/*.go
+          grep -h -A18 -E '(UpdateWorkerControllerInstance|ScalingGroupSpecUpdate|WorkerControllerInstanceWorkflowArgs|ScalingGroupSpec |ComputeProviderSpec |ScalingAlgorithmSpec |UpdateRequest |UpdateResponse )' workflow/iface/*.go
