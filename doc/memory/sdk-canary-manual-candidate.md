@@ -760,3 +760,47 @@ histories including 10 local, six static signal and timer, four timer
 handoff, four live signal and 30 child-family histories. The verifier
 checked saved SQL receipts and open prefixes. No new database queries,
 server runs or service implementation changes were part of consolidation.
+
+## Activity windows, parent-close processor and archive publication
+
+Use the net change to `02466d9b7` from the last suite already present.
+Start at `6706b1297` for the 30-workflow suite, `693d6e813` for static
+windows or `b28bd44b8` for all five window modes. Take one range only.
+The changes cover manual SDK workflows, eval clients, launchers, SQL
+readers, Python checks and memory notes. No service patch is required.
+The owner branches and temporary verifier commits should stay separate.
+
+| Retained source | Artifact | What the comparison establishes |
+|---|---|---|
+| [Static](https://github.com/auenkr/temporal-rs/actions/runs/52530420321) | 18148569371 | 250 results with a 25-activity window |
+| [Graceful](https://github.com/auenkr/temporal-rs/actions/runs/52532273593) | 18149214061 | History changes while callbacks wait |
+| [Crash](https://github.com/auenkr/temporal-rs/actions/runs/52534517891) | 18148689663 | SIGKILL before releasing callbacks |
+| [Offline submission](https://github.com/auenkr/temporal-rs/actions/runs/52536479368) | 18149954421 | Explicit completion submissions during the outage |
+| [Lost reply](https://github.com/auenkr/temporal-rs/actions/runs/52539114751) | 18151758337 | Automatic SDK retry after commit, one durable result |
+| [Processor](https://github.com/auenkr/temporal-rs/actions/runs/52530823545) | 18149605705 | Go system Worker processes three targets among eleven children |
+| [Prepublication](https://github.com/auenkr/temporal-rs/actions/runs/52528105273) | 18147549141 | Opposite History publishes two archives per Frontend and History pair |
+
+[Window evidence](sdk-activity-window.md) distinguishes completion RPCs
+from callbacks and durable events. The [threshold test](sdk-parent-close-threshold.md)
+keeps the system Worker fixed. The scoped Rust [relay](https://github.com/auenkr/temporal-rs/actions/runs/52539586640)
+copied work into a test namespace. Both original system signals remained
+unconsumed. This suite makes no automatic Rust processor claim.
+
+Keep the [post-publication byte mismatch](https://github.com/auenkr/temporal-rs/actions/runs/52530634539)
+open across all four arms. [JSON comparison](https://github.com/auenkr/temporal-rs/actions/runs/52533113184)
+only established semantic equality. [Archive diagnostics](sdk-canary-archive-coverage.md)
+remain separate from the [prepublication case](sdk-history-prearchive.md).
+The original timer assertion failure (52526727130) and batch accounting
+failure (10 reported for 11 cancellations) also remain recorded.
+
+[Combined verification](https://github.com/auenkr/temporal-rs/actions/runs/52541403226/job/162559877594)
+passed at `5370727d9`, which adds only the temporary verifier to
+`02466d9b7`. Actions checked 33 manual triggers, formatting and builds
+for five binaries, SDK dependencies, seven launcher tests and eight
+pre-start rejections. It verified all 29 producer identities, archive
+digests and Go pins, then replayed 88 SDK histories. The 34 additions
+were 10 activity windows and 24 parent and child histories. All window
+outcomes matched. Both threshold arms preserved open history prefixes
+and SQL receipts. The four prepublication arms each recorded three
+zero primary counts after deletion. This was retained verification only.
+No servers were started or databases queried again.

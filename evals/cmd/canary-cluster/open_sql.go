@@ -11,6 +11,9 @@ import (
 // The SDK is blocked on .resume for both reads. Keep its process and
 // environment independent of the SQL checker.
 func openSQL(ctx context.Context, dir, id, stage string) error {
+	if os.Getenv("CANARY_WINDOW_HISTORY") == "true" {
+		return runOpenSQL(ctx, dir, id, stage)
+	}
 	if os.Getenv("CANARY_SIGNAL_HISTORY") == "true" {
 		for _, name := range []string{"signal-parent", "signal-child"} {
 			if err := runOpenSQL(ctx, dir, name, stage); err != nil {
@@ -20,7 +23,13 @@ func openSQL(ctx context.Context, dir, id, stage string) error {
 		return nil
 	}
 	if os.Getenv("CANARY_POLICY_HISTORY") == "true" {
-		for _, name := range []string{"policy-parent", "policy-default", "policy-terminate", "policy-cancel", "policy-abandon"} {
+		names := []string{"policy-parent", "policy-default", "policy-terminate", "policy-cancel", "policy-abandon"}
+		if os.Getenv("CANARY_POLICY_CHILDREN") == "11" {
+			for i := 2; i <= 8; i++ {
+				names = append(names, fmt.Sprintf("policy-abandon-%d", i))
+			}
+		}
+		for _, name := range names {
 			if err := runOpenSQL(ctx, dir, name, stage); err != nil {
 				return err
 			}

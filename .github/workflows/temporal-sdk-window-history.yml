@@ -1,0 +1,128 @@
+name: SDK activity window across History handoff
+on:
+  workflow_dispatch:
+    inputs:
+      lose_reply:
+        description: Hide one committed completion reply until History is replaced (implies crash)
+        type: boolean
+        default: false
+      submit_offline:
+        description: Send the first 25 completions while History is down (implies crash)
+        type: boolean
+        default: false
+      crash_history:
+        description: Kill and reap History while the first 25 callbacks are held
+        type: boolean
+        default: false
+permissions:
+  actions: read
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      CANARY_WINDOW_HISTORY: 'true'
+      CANARY_WINDOW_CRASH: ${{ (inputs.crash_history || inputs.submit_offline || inputs.lose_reply) && 'true' || 'false' }}
+      CANARY_WINDOW_SUBMIT: ${{ inputs.submit_offline && 'true' || 'false' }}
+      CANARY_WINDOW_LOSS: ${{ inputs.lose_reply && 'true' || 'false' }}
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: |
+            evals/go.sum
+            go/go.sum
+      - name: Build public application and separate process launcher
+        run: |
+          mkdir -p bin results
+          git rev-parse HEAD > results/revision
+          git -C go rev-parse HEAD > results/go-revision
+          test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
+          gofmt -d evals/cmd/{canary-cluster,sdk-canary,check-canary-sql}/*.go | tee results/format.patch
+          go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
+          go version -m bin/sdk-canary | tee results/modules.txt
+          grep -E 'dep[[:space:]]+go.temporal.io/sdk[[:space:]]+v1\.51\.0[[:space:]]' results/modules.txt
+          if grep -E 'go.temporal.io/server|/evals/internal/' results/modules.txt; then exit 1; fi
+          go -C evals build -mod=readonly -o ../bin/canary-cluster ./cmd/canary-cluster
+          go -C evals test -mod=readonly ./cmd/canary-cluster -run '^TestDedicatedMode' -v
+          go -C evals build -mod=readonly -o ../bin/check-canary-sql ./cmd/check-canary-sql
+          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+          sha256sum bin/check-canary-sql bin/sdk-canary bin/canary-cluster "$GO_SERVER" > results/binaries.sha256
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server --features worker-batch
+          sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
+      - name: Compare activity window, paginated history, replay and SQL
+        run: |
+          set -eo pipefail
+          failed=0
+          snapshots=2
+          if [[ "$CANARY_WINDOW_CRASH" == true ]]; then snapshots=3; fi
+          if [[ "$CANARY_WINDOW_LOSS" == true ]]; then snapshots=4; fi
+          for arm in gggg grgg; do
+            sha256sum -c results/binaries.sha256
+            export DBNAME="canary_$arm" VISIBILITY_DBNAME="canary_visibility_$arm"
+            bash evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            if (cd evals && ../bin/canary-cluster "$arm") 2>&1 | tee "results/$arm.log"; then
+              test "$(grep -c '^open SQL .*controls=5' "results/$arm.log")" = "$snapshots"
+              bin/check-canary-sql "results/$arm" | tee "results/$arm/sql.txt" || failed=1
+            else
+              failed=1
+            fi
+          done
+          test "$failed" = 0
+          diff -u results/{gggg,grgg}/outcomes.json
+          python3 evals/scripts/check-sdk-window.py results | tee results/summary.txt
+          test ! -s results/format.patch
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ env.CANARY_WINDOW_LOSS == 'true' && 'sdk-window-loss' || env.CANARY_WINDOW_SUBMIT == 'true' && 'sdk-window-submit' || env.CANARY_WINDOW_CRASH == 'true' && 'sdk-window-crash' || 'sdk-window-history' }}
+          path: results
+          if-no-files-found: error
+          retention-days: 7
+      - name: Compare with retained SIGKILL baseline
+        if: env.CANARY_WINDOW_SUBMIT == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts/18148689663"
+          gh api "$api" > meta.json
+          jq -e '.name=="sdk-window-crash" and .workflow_run.id==52534517891 and .workflow_run.head_sha=="e70b29b75a3c44627043357bc7684615bf205773"' meta.json
+          gh api "$api/zip" > saved.zip
+          echo "$(jq -r '.digest|split(":")[1]' meta.json)  saved.zip" | sha256sum -c
+          unzip -q saved.zip -d baseline
+          test "$(cat baseline/revision)" = e70b29b75a3c44627043357bc7684615bf205773
+          cmp baseline/go-revision results/go-revision
+          CANARY_WINDOW_SUBMIT=false python3 evals/scripts/check-sdk-window.py baseline
+          for arm in gggg grgg; do
+            cmp "baseline/$arm/outcomes.json" "results/$arm/outcomes.json"
+          done

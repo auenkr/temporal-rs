@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/jackc/pgx/v5"
 	enum "go.temporal.io/api/enums/v1"
@@ -11,6 +12,16 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func policyNames() []string {
+	names := []string{"policy-parent", "policy-default", "policy-terminate", "policy-cancel", "policy-abandon"}
+	if os.Getenv("CANARY_POLICY_CHILDREN") == "11" {
+		for i := 2; i <= 8; i++ {
+			names = append(names, fmt.Sprintf("policy-abandon-%d", i))
+		}
+	}
+	return names
+}
+
 func verifyPolicyRows(ctx context.Context, tx pgx.Tx, ns, rid string, h *history.History) error {
 	type row struct {
 		Initiated int64
@@ -18,7 +29,7 @@ func verifyPolicyRows(ctx context.Context, tx pgx.Tx, ns, rid string, h *history
 	}
 	rows, err := query[row](ctx, tx, `SELECT initiated_id,data FROM child_execution_info_maps
 WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id='policy-parent' AND run_id=uuid_send($2::text::uuid)`, ns, rid)
-	if err != nil || len(rows) != 4 {
+	if err != nil || len(rows) != len(policyNames())-1 {
 		return fmt.Errorf("pending policy rows=%d: %v", len(rows), err)
 	}
 	want := map[string]enum.ParentClosePolicy{
@@ -26,6 +37,9 @@ WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id='policy-parent' AND
 		"policy-terminate": enum.PARENT_CLOSE_POLICY_TERMINATE,
 		"policy-cancel":    enum.PARENT_CLOSE_POLICY_REQUEST_CANCEL,
 		"policy-abandon":   enum.PARENT_CLOSE_POLICY_ABANDON,
+	}
+	for _, id := range policyNames()[5:] {
+		want[id] = enum.PARENT_CLOSE_POLICY_ABANDON
 	}
 	for _, r := range rows {
 		var info persistence.ChildExecutionInfo
@@ -43,6 +57,6 @@ WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id='policy-parent' AND
 		}
 		delete(want, id)
 	}
-	fmt.Printf("pending policies verified parent=%s rows=4\n", rid)
+	fmt.Printf("pending policies verified parent=%s rows=%d\n", rid, len(rows))
 	return nil
 }

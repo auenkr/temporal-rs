@@ -254,6 +254,19 @@ func run() error {
 		cmd.Env = append(cmd.Env, "CANARY_SIGNAL_CHAIN=true")
 		live = "history"
 	}
+	if mode == windowHistory {
+		if os.Getenv("CANARY_WINDOW_CRASH") == "true" {
+			cmd.Env = append(cmd.Env, windowCrash)
+			if os.Getenv("CANARY_WINDOW_LOSS") == "true" {
+				cmd.Env = append(cmd.Env, windowLoss)
+			}
+			if os.Getenv("CANARY_WINDOW_SUBMIT") == "true" {
+				cmd.Env = append(cmd.Env, windowSubmit)
+			}
+		}
+		cmd.Env = append(cmd.Env, "CANARY_WINDOW=true")
+		live = "history"
+	}
 	if mode == timerHandoff {
 		if os.Getenv("CANARY_TIMER_EXPIRY") == "true" {
 			cmd.Env = append(cmd.Env, timerExpiry)
@@ -274,6 +287,9 @@ func run() error {
 		live = "history"
 	}
 	if mode == policyHistory {
+		if os.Getenv("CANARY_POLICY_CHILDREN") == "11" {
+			cmd.Env = append(cmd.Env, "CANARY_POLICY_CHILDREN=11")
+		}
 		live = "history"
 	}
 	if os.Getenv("CANARY_SEARCH_SWAP") == "true" {
@@ -365,6 +381,10 @@ const (
 	policyHistory = "CANARY_POLICY_HISTORY=true"
 	resetHandoff  = "CANARY_RESET_HANDOFF=true"
 	timerHandoff  = "CANARY_TIMER_HANDOFF=true"
+	windowHistory = "CANARY_WINDOW_HISTORY=true"
+	windowCrash   = "CANARY_WINDOW_CRASH=true"
+	windowSubmit  = "CANARY_WINDOW_SUBMIT=true"
+	windowLoss    = "CANARY_WINDOW_LOSS=true"
 	signalHistory = "CANARY_SIGNAL_HISTORY=true"
 	timerExpiry   = "CANARY_TIMER_EXPIRY=true"
 	searchSwap    = "CANARY_SEARCH_SWAP=true"
@@ -390,12 +410,24 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	const reset = "CANARY_RESET_SIGNALS=true"
 	const search = "CANARY_SEARCH_ATTRIBUTES=true"
 	var mode string
-	var swap, loss, pages, expiry bool
+	var swap, loss, pages, expiry, crashWindow, submit, lostReply, above bool
 	var change string
 	for _, entry := range env {
+		if strings.HasPrefix(entry, "CANARY_POLICY_CHILDREN=") {
+			if entry != "CANARY_POLICY_CHILDREN=11" {
+				return "", fmt.Errorf("unsupported policy count")
+			}
+			above = true
+		}
 		switch entry {
-		case "CANARY_WINDOW=true", "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, signalHistory, localHistory, childHistory, policyHistory:
+		case "CANARY_WINDOW=true", "CANARY_CHILD_CANCEL=true", "CANARY_SIGNAL_CHAIN=true", "CANARY_TIMER_TIMEOUT=true", reset, search, localActivity, resetHandoff, timerHandoff, windowHistory, signalHistory, localHistory, childHistory, policyHistory:
 			mode = entry
+		case windowLoss:
+			lostReply = true
+		case windowSubmit:
+			submit = true
+		case windowCrash:
+			crashWindow = true
 		case timerExpiry:
 			expiry = true
 		case searchSwap:
@@ -409,12 +441,24 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 			change = strings.TrimPrefix(entry, "CANARY_SEARCH_CHANGE=")
 		}
 	}
+	if above && mode != policyHistory {
+		return "", fmt.Errorf("policy count requires the dedicated policy handoff")
+	}
 	if change != "" && (!pages || (change != "control" && change != "swap") ||
 		(arm != "gggg" && (change != "swap" || arm != "rggg"))) {
 		return "", fmt.Errorf("invalid search membership arm")
 	}
 	if pages && (!swap || (change == "" && arm != "gggg" && arm != "rrgg")) {
 		return "", fmt.Errorf("search pages require Frontend replacement")
+	}
+	if lostReply && (!crashWindow || submit) {
+		return "", fmt.Errorf("lost reply requires isolated window crash")
+	}
+	if submit && !crashWindow {
+		return "", fmt.Errorf("offline submission requires a window crash")
+	}
+	if crashWindow && mode != windowHistory {
+		return "", fmt.Errorf("window crash requires window handoff")
 	}
 	if expiry && mode != timerHandoff {
 		return "", fmt.Errorf("timer expiry requires History handoff")
@@ -427,7 +471,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	}
 	mixed := mode == reset && (arm == "grgg" || arm == "rggg" || arm == "rrgg")
 	valid := arm == "gggg" || arm == "rrrr" || mixed
-	if mode == resetHandoff || mode == timerHandoff || mode == signalHistory || mode == localHistory || mode == childHistory || mode == policyHistory {
+	if mode == resetHandoff || mode == timerHandoff || mode == windowHistory || mode == signalHistory || mode == localHistory || mode == childHistory || mode == policyHistory {
 		valid = arm == "gggg" || arm == "grgg"
 	}
 	if swap {
@@ -437,7 +481,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 		return "", fmt.Errorf("unsupported arm %s for %s", arm, mode)
 	}
 	for _, entry := range env {
-		if (expiry && entry == timerExpiry) || (swap && entry == searchSwap) || (loss && entry == localLoss) ||
+		if (lostReply && entry == windowLoss) || (submit && entry == windowSubmit) || (crashWindow && entry == windowCrash) || (expiry && entry == timerExpiry) || (swap && entry == searchSwap) || (loss && entry == localLoss) ||
 			(pages && entry == searchPages) || (change != "" && entry == "CANARY_SEARCH_CHANGE="+change) {
 			continue
 		}
