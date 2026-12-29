@@ -260,7 +260,11 @@ impl history::Branches for Paged {
         if start == 200 && self.trial == Trial::TransientSender {
             return std::future::pending().await;
         }
-        let end = if self.trial == Trial::Normal { 200 } else { 201 };
+        let end = if self.trial == Trial::Normal {
+            200
+        } else {
+            201
+        };
         Ok(GetAllHistoryTreeBranchesResponse {
             branches: (start..(start + 100).min(end))
                 .map(|i| HistoryBranchDetail {
