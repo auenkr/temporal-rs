@@ -1,5 +1,7 @@
 name: Scoped restore heartbeat recovery
 on:
+  push:
+    branches: [wip/dec30-check-worker-construction]
   workflow_dispatch:
     inputs:
       path:
@@ -35,7 +37,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_CASE: startup-routing
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
       RESTORE_MIXED: ${{ inputs.path == 'mixed-transfer' }}
     steps:
@@ -132,6 +134,36 @@ jobs:
             grep -F 'restore_live::provider' "$worker"
           fi
           cargo build -p temporal-server --locked --features worker-batch
+      - name: Check default startup and separate retention and restore guards
+        working-directory: rust
+        run: |
+          set -eo pipefail
+          worker=crates/temporal-server/src/services/worker.rs
+          git diff --exit-code HEAD -- crates
+          grep -F 'build_scoped(shared, restore, None).await' "$worker"
+          grep -F 'build_scoped(shared, None, Some((namespace, admin))).await' "$worker"
+          cat >> "$worker" <<'RS'
+          #[cfg(all(test, feature = "worker-batch"))]
+          #[test]
+          fn independent_construction_guards() {
+              assert!(!is_enabled(|_| None));
+              for key in ["TEMPORAL_WORKER_RESTORE_EVAL_TARGET",
+                          "TEMPORAL_WORKER_RESTORE_EVAL_TARGETS",
+                          "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVERY_TARGETS",
+                          DEPLOYMENT_EVAL] {
+                  assert!(!is_enabled(|k| (k == key).then(|| "evals-target".into())));
+              }
+              for key in [GLOBAL_NAMESPACE, BATCH_NAMESPACE] {
+                  assert!(is_enabled(|k| (k == key).then(|| "evals-control".into())));
+              }
+          }
+          RS
+          cargo test --locked -p temporal-server --features worker-batch --lib -- history_inventory_tests restore_remote_scope restore_target_lookup_retry_policy independent_construction_guards | tee "$RESULTS/guards.log"
+          for test in retention_requires_exact_scope_and_both_switches rejects_target_overrides_before_opening_inventory restore_remote_scope restore_target_lookup_retry_policy independent_construction_guards; do
+            grep -F "$test ... ok" "$RESULTS/guards.log"
+          done
+          git restore "$worker"
+          git diff --exit-code HEAD -- crates
       - working-directory: go
         env:
           CGO_ENABLED: '0'
@@ -199,7 +231,7 @@ jobs:
             exit "$failed"
           fi
           case "$RESTORE_CASE" in
-            startup-routing) paths=(startup-eager startup-discovery) ;;
+            startup-routing) paths=(startup startup-eager startup-discovery) ;;
             compete) paths=(route-go) ;;
             routing|overlap|shared|discovery) paths=(route-go route-rust) ;;
             both) paths=(go-rust rust-go) ;;
