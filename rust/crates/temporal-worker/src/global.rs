@@ -46,7 +46,7 @@ struct HistoryScan {
 
 pub struct Global {
     namespace: String,
-    parent_identity: String,
+    host_identity: String,
     frontend: Frontend,
     config: Arc<Collection>,
     metrics: Handler,
@@ -93,7 +93,7 @@ impl Global {
         }
         Ok(Self {
             namespace,
-            parent_identity: format!("temporal-system@{worker_address}"),
+            host_identity: format!("temporal-system@{worker_address}"),
             frontend,
             config,
             metrics,
@@ -284,9 +284,21 @@ impl Global {
         };
         options.client_name = client_name::SERVER;
         options.client_version = SERVER_VERSION;
+        // Go's global manager sets the membership identity on default and
+        // dedicated workers. Scanners have a separate lifecycle in Go.
+        if queue == parent_close::TASK_QUEUE
+            || (self.per_host
+                && matches!(
+                    queue,
+                    DEFAULT_WORKER_TASK_QUEUE
+                        | DLQ_ACTIVITY_TASK_QUEUE
+                        | temporal_common::primitives::MIGRATION_ACTIVITY_TASK_QUEUE
+                        | temporal_common::primitives::MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE
+                ))
+        {
+            options.identity.clone_from(&self.host_identity);
+        }
         if queue == parent_close::TASK_QUEUE {
-            // Go binds this processor to membership, independently of namespace allocation.
-            options.identity.clone_from(&self.parent_identity);
             let positive = |v: i64| v.max(1) as usize;
             options.workflow_pollers = positive(
                 keys::WORKER_PARENT_CLOSE_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS
