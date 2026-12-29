@@ -1,10 +1,12 @@
 name: Scoped restore heartbeat recovery
 on:
+  push:
+    branches: [wip/dec30-restore-mixed-ring]
   workflow_dispatch:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer]
         default: rust-rust
 permissions:
   contents: read
@@ -35,8 +37,9 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ inputs.path == 'transfer' && 'ring' || inputs.path || 'compete' }}
-      RESTORE_TRANSFER: ${{ inputs.path == 'transfer' }}
+      RESTORE_CASE: ${{ (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'ring' }}
+      RESTORE_TRANSFER: ${{ github.event_name == 'push' || inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
+      RESTORE_MIXED: ${{ github.event_name == 'push' || inputs.path == 'mixed-transfer' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -52,6 +55,8 @@ jobs:
         run: |
           mkdir -p ../bin "$RESULTS"
           if [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
+            gofmt -w worker/testdata/restore_{transport_test,ring}.go
+            git diff -- worker/testdata
             test -z "$(gofmt -l worker/testdata/restore_transport_test.go)"
             cp worker/testdata/restore_transport_test.go cmd/evals/
             cp worker/testdata/restore_transport_test.go "$RESULTS/"
@@ -143,6 +148,17 @@ jobs:
               grep -F 'RESTORE_RECEIVED' service/frontend/admin_handler.go
               # Use the real Go Bean and visibility manager without the local page barrier.
               sed -i 's/temporal_restore_live_visibility/visibility_active/g;s/temporal_restore_live/global_active/g;s/if r, ok := component/if _, ok := component/;/r.BindRestoreEval(dir, id)/d' service/worker/restore_owner.go
+              if [[ "$RESTORE_MIXED" == true ]]; then
+                cp ../evals/worker/testdata/restore_ring.go service/worker/
+                test -z "$(gofmt -l service/worker/restore_ring.go)"
+                # Use the pinned per-namespace manager for the isolated queue only.
+                sed -i 's/s.workerManager.Start()/if !s.installRestoreRing() { s.workerManager.Start() }/' service/worker/service.go
+                sed -i '/result := len(util.FilterSlice(desiredDistribution, isLocal))/a\    if args.ns.Name() == "evals-restore-control" { hosts := w.wm.serviceResolver.LookupN(key, 3); fmt.Printf("TRANSFER control=%s local=%s members=%d count=%d allocation=%d\\n", key, w.wm.self.Identity(), len(hosts), args.count, result); for _, host := range hosts { fmt.Println("RING_MEMBER", host.Identity()) } }' service/worker/pernamespaceworker.go
+                # Hold page two, leaving the original cross-cluster Admin bean intact.
+                sed -i 's/if len(v.targets) > 1 || v.lateID != nil {/if os.Getenv("RESTORE_OVERLAP") == "1" || len(v.targets) > 1 || v.lateID != nil {/;/a.clientBean = \&evalBean/d' service/worker/restorenamespace/restore_barrier.go
+                grep -F 'installRestoreRing' service/worker/service.go
+                grep -F 'TRANSFER control=' service/worker/pernamespaceworker.go
+              fi
             fi
             sed -i '/sdkClient := wm.sdkClientFactory.GetSystemClient()/i if wm.startRestoreEval(defaultWorkerOptions) { return }' service/worker/worker.go
             grep -F 'wm.startRestoreEval' service/worker/worker.go
@@ -158,7 +174,7 @@ jobs:
             root="$RESULTS"
             failed=0
             sides=(go rust)
-            if [[ "$RESTORE_CASE" == ring ]]; then sides=(rust); fi
+            if [[ "$RESTORE_CASE" == ring && "$RESTORE_MIXED" != true ]]; then sides=(rust); fi
             for side in "${sides[@]}"; do
               export RESTORE_PATH="$side" RESULTS="$root/$side"
               mkdir "$RESULTS"
