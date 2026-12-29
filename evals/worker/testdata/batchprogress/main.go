@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"os"
 
@@ -25,6 +26,31 @@ func main() {
 		canonical, err := sdk.PreferProtoDataConverter.ToPayload(progress)
 		if err != nil {
 			panic(err)
+		}
+		if index == 0 {
+			// Isolate unused pad bits from the line breaks in the shared fixture.
+			for _, token := range []string{"Mh==", `M\r\ng==`, "Mh="} {
+				data := bytes.Replace(payload.Data, []byte("Mg=="), []byte(token), 1)
+				if bytes.Equal(data, payload.Data) {
+					panic("missing canonical token")
+				}
+				var resumed batcher.HeartBeatDetails
+				payloadCopy := &commonpb.Payload{Metadata: payload.Metadata, Data: data}
+				err := sdk.PreferProtoDataConverter.FromPayload(payloadCopy, &resumed)
+				if token == "Mh=" {
+					if err == nil {
+						panic("accepted missing padding")
+					}
+					continue
+				}
+				if err != nil {
+					panic(err)
+				}
+				out, err := sdk.PreferProtoDataConverter.ToPayload(resumed)
+				if err != nil || !bytes.Equal(out.Data, canonical.Data) {
+					panic("changed checkpoint after token decoding")
+				}
+			}
 		}
 		fmt.Printf("checkpoint %d %s\n", index, canonical.Data)
 	}

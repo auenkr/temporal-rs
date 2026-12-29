@@ -371,6 +371,21 @@ async fn a_batch_signals_what_a_query_finds() {
     assert_eq!(retried[0].namespace, "test");
 }
 
+#[test]
+fn checkpoint_token_padding_matches_go() {
+    let canonical = include_str!("progress.jsonl").lines().next().unwrap();
+    for token in ["Mh==", r"M\r\ng==", "Mh="] {
+        let wire = canonical.replace("Mg==", token);
+        assert_ne!(wire, canonical);
+        let decoded = serde_json::from_str::<Progress>(&wire);
+        if token == "Mh=" {
+            assert!(decoded.is_err());
+        } else {
+            assert_eq!(serde_json::to_string(&decoded.unwrap()).unwrap(), canonical);
+        }
+    }
+}
+
 #[tokio::test]
 async fn checkpoint_wire_resume() {
     for (index, line) in include_str!("progress.jsonl").lines().enumerate() {
