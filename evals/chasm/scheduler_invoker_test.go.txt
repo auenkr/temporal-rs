@@ -13,7 +13,9 @@ import (
 	schedulepb "go.temporal.io/api/schedule/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"google.golang.org/protobuf/encoding/protodelim"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -77,6 +79,37 @@ func TestRustInvoker(t *testing.T) {
 	require.Len(t, s.Info.RecentActions, 10)
 	require.Len(t, i.BufferedStarts, 1)
 	write("expected", state)
+	recordPolicies(t)
+}
+
+// Persisted policies and what Describe makes of them, for the test in listing.rs. The durations are
+// raw messages, so that some of them have mixed signs or do not fit into a time.Duration.
+func recordPolicies(t *testing.T) {
+	env := newTestEnv(t)
+	s := env.Scheduler
+	original := s.Schedule.Policies
+	defer func() { s.Schedule.Policies = original }()
+	windows := []*durationpb.Duration{
+		nil, {}, {Nanos: 1}, {Nanos: 500000000}, {Nanos: -500000000}, {Seconds: -1}, {Seconds: -1, Nanos: -1},
+		{Seconds: 1, Nanos: -500000000}, {Seconds: 9, Nanos: 500000000}, {Seconds: 9, Nanos: 999999999},
+		{Seconds: 10}, {Seconds: 10, Nanos: 1}, {Seconds: 11, Nanos: -500000000}, {Seconds: 12, Nanos: 500000000},
+		{Seconds: 300}, {Seconds: 9223372037}, {Seconds: -9223372037},
+	}
+	file, err := os.Create(os.Getenv("CHASM_IDS") + ".policies")
+	require.NoError(t, err)
+	defer file.Close()
+	for _, overlap := range []enumspb.ScheduleOverlapPolicy{0, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL, 999} {
+		for _, window := range windows {
+			persisted := &schedulepb.SchedulePolicies{OverlapPolicy: overlap, CatchupWindow: window}
+			s.Schedule.Policies = persisted
+			response, err := s.Describe(env.ReadContext(), &schedulerpb.DescribeScheduleRequest{}, newLegacySpecBuilder(0, 0))
+			require.NoError(t, err)
+			for _, m := range []proto.Message{persisted, response.GetFrontendResponse().GetSchedule().GetPolicies()} {
+				_, err := protodelim.MarshalTo(file, m)
+				require.NoError(t, err)
+			}
+		}
+	}
 }
 
 func TestRustEarlyCallback(t *testing.T) {

@@ -200,8 +200,7 @@ pub fn describe_hourly(
     if policy.overlap_policy == 0 {
         policy.overlap_policy = ScheduleOverlapPolicy::Skip as i32;
     }
-    let window = active::catchup_seconds(policy);
-    policy.catchup_window.get_or_insert_default().seconds = window;
+    policy.catchup_window = Some(to_proto_duration(active::catchup_window(policy)));
     let mut info = s.info.clone().unwrap_or_default();
     info.state_size_bytes = size;
     info.future_action_times = generator.future_action_times.clone();
@@ -263,4 +262,115 @@ pub fn describe_hourly(
             ),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        component_ref::ComponentRef,
+        context::Intent,
+        live::{Tree, tests::Backend},
+        registry::Registry,
+        visibility,
+    };
+    use prost::Message;
+    use std::{fs, sync::Arc};
+    use temporal_proto::temporal::api::{
+        schedule::v1::{
+            IntervalSpec, Schedule, ScheduleAction, SchedulePolicies, ScheduleSpec, ScheduleState,
+        },
+        workflowservice::v1::UpdateScheduleRequest,
+    };
+
+    /// Pairs of persisted and described policies, written by Go's `Scheduler.Describe`.
+    #[test]
+    #[ignore = "requires Go scheduler describe fixtures"]
+    fn describe_resolves_persisted_policies_like_go() {
+        let data = fs::read(format!("{}.policies", std::env::var("CHASM_IDS").unwrap())).unwrap();
+        let mut data = data.as_slice();
+        let mut registry = Registry::default();
+        registry.register(library()).unwrap();
+        registry.register(visibility::library()).unwrap();
+        let registry = Arc::new(registry);
+        let reference = ComponentRef::default();
+        let mut backend = Backend::new(false);
+        let mut tree = Tree::create::<Scheduler>(
+            registry.clone(),
+            &backend,
+            SchedulerState {
+                schedule: Some(Schedule::default()),
+                info: Some(Default::default()),
+                conflict_token: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tree.update::<Scheduler, _>(&mut backend, &reference, Intent::Progress, |ctx, root| {
+            ctx.set_component(root, INVOKER, InvokerState::default())?;
+            ctx.set_component(
+                root,
+                ComponentField::<Generator>::new("Generator"),
+                GeneratorState::default(),
+            )?;
+            visibility::create(
+                ctx,
+                root,
+                ComponentField::new("Visibility"),
+                Default::default(),
+                Default::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let mut nodes = tree.close(&mut backend, None).unwrap().updated;
+        backend.commit();
+
+        let mut rows = 0;
+        while !data.is_empty() {
+            let persisted = SchedulePolicies::decode_length_delimited(&mut data).unwrap();
+            let expected = SchedulePolicies::decode_length_delimited(&mut data).unwrap();
+            let request = UpdateScheduleRequest {
+                schedule: Some(Schedule {
+                    spec: Some(ScheduleSpec {
+                        interval: vec![IntervalSpec {
+                            interval: Some(to_proto_duration(Duration::from_secs(60))),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    action: Some(ScheduleAction {
+                        action: Some(Action::StartWorkflow(Default::default())),
+                    }),
+                    policies: Some(persisted),
+                    state: Some(ScheduleState {
+                        paused: true,
+                        ..Default::default()
+                    }),
+                }),
+                ..Default::default()
+            };
+            let mut tree = Tree::load(registry.clone(), &backend, nodes.clone()).unwrap();
+            tree.update::<Scheduler, _>(&mut backend, &reference, Intent::Progress, |ctx, root| {
+                operator::update(ctx, root, &request)
+            })
+            .unwrap();
+            nodes.extend(tree.close(&mut backend, None).unwrap().updated);
+            backend.commit();
+            // Describe what a restarted service reads, and leave the stored policies alone.
+            let tree = Tree::load(registry.clone(), &backend, nodes.clone()).unwrap();
+            let (described, stored) = tree
+                .read::<Scheduler, _>(&backend, &reference, |ctx, root| {
+                    let stored = ctx.data(root)?.schedule.clone();
+                    Ok((describe_hourly(ctx, root, 0)?.schedule, stored))
+                })
+                .unwrap();
+            let described = described.unwrap().policies.unwrap();
+            let persisted = request.schedule.unwrap().policies;
+            assert_eq!(described, expected, "persisted {persisted:?}");
+            assert_eq!(stored.unwrap().policies, persisted);
+            rows += 1;
+        }
+        assert_eq!(rows, 51);
+    }
 }

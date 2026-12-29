@@ -260,11 +260,13 @@ fn token(s: &SchedulerState, pending: bool) -> Result<i64, ServiceError> {
     }
 }
 
-pub(super) fn catchup_seconds(policy: &SchedulePolicies) -> i64 {
-    policy
-        .catchup_window
-        .filter(|w| w.seconds > 0)
-        .map_or(365 * 86400, |w| w.seconds.max(10))
+/// `catchupWindow` of `spec_processor.go`. Unlike the V1 workflow, which raises zero and negative
+/// windows to the minimum, only a positive window below the minimum is raised here.
+pub(super) fn catchup_window(policy: &SchedulePolicies) -> Duration {
+    match from_proto_duration(policy.catchup_window.as_ref()) {
+        window if window <= Duration::ZERO => Duration::from_hours(365 * 24),
+        window => window.max(Duration::from_secs(10)),
+    }
 }
 
 pub(super) fn generate(
@@ -306,7 +308,9 @@ pub(super) fn generate(
     let now = ctx.now();
     // Go skips strictly older boundaries. Round the cutoff up to a whole
     // second because this path only supports integral UTC boundaries.
-    let window = catchup_seconds(schedule.policies.as_ref().ok_or_else(invalid)?);
+    // `period` admits whole seconds only.
+    let window = catchup_window(schedule.policies.as_ref().ok_or_else(invalid)?);
+    let window = to_proto_duration(window).seconds;
     let cutoff = now.timestamp() + i64::from(now.timestamp_subsec_nanos() != 0);
     let expired = (cutoff - first.timestamp()).saturating_sub(window).max(0);
     if expired > 0 {
