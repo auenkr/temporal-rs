@@ -22,6 +22,9 @@ The extra Go attempt did not produce a remote handler invocation in
 the measured schedule. These checks exclude cancellation during storage
 I/O and production retry and routing layers.
 
+[Admin multi-host health](frontend-admin-health.md) matched all 12 decisions.
+Host ordering differed in all 11 nonempty responses. Compare by address.
+
 ## Default scenario gaps
 
 31 of 190 had paired OK. The report-only run does not satisfy the strict coverage gate.
