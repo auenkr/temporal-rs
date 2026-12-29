@@ -47,7 +47,8 @@ impl Lookup for Fixture {
                     "standby"
                 } else {
                     "active"
-                }.into(),
+                }
+                .into(),
                 clusters,
                 ..Default::default()
             }),
@@ -181,7 +182,11 @@ async fn refresh_trace() {
     assert!(out.contains("gone 3 active,standby false false"));
     assert!(out.contains("both 3 active,standby true false"));
     assert!(out.contains("removed 3 active,standby false false"));
-    assert!(out.contains("dial-retry 4 dial-active,active,dial-standby,dial-standby,standby false false"));
+    assert!(
+        out.contains(
+            "dial-retry 4 dial-active,active,dial-standby,dial-standby,standby false false"
+        )
+    );
     assert!(out.contains("dial-removed 3 dial-active,active,dial-standby false false"));
     assert!(out.contains("switch-active 4 active,standby,active false false"));
     if let Ok(dir) = std::env::var("RESTORE_RESULTS") {

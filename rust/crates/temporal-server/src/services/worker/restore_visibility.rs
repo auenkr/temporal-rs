@@ -228,13 +228,19 @@ async fn build(
             return Err(ServiceError::invalid_argument("non-local restore request"));
         }
         if peer.as_deref() != Some(cluster) {
-                // A newly added cluster must not be contacted or counted as skipped.
-                return Err(ServiceError::unavailable("restore destination outside pinned scope"));
-            }
-            if !metadata.all_cluster_info().get(cluster).is_some_and(|c| c.enabled && !c.rpc_address.trim().is_empty()) {
-                return Err(ServiceError::unavailable("restore peer unavailable"));
-            }
-        clients.admin(cluster)
+            // A newly added cluster must not be contacted or counted as skipped.
+            return Err(ServiceError::unavailable(
+                "restore destination outside pinned scope",
+            ));
+        }
+        if !metadata
+            .all_cluster_info()
+            .get(cluster)
+            .is_some_and(|c| c.enabled && !c.rpc_address.trim().is_empty())
+        {
+            return Err(ServiceError::unavailable("restore peer unavailable"));
+        }
+        Ok(clients.admin(cluster)?)
     });
     if let Some(peer) = remote {
         dial(peer).map_err(|e| e.to_string())?;
@@ -273,20 +279,26 @@ fn restore_remote_scope() {
     use temporal_proto::temporal::server::api::persistence::v1::{
         NamespaceDetail, NamespaceInfo, NamespaceReplicationConfig,
     };
-    let make = |active: &str, clusters: &[&str], global| Namespace::new(NamespaceDetail {
-        info: Some(NamespaceInfo {
-            id: "bc9b066a-f1a7-4770-ab57-c8f326edc890".into(),
-            name: "evals-restore-target".into(),
-            state: NamespaceState::Registered as i32,
-            ..Default::default()
-        }),
-        replication_config: Some(NamespaceReplicationConfig {
-            active_cluster_name: active.into(),
-            clusters: clusters.iter().map(|c| c.to_string()).collect(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }, global, 1);
+    let make = |active: &str, clusters: &[&str], global| {
+        Namespace::new(
+            NamespaceDetail {
+                info: Some(NamespaceInfo {
+                    id: "bc9b066a-f1a7-4770-ab57-c8f326edc890".into(),
+                    name: "evals-restore-target".into(),
+                    state: NamespaceState::Registered as i32,
+                    ..Default::default()
+                }),
+                replication_config: Some(NamespaceReplicationConfig {
+                    active_cluster_name: active.into(),
+                    clusters: clusters.iter().map(|c| c.to_string()).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            global,
+            1,
+        )
+    };
     let pair = &["peer", "local"];
     let ns = make("local", pair, true);
     assert!(target_allowed(&ns, "local", Some("peer"), true));
