@@ -1,7 +1,7 @@
-name: Pending terminal activity visibility at History crash
+name: Terminal visibility crash after commit before acknowledgement
 on:
   push:
-    branches: [wip/dec29-8fbc44-terminal-visibility]
+    branches: [wip/dec29-8fbc44-visibility-preack]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -25,6 +25,7 @@ jobs:
       LIST_CHASM: activity
       LIST_HISTORY: ${{ matrix.history }}
       LIST_PENDING_TERMINAL: '1'
+      LIST_VISIBILITY_PREACK: '1'
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -61,15 +62,16 @@ jobs:
           git diff --exit-code -- worker/testdata
           cp worker/testdata/migration_list_{test,chasm_test,pending_test}.go cmd/evals/
           go test -mod=mod -c -o ../bin/list.test ./cmd/evals
+          python3 worker/testdata/visibility_preack.py
           cd ../go
-          go build -o "$GO_SERVER" ./cmd/server
+          go build -overlay "$RUNNER_TEMP/visibility.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Build Rust History and Frontend
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --features worker-batch
-      - name: Crash History with cancellation and termination pending
+      - name: Crash after terminal commits and prove idempotent replay
         working-directory: evals
         run: |
           set -euo pipefail
@@ -82,7 +84,7 @@ jobs:
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
             if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
-               ! grep -Fq "verified pending visibility frontend=$frontend from=$LIST_HISTORY to=$target writes=2 terminal=true" "$RESULTS/test.log"; then
+               ! grep -Fq "verified preack replay frontend=$frontend from=$LIST_HISTORY to=$target replayed=2 writes=2" "$RESULTS/test.log"; then
               failed=1
               PGPASSWORD="$SQL_PASSWORD" PGOPTIONS='-c default_transaction_read_only=on' \
                 psql -X -h "$SQL_HOST" -U "$SQL_USER" -d "$VISIBILITY_DBNAME" -v ON_ERROR_STOP=1 \
