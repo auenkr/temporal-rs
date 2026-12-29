@@ -1,0 +1,43 @@
+name: Pinned Worker registration inventory
+on:
+  push:
+    branches: [wip/dec29-worker-guard]
+    paths: ['.github/workflows/worker-registration-inventory.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - working-directory: go
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          module=go.temporal.io/auto-scaled-workers
+          go mod download "$module"
+          test "$(go list -m -f '{{.Version}}' "$module")" = v0.0.0-20261113173819-782664acf475
+          wci="$(go list -m -f '{{.Dir}}' "$module")/wci/workercomponent"
+          test -d "$wci"
+          {
+            git rev-parse HEAD
+            go list -m "$module"
+            git grep -nE 'Module,|WorkerComponentTag|perNamespaceWorkerComponent' -- service/worker/fx.go
+            git grep -nE 'RegisterWorkflow|RegisterActivity|TaskQueue:|Enabled:' -- service/worker/*/fx.go service/worker/dlq/workflow.go
+            cd "$wci"
+            grep -nE 'Module|group:|Register|Enabled|TaskQueue|WorkerComponent|WorkflowType|ActivityName|NewWorker|Lifecycle' -- *.go
+          } | tee ../worker-registration.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: worker-registration
+          path: worker-registration.txt
+          if-no-files-found: error
