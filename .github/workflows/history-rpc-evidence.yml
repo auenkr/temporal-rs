@@ -5,6 +5,10 @@ on:
     paths: [.github/workflows/history-rpc-evidence.yml, evals/scripts/history-rpc-evidence.py]
   workflow_dispatch:
     inputs:
+      supplemental:
+        description: Run only the seven supplemental History comparisons on this ref
+        type: boolean
+        default: false
       discover:
         description: Scan successful runs at the revision instead of requiring all three IDs
         type: boolean
@@ -25,7 +29,11 @@ permissions:
   contents: read
   actions: read
 jobs:
+  supplemental:
+    if: github.event_name == 'workflow_dispatch' && inputs.supplemental
+    uses: ./.github/workflows/history-seven-supplemental.yml
   evidence:
+    if: ${{ !inputs.supplemental }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
