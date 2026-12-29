@@ -27,8 +27,8 @@ import (
 
 type restoreRingHost string
 
-func (h restoreRingHost) GetAddress() string         { return string(h) }
-func (h restoreRingHost) Identity() string           { return string(h) }
+func (h restoreRingHost) GetAddress() string          { return string(h) }
+func (h restoreRingHost) Identity() string            { return string(h) }
 func (h restoreRingHost) Label(string) (string, bool) { return "", false }
 
 // Match pinned Go's serviceResolver with default replica points and worker count.
