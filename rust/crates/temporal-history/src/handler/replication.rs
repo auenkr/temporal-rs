@@ -413,7 +413,7 @@ impl HistoryReader<'_> {
             .ok_or_else(|| Error::internal("replication missing version histories"))?;
         let current = version_history::current(histories)?;
         // Failover may replace a completed task before its original queue item
-        // is acknowledged. Only select the unique retained closing batch.
+        // is acknowledged. Only select a unique retained task outcome.
         let branch = if let [prefix, winner] = current.items.as_slice()
             && histories.histories.len() == 2
             && prefix.version == history.version
@@ -472,7 +472,8 @@ impl HistoryReader<'_> {
                 let events = temporal_persistence::serialization::deserialize_stored_events(&blob)?;
                 if branch.branch_token != current.branch_token
                     && (!batches.is_empty()
-                        || !crate::engine::closing_task(events.iter().map(|event| &**event)))
+                        || !(crate::engine::closing_task(events.iter().map(|event| &**event))
+                            || crate::engine::flushed_signals(events.iter().map(|event| &**event))))
                 {
                     return Err(Error::NotPorted("unsupported former completion batch"));
                 }

@@ -11,6 +11,8 @@ mod sibling;
 mod state;
 use super::*;
 mod backfill;
+mod buffered;
+pub(crate) use buffered::flushed_signals;
 use crate::history_builder::EventAttributes;
 use crate::workflow::cache::Start;
 use crate::workflow::event_loader::is_not_found;
@@ -312,7 +314,27 @@ impl WorkflowApi {
             .cache
             .acquire(key.clone(), workflow_archetype_id(), Priority::High)
             .await?;
-        let loaded = lease.load(shard.clone(), settings.clone()).await;
+        let mut loaded = lease.load(shard.clone(), settings.clone()).await;
+        if matches!(loaded, Ok(Start::FlushBeforeUse))
+            && !former
+            && !direct
+            && task.base_execution_info.is_none()
+            && successor.history.is_empty()
+            && buffered::can_flush(lease.state().expect("loaded"), &history, &batches)
+        {
+            // The old owner writes its buffered inputs at the epoch in which
+            // they arrived. This also durably enqueues their replication.
+            lease = Box::pin(lease.persist(
+                shard.as_ref(),
+                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            ))
+            .await?;
+            loaded = lease.load(shard.clone(), settings.clone()).await;
+            tracing::info!(run_id = %key.run_id, "flushed former owner signals before fork");
+        }
         if redrive && !matches!(loaded, Ok(Start::Ready)) {
             loaded?;
             return Err(Error::NotPorted("signal redrive during failover"));
@@ -820,6 +842,10 @@ impl WorkflowApi {
             let closing = expected == first.event_id
                 && page.next_page_token.is_empty()
                 && (completion::superseded(&page.history_events, &batches)
+                    || (snapshot.is_none()
+                        && histories.histories.len() == 1
+                        && local.items.len() == 1
+                        && buffered::paired(&page.history_events, &batches))
                     || (snapshot.is_some()
                         && page.history_events.len() == 1
                         && page.history_events[0].event_type()

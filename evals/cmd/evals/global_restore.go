@@ -601,6 +601,9 @@ func globalRestore() (err error) {
 		standby.conflict = &signalConflict{relay: relay}
 		return compareFailover(ctx, active, standby, nil, true, "reset-closed")
 	}
+	if os.Getenv("EVALS_SCENARIO") == "buffered_owner" {
+		return bufferedOwner(ctx, active, standby, name)
+	}
 	if mode := os.Getenv("FORMER_PREFIX"); mode != "" {
 		return formerPrefix(ctx, active, standby, name, mode)
 	}

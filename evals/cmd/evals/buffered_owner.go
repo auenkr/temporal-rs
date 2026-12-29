@@ -1,0 +1,193 @@
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	history "go.temporal.io/api/history/v1"
+	replication "go.temporal.io/api/replication/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+func bufferedOwner(ctx context.Context, a, b *restoreCluster, name string) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("FORMER_PREFIX") != "buffered" || b.reverse == nil || len(a.peers) != 2 {
+		return fmt.Errorf("requires isolated former-owner relay")
+	}
+	d, err := a.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+	if err != nil || d.GetFailoverVersion() != 1 {
+		return fmt.Errorf("initial namespace: %v %v", d, err)
+	}
+	req := smokeStartRequest(name)
+	req.WorkflowId = shardOnePrefixed(d.NamespaceInfo.Id, "gap-")
+	req.WorkflowExecutionTimeout = durationpb.New(10 * time.Minute)
+	req.WorkflowTaskTimeout = durationpb.New(2 * time.Minute)
+	res, err := a.workflow.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return err
+	}
+	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: res.RunId}
+	id := uuid.MustParse(run.RunId)
+	key := fmt.Sprintf("decode('%x','hex')", id[:])
+	poll, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	task, err := a.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+	if err != nil || !proto.Equal(run, task.GetWorkflowExecution()) || task.GetStartedEventId() != 3 {
+		return fmt.Errorf("unexpected started task %v: %v", task.GetWorkflowExecution(), err)
+	}
+	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+	prefix, err := fullLocalHistory(local, a.workflow, name, run)
+	if err != nil || len(prefix.GetEvents()) != 3 || prefix.Events[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 {
+		return fmt.Errorf("unexpected shared prefix %v: %v", prefix, err)
+	}
+	if err := awaitRestore(ctx, "shared task started", func(ctx context.Context) error {
+		replica, err := fullLocalHistory(metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false"), b.workflow, name, run)
+		if err != nil || !proto.Equal(replica, prefix) {
+			return fmt.Errorf("missing prefix: %v", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	var inputs []*history.WorkflowExecutionSignaledEventAttributes
+	for _, label := range []string{"buffer-one", "buffer-two"} {
+		s := &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, SignalName: label, RequestId: uuid.NewString(), Identity: req.Identity,
+			Input: &common.Payloads{Payloads: []*common.Payload{{Data: []byte(label)}}}}
+		if _, err := a.workflow.SignalWorkflowExecution(local, s); err != nil {
+			return err
+		}
+		inputs = append(inputs, &history.WorkflowExecutionSignaledEventAttributes{SignalName: label, RequestId: s.RequestId, Identity: s.Identity, Input: s.Input})
+	}
+	db := &workerCluster{restoreCluster: a}
+	rows, err := db.sql(ctx, "SELECT encode(data,'hex') FROM buffered_events WHERE run_id="+key+" ORDER BY id")
+	if err != nil {
+		return err
+	}
+	buffer, err := bufferedBatches(rows)
+	if err != nil || len(buffer) != 2 || !proto.Equal(buffer[0].GetWorkflowExecutionSignaledEventAttributes(), inputs[0]) || !proto.Equal(buffer[1].GetWorkflowExecutionSignaledEventAttributes(), inputs[1]) {
+		return fmt.Errorf("wrong persisted buffer %v: %v", buffer, err)
+	}
+	fmt.Printf("buffered run=%s scheduled=2 started=3 persisted signals=2\n", run.RunId)
+	b.reverse.gate.Store(true)
+	_, err = a.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &replication.NamespaceReplicationConfig{ActiveClusterName: b.name}})
+	if err != nil {
+		return err
+	}
+	if err := checkFailoverRouting(ctx, name, a, b, 2, nil); err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "new owner failure held", func(ctx context.Context) error {
+		_, err := b.workflow.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: name, Execution: run})
+		if err != nil || b.reverse.firstID.Load() == 0 || b.reverse.cursor.Load() > b.reverse.firstID.Load() {
+			return fmt.Errorf("missing held failover: %v", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	close(b.reverse.release)
+	var saved *history.History
+	check := func(ctx context.Context) error {
+		for _, cell := range []*restoreCluster{a, b} {
+			db := &workerCluster{restoreCluster: cell}
+			row, err := db.sql(ctx, "SELECT encode(e.data,'hex') FROM executions e JOIN current_executions c USING (shard_id,namespace_id,workflow_id,run_id) WHERE e.run_id="+key+" AND e.next_event_id=8 AND NOT EXISTS (SELECT 1 FROM buffered_events WHERE run_id="+key+")")
+			if err != nil || row == "" {
+				return fmt.Errorf("%s waiting for seven events and cleared buffer: %v", cell.name, err)
+			}
+			data, err := hex.DecodeString(row)
+			var info pb.WorkflowExecutionInfo
+			if err != nil || proto.Unmarshal(data, &info) != nil || info.WorkflowTaskScheduledEventId != 5 || info.WorkflowTaskStartedEventId != 0 || info.SignalCount != 2 {
+				return fmt.Errorf("%s incorrect SQL task=%d count=%d", cell.name, info.WorkflowTaskScheduledEventId, info.SignalCount)
+			}
+			vh := info.VersionHistories
+			if len(vh.GetHistories()) != 2 || vh.CurrentVersionHistoryIndex < 0 || vh.CurrentVersionHistoryIndex > 1 {
+				return fmt.Errorf("%s missing fork %v", cell.name, vh)
+			}
+			win := vh.Histories[vh.CurrentVersionHistoryIndex].Items
+			lose := vh.Histories[1-vh.CurrentVersionHistoryIndex]
+			if len(win) != 2 || win[0].EventId != 3 || win[0].Version != 1 || win[1].EventId != 7 || win[1].Version != 2 || len(lose.Items) != 1 || lose.Items[0].EventId != 7 || lose.Items[0].Version != 1 {
+				return fmt.Errorf("unexpected branches %v", vh)
+			}
+			var branch pb.HistoryBranch
+			if err := proto.Unmarshal(lose.BranchToken, &branch); err != nil {
+				return err
+			}
+			bid := uuid.MustParse(branch.BranchId)
+			raw, err := db.sql(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM history_node WHERE tree_id=%s AND branch_id=decode('%x','hex') AND node_id>=4 ORDER BY node_id,txn_id", key, bid[:]))
+			if err != nil {
+				return err
+			}
+			old, err := bufferedBatches(raw)
+			if err != nil || !bufferedSuffix(old, inputs, 1) {
+				return fmt.Errorf("%s wrong original branch %v: %v", cell.name, old, err)
+			}
+			current, err := fullLocalHistory(metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false"), cell.workflow, name, run)
+			if err != nil || len(current.GetEvents()) != 7 || !proto.Equal(prefix, &history.History{Events: current.Events[:3]}) || !bufferedSuffix(current.Events[3:], inputs, 2) || (saved != nil && !proto.Equal(saved, current)) {
+				return fmt.Errorf("%s wrong winner %v: %v", cell.name, current, err)
+			}
+			saved = current
+		}
+		if b.reverse.cursor.Load() <= b.reverse.firstID.Load() {
+			return fmt.Errorf("waiting for reverse cursor")
+		}
+		fmt.Printf("buffered both owners retained=7@1 winner=3@1,7@2 signals=2 duplicates=0 held=%d cursor=%d\n", b.reverse.firstID.Load(), b.reverse.cursor.Load())
+		return nil
+	}
+	if err := awaitRestore(ctx, "buffered convergence", check); err != nil {
+		return err
+	}
+	if err := stopRestoreServer(a.peers[0]); err != nil {
+		return err
+	}
+	a.peers[0] = nil
+	binary := os.Getenv("GO_SERVER")
+	if os.Getenv("RESTORE_RUST_PEERS") == "sender" {
+		binary = os.Getenv("RUST_SERVER")
+	}
+	a.peers[0], err = a.launch(ctx, binary, "buffered-cold", "history")
+	if err != nil {
+		return err
+	}
+	return awaitRestore(ctx, "buffered cold restart verified", check)
+}
+
+func bufferedBatches(rows string) ([]*history.HistoryEvent, error) {
+	var events []*history.HistoryEvent
+	for _, row := range strings.Fields(rows) {
+		data, err := hex.DecodeString(row)
+		var batch history.History
+		if err != nil || proto.Unmarshal(data, &batch) != nil {
+			return nil, fmt.Errorf("bad stored history batch")
+		}
+		events = append(events, batch.Events...)
+	}
+	return events, nil
+}
+
+func bufferedSuffix(events []*history.HistoryEvent, inputs []*history.WorkflowExecutionSignaledEventAttributes, version int64) bool {
+	if len(events) != 4 {
+		return false
+	}
+	for i, event := range events {
+		if event.EventId != int64(i+4) || event.Version != version {
+			return false
+		}
+	}
+	failure := events[0].GetWorkflowTaskFailedEventAttributes()
+	schedule, first := 3, 1
+	if version == 2 {
+		schedule, first = 1, 2
+	}
+	return failure.GetCause() == enums.WORKFLOW_TASK_FAILED_CAUSE_FAILOVER_CLOSE_COMMAND && failure.GetStartedEventId() == 3 && failure.GetScheduledEventId() == 2 &&
+		events[schedule].GetWorkflowTaskScheduledEventAttributes() != nil && proto.Equal(events[first].GetWorkflowExecutionSignaledEventAttributes(), inputs[0]) && proto.Equal(events[first+1].GetWorkflowExecutionSignaledEventAttributes(), inputs[1])
+}
