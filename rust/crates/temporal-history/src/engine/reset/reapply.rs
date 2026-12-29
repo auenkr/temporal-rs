@@ -5,9 +5,10 @@ use crate::workflow::update::StoredUpdates;
 use temporal_persistence::serialization::deserialize_events;
 use temporal_proto::temporal::api::enums::v1::EncodingType;
 use temporal_proto::temporal::api::history::v1::{
-    WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionOptionsUpdatedEventAttributes,
-    WorkflowExecutionSignaledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
-    WorkflowExecutionUpdateAcceptedEventAttributes, WorkflowExecutionUpdateAdmittedEventAttributes,
+    WorkflowExecutionCancelRequestedEventAttributes,
+    WorkflowExecutionOptionsUpdatedEventAttributes, WorkflowExecutionSignaledEventAttributes,
+    WorkflowExecutionTerminatedEventAttributes, WorkflowExecutionUpdateAcceptedEventAttributes,
+    WorkflowExecutionUpdateAdmittedEventAttributes,
 };
 use temporal_proto::temporal::api::workflowservice::v1::RequestCancelWorkflowExecutionRequest;
 
