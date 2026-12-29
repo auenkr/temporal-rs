@@ -129,3 +129,19 @@ This demonstrates idempotent equal-version replay for these operations in the ob
 LIST_CHECKPOINT_TARGET selects read-only observation. Both observer connections set default_transaction_read_only=on. No fixture triggers, sequences, synthetic deletes, queue writes, backfill or tuning of checkpoint intervals. A single SELECT per task reads persisted shards.data and checks visibility_tasks by shard_id and task_id. The driver reconstructs the actual CHASM task from its durable protobuf and uses pinned Go queues.IsTaskAcked on category 4, including reader scopes. Before takeover both tasks were present and unacknowledged in every case. After successor replay all ten tasks were absent and acknowledged at exclusive high watermark 2097152. Complete visibility snapshots including xmin and ctid were unchanged through final observation.
 
 Pinned Go queue_base.go runs range completion before updating queue state. Shard persistence can lag queue cleanup by minutes. Never infer durable acknowledgement solely from row absence. Times are one-second samples starting after the five-second replay check, not performance guarantees. The observer allowed seven minutes separately from the existing 45-second RPC checks to cover the default five-minute shard update minimum. This checks the two exact terminal tasks per case, not unrelated queue contents or another restart after checkpoint.
+
+## Second crash after natural cleanup and before durable acknowledgement
+
+[Run 52478846657](https://github.com/auenkr/temporal-rs/actions/runs/52478846657) passed at d4b9efa14 against Go 6f1263af4e13f70502187053004d4680d582e043. Each sequence names the original History, the replaying owner and the restarted owner. Matching stayed Go. The Frontend and Matching PIDs and both databases stayed fixed.
+
+| History sequence | Frontend | Removed but unacknowledged at second crash | Final acknowledgement observed after restart | Job and artifact |
+| --- | --- | --- | --- | --- |
+| Go → Go → Go | Go | 1 of 2 | 22s | [162348112521](https://github.com/auenkr/temporal-rs/actions/runs/52478846657/job/162348112521) / 18126198305 |
+| Go → Rust → Rust | Go | 1 of 2 | 23s | [162348112565](https://github.com/auenkr/temporal-rs/actions/runs/52478846657/job/162348112565) / 18126803109 |
+| Go → Rust → Rust | Rust | 2 of 2 | 5m25s | [162348112565](https://github.com/auenkr/temporal-rs/actions/runs/52478846657/job/162348112565) / 18126803109 |
+| Rust → Go → Go | Go | 2 of 2 | 22s | [162348111973](https://github.com/auenkr/temporal-rs/actions/runs/52478846657/job/162348111973) / 18127721611 |
+| Rust → Go → Go | Rust | 1 of 2 | 23s | [162348111973](https://github.com/auenkr/temporal-rs/actions/runs/52478846657/job/162348111973) / 18127721611 |
+
+LIST_RESTART_AFTER_CLEANUP=1 samples the two exact shard/task pairs every 250 ms after the first replay check. The second kill requires both rows absent and at least one persisted queue state still unacknowledged according to pinned Go IsTaskAcked. A second read with the process reaped confirmed that condition for all seven qualifying tasks. Three other tasks had already checkpointed. No timing guess, queue tuning, synthetic writes, triggers, deletes or backfill were used.
+
+The third PID verified the original running, canceled and terminated outcomes through DescribeActivityExecution and ListActivityExecutions and retained all three CHASM root IDs. The full visibility snapshots including xmin and ctid matched across both crashes and at the final checkpoint. No third-process success markers appeared for the tracked terminal tasks. All ten tasks remained absent and durably acknowledged at final observation. No lost or duplicate visibility changes were observed. The times above are one-second samples from the start of final checkpoint observation after recovery checks. A single run per case cannot establish timing equivalence or rule out unobserved failed attempts.
