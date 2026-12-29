@@ -64,7 +64,17 @@ async fn batched_ramps() {
     if std::env::var("DEPLOY_BATCH").as_deref() != Ok("1") {
         return;
     }
-    for case in ["batch_set","batch_change","batch_clear","batch_empty","batch_zero","batch_nowait","batch_describe_failed","batch_sync_failed","batch_wait_failed"] {
+    for case in [
+        "batch_set",
+        "batch_change",
+        "batch_clear",
+        "batch_empty",
+        "batch_zero",
+        "batch_nowait",
+        "batch_describe_failed",
+        "batch_sync_failed",
+        "batch_wait_failed",
+    ] {
         compare_parent(case).await;
     }
 }
@@ -104,7 +114,11 @@ async fn compare_parent(case: &str) {
         let mut options = WorkerOptions::default();
         options.supports_sdk_metadata = true;
         options.namespace = "fixture".into();
-        let revision: fn() -> i64 = if case.starts_with("batch_") { || 0 } else { || 2 };
+        let revision: fn() -> i64 = if case.starts_with("batch_") {
+            || 0
+        } else {
+            || 2
+        };
         let mut run = Run::new(Arc::new(parent_registry(revision)), Arc::new(options));
         let Some(Completion::Task(mut reply)) = run.process(&mut task, &Offline).await.unwrap()
         else {
@@ -147,16 +161,21 @@ async fn compare_parent(case: &str) {
                 (
                     Command::ScheduleActivityTaskCommandAttributes(mut a),
                     Command::ScheduleActivityTaskCommandAttributes(mut b),
-                ) if b.activity_type.as_ref().unwrap().name=="CheckUnversionedRampUserDataPropagation" => {
+                ) if b.activity_type.as_ref().unwrap().name
+                    == "CheckUnversionedRampUserDataPropagation" =>
+                {
                     // Go protobuf map entry order is unspecified. Keep metadata
                     // and every other command attribute in the comparison.
                     use temporal_proto::temporal::server::api::deployment::v1::CheckWorkerDeploymentUserDataPropagationRequest as Check;
                     let decode = |p: &mut temporal_proto::temporal::api::common::v1::Payloads| {
-                        assert_eq!(p.payloads.len(),1);
+                        assert_eq!(p.payloads.len(), 1);
                         Check::decode(std::mem::take(&mut p.payloads[0].data)).unwrap()
                     };
-                    assert_eq!(decode(a.input.as_mut().unwrap()),decode(b.input.as_mut().unwrap()));
-                    assert_eq!(a,b,"{key}");
+                    assert_eq!(
+                        decode(a.input.as_mut().unwrap()),
+                        decode(b.input.as_mut().unwrap())
+                    );
+                    assert_eq!(a, b, "{key}");
                 }
                 (
                     Command::ContinueAsNewWorkflowExecutionCommandAttributes(mut a),
