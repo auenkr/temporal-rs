@@ -137,6 +137,7 @@ pub async fn build_targets(shared: &Shared, targets: &[&str]) -> Result<Box<dyn 
             current.to_owned(),
             Arc::new(visibility),
             shared.dynamic_config.clone(),
+            shared.metrics.clone(),
         );
         providers.insert(id, (name, provider));
     }

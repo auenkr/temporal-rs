@@ -10,6 +10,7 @@ use std::{sync::Arc, time::Duration};
 use temporal_common::{
     error::ServiceError,
     headers::{CallerInfo, caller_type, scope},
+    metrics::Handler,
     quotas::DynamicRateLimiter,
 };
 use temporal_dynamicconfig::{Collection, keys};
@@ -45,6 +46,7 @@ pub(super) struct Pages {
     namespace_id: String,
     visibility: Arc<dyn Visibility>,
     config: Arc<Collection>,
+    metrics: Handler,
 }
 
 impl Provider {
@@ -56,6 +58,7 @@ impl Provider {
         current: String,
         visibility: Arc<dyn Visibility>,
         config: Arc<Collection>,
+        metrics: Handler,
     ) -> Self {
         Self {
             registry,
@@ -65,6 +68,7 @@ impl Provider {
                 namespace_id,
                 visibility,
                 config,
+                metrics,
             }),
         }
     }
@@ -151,6 +155,7 @@ impl Pages {
             let rate = keys::NAMESPACE_RESTORE_REFRESH_RPS.get(&self.config);
             let name = ns.name().to_owned();
             let worker = ExecutionRefresher {
+                metrics: self.metrics.clone(),
                 registry: provider.registry.clone(),
                 admin: provider.admin.clone(),
                 limiter: Arc::new(DynamicRateLimiter::outgoing(move || {
