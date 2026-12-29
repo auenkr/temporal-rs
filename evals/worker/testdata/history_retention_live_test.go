@@ -110,20 +110,23 @@ func TestHistoryRetentionLive(t *testing.T) {
 	must(err)
 	defer conn.Close()
 	h := historyservice.NewHistoryServiceClient(conn)
+	server := os.Getenv("RETENTION_SERVER") == "1"
+	ids := map[string]string{}
 	after := func(e *common.WorkflowExecution) (*historyservice.DescribeMutableStateResponse, error) {
-		return h.DescribeMutableState(ctx, &historyservice.DescribeMutableStateRequest{NamespaceId: id, Execution: e, ArchetypeId: chasm.WorkflowArchetypeID})
+		return h.DescribeMutableState(ctx, &historyservice.DescribeMutableStateRequest{NamespaceId: ids[e.RunId], Execution: e, ArchetypeId: chasm.WorkflowArchetypeID})
 	}
-	start := func(name string, closeRun bool) *common.WorkflowExecution {
-		run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: name, TaskQueue: "retention-" + uuid.NewString()}, "RetentionFixture")
+	start := func(cli client.Client, namespaceID, name string, closeRun bool) *common.WorkflowExecution {
+		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: name, TaskQueue: "retention-" + uuid.NewString()}, "RetentionFixture")
 		must(err)
 		if closeRun {
-			must(env.Client.TerminateWorkflow(ctx, name, run.GetRunID(), "fixture"))
+			must(cli.TerminateWorkflow(ctx, name, run.GetRunID(), "fixture"))
 		}
+		ids[run.GetRunID()] = namespaceID
 		return &common.WorkflowExecution{WorkflowId: name, RunId: run.GetRunID()}
 	}
-	target := start("retention-"+uuid.NewString(), true)
-	active := start(target.WorkflowId, false)
-	recent := start("retention-"+uuid.NewString(), true)
+	target := start(env.Client, id, "retention-"+uuid.NewString(), true)
+	active := start(env.Client, id, target.WorkflowId, false)
+	recent := start(env.Client, id, "retention-"+uuid.NewString(), true)
 	dir := t.TempDir()
 	open := func(db string) *sql.DB {
 		store, err := sql.Open("pgx", "postgres://temporal:temporal@127.0.0.1:5432/"+db+"?sslmode=disable")
@@ -133,7 +136,8 @@ func TestHistoryRetentionLive(t *testing.T) {
 	}
 	db, vis := open(os.Getenv("DBNAME")), open(os.Getenv("VISIBILITY_DBNAME"))
 	persisted := os.Getenv("RETENTION_PERSISTED") == "1"
-	if persisted {
+	ageSeed := func(target, active *common.WorkflowExecution) {
+		id := ids[target.RunId]
 		if os.Getenv("RETENTION_POLLER") != "1" || target.RunId == active.RunId || target.WorkflowId != active.WorkflowId {
 			t.Fatal("expected isolated poller with a distinct running successor")
 		}
@@ -173,10 +177,29 @@ func TestHistoryRetentionLive(t *testing.T) {
 		if !proto.Equal(old, fresh.DatabaseMutableState) {
 			t.Fatal("History did not reload the exact aged state")
 		}
-		t.Setenv("SEEDED_UPDATE_NS", fmt.Sprint(updated.UnixNano()))
-		t.Logf("verified persisted seed run=%s updated=%s", target.RunId, updated)
+		if !server {
+			t.Setenv("SEEDED_UPDATE_NS", fmt.Sprint(updated.UnixNano()))
+		}
+		t.Logf("verified persisted seed namespace=%s run=%s updated=%s", id, target.RunId, updated)
 	}
 	controls := map[string]*common.WorkflowExecution{"target": target, "running": active, "recent": recent}
+	if persisted {
+		ageSeed(target, active)
+	}
+	if server {
+		other, err := scenarios.Setup(ctx, c)
+		must(err)
+		defer other.Close()
+		second, err := other.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: other.Namespace})
+		must(err)
+		otherID := second.GetNamespaceInfo().GetId()
+		if !persisted || otherID == "" || otherID == id || other.Namespace == env.Namespace || second.GetConfig().GetWorkflowExecutionRetentionTtl().AsDuration() != 24*time.Hour {
+			t.Fatal("expected independent namespace with identical retention")
+		}
+		controls["outside"] = start(other.Client, otherID, target.WorkflowId, true)
+		controls["successor"] = start(other.Client, otherID, target.WorkflowId, false)
+		ageSeed(controls["outside"], controls["successor"])
+	}
 	for label, execution := range controls {
 		resp, err := after(execution)
 		must(err)
@@ -187,10 +210,11 @@ func TestHistoryRetentionLive(t *testing.T) {
 	check := func(pass int) {
 		t.Helper()
 		for label, e := range controls {
+			id := ids[e.RunId]
 			want := [5]int{1, 1, 1, 1, 1}
-			if label == "target" {
+			if label == "target" || label == "outside" {
 				want[1] = 0
-				if pass > 0 {
+				if label == "target" && pass > 0 {
 					want = [5]int{}
 				}
 			}
@@ -234,12 +258,16 @@ func TestHistoryRetentionLive(t *testing.T) {
 		inventory := open("temporal_history_inventory_eval")
 		trees := map[string]uuid.UUID{}
 		branches := map[string]*common.WorkflowExecution{"target": target, "running": active, "recent": recent}
+		if server {
+			branches["outside"] = controls["outside"]
+		}
 		wantSkips := 0
 		if persisted {
 			branches["young"] = target
 			wantSkips = 1
 		}
 		for label, e := range branches {
+			id := ids[e.RunId]
 			age := 72 * time.Hour
 			if label == "young" {
 				age = 47 * time.Hour
@@ -258,11 +286,23 @@ func TestHistoryRetentionLive(t *testing.T) {
 			_, err = inventory.ExecContext(ctx, "INSERT INTO history_node (shard_id,tree_id,branch_id,node_id,txn_id,data,data_encoding) VALUES ($1,$2,$3,1,-1,$4,'Proto3')", shard, tree[:], branch[:], []byte{1})
 			must(err)
 		}
-		for pass := 1; pass <= 3; pass++ {
+		var cmd *exec.Cmd
+		var output bytes.Buffer
+		launch := func(pass int) *exec.Cmd {
 			cmd := exec.CommandContext(ctx, os.Getenv("RETENTION_TEST"), "--ignored", "--exact", "live_retention", "--nocapture")
-			cmd.Env = append(os.Environ(), "SEEDS="+dir, "FIXTURE_NAMESPACE="+env.Namespace, "FIXTURE_ID="+id,
+			base := os.Environ()
+			if server {
+				config := filepath.Join(filepath.Dir(os.Getenv("DYNAMIC_CONFIG")), "history-retention-server.yaml")
+				if !filepath.IsAbs(config) {
+					t.Fatal("expected absolute scanner config path")
+				}
+				base = append(serverEnv, "DYNAMIC_CONFIG_FILE_PATH="+config, "GITHUB_ACTIONS=true",
+					"WORKER_GRPC_PORT=7249", "WORKER_MEMBERSHIP_PORT=6949", "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1",
+					"TEMPORAL_WORKER_HISTORY_SCANNER_EVAL=1", "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+env.Namespace)
+			}
+			cmd.Env = append(base, "SEEDS="+dir, "FIXTURE_NAMESPACE="+env.Namespace, "FIXTURE_ID="+id,
 				"TARGET_WORKFLOW="+target.WorkflowId, "TARGET_RUN="+target.RunId, fmt.Sprintf("PASS=%d", pass))
-			var output bytes.Buffer
+			output.Reset()
 			cmd.Stdout, cmd.Stderr = &output, &output
 			must(cmd.Start())
 			t.Cleanup(func() {
@@ -272,7 +312,20 @@ func TestHistoryRetentionLive(t *testing.T) {
 					t.Log(output.String())
 				}
 			})
+			return cmd
+		}
+		first, wantErrors := 1, 0
+		if server {
+			first, wantErrors = 2, 1
+		}
+		for pass := first; pass <= 3; pass++ {
+			if !server || pass == first {
+				cmd = launch(pass)
+			}
 			owner := fmt.Sprintf("retention-poller-%d", pass)
+			if server {
+				owner = "temporal-system@127.0.0.1:7249"
+			}
 			queue := "temporal-sys-history-scanner-taskqueue-0"
 			scan, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, "temporal-sys-history-scanner-workflow")
 			must(err)
@@ -303,15 +356,29 @@ func TestHistoryRetentionLive(t *testing.T) {
 					completed++
 				}
 			}
-			if workflows == 0 || started != 1 || completed != 1 || progress.SuccessCount != 3 || progress.ErrorCount != 0 || int(progress.SkipCount) != wantSkips || progress.CurrentPage != 1 {
+			if workflows == 0 || started != 1 || completed != 1 || progress.SuccessCount != 3 || int(progress.ErrorCount) != wantErrors || int(progress.SkipCount) != wantSkips || progress.CurrentPage != 1 {
 				t.Fatalf("pass %d workflow=%d activity=%d/%d progress=%+v", pass, workflows, started, completed, progress)
 			}
-			must(os.WriteFile(filepath.Join(dir, fmt.Sprintf("done-%d", pass)), nil, 0600))
-			err = cmd.Wait()
-			t.Log(output.String())
-			must(err)
-			if !strings.Contains(output.String(), "verified retention poller") {
-				t.Fatal("poller checks missing")
+			marker := "verified retention poller"
+			if server {
+				marker = "verified injected Worker shutdown and one exact Admin deletion"
+				out, err := exec.Command("ss", "-H", "-ltnp", "sport = :7249").CombinedOutput()
+				must(err)
+				if !strings.Contains(string(out), fmt.Sprintf("pid=%d,", cmd.Process.Pid)) {
+					t.Fatalf("missing Worker listener %s", out)
+				}
+				cron, err := env.Client.DescribeWorkflowExecution(ctx, "temporal-sys-history-scanner", "")
+				must(err)
+				t.Logf("injected pid=%d cron=%s progress=%+v", cmd.Process.Pid, cron.WorkflowExecutionInfo.Execution.RunId, progress)
+			}
+			if !server || pass == 3 {
+				must(os.WriteFile(filepath.Join(dir, fmt.Sprintf("done-%d", pass)), nil, 0600))
+				err = cmd.Wait()
+				t.Log(output.String())
+				must(err)
+				if !strings.Contains(output.String(), marker) {
+					t.Fatal("poller checks missing")
+				}
 			}
 			for label, tree := range trees {
 				want := 1

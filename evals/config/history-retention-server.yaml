@@ -1,0 +1,12 @@
+worker.taskQueueScannerEnabled:
+  - value: false
+worker.historyScannerEnabled:
+  - value: true
+worker.historyScannerVerifyRetention:
+  - value: true
+worker.historyScannerDataMinAge:
+  - value: 48h
+worker.scannerPersistenceMaxQPS:
+  - value: 20
+worker.executionDataDurationBuffer:
+  - value: 2h
