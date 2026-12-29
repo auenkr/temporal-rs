@@ -12,6 +12,8 @@ sdk = runpy.run_path(str(Path(__file__).with_name('check-sdk-canary.py')))
 require = sdk['require']
 chain = os.getenv('CANARY_BATCH_CHAIN') == 'true'
 swap = os.getenv('CANARY_BATCH_SWAP') == 'true'
+restart = os.getenv('CANARY_BATCH_RESTART') == 'true'
+require(not restart or swap, 'restart requires swap')
 require(not swap or chain, 'swap requires chain')
 count = 11 if chain else 3
 targets = [f'target-{i}' for i in range(1, count + 1)]
@@ -30,6 +32,8 @@ def handoff(data, arm, hostname):
     require(old['pid'] == data['reaped.json'] and new['pid'] > 0 and
             new['pid'] not in [p['pid'] for p in first.values()], 'worker PID')
     impl = 'rust' if arm == 'gggg' else 'go'
+    if restart:
+        impl = old['impl']
     require(new['namespace'] == ns and new['impl'] == impl and
             new['path'] == os.environ[impl.upper() + '_SERVER'], 'replacement binary')
 
@@ -71,6 +75,8 @@ def handoff(data, arm, hostname):
     print(arm, 'first=', stopped['Owner'], 'second=', activity['identity'], 'attempt=', activity['attempt'],
           'saved=', stopped['SuccessCount'], 'visible=', stopped['Visible'], 'resumed=', matched,
           'reported=', data['batch.json'].get('completeOperationCount', 0), 'raw_pages=', len(rows))
+    if restart:
+        require((stopped['SuccessCount'], stopped['Visible']) == (2, 3), 'unmatched checkpoint gap')
     require(matched, 'resume token')
     require(activity['identity'] == identity(new) and activity['attempt'] == 2, 'retry owner')
     for name in targets + controls:

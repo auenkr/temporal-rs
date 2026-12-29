@@ -41,6 +41,9 @@ func run() error {
 	capped := os.Getenv("CANARY_BATCH_CAP") == "true"
 	chain := os.Getenv("CANARY_BATCH_CHAIN") == "true"
 	swap := os.Getenv("CANARY_BATCH_SWAP") == "true"
+	if os.Getenv("CANARY_BATCH_RESTART") == "true" && !swap {
+		return fmt.Errorf("restart control requires batch handoff")
+	}
 	if swap && !chain {
 		return fmt.Errorf("handoff requires capped batch chain")
 	}
@@ -248,6 +251,9 @@ func swapBatch(ctx context.Context, c *cluster.Cluster, impl map[string]string, 
 	next := cluster.Rust
 	if impl["worker"] == cluster.Rust {
 		next = cluster.Go
+	}
+	if os.Getenv("CANARY_BATCH_RESTART") == "true" {
+		next = impl["worker"]
 	}
 	impl["worker"] = next
 	if err := c.StartService(ctx, "worker"); err != nil {
