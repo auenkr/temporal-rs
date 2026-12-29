@@ -1,5 +1,37 @@
 # Global Worker crash and replacement after persisted renewal
 
+## Single-revision verification
+
+[Actions 52460837422](https://github.com/auenkr/temporal-rs/actions/runs/52460837422)
+passed all six jobs on attempt 1 at `ea66bd2aca66717f272b43bdf5f0ab0e27adcb83`.
+Each time below is the delay in milliseconds from the persisted deadline
+until the test observed an inactive root with zero logical timers, rounded
+to the nearest millisecond. Both observations retain the 30-second bound.
+
+| Killed → replacement | Result | Killed lease (ms) | Gracefully stopped replacement (ms) | Artifact |
+|---|---|---:|---:|---|
+| Go → Go | Pass | 60 | 51 | 18118763448 |
+| Rust → Rust | Pass | 41 | 41 | 18119518604 |
+| Go → Rust | Pass | 29 | 27 | 18119207804 |
+| Rust → Go | Pass | 413 | 39 | 18119876835 |
+| Go overlay → Rust | Pass | 43 | 39 | 18121005017 |
+| Rust → Go overlay | Pass | 379 | 47 | 18119138054 |
+
+Stock cross-language replacements change namespaces. Only the CI overlay
+compares both languages within one dedicated namespace. The safeguards and
+production code are unchanged.
+
+[Earlier attempt 52458792305](https://github.com/auenkr/temporal-rs/actions/runs/52458792305)
+passed five jobs. In Go → Go the parent-close queue reported at 05:48:45 UTC,
+one tick before the other two queues. The observer marked it renewed at
+05:49:45, then skipped its 05:50:45 snapshot. Exact readback after SIGKILL
+failed. The corrected test waits for all three timestamps to fall within
+five seconds of each other before reading the baseline. Only subsequent
+beats count toward renewal. Per-queue 55–65 second recurrence, stable keys,
+exact snapshot comparison and independent expiry checks remain in force.
+
+## Earlier two-run evidence
+
 Six cases passed across two disposable Actions runs. Frontend, Matching and
 History stayed on stock Go `6f1263af4e13f70502187053004d4680d582e043`
 with unchanged PIDs. Only the Worker process was killed and replaced.
