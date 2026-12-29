@@ -103,7 +103,7 @@ pub fn register_test_controller(
     namespace: String,
     ns_id: String,
 ) -> Result<(), String> {
-    register(registry, namespace, ns_id, false,false)
+    register(registry, namespace, ns_id, false, false)
 }
 
 /// Opt-in private timer fixture with a shortened initial poll and validation interval.
@@ -112,17 +112,21 @@ pub fn register_test_controller_timers(
     namespace: String,
     ns_id: String,
 ) -> Result<(), String> {
-    register(registry, namespace, ns_id, true,false)
+    register(registry, namespace, ns_id, true, false)
 }
 
 /// Select the private stats scenario. The fixture supplies the simulated InvokeWorker activity.
-pub fn register_test_controller_actions(registry:&mut Registry,namespace:String,ns_id:String)->Result<(),String>{
-    register(registry,namespace,ns_id,true,true)
+pub fn register_test_controller_actions(
+    registry: &mut Registry,
+    namespace: String,
+    ns_id: String,
+) -> Result<(), String> {
+    register(registry, namespace, ns_id, true, true)
 }
 
 // Fixed no-sync test settings. Dispatch-rate suppression is disabled.
-fn invoke_for_backlog(backlog:i64,elapsed_ms:i64)->bool{
-    (backlog>2 && elapsed_ms>=5000) || (backlog>0 && elapsed_ms>=600_000)
+fn invoke_for_backlog(backlog: i64, elapsed_ms: i64) -> bool {
+    (backlog > 2 && elapsed_ms >= 5000) || (backlog > 0 && elapsed_ms >= 600_000)
 }
 
 fn register(
@@ -130,7 +134,7 @@ fn register(
     namespace: String,
     ns_id: String,
     timers: bool,
-    actions:bool,
+    actions: bool,
 ) -> Result<(), String> {
     if !namespace
         .strip_prefix("evals-deployment-")
@@ -168,26 +172,31 @@ fn register(
                 .map_err(invalid)?;
                 validate(&groups)?;
                 let mut scaling = Groups::new();
-                let mut decisions=Vec::new();
+                let mut decisions = Vec::new();
                 if timers && action != CHECK {
                     for name in groups.keys() {
                         let prior = &request["scaling_status"][name];
                         if action == PULL {
                             let n = prior["polls"].as_u64().unwrap_or_default();
-                            let mut status=json!({"polls":n.saturating_add(1)});
-                            if actions{
-                                let backlog=match (name.as_str(),n){
-                                    ("primary",0)=>3,
-                                    ("primary",_)=>2,
-                                    ("secondary",_)=>1_000_000,
-                                    _=>return Err(invalid("unknown test scaling group"))
+                            let mut status = json!({"polls":n.saturating_add(1)});
+                            if actions {
+                                let backlog = match (name.as_str(), n) {
+                                    ("primary", 0) => 3,
+                                    ("primary", _) => 2,
+                                    ("secondary", _) => 1_000_000,
+                                    _ => return Err(invalid("unknown test scaling group")),
                                 };
-                                let now=chrono::Utc::now().timestamp_millis();
-                                let last=prior["last_scale_up_time_ms"].as_i64().unwrap_or_default();
-                                if invoke_for_backlog(backlog,now.saturating_sub(last)){
-                                    decisions.push(json!({"scaling_group_key":name,"action":"invoke-worker"}));
-                                    status["last_scale_up_time_ms"]=json!(now);
-                                }else if last!=0{status["last_scale_up_time_ms"]=json!(last);}
+                                let now = chrono::Utc::now().timestamp_millis();
+                                let last =
+                                    prior["last_scale_up_time_ms"].as_i64().unwrap_or_default();
+                                if invoke_for_backlog(backlog, now.saturating_sub(last)) {
+                                    decisions.push(
+                                        json!({"scaling_group_key":name,"action":"invoke-worker"}),
+                                    );
+                                    status["last_scale_up_time_ms"] = json!(now);
+                                } else if last != 0 {
+                                    status["last_scale_up_time_ms"] = json!(last);
+                                }
                             }
                             scaling.insert(name.clone(), status);
                         } else if !prior.is_null() {
@@ -196,8 +205,10 @@ fn register(
                     }
                 }
                 if action == PULL {
-                    let mut reply=json!({"scaling_status":scaling,"next_poll_seconds":80});
-                    if !decisions.is_empty(){reply["actions"]=json!(decisions);}
+                    let mut reply = json!({"scaling_status":scaling,"next_poll_seconds":80});
+                    if !decisions.is_empty() {
+                        reply["actions"] = json!(decisions);
+                    }
                     return Ok(Some(value::single(value::json(&reply))));
                 }
                 // Local test-invoke records the requested task types without launching workers.
@@ -218,7 +229,14 @@ fn register(
         });
     }
     registry.workflow(CONTROLLER, move |ctx, input| {
-        run_controller(ctx, input, namespace.clone(), ns_id.clone(), timers,actions)
+        run_controller(
+            ctx,
+            input,
+            namespace.clone(),
+            ns_id.clone(),
+            timers,
+            actions,
+        )
     });
     Ok(())
 }
@@ -239,7 +257,7 @@ async fn run_controller(
     namespace: String,
     ns_id: String,
     timers: bool,
-    actions:bool,
+    actions: bool,
 ) -> WorkflowResult {
     let args: Value = value::from_json(value::first(input.as_ref())).map_err(invalid)?;
     let info = ctx.info();
@@ -418,7 +436,7 @@ async fn run_controller(
         }
         if stats.is_ready() {
             stats.get().await?;
-            let seconds = pull_stats(&ctx, &finish,actions).await?;
+            let seconds = pull_stats(&ctx, &finish, actions).await?;
             let now = ctx.now();
             finish
                 .lock()
@@ -449,7 +467,7 @@ async fn run_controller(
     })))
 }
 
-async fn pull_stats(ctx: &Context, state: &Mutex<Controller>,actions:bool) -> Result<i64, Error> {
+async fn pull_stats(ctx: &Context, state: &Mutex<Controller>, actions: bool) -> Result<i64, Error> {
     let req = {
         let data = state.lock().unwrap_or_else(PoisonError::into_inner);
         if data.groups.is_empty() {
@@ -475,27 +493,39 @@ async fn pull_stats(ctx: &Context, state: &Mutex<Controller>,actions:bool) -> Re
     let next: Groups = serde_json::from_value(reply["scaling_status"].clone()).map_err(invalid)?;
     {
         let mut data = state.lock().unwrap_or_else(PoisonError::into_inner);
-        if next.keys().ne(data.groups.keys()) || next.values().any(|v| v["polls"].as_u64().is_none()) {
+        if next.keys().ne(data.groups.keys())
+            || next.values().any(|v| v["polls"].as_u64().is_none())
+        {
             return Err(invalid("unexpected scaling status"));
         }
         data.scaling = next;
     }
-    if actions && !reply["actions"].is_null(){
-        let mut seen=BTreeSet::new();
-        let mut calls=Vec::new();
-        for action in reply["actions"].as_array().ok_or_else(||invalid("invalid actions"))?{
-            let key=action["scaling_group_key"].as_str().ok_or_else(||invalid("missing group"))?;
-            let spec=&req["scaling_group_specs"][key];
+    if actions && !reply["actions"].is_null() {
+        let mut seen = BTreeSet::new();
+        let mut calls = Vec::new();
+        for action in reply["actions"]
+            .as_array()
+            .ok_or_else(|| invalid("invalid actions"))?
+        {
+            let key = action["scaling_group_key"]
+                .as_str()
+                .ok_or_else(|| invalid("missing group"))?;
+            let spec = &req["scaling_group_specs"][key];
             local(spec)?;
-            if !seen.insert(key) || action["action"]!="invoke-worker" || (!action["count"].is_null() && action["count"]!=1) {
+            if !seen.insert(key)
+                || action["action"] != "invoke-worker"
+                || (!action["count"].is_null() && action["count"] != 1)
+            {
                 return Err(invalid("unsupported or duplicate test invocation"));
             }
             calls.push(value::json(&json!({"compute_config":spec["compute"]})));
         }
-        for call in calls{
-            let mut options=creation::activity_options(2);
-            options.start_to_close=Duration::from_secs(120);
-            ctx.execute_activity(options,"InvokeWorker",[call]).get().await?;
+        for call in calls {
+            let mut options = creation::activity_options(2);
+            options.start_to_close = Duration::from_secs(120);
+            ctx.execute_activity(options, "InvokeWorker", [call])
+                .get()
+                .await?;
         }
     }
     Ok(seconds)
@@ -636,17 +666,25 @@ mod tests {
 
     #[test]
     #[ignore = "requires pinned Go no-sync vectors"]
-    fn pinned_bounds(){
-        let path=std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap()).join("bounds.json");
-        let cases:Vec<Value>=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(cases.len(),8);
-        for case in cases{
-            assert_eq!(u64::from(invoke_for_backlog(case["backlog"].as_i64().unwrap(),case["elapsed"].as_i64().unwrap())),case["invocations"].as_u64().unwrap(),"{case}");
+    fn pinned_bounds() {
+        let path =
+            std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap()).join("bounds.json");
+        let cases: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(cases.len(), 8);
+        for case in cases {
+            assert_eq!(
+                u64::from(invoke_for_backlog(
+                    case["backlog"].as_i64().unwrap(),
+                    case["elapsed"].as_i64().unwrap()
+                )),
+                case["invocations"].as_u64().unwrap(),
+                "{case}"
+            );
         }
-        assert!(!invoke_for_backlog(3,4999));
-        assert!(invoke_for_backlog(3,5000));
-        assert!(!invoke_for_backlog(1,599999));
-        assert!(invoke_for_backlog(1,600000));
+        assert!(!invoke_for_backlog(3, 4999));
+        assert!(invoke_for_backlog(3, 5000));
+        assert!(!invoke_for_backlog(1, 599999));
+        assert!(invoke_for_backlog(1, 600000));
     }
 
     fn group(kind: i32) -> Value {
