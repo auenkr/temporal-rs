@@ -114,4 +114,29 @@ extended to two minutes. Require lease 1, queue and subqueue 0 ACK 1
 and the identical ID 2 before SIGKILL, while down and after replacement
 before load. Require the receiver to acknowledge ID 2 through 100000
 and delete one row below 100001. Keep the public duplicate, original
-completion, audit and empty-table checks. Actions result pending.
+completion, audit and empty-table checks.
+
+[Actions 52451306212](https://github.com/auenkr/temporal-rs/actions/runs/52451306212)
+passed all four forwarded cases at 1386987c42ce35a9378df76d456afc49b72e6f35.
+The parent confirmed each PID died by SIGKILL before the outage SQL read.
+
+| Matching owners | Job | Killed PID | Reader age at first ACK (ms) |
+| --- | --- | ---: | ---: |
+| Go → Go | 162257817420 | 27168 | 25491 |
+| Go → Rust | 162257817420 | 28644 | 23010 |
+| Rust → Go | 162257817730 | 24864 | 22940 |
+| Rust → Rust | 162257817730 | 26406 | 23351 |
+
+In every case ID 1 advanced the reader to 1 and deletion below 2
+removed one row. The started SQL snapshot still showed 0. The subsequent
+durable, dead and replaced reads all showed lease 1, both watermarks at 1
+and the unchanged ID 2. The replacement acknowledged ID 2 at 100000,
+deleted exactly one row below 100001 and never acknowledged ID 1. The
+final SQL snapshot showed lease 2 and both watermarks still at 1.
+Completion and final reads found no physical tasks. The second public
+poll returned no token and the original token completed exactly once.
+
+No Go/Rust difference was observed. This covers the interval after the
+first row was deleted and the prefix persisted. It does not establish
+public behavior with both rows still stored at watermark 1. The earlier
+watermark 0 cases were not repeated.
