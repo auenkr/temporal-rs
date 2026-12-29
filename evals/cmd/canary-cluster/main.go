@@ -41,6 +41,10 @@ func run() error {
 	cold := os.Getenv("CANARY_COLD_READ") == "true"
 	search := os.Getenv("CANARY_SEARCH_ATTRIBUTES") == "true"
 	swapSearch := os.Getenv("CANARY_SEARCH_SWAP") == "true"
+	searchPages := os.Getenv("CANARY_SEARCH_PAGES") == "true"
+	if searchPages && (!swapSearch || (arm != "gggg" && arm != "rrgg")) {
+		return fmt.Errorf("search pages require Frontend replacement")
+	}
 	if swapSearch && !search {
 		return fmt.Errorf("search swap requires search attributes")
 	}
@@ -49,6 +53,9 @@ func run() error {
 			return fmt.Errorf("invalid search configuration")
 		}
 		for _, setting := range os.Environ() {
+			if searchPages && setting == "CANARY_SEARCH_PAGES=true" {
+				continue
+			}
 			if strings.HasPrefix(setting, "CANARY_") && setting != "CANARY_SEARCH_ATTRIBUTES=true" && setting != "CANARY_SEARCH_SWAP=true" {
 				return fmt.Errorf("search requires isolated flags")
 			}
@@ -263,6 +270,9 @@ func run() error {
 	cmd.Env = []string{"GITHUB_ACTIONS=true"}
 	if search {
 		cmd.Env = append(cmd.Env, "CANARY_SEARCH_ATTRIBUTES=true")
+		if searchPages {
+			cmd.Env = append(cmd.Env, "CANARY_SEARCH_PAGES=true")
+		}
 	}
 	if batchCancel {
 		cmd.Env = append(cmd.Env, "CANARY_BATCH_CANCEL=true")

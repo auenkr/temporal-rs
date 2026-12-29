@@ -56,6 +56,10 @@ func searchCanary(ctx context.Context, c client.Client, ns, dir string) error {
 	defer w.Stop()
 	runs := map[string]string{}
 	labels := []string{"red", "blue"}
+	pages := os.Getenv("CANARY_SEARCH_PAGES") == "true"
+	if pages {
+		labels = append(labels, "green")
+	}
 	for i, label := range labels {
 		r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: label, TaskQueue: "sdk-canary", WorkflowExecutionTimeout: 3 * time.Minute}, SearchProbe, label, int64(i+1))
 		if err != nil {
@@ -129,6 +133,11 @@ func searchCanary(ctx context.Context, c client.Client, ns, dir string) error {
 				}
 				if err := check("resumed", "", 0, enum.WORKFLOW_EXECUTION_STATUS_RUNNING); err != nil {
 					return err
+				}
+			}
+			if pages {
+				if err := searchPages(ctx, c, ns, dir, stage); err != nil {
+					return fmt.Errorf("%s pagination: %w", stage, err)
 				}
 			}
 			desc, err := c.WorkflowService().DescribeNamespace(ctx, &api.DescribeNamespaceRequest{Namespace: ns})

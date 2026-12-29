@@ -1,0 +1,70 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	api "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"google.golang.org/protobuf/encoding/protojson"
+)
+
+// Persist the public response before shutdown and resume from its opaque token.
+func searchPages(ctx context.Context, c client.Client, ns, dir, stage string) error {
+	const query = "ProbeLabel IN ('red', 'green') AND ProbeScore >= 1"
+	req := &api.ListWorkflowExecutionsRequest{Namespace: ns, Query: query, PageSize: 1}
+	count, err := c.CountWorkflow(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns, Query: query})
+	if err != nil {
+		return err
+	}
+	if count.Count != 2 {
+		return fmt.Errorf("filtered count %d", count.Count)
+	}
+	first := 0
+	if stage == "after" {
+		raw, err := os.ReadFile(filepath.Join(dir, "page-0.json"))
+		if err != nil {
+			return err
+		}
+		var saved api.ListWorkflowExecutionsResponse
+		if err := protojson.Unmarshal(raw, &saved); err != nil {
+			return err
+		}
+		req.NextPageToken = saved.NextPageToken
+		first = 1
+	}
+	for i := first; i <= 2; i++ {
+		if i > 0 && len(req.NextPageToken) == 0 {
+			return fmt.Errorf("missing cursor for page %d", i)
+		}
+		input, err := protojson.Marshal(req)
+		if err != nil {
+			return err
+		}
+		if err := write(dir, fmt.Sprintf("request-%d.json", i), json.RawMessage(input)); err != nil {
+			return err
+		}
+		page, err := c.ListWorkflow(ctx, req)
+		if err != nil {
+			return err
+		}
+		raw, err := protojson.Marshal(page)
+		if err != nil {
+			return err
+		}
+		if err := write(dir, fmt.Sprintf("page-%d.json", i), json.RawMessage(raw)); err != nil {
+			return err
+		}
+		if i < 2 && len(page.Executions) != 1 {
+			return fmt.Errorf("page %d size %d", i, len(page.Executions))
+		}
+		if stage == "before" {
+			return nil
+		}
+		req.NextPageToken = page.NextPageToken
+	}
+	return nil
+}

@@ -15,6 +15,29 @@ def decode(payload):
     return json.loads(base64.b64decode(payload["data"], validate=True))
 
 
+def check_pages(d, ns, runs):
+    token = ""
+    for i, name in enumerate(("green", "red", None)):
+        req, page = d[f"request-{i}.json"], d[f"page-{i}.json"]
+        require(req["namespace"] == ns and req["pageSize"] == 1 and
+                req["query"] == "ProbeLabel IN ('red', 'green') AND ProbeScore >= 1" and
+                req.get("nextPageToken", "") == token, "cursor request")
+        rows = page.get("executions", [])
+        if name is None:
+            require(not rows and not page.get("nextPageToken"), "terminal page")
+            return
+        next_token = page.get("nextPageToken", "")
+        require(next_token != token and base64.b64decode(next_token, validate=True)
+                and len(rows) == 1, "cursor progress")
+        token = next_token
+        row = rows[0]
+        require(row["execution"] == dict(workflowId=name, runId=runs[name]) and
+                row["status"] == "WORKFLOW_EXECUTION_STATUS_RUNNING", "page identity")
+        fields = row["searchAttributes"]["indexedFields"]
+        require(decode(fields["ProbeLabel"]) == name and
+                decode(fields["ProbeScore"]) == labels.index(name) + 1, "page aliases")
+
+
 def check(d, arm, directory):
     before = d["before.json"]
     after = d["after.json"]
@@ -50,12 +73,14 @@ def check(d, arm, directory):
     else:
         require(before == after, "static processes")
     require(req["fields"] == {"ProbeLabel": 2, "ProbeScore": 3}, "types")
-    require(set(runs) == {"red", "blue"} and len(set(runs.values())) == 2, "runs")
+    require(set(runs) == set(labels) and len(set(runs.values())) == len(labels), "runs")
+    if pages:
+        check_pages(d, ns, runs)
     task = ["WORKFLOW_TASK_SCHEDULED", "WORKFLOW_TASK_STARTED", "WORKFLOW_TASK_COMPLETED",
             "UPSERT_WORKFLOW_SEARCH_ATTRIBUTES"]
     types = ["WORKFLOW_EXECUTION_STARTED", *task, "WORKFLOW_EXECUTION_SIGNALED",
              *task, "WORKFLOW_EXECUTION_COMPLETED"]
-    for i, name in enumerate(("red", "blue"), 1):
+    for i, name in enumerate(labels, 1):
         rid = runs[name]
         require(uuid.UUID(rid).int, "invalid run")
         events = d[rid + ".json"]["events"]
@@ -71,7 +96,7 @@ def check(d, arm, directory):
                     {"ProbeLabel": label, "ProbeScore": score}, "upsert")
             snapshot = d[phase + ".json"]
             query = f"ProbeLabel = '{label}' AND ProbeScore = {score}"
-            require(len(snapshot) == 3 and snapshot[query] == dict(
+            require(len(snapshot) == len(labels) + 1 and snapshot[query] == dict(
                 id=name, run=rid, label=label, score=score, status=status, count=1), phase)
         require(decode(events[-1]["workflowExecutionCompletedEventAttributes"]["result"]["payloads"][0])
                 == "done-" + name, "result")
@@ -83,13 +108,22 @@ def check(d, arm, directory):
 seen = set()
 failures = []
 swap = os.environ.get("CANARY_SEARCH_SWAP") == "true"
-for arm in (("gggg", "rrgg", "grgg", "rggg") if swap else ("gggg", "rrrr")):
+pages = os.environ.get("CANARY_SEARCH_PAGES") == "true"
+labels = ("red", "blue", "green") if pages else ("red", "blue")
+arms = ("gggg", "rrgg", "grgg", "rggg") if swap else ("gggg", "rrrr")
+if pages:
+    require(swap, "missing replacement")
+    arms = ("gggg", "rrgg")
+for arm in arms:
     try:
         directory = Path(sys.argv[1]) / arm
         ids = check(sdk["read"](directory), arm, directory)
         require(seen.isdisjoint(ids), "shared evidence")
         seen.update(ids)
-        print(arm, *ids, "upserts=4 events=22", "queries=9" if swap else "queries=6")
+        if pages:
+            print(arm, *ids, "upserts=6 events=33 exact_pairs=12 filtered_counts=2 pages=1/1/0")
+        else:
+            print(arm, *ids, "upserts=4 events=22", "queries=9" if swap else "queries=6")
     except (ValueError, KeyError, OSError) as error:
         failures.append(arm)
         print(arm, "failed", error)
