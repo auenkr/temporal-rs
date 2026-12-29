@@ -1,0 +1,108 @@
+name: Scoped Worker system namespace preflight
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_PROBE: ${{ github.workspace }}/bin/worker-preflight.test
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Format fixture sources on runner
+        working-directory: rust
+        run: |
+          mkdir -p ../bin "$RESULTS"
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-server/src/services/worker{,/system_namespace,/system_namespace/tests}.rs
+          gofmt -w ../evals/scripts/worker-preflight.go.inc
+          git diff -- crates ../evals > "$RESULTS/format.patch"
+          git rev-parse HEAD > "$RESULTS/revision"
+          git -C ../go rev-parse HEAD > "$RESULTS/pin"
+          test "$(cat "$RESULTS/pin")" = 6f1263af4e13f70502187053004d4680d582e043
+      - name: Capture pinned Go Worker verification decisions
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          cp ../evals/scripts/worker-preflight.go.inc service/worker/eval_preflight_test.go
+          go test -c -o "$GO_PROBE" -tags disable_grpc_modules,test_dep -vet=off ./service/worker
+          "$GO_PROBE" -test.v -test.run '^TestPreflightOracle$'
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Compare Worker metadata outcomes
+        working-directory: rust
+        env:
+          PREFLIGHT_RESULTS: ${{ github.workspace }}/results
+        run: |
+          cargo test --locked -p temporal-server --features worker-batch --lib services::worker::system_namespace::tests::
+          jq -e 'length == 5' "$RESULTS/go.json"
+          cmp "$RESULTS/go.json" "$RESULTS/rust.json"
+          cargo build --locked -p temporal-server --features worker-batch
+      - name: Check scoped startup against missing and present PostgreSQL metadata
+        env:
+          DB: postgres12
+          DBNAME: temporal_preflight
+          VISIBILITY_DBNAME: temporal_visibility_preflight
+          POSTGRES_SEEDS: 127.0.0.1
+          DB_PORT: '5432'
+          POSTGRES_USER: temporal
+          POSTGRES_PWD: temporal
+          NUM_HISTORY_SHARDS: '4'
+          BIND_ON_IP: 127.0.0.1
+          TEMPORAL_BROADCAST_ADDRESS: 127.0.0.1
+          TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE: evals-preflight
+          DYNAMIC_CONFIG_FILE_PATH: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
+          PGHOST: 127.0.0.1
+          PGUSER: temporal
+          PGPASSWORD: temporal
+          PGDATABASE: temporal_preflight
+        run: |
+          evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          psql -X -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE FUNCTION suppress_system_row() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            RETURN NULL;
+          END $$;
+          CREATE TRIGGER suppress_system BEFORE INSERT ON namespaces FOR EACH ROW
+            WHEN (NEW.name = 'temporal-system') EXECUTE FUNCTION suppress_system_row();
+          SQL
+          PREFLIGHT_CASE=missing "$GO_PROBE" -test.v -test.run '^TestPreflightProcess$'
+          test "$(psql -XAtq -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM namespaces')" = 0
+          psql -X -v ON_ERROR_STOP=1 -c 'DROP TRIGGER suppress_system ON namespaces'
+          PREFLIGHT_CASE=present "$GO_PROBE" -test.v -test.run '^TestPreflightProcess$'
+          test "$(psql -XAtq -v ON_ERROR_STOP=1 -c 'SELECT name FROM namespaces')" = temporal-system
+          test "$(psql -XAtq -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM executions')" = 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: worker-preflight
+          path: results

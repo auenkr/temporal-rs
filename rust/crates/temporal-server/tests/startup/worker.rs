@@ -11,7 +11,11 @@ use temporal_worker::{
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
-struct Runtime(Events);
+struct Runtime {
+    events: Events,
+    draining: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
 
 #[async_trait]
 impl NamespaceRuntime for Runtime {
@@ -38,9 +42,11 @@ impl NamespaceRuntime for Runtime {
             plan.options.identity,
             format!("temporal-system@fixture@{}", namespace.name())
         );
-        self.0.lock().unwrap().push("started".into());
+        self.events.lock().unwrap().push("started".into());
         stop.cancelled().await;
-        self.0.lock().unwrap().push("stopped".into());
+        self.draining.notify_one();
+        self.release.notified().await;
+        self.events.lock().unwrap().push("stopped".into());
         Ok(())
     }
 }
@@ -66,7 +72,8 @@ async fn worker_owns_system_namespace_and_drains_on_shutdown() {
         config.services["worker"].rpc.grpc_port
     );
     let services = Arc::new(Workers::default());
-    let events = services.0.0.clone();
+    let runtime = services.0.clone();
+    let events = runtime.events.clone();
     let (stop, stopped) = oneshot::channel::<()>();
     let mut server = tokio::spawn(async move {
         run_until(config, &[ServiceName::Worker], true, &*services, async {
@@ -80,11 +87,11 @@ async fn worker_owns_system_namespace_and_drains_on_shutdown() {
             (!events.lock().unwrap().is_empty()).then_some(())
         }) => {}
     }
-    let channel = tonic::transport::Endpoint::from_shared(url)
+    let endpoint = tonic::transport::Endpoint::from_shared(url)
         .unwrap()
-        .connect()
-        .await
-        .unwrap();
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(10));
+    let channel = endpoint.connect().await.unwrap();
     let mut client = HealthClient::new(channel);
     for name in ["", HEALTH_SERVICE] {
         let result = client
@@ -98,7 +105,51 @@ async fn worker_owns_system_namespace_and_drains_on_shutdown() {
             tonic_health::pb::health_check_response::ServingStatus::Serving
         );
     }
+    use tonic_health::pb::health_check_response::ServingStatus;
+    let request = || HealthCheckRequest {
+        service: HEALTH_SERVICE.into(),
+    };
+    let mut watch = client.watch(request()).await.unwrap().into_inner();
+    let serving = watch.message().await.unwrap().unwrap().status();
+    assert_eq!(serving, ServingStatus::Serving);
     stop.send(()).unwrap();
-    server.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), runtime.draining.notified())
+        .await
+        .unwrap();
+    let draining = tokio::time::timeout(Duration::from_secs(5), watch.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .status();
+    assert_eq!(draining, ServingStatus::NotServing);
+    // Hold the recording runtime beyond the default two-second gRPC grace.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert!(!server.is_finished());
+    assert_eq!(*events.lock().unwrap(), ["started"]);
+    let mut fresh = HealthClient::new(endpoint.connect().await.unwrap());
+    let during = fresh.check(request()).await.unwrap().into_inner().status();
+    assert_eq!(during, ServingStatus::NotServing);
+    drop(watch);
+    runtime.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(*events.lock().unwrap(), ["started", "stopped"]);
+    assert!(endpoint.connect().await.is_err());
+    if let Some(dir) = std::env::var_os("DRAIN_RESULTS") {
+        let trace = [
+            serving.as_str_name(),
+            draining.as_str_name(),
+            during.as_str_name(),
+            "closed",
+        ];
+        std::fs::write(
+            std::path::PathBuf::from(dir).join("rust.json"),
+            serde_json::to_vec(&trace).unwrap(),
+        )
+        .unwrap();
+    }
 }

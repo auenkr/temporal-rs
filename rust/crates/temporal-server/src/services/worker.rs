@@ -8,6 +8,7 @@ mod executions_scan;
 mod scanner_target;
 #[cfg(feature = "worker-batch")]
 mod schedule_invariants;
+mod system_namespace;
 
 use std::sync::Arc;
 
@@ -374,6 +375,9 @@ impl Service for Worker {
         if !tasks.is_empty() || self.stop.is_cancelled() {
             return Err("worker already started or stopped".into());
         }
+        // Common startup initializes this row. Verify it through the Worker's
+        // persistence client before registering managers or advertising health.
+        system_namespace::verify(self.shared.persistence.metadata_manager()).await?;
         for manager in &self.managers {
             let manager = manager.clone();
             let stop = self.stop.clone();
@@ -411,6 +415,10 @@ impl Service for Worker {
         if let Err(error) = self.shared.monitor.evict_self().await {
             tracing::warn!(%error, "failed to leave worker membership");
         }
+        // Like Go's Worker.Stop, keep named health available as NOT_SERVING
+        // until the managers finish draining. Running closes gRPC after drain.
+        let mut tasks = self.tasks.lock().await;
+        Self::join(&mut tasks).await;
     }
 
     async fn stop(&self) {
