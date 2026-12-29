@@ -65,7 +65,6 @@ impl WorkflowApi {
                     })
                     .collect(),
                 started_at: Some(to_proto_timestamp(state.now())),
-                ..Default::default()
             });
             state.attach_request_id(business, EventType::WorkflowExecutionStarted, 0);
             state.store_namespace_mutation(archetype, &component, Some(ZERO))?;

@@ -173,7 +173,6 @@ impl MutableState {
             versioned_transition: version,
             versioned_transition_offset: offset,
             physical_task_status: 1,
-            ..Default::default()
         });
         let task = Chasm {
             category: if due != crate::time::ZERO {
