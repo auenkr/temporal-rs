@@ -1,0 +1,45 @@
+name: Retained History import fork checks
+on:
+  push:
+    branches: [wip/dec29-f21668-fork-gates]
+    paths: [.github/workflows/history-import-fork-audit.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check successful producer and four retained job logs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE: b26db56d85032f2b7eb1dc16dd3e140d2e8a59f9
+          RUN: '52445164917'
+        run: |
+          set -euo pipefail
+          api="repos/$GH_REPO/actions"
+          gh api "$api/runs/$RUN" | jq -e '.head_sha == env.SOURCE and .conclusion == "success" and .run_attempt == 1 and .path == ".github/workflows/history-import.yml"'
+          gh api "$api/runs/$RUN/attempts/1/jobs" > "$RUNNER_TEMP/jobs.json"
+          for first in go rust; do
+            for second in go rust; do
+              name="import ($first, $second)"
+              job=$(jq -er --arg name "$name" '[.jobs[] | select(.name == $name and .conclusion == "success" and .head_sha == env.SOURCE)] | if length == 1 then .[0].id else error("missing or repeated producer") end' "$RUNNER_TEMP/jobs.json")
+              echo "$name job=$job"
+              dir="$RUNNER_TEMP/$job"
+              mkdir "$dir"
+              gh api "$api/jobs/$job/logs" > "$dir/job.log"
+              python3 evals/scripts/history-import-forks.py "$dir/job.log"
+              sed -E 's/^[^ ]+Z //' "$dir/job.log" | awk -v dir="$dir" '
+                BEGIN { split("third-fork stale-third sibling nested divergent mixed", names) }
+                /^=== RUN   TestHistoryImport$/ { n++; active = n <= 6 }
+                active { print > (dir "/" names[n] ".log") }
+                /^--- PASS: TestHistoryImport / { active = 0 }
+              '
+              python3 evals/scripts/history-import-forks.py "$dir"
+            done
+          done
