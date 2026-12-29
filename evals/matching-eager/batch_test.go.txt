@@ -1,0 +1,38 @@
+package matching
+
+import "testing"
+
+type eagerChangingQueue struct {
+	physicalTaskQueueManager
+	key   priorityKey
+	marks int
+	reads int
+}
+
+func (q *eagerChangingQueue) MarkAlive() { q.marks++ }
+
+func (q *eagerChangingQueue) NonNegligibleBacklogPriority() priorityKey {
+	q.reads++
+	return q.key
+}
+
+func TestEagerBatchReadsEachPhysicalQueueOnce(t *testing.T) {
+	first, second := &eagerChangingQueue{}, &eagerChangingQueue{key: 2}
+	batch := make(map[physicalTaskQueueManager]priorityKey)
+	check := func(q *eagerChangingQueue, want priorityKey, calls int) {
+		t.Helper()
+		got := getEagerDispatchBacklogPriority(q, batch)
+		if got != want || q.marks != calls || q.reads != calls {
+			t.Fatalf("priority=%d marks=%d reads=%d, want %d and %d calls", got, q.marks, q.reads, want, calls)
+		}
+	}
+	check(first, 0, 1)
+	first.key = 1
+	check(first, 0, 1)
+	check(second, 2, 1)
+	second.key = 0
+	check(second, 2, 1)
+	batch = make(map[physicalTaskQueueManager]priorityKey)
+	check(first, 1, 2)
+	check(second, 0, 2)
+}
