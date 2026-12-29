@@ -426,7 +426,7 @@ const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub struct Db {
     dialect: Dialect,
-    /// Go's plugin name, returned by the stores' `name`.
+    /// The configured plugin. It selects the driver, `store_name` is what the stores report.
     plugin_name: String,
     database_name: String,
     connector: Connector,
@@ -463,6 +463,15 @@ impl Db {
 
     pub fn plugin_name(&self) -> &str {
         &self.plugin_name
+    }
+
+    /// What Go's stores return from `GetName`. Both PostgreSQL plugins share one handle there, which
+    /// has the name of the first.
+    pub fn store_name(&self) -> &str {
+        match self.dialect {
+            Dialect::Postgres => "postgres12",
+            Dialect::MySql | Dialect::Sqlite => &self.plugin_name,
+        }
     }
 
     pub fn database_name(&self) -> &str {
@@ -785,6 +794,16 @@ mod tests {
         let weak = Arc::downgrade(&limit);
         drop((pool, limit));
         assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn both_postgres_plugins_have_one_store_name() {
+        for plugin in ["postgres12", "postgres12_pgx"] {
+            let options = PgConnectOptions::new_without_pgpass();
+            let connector = Connector::Postgres(PgPoolOptions::new(), options.into(), 1);
+            let db = Db::new(plugin, "temporal", connector, "");
+            assert_eq!((db.plugin_name(), db.store_name()), (plugin, "postgres12"));
+        }
     }
 
     #[test]

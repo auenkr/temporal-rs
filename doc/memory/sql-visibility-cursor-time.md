@@ -65,7 +65,7 @@ runs `visibilityQueries` over rows whose times had nanoseconds.
 - Errors of the database have the text of the driver. Only their status code is compared.
 - `pgx` is compared in its default mode. With `default_query_exec_mode` `exec` or `simple_protocol` it
   sends text instead; Rust rejects that attribute.
-- Go's stores call themselves `postgres12` with either plugin (`postgresql/db.go`). Rust's are called
-  `postgres12_pgx` with that plugin. Found by reading, not changed or compared.
+- The stores of both plugins are called `postgres12`, so the name does not tell the driver. See
+  [sql-store-names.md](sql-store-names.md).
 - RunID with invalid UTF-8 or a lone surrogate is an error in Rust. Go replaces it with U+FFFD.
 - A QueryTime that is outside the years 0 to 9999 in UTC is not covered.

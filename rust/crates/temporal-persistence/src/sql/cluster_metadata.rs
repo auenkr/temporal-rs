@@ -50,7 +50,7 @@ fn ip_text(ip: IpAddr) -> String {
 #[async_trait]
 impl ClusterMetadataStore for SqlClusterMetadataStore {
     fn name(&self) -> &str {
-        self.db.plugin_name()
+        self.db.store_name()
     }
 
     /// Go does not select the cluster name, so its next page token is always the first page again.

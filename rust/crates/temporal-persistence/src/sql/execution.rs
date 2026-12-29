@@ -617,7 +617,7 @@ macro_rules! shard_locked {
 #[async_trait]
 impl ExecutionStore for SqlExecutionStore {
     fn name(&self) -> &str {
-        self.db.plugin_name()
+        self.db.store_name()
     }
 
     async fn create_workflow_execution(

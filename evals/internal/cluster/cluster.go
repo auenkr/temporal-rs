@@ -50,8 +50,10 @@ type Config struct {
 	// Impl maps a service to its implementation.
 	Impl map[string]string
 	// Env is the complete environment of the server processes.
-	Env    []string
-	LogDir string
+	Env []string
+	// ServiceEnv is added to Env for one service.
+	ServiceEnv map[string][]string
+	LogDir     string
 }
 
 // ExitError reports a server process that stopped when it should be running.
@@ -217,6 +219,7 @@ func (c *Cluster) launch(service string) error {
 	if service == "history" && c.DropSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_DROP_SCHEDULER_REPLY=1")
 	}
+	cmd.Env = append(append([]string{}, cmd.Env...), c.cfg.ServiceEnv[service]...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
