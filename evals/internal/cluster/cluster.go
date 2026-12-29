@@ -15,6 +15,7 @@ import (
 
 	"go.temporal.io/server/api/adminservice/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
@@ -152,6 +153,17 @@ func (c *Cluster) launch(service string) error {
 		cmd = exec.Command(binary, "--config-file", config, "--allow-no-auth", "start", "--service", service)
 	}
 	cmd.Env = c.cfg.Env
+	if ContinuousNexusTLS() {
+		if _, err := NexusClientTLS(); err != nil {
+			return err
+		}
+		dir := filepath.Join(os.Getenv("RUNNER_TEMP"), "nexus-history-tls")
+		cmd.Env = append(append([]string{}, cmd.Env...), "TEMPORAL_SERVER_CONFIG_FILE_PATH="+dir+"/continuous.yaml",
+			"TEMPORAL_TLS_FRONTEND_SERVER_NAME=127.0.0.1", "NEXUS_FRONTEND_ROOT="+dir+"/local.pem")
+		if service == "frontend" {
+			cmd.Env = append(cmd.Env, "TEMPORAL_TLS_FRONTEND_CERT="+dir+"/frontend.pem", "TEMPORAL_TLS_FRONTEND_KEY="+dir+"/frontend.key")
+		}
+	}
 	if service == "history" && (os.Getenv("EVALS_SCENARIO") == "nexus_external_tls" || os.Getenv("EVALS_SCENARIO") == "nexus_tls_successor") {
 		dir := os.Getenv("RUNNER_TEMP")
 		db := os.Getenv("DBNAME")
@@ -313,7 +325,15 @@ func probeHealth(ctx context.Context, service string) error {
 }
 
 func withConn(address string, f func(*grpc.ClientConn) error) error {
-	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	var creds credentials.TransportCredentials = insecure.NewCredentials()
+	if address == FrontendAddress && ContinuousNexusTLS() {
+		cfg, err := NexusClientTLS()
+		if err != nil {
+			return err
+		}
+		creds = credentials.NewTLS(cfg)
+	}
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return err
 	}

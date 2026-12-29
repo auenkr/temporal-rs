@@ -90,6 +90,13 @@ func SetupNamespace(ctx context.Context, c *cluster.Cluster, namespace string) (
 
 func setupNamespace(ctx context.Context, c *cluster.Cluster, namespace string, startGoWorker bool) (*Env, error) {
 	options := client.Options{HostPort: cluster.FrontendAddress, Namespace: namespace}
+	if cluster.ContinuousNexusTLS() {
+		cfg, err := cluster.NexusClientTLS()
+		if err != nil {
+			return nil, err
+		}
+		options.ConnectionOptions.TLS = cfg
+	}
 	if os.Getenv("SCHEDULER_LONG_OUTAGE") == "true" {
 		options.ConnectionOptions.DialOptions = []grpc.DialOption{grpc.WithStatsHandler(blockerStats{})}
 	}
