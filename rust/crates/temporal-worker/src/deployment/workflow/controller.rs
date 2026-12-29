@@ -1,0 +1,316 @@
+//! Private controller for the local test-invoke provider. Never installed by server startup.
+use super::*;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use temporal_worker_versioning::WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX;
+
+type Groups = BTreeMap<String, Value>;
+
+fn invalid(message: impl ToString) -> Error {
+    Error::application(message.to_string(), "InvalidArgument", true)
+}
+
+#[derive(Default, serde::Deserialize)]
+struct Update {
+    upsert_scaling_groups: Groups,
+    remove_scaling_groups: Option<Vec<String>>,
+}
+
+fn decode_update(input: Option<&Payloads>) -> Result<Update, value::DecodeError> {
+    value::from_json(value::first(input))
+}
+
+fn local(spec: &Value) -> Result<(), Error> {
+    let provider = &spec["compute"];
+    if provider["provider_type"] != "test-invoke"
+        || !provider["nexus_endpoint"].is_null()
+        || spec["scaling"] != json!({"scaling_algorithm":"no-sync"})
+        || !spec["region_ids"].is_null()
+    {
+        return Err(invalid("only local test-invoke with no-sync is supported"));
+    }
+    Ok(())
+}
+
+fn validate(groups: &Groups) -> Result<(), Error> {
+    if groups.is_empty() {
+        return Err(invalid("expected a scaling group"));
+    }
+    let mut used = BTreeSet::new();
+    for (name, spec) in groups {
+        local(spec)?;
+        let types = spec["task_types"]
+            .as_array()
+            .ok_or_else(|| invalid("missing task types"))?;
+        if name.is_empty() || types.is_empty() {
+            return Err(invalid("expected group name and task types"));
+        }
+        for ty in types {
+            let kind = ty.as_i64().unwrap_or_default();
+            if !matches!(kind, 1 | 2) || !used.insert(kind) {
+                return Err(invalid("unsupported or duplicate task type"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn updated(mut groups: Groups, args: &Update) -> Result<Groups, Error> {
+    for name in args.remove_scaling_groups.iter().flatten() {
+        if args.upsert_scaling_groups.contains_key(name) {
+            return Err(invalid("conflicting scaling group changes"));
+        }
+        groups.remove(name);
+    }
+    for (name, change) in &args.upsert_scaling_groups {
+        let spec = &change["spec"];
+        local(spec)?;
+        let mask = &change["update_mask"];
+        if !groups.contains_key(name)
+            || mask.is_null()
+            || mask.as_array().is_some_and(Vec::is_empty)
+        {
+            groups.entry(name.clone()).or_insert_with(|| spec.clone());
+        } else if mask
+            .as_array()
+            .is_some_and(|paths| paths.len() == 1 && paths[0] == "provider.details")
+        {
+            let current = groups
+                .get_mut(name)
+                .ok_or_else(|| invalid("missing scaling group"))?;
+            current["compute"]["config"] = spec["compute"]["config"].clone();
+        } else {
+            return Err(invalid("unsupported field mask"));
+        }
+    }
+    validate(&groups)?;
+    Ok(groups)
+}
+
+const REGISTER: &str = "InvokeWorkersToRegisterTaskQueues";
+const CHECK: &str = "ValidateSpec";
+const CONTROLLER: &str = "temporal-sys-worker-controller-instance-workflow";
+
+pub fn register_test_controller(
+    registry: &mut Registry,
+    namespace: String,
+    ns_id: String,
+) -> Result<(), String> {
+    if !namespace
+        .strip_prefix("evals-deployment-")
+        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+        || uuid::Uuid::parse_str(&ns_id).is_err()
+    {
+        return Err("expected disposable deployment namespace".into());
+    }
+    for action in [CHECK, REGISTER] {
+        let scope = namespace.clone();
+        registry.activity(action, move |ctx, input| {
+            let allowed = ctx.info.namespace == scope
+                && ctx.info.task_queue == "eval-provision-parent"
+                && ctx.info.workflow_type == CONTROLLER
+                && ctx
+                    .info
+                    .workflow_execution
+                    .workflow_id
+                    .starts_with("temporal-sys-worker-controller-instance:");
+            async move {
+                if !allowed {
+                    return Err(invalid("unexpected validation scope"));
+                }
+                let groups: Groups =
+                    value::from_json(value::first(input.as_ref())).map_err(invalid)?;
+                validate(&groups)?;
+                // Local test-invoke records the requested task types without launching workers.
+                if action == REGISTER {
+                    let assignments: BTreeMap<_, _> = groups
+                        .iter()
+                        .map(|(name, spec)| (name, &spec["task_types"]))
+                        .collect();
+                    return Ok(Some(value::single(value::json(&assignments))));
+                }
+                Ok(None)
+            }
+        });
+    }
+    registry.workflow(CONTROLLER, move |ctx, input| {
+        run_controller(ctx, input, namespace.clone(), ns_id.clone())
+    });
+    Ok(())
+}
+
+#[derive(Default)]
+struct Controller {
+    groups: Groups,
+    validation: Option<Value>,
+}
+
+async fn run_controller(
+    ctx: Context,
+    input: Option<Payloads>,
+    namespace: String,
+    ns_id: String,
+) -> WorkflowResult {
+    let args: Value = value::from_json(value::first(input.as_ref())).map_err(invalid)?;
+    let info = ctx.info();
+    let name = args["deployment_name"]
+        .as_str()
+        .ok_or_else(|| invalid("missing deployment"))?;
+    let build = args["build_id"]
+        .as_str()
+        .ok_or_else(|| invalid("missing build"))?;
+    if info.namespace != namespace
+        || info.task_queue != "eval-provision-parent"
+        || args["namespace_name"] != namespace
+        || args["namespace_id"] != ns_id
+        || !args["state"].is_null()
+        || info.execution.workflow_id
+            != format!("temporal-sys-worker-controller-instance:{name}:{build}")
+    {
+        return Err(invalid("unexpected test controller scope").into());
+    }
+    let version = format!("{WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX}:{name}:{build}");
+    let name = name.to_owned();
+    let build = build.to_owned();
+    let state = Arc::new(Mutex::new(Controller::default()));
+    let query = state.clone();
+    ctx.set_query_handler("describe-wci",move |_| {
+        let current = query.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(value::single(value::json(&json!({"deployment_name":name,"deployment_build_id":build,"spec":{"scaling_group_specs":current.groups},"validation_state":current.validation}))))
+    });
+    let lock = temporal_workflow::Lock::new();
+    ctx.set_update_handler(
+        "update-worker-controller-instance",
+        decode_update,
+        |_| Ok(()),
+        move |ctx, change| {
+            let state = state.clone();
+            let version = version.clone();
+            let lock = lock.clone();
+            async move {
+                lock.lock(&ctx).await?;
+                let result = apply(&ctx, &state, &version, change).await;
+                lock.unlock();
+                result
+            }
+        },
+    )
+    .await;
+    ctx.wait_until(|| false).await?;
+    Ok(None)
+}
+
+async fn apply(
+    ctx: &Context,
+    state: &Mutex<Controller>,
+    version: &str,
+    change: Update,
+) -> Result<Option<Payloads>, Error> {
+    let current = state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .groups
+        .clone();
+    let next = updated(current, &change)?;
+    let response = value::single(value::json(&json!({"spec":{"scaling_group_specs":next}})));
+    {
+        let now = ctx.now();
+        let mut options = creation::activity_options(1);
+        options.start_to_close = temporal_workflow::Duration::from_secs(15);
+        ctx.execute_activity(options, CHECK, [value::json(&next)])
+            .get()
+            .await?;
+        let receipt = ctx
+            .execute_activity(
+                creation::activity_options(1),
+                REGISTER,
+                [value::json(&next)],
+            )
+            .get()
+            .await?;
+        let assigned: Groups = value::from_json(value::first(receipt.as_ref())).map_err(invalid)?;
+        if assigned.len() != next.len()
+            || next
+                .iter()
+                .any(|(k, v)| assigned.get(k) != Some(&v["task_types"]))
+        {
+            return Err(invalid("incomplete test provider registration"));
+        }
+        let status = json!({"last_validation_time":now.to_rfc3339(),"status":"success"});
+        {
+            let mut data = state.lock().unwrap_or_else(PoisonError::into_inner);
+            data.validation = Some(status.clone());
+        }
+        // Initial provisioning precedes the version start. Bootstrap reads the status by query.
+        if let Err(e) = ctx
+            .signal_workflow(
+                version,
+                "",
+                "sync-validation-status",
+                [value::json(&status)],
+            )
+            .get()
+            .await
+        {
+            tracing::debug!(?e, "version unavailable for validation signal");
+        }
+        state.lock().unwrap_or_else(PoisonError::into_inner).groups = next;
+    }
+    Ok(Some(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(kind: i32) -> Value {
+        json!({"task_types":[kind],"compute":{"provider_type":"test-invoke","config":{"data":"AA=="}},"scaling":{"scaling_algorithm":"no-sync"}})
+    }
+
+    #[test]
+    fn patch_preserves_unmasked_fields_and_new_groups_use_full_spec() {
+        let mut spec = group(2);
+        spec["compute"]["config"] = json!({"data":"AQ=="});
+        let mut update = Update {
+            upsert_scaling_groups: [(
+                "primary".into(),
+                json!({"spec":spec,"update_mask":["provider.details"]}),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(updated(Groups::new(), &update).unwrap()["primary"], spec);
+        let groups: Groups = [("primary".into(), group(1))].into();
+        let next = updated(groups.clone(), &update).unwrap();
+        assert_eq!(next["primary"]["task_types"], json!([1]));
+        assert_eq!(
+            next["primary"]["compute"]["config"],
+            spec["compute"]["config"]
+        );
+        update.upsert_scaling_groups.get_mut("primary").unwrap()["update_mask"] =
+            json!(["provider.type"]);
+        assert!(updated(groups, &update).is_err());
+    }
+
+    #[test]
+    fn rejects_external_providers_and_conflicting_assignments() {
+        let mut bad = group(1);
+        bad["compute"]["provider_type"] = json!("subprocess");
+        assert!(local(&bad).is_err());
+        let mut bad = group(1);
+        bad["compute"]["nexus_endpoint"] = json!("external");
+        assert!(local(&bad).is_err());
+        let mut bad = group(1);
+        bad["scaling"]["scaling_algorithm"] = json!("other");
+        assert!(local(&bad).is_err());
+        assert!(validate(&[("a".into(), group(1)), ("b".into(), group(1))].into()).is_err());
+        assert!(
+            register_test_controller(
+                &mut Registry::new(),
+                "temporal-system".into(),
+                uuid::Uuid::nil().to_string()
+            )
+            .is_err()
+        );
+    }
+}
