@@ -19,10 +19,13 @@ def identity(side, pids):
     if set(pids) != {'frontend', 'matching', 'history', 'worker'}:
         raise RuntimeError(pids)
     proof = {'commit': os.environ['GITHUB_SHA'], 'go': pin, 'services': {}}
+    child_pair = os.getenv('CHILD_MATCHING_PAIR') == 'true' and os.getenv('EVALS_SCENARIO') == 'history_peer_sidecars'
     for service, pid in pids.items():
         proc = Path('/proc') / str(pid)
         exe = (proc / 'exe').resolve(strict=True)
         impl = side if service == 'history' else 'go'
+        if child_pair and service == 'matching':
+            impl = os.getenv('MATCHING_IMPL', 'go')
         args = (proc / 'cmdline').read_bytes().split(b'\0')[1:]
         prefix = [b'--config-file', config.encode()] if config else []
         if not exe.samefile(os.environ[impl.upper() + '_SERVER']) or args != prefix + [
@@ -30,16 +33,18 @@ def identity(side, pids):
             raise RuntimeError((service, pid, exe, args))
         proof['services'][service] = dict(pid=pid, executable=str(exe), impl=impl)
     proof['listener'] = listener(pids['history'])
+    if child_pair:
+        proof['matching_listener'] = listener(pids['matching'], 7235)
     return proof
 
 
-def listener(pid):
+def listener(pid, port=7234):
     proc = Path('/proc') / str(pid)
     listeners = []
     for table in ('tcp', 'tcp6'):
         for line in (proc / 'net' / table).read_text().splitlines()[1:]:
             fields = line.split()
-            if fields[3] == '0A' and int(fields[1].split(':')[1], 16) == 7234:
+            if fields[3] == '0A' and int(fields[1].split(':')[1], 16) == port:
                 listeners.append(fields[9])
     links = set()
     for fd in (proc / 'fd').iterdir():
@@ -49,7 +54,7 @@ def listener(pid):
             pass
     if len(listeners) != 1 or f'socket:[{listeners[0]}]' not in links:
         raise RuntimeError(listeners)
-    return dict(address='127.0.0.1:7234', inode=listeners[0])
+    return dict(address=f'127.0.0.1:{port}', inode=listeners[0])
 
 
 def reapply_identity(mode, path, frontend, history, peers):

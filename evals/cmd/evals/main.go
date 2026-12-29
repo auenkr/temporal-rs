@@ -124,7 +124,11 @@ func run(label string, impl map[string]string, logs string, iterations int, isol
 func runScenarios(result *report.Result, impl map[string]string, logs string, iterations int, isolated bool) (err error) {
 	ctx := context.Background()
 	if os.Getenv("HISTORY_TRACE") == "true" {
-		if err := os.Setenv("HISTORY_PEERS", filepath.Join(os.Getenv("RESULTS"), "history-peers", impl["history"])); err != nil {
+		folder := impl["history"]
+		if os.Getenv("CHILD_MATCHING_PAIR") == "true" {
+			folder += "-matching-" + impl["matching"]
+		}
+		if err := os.Setenv("HISTORY_PEERS", filepath.Join(os.Getenv("RESULTS"), "history-peers", folder)); err != nil {
 			return err
 		}
 	}

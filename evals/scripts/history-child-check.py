@@ -14,7 +14,7 @@ def key(row):
     return json.dumps(row, sort_keys=True)
 
 
-def check(folder, side):
+def check(folder, side, matching='go'):
     method = '/temporal.server.api.historyservice.v1.HistoryService/RespondWorkflowTaskCompleted'
     calls = [r for r in read(folder, 'calls.jsonl')
              if r['scenario'] == 'child_workflow' and r['method'] == method]
@@ -28,8 +28,11 @@ def check(folder, side):
         target = json.loads((folder / 'child_workflow' / 'history-baseline' / side / 'target.json').read_text())
         assert target['commit'] == os.environ['GITHUB_SHA']
         assert target['listener']['address'] == '127.0.0.1:7234'
-        for service in ('history', 'frontend', 'matching', 'worker'):
-            assert target['services'][service]['impl'] == (side if service == 'history' else 'go')
+        if '--matching-pair' in sys.argv:
+            assert target['matching_listener']['address'] == '127.0.0.1:7235'
+            assert target['matching_listener']['inode'] != target['listener']['inode']
+        for service, impl in dict(history=side, frontend='go', matching=matching, worker='go').items():
+            assert target['services'][service]['impl'] == impl
         assert len(children) == int(os.environ['ITERATIONS'])
         for child in children:
             assert child['close'] == 3 and child['run'] and child['workflow'].startswith('unpolled-')
@@ -65,9 +68,15 @@ def check(folder, side):
             assert task['workflow'] == child['workflow']
             assert (task['scheduled'], task['started'], task['attempt']) == (2, 3, 1)
             assert (task['call']['code'] == 'OK') == (outcome == 'WorkflowTaskCompleted')
-        print('child identity', side, run, outcome, 'close', child['close'], 'replies', len(replies))
+        print('child identity', side, run, outcome, 'close', child['close'], 'replies', len(replies), 'matching', matching)
 
 
 if __name__ == '__main__':
-    for owner in ('go', 'rust'):
-        check(Path(sys.argv[1]) / 'history-peers' / owner, owner)
+    root = Path(sys.argv[1]) / 'history-peers'
+    if '--matching-pair' in sys.argv:
+        assert '--before-pickup' in sys.argv
+        for owner, matching in [('go', 'go'), ('go', 'rust'), ('rust', 'rust')]:
+            check(root / f'{owner}-matching-{matching}', owner, matching)
+    else:
+        for owner in ('go', 'rust'):
+            check(root / owner, owner)
