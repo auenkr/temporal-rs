@@ -1,7 +1,5 @@
 name: Scoped restore heartbeat recovery
 on:
-  push:
-    branches: [wip/dec30-restore-transport]
   workflow_dispatch:
     inputs:
       path:
@@ -37,7 +35,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ inputs.path || 'transport' }}
+      RESTORE_CASE: ${{ inputs.path || 'compete' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -149,7 +147,7 @@ jobs:
             export DYNAMIC_CONFIG=config/global-restore.yaml
             root="$RESULTS"
             failed=0
-            for side in rust; do
+            for side in go rust; do
               export RESTORE_PATH="$side" RESULTS="$root/$side"
               mkdir "$RESULTS"
               for cluster in active standby; do
