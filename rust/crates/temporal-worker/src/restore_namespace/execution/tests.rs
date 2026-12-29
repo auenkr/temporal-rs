@@ -34,7 +34,7 @@ impl Lookup for Fixture {
             return Err(ServiceError::unavailable("registry"));
         }
         let mut clusters = vec!["standby".to_owned(), "active".to_owned()];
-        if self.mode == "removed" && trace.reads >= 3 {
+        if matches!(self.mode, "removed" | "dial-removed") && trace.reads >= 3 {
             clusters.remove(0);
         }
         let detail = NamespaceDetail {
@@ -44,7 +44,12 @@ impl Lookup for Fixture {
                 ..Default::default()
             }),
             replication_config: Some(NamespaceReplicationConfig {
-                active_cluster_name: "active".into(),
+                active_cluster_name: if self.mode == "switch-active" && trace.reads >= 2 {
+                    "standby"
+                } else {
+                    "active"
+                }
+                .into(),
                 clusters,
                 ..Default::default()
             }),
@@ -90,7 +95,7 @@ impl AdminService for Admin {
                 Err(Status::unavailable("down"))
             }
             ("retry-both", _)
-            | ("retry", "active")
+            | ("retry" | "switch-active", "active")
             | ("removed" | "retry-after-skip", "standby")
                 if first =>
             {
@@ -119,6 +124,9 @@ async fn refresh_trace() {
         "removed",
         "namespace",
         "cancel",
+        "dial-retry",
+        "dial-removed",
+        "switch-active",
         "backoff",
     ] {
         let f = Arc::new(Fixture {
@@ -131,7 +139,18 @@ async fn refresh_trace() {
         let worker = ExecutionRefresher {
             metrics: capture.handler(),
             registry: f.clone(),
-            admin: Arc::new(move |target| Ok(Arc::new(Admin(client.clone(), target.into())))),
+            admin: Arc::new(move |target| {
+                if mode.starts_with("dial-") {
+                    let mut trace = client.trace.lock().unwrap();
+                    let call = format!("dial-{target}");
+                    let down = target == "standby" && !trace.calls.contains(&call);
+                    trace.calls.push(call);
+                    if down {
+                        return Err(ServiceError::unavailable("no connection"));
+                    }
+                }
+                Ok(Arc::new(Admin(client.clone(), target.into())))
+            }),
             limiter: Arc::new(SimpleRateLimiter::new(1000.0, 100)),
         };
         let job = Job {
@@ -176,6 +195,13 @@ async fn refresh_trace() {
     assert!(out.contains("gone 3 active,standby false false"));
     assert!(out.contains("both 3 active,standby true false"));
     assert!(out.contains("removed 3 active,standby false false"));
+    assert!(
+        out.contains(
+            "dial-retry 4 dial-active,active,dial-standby,dial-standby,standby false false"
+        )
+    );
+    assert!(out.contains("dial-removed 3 dial-active,active,dial-standby false false"));
+    assert!(out.contains("switch-active 4 active,standby,active false false"));
     if let Ok(dir) = std::env::var("RESTORE_RESULTS") {
         std::fs::write(
             std::path::Path::new(&dir).join("rust-counters.txt"),
