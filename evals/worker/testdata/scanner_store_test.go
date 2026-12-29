@@ -123,8 +123,10 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	transient := os.Getenv("SCANNER_TRANSIENT") == "1"
 	endpoint := "127.0.0.1:7234"
 	if transient {
-		if !crash || plugin != "postgres12" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_PORT") != "5432" {
-			t.Fatal("transient scanner requires disposable PostgreSQL crash fixture")
+		postgres := plugin == "postgres12" && address == "127.0.0.1:5432"
+		mysql := plugin == "mysql8" && address == "127.0.0.1:33306"
+		if !crash || (!postgres && !mysql) || os.Getenv("GITHUB_ACTIONS") != "true" {
+			t.Fatal("transient scanner requires disposable SQL crash fixture")
 		}
 		endpoint = "127.0.0.1:17234"
 	}
@@ -347,9 +349,13 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		}
 		durable := func(identity string) {
 			var raw []byte
-			must(primary.QueryRowContext(ctx, `SELECT data FROM activity_info_maps
-				WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2 AND run_id=uuid_send($3::text::uuid)`,
-				nsid, run.GetID(), run.GetRunID()).Scan(&raw))
+			query := `SELECT data FROM activity_info_maps
+				WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2 AND run_id=uuid_send($3::text::uuid)`
+			if plugin == "mysql8" {
+				query = `SELECT data FROM activity_info_maps
+					WHERE namespace_id=UUID_TO_BIN(?) AND workflow_id=? AND run_id=UUID_TO_BIN(?)`
+			}
+			must(primary.QueryRowContext(ctx, query, nsid, run.GetID(), run.GetRunID()).Scan(&raw))
 			var info pb.ActivityInfo
 			must(proto.Unmarshal(raw, &info))
 			if info.Attempt != 1 || info.StartedIdentity != identity || info.LastHeartbeatUpdateTime == nil || len(info.LastHeartbeatDetails.GetPayloads()) != 1 {
