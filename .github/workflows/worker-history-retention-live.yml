@@ -2,6 +2,10 @@ name: History retention against disposable Admin
 on:
   workflow_dispatch:
     inputs:
+      cron:
+        description: Use two cron successors on the injected server after an empty initial scan
+        type: boolean
+        default: false
       server:
         description: Run the injected Worker server with two independent persisted namespaces
         type: boolean
@@ -51,9 +55,10 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RETENTION_HISTORY: ${{ inputs.history }}
       RETENTION_FRONTEND: ${{ inputs.frontend }}
-      RETENTION_SERVER: ${{ inputs.server && '1' || '0' }}
-      RETENTION_POLLER: ${{ (inputs.poller || inputs.persisted || inputs.server) && '1' || '0' }}
-      RETENTION_PERSISTED: ${{ (inputs.persisted || inputs.server) && '1' || '0' }}
+      RETENTION_CRON: ${{ inputs.cron && '1' || '0' }}
+      RETENTION_SERVER: ${{ (inputs.server || inputs.cron) && '1' || '0' }}
+      RETENTION_POLLER: ${{ (inputs.poller || inputs.persisted || inputs.server || inputs.cron) && '1' || '0' }}
+      RETENTION_PERSISTED: ${{ (inputs.persisted || inputs.server || inputs.cron) && '1' || '0' }}
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scanner.yaml
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -118,12 +123,17 @@ jobs:
           go test -mod=mod -overlay="$RUNNER_TEMP/overlay.json" -count=1 -timeout=5m -v -run '^TestHistoryRetentionLive$' ./cmd/evals | tee "$RUNNER_TEMP/live.log"
           grep -F -- '--- PASS: TestHistoryRetentionLive' "$RUNNER_TEMP/live.log"
           if [[ "$RETENTION_SERVER" == 1 ]]; then
-            test "$(grep -c 'verified scoped pass=' "$RUNNER_TEMP/live.log")" = 2
+            passes=2
+            if [[ "$RETENTION_CRON" == 1 ]]; then
+              passes=3
+              test "$(grep -c 'scheduled retention pass=' "$RUNNER_TEMP/live.log")" = 3
+            fi
+            test "$(grep -c 'verified scoped pass=' "$RUNNER_TEMP/live.log")" = "$passes"
             test "$(grep -c 'verified persisted seed namespace=' "$RUNNER_TEMP/live.log")" = 2
-            test "$(grep -c 'outside inventory=1/1' "$RUNNER_TEMP/live.log")" = 2
+            test "$(grep -c 'outside inventory=1/1' "$RUNNER_TEMP/live.log")" = "$passes"
             test "$(grep -c 'verified injected Worker shutdown' "$RUNNER_TEMP/live.log")" = 1
-            test "$(grep -c "history $RETENTION_HISTORY pid=" "$RUNNER_TEMP/live.log")" = 3
-            test "$(grep -c "frontend $RETENTION_FRONTEND pid=" "$RUNNER_TEMP/live.log")" = 3
+            test "$(grep -c "history $RETENTION_HISTORY pid=" "$RUNNER_TEMP/live.log")" = "$((passes+1))"
+            test "$(grep -c "frontend $RETENTION_FRONTEND pid=" "$RUNNER_TEMP/live.log")" = "$((passes+1))"
           elif [[ "$RETENTION_POLLER" == 1 ]]; then
             test "$(grep -c 'verified scoped pass=' "$RUNNER_TEMP/live.log")" = 3
             if [[ "$RETENTION_PERSISTED" == 1 ]]; then

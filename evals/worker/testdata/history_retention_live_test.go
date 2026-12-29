@@ -111,6 +111,10 @@ func TestHistoryRetentionLive(t *testing.T) {
 	defer conn.Close()
 	h := historyservice.NewHistoryServiceClient(conn)
 	server := os.Getenv("RETENTION_SERVER") == "1"
+	scheduled := os.Getenv("RETENTION_CRON") == "1"
+	if scheduled && !server {
+		t.Fatal("cron requires the injected server")
+	}
 	ids := map[string]string{}
 	after := func(e *common.WorkflowExecution) (*historyservice.DescribeMutableStateResponse, error) {
 		return h.DescribeMutableState(ctx, &historyservice.DescribeMutableStateRequest{NamespaceId: ids[e.RunId], Execution: e, ArchetypeId: chasm.WorkflowArchetypeID})
@@ -266,6 +270,10 @@ func TestHistoryRetentionLive(t *testing.T) {
 			branches["young"] = target
 			wantSkips = 1
 		}
+		// Keep the inventory invisible until the first cron run has closed.
+		seed, err := inventory.BeginTx(ctx, nil)
+		must(err)
+		defer seed.Rollback()
 		for label, e := range branches {
 			id := ids[e.RunId]
 			age := 72 * time.Hour
@@ -281,9 +289,9 @@ func TestHistoryRetentionLive(t *testing.T) {
 				Info:       id + ":" + e.WorkflowId + ":" + e.RunId,
 			})
 			must(err)
-			_, err = inventory.ExecContext(ctx, "INSERT INTO history_tree (shard_id,tree_id,branch_id,data,data_encoding) VALUES ($1,$2,$3,$4,'Proto3')", shard, tree[:], branch[:], data)
+			_, err = seed.ExecContext(ctx, "INSERT INTO history_tree (shard_id,tree_id,branch_id,data,data_encoding) VALUES ($1,$2,$3,$4,'Proto3')", shard, tree[:], branch[:], data)
 			must(err)
-			_, err = inventory.ExecContext(ctx, "INSERT INTO history_node (shard_id,tree_id,branch_id,node_id,txn_id,data,data_encoding) VALUES ($1,$2,$3,1,-1,$4,'Proto3')", shard, tree[:], branch[:], []byte{1})
+			_, err = seed.ExecContext(ctx, "INSERT INTO history_node (shard_id,tree_id,branch_id,node_id,txn_id,data,data_encoding) VALUES ($1,$2,$3,1,-1,$4,'Proto3')", shard, tree[:], branch[:], []byte{1})
 			must(err)
 		}
 		var cmd *exec.Cmd
@@ -315,9 +323,14 @@ func TestHistoryRetentionLive(t *testing.T) {
 			return cmd
 		}
 		first, wantErrors := 1, 0
-		if server {
+		if server && !scheduled {
 			first, wantErrors = 2, 1
 		}
+		if !scheduled {
+			must(seed.Commit())
+		}
+		const schedule = "@every 15s"
+		var chain, original, previous, next, stock string
 		for pass := first; pass <= 3; pass++ {
 			if !server || pass == first {
 				cmd = launch(pass)
@@ -327,18 +340,58 @@ func TestHistoryRetentionLive(t *testing.T) {
 				owner = "temporal-system@127.0.0.1:7249"
 			}
 			queue := "temporal-sys-history-scanner-taskqueue-0"
-			scan, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, "temporal-sys-history-scanner-workflow")
-			must(err)
+			var scan client.WorkflowRun
+			if scheduled && pass > 1 {
+				scan = env.Client.GetWorkflow(ctx, chain, next)
+			} else {
+				opts := client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}
+				if scheduled {
+					opts.CronSchedule = schedule
+					chain = opts.ID
+				}
+				scan, err = env.Client.ExecuteWorkflow(ctx, opts, "temporal-sys-history-scanner-workflow")
+				must(err)
+				original = scan.GetRunID()
+			}
 			wait, stop := context.WithTimeout(ctx, 40*time.Second)
-			err = scan.Get(wait, nil)
+			if scheduled {
+				// Get follows the chain. Wait for this run only, then inspect its full history.
+				_, err = env.Client.GetWorkflowHistory(wait, chain, scan.GetRunID(), true, enums.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT).Next()
+			} else {
+				err = scan.Get(wait, nil)
+			}
 			stop()
 			must(err)
 			it := env.Client.GetWorkflowHistory(ctx, scan.GetID(), scan.GetRunID(), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 			var started, completed, workflows int
+			var due time.Time
+			var successor string
+			var dispatched bool
 			var progress scannerhistory.ScavengerHeartbeatDetails
 			for it.HasNext() {
 				event, err := it.Next()
 				must(err)
+				if scheduled {
+					if a := event.GetWorkflowExecutionStartedEventAttributes(); a != nil {
+						delay := a.GetFirstWorkflowTaskBackoff().AsDuration()
+						if a.GetCronSchedule() != schedule || delay <= 0 || delay > 15*time.Second || a.GetTaskQueue().GetName() != queue || a.GetWorkflowType().GetName() != "temporal-sys-history-scanner-workflow" {
+							t.Fatalf("unexpected scheduled start %v", a)
+						}
+						if pass > 1 && (a.GetInitiator() != enums.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || a.GetContinuedExecutionRunId() != previous || a.GetFirstExecutionRunId() != original) {
+							t.Fatalf("broken retention cron chain %v", a)
+						}
+						due = event.EventTime.AsTime().Add(delay)
+					}
+					if event.GetWorkflowTaskStartedEventAttributes() != nil && !dispatched {
+						if due.IsZero() || event.EventTime.AsTime().Before(due) {
+							t.Fatalf("early cron task %v due %v", event.EventTime, due)
+						}
+						dispatched = true
+					}
+					if a := event.GetWorkflowExecutionCompletedEventAttributes(); a != nil {
+						successor = a.GetNewExecutionRunId()
+					}
+				}
 				if a := event.GetWorkflowTaskCompletedEventAttributes(); a != nil {
 					if a.Identity != owner {
 						t.Fatalf("unexpected workflow owner %s", a.Identity)
@@ -356,7 +409,20 @@ func TestHistoryRetentionLive(t *testing.T) {
 					completed++
 				}
 			}
-			if workflows == 0 || started != 1 || completed != 1 || progress.SuccessCount != 3 || int(progress.ErrorCount) != wantErrors || int(progress.SkipCount) != wantSkips || progress.CurrentPage != 1 {
+			successes, skips := 3, wantSkips
+			if scheduled {
+				if !dispatched || successor == "" || successor == scan.GetRunID() || successor == original || successor == previous {
+					t.Fatalf("invalid cron successor %q for %s", successor, scan.GetRunID())
+				}
+				previous, next = scan.GetRunID(), successor
+				t.Logf("scheduled retention pass=%d run=%s due=%s next=%s", pass, previous, due, next)
+				if pass == 1 {
+					successes, skips = 0, 0
+				} else {
+					wantErrors = 1
+				}
+			}
+			if workflows == 0 || started != 1 || completed != 1 || int(progress.SuccessCount) != successes || int(progress.ErrorCount) != wantErrors || int(progress.SkipCount) != skips || progress.CurrentPage != 1 {
 				t.Fatalf("pass %d workflow=%d activity=%d/%d progress=%+v", pass, workflows, started, completed, progress)
 			}
 			marker := "verified retention poller"
@@ -369,6 +435,25 @@ func TestHistoryRetentionLive(t *testing.T) {
 				}
 				cron, err := env.Client.DescribeWorkflowExecution(ctx, "temporal-sys-history-scanner", "")
 				must(err)
+				if scheduled {
+					run := cron.WorkflowExecutionInfo.Execution.RunId
+					if pass == 1 {
+						stock = run
+					}
+					events := env.Client.GetWorkflowHistory(ctx, "temporal-sys-history-scanner", run, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+					event, err := events.Next()
+					must(err)
+					if run != stock || event.GetWorkflowExecutionStartedEventAttributes().GetCronSchedule() != "0 */12 * * *" || events.HasNext() {
+						t.Fatal("stock schedule changed or dispatched during the probe")
+					}
+					if pass == 1 {
+						check(0)
+						must(seed.Commit())
+					}
+					if pass == 3 {
+						must(env.Client.TerminateWorkflow(ctx, chain, next, "retention cron verified"))
+					}
+				}
 				t.Logf("injected pid=%d cron=%s progress=%+v", cmd.Process.Pid, cron.WorkflowExecutionInfo.Execution.RunId, progress)
 			}
 			if !server || pass == 3 {
