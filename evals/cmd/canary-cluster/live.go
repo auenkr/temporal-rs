@@ -21,7 +21,14 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	if os.Getenv("CANARY_REVERSE_APPEND") == "true" {
 		targets = []string{cluster.Go, cluster.Rust}
 	}
-	if os.Getenv("CANARY_CURSOR") == "true" {
+	swapSearch := os.Getenv("CANARY_SEARCH_SWAP") == "true"
+	if swapSearch {
+		targets = []string{cluster.Rust}
+		if impl[role] == cluster.Rust {
+			targets[0] = cluster.Go
+		}
+		cmd.Env = append(cmd.Env, "CANARY_SEARCH_SWAP=true")
+	} else if os.Getenv("CANARY_CURSOR") == "true" {
 		targets = append(targets, cluster.Rust, cluster.Go)
 	} else if os.Getenv("CANARY_OPEN_CURSOR") != "true" {
 		cmd.Env = append(cmd.Env, "CANARY_HANDOFF=true")
@@ -141,7 +148,7 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 			if err := c.RecoverHistory(ctx, next); err != nil {
 				return err
 			}
-		} else if role == "history" && os.Getenv("CANARY_SWAP_HISTORY") == "true" {
+		} else if role == "history" && (swapSearch || os.Getenv("CANARY_SWAP_HISTORY") == "true") {
 			// Wait for the old History host to leave the ring before reusing its address.
 			if err := c.StartStoppedHistory(ctx, next); err != nil {
 				return err

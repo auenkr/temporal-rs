@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	enum "go.temporal.io/api/enums/v1"
@@ -112,6 +114,46 @@ func searchCanary(ctx context.Context, c client.Client, ns, dir string) error {
 		return write(dir, phase+".json", evidence)
 	}
 	openErr := check("open", "", 0, enum.WORKFLOW_EXECUTION_STATUS_RUNNING)
+	if os.Getenv("CANARY_SEARCH_SWAP") == "true" {
+		if openErr != nil {
+			return openErr
+		}
+		live := filepath.Join(dir, "live")
+		for _, stage := range []string{"before", "after"} {
+			if stage == "after" {
+				if err := poll(ctx, func() error {
+					_, err := os.Stat(filepath.Join(live, "canary-01.resume"))
+					return err
+				}); err != nil {
+					return err
+				}
+				if err := check("resumed", "", 0, enum.WORKFLOW_EXECUTION_STATUS_RUNNING); err != nil {
+					return err
+				}
+			}
+			desc, err := c.WorkflowService().DescribeNamespace(ctx, &api.DescribeNamespaceRequest{Namespace: ns})
+			if err != nil {
+				return err
+			}
+			if err := write(dir, stage+"-aliases.json", desc.GetConfig().GetCustomSearchAttributeAliases()); err != nil {
+				return err
+			}
+			path := filepath.Join(live, stage)
+			if err := os.Mkdir(path, 0700); err != nil {
+				return err
+			}
+			for _, id := range labels {
+				if _, err := collect(ctx, c, path, id, runs[id]); err != nil {
+					return err
+				}
+			}
+			if stage == "before" {
+				if err := write(live, "canary-01.ready", runs); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	for _, id := range labels {
 		if err := c.SignalWorkflow(ctx, id, runs[id], "advance", "done-"+id); err != nil {
 			return fmt.Errorf("open=%v signal=%w", openErr, err)

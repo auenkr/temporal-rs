@@ -40,12 +40,16 @@ func run() error {
 	live := os.Getenv("CANARY_LIVE_ROLE")
 	cold := os.Getenv("CANARY_COLD_READ") == "true"
 	search := os.Getenv("CANARY_SEARCH_ATTRIBUTES") == "true"
+	swapSearch := os.Getenv("CANARY_SEARCH_SWAP") == "true"
+	if swapSearch && !search {
+		return fmt.Errorf("search swap requires search attributes")
+	}
 	if search {
-		if live != "" || (arm != "gggg" && arm != "rrrr") {
-			return fmt.Errorf("search requires static arms")
+		if live != "" || (!swapSearch && arm != "gggg" && arm != "rrrr") {
+			return fmt.Errorf("invalid search configuration")
 		}
 		for _, setting := range os.Environ() {
-			if strings.HasPrefix(setting, "CANARY_") && setting != "CANARY_SEARCH_ATTRIBUTES=true" {
+			if strings.HasPrefix(setting, "CANARY_") && setting != "CANARY_SEARCH_ATTRIBUTES=true" && setting != "CANARY_SEARCH_SWAP=true" {
 				return fmt.Errorf("search requires isolated flags")
 			}
 		}
@@ -135,6 +139,16 @@ func run() error {
 		arm = live
 	}
 	dir := filepath.Join(os.Getenv("RESULTS"), arm)
+	if swapSearch {
+		switch arm {
+		case "gggg", "rrgg":
+			live = "frontend"
+		case "grgg", "rggg":
+			live = "history"
+		default:
+			return fmt.Errorf("invalid search swap arm %s", arm)
+		}
+	}
 	ns := "evals-canary-" + uuid.NewString()
 	if cold {
 		parent := filepath.Join(os.Getenv("RESULTS"), "history")

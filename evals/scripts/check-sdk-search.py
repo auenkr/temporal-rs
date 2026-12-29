@@ -15,9 +15,10 @@ def decode(payload):
     return json.loads(base64.b64decode(payload["data"], validate=True))
 
 
-def check(d, arm):
+def check(d, arm, directory):
     before = d["before.json"]
-    require(before == d["after.json"] and set(before) == set(sdk["ROLES"]) and
+    after = d["after.json"]
+    require(set(before) == set(after) == set(sdk["ROLES"]) and
             len({row["pid"] for row in before.values()}) == 4, "processes")
     req = d["search.json"]
     ns = req["namespace"]
@@ -27,6 +28,27 @@ def check(d, arm):
         require(row["namespace"] == ns and row["impl"] == impl and row["pid"] > 0
                 and row["path"] == os.environ[impl.upper() + "_SERVER"], "fallback")
     runs = req["runs"]
+    if swap:
+        live = directory / "live"
+        target = "frontend" if arm in ("gggg", "rrgg") else "history"
+        require(sdk["load"](live / "canary-01-before.json") == before and
+                sdk["load"](live / "canary-01-after.json") == after and
+                sdk["load"](live / "canary-01.resume") == runs, "barrier")
+        require(all(before[r] == after[r] for r in before if r != target), "other peers")
+        new = "go" if before[target]["impl"] == "rust" else "rust"
+        pid = after[target]["pid"]
+        require(pid > 0 and pid not in {r["pid"] for r in before.values()} and
+                after[target] == dict(impl=new, namespace=ns, pid=pid,
+                                      path=os.environ[new.upper() + "_SERVER"]), "replacement")
+        require(d["open.json"] == d["resumed.json"], "open visibility changed")
+        require(d["before-aliases.json"] == d["after-aliases.json"] and
+                set(d["before-aliases.json"].values()) == set(req["fields"]), "namespace aliases")
+        for rid in runs.values():
+            for stage in ("before", "after"):
+                prefix = sdk["load"](live / stage / (rid + ".json"))["events"]
+                require(prefix == d[rid + ".json"]["events"][:5], "open history changed")
+    else:
+        require(before == after, "static processes")
     require(req["fields"] == {"ProbeLabel": 2, "ProbeScore": 3}, "types")
     require(set(runs) == {"red", "blue"} and len(set(runs.values())) == 2, "runs")
     task = ["WORKFLOW_TASK_SCHEDULED", "WORKFLOW_TASK_STARTED", "WORKFLOW_TASK_COMPLETED",
@@ -60,12 +82,14 @@ def check(d, arm):
 
 seen = set()
 failures = []
-for arm in ("gggg", "rrrr"):
+swap = os.environ.get("CANARY_SEARCH_SWAP") == "true"
+for arm in (("gggg", "rrgg", "grgg", "rggg") if swap else ("gggg", "rrrr")):
     try:
-        ids = check(sdk["read"](Path(sys.argv[1]) / arm), arm)
+        directory = Path(sys.argv[1]) / arm
+        ids = check(sdk["read"](directory), arm, directory)
         require(seen.isdisjoint(ids), "shared evidence")
         seen.update(ids)
-        print(arm, *ids, "upserts=4 events=22 queries=6")
+        print(arm, *ids, "upserts=4 events=22", "queries=9" if swap else "queries=6")
     except (ValueError, KeyError, OSError) as error:
         failures.append(arm)
         print(arm, "failed", error)

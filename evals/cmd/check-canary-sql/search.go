@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"time"
 
@@ -48,6 +49,17 @@ func checkSearch(dir string) error {
 		}
 		for key, alias := range ns.GetConfig().GetCustomSearchAttributeAliases() {
 			keys[alias] = key
+		}
+		if os.Getenv("CANARY_SEARCH_SWAP") == "true" {
+			for _, stage := range []string{"before", "after"} {
+				var aliases map[string]string
+				if err := read(dir, stage+"-aliases.json", &aliases); err != nil {
+					return err
+				}
+				if len(aliases) != 2 || !maps.Equal(aliases, ns.GetConfig().GetCustomSearchAttributeAliases()) {
+					return fmt.Errorf("%s aliases %v differ from persisted %v", stage, aliases, keys)
+				}
+			}
 		}
 		return nil
 	}); err != nil {
