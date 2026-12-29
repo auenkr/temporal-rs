@@ -1,0 +1,135 @@
+"""Reconcile public SDK outcomes, raw histories, visibility and process identities."""
+import copy
+import json
+import os
+import sys
+import uuid
+from pathlib import Path
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def unique(pairs):
+    row = {}
+    for key, value in pairs:
+        require(key not in row, f"duplicate JSON field {key}")
+        row[key] = value
+    return row
+
+
+def load(path):
+    return json.loads(path.read_text(), object_pairs_hook=unique)
+
+
+def read(directory):
+    return {p.name: load(p) for p in directory.iterdir() if p.suffix in (".result", ".json")}
+
+
+def validate(data, arm):
+    plan = [f"canary-{n:02}" for n in range(1, 4)]
+    require(data["plan.json"] == plan, "unexpected plan")
+    services = data["before.json"]
+    require(services == data["after.json"], "service replacement")
+    require(set(services) == {"frontend", "history", "matching", "worker"}, "service set")
+    require(len({p["pid"] for p in services.values()}) == 4, "shared process")
+    require(len({p["namespace"] for p in services.values()}) == 1, "namespace mismatch")
+    for proc in services.values():
+        require(proc["impl"] == arm and proc["path"] == os.environ[arm.upper() + "_SERVER"]
+                and type(proc["pid"]) is int and proc["pid"] > 0, "fallback")
+    expected = {}
+    for root in plan:
+        name, first, child, last, query, result = data[root + ".result"]
+        require(name == root and query == "waiting/" + root, "signal/query")
+        require(result == root + "/attempt-2/child/continued", "result")
+        for run, wid, kind, status in [(first, root, "Root", "CONTINUED_AS_NEW"),
+                                       (child, root + "-child", "Child", "COMPLETED"),
+                                       (last, root, "Root", "COMPLETED")]:
+            require(str(uuid.UUID(run)) == run and run not in expected, "duplicate run")
+            expected[run] = (wid, kind, "WORKFLOW_EXECUTION_STATUS_" + status)
+            events = data[run + ".json"]["events"]
+            require([e["eventId"] for e in events] == [str(n + 1) for n in range(len(events))],
+                    "history gap")
+            types = [e["eventType"] for e in events]
+
+            def one(event):
+                code = "EVENT_TYPE_" + event
+                require(types.count(code) == 1, f"{run} expected one {code}")
+                return events[types.index(code)]
+
+            require(types[-1] == "EVENT_TYPE_WORKFLOW_EXECUTION_" + status, "terminal event")
+            require(not any(t.endswith(("_FAILED", "_TIMED_OUT", "_CANCELED", "_TERMINATED"))
+                            for t in types), "unexpected failure")
+            start = one("WORKFLOW_EXECUTION_STARTED")["workflowExecutionStartedEventAttributes"]
+            require(start["workflowType"]["name"] == kind and start["taskQueue"]["name"] == "sdk-canary",
+                    "workflow identity")
+            if run == first:
+                signal = one("WORKFLOW_EXECUTION_SIGNALED")["workflowExecutionSignaledEventAttributes"]
+                require(signal["signalName"] == "release", "signal name")
+                one("TIMER_STARTED")
+                one("TIMER_FIRED")
+                one("ACTIVITY_TASK_SCHEDULED")
+                activity = one("ACTIVITY_TASK_STARTED")["activityTaskStartedEventAttributes"]
+                require(activity["attempt"] == 2, "retry attempt")
+                one("ACTIVITY_TASK_COMPLETED")
+                for step in ("Started", "Completed"):
+                    event = one("CHILD_WORKFLOW_EXECUTION_" + step.upper())
+                    link = event["childWorkflowExecution" + step + "EventAttributes"]["workflowExecution"]
+                    require(link == {"workflowId": root + "-child", "runId": child}, "child link")
+                attrs = events[-1]["workflowExecutionContinuedAsNewEventAttributes"]
+                require(attrs["newExecutionRunId"] == last, "continuation link")
+            elif run == child:
+                require(start["parentWorkflowExecution"]["runId"] == first, "parent link")
+            else:
+                require(start["continuedExecutionRunId"] == first, "previous run")
+    files = {"before.json", "after.json", "plan.json", "visibility.json"}
+    files.update(root + ".result" for root in plan)
+    files.update(run + ".json" for run in expected)
+    require(set(data) == files, "unexpected or missing evidence")
+    page = data["visibility.json"]
+    require(not page.get("nextPageToken"), "incomplete visibility")
+    seen = set()
+    for row in page["executions"]:
+        run = row["execution"]["runId"]
+        require(run in expected and run not in seen, "duplicate or unknown visibility")
+        require(row.get("closeTime") and row["taskQueue"] == "sdk-canary", "open or wrong queue")
+        require((row["execution"]["workflowId"], row["type"]["name"], row["status"]) == expected[run],
+                "wrong visibility type or status")
+        seen.add(run)
+    require(seen == set(expected), "missing visibility")
+    return expected
+
+
+def controls(data, arm):
+    first = data["canary-01.result"][1]
+    for label, mutate in {
+        "empty": lambda d: d["plan.json"].clear(),
+        "missing": lambda d: d["visibility.json"]["executions"].pop(),
+        "duplicate": lambda d: d["visibility.json"]["executions"].append(d["visibility.json"]["executions"][0]),
+        "open": lambda d: d["visibility.json"]["executions"][0].pop("closeTime"),
+        "failed": lambda d: d["visibility.json"]["executions"][0].update(status="WORKFLOW_EXECUTION_STATUS_FAILED"),
+        "malformed": lambda d: d["canary-01.result"].pop(),
+        "extra": lambda d: d.update({"extra.result": []}),
+        "reused": lambda d: d["canary-02.result"].__setitem__(1, first),
+        "history": lambda d: d[first + ".json"]["events"].pop(),
+        "fallback": lambda d: [d[k]["history"].update(path="/wrong") for k in ("before.json", "after.json")],
+    }.items():
+        bad = copy.deepcopy(data)
+        mutate(bad)
+        try:
+            validate(bad, arm)
+        except (ValueError, KeyError):
+            continue
+        raise ValueError(f"accepted {label} evidence")
+
+
+if __name__ == "__main__":
+    for side in ("go", "rust"):
+        evidence = read(Path(sys.argv[1]) / side)
+        runs = validate(evidence, side)
+        controls(evidence, side)
+        print(f"{side}: 3 rounds, {len(runs)} closed runs, 10 negative controls passed")
+        for rid, values in runs.items():
+            print(side, rid, *values)

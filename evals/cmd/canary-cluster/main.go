@@ -1,0 +1,94 @@
+// canary-cluster owns process startup only. The SDK executable has no harness imports.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
+)
+
+func run() error {
+	if len(os.Args) != 2 || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
+		return fmt.Errorf("requires disposable Actions PostgreSQL")
+	}
+	arm := os.Args[1]
+	if arm != cluster.Go && arm != cluster.Rust {
+		return fmt.Errorf("unknown arm %q", arm)
+	}
+	dir := filepath.Join(os.Getenv("RESULTS"), arm)
+	ns := "evals-canary-" + uuid.NewString()
+	config, err := filepath.Abs("config/dynamicconfig.yaml")
+	if err != nil {
+		return err
+	}
+	env := []string{
+		"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"),
+		"DB=postgres12", "POSTGRES_SEEDS=127.0.0.1", "DB_PORT=5432",
+		"POSTGRES_USER=temporal", "POSTGRES_PWD=temporal",
+		"DBNAME=canary_" + arm, "VISIBILITY_DBNAME=canary_visibility_" + arm,
+		"NUM_HISTORY_SHARDS=4", "BIND_ON_IP=127.0.0.1", "TEMPORAL_BROADCAST_ADDRESS=127.0.0.1",
+		"DYNAMIC_CONFIG_FILE_PATH=" + config, "LOG_LEVEL=info",
+	}
+	if arm == cluster.Rust {
+		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+ns)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
+	defer cancel()
+	binary := os.Getenv(strings.ToUpper(arm) + "_SERVER")
+	impl := map[string]string{"frontend": arm, "history": arm, "matching": arm, "worker": arm}
+	c, err := cluster.Start(ctx, cluster.Config{
+		Impl: impl, Binaries: map[string]string{arm: binary}, Env: env, LogDir: dir,
+	})
+	if err != nil {
+		return err
+	}
+	defer c.Kill()
+	pids := c.PIDs()
+	check := func(stage string) error {
+		rows := map[string]any{}
+		for role := range impl {
+			pid := pids[role]
+			base := fmt.Sprintf("/proc/%d", pid)
+			path, err := os.Readlink(base + "/exe")
+			if err != nil || path != binary {
+				return fmt.Errorf("%s PID %d executable %q, want %q: %v", role, pid, path, binary, err)
+			}
+			cmd, err := os.ReadFile(base + "/cmdline")
+			if err != nil || string(cmd) != binary+"\x00--allow-no-auth\x00start\x00--service\x00"+role+"\x00" {
+				return fmt.Errorf("wrong %s command %q: %v", role, cmd, err)
+			}
+			rows[role] = map[string]any{"impl": arm, "pid": pid, "path": path, "namespace": ns}
+		}
+		data, err := json.Marshal(rows)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s %s %s\n", arm, stage, data)
+		return os.WriteFile(filepath.Join(dir, stage+".json"), data, 0600)
+	}
+	if err := check("before"); err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "../bin/sdk-canary", ns, dir)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Env = []string{"GITHUB_ACTIONS=true"}
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	return check("after")
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
