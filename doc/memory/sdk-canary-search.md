@@ -37,4 +37,41 @@ comparing complete event protobufs with history nodes. It also checks the
 execution, current pointer, closed visibility and both final indexed values.
 
 Scope excludes Elasticsearch, Cadence's time-window predicate, its activity
-and timer path, mixed-role replacement and a visibility latency guarantee.
+and timer path and a visibility latency guarantee.
+
+## Live Frontend and History replacement
+
+[Actions 52514745036](https://github.com/auenkr/temporal-rs/actions/runs/52514745036/job/162469012575)
+passed all four arms at `49fffa09df392c94cf0cb5323228e9a0f2bfae68`
+on 2026-12-29. Each arm passed four upserts, 22 events and nine list/count
+pairs. SQL confirmed all eight histories, pointers and final values.
+The initial Go Frontends assigned Keyword09 (gggg) and Keyword10 (grgg).
+Both Rust Frontends assigned Keyword01. All assigned Int01. The aliases
+survived replacement without re-registration.
+[Artifact 18143150525](https://github.com/auenkr/temporal-rs/actions/runs/52514745036/artifacts/18143150525)
+has seven-day retention. Only the isolated push trigger was removed from
+the tested workflow.
+
+The [separate manual workflow](../../.github/workflows/temporal-sdk-search-swap.yml)
+keeps Go Matching and Worker running. Arm letters identify the initial
+Frontend, History, Matching and Worker in that order.
+
+| Initial | Replaced role | Final |
+| --- | --- | --- |
+| gggg | Frontend Go → Rust | rggg |
+| rrgg | Frontend Rust → Go | grgg |
+| grgg | History Rust → Go | gggg |
+| rggg | History Go → Rust | rrgg |
+
+Each arm starts two workflows and holds both after the first upsert.
+The launcher checks executables and PIDs on both sides of the graceful
+stop and restart. History replacement waits for the old ring member to
+leave. The SDK repeats the two positive and one negative list/count checks
+before signaling. Both open five-event histories must match the prefix of
+the final histories. Both DescribeNamespace alias maps must equal the
+mapping read from the stopped namespace database. The original closed
+visibility, pointer and full history checks still apply.
+
+These four transitions cover both directions per role with one fixed peer
+per direction. They do not cover every peer combination, simultaneous
+replacement or abrupt process death.

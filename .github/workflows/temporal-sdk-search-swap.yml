@@ -1,9 +1,6 @@
 name: Temporal SDK search across service replacement
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-search-swap]
-    paths: [.github/workflows/temporal-sdk-search-swap.yml]
 permissions:
   contents: read
 jobs:
