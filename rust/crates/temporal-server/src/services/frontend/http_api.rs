@@ -223,7 +223,10 @@ impl Decoder for Wire {
 fn query_integer(raw: &str, signed: bool, bits: u32) -> Result<Json, String> {
     let error = |reason: &str| {
         let parser = if signed { "ParseInt" } else { "ParseUint" };
-        format!("strconv.{parser}: parsing {}: {reason}", strconv::quote(raw))
+        format!(
+            "strconv.{parser}: parsing {}: {reason}",
+            strconv::quote(raw)
+        )
     };
     let digits = if signed {
         raw.strip_prefix(['+', '-']).unwrap_or(raw)
@@ -338,8 +341,12 @@ fn parameter(
             Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 if query => {
                 query_integer(raw, true, 64).map_err(invalid)?
             }
-            Kind::Uint32 | Kind::Fixed32 if query => query_integer(raw, false, 32).map_err(invalid)?,
-            Kind::Uint64 | Kind::Fixed64 if query => query_integer(raw, false, 64).map_err(invalid)?,
+            Kind::Uint32 | Kind::Fixed32 if query => {
+                query_integer(raw, false, 32).map_err(invalid)?
+            }
+            Kind::Uint64 | Kind::Fixed64 if query => {
+                query_integer(raw, false, 64).map_err(invalid)?
+            }
             Kind::Enum(descriptor) if query => {
                 // grpc-gateway converts Atoi's machine integer to an int32 enum number.
                 let number = raw.parse::<i64>().ok().map(|n| n as i32);
