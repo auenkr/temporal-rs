@@ -1,0 +1,55 @@
+# Buffered signals when the active History owner becomes passive
+
+Base 4c4ff3482, Go 6f1263af4e13f70502187053004d4680d582e043.
+In Go service/history/workflow/mutable_state_impl.go an active-to-passive
+transition flushes a started task at the last write version only when
+there are buffered events. LoadMutableState in workflow/context.go
+persists that active change before beginning again. Using the new epoch
+for the buffered events would misattribute the old owner's inputs.
+
+Rust already stages the task failure, buffer drain and reschedule.
+The new stream path persists that transaction with the old version and
+its HistoryV2 replication task before handling the competing branch.
+Fork handling recognizes paired failover failures linked to the same
+scheduled and started task. The old suffix must contain identified
+signals between the failure and reschedule. Outbound conversion can
+read that retained branch if the active pointer has already switched.
+The new active owner is responsible for reapplying the signals.
+
+[Initial comparison](https://github.com/auenkr/temporal-rs/actions/runs/52562299578)
+at dbecfb22d failed before either arm reached failover. Standby history
+was unavailable at the shared task check. The fixture now uses the
+existing four-shard replication ACK barrier before starting the run.
+This resolved the setup failure without changing the 90-second checks.
+The initial failure alone does not identify why the prefix was missing.
+
+[Paired comparison](https://github.com/auenkr/temporal-rs/actions/runs/52564817284)
+at 3e0226c5d passed on separate disposable PostgreSQL instances with
+one shared build. See the buffered-owner artifact, go/control.log and
+sender/control.log. Both formatting diffs were empty.
+
+| Former History | Run | Reverse task held | Observed wire cursor |
+| --- | --- | --- | --- |
+| Go | 01a2c2ab-7c78-7df9-b95c-a0b311104a0c | 1048586 | 1048592 |
+| Rust | af08c670-9e92-4811-89cf-839cb044c911 | 1048586 | 1048592 |
+
+Both peers shared schedule 2 and start 3. SQL decoded the two original
+buffered signals, including request IDs and input. After promotion the
+relay released the new owner's failure batch. The Rust former owner
+logged “flushed former owner signals before fork” for the run above.
+On both databases the current pointer joined a seven-event execution
+with an empty buffer, two signals, schedule 5 and no started task.
+Both retained the 7@1 branch. Its actual history nodes contained failure
+4, signals 5 and 6, then schedule 7. Public histories agreed on 3@1,7@2
+with failure 4, schedule 5 and signals 6 and 7. Both failures referenced
+schedule 2 and start 3 with FailoverCloseCommand. The same checks passed
+after a graceful cold restart of the former History process.
+
+Scope is a Go new owner with Go Frontend, Matching and Worker and legacy
+HistoryV2 settings. The fixture does not prove a Rust new owner, mixed
+buffer types, a crash between commits, durable source ACK progress or
+which side of the branch switch served the outbound queue read. The
+manual-only wrapper replaces the tested branch trigger. When integrating
+with the started-task flush change, keep both load checks under one
+lease. The buffered case handles the current sender epoch and the other
+case handles an earlier sender epoch.

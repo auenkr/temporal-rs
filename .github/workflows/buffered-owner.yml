@@ -1,8 +1,6 @@
 name: Buffered signals from former History owner
 on:
-  push:
-    branches: [wip/dec29-8fbc44-buffered-owner]
-    paths-ignore: ['doc/**']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -70,8 +68,7 @@ jobs:
       - name: Build Rust History
         working-directory: rust
         run: |
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/{engine.rs,engine/replication.rs,engine/replication/buffered.rs,handler/replication.rs,workflow/mutable_state/mod.rs}
-          git diff > "$RESULTS/rustfmt.patch"
+          rustfmt --check --edition 2024 --config skip_children=true crates/temporal-history/src/{engine.rs,engine/replication.rs,engine/replication/buffered.rs,handler/replication.rs,workflow/mutable_state/mod.rs}
           cargo build --locked -p temporal-server --bin temporal-server
       - name: Compare retained and reapplied signals after cold restart
         run: |
