@@ -17,7 +17,12 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return err
 	}
-	cmd.Env = append(cmd.Env, "CANARY_HANDOFF=true")
+	targets := []string{cluster.Rust, cluster.Go}
+	if os.Getenv("CANARY_CURSOR") == "true" {
+		targets = append(targets, cluster.Rust, cluster.Go)
+	} else {
+		cmd.Env = append(cmd.Env, "CANARY_HANDOFF=true")
+	}
 	held := os.Getenv("CANARY_ACTIVITY_CRASH") == "true"
 	if held {
 		if os.Getenv("CANARY_CRASH") != "true" {
@@ -31,7 +36,7 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	defer cmd.Process.Kill()
-	for i, next := range []string{cluster.Rust, cluster.Go} {
+	for i, next := range targets {
 		id := fmt.Sprintf("canary-%02d", i+1)
 		ready := filepath.Join(dir, id+".ready")
 		for {

@@ -310,6 +310,11 @@ func runCheck() error {
 	if err := validate(l, s); err != nil {
 		return err
 	}
+	if os.Getenv("CANARY_CURSOR") == "true" {
+		if err := verifyPageBatches(os.Args[1], s); err != nil {
+			return err
+		}
+	}
 	fmt.Printf("%s verified executions=%d current=%d histories=%d visibility=%d\n",
 		l.Namespace, len(s.Executions), len(s.Current), len(s.Nodes), len(s.Visibility))
 	return controls(l, s)
