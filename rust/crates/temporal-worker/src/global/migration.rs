@@ -37,6 +37,7 @@ pub enum Reads {
 
 pub struct Bindings {
     pub(super) reads: Option<Reads>,
+    pub(super) metadata: Option<Arc<dyn Activities>>,
     namespace: String,
     classic: Arc<dyn Activities>,
     sharded: Arc<dyn Activities>,
@@ -76,6 +77,7 @@ impl Bindings {
         }
         Ok(Self {
             reads: None,
+            metadata: None,
             namespace: namespace.into(),
             classic,
             sharded,
@@ -85,8 +87,8 @@ impl Bindings {
     /// Add the compatibility registrations to the default worker and return
     /// both dedicated queues. Rust polls each task kind separately.
     pub fn bind(&self, default: &mut Registry) -> [(&'static str, Registry); 2] {
-        if let Some(reads) = self.reads {
-            return self.read_queues(default, reads);
+        if self.reads.is_some() || self.metadata.is_some() {
+            return self.read_queues(default);
         }
         register_catchup(default);
         classic::register(default);

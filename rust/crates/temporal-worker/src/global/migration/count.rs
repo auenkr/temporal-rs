@@ -23,31 +23,36 @@ impl Bindings {
     pub(super) fn read_queues(
         &self,
         default: &mut Registry,
-        reads: Reads,
     ) -> [(&'static str, Registry); 2] {
         [
             (
                 MIGRATION_ACTIVITY_TASK_QUEUE,
                 "CountWorkflow",
                 "ListWorkflows",
+                "GetMetadata",
             ),
             (
                 MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
                 "ShardedCountWorkflow",
                 "ShardedListWorkflows",
+                "ShardedGetMetadata",
             ),
         ]
-        .map(|(queue, count, list)| {
+        .map(|(queue, count, list, metadata)| {
             let mut registry = Registry::new();
             let mut register = |name: &str| {
                 self.activity(default, name, &self.classic);
                 self.activity(&mut registry, name, &self.classic);
             };
-            if matches!(reads, Reads::Counts | Reads::CountsAndLists) {
+            if matches!(self.reads, Some(Reads::Counts | Reads::CountsAndLists)) {
                 register(count);
             }
-            if matches!(reads, Reads::Lists | Reads::CountsAndLists) {
+            if matches!(self.reads, Some(Reads::Lists | Reads::CountsAndLists)) {
                 register(list);
+            }
+            if let Some(provider)=&self.metadata {
+                self.activity(default,metadata,provider);
+                self.activity(&mut registry,metadata,provider);
             }
             registry.run_activities_as(CallerInfo::background("", caller_type::PREEMPTABLE));
             (queue, registry)
