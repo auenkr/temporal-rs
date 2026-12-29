@@ -1,7 +1,5 @@
 name: Temporal public SDK long history
 on:
-  push:
-    branches: [wip/dec29-sdk-long-history]
   workflow_dispatch:
 permissions:
   contents: read
