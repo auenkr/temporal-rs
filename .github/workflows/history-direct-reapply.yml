@@ -4,6 +4,11 @@ on:
   push:
     branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
   workflow_dispatch:
+    inputs:
+      remote_close:
+        type: boolean
+        description: Compare remote cancellation and termination on Rust then fresh Go History
+        default: false
 permissions:
   contents: read
 jobs:
@@ -13,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        history: [go, rust]
+        history: ${{ fromJSON(inputs.remote_close && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -33,6 +38,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: history_direct_reapply
+      REAPPLY_REMOTE_CLOSE: ${{ inputs.remote_close && 'true' || 'false' }}
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
       ACTIVE_REAPPLY_RESTART: 'true'
@@ -71,7 +77,19 @@ jobs:
           bash scripts/setup-postgres.sh global_standby visibility_standby
           printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/reapply.trace"
-          test "$(grep -c '^ReapplyEvents peer=127.0.0.1:7234 ' "$RESULTS/reapply.trace")" -eq 8
+          expected=8
+          if [[ "$REAPPLY_REMOTE_CLOSE" == true ]]; then
+            expected=18
+            test "$(grep -c '^remote cancellation and termination verified$' "$RESULTS/reapply.trace")" = 2
+            test "$(grep -c '^closure SQL ' "$RESULTS/reapply.trace")" = 12
+          fi
+          test "$(grep -c '^ReapplyEvents peer=127.0.0.1:7234 ' "$RESULTS/reapply.trace")" -eq "$expected"
+      - name: Check formatting of the close regression
+        if: env.REAPPLY_REMOTE_CLOSE == 'true'
+        run: |
+          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_close}.go | tee results/format.patch
+          (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/engine/reset/reapply.rs)
+          test ! -s results/format.patch
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
