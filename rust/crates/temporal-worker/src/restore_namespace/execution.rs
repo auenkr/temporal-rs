@@ -9,8 +9,7 @@ use temporal_common::{
 };
 use temporal_namespace::{Namespace, Registry};
 use temporal_proto::temporal::{
-    api::common::v1::WorkflowExecution,
-    server::api::adminservice::v1::RefreshWorkflowTasksRequest,
+    api::common::v1::WorkflowExecution, server::api::adminservice::v1::RefreshWorkflowTasksRequest,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -36,7 +35,11 @@ fn next_cluster<'a>(ns: &'a Namespace, done: &[String]) -> Option<&'a str> {
 
 impl ExecutionRefresher {
     pub fn new(registry: Arc<Registry>, admin: Dial, limiter: Arc<dyn RateLimiter>) -> Self {
-        Self { registry, admin, limiter }
+        Self {
+            registry,
+            admin,
+            limiter,
+        }
     }
 
     /// True means at least one cluster rejected the execution permanently.
@@ -77,7 +80,9 @@ impl ExecutionRefresher {
                     delay = Duration::from_secs(1);
                 }
                 self.limiter.wait_n(1, None).await?;
-                let result = self.send(job, execution, archetype_id, &cluster, ns.name()).await;
+                let result = self
+                    .send(job, execution, archetype_id, &cluster, ns.name())
+                    .await;
                 match result.as_ref().err().map(ServiceError::kind) {
                     None | Some(ErrorKind::NotFound(_)) => {
                         done.push(cluster.clone());
@@ -112,7 +117,9 @@ impl ExecutionRefresher {
             ..Default::default()
         });
         CallerInfo::background(namespace, caller_type::PREEMPTABLE).apply(request.metadata_mut());
-        (self.admin)(cluster)?.refresh_workflow_tasks(request).await?;
+        (self.admin)(cluster)?
+            .refresh_workflow_tasks(request)
+            .await?;
         Ok(())
     }
 }

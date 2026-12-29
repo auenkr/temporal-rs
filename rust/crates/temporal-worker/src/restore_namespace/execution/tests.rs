@@ -88,8 +88,13 @@ impl AdminService for Admin {
                 self.0.stop.cancel();
                 Err(Status::unavailable("down"))
             }
-            ("retry-both", _) | ("retry", "active") | ("removed" | "retry-after-skip", "standby")
-                if first => Err(Status::unavailable("down")),
+            ("retry-both", _)
+            | ("retry", "active")
+            | ("removed" | "retry-after-skip", "standby")
+                if first =>
+            {
+                Err(Status::unavailable("down"))
+            }
             ("backoff", "active") if trace.calls.len() <= 8 => Err(Status::unavailable("down")),
             _ => Ok(Response::new(RefreshWorkflowTasksResponse::default())),
         }
@@ -100,8 +105,19 @@ impl AdminService for Admin {
 async fn refresh_trace() {
     let mut out = String::new();
     for mode in [
-        "ok", "gone", "invalid", "loss", "both", "retry", "retry-both", "retry-after-skip",
-        "lookup", "removed", "namespace", "cancel", "backoff",
+        "ok",
+        "gone",
+        "invalid",
+        "loss",
+        "both",
+        "retry",
+        "retry-both",
+        "retry-after-skip",
+        "lookup",
+        "removed",
+        "namespace",
+        "cancel",
+        "backoff",
     ] {
         let f = Arc::new(Fixture {
             mode,
