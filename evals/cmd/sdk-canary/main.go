@@ -313,6 +313,9 @@ func run() error {
 	}); err != nil {
 		return err
 	}
+	if os.Getenv("CANARY_RESET_SIGNALS") == "true" {
+		return resetSignals(ctx, c, ns, dir)
+	}
 	if appLoss() {
 		if err := os.Mkdir(filepath.Join(dir, "application"), 0700); err != nil {
 			return err
