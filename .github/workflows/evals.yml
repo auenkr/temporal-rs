@@ -4,6 +4,9 @@ name: Evals
 on:
   workflow_call:
     inputs:
+      scheduler_align_heartbeat:
+        type: boolean
+        default: false
       scheduler_target_start_fault:
         type: boolean
         default: false
@@ -239,6 +242,7 @@ jobs:
       SCHEDULER_BACKOFF_SOURCE: ${{ matrix.backoff_source }}
       SCHEDULER_BACKOFF_OVERDUE: ${{ inputs.scheduler_backoff_overdue }}
       SCHEDULER_LONG_OUTAGE: ${{ inputs.scheduler_long_outage }}
+      SCHEDULER_ALIGN_HEARTBEAT: ${{ inputs.scheduler_align_heartbeat }}
       SCHEDULER_MATCHING_PAIR: ${{ inputs.scheduler_matching_pair }}
       SCHEDULER_TARGET_START_FAULT: ${{ inputs.scheduler_target_start_fault }}
       HISTORY_UNHEALTHY: ${{ inputs.history_unhealthy && inputs.scenario == 'history_handoff' && 'true' || 'false' }}

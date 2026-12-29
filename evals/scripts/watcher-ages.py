@@ -61,6 +61,15 @@ def read(label):
             and strict in ('true', 'false') and (strict == 'true') == (elapsed <= 30 * SECOND)):
         raise ValueError((label, fields, strict))
     transport = reconnect(label, launch, wait, held, blocker)
+    if os.getenv('SCHEDULER_ALIGN_HEARTBEAT') == 'true':
+        original, request, stopped, wake = map(int, Path(str(path) + '.phase').read_text().split())
+        budget = due + 5 * SECOND - original
+        if not (hb <= original < request <= stopped < due < wake <= launch
+                and SECOND <= request - hb <= SECOND + 100_000_000
+                and wake - request == budget):
+            raise ValueError(('invalid outage phase or duration', label, original, request, stopped, due, wake, launch))
+        transport.update(original_stop_ns=original, request_ns=request, stopped_ns=stopped,
+                         wake_ns=wake, outage_budget_ns=budget)
     measurements[label] = dict(heartbeat_ns=hb, due_ns=due, launch_ns=launch, wait_ns=wait,
                                retry_ns=retry, target_ns=target, observed_ns=observed,
                                strict_elapsed_ns=elapsed, strict=strict == 'true',
@@ -83,6 +92,16 @@ candidate = 'rust_matching' if os.environ.get('SCHEDULER_MATCHING_PAIR') == 'tru
 go, mixed = read('baseline'), read(candidate)
 if go[0] != mixed[0]:
     raise ValueError('different heartbeat timeouts')
+if os.getenv('SCHEDULER_ALIGN_HEARTBEAT') == 'true':
+    print('\n| Lane | Stop request age (s) | Stopped age (s) | Preserved budget (s) | Offline until launch (s) |')
+    print('|---|---:|---:|---:|---:|')
+    phases = []
+    for label, row in measurements.items():
+        age = row['request_ns'] - row['heartbeat_ns']
+        phases.append(age)
+        print(f"| {label} | {age/SECOND:.6f} | {(row['stopped_ns']-row['heartbeat_ns'])/SECOND:.6f} | "
+              f"{row['outage_budget_ns']/SECOND:.6f} | {(row['launch_ns']-row['stopped_ns'])/SECOND:.6f} |")
+    print(f'\nStop request phase difference {abs(phases[0]-phases[1])/1e6:.3f} ms.')
 print('\n| Heartbeat age (s) | Go | Candidate |\n|---:|---|---|')
 # The union of transition times captures every interval of disagreement.
 for age in sorted(set(go + mixed)):

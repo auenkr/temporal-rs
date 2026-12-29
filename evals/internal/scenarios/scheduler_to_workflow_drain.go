@@ -128,6 +128,11 @@ func traceWatcher(ctx context.Context, wid, phase string) *persistencepb.Activit
 func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, closed *schedulerpb.SchedulerState, i *schedulerpb.InvokerState, outcome enumspb.WorkflowExecutionStatus, replacement string) error {
 	wid := "temporal-sys-scheduler:" + id
 	longOutage := os.Getenv("SCHEDULER_LONG_OUTAGE") == "true"
+	align := os.Getenv("SCHEDULER_ALIGN_HEARTBEAT") == "true"
+	var originalStop, requestedStop, stoppedAt, wakeAt time.Time
+	if align && (!longOutage || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1") {
+		return fmt.Errorf("heartbeat alignment requires a disposable long outage")
+	}
 	var watcher *persistencepb.ActivityInfo
 	var heartbeat, waitStart, restarted, second time.Time
 	var blockerBegin, blockerEnd, observed time.Time
@@ -334,17 +339,43 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 				case <-time.After(time.Until(due.Add(-3 * time.Second))):
 				}
 			}
+			wakeAt = due.Add(late)
+			var initial *persistencepb.ActivityInfo
+			if align {
+				// Freeze the existing stop-to-wake budget before any phase work.
+				originalStop = time.Now()
+				budget := wakeAt.Sub(originalStop)
+				initial = traceWatcher(swapCtx, wid, "before-stop")
+				if initial.GetAttempt() != 1 || initial.GetLastHeartbeatUpdateTime() == nil || initial.GetHeartbeatTimeout().AsDuration() != 65*time.Second {
+					return fmt.Errorf("missing pre-outage watcher heartbeat")
+				}
+				phase := initial.LastHeartbeatUpdateTime.AsTime().Add(time.Second)
+				if !time.Now().Before(phase) || !phase.Before(due) {
+					return fmt.Errorf("missed pre-outage phase %s before callback %s", phase, due)
+				}
+				select {
+				case <-swapCtx.Done():
+					return swapCtx.Err()
+				case <-time.After(time.Until(phase)):
+				}
+				requestedStop = time.Now()
+				if skew := requestedStop.Sub(phase); skew < 0 || skew > 100*time.Millisecond {
+					return fmt.Errorf("pre-outage phase skew %s", skew)
+				}
+				wakeAt = requestedStop.Add(budget)
+			}
 			if err := env.Cluster.StopService("history"); err != nil {
 				return err
 			}
 			stopped := time.Now().UTC()
+			stoppedAt = stopped
 			if !stopped.Before(due) {
 				return fmt.Errorf("History still running at callback deadline %s", due)
 			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(time.Until(due.Add(late))):
+			case <-time.After(time.Until(wakeAt)):
 			}
 			if longOutage {
 				watcher = traceWatcher(ctx, wid, "offline")
@@ -352,6 +383,9 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 					return fmt.Errorf("missing original V1 watcher heartbeat")
 				}
 				heartbeat = watcher.LastHeartbeatUpdateTime.AsTime()
+				if align && (initial.ScheduledEventId != watcher.ScheduledEventId || !heartbeat.Equal(initial.LastHeartbeatUpdateTime.AsTime())) {
+					return fmt.Errorf("watcher event or heartbeat changed during phase alignment")
+				}
 			}
 			// Inspect PostgreSQL before a new owner can consume the overdue timer.
 			if err := checkPending(ctx); err != nil {
@@ -641,6 +675,12 @@ func drainReverse(ctx context.Context, env *Env, ns, id, legacy, old string, clo
 		timing := fmt.Sprintf("%d %d %d %d %d %d %s %s\n", backoff.NextAttemptScheduleTime.AsTime().UnixNano(), recoveryStart.UnixNano(), blockerBegin.UnixNano(), blockerEnd.UnixNano(), strictElapsed.Nanoseconds(), observed.UnixNano(), uuid.MustParse(heldRun), terminal)
 		if err := os.WriteFile(path+".timing", []byte(timing), 0600); err != nil {
 			return errors.Join(missed, err)
+		}
+		if align {
+			phase := fmt.Sprintf("%d %d %d %d\n", originalStop.UnixNano(), requestedStop.UnixNano(), stoppedAt.UnixNano(), wakeAt.UnixNano())
+			if err := os.WriteFile(path+".phase", []byte(phase), 0600); err != nil {
+				return errors.Join(missed, err)
+			}
 		}
 	}
 	if os.Getenv("SCHEDULER_TARGET_START_FAULT") == "true" {
