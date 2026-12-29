@@ -1,7 +1,13 @@
 # Manual SDK canary integration
 
-Starting at a35b44979, pick 1f8128db4 then 1e8cbed63. On that base
-pick **3510a2e92** then **a8bf5ead0** and this note. The candidate
+For the combined base 2a233fca8 with no canary picks, take **9c94e59d7**
+and this note. It adds only the manual workflows, evaluation code and
+evidence notes. Alternatively on the existing manual base 3fd3f7728,
+take **934c9b71b** and this note. The two routes have identical canary
+files. Use just one route.
+
+The earlier manual base was assembled on a35b44979 with 1f8128db4,
+1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
 contains three workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
 branches or validation triggers. No production service files changed.
@@ -15,7 +21,7 @@ branches or validation triggers. No production service files changed.
 | Temporal live SDK rollback | crash, crash_open_sql | SIGKILL plus held signal-wait SQL |
 | Temporal live SDK rollback | activity_crash | Kill during attempt two with SDK activity barriers and stopped SQL |
 | Temporal live SDK rollback | activity_crash, crash_open_sql | Also reconcile the held retry row before and after SIGKILL |
-| Temporal bounded SDK soak | none | 120 overlapping roots per arm on all-Go and all-Rust with public backlog samples |
+| Temporal bounded SDK soak | none | 120 roots per arm, overlap, visibility pagination, backlog samples and stopped SQL |
 
 Activity mode implies crash. The graceful open_sql input cannot accompany
 either crash mode. The crash_open_sql input requires at least one crash
@@ -41,8 +47,11 @@ visibility reads, stop conditions and original run limitations.
   pending row. Death records remain mandatory only in crash modes.
 * [Bounded soak](temporal-sdk-soak.md) uses the net changes from
   860c0050d to b86186e22. The shared checker still defaults to three
-  roots. Only soak requests 120. The soak does not use the three-root
-  SQL checker or claim continuous queue emptiness or sustained capacity.
+  roots. Only soak requests 120. The [soak SQL addition](temporal-sdk-soak-sql.md)
+  uses the net change from e939aa3e3 and cfb767fc3 without duplicating
+  26fb63c31. The same checker supports three-root ledgers and held
+  workflow snapshots. No continuous queue emptiness or sustained
+  capacity guarantee follows from the bounded samples.
 
 ## Earlier four-source verification on 1f8128db4
 
@@ -97,3 +106,30 @@ jobs supplied the PostgreSQL evidence, including mutation controls.
 This build and replay does not establish fresh end-to-end behavior
 of the combined revision, continuous pending state, or SQL coverage
 of the soak. Exclude the temporary replay branch from integration.
+
+## Combined-base verification with soak SQL
+
+[Actions 52470493543](https://github.com/auenkr/temporal-rs/actions/runs/52470493543/job/162320720593)
+passed at 8e0bb189c, which differs from 9c94e59d7 only by a temporary
+validation workflow. The job built both servers and the evaluation
+tools, checked formatting and verified workflow_dispatch as the sole
+trigger for each of the three manual workflows.
+
+It checked the same five non-soak sources as the earlier six-source
+replay. For soak it used [52467564017](temporal-sdk-soak-sql.md),
+artifact 18121439283 at e939aa3e3. Run IDs, source revisions and archive
+digests were checked. The public soak replay verified 720 distinct
+closed runs and 50 rejection controls. Each arm traversed visibility
+pages of 100, 100, 100 and 60 rows. Both retained SQL summaries matched
+the namespace in the corresponding process manifest and reported 360
+executions, 240 current pointers, 360 histories, 360 visibility rows
+and 15 SQL rejections per arm. Together with the other modes this gave
+38 retained SQL summaries and 48 open snapshot records.
+
+The job also exercised the integrated Go ledger loader on two retained
+arms per source. All 12 loaded with their intended root count and all
+12 rejected the opposite CANARY_SOAK setting. The prior wrong-mode and
+pending-attempt controls still passed. No services or databases were
+launched. Direct SQL comparisons belong to the original service runs.
+The earlier soak source lacked pages.json and cannot stand in for this
+pagination check. Do not pick the separate validation workflow.
