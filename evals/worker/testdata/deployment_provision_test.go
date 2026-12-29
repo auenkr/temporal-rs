@@ -210,6 +210,37 @@ workercontroller.scaling_algorithms.enabled:
 					require.Equal(t, cid, first(controller))
 					if os.Getenv("PROVISION_SCALING") == "1" {
 						verifyScaling(t, ctx, cli, owner, ns, name, build, parent, version, controller, expected, req.RequestId)
+                        if os.Getenv("PROVISION_RUST_CONTROLLER") == "1" && owner == "rust" {
+                            it := cli.GetWorkflowHistory(ctx, controller, cid, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+                            var updates, tasks, checks int
+                            var actions []string
+                            for it.HasNext() {
+                                ev, err := it.Next()
+                                require.NoError(t, err)
+                                if a := ev.GetWorkflowExecutionStartedEventAttributes(); a != nil {
+                                    require.Equal(t, "eval-provision-parent", a.TaskQueue.Name)
+                                }
+                                if a := ev.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+                                    require.Equal(t, "rust-provision", a.Identity)
+                                    tasks++
+                                }
+                                if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil { actions = append(actions,a.ActivityType.Name) }
+                                if a := ev.GetActivityTaskCompletedEventAttributes(); a != nil {
+                                    require.Equal(t, "rust-provision", a.Identity)
+                                    checks++
+                                }
+                                if a := ev.GetWorkflowExecutionUpdateCompletedEventAttributes(); a != nil {
+                                    require.NotNil(t, a.Outcome.GetSuccess())
+                                    updates++
+                                }
+                                require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
+                            }
+                            require.Positive(t, tasks)
+                            require.Equal(t, 4, updates)
+                            require.Equal(t, 8, checks)
+                            for i:=0;i<8;i+=2 {require.Equal(t, []string{"ValidateSpec","InvokeWorkersToRegisterTaskQueues"},actions[i:i+2])}
+                            t.Logf("verified private Rust controller tasks=%d updates=%d activities=%d", tasks, updates, checks)
+                        }
 						require.Equal(t, vid, first(version))
 						require.Equal(t, cid, first(controller))
 					}
@@ -272,7 +303,10 @@ func verifyScaling(t *testing.T, ctx context.Context, cli client.Client, owner, 
 		require.NoError(t, err)
 		var live wci.QueryDescribeWorkerControllerInstanceResponse
 		require.NoError(t, r.Get(&live))
-		groups := live.Spec.ScalingGroupSpecs
+		require.NotNil(t, live.ValidationStatus)
+        require.Equal(t,"success",string(live.ValidationStatus.Status))
+        require.False(t,live.ValidationStatus.LastValidationTime.IsZero())
+        groups := live.Spec.ScalingGroupSpecs
 		require.Len(t, groups, len(expected.ScalingGroups))
 		require.Contains(t, groups, "primary")
 		if step == "remove" {

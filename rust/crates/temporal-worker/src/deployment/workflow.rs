@@ -3,6 +3,8 @@
 
 mod activities;
 pub(crate) use activities::register_routing;
+mod controller;
+pub use controller::register_test_controller;
 mod creation;
 mod parent;
 mod provision;
