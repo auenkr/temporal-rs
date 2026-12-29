@@ -12,6 +12,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	e "go.temporal.io/api/enums/v1"
+computepb "go.temporal.io/api/compute/v1"
+deploymentpb "go.temporal.io/api/deployment/v1"
+wciclient "go.temporal.io/auto-scaled-workers/wci/client"
+controller "go.temporal.io/auto-scaled-workers/wci/workflow"
+wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
+"google.golang.org/protobuf/proto"
 	"go.temporal.io/api/serviceerror"
 	tq "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -196,4 +202,94 @@ func TestDeploymentProvider(t *testing.T) {
 	}
 	require.Equal(t, initial, servers.PIDs())
 	t.Logf("verified provider families=%d current=%s revision=%d", len(families), after.RoutingConfig.CurrentVersion, after.RoutingConfig.RevisionNumber)
+
+if os.Getenv("DEPLOYMENT_CONTROLLER_RESTART")!="1" {return}
+// Restore an existing controller on its own SDK queue. The server Worker owns
+// only the deployment side of this interaction.
+const cq="eval-controller"
+cw:=worker.New(selected,cq,worker.Options{})
+cw.RegisterWorkflowWithOptions(providerController,workflow.RegisterOptions{Name:wci.WorkerControllerInstanceWorkflowType})
+must(cw.Start())
+defer cw.Stop()
+controllerID:=wciclient.GenerateWorkerControllerInstanceWorkflowID(&deploymentpb.WorkerDeploymentVersion{DeploymentName:name,BuildId:build})
+checked:=time.Now().UTC().Truncate(time.Millisecond)
+types:=[]e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW}
+spec:=&wci.WorkerControllerInstanceSpec{ScalingGroupSpecs:map[string]wci.ScalingGroupSpec{"primary":{TaskTypes:types,Compute:wci.ComputeProviderSpec{ProviderType:wci.ComputeProviderTypeTestInvoke}}}}
+cr,err:=selected.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:controllerID,TaskQueue:cq},wci.WorkerControllerInstanceWorkflowType,&wci.WorkerControllerInstanceWorkflowArgs{
+NamespaceName:target,NamespaceId:nsID,DeploymentName:name,BuildId:build,State:&wci.WorkerControllerInstanceLocalState{Spec:spec,ValidationStatus:wci.NewValidationStatusFailed(checked,"provider unavailable")}})
+must(err)
+live,err:=selected.QueryWorkflow(ctx,controllerID,cr.GetRunID(),wci.QueryDescribeWorkerControllerInstance)
+must(err)
+var desc wci.QueryDescribeWorkerControllerInstanceResponse
+must(live.Get(&desc))
+require.Equal(t,"provider unavailable",desc.ValidationStatus.ErrMessage)
+read:=func()*d.VersionLocalState{
+r,err:=selected.QueryWorkflow(ctx,version,"",wd.QueryDescribeVersion)
+must(err)
+var resp d.QueryDescribeVersionResponse
+must(r.Get(&resp))
+return resp.VersionState
+}
+configured:=read()
+require.Nil(t,configured.ComputeStatus)
+configured.ComputeConfig=&computepb.ComputeConfigSummary{ScalingGroups:map[string]*computepb.ComputeConfigScalingGroupSummary{"primary":{TaskQueueTypes:types,ProviderType:string(wci.ComputeProviderTypeTestInvoke)}}}
+must(selected.SignalWorkflow(ctx,version,"",wd.ForceCANSignalName,&d.ForceCANVersionSignalArgs{OverrideState:configured}))
+verify:=func(at time.Time,reason string){
+t.Helper()
+for deadline:=time.Now().Add(60*time.Second);;{
+v:=read()
+summary:=state().Versions[key]
+pv:=v.GetComputeStatus().GetProviderValidation()
+if pv!=nil && pv.GetLastCheckTime().AsTime().Equal(at) && pv.ErrorMessage==reason && proto.Equal(v.ComputeStatus,summary.GetComputeStatus()) && proto.Equal(configured.ComputeConfig,summary.GetComputeConfig()){return}
+if time.Now().After(deadline){t.Fatalf("version %v summary %v",v,summary)}
+time.Sleep(200*time.Millisecond)
+}
+}
+verify(checked,"provider unavailable")
+current:=func(id string)string{
+r,err:=selected.DescribeWorkflowExecution(ctx,id,"")
+must(err)
+require.Equal(t,first[id],r.WorkflowExecutionInfo.FirstRunId)
+return r.WorkflowExecutionInfo.Execution.RunId
+}
+runID:=current(version)
+must(servers.StopService("worker"))
+recovered:=checked.Add(time.Second)
+must(selected.SignalWorkflow(ctx,version,runID,"sync-validation-status",wci.NewValidationStatusSuccess(recovered)))
+must(servers.StartService(ctx,"worker"))
+pids:=servers.PIDs()
+require.NotEqual(t,initial["worker"],pids["worker"])
+_,err=verifiedExecutable(pids["worker"],owner)
+must(err)
+for _,peer:=range []string{"history","frontend","matching"}{require.Equal(t,initial[peer],pids[peer])}
+verify(recovered,"")
+failed:=recovered.Add(time.Second)
+must(selected.SignalWorkflow(ctx,version,runID,"sync-validation-status",wci.NewValidationStatusFailed(failed,"provider rejected")))
+verify(failed,"provider rejected")
+require.Equal(t,runID,current(version))
+current(parent)
+it:=selected.GetWorkflowHistory(ctx,version,runID,false,e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+var queries,signals,completed int
+var scheduled int64
+for it.HasNext(){
+ev,err:=it.Next()
+must(err)
+require.Nil(t,ev.GetWorkflowTaskFailedEventAttributes())
+require.Nil(t,ev.GetActivityTaskFailedEventAttributes())
+if a:=ev.GetActivityTaskScheduledEventAttributes();a!=nil && a.ActivityType.Name=="DescribeWorkerControllerInstanceStatus"{scheduled=ev.EventId;queries++}
+if a:=ev.GetActivityTaskCompletedEventAttributes();a!=nil && a.ScheduledEventId==scheduled{completed++}
+if a:=ev.GetWorkflowExecutionSignaledEventAttributes();a!=nil && a.SignalName=="sync-validation-status"{signals++}
+if a:=ev.GetWorkflowTaskCompletedEventAttributes();a!=nil && signals>0 && owner==cluster.Rust{
+require.Equal(t,fmt.Sprintf("temporal-system@rust-worker-%d@%s",pids["worker"],target),a.Identity)
+}
+}
+require.Equal(t,1,queries)
+require.Equal(t,1,completed)
+require.Equal(t,2,signals)
+for _,q:=range families{check(q,e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,1)}
+t.Logf("verified controller queries=%d completed=%d signals=%d failed-recovered-failed",queries,completed,signals)
+}
+
+func providerController(ctx workflow.Context,args *wci.WorkerControllerInstanceWorkflowArgs)error{
+return controller.Workflow(ctx,func()controller.WorkerControllerInstanceWorkflowVersion{return controller.CheckWorkerControllerEnabledVersion},func()bool{return false},func()int{return 100},func()time.Duration{return time.Hour},args,&controller.Activities{})
 }

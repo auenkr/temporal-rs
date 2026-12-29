@@ -81,14 +81,39 @@ pub(super) fn bootstrap(ctx: &Context, handle: &Handle) {
     });
 }
 
+use temporal_proto::temporal::api::{
+    common::v1::WorkflowExecution,
+    query::v1::WorkflowQuery,
+    workflowservice::v1::{QueryWorkflowRequest, QueryWorkflowResponse, workflow_service_server::WorkflowService},
+};
+
+pub(crate) fn register_controller_status(registry: &mut Registry, frontend: Arc<dyn WorkflowService>) {
+    register_query(registry, move |request| {
+        let frontend = frontend.clone();
+        async move {
+            frontend.query_workflow(tonic::Request::new(request)).await.map(tonic::Response::into_inner)
+        }
+    });
+}
+
 #[cfg(feature = "sdk")]
 pub(crate) fn register_status(registry: &mut Registry, client: temporalio_client::Client) {
     use crate::sdk::sdk_message;
-    use temporal_proto::temporal::api::{
-        common::v1::WorkflowExecution,
-        query::v1::WorkflowQuery,
-        workflowservice::v1::{QueryWorkflowRequest, QueryWorkflowResponse},
-    };
+    register_query(registry, move |request| {
+        let mut service = client.connection().workflow_service();
+        async move {
+            let request = sdk_message(&request).map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+            let reply = service.query_workflow(tonic::Request::new(request)).await?;
+            sdk_message(&reply.into_inner()).map_err(|e| tonic::Status::invalid_argument(e.to_string()))
+        }
+    });
+}
+
+fn register_query<F, Fut>(registry: &mut Registry, query: F)
+where
+    F: Fn(QueryWorkflowRequest) -> Fut + Send + Sync + Clone + 'static,
+    Fut: Future<Output = Result<QueryWorkflowResponse, tonic::Status>> + Send + 'static,
+{
     #[derive(Default, serde::Deserialize)]
     struct Description {
         validation_state: Option<Validation>,
@@ -97,7 +122,7 @@ pub(crate) fn register_status(registry: &mut Registry, client: temporalio_client
         Error::application(e.to_string(), "InvalidArgument", true)
     }
     registry.activity(DESCRIBE,move|ctx,input|{
-        let client=client.clone();
+        let query=query.clone();
         async move{
             let version=decode::<temporal_worker_versioning::Version>(input.as_ref()).map_err(invalid)?;
             let request=QueryWorkflowRequest{
@@ -106,13 +131,14 @@ pub(crate) fn register_status(registry: &mut Registry, client: temporalio_client
                 query:Some(WorkflowQuery{query_type:"describe-wci".into(),..Default::default()}),
                 ..Default::default()
             };
-            let mut service=client.connection().workflow_service();
-            let request=tonic::Request::new(sdk_message(&request).map_err(invalid)?);
-            let reply=tokio::select!{()=ctx.cancel.cancelled()=>return Err(Error::canceled(None)),r=service.query_workflow(request)=>r};
-            let result:QueryWorkflowResponse=match reply{
+            let reply = tokio::select! {
+                () = ctx.cancel.cancelled() => return Err(Error::canceled(None)),
+                result = query(request) => result,
+            };
+            let result = match reply{
                 Err(e) if e.code()==tonic::Code::NotFound=>return Ok(None),
                 Err(e)=>return Err(crate::service_error(&e.into())),
-                Ok(r)=>sdk_message(&r.into_inner()).map_err(invalid)?,
+                Ok(r)=>r,
             };
             let desc:Description=value::from_json(value::first(result.query_result.as_ref())).map_err(invalid)?;
             desc.validation_state.map(|v|v.project().map(|s|encode(&s)).map_err(invalid)).transpose()

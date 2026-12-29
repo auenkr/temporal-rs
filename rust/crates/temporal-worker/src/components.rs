@@ -306,6 +306,10 @@ impl NamespaceRuntime for Components {
                     match &self.deployment {
                         Some(Deployment::Registration(matching)) if component == REGISTRATION => {
                             workflow::register(&mut registry, || 2);
+                            workflow::register_controller_status(
+                                &mut registry,
+                                self.dependencies.frontend.clone(),
+                            );
                             workflow::register_routing(
                                 &mut registry,
                                 self.dependencies.history.clone(),
