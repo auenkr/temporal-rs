@@ -1,6 +1,11 @@
 name: SDK application worker crash recovery
 on:
   workflow_dispatch:
+    inputs:
+      sdk_defaults:
+        description: Use SDK sticky and eager defaults and trace public task delivery
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -17,6 +22,7 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       CANARY_APP_LOSS: 'true'
+      CANARY_APP_DEFAULTS: ${{ inputs.sdk_defaults && 'true' || 'false' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -98,6 +104,10 @@ jobs:
           test "$failed" = 0
           test "$(wc -l < "$RESULTS/sql-summary.txt")" = 2
           cat "$RESULTS/sql-summary.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Identify actual task delivery from SDK responses and callbacks
+        if: always() && !cancelled() && env.CANARY_APP_DEFAULTS == 'true'
+        shell: bash
+        run: python3 evals/scripts/check-sdk-dispatch.py "$RESULTS" | tee "$RESULTS/dispatch.txt"
       - name: Reconcile every history, result, service and visibility row
         if: always() && !cancelled()
         shell: bash
@@ -109,7 +119,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: temporal-sdk-app-loss
+          name: ${{ env.CANARY_APP_DEFAULTS == 'true' && 'temporal-sdk-app-defaults' || 'temporal-sdk-app-loss' }}
           path: results
           if-no-files-found: error
           retention-days: 7
