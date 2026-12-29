@@ -2,8 +2,21 @@ name: History retention against disposable Admin
 on:
   workflow_dispatch:
     inputs:
+      persisted:
+        description: Backdate only the seeded terminated execution in disposable PostgreSQL and use a live poller
+        type: boolean
+        default: false
+      poller:
+        description: Run three live scanner passes with a separate SQL inventory
+        type: boolean
+        default: false
       history:
-        description: History implementation with Go peers
+        description: History implementation
+        type: choice
+        options: [go, rust]
+        default: go
+      frontend:
+        description: Frontend serving the Admin endpoint
         type: choice
         options: [go, rust]
         default: go
@@ -22,6 +35,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
+      SQL_PLUGIN: postgres12
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -32,6 +46,9 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RETENTION_HISTORY: ${{ inputs.history }}
+      RETENTION_FRONTEND: ${{ inputs.frontend }}
+      RETENTION_POLLER: ${{ (inputs.poller || inputs.persisted) && '1' || '0' }}
+      RETENTION_PERSISTED: ${{ inputs.persisted && '1' || '0' }}
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scanner.yaml
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -55,7 +72,7 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          if [[ "$RETENTION_HISTORY" == rust ]]; then
+          if [[ "$RETENTION_HISTORY" == rust || "$RETENTION_FRONTEND" == rust ]]; then
             cargo build --locked -p temporal-server
           fi
           cargo test --locked -p temporal-worker --test history_retention_live --no-run --message-format=json > "$RUNNER_TEMP/build.json"
@@ -69,7 +86,13 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-      - name: Verify seeded cleanup and repeat against the same snapshot
+          if [[ "$RETENTION_POLLER" == 1 ]]; then
+            db=temporal_history_inventory_eval
+            "$SQL_TOOL" --db "$db" create
+            "$SQL_TOOL" --db "$db" setup-schema -v 0.0
+            "$SQL_TOOL" --db "$db" update-schema -d "$PWD/schema/postgresql/v12/temporal/versioned"
+          fi
+      - name: Verify retention through a scoped poller or direct client
         working-directory: evals
         shell: bash
         run: |
@@ -77,8 +100,20 @@ jobs:
           printf '{"Replace":{"%s":"%s"}}' "$PWD/cmd/evals/retention_live_test.go" "$fixture" > "$RUNNER_TEMP/overlay.json"
           go test -mod=mod -overlay="$RUNNER_TEMP/overlay.json" -count=1 -timeout=5m -v -run '^TestHistoryRetentionLive$' ./cmd/evals | tee "$RUNNER_TEMP/live.log"
           grep -F -- '--- PASS: TestHistoryRetentionLive' "$RUNNER_TEMP/live.log"
-          test "$(grep -c 'verified Admin response' "$RUNNER_TEMP/live.log")" = 2
-          test "$(grep -c "history $RETENTION_HISTORY pid=" "$RUNNER_TEMP/live.log")" = 3
+          if [[ "$RETENTION_POLLER" == 1 ]]; then
+            test "$(grep -c 'verified scoped pass=' "$RUNNER_TEMP/live.log")" = 3
+            if [[ "$RETENTION_PERSISTED" == 1 ]]; then
+              test "$(grep -c 'verified persisted age run=' "$RUNNER_TEMP/live.log")" = 2
+              test "$(grep -c 'young inventory=1/1' "$RUNNER_TEMP/live.log")" = 3
+            fi
+            test "$(grep -c "history $RETENTION_HISTORY pid=" "$RUNNER_TEMP/live.log")" = 4
+            test "$(grep -c "frontend $RETENTION_FRONTEND pid=" "$RUNNER_TEMP/live.log")" = 4
+          else
+            test "$(grep -c 'verified Admin response' "$RUNNER_TEMP/live.log")" = 2
+            test "$(grep -c "history $RETENTION_HISTORY pid=" "$RUNNER_TEMP/live.log")" = 3
+            test "$(grep -c "frontend $RETENTION_FRONTEND pid=" "$RUNNER_TEMP/live.log")" = 3
+          fi
           gofmt -d "$fixture"
           cd ../rust
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global.rs,scanner/history.rs}
           rustfmt --edition 2024 --check crates/temporal-worker/tests/history_retention_live.rs

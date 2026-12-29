@@ -17,6 +17,9 @@ use temporal_rpc::client::{Connection, Options, Target};
 use temporal_worker::scanner::history::apply_retention;
 use tonic::{Request, Response, Status};
 
+#[path = "history_retention_live/poller.rs"]
+mod poller;
+
 struct SeedOnly {
     expected: DeleteWorkflowExecutionRequest,
     response: Mutex<Option<DeleteWorkflowExecutionResponse>>,
@@ -71,6 +74,10 @@ async fn live_retention() {
         let bytes = fs::read(PathBuf::from(var("SEEDS")).join(name)).unwrap();
         DescribeMutableStateResponse::decode(bytes.as_slice()).unwrap()
     };
+    if env::var("RETENTION_POLLER").as_deref() == Ok("1") {
+        poller::run(admin, namespace, run_id).await;
+        return;
+    }
     let target = load("target");
     let updated = target
         .database_mutable_state

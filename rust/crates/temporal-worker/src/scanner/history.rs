@@ -237,7 +237,29 @@ pub fn register_activities(
 
 type MinimumAge = Arc<dyn Fn() -> TimeDelta + Send + Sync>;
 
-pub(crate) fn register_limited(
+/// Register both handlers with the Worker's dynamic age and persistence policy.
+/// The caller supplies the authorized inventory and controls queue activation.
+pub fn register_configured(
+    registry: &mut Registry,
+    branches: Arc<dyn Branches>,
+    shards: std::num::NonZeroU32,
+    config: &Arc<temporal_dynamicconfig::Collection>,
+) {
+    use temporal_dynamicconfig::keys;
+
+    let qps = keys::SCANNER_PERSISTENCE_MAX_QPS.get(config);
+    let min_age = keys::HISTORY_SCANNER_DATA_MIN_AGE.get(config);
+    register_workflow(registry);
+    register_limited(
+        registry,
+        branches,
+        shards,
+        Arc::new(move || TimeDelta::nanoseconds(min_age.get().as_nanos().max(0))),
+        move || qps.get(),
+    );
+}
+
+fn register_limited(
     registry: &mut Registry,
     branches: Arc<dyn Branches>,
     shards: std::num::NonZeroU32,
