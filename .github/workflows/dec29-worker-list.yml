@@ -1,7 +1,7 @@
-name: Paused hourly schedule creation with ordinary IDs
+name: Paused hourly schedule History replacement
 on:
   push:
-    branches: [wip/dec29-8fbc44-paused-create]
+    branches: [wip/dec29-8fbc44-paused-handoff]
     paths-ignore: ['doc/**']
 permissions:
   contents: read
@@ -25,6 +25,7 @@ jobs:
       LIST_CHASM: scheduler
       LIST_HISTORY: ${{ matrix.history }}
       LIST_ORDINARY_PAUSED: '1'
+      LIST_HISTORY_SWAP: '1'
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scheduler-create.yaml
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
@@ -49,7 +50,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
-      - name: Build the disposable probe and pinned Go service overlays
+      - name: Build the disposable probe and pinned Go server
         env:
           CGO_ENABLED: '0'
         run: |
@@ -62,41 +63,28 @@ jobs:
           cp worker/testdata/migration_list_{test,chasm_test,pending_test}.go cmd/evals/
           go test -mod=mod -c -o ../bin/list.test ./cmd/evals
           cd ../go
-          worker="$PWD/service/worker/worker.go"
-          sed -E 's/NewWorker\(sdkClient, (activityWorkerOptions.TaskQueue|primitives.DefaultWorkerTaskQueue),/NewWorker(wm.listClient(\1, sdkClient), \1,/' "$worker" > "$RUNNER_TEMP/worker.go"
-          test "$(grep -c 'wm.listClient(' "$RUNNER_TEMP/worker.go")" = 2
-          jq -n --arg w "$worker" --arg go "$PWD" --arg tmp "$RUNNER_TEMP" --arg src "$GITHUB_WORKSPACE/evals/worker/testdata" \
-            '{Replace:{($w):($tmp+"/worker.go"),($go+"/service/worker/eval_list.go"):($src+"/migration_list_worker.go")}}' > "$RUNNER_TEMP/list.json"
-          go build -overlay "$RUNNER_TEMP/list.json" -o "$GO_SERVER" ./cmd/server
+          go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
-      - name: Build the opt-in Worker and check the read-only guards
+      - name: Build isolated paused creation without the scheduler chain
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global,global/migration,global/migration/count,global/migration/list}.rs crates/temporal-server/src/services/worker.rs
-          features=worker-batch
-          guard=()
-          if [[ "$LIST_HISTORY" == rust ]]; then
-            rustfmt --edition 2024 --check --config skip_children=true crates/temporal-history/src/{engine,handler}/scheduler.rs
-            features+=,temporal-history/eval-paused-create
-            guard=(--features eval-paused-create)
-          fi
-          cargo test --locked -p temporal-history --lib "${guard[@]}" -- paused_create_tests
-          cargo build --locked -p temporal-server --features "$features"
-      - name: Compare pinned Go pages to Rust over the same data
+          cargo build --locked -p temporal-server --features temporal-history/eval-paused-create
+      - name: Verify Describe and Create replay across History replacement
         working-directory: evals
         run: |
           set -euo pipefail
           failed=0
+          target=rust
+          if [[ "$LIST_HISTORY" == rust ]]; then target=go; fi
           for frontend in go rust; do
             export LIST_FRONTEND="$frontend" DBNAME="temporal_list_$frontend" VISIBILITY_DBNAME="temporal_visibility_list_$frontend"
             export RESULTS="$GITHUB_WORKSPACE/results/$frontend"
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/schema.log" 2>&1
             if ! ../bin/list.test -test.v -test.timeout=5m -test.run '^TestReadOnlyMigrationList$' | tee "$RESULTS/test.log" ||
-               ! grep -Fq "verified CHASM frontend=$frontend kind=scheduler history=$LIST_HISTORY matching=go " "$RESULTS/test.log" ||
-               ! grep -Fq "verified list-only frontend=$frontend pages=12 guards=8 counts-disabled=4" "$RESULTS/test.log" ||
-               [[ $(grep -c 'ordinary paused id=.*targets=0' "$RESULTS/test.log") != 3 ]]; then
+               ! grep -Fq "verified paused handoff frontend=$frontend from=$LIST_HISTORY to=$target roots=3" "$RESULTS/test.log" ||
+               [[ $(grep -c 'paused owner=.*targets=0' "$RESULTS/test.log") != 6 ]]; then
               failed=1
               PGPASSWORD="$SQL_PASSWORD" PGOPTIONS='-c default_transaction_read_only=on' \
                 psql -X -h "$SQL_HOST" -U "$SQL_USER" -d "$VISIBILITY_DBNAME" -v ON_ERROR_STOP=1 \

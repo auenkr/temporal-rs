@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
@@ -21,6 +22,7 @@ import (
 	wf "go.temporal.io/api/workflow/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -68,16 +70,7 @@ func seedListChasm(t *testing.T, ctx context.Context, api ws.WorkflowServiceClie
 			if !ordinary {
 				id = "eval-paused-" + id
 			}
-			req := &ws.CreateScheduleRequest{
-				Namespace: ns, ScheduleId: id, RequestId: uuid.NewString(),
-				Schedule: &schedule.Schedule{
-					State: &schedule.ScheduleState{Paused: true},
-					Spec:  &schedule.ScheduleSpec{Interval: []*schedule.IntervalSpec{{Interval: durationpb.New(time.Hour)}}},
-					Action: &schedule.ScheduleAction{Action: &schedule.ScheduleAction_StartWorkflow{StartWorkflow: &wf.NewWorkflowExecutionInfo{
-						WorkflowId: id + "-target", WorkflowType: &common.WorkflowType{Name: "UnstartedListSeed"}, TaskQueue: queue,
-					}}},
-				},
-			}
+			req := pausedListRequest(ns, id, queue)
 			created, err := api.CreateSchedule(ctx, req)
 			require.NoError(t, err)
 			seeds[id] = listChasmRoot(t, ctx, nsID, id)
@@ -99,6 +92,103 @@ func seedListChasm(t *testing.T, ctx context.Context, api ws.WorkflowServiceClie
 		t.Logf("persisted CHASM kind=%s id=%s run=%s", kind, id, seeds[id])
 	}
 	return seeds
+}
+
+func pausedListRequest(ns, id string, queue *tq.TaskQueue) *ws.CreateScheduleRequest {
+	return &ws.CreateScheduleRequest{
+		Namespace: ns, ScheduleId: id, RequestId: uuid.NewString(),
+		Schedule: &schedule.Schedule{
+			State: &schedule.ScheduleState{Paused: true},
+			Spec:  &schedule.ScheduleSpec{Interval: []*schedule.IntervalSpec{{Interval: durationpb.New(time.Hour)}}},
+			Action: &schedule.ScheduleAction{Action: &schedule.ScheduleAction_StartWorkflow{StartWorkflow: &wf.NewWorkflowExecutionInfo{
+				WorkflowId: id + "-target", WorkflowType: &common.WorkflowType{Name: "UnstartedListSeed"}, TaskQueue: queue,
+			}}},
+		},
+	}
+}
+
+func checkPausedHandoff(t *testing.T, ctx context.Context, c *cluster.Cluster, api ws.WorkflowServiceClient, ns, frontend, source string, wait func(int64)) {
+	t.Helper()
+	require.Equal(t, "1", os.Getenv("LIST_ORDINARY_PAUSED"))
+	require.True(t, strings.HasPrefix(ns, "evals-migration-"))
+	desc, err := api.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: ns})
+	require.NoError(t, err)
+	nsID := desc.GetNamespaceInfo().GetId()
+	require.NotEmpty(t, nsID)
+	target := cluster.Rust
+	if source == cluster.Rust {
+		target = cluster.Go
+	}
+	before := c.PIDs()
+	for svc, lang := range map[string]string{"history": source, "frontend": frontend, "matching": cluster.Go} {
+		_, err := verifiedExecutable(before[svc], lang)
+		require.NoError(t, err)
+	}
+	type seed struct {
+		req *ws.CreateScheduleRequest
+		run string
+	}
+	var seeds []seed
+	for range 3 {
+		req := pausedListRequest(ns, uuid.NewString(), &tq.TaskQueue{Name: "unpolled-" + uuid.NewString()})
+		r, err := api.CreateSchedule(ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, []byte{1, 0, 0, 0, 0, 0, 0, 0}, r.ConflictToken)
+		seeds = append(seeds, seed{req, listChasmRoot(t, ctx, nsID, req.ScheduleId)})
+	}
+	wait(3)
+	original := map[string]*ws.DescribeScheduleResponse{}
+	for _, owner := range []string{source, target} {
+		if owner == target {
+			require.NoError(t, c.SwapHistory(ctx, target))
+			after := c.PIDs()
+			require.NotEqual(t, before["history"], after["history"])
+			require.Equal(t, before["matching"], after["matching"])
+			require.Equal(t, before["frontend"], after["frontend"])
+		}
+		for i, s := range seeds {
+			id := s.req.ScheduleId
+			require.Equal(t, s.run, listChasmRoot(t, ctx, nsID, id))
+			read := func(first bool) *ws.DescribeScheduleResponse {
+				t.Helper()
+				req := &ws.DescribeScheduleRequest{Namespace: ns, ScheduleId: id}
+				deadline := time.Now().Add(8 * time.Second)
+				d, err := api.DescribeSchedule(ctx, req)
+				for first && err != nil && serviceerror.ToStatus(err).Code() == codes.Unavailable &&
+					strings.Contains(err.Error(), "127.0.0.1:7234: connect: connection refused") && time.Now().Before(deadline) {
+					t.Logf("waiting for stale History connection: %v", err)
+					time.Sleep(200 * time.Millisecond)
+					d, err = api.DescribeSchedule(ctx, req)
+				}
+				require.NoError(t, err)
+				require.True(t, d.GetSchedule().GetState().GetPaused())
+				require.Zero(t, d.GetInfo().GetActionCount())
+				checkOrdinaryPaused(t, ctx, nsID, id, d)
+				d.Info.StateSizeBytes = 0 // Physical encoding size is implementation-specific.
+				return d
+			}
+			d := read(owner == target && i == 0)
+			if owner == source {
+				original[id] = d
+			} else {
+				require.True(t, proto.Equal(original[id], d), "before=%v after=%v", original[id], d)
+			}
+			replay, err := api.CreateSchedule(ctx, s.req)
+			require.NoError(t, err)
+			require.Equal(t, original[id].ConflictToken, replay.ConflictToken)
+			conflict := proto.Clone(s.req).(*ws.CreateScheduleRequest)
+			conflict.RequestId = uuid.NewString()
+			_, err = api.CreateSchedule(ctx, conflict)
+			require.Error(t, err)
+			require.Equal(t, codes.AlreadyExists, serviceerror.ToStatus(err).Code())
+			require.Equal(t, fmt.Sprintf("schedule %q is already registered", id), serviceerror.ToStatus(err).Message())
+			require.Equal(t, s.run, listChasmRoot(t, ctx, nsID, id))
+			require.True(t, proto.Equal(original[id], read(false)), "describe changed after replay or conflict for %s", id)
+			t.Logf("paused owner=%s id=%s run=%s describe=stable replay=ok conflict=AlreadyExists token=1 targets=0", owner, id, s.run)
+		}
+		wait(3)
+	}
+	t.Logf("verified paused handoff frontend=%s from=%s to=%s roots=3", frontend, source, target)
 }
 
 func checkOrdinaryPaused(t *testing.T, ctx context.Context, nsID, id string, d *ws.DescribeScheduleResponse) {
@@ -125,7 +215,7 @@ func checkOrdinaryPaused(t *testing.T, ctx context.Context, nsID, id string, d *
 	var targets int
 	require.NoError(t, conn.QueryRow(ctx, "SELECT count(*) FROM executions WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2", nsID, id+"-target").Scan(&targets))
 	require.Zero(t, targets)
-	t.Logf("ordinary paused id=%s token=1 replay=ok conflict=AlreadyExists future=10 targets=0", id)
+	t.Logf("ordinary paused id=%s token=1 future=10 targets=0", id)
 }
 
 // Only the disposable seed driver closes its own records. The migration
