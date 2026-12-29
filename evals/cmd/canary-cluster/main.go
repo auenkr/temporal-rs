@@ -172,7 +172,11 @@ func run() error {
 		"NUM_HISTORY_SHARDS=4", "BIND_ON_IP=127.0.0.1", "TEMPORAL_BROADCAST_ADDRESS=127.0.0.1",
 		"DYNAMIC_CONFIG_FILE_PATH=" + config, "LOG_LEVEL=info",
 	}
-	if impl["worker"] == cluster.Rust || live == "worker" {
+	scope := ""
+	if mode == policyHistory && os.Getenv("CANARY_SCOPED_PROCESSOR") == "true" {
+		scope = "evals-processor-" + uuid.NewString()
+		env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+scope)
+	} else if impl["worker"] == cluster.Rust || live == "worker" {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+ns)
 		if batchQuery && !capped {
 			env = append(env, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
@@ -212,6 +216,16 @@ func run() error {
 				return fmt.Errorf("wrong %s command %q: %v", role, cmd, err)
 			}
 			row := map[string]any{"impl": implementation, "pid": pid, "path": path, "namespace": ns}
+			if scope != "" && role == "worker" {
+				raw, err := os.ReadFile(base + "/environ")
+				if err != nil || implementation != cluster.Rust ||
+					bytes.Count(raw, []byte("TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE=")) != 1 ||
+					!bytes.Contains(raw, []byte("TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+scope+"\x00")) ||
+					bytes.Contains(raw, []byte("TEMPORAL_WORKER_BATCH_NAMESPACE=")) {
+					return fmt.Errorf("incorrect isolated processor scope")
+				}
+				row["scope"] = scope
+			}
 			if (rustWorker || batchCancel) && role == "worker" && implementation == cluster.Rust {
 				// Retain only the canary namespace from our own disposable child.
 				raw, err := os.ReadFile(base + "/environ")
@@ -263,6 +277,9 @@ func run() error {
 		live = "history"
 	}
 	if mode == policyHistory {
+		if scope != "" {
+			cmd.Env = append(cmd.Env, "CANARY_PROCESSOR_NAMESPACE="+scope)
+		}
 		if os.Getenv("CANARY_POLICY_CHILDREN") == "11" {
 			cmd.Env = append(cmd.Env, "CANARY_POLICY_CHILDREN=11")
 		}
@@ -379,7 +396,7 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	const reset = "CANARY_RESET_SIGNALS=true"
 	const search = "CANARY_SEARCH_ATTRIBUTES=true"
 	var mode string
-	var swap, loss, pages, above bool
+	var swap, loss, pages, above, scoped bool
 	var change string
 	for _, entry := range env {
 		if strings.HasPrefix(entry, "CANARY_POLICY_CHILDREN=") {
@@ -397,10 +414,15 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 			pages = true
 		case localLoss:
 			loss = true
+		case "CANARY_SCOPED_PROCESSOR=true":
+			scoped = true
 		}
 		if strings.HasPrefix(entry, "CANARY_SEARCH_CHANGE=") {
 			change = strings.TrimPrefix(entry, "CANARY_SEARCH_CHANGE=")
 		}
+	}
+	if scoped && (!above || mode != policyHistory) {
+		return "", fmt.Errorf("scoped processor requires eleven-child policy handoff")
 	}
 	if above && mode != policyHistory {
 		return "", fmt.Errorf("policy count requires the dedicated policy handoff")
@@ -426,11 +448,14 @@ func dedicatedMode(arm, live string, env []string) (string, error) {
 	if swap {
 		valid = searchRole(arm, change) != ""
 	}
+	if scoped {
+		valid = arm == "gggr" || arm == "grgr"
+	}
 	if live != "" || !valid {
 		return "", fmt.Errorf("unsupported arm %s for %s", arm, mode)
 	}
 	for _, entry := range env {
-		if (swap && entry == searchSwap) || (loss && entry == localLoss) ||
+		if (scoped && entry == "CANARY_SCOPED_PROCESSOR=true") || (swap && entry == searchSwap) || (loss && entry == localLoss) ||
 			(pages && entry == searchPages) || (change != "" && entry == "CANARY_SEARCH_CHANGE="+change) {
 			continue
 		}

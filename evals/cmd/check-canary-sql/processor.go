@@ -41,7 +41,7 @@ func checkPolicyPayload(input *common.Payloads, ids map[string]string, name, ns 
 	return nil
 }
 
-func verifyProcessor(ctx context.Context, ids map[string]string, name, ns string) error {
+func verifyProcessor(ctx context.Context, dir string, ids map[string]string, name, ns string) error {
 	return inspect(ctx, os.Getenv("DBNAME"), func(tx pgx.Tx) error {
 		var rid string
 		err := tx.QueryRow(ctx, `SELECT encode(e.run_id,'hex')::uuid::text FROM executions e JOIN namespaces n ON e.namespace_id=n.id
@@ -49,6 +49,58 @@ WHERE n.name='temporal-system' AND e.workflow_id LIKE 'parent-close-policy-workf
 AND (SELECT count(*) FROM executions WHERE workflow_id LIKE 'parent-close-policy-workflow-%')=1`).Scan(&rid)
 		if err != nil {
 			return fmt.Errorf("expected one processor: %w", err)
+		}
+		var owner string
+		var original *common.Payloads
+		if os.Getenv("CANARY_SCOPED_PROCESSOR") == "true" {
+			var runs []string
+			var peers map[string]struct {
+				PID   int
+				Scope string
+			}
+			if err := read(dir, "before.json", &peers); err != nil {
+				return err
+			}
+			w := peers["worker"]
+			if err := read(dir, "processor.json", &runs); err != nil || len(runs) != 3 || runs[0] != rid || runs[2] != w.Scope || w.Scope == "temporal-system" || w.PID <= 0 {
+				return fmt.Errorf("invalid processor ledger %v", runs)
+			}
+			owner = fmt.Sprintf("temporal-system@rust-global-%d@%s", w.PID, w.Scope)
+			var source history.History
+			if err := read(dir, rid+".json", &source); err != nil {
+				return err
+			}
+			if len(source.Events) != 3 || source.Events[2].EventType != enum.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED {
+				return fmt.Errorf("source was not pending")
+			}
+			original = source.Events[1].GetWorkflowExecutionSignaledEventAttributes().GetInput()
+			for i, scope := range []string{"temporal-system", w.Scope} {
+				var sdk, sql history.History
+				if err := read(dir, runs[i]+".json", &sdk); err != nil {
+					return err
+				}
+				var next int64
+				if err := tx.QueryRow(ctx, `SELECT next_event_id FROM executions e JOIN namespaces n ON e.namespace_id=n.id
+WHERE n.name=$1 AND e.run_id=uuid_send($2::text::uuid)`, scope, runs[i]).Scan(&next); err != nil {
+					return err
+				}
+				rows, err := query[node](ctx, tx, historyNodesSQL, runs[i])
+				if err != nil {
+					return err
+				}
+				for _, row := range rows {
+					var batch history.History
+					if err := proto.Unmarshal(row.Data, &batch); err != nil {
+						return err
+					}
+					sql.Events = append(sql.Events, batch.Events...)
+				}
+				if next != int64(len(sdk.Events)+1) || !proto.Equal(&sql, &sdk) {
+					return fmt.Errorf("processor history changed %s", scope)
+				}
+			}
+			fmt.Printf("unconsumed system run=%s scoped owner=%s\n", rid, owner)
+			rid = runs[1]
 		}
 		nodes, err := query[node](ctx, tx, historyNodesSQL, rid)
 		if err != nil {
@@ -67,10 +119,21 @@ AND (SELECT count(*) FROM executions WHERE workflow_id LIKE 'parent-close-policy
 				}
 				next++
 				counts[e.EventType]++
+				if owner != "" {
+					if a := e.GetWorkflowTaskStartedEventAttributes(); a != nil && a.Identity != owner {
+						return fmt.Errorf("wrong workflow owner %q", a.Identity)
+					}
+					if a := e.GetActivityTaskStartedEventAttributes(); a != nil && (a.Identity != owner || a.Attempt != 1) {
+						return fmt.Errorf("wrong activity owner or attempt %v", a)
+					}
+				}
 				if a := e.GetWorkflowExecutionStartedEventAttributes(); a != nil && a.WorkflowType.GetName() != "temporal-sys-parent-close-policy-workflow" {
 					return fmt.Errorf("wrong processor type")
 				}
 				if a := e.GetWorkflowExecutionSignaledEventAttributes(); a != nil {
+					if owner != "" && !proto.Equal(original, a.Input) {
+						return fmt.Errorf("changed scoped signal")
+					}
 					if a.SignalName != "ParentClosePolicyProcessorChannelName" {
 						return fmt.Errorf("wrong processor signal %s", a.SignalName)
 					}
@@ -92,6 +155,9 @@ AND (SELECT count(*) FROM executions WHERE workflow_id LIKE 'parent-close-policy
 			if counts[kind] != 1 {
 				return fmt.Errorf("processor %s expected one %s: %v", rid, kind, counts)
 			}
+		}
+		if owner != "" && (counts[enum.EVENT_TYPE_WORKFLOW_TASK_STARTED] < 2 || counts[enum.EVENT_TYPE_ACTIVITY_TASK_STARTED] != 1) {
+			return fmt.Errorf("missing scoped worker starts")
 		}
 		fmt.Printf("processor run=%s events=%d one signal and activity targeting three children, eight excluded\n", rid, next-1)
 		return nil

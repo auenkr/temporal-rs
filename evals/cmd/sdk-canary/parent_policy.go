@@ -96,6 +96,11 @@ func policyCanary(ctx context.Context, c client.Client, ns, dir string) error {
 		return fmt.Errorf("parent result %v: %v", ids, err)
 	}
 	ids[parent] = r.GetRunID()
+	if scope := os.Getenv("CANARY_PROCESSOR_NAMESPACE"); scope != "" {
+		if err := scopedProcessor(ctx, c, dir, scope, ids); err != nil {
+			return err
+		}
+	}
 	replay := worker.NewWorkflowReplayer()
 	replay.RegisterWorkflow(parentFn)
 	replay.RegisterWorkflow(CancelTarget)

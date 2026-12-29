@@ -101,7 +101,7 @@ func checkChildCancel(dir string) error {
 		s.Current[i].Status = old
 	}
 	if policies && len(names) == 12 {
-		if err := verifyProcessor(ctx, ids, l.Namespace, s.Namespace); err != nil {
+		if err := verifyProcessor(ctx, dir, ids, l.Namespace, s.Namespace); err != nil {
 			return err
 		}
 		fmt.Println("child SQL verified 12 executions, histories, current and visibility rows, 12 rejected stale pointers")

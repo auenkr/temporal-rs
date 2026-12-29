@@ -4,6 +4,19 @@ import "testing"
 
 func TestDedicatedMode(t *testing.T) {
 	const count = "CANARY_POLICY_CHILDREN=11"
+	const scoped = "CANARY_SCOPED_PROCESSOR=true"
+	for _, flags := range [][]string{{scoped}, {policyHistory, scoped}, {childHistory, scoped, count}, {policyHistory, scoped, count, localLoss}} {
+		if _, err := dedicatedMode("gggr", "", flags); err == nil {
+			t.Fatal("accepted invalid scoped processor options", flags)
+		}
+	}
+	for _, arm := range []string{"gggr", "grgr", "gggg", "grgg", "rrrr"} {
+		mode, err := dedicatedMode(arm, "", []string{policyHistory, count, scoped})
+		valid := arm == "gggr" || arm == "grgr"
+		if valid != (err == nil && mode == policyHistory) {
+			t.Fatalf("scoped processor %s: %q %v", arm, mode, err)
+		}
+	}
 	for _, flags := range [][]string{{count}, {childHistory, count}, {policyHistory, "CANARY_POLICY_CHILDREN=9"}} {
 		if _, err := dedicatedMode("gggg", "", flags); err == nil {
 			t.Fatal("accepted invalid policy options", flags)
