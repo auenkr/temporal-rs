@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"os"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,11 +22,10 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func resetChildRedirect(ctx context.Context, active *restoreCluster, db *workerCluster, name, ns string) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+func resetChildRedirect(suite context.Context, active *restoreCluster, db *workerCluster, name, ns, target string, deleted bool) error {
+	ctx, cancel := context.WithTimeout(suite, 3*time.Minute)
 	defer cancel()
 	parent, child := smokeStartRequest(name), smokeStartRequest(name)
-	deleted := os.Getenv("REAPPLY_CHILD_RETENTION") == "true"
 	if deleted {
 		parent.WorkflowExecutionTimeout = durationpb.New(5 * time.Minute)
 		child.WorkflowExecutionTimeout = durationpb.New(5 * time.Minute)
@@ -110,6 +109,11 @@ func resetChildRedirect(ctx context.Context, active *restoreCluster, db *workerC
 		}
 		want = fmt.Sprintf("workflow execution not found for workflow ID %q and run ID %q", base.WorkflowId, base.RunId)
 		fmt.Printf("removed recorded parent=%s current=%s\n", base.RunId, current.RunId)
+	}
+	if target != "" {
+		if err := swapPendingChild(suite, ctx, active, db, parent, base, current, execution, target, deleted); err != nil {
+			return err
+		}
 	}
 	conn, err := grpc.NewClient("passthrough:///127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
 	if err != nil {
@@ -225,6 +229,54 @@ WHERE e.run_id=decode('%x','hex') AND e.next_event_id=10 AND c.status=1 AND p.in
 		}
 		fmt.Printf("unrelated current protected parent=%s child=%s stale=%s\n", reused.RunId, next.RunId, execution.RunId)
 	}
-	fmt.Printf("child redirect verified original=%s current=%s child=%s\n", base.RunId, current.RunId, execution.RunId)
+	fmt.Printf("child redirect verified original=%s current=%s child=%s target=%s deleted=%t\n", base.RunId, current.RunId, execution.RunId, target, deleted)
+	return nil
+}
+
+// Keep the child unpolled until the replacement has taken the parent shard.
+func swapPendingChild(suite, ctx context.Context, active *restoreCluster, db *workerCluster, parent *wf.StartWorkflowExecutionRequest, base, current, child *common.WorkflowExecution, target string, deleted bool) error {
+	b, p, c := uuid.MustParse(base.RunId), uuid.MustParse(current.RunId), uuid.MustParse(child.RunId)
+	snapshot := func() (string, int64, error) {
+		row, err := db.sql(ctx, fmt.Sprintf(`SELECT e.db_record_version,encode(m.data,'hex'),encode(k.data,'hex'),
+(SELECT count(*) FROM executions WHERE run_id=decode('%x','hex'))
+FROM executions e JOIN current_executions pc USING (shard_id,namespace_id,workflow_id,run_id)
+JOIN child_execution_info_maps m USING (shard_id,namespace_id,workflow_id,run_id)
+JOIN executions k ON k.namespace_id=e.namespace_id AND k.run_id=decode('%x','hex')
+JOIN current_executions kc ON kc.shard_id=k.shard_id AND kc.namespace_id=k.namespace_id AND kc.workflow_id=k.workflow_id AND kc.run_id=k.run_id
+WHERE e.run_id=decode('%x','hex') AND pc.status=1 AND kc.status=1 AND e.next_event_id=11 AND k.next_event_id=3 AND m.initiated_id=5`, b[:], c[:], p[:]))
+		if err != nil {
+			return "", 0, err
+		}
+		var version int64
+		var pendingHex, childHex string
+		var remaining int
+		if _, err := fmt.Sscan(strings.ReplaceAll(row, "|", " "), &version, &pendingHex, &childHex, &remaining); err != nil {
+			return "", 0, fmt.Errorf("read pending linkage: %w", err)
+		}
+		var pending persistence.ChildExecutionInfo
+		var info persistence.WorkflowExecutionInfo
+		data, err := hex.DecodeString(pendingHex)
+		if err != nil || proto.Unmarshal(data, &pending) != nil || pending.StartedWorkflowId != child.WorkflowId || pending.StartedRunId != child.RunId || pending.InitiatedEventId != 5 || pending.StartedEventId != 6 {
+			return "", 0, fmt.Errorf("pending link %v", &pending)
+		}
+		data, err = hex.DecodeString(childHex)
+		if err != nil || proto.Unmarshal(data, &info) != nil || info.ParentWorkflowId != base.WorkflowId || info.ParentRunId != base.RunId || info.ParentInitiatedId != 5 || info.ParentInitiatedVersion != pending.Version || (remaining == 0) != deleted {
+			return "", 0, fmt.Errorf("child link parent=%s initiated=%d version=%d pending=%d remaining=%d", info.ParentRunId, info.ParentInitiatedId, info.ParentInitiatedVersion, pending.Version, remaining)
+		}
+		return row, version, nil
+	}
+	before, version, err := snapshot()
+	if err != nil {
+		return err
+	}
+	swap := resetSwap{target: target, nextID: 11}
+	// launch uses exec.CommandContext. The next case needs this same owner.
+	if err := swap.replace(suite, active, db, parent, current.RunId, version); err != nil {
+		return err
+	}
+	if after, _, err := snapshot(); err != nil || before != after {
+		return fmt.Errorf("pending child linkage changed during replacement: %v", err)
+	}
+	fmt.Printf("child linkage preserved target=%s deleted=%t original=%s current=%s child=%s version=%d\n", target, deleted, base.RunId, current.RunId, child.RunId, version)
 	return nil
 }
