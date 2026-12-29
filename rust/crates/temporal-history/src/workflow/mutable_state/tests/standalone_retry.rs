@@ -404,15 +404,27 @@ fn standalone_visibility_fences_open_task_after_close() {
     use crate::engine::background::visibility_base;
     let (mut state, _) = eager(Duration::HOUR, Some(Duration::MINUTE));
     let open = state.insert_tasks()[&Category::VISIBILITY][0].clone();
-    let TaskKind::Chasm(start) = &open.kind else { panic!("expected CHASM visibility") };
+    let TaskKind::Chasm(start) = &open.kind else {
+        panic!("expected CHASM visibility")
+    };
     let mut base = visibility_base(&state, &open, 7);
     assert!(state.activity_visibility(&start.info, &mut base).unwrap());
-    assert_eq!(base.search_attributes.unwrap().indexed_fields["TemporalLowCardinalityKeyword01"].data, r#""Running""#);
-    state.apply_standalone(&Token::default(), Update::Terminate(Default::default())).unwrap();
+    assert_eq!(
+        base.search_attributes.unwrap().indexed_fields["TemporalLowCardinalityKeyword01"].data,
+        r#""Running""#
+    );
+    state
+        .apply_standalone(&Token::default(), Update::Terminate(Default::default()))
+        .unwrap();
     let close = &state.insert_tasks()[&Category::VISIBILITY][1];
-    let TaskKind::Chasm(end) = &close.kind else { panic!("expected CHASM visibility") };
+    let TaskKind::Chasm(end) = &close.kind else {
+        panic!("expected CHASM visibility")
+    };
     let mut base = visibility_base(&state, close, 7);
     assert!(!state.activity_visibility(&start.info, &mut base).unwrap());
     assert!(state.activity_visibility(&end.info, &mut base).unwrap());
-    assert_eq!(base.search_attributes.unwrap().indexed_fields["TemporalLowCardinalityKeyword01"].data, r#""Terminated""#);
+    assert_eq!(
+        base.search_attributes.unwrap().indexed_fields["TemporalLowCardinalityKeyword01"].data,
+        r#""Terminated""#
+    );
 }

@@ -5,7 +5,9 @@ use temporal_chasm::visibility::{component_id, task_id};
 use temporal_persistence::serialization::encode;
 use temporal_persistence_visibility_manager::VisibilityRequestBase;
 use temporal_proto::temporal::api::common::v1::SearchAttributes;
-use temporal_proto::temporal::server::api::persistence::v1::{ChasmTaskInfo, ChasmVisibilityTaskData};
+use temporal_proto::temporal::server::api::persistence::v1::{
+    ChasmTaskInfo, ChasmVisibilityTaskData,
+};
 use temporal_searchattribute::encode_keyword;
 
 const PATH: &str = "Visibility";
@@ -19,10 +21,15 @@ impl MutableState {
         } else {
             ChasmVisibilityData::default()
         };
-        data.transition_count = data.transition_count.checked_add(1)
+        data.transition_count = data
+            .transition_count
+            .checked_add(1)
             .ok_or_else(|| Error::internal("activity visibility counter overflow"))?;
         self.activity_node(PATH, Some(component_id()), &data);
-        let node = self.chasm_nodes.get_mut(PATH).expect("visibility node just written");
+        let node = self
+            .chasm_nodes
+            .get_mut(PATH)
+            .expect("visibility node just written");
         let initial = node.metadata.initial_versioned_transition;
         let transition = node.metadata.last_update_versioned_transition;
         let Some(Attributes::ComponentAttributes(attrs)) = &mut node.metadata.attributes else {
@@ -31,9 +38,12 @@ impl MutableState {
         let logical = PureTask {
             type_id: task_id(),
             scheduled_time: Some(to_proto_timestamp(crate::time::ZERO)),
-            data: Some(encode(&ChasmVisibilityTaskData {
-                transition_count: data.transition_count,
-            }).into()),
+            data: Some(
+                encode(&ChasmVisibilityTaskData {
+                    transition_count: data.transition_count,
+                })
+                .into(),
+            ),
             versioned_transition: transition,
             versioned_transition_offset: 0,
             physical_task_status: 1,
@@ -66,13 +76,15 @@ impl MutableState {
         task: &ChasmTaskInfo,
         base: &mut VisibilityRequestBase,
     ) -> Result<bool> {
-        if task.type_id != task_id() || task.path != [PATH] || self.root_archetype() != archetype() {
+        if task.type_id != task_id() || task.path != [PATH] || self.root_archetype() != archetype()
+        {
             return Ok(false);
         }
         let Some(node) = self.chasm_nodes.get(PATH) else {
             return Ok(false);
         };
-        if node.metadata.initial_versioned_transition != task.component_initial_versioned_transition {
+        if node.metadata.initial_versioned_transition != task.component_initial_versioned_transition
+        {
             return Ok(false);
         }
         let Some(Attributes::ComponentAttributes(attrs)) = node.metadata.attributes.as_ref() else {
@@ -98,10 +110,15 @@ impl MutableState {
             logical.data.as_ref()
         } else {
             task.data.as_ref()
-        }.ok_or_else(|| Error::internal("missing activity visibility task data"))?;
+        }
+        .ok_or_else(|| Error::internal("missing activity visibility task data"))?;
         let pending = ChasmVisibilityTaskData::decode(&payload.data[..])
             .map_err(|e| Error::internal(e.to_string()))?;
-        if pending.transition_count != self.activity_data::<ChasmVisibilityData>(PATH)?.transition_count {
+        if pending.transition_count
+            != self
+                .activity_data::<ChasmVisibilityData>(PATH)?
+                .transition_count
+        {
             return Ok(false);
         }
         let info = self.standalone_info(false)?;
@@ -114,9 +131,18 @@ impl MutableState {
                 fields.insert(name.to_owned(), value);
             }
         }
-        fields.insert("TemporalNamespaceDivision".into(), encode_keyword(&archetype().to_string()));
-        fields.insert("TemporalKeyword01".into(), encode_keyword(&info.activity_type.unwrap_or_default().name));
-        fields.insert("TemporalLowCardinalityKeyword01".into(), encode_keyword(&ActivityExecutionStatus::go_name_of(info.status)));
+        fields.insert(
+            "TemporalNamespaceDivision".into(),
+            encode_keyword(&archetype().to_string()),
+        );
+        fields.insert(
+            "TemporalKeyword01".into(),
+            encode_keyword(&info.activity_type.unwrap_or_default().name),
+        );
+        fields.insert(
+            "TemporalLowCardinalityKeyword01".into(),
+            encode_keyword(&ActivityExecutionStatus::go_name_of(info.status)),
+        );
         base.search_attributes = Some(attrs);
         base.task_queue = info.task_queue;
         base.execution_time = time_value(info.execution_time.as_ref());

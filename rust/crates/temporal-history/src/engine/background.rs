@@ -119,7 +119,8 @@ impl WorkflowApi {
         let chasm = match &task.kind {
             TaskKind::Chasm(c)
                 if c.info.archetype_id == temporal_chasm::scheduler::archetype()
-                    || c.info.archetype_id == crate::workflow::mutable_state::standalone::archetype()
+                    || c.info.archetype_id
+                        == crate::workflow::mutable_state::standalone::archetype()
                     || c.info.archetype_id
                         == temporal_chasm::type_id::generate_type_id(
                             "nexusoperation.operation",

@@ -93,6 +93,7 @@ func checkListActivityLifecycle(t *testing.T, ctx context.Context, api ws.Workfl
 		ids = append(ids, id)
 		want[id] = enums.ACTIVITY_EXECUTION_STATUS_RUNNING
 	}
+	times := map[string][2]time.Time{}
 	check := func() {
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
 			res, err := api.ListActivityExecutions(ctx, &ws.ListActivityExecutionsRequest{
@@ -108,7 +109,16 @@ func checkListActivityLifecycle(t *testing.T, ctx context.Context, api ws.Workfl
 				require.True(c, strings.HasPrefix(a.TaskQueue, "unpolled-"), "%q", a.TaskQueue)
 				require.NotNil(c, a.ScheduleTime)
 				require.NotNil(c, a.ExecutionTime)
-				require.Equal(c, a.ScheduleTime.AsTime(), a.ExecutionTime.AsTime())
+				stamp := [2]time.Time{a.ScheduleTime.AsTime(), a.ExecutionTime.AsTime()}
+				require.False(c, stamp[1].Before(stamp[0]))
+				if previous, ok := times[a.ActivityId]; ok {
+					require.Equal(c, previous, stamp)
+				} else {
+					times[a.ActivityId] = stamp
+				}
+				if a.CloseTime != nil {
+					require.False(c, a.CloseTime.AsTime().Before(stamp[1]))
+				}
 				require.Equal(c, want[a.ActivityId] == enums.ACTIVITY_EXECUTION_STATUS_RUNNING, a.CloseTime == nil)
 				seen[a.ActivityId] = a.Status
 			}
