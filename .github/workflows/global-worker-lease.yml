@@ -23,10 +23,6 @@ jobs:
         history: ${{ fromJSON((!inputs.peers || inputs.peers == 'crash') && '["go"]' || '["go","rust"]') }}
         peers: ${{ fromJSON(inputs.peers == 'split' && '["go-rust","rust-go"]' || inputs.peers == 'rust' && '["rust"]' || '["go"]') }}
         replacement: ${{ fromJSON((!inputs.peers || inputs.peers == 'crash') && '["go","rust","overlay"]' || '["none"]') }}
-        exclude:
-          - replacement: rust
-          - worker: go
-            replacement: overlay
     services:
       postgres:
         image: postgres:17.5
