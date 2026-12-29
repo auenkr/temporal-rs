@@ -1,8 +1,5 @@
 name: Public SDK history and visibility archival
 on:
-  push:
-    branches: [wip/dec29-acb703-history-prearchive]
-    paths: [.github/workflows/temporal-sdk-archive.yml]
   workflow_dispatch:
     inputs:
       replace_history:
@@ -36,7 +33,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      CANARY_PREARCHIVE: ${{ (github.event_name == 'push' || inputs.replace_history) && 'true' || 'false' }}
+      CANARY_PREARCHIVE: ${{ inputs.replace_history && 'true' || 'false' }}
       CANARY_ARCHIVE_HISTORY: ${{ inputs.transfer_history && 'true' || 'false' }}
       CANARY_ARCHIVE_CURSOR: ${{ inputs.transfer_cursor && 'true' || 'false' }}
       CANARY_ARCHIVE_SWAP: ${{ (inputs.transfer_history || inputs.transfer_cursor || inputs.replace_frontend) && 'true' || 'false' }}
