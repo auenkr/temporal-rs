@@ -9,7 +9,7 @@ route from 3fd3f7728 via 934c9b71b already includes the soak SQL code.
 
 The earlier manual base was assembled on a35b44979 with 1f8128db4,
 1e8cbed63, 3510a2e92, a8bf5ead0 and 3fd3f7728. The candidate
-contains nine workflows with workflow_dispatch only. It includes the
+contains twelve workflows with workflow_dispatch only. It includes the
 common SQL checker once. Do not also pick the individual development
 branches or validation triggers. No production service files changed.
 
@@ -31,6 +31,9 @@ branches or validation triggers. No production service files changed.
 | Temporal SDK Frontend cursor transfer | none | Resume the saved public history cursor across four graceful Frontend replacements |
 | Temporal SDK open cursor transfer | none | Append twice during traversal and replace Frontend with Go History held fixed |
 | Temporal SDK open cursor with Rust History | none | Compare pinned Go with Frontend replacement and a fixed Rust History owner |
+| Temporal SDK open cursor across History replacements | none | Replace History gracefully behind Go Frontend after two settled appends |
+| Temporal SDK open cursor after History SIGKILL | none | Recover each History owner after abrupt loss behind Rust Frontend |
+| Temporal SDK in-flight append recovery | none | Retry identical signals interrupted before insert and after commit |
 | Public workflow batch cancellation | none | Cancel three explicit workflow runs with Go or Rust system Worker and preserve the untargeted control |
 | Public workflow batch cancellation | visibility_query | Select three of five application workflows and trace the system Worker listing pages |
 | Public workflow batch cancellation | capped_query | Apply a namespace page cap of two and verify both system Workers follow the cursor |
@@ -385,7 +388,7 @@ Frontend page-cap experiment is separate.
 
 ## Namespace-capped query integration
 
-On ed29bd780 take **f85436bcc**, **b835b6a88** and this note. These
+On ed29bd780 take **f85436bcc**, **b835b6a88** and **8ea94de00**. These
 include 4840830ea and 9a9a17790 once. The original explicit-target
 mode remains the default. visibility_query selects the uncapped query
 with a Rust Worker page-size override. capped_query implies query mode
@@ -417,3 +420,42 @@ rejected invalid configurations before startup, including the prior
 mode exclusions and a non-Worker service mix. The replay ran no
 services and queried no databases. The original jobs supplied SQL
 evidence. Exclude the temporary replay branch from integration.
+
+## History ownership and append recovery
+
+On 8ea94de00 take **fb9a1319e** and this note. The first integrates
+the net change from f082af208 through c48902727. Skip the individual
+development triggers. The live launcher preserves both held SQL hooks
+and the existing activity and signal-wait checks. The new modes use
+their own cursor evidence. They exclude held SQL, ordinary crash mode
+and fixed Rust History. All three start with their own all-Go control.
+
+| Source | Run | Artifact | Revision | Frontend during History replacement |
+|---|---|---|---|---|
+| [Graceful](temporal-sdk-history-swap-cursor.md) | 52478463017 | 18127102875 | 299b331b3 | Go |
+| [SIGKILL after settlement](temporal-sdk-history-crash-cursor.md) | 52480614753 | 18127128435 | 940a906da | Rust |
+| [In-flight signal](temporal-sdk-append-boundary.md) | 52482991118 | 18129491235 | cf90f83d1 | Rust |
+
+All three use CANARY_OPEN_CURSOR and CANARY_SWAP_HISTORY. The abrupt
+cases add CANARY_CURSOR_CRASH. Only the last adds CANARY_APPEND_FAULT.
+The source fixture blocked the first Go insert before killing History.
+Rust retried with the same request ID and added one signal. The second
+fault withheld the commit reply from Rust after persistence. Go retried
+with the same request ID and added no second copy. Each settled request
+had one signal and one deduplication row. This covers one direction per
+boundary. Reverse directions and database loss are outside this revision.
+
+[Actions 52484851649, job 162368158114](https://github.com/auenkr/temporal-rs/actions/runs/52484851649/job/162368158114)
+passed at 46c38e6da, adding only the temporary verifier to fb9a1319e.
+It built the servers and tools and checked twelve manual triggers.
+The three new sources each passed 18 closed runs with 54, 62 and 70
+public or fixture rejections respectively. All six retained SQL reports
+matched the expected namespace and counts. Each traversal resumed at
+57 and 142, reached 336 open events and closed with 361. The append
+case showed 328 and 336 events before the respective retries.
+
+The 20-source replay also exercised the earlier Frontend, live, static,
+soak, application loss and batch controls, including the eleven batch
+launcher exclusions. Eight further invalid History configurations were
+rejected before startup. The job used retained artifacts only and did
+not start a cluster or query a database.
