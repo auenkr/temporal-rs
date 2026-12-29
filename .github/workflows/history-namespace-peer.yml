@@ -1,7 +1,5 @@
 name: History namespace peer
 on:
-  push:
-    branches: [wip/dec29-47e84f]
   workflow_dispatch:
     inputs:
       dual_backoff:
@@ -18,7 +16,6 @@ jobs:
       fail-fast: false
       matrix:
         history: [go, rust]
-        dual: [false, true]
     services:
       postgres:
         image: postgres:17.5
@@ -40,7 +37,7 @@ jobs:
       EVALS_SCENARIO: namespace_peer
       DYNAMIC_CONFIG: config/global-restore.yaml
       RESTORE_RUST_PEERS: ${{ matrix.history == 'rust' && 'sender' || 'go' }}
-      NAMESPACE_DUAL_BACKOFF: ${{ matrix.dual }}
+      NAMESPACE_DUAL_BACKOFF: ${{ inputs.dual_backoff }}
       NAMESPACE_PEER_COLD: 'true'
       ACTIVE_REAPPLY_RESTART: 'true'
     steps:
@@ -97,6 +94,6 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: history-namespace-peer-${{ matrix.history }}-${{ matrix.dual }}
+          name: history-namespace-peer-${{ matrix.history }}
           path: results/
           retention-days: 7
