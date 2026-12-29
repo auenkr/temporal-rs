@@ -18,8 +18,6 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
 
-const inboundFrontend = "http://127.0.0.1:7243"
-
 type inboundOperation struct {
 	receiver *historyNexusLoopback
 	state    enums.NexusOperationExecutionStatus
@@ -58,7 +56,7 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 	if err != nil {
 		return err
 	}
-	callback := inboundFrontend + "/namespaces/" + env.Namespace + "/nexus/callback"
+	callback := callbackFrontend() + "/namespaces/" + env.Namespace + "/nexus/callback"
 	var cases []*inboundOperation
 	defer func() {
 		for _, op := range cases {
@@ -127,11 +125,24 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	defer client.CloseIdleConnections()
+	liveEnv := env
+	native := os.Getenv("NEXUS_NATIVE_HTTPS") == "true"
+	if native {
+		liveEnv, err = trustedCallback(ctx, env, client.Transport.(*http.Transport))
+		if err != nil {
+			return err
+		}
+		defer liveEnv.Client.Close()
+		next["frontend"] = env.Cluster.PIDs()["frontend"]
+		if next["frontend"] <= 0 || next["frontend"] == original["frontend"] {
+			return fmt.Errorf("missing native TLS Frontend replacement")
+		}
+	}
 	for _, op := range cases {
 		if err := op.deliver(ctx, client); err != nil {
 			return fmt.Errorf("%s: %w", op.wire, err)
 		}
-		if err := op.verify(ctx, env); err != nil {
+		if err := op.verify(ctx, liveEnv); err != nil {
 			return fmt.Errorf("%s live: %w", op.wire, err)
 		}
 		for _, peer := range cases {
@@ -140,8 +151,14 @@ func inboundRound(ctx context.Context, env *Env, from, to string, successorTLS b
 			}
 		}
 	}
-	if live := env.Cluster.PIDs(); live["history"] != next["history"] || live["frontend"] != original["frontend"] {
+	if live := env.Cluster.PIDs(); live["history"] != next["history"] || live["frontend"] != next["frontend"] {
 		return fmt.Errorf("owner changed during callbacks")
+	}
+	if native {
+		fmt.Printf("Native HTTPS %s->%s frontend=%s trusted=15 wrongIP=blocked unknownCA=blocked grpc=verified\n", from, to, os.Getenv("FRONTEND_IMPL"))
+		if err := env.Cluster.SwapQuotaFrontend(ctx, os.Getenv("FRONTEND_IMPL")); err != nil {
+			return err
+		}
 	}
 	if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 		return err
@@ -200,11 +217,11 @@ func (op *inboundOperation) deliver(ctx context.Context, client *http.Client) er
 		name, url, token string
 		code             int
 	}{
-		{"wrong namespace", inboundFrontend + "/namespaces/wrong/nexus/callback", op.token, 400},
+		{"wrong namespace", callbackFrontend() + "/namespaces/wrong/nexus/callback", op.token, 400},
 		{"malformed token", op.receiver.callback, "malformed", 400},
 		{"completion", op.receiver.callback, op.token, 200},
 		{"duplicate", op.receiver.callback, op.token, 400},
-		{"alternate route", inboundFrontend + "/nexus/callback", op.token, 400},
+		{"alternate route", callbackFrontend() + "/nexus/callback", op.token, 400},
 	} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, step.url, strings.NewReader(body))
 		if err != nil {
@@ -220,6 +237,9 @@ func (op *inboundOperation) deliver(ctx context.Context, client *http.Client) er
 		}
 		_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
 		resp.Body.Close()
+		if os.Getenv("NEXUS_NATIVE_HTTPS") == "true" && (resp.TLS == nil || len(resp.TLS.VerifiedChains) == 0 || resp.Request.URL.Scheme != "https") {
+			return fmt.Errorf("%s missing verified HTTPS response", step.name)
+		}
 		if err != nil || resp.StatusCode != step.code {
 			return fmt.Errorf("%s HTTP %d want %d: %v", step.name, resp.StatusCode, step.code, err)
 		}
