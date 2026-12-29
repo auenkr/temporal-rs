@@ -11,6 +11,7 @@ mod factory;
 mod history;
 mod namespace;
 mod nexus;
+mod pool_metrics;
 mod queue;
 mod queue_v2;
 #[cfg(test)]
@@ -20,5 +21,5 @@ mod task;
 mod task_queue_id;
 mod user_data;
 
-pub use config::{DbKind, connect};
+pub use config::{DbKind, connect, connect_with_metrics};
 pub use factory::SqlFactory;

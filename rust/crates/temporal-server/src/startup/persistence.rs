@@ -152,7 +152,7 @@ async fn factory(
     let cluster = cluster_name(config);
     let stores: Arc<dyn DataStoreFactory> = match main_store(&config.persistence)? {
         MainStore::Sql(sql) => Arc::new(
-            SqlFactory::new(sql, cluster)
+            SqlFactory::with_metrics(sql, cluster, &interceptor.metrics)
                 .await
                 .map_err(|error| error.to_string())?,
         ),

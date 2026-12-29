@@ -1,8 +1,8 @@
 name: Store names
-# Compares the store names and store metrics that Go and Rust Frontends report with each SQL plugin.
+# Compares the store names, store metrics and connection pool metrics of Go and Rust with each SQL plugin.
 on:
   push:
-    branches: [worker/pgx-store-name]
+    branches: [worker/pgx-store-name, worker/sql-pool-metrics]
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
 
@@ -91,13 +91,16 @@ jobs:
             sqlite) ;; # The first server creates the tables.
           esac
           wait "$rust"
-      - name: Compare store names
+      - name: Compare store names and pool metrics
         working-directory: evals
         shell: bash
+        env:
+          STORE_CONTAINER: ${{ job.services.postgres.id || job.services.mysql.id }}
         run: |
           set -o pipefail
-          go test -count=1 -timeout 25m -v -run '^TestStoreNames$' ./cmd/evals | tee "$RESULTS/compare.log"
+          go test -count=1 -timeout 25m -v -run '^(TestStoreNames|TestPoolMetrics)$' ./cmd/evals | tee "$RESULTS/compare.log"
           grep -q '^--- PASS: TestStoreNames' "$RESULTS/compare.log"
+          grep -q '^--- PASS: TestPoolMetrics' "$RESULTS/compare.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

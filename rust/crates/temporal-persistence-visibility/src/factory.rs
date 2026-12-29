@@ -79,7 +79,7 @@ async fn manager_for(
 ) -> Result<Option<Arc<dyn VisibilityManager>>> {
     let (attributes, metrics) = (params.attributes.clone(), params.metrics.clone());
     let store: Arc<dyn Store> = if let Some(sql) = &store.sql {
-        let db = sql::connect(DbKind::Visibility, sql).await?;
+        let db = sql::connect_with_metrics(DbKind::Visibility, sql, &metrics).await?;
         Arc::new(SqlStore::new(db, attributes, metrics))
     } else if store.elasticsearch.is_some() {
         return Err(PersistenceError::Unimplemented(
