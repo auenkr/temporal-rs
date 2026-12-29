@@ -98,6 +98,26 @@ jobs:
             if [[ $pair != go_go ]]; then bin/evals compare results/go_go.json "results/$pair.json"; fi
           done
           test ! -s results/format.patch
+      - name: Verify idle forwarded polls still cancel both registrations
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          export MATCHING_CANCEL_ARRIVAL=false DYNAMIC_CONFIG=config/dynamicconfig.yaml
+          for pair in go_rust rust_go; do
+            export MATCHING_IMPL=${pair%_*} MATCHING_PEER=${pair#*_} MATCHING_CANCEL_RUST_PEER=false
+            if [[ $MATCHING_PEER == rust ]]; then export MATCHING_CANCEL_RUST_PEER=true; fi
+            export DBNAME="temporal_idle_$pair" VISIBILITY_DBNAME="temporal_visibility_idle_$pair"
+            bash evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            (cd evals && ../bin/evals run -label "idle_$pair" -iterations 1 \
+              -out "$RESULTS/idle_$pair.json" -logs "$RESULTS/idle_$pair-logs") 2>&1 | tee "results/idle_$pair.txt"
+            test "$(grep -c 'counts=2/0/0 healthy=2/0/0 late=2' "results/idle_$pair.txt")" = 2
+          done
+      - name: Check Matching formatting and library tests
+        if: always() && !cancelled()
+        working-directory: rust
+        run: |
+          cargo fmt -p temporal-matching -- --check
+          cargo test --locked -p temporal-matching --lib
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

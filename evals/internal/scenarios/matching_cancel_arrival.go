@@ -53,9 +53,9 @@ func (e *Env) cancelArrival(ctx context.Context, root, child pollProbe) error {
 		return err
 	}
 	svc := e.Client.WorkflowService()
-	complete := func(token []byte, command *cmd.Command) error {
+	complete := func(token []byte, identity string, command *cmd.Command) error {
 		_, err := svc.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
-			Namespace: e.Namespace, TaskToken: token, Commands: []*cmd.Command{command},
+			Namespace: e.Namespace, Identity: identity, TaskToken: token, Commands: []*cmd.Command{command},
 		})
 		return err
 	}
@@ -71,7 +71,7 @@ func (e *Env) cancelArrival(ctx context.Context, root, child pollProbe) error {
 		if err := e.isFirstDelivery(run, task.WorkflowExecution, task.Attempt); err != nil {
 			return err
 		}
-		err = complete(task.TaskToken, &cmd.Command{
+		err = complete(task.TaskToken, "transfer-eval", &cmd.Command{
 			CommandType: enum.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
 			Attributes: &cmd.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &cmd.ScheduleActivityTaskCommandAttributes{
 				ActivityId: "arrival", ActivityType: &common.ActivityType{Name: "arrival"}, TaskQueue: root.queue, Input: payload,
@@ -149,7 +149,9 @@ func (e *Env) cancelArrival(ctx context.Context, root, child pollProbe) error {
 	if err := <-done; err != nil {
 		return errors.Join(countErr, err)
 	}
+	identity := retry
 	if activity {
+		identity = "transfer-eval"
 		task, err := e.pollWorkflow(ctx, queue)
 		if err != nil {
 			return err
@@ -159,7 +161,7 @@ func (e *Env) cancelArrival(ctx context.Context, root, child pollProbe) error {
 		}
 		token = task.TaskToken
 	}
-	if err := complete(token, &cmd.Command{
+	if err := complete(token, identity, &cmd.Command{
 		CommandType: enum.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
 		Attributes:  &cmd.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &cmd.CompleteWorkflowExecutionCommandAttributes{Result: payload}},
 	}); err != nil {
@@ -185,7 +187,8 @@ func (e *Env) cancelArrival(ctx context.Context, root, child pollProbe) error {
 			return fmt.Errorf("unexpected activity history %s", raw)
 		}
 	} else if len(events) != 8 || events[2].GetWorkflowTaskStartedEventAttributes().GetIdentity() != target ||
-		events[3].GetWorkflowTaskTimedOutEventAttributes().GetStartedEventId() != 3 || events[5].GetWorkflowTaskStartedEventAttributes().GetIdentity() != retry {
+		events[3].GetWorkflowTaskTimedOutEventAttributes().GetStartedEventId() != 3 || events[4].GetWorkflowTaskScheduledEventAttributes().GetAttempt() != 2 ||
+		events[5].GetWorkflowTaskStartedEventAttributes().GetIdentity() != retry || events[6].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 6 {
 		return fmt.Errorf("unexpected workflow history %s", raw)
 	}
 	if events[len(events)-1].GetWorkflowExecutionCompletedEventAttributes() == nil {
