@@ -114,6 +114,7 @@ async fn per_host_placement_preserves_parent_registration_and_migration_queues()
         for enabled in [false, true] {
             let queues = global.queues(enabled);
             parent_registration::validate(&queues, enabled).unwrap();
+            queue_registration::validate(&queues, global.migration.as_ref()).unwrap();
             assert!(parent_registration::validate(&queues, !enabled).is_err());
             let mut expected = vec![
                 DEFAULT_WORKER_TASK_QUEUE,
