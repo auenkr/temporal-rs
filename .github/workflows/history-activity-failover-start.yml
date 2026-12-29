@@ -1,9 +1,6 @@
 name: History activity starts across failover
 on:
   workflow_dispatch:
-  push:
-    branches: [t3/claude-history-activity-retries]
-    paths: ['rust/**', 'evals/**', '.github/workflows/history-activity-failover-start.yml']
 permissions:
   contents: read
 concurrency:
