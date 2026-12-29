@@ -594,7 +594,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "matching_force" {
 		selected = []scenarios.Scenario{scenarios.MatchingForce()}
 	}
-	if scenario := os.Getenv("EVALS_SCENARIO"); scenario == "matching_hosts" || scenario == "matching_eviction" {
+	if scenario := os.Getenv("EVALS_SCENARIO"); scenario == "matching_hosts" || scenario == "matching_eviction" || scenario == "matching_cancel_fanout" {
 		peerImpl := getenv("MATCHING_PEER", cluster.Go)
 		peer, err := c.StartMatchingPeer(peerImpl)
 		if err != nil {
@@ -645,6 +645,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_polls" {
 		selected = []scenarios.Scenario{scenarios.MatchingPolls()}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_eager_budget" {
+		selected = []scenarios.Scenario{scenarios.MatchingEagerBudget()}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_poll_restart" {
 		selected = []scenarios.Scenario{scenarios.MatchingPollRestart()}

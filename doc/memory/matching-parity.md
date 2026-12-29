@@ -2,6 +2,65 @@
 
 Scope is pinned Go `6f1263af4e13f70502187053004d4680d582e043` versus the same cluster with only Matching replaced. Frontend, History and Worker stay in Go. All line numbers refer to this snapshot.
 
+## Follow-up evidence, 2026-12-29
+
+The line references and original run below describe the initial audit. Later
+[RPC traces](matching-trace.md) span different revisions. The
+[handler telemetry comparison](m4-matching-telemetry.md) covers the two
+counters previously missing from this snapshot, including tags and counts.
+It leaves live scraping open.
+
+* [Direct polls](matching-polls.md) cover deadlines, duplicate IDs, local
+  partition counts 0/2/0 and an unrelated surviving worker. [Grouped
+  shutdown](matching-cancel-fanout.md) adds remote rejection (52520431808),
+  lost reply after application (52522193553), Rust recipients (52524303639)
+  and real forwarding (52526123051).
+* [Concurrent arrivals](matching-cancel-arrival.md) exposed double counting
+  on Rust roots in 52528929803. Releasing registration before the History
+  call in `4962ed0a0` restored one cancellation and zero on retry in
+  52531244831. All eight started tasks recovered on attempt two.
+* [Rejected starts](matching-cancel-reject.md) cover re-registration after
+  NotFound (52534635174) and shutdown during transient start errors
+  (52537143771). Each run exercised both task types, direct and forwarded,
+  on all four Go/Rust root and peer combinations. The transient cases
+  recovered on attempt one. Sustained throttling remains open.
+
+### Eager dispatch and changing backlog
+
+I prioritized `GrantEagerDispatch` because History can start an activity
+immediately based on the result. A queue change midway through a batch
+could let later items bypass waiting work or deny them after earlier items
+on the same queue had been admitted. The earlier unrestricted 2/1 check
+could not distinguish these behaviors.
+
+Pinned Go's `getEagerDispatchBacklogPriority` in
+`service/matching/task_queue_partition_manager.go` memoizes each physical
+queue's first reading for one grant request. Rust at `217f43670` called
+`mark_alive` and read the priority again for every target. In `835f49249`
+the grant loop keys readings by physical queue identity, including empty
+results and shared default queues. A new request reads again. Distinct
+queues are sampled on first use, without a global lock or atomic snapshot.
+
+[Component job 162554574392](https://github.com/auenkr/temporal-rs/actions/runs/52539857772/job/162554574392)
+passed the Go overlay and Rust test. Between two reads the first queue
+changed from empty to priority 1 and the second from priority 2 to empty.
+Both retained the first readings within the batch and saw the changes in
+the next batch. Rust Matching passed 533 library tests with one ignored
+and passed formatting. This is a source and component comparison. No
+live race was forced between items.
+
+[Live control 52539582511](https://github.com/auenkr/temporal-rs/actions/runs/52539582511)
+passed before the change. [Live job 162554574763](https://github.com/auenkr/temporal-rs/actions/runs/52539857772/job/162554574763)
+passed on the fixed revision with the same gates. The
+[manual workflow](../../.github/workflows/matching-eager-budget.yml)
+running `matching_eager_budget`
+uses fresh PostgreSQL fixtures and Go peers. At one dispatch per second,
+an invalid final item must leave both initial tokens available. Requests
+for 4/1/1 yielded 0/1/1 for priorities 5/1/1, 2/0/0 for equal priorities
+and 1/1/0 for default/1/5. Immediate repeats yielded zero throughout
+within one second. The next live check should exercise a versioned queue
+sharing the default backlog with an actively ramping deployment.
+
 ## Runtime evidence
 
 Main CI 51923683157, artifact 17905079949, records `baseline.json` and `rust_matching.json`. Both passed 22 scenarios. Matching PID 10163 used temporal-server-go in the baseline. Candidate PID 16628 used rust/target/release/temporal-server alongside Go Frontend 16645, History 16644 and Worker 16646. Fresh databases isolate each run. Neither the mixed swaps nor the opt-in Rust Worker count here.
@@ -17,19 +76,19 @@ Go line numbers are in `go/service/matching/handler.go`. Rust lines are in `rust
 | RPC | Go | Rust | Guard | Implementation | Evidence and open check |
 |---|---:|---:|---|---|---|
 | `PollWorkflowTaskQueue` | 272 | 388 | by_id | `dispatch::poll, poll` | workflow_complete, sticky forwarding open |
-| `PollActivityTaskQueue` | 244 | 472 | by_id | `dispatch::poll, poll` | workflow_activity, reference activity_poll, cancellation race open |
+| `PollActivityTaskQueue` | 244 | 472 | by_id | `dispatch::poll, poll` | [shutdown during task arrival](matching-cancel-arrival.md) |
 | `AddWorkflowTask` | 219 | 346 | by_id | `dispatch::add, backlog` | restart_matching_with_backlog, duplicate add open |
 | `AddActivityTask` | 186 | 430 | by_id | `dispatch::add, sessions` | workflow_activity, session admission open |
-| `GrantEagerDispatch` | 210 | 103 | by_id | `eager, fc_manager` | eager token tests, wire exhaustion open |
+| `GrantEagerDispatch` | 210 | 103 | by_id | `eager, fc_manager` | [wire exhaustion and per-batch backlog reads](#eager-dispatch-and-changing-backlog) |
 | `QueryWorkflow` | 300 | 308 | by_id | `query, pending` | query, forwarded deadline open |
 | `RespondQueryTaskCompleted` | 320 | 321 | by_id | `queries.deliver` | query, duplicate or late answer open |
 | `DispatchNexusTask` | 558 | 214 | by_id | `nexus::dispatch_nexus` | direct timeout and forwarding open |
 | `PollNexusTaskQueue` | 563 | 227 | by_id | `dispatch::poll, StartedTask::Nexus` | empty long poll and cancellation open |
 | `RespondNexusTaskCompleted` | 591 | 266 | by_id | `nexus.deliver` | late response and bad token open |
 | `RespondNexusTaskFailed` | 604 | 285 | by_id | `nexus.deliver` | handler error vs failure open |
-| `CancelOutstandingPoll` | 337 | 666 | by_id | `polls.cancel` | lose_frontend_while_polling, exact cancellation open |
-| `CancelOutstandingWorkerPolls` | 345 | 674 | by_id | `worker_polls::cancel_worker_polls` | fanout partial failure open |
-| `CancelOutstandingWorkerPollsPartition` | 352 | 691 | by_id | `worker_polls::cancel_worker_polls_here` | local cancellation count open |
+| `CancelOutstandingPoll` | 337 | 666 | by_id | `polls.cancel` | [duplicate IDs](matching-polls.md), [re-registration](matching-cancel-reject.md) |
+| `CancelOutstandingWorkerPolls` | 345 | 674 | by_id | `worker_polls::cancel_worker_polls` | [Go peer faults, Rust recipient and forwarded polls on all four pairs](matching-cancel-fanout.md) |
+| `CancelOutstandingWorkerPollsPartition` | 352 | 691 | by_id | `worker_polls::cancel_worker_polls_here` | [local counts](matching-polls.md), [grouped requests](matching-cancel-fanout.md) |
 | `DescribeTaskQueue` | 361 | 76 | by_id | `describe, reachability` | reference stats_split, enhanced pagination open |
 | `DescribeTaskQueuePartition` | 409 | 138 | by_id | `partition stats, physical_queue` | reference stats_split, unloaded queue open |
 | `DescribeVersionedTaskQueues` | 392 | 90 | by_id | `describe::describe_versioned_task_queues` | cross-build aggregation open |
@@ -208,7 +267,7 @@ The 123 fields comprise 115 getters, five subscriptions and three fixed defaults
 | Namespace replication queue | `services/matching.rs::build`, `user_data_replication.rs` | Created only for global namespaces. The separate `server()` helper omits it. Verify publication and replay with Go peer consumers, including stale revisions. |
 | Nexus endpoint manager, worker registry, time and metrics | `services.rs`, `nexus_endpoints.rs`, `workers.rs`, `partition_jobs.rs`, `scale_manager` | SQL endpoint persistence, local buckets and TTL eviction, clock, metrics and dynamic config are required. Verify old cursors, expiry, new owner reload and rate changes. |
 
-## Remaining gaps and test priority
+## Original gaps and test priority at `150e81c0`
 
 1. Keep the Go-only control and swap only Matching. Capture direct per-RPC responses, status details, cancellation and persistence side effects. The 22 passing scenarios have no method-level trace. In particular the `UpdateFairnessState` empty success is deliberate in both implementations. No method is credited as fully differentially tested from descriptor registration alone.
 2. Reproduce the SQLite initialization timeout under contention. Check stale writes and actual delivery across handover. A green retry does not identify its cause. Correlate with the single-service restart scenarios separately.

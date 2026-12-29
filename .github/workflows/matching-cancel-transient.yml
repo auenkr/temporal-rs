@@ -1,0 +1,107 @@
+name: Matching recovery after transient History start failures
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      EVALS_SCENARIO: matching_cancel_fanout
+      MATCHING_CANCEL_TRANSIENT: "true"
+      MATCHING_CANCEL_ARRIVAL: "true"
+      DYNAMIC_CONFIG: ${{ github.workspace }}/results/arrival.yaml
+      MATCHING_CANCEL_FORWARD: "true"
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: |
+            evals/go.sum
+            go/go.sum
+      - name: Build pinned Go with a History start barrier
+        shell: bash
+        run: |
+          mkdir -p bin results
+          git rev-parse HEAD > results/revision
+          git -C go rev-parse HEAD > results/go-revision
+          test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
+          printf 'matching.numTaskqueueWritePartitions:\n  - value: 1\nmatching.numTaskqueueReadPartitions:\n  - value: 4\n' > "$DYNAMIC_CONFIG"
+          python3 evals/scripts/matching-transient-overlay.py
+          gofmt -d evals/internal/scenarios/matching_{hosts,cancel_fanout,cancel_recipient,cancel_forward,cancel_arrival,cancel_reject}.go evals/internal/cluster/cluster.go evals/cmd/evals/main.go > results/format.patch
+          go -C evals build -mod=readonly -o ../bin/evals ./cmd/evals
+          CGO_ENABLED=0 go -C go build -overlay="$RUNNER_TEMP/transient.json" -o "$GO_SERVER" ./cmd/server
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+          sha256sum bin/evals "$GO_SERVER" > results/binaries.sha256
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server
+          sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
+      - name: Compare both forwarding directions and same-language controls
+        shell: bash
+        run: |
+          failed=0
+          for pair in go_go go_rust rust_go rust_rust; do
+            impl=${pair%_*}
+            peer=${pair#*_}
+            export MATCHING_IMPL=$impl MATCHING_PEER=$peer MATCHING_CANCEL_RUST_PEER=false
+            if [[ $peer == rust ]]; then export MATCHING_CANCEL_RUST_PEER=true; fi
+            sha256sum -c results/binaries.sha256
+            export DBNAME="temporal_$pair" VISIBILITY_DBNAME="temporal_visibility_$pair"
+            bash evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            (cd evals && ../bin/evals run -label "$pair" -iterations 1 \
+              -out "$RESULTS/$pair.json" -logs "$RESULTS/$pair-logs") 2>&1 | tee "results/$pair.txt" || failed=1
+          done
+          test "$failed" = 0
+          for pair in go_go go_rust rust_go rust_rust; do
+            impl=${pair%_*}
+            peer=${pair#*_}
+            binary=$GO_SERVER
+            if [[ $peer == rust ]]; then binary=$RUST_SERVER; fi
+            grep -F "Matching primary=$impl " "results/$pair.txt" | grep -F "peer=$peer " | grep -F "executable=$binary"
+            test "$(grep -c 'forwarded registration worker=' "results/$pair.txt")" = 2
+            for kind in Workflow Activity; do
+              for mode in direct forwarded; do
+                test "$(grep -c "transient $kind $mode recovered=.*attempt=1 events=" "results/$pair.txt")" = 1
+              done
+            done
+            jq -e --arg impl "$impl" '.status == "passed" and (.scenarios | map(.name)) == ["matching_cancel_fanout"] and
+              .services.matching.impl == $impl and .services.frontend.impl == "go" and
+              .services.history.impl == "go" and .services.worker.impl == "go"' "results/$pair.json"
+            if [[ $pair != go_go ]]; then bin/evals compare results/go_go.json "results/$pair.json"; fi
+          done
+          test ! -s results/format.patch
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: matching-cancel-transient
+          path: results
+          if-no-files-found: error
+          retention-days: 7
