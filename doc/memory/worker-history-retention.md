@@ -72,3 +72,39 @@ Repeated request handling does not prove idempotent database effects.
 The comparison covers neither a real Admin deletion nor the race between
 reading state and issuing a request. Keep retention verification disabled
 in the server.
+
+## Seeded Admin cleanup and repeated delivery
+
+[Actions 52562240383](https://github.com/auenkr/temporal-rs/actions/runs/52562240383/job/162632225089)
+passed at `450e536aa`. The [manual fixture](../../.github/workflows/worker-history-retention-live.yml)
+starts pinned Go services and disposable PostgreSQL 17.5 with the scanner
+databases on loopback. The first run 52560645809 failed to compile the
+fixture before seeding. DescribeNamespace uses WorkflowExecutionRetentionTtl.
+
+The Go harness seeds a terminated run, a running successor sharing its
+workflow ID and a later terminated control. It captures History database
+state. The Rust client calls apply_retention with the fixture's verified
+24-hour retention and a two-hour buffer. Only its clock advances. At
+exactly 26 hours no request was sent. One nanosecond later the client
+forwarded only the exact seeded run to Go Admin on 127.0.0.1:7233.
+The second process used the same snapshot and exact target again.
+
+| Check | Before | First call | Repeated call |
+|---|---|---|---|
+| Old run | 1/0/1/1/1 | 0/0/0/0/0 | 0/0/0/0/0 |
+| Running successor | 1/1/1/1/1 | 1/1/1/1/1 | 1/1/1/1/1 |
+| Recent closed control | 1/1/1/1/1 | 1/1/1/1/1 | 1/1/1/1/1 |
+
+Columns within each cell cover execution, current execution, history tree,
+history node presence and visibility. Both controls also retained equal
+database mutable-state protobufs. History returned NotFound for the old
+run after each call. The first Admin response had no warnings. The live
+retry returned OK with exactly one warning, unlike the injected NotFound
+in the recording test. The fixture checks the full warning including IDs.
+
+> Unable to load mutable state. Skipping workflow history deletion.. Error: workflow execution not found for workflow ID "retention-b8386c14-fabe-49d8-82b0-57e5782dbad3" and run ID "01a2c29e-22a5-752f-8d0f-f0fe20a15aac"
+
+This demonstrates unchanged durable results on a repeated explicit-run
+request against Go Admin and History. It does not exercise a Rust server,
+automatic polling, real-time retention expiry or concurrent cleanup.
+No production registration or guard changed.
