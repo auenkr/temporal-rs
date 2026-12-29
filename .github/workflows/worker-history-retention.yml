@@ -1,0 +1,55 @@
+name: History scanner retention with recording Admin
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Exercise pinned Go with mocked History, registry and Admin
+        working-directory: go
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          export RETENTION_DIR="$RUNNER_TEMP/retention"
+          mkdir "$RETENTION_DIR"
+          echo "RETENTION_DIR=$RETENTION_DIR" >> "$GITHUB_ENV"
+          fixture="$GITHUB_WORKSPACE/evals/worker/testdata/history_retention_test.go"
+          gofmt -d "$fixture"
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/service/worker/scanner/history/preview_test.go" "$fixture" > "$RUNNER_TEMP/overlay.json"
+          go test -tags disable_grpc_modules,test_dep -vet=off -overlay="$RUNNER_TEMP/overlay.json" -c -o "$RUNNER_TEMP/history.test" ./service/worker/scanner/history
+          "$RUNNER_TEMP/history.test" -test.v -test.run '^TestRetentionBoundary$' | tee "$RUNNER_TEMP/boundary.log"
+          grep -F -- '--- PASS: TestRetentionBoundary' "$RUNNER_TEMP/boundary.log"
+          "$RUNNER_TEMP/history.test" -test.v -test.run '^TestScavengerTestSuite$/^TestRetentionPreview$' | tee "$RUNNER_TEMP/go.log"
+          test "$(grep -c 'verified Go ' "$RUNNER_TEMP/go.log")" = 8
+      - name: Compare proposal protobufs and scanner unit tests
+        working-directory: rust
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-worker --test history_retention -- --ignored --exact history_retention_matches_go | tee "$RUNNER_TEMP/rust.log"
+          grep -F 'history_retention_matches_go ... ok' "$RUNNER_TEMP/rust.log"
+          cargo test --locked -p temporal-worker --lib scanner::
+          rustfmt --edition 2024 --check crates/temporal-worker/src/scanner/history.rs crates/temporal-worker/tests/history_retention.rs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: retention-preview
+          path: ${{ runner.temp }}/retention
+          retention-days: 7
