@@ -311,6 +311,9 @@ func runCheck() error {
 	if (len(os.Args) != 2 && len(os.Args) != 4) || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
 		return fmt.Errorf("requires disposable Actions PostgreSQL and one ledger directory")
 	}
+	if len(os.Args) == 2 && os.Getenv("CANARY_CHILD_CANCEL") == "true" {
+		return checkChildCancel(os.Args[1])
+	}
 	if len(os.Args) == 2 && os.Getenv("CANARY_SIGNAL_CHAIN") == "true" {
 		return checkSignalChain(os.Args[1])
 	}
