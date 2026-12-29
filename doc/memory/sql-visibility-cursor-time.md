@@ -35,6 +35,17 @@ Persistence workflow and is required by `evals/scripts/compare-persistence.sh`. 
 tokens with their exact text, sixteen spellings of the times after each of ten rows, and admin listing
 of two namespaces with one cursor.
 
+## Evidence
+
+- Actions 52585908793 at 53a157412: the Persistence suites on SQLite, MySQL and PostgreSQL, and Worker
+  compatibility. Each database passed 36 rejected tokens, 480 changed cursors and 12 admin listings.
+- Actions 52586518762 at acfb7f247 (the same code after rustfmt): checks and all eval combinations.
+- Of 30 cursors with the same instant at `+05:30`, 26 select another page on PostgreSQL and SQLite and none
+  on MySQL. 500 extra nanoseconds move every cursor on MySQL and none on PostgreSQL, where 501 do.
+- MySQL 8 accepts `0000-00-00` as an argument here. It fails for years before 1, in the driver.
+- 52581767293 passed for the first version, b87b54bf0. 52581767271 failed only in `check`, for formatting
+  and a clippy error of `nexus_cancel.rs` on main. The branch has 80e1864a9 for that.
+
 ## Limits
 
 - Errors of the database have the text of the driver. Only their status code is compared.
