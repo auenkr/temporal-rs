@@ -1,0 +1,19 @@
+name: Reverse replication of promoted heartbeat expiry
+on:
+  push:
+    branches: [wip/dec29-cb4f9e]
+    paths: ['evals/**', 'rust/**', '.github/workflows/history-promoted-heartbeat-reverse.yml', '.github/workflows/namespace-smoke.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [reverse-swap-promoted-heartbeat-retry, reverse-limit-promoted-heartbeat-retry]
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: ${{ matrix.fixture }}
+      global_restore: true
+      history_case: activity_failback_promoted_timeout
