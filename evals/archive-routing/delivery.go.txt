@@ -1,0 +1,38 @@
+
+func (s *WorkflowHandlerSuite) TestArchiveDelivery() {
+	wh := s.getWorkflowHandler(s.newConfig())
+	s.mockNamespaceCache.EXPECT().GetNamespaceID(tests.Namespace).Return(tests.NamespaceID, nil).Times(3)
+	s.mockArchivalMetadata.EXPECT().GetHistoryConfig().Return(archiver.NewEnabledArchivalConfig()).Times(2)
+	attempts := make(chan string, 8)
+	record := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		switch r := req.(type) {
+		case *historyservice.GetMutableStateRequest:
+			attempts <- "probe " + r.GetExecution().GetWorkflowId()
+		case *historyservice.GetWorkflowExecutionHistoryRequest:
+			attempts <- fmt.Sprintf("live %s %v", r.GetRequest().GetExecution().GetWorkflowId(), ctx.Err())
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	}
+	conn, err := grpc.NewClient("passthrough:///"+os.Getenv("HISTORY_ADDR"),
+		grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(record))
+	s.NoError(err)
+	defer conn.Close()
+	wh.historyClient = historyservice.NewHistoryServiceClient(conn)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	s.NoError(err)
+	server := grpc.NewServer()
+	workflowservice.RegisterWorkflowServiceServer(server, wh)
+	defer server.Stop()
+	go server.Serve(listener)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "/tmp/cancel-client", listener.Addr().String(), tests.Namespace.String()).CombinedOutput()
+	s.T().Logf("\n%s", output)
+	s.NoError(err)
+	s.Len(attempts, 5)
+	for _, expected := range []string{"live skip <nil>", "probe cancel", "live cancel context canceled", "probe complete", "live complete <nil>"} {
+		got := <-attempts
+		s.T().Log("attempt", got)
+		s.Equal(expected, got)
+	}
+}

@@ -1,0 +1,56 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"time"
+
+	history "go.temporal.io/api/history/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	h "go.temporal.io/server/api/historyservice/v1"
+	"google.golang.org/grpc"
+)
+
+type receiver struct{ h.UnimplementedHistoryServiceServer }
+
+func (receiver) GetMutableState(ctx context.Context, req *h.GetMutableStateRequest) (*h.GetMutableStateResponse, error) {
+	id := req.GetExecution().GetWorkflowId()
+	fmt.Println("received probe", id)
+	if id == "cancel" {
+		if err := os.WriteFile(os.Getenv("PROBE_STARTED"), nil, 0600); err != nil {
+			panic(err)
+		}
+	}
+	select {
+	case <-ctx.Done():
+		fmt.Println("stopped", id, ctx.Err())
+		return nil, ctx.Err()
+	case <-time.After(1200 * time.Millisecond):
+		fmt.Println("ready", id)
+		return &h.GetMutableStateResponse{}, nil
+	}
+}
+
+func (receiver) GetWorkflowExecutionHistory(ctx context.Context, req *h.GetWorkflowExecutionHistoryRequest) (*h.GetWorkflowExecutionHistoryResponse, error) {
+	fmt.Println("received live", req.GetRequest().GetExecution().GetWorkflowId(), req.GetRequest().GetSkipArchival())
+	return &h.GetWorkflowExecutionHistoryResponse{Response: &wf.GetWorkflowExecutionHistoryResponse{
+		History: &history.History{Events: []*history.HistoryEvent{{EventId: 7}}}, NextPageToken: []byte("live-next"),
+	}}, nil
+}
+
+func main() {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	server := grpc.NewServer()
+	h.RegisterHistoryServiceServer(server, receiver{})
+	if err := os.WriteFile(os.Getenv("RECEIVER_ADDR"), []byte(listener.Addr().String()), 0600); err != nil {
+		panic(err)
+	}
+	if err := server.Serve(listener); err != nil {
+		panic(err)
+	}
+}

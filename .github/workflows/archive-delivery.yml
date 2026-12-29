@@ -1,0 +1,79 @@
+name: Archive cancellation through downstream History gRPC
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  handlers:
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [go, rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      PROBE_STARTED: /tmp/archive-probe-started
+      RECEIVER_ADDR: /tmp/history-listener
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: matrix.language == 'rust'
+        with:
+          workspaces: rust
+      - name: Build shared caller and History receiver
+        run: |
+          sed 's/WorkflowId: "workflow-id"/WorkflowId: name/' evals/archive-routing/cancel-client.go.txt > /tmp/cancel-client.go
+          cp evals/archive-routing/receiver.go.txt /tmp/receiver.go
+          cd go
+          go build -o /tmp/cancel-client /tmp/cancel-client.go
+          go build -o /tmp/receiver /tmp/receiver.go
+      - name: Compare client attempts with History handler entry
+        shell: bash
+        env:
+          LANGUAGE_UNDER_TEST: ${{ matrix.language }}
+        run: |
+          /tmp/receiver > received.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            test ! -s "$RECEIVER_ADDR" || break
+            sleep 0.05
+          done
+          test -s "$RECEIVER_ADDR"
+          export HISTORY_ADDR="$(cat "$RECEIVER_ADDR")"
+          if [[ $LANGUAGE_UNDER_TEST == go ]]; then
+            testfile=go/service/frontend/workflow_handler_test.go
+            sed -i '/^import ($/a "net"\n"os"\n"os/exec"\n"google.golang.org/grpc/credentials/insecure"' "$testfile"
+            cat evals/archive-routing/delivery.go.txt >> "$testfile"
+            (cd go && go test -count=1 -v -run '^TestWorkflowHandlerSuite$/^TestArchiveDelivery$' ./service/frontend) | tee calls.log
+          else
+            cat rust/evals/archive-routing/delivery.rs >> rust/crates/temporal-frontend/src/workflow_handler/tests/histories.rs
+            (cd rust && rustup toolchain install --no-self-update && cargo test --locked -p temporal-frontend --lib archive_delivery -- --nocapture) | tee calls.log
+          fi
+          test "$(grep -c 'CALL ' calls.log)" = 3
+          grep 'CALL cancel .*code=Canceled context=context canceled' calls.log
+          kill -0 "$pid"
+          cat received.log
+          diff -u - received.log <<'LEDGER'
+          received live skip true
+          received probe cancel
+          stopped cancel context canceled
+          received probe complete
+          ready complete
+          received live complete false
+          LEDGER
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: archive-delivery-${{ matrix.language }}
+          path: |
+            calls.log
+            received.log
+          retention-days: 7
