@@ -105,6 +105,9 @@ func TestGlobalHistoryExecutor(t *testing.T) {
 		t.Helper()
 		dlq := j.activity == primitives.DLQActivityTQ
 		expectedOwner := owner
+		if !dlq {
+			expectedOwner = "temporal-system@127.0.0.1:7239"
+		}
 		// Go worker.HostInfoProvider uses the hostname, while parent-close uses ring membership.
 		if dlq && impl["worker"] == cluster.Go {
 			host, err := os.Hostname()

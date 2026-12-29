@@ -138,11 +138,34 @@ impl RestoreActivities for Offline {
 }
 
 fn isolated(name: &str) -> Global {
+    isolated_at(name, "127.0.0.1:7239")
+}
+
+#[tokio::test]
+async fn parent_identity_follows_membership_only() {
+    for address in ["127.0.0.1:7239", "[::1]:8240"] {
+        for name in ["evals-one", "evals-two"] {
+            let global = isolated_at(name, address);
+            let parent = global.options(parent_close::TASK_QUEUE, "namespace-owner");
+            assert_eq!(parent.identity, format!("temporal-system@{address}"));
+            assert_eq!(parent.namespace, name);
+            for queue in [DEFAULT_WORKER_TASK_QUEUE, DLQ_ACTIVITY_TASK_QUEUE] {
+                assert_eq!(
+                    global.options(queue, "namespace-owner").identity,
+                    "namespace-owner"
+                );
+            }
+        }
+    }
+}
+
+fn isolated_at(name: &str, address: &str) -> Global {
     let config = Collection::noop();
     let connection =
         Connection::new(Target::Host("127.0.0.1:1".into()), Options::default()).unwrap();
     Global::isolated(
         name.into(),
+        address,
         Frontend::new(connection),
         config.clone(),
         Handler::noop(),

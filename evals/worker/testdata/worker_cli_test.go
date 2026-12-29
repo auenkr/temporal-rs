@@ -503,7 +503,15 @@ func TestGlobalWorkerCLI(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+	const parentQueue = "temporal-sys-processor-parent-close-policy"
+	queueOwner := func(queue string) string {
+		if queue == parentQueue {
+			return "temporal-system@127.0.0.1:7239"
+		}
+		return identity
+	}
 	verify := func(run client.WorkflowRun, queue string) *historypb.History {
+		identity := queueOwner(queue)
 		history := &historypb.History{}
 		t.Helper()
 		events := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
@@ -541,7 +549,6 @@ func TestGlobalWorkerCLI(t *testing.T) {
 		t.Logf("%s served %s workflow and %s activity", identity, run.GetID(), queue)
 		return history
 	}
-	const parentQueue = "temporal-sys-processor-parent-close-policy"
 	run, err := cli.SignalWithStartWorkflow(ctx, "eval-parent", "ParentClosePolicyProcessorChannelName", map[string]any{"Executions": []any{}}, client.StartWorkflowOptions{TaskQueue: parentQueue}, "temporal-sys-parent-close-policy-workflow")
 	if err != nil {
 		t.Fatal(err)
@@ -632,6 +639,7 @@ func TestGlobalWorkerCLI(t *testing.T) {
 		}
 	}
 	for _, queue := range []string{parentQueue, primitives.DefaultWorkerTaskQueue, primitives.DLQActivityTQ, scannerQueue} {
+		identity := queueOwner(queue)
 		for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
 			local, err := svc.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, TaskQueueType: kind})
 			if err != nil {
