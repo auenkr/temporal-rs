@@ -21,7 +21,8 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 	reset := os.Getenv("CANARY_RESET_HANDOFF") == "true"
 	local := os.Getenv("CANARY_LOCAL_HISTORY") == "true"
 	search := os.Getenv("CANARY_SEARCH_SWAP") == "true"
-	single := reset || local || search
+	children := os.Getenv("CANARY_CHILD_HISTORY") == "true"
+	single := reset || local || search || children
 	if single {
 		targets = []string{cluster.Rust}
 		if impl[role] == cluster.Rust || os.Getenv("CANARY_SEARCH_CHANGE") == "control" {
@@ -55,6 +56,8 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 			id = "reset-signals"
 		} else if local {
 			id = "local-42"
+		} else if children {
+			id = "cancel-parent"
 		}
 		ready := filepath.Join(dir, id+".ready")
 		for {

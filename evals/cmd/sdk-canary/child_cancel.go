@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"time"
 
@@ -43,21 +44,68 @@ func CancelTarget(ctx workflow.Context) (string, error) {
 }
 
 func CancelParent(ctx workflow.Context) ([]string, error) {
+	return cancelFamily(ctx, false)
+}
+
+func CancelHandoffParent(ctx workflow.Context) ([]string, error) {
+	return cancelFamily(ctx, true)
+}
+
+func cancelFamily(ctx workflow.Context, handoff bool) ([]string, error) {
 	var control workflow.ChildWorkflowFuture
 	var results []string
-	for _, route := range []string{"control", "context", "external", "activity"} {
+	type target struct {
+		child  workflow.ChildWorkflowFuture
+		cancel workflow.CancelFunc
+		ex     workflow.Execution
+	}
+	readyRuns := map[string]string{}
+	start := func(route string) (target, error) {
 		id := "cancel-" + route
 		childCtx, cancel := workflow.WithCancel(workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{WorkflowID: id, WaitForCancellation: true}))
 		child := workflow.ExecuteChildWorkflow(childCtx, CancelTarget)
 		var ex workflow.Execution
 		if err := child.GetChildWorkflowExecution().Get(ctx, &ex); err != nil {
-			return nil, err
+			return target{}, err
 		}
 		var ready string
 		workflow.GetSignalChannel(ctx, "started").Receive(ctx, &ready)
 		if ex.ID != id || ex.RunID == "" || ready != ex.RunID {
-			return nil, fmt.Errorf("wrong ready child %s/%s", id, ready)
+			return target{}, fmt.Errorf("wrong ready child %s/%s", id, ready)
 		}
+		readyRuns[id] = ready
+		return target{child, cancel, ex}, nil
+	}
+	routes := []string{"control", "context", "external", "activity"}
+	pending := map[string]target{}
+	if handoff {
+		if err := workflow.SetQueryHandler(ctx, "ready-runs", func() (map[string]string, error) { return readyRuns, nil }); err != nil {
+			return nil, err
+		}
+		for _, route := range routes {
+			t, err := start(route)
+			if err != nil {
+				return nil, err
+			}
+			pending[route] = t
+		}
+		var resume string
+		workflow.GetSignalChannel(ctx, "resume").Receive(ctx, &resume)
+		if resume != workflow.GetInfo(ctx).WorkflowExecution.RunID {
+			return nil, fmt.Errorf("wrong resume run")
+		}
+	}
+	for _, route := range routes {
+		t := pending[route]
+		if !handoff {
+			var err error
+			t, err = start(route)
+			if err != nil {
+				return nil, err
+			}
+		}
+		child, cancel, ex := t.child, t.cancel, t.ex
+		id := ex.ID
 		switch route {
 		case "control":
 			control = child
@@ -143,7 +191,14 @@ func cancelLinks(h *history.History) (map[string]string, error) {
 
 func childCancelCanary(ctx context.Context, c client.Client, ns, dir string) error {
 	w := worker.New(c, "sdk-cancel", worker.Options{})
-	w.RegisterWorkflow(CancelParent)
+	parentFn := CancelParent
+	signals := 4
+	handoff := os.Getenv("CANARY_CHILD_HISTORY") == "true"
+	if handoff {
+		parentFn = CancelHandoffParent
+		signals++
+	}
+	w.RegisterWorkflow(parentFn)
 	w.RegisterWorkflow(CancelTarget)
 	w.RegisterActivity(&childCanceller{c})
 	if err := w.Start(); err != nil {
@@ -151,9 +206,14 @@ func childCancelCanary(ctx context.Context, c client.Client, ns, dir string) err
 	}
 	defer w.Stop()
 	const parent = "cancel-parent"
-	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: parent, TaskQueue: "sdk-cancel", WorkflowExecutionTimeout: 100 * time.Second}, CancelParent)
+	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: parent, TaskQueue: "sdk-cancel", WorkflowExecutionTimeout: 100 * time.Second}, parentFn)
 	if err != nil {
 		return err
+	}
+	if handoff {
+		if err := childCheckpoint(ctx, c, ns, dir, r.GetRunID()); err != nil {
+			return err
+		}
 	}
 	var results []string
 	if err := r.Get(ctx, &results); err != nil || !reflect.DeepEqual(results, []string{"context-canceled", "external-canceled", "activity-canceled", "control-survived"}) {
@@ -169,7 +229,7 @@ func childCancelCanary(ctx context.Context, c client.Client, ns, dir string) err
 	}
 	ids[parent] = r.GetRunID()
 	replay := worker.NewWorkflowReplayer()
-	replay.RegisterWorkflow(CancelParent)
+	replay.RegisterWorkflow(parentFn)
 	replay.RegisterWorkflow(CancelTarget)
 	for _, id := range []string{parent, "cancel-context", "cancel-external", "cancel-activity", "cancel-control"} {
 		run := ids[id]
@@ -200,7 +260,7 @@ func childCancelCanary(ctx context.Context, c client.Client, ns, dir string) err
 			return fmt.Errorf("wrong terminal counts %s %v", id, counts)
 		}
 		if id == parent && (counts[enum.EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED] != 2 ||
-			counts[enum.EVENT_TYPE_ACTIVITY_TASK_COMPLETED] != 1 || counts[enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED] != 4) {
+			counts[enum.EVENT_TYPE_ACTIVITY_TASK_COMPLETED] != 1 || counts[enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED] != signals) {
 			return fmt.Errorf("wrong parent command counts %v", counts)
 		}
 		if err := replay.ReplayWorkflowHistory(nil, h); err != nil {

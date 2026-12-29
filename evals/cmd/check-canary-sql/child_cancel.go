@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
 	enum "go.temporal.io/api/enums/v1"
 	history "go.temporal.io/api/history/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func checkChildCancel(dir string) error {
@@ -32,6 +34,9 @@ func checkChildCancel(dir string) error {
 		r := run{id, "CancelTarget", enum.WORKFLOW_EXECUTION_STATUS_CANCELED, h.Events}
 		if id == "cancel-parent" {
 			r.Kind = "CancelParent"
+			if os.Getenv("CANARY_CHILD_HISTORY") == "true" {
+				r.Kind = "CancelHandoffParent"
+			}
 		}
 		if id == "cancel-parent" || id == "cancel-control" {
 			r.Status = enum.WORKFLOW_EXECUTION_STATUS_COMPLETED
@@ -47,6 +52,25 @@ func checkChildCancel(dir string) error {
 	validate := func() error { return validateClosed(l, s, 5, func(run) string { return "sdk-cancel" }, true) }
 	if err := validate(); err != nil {
 		return err
+	}
+	if os.Getenv("CANARY_CHILD_HISTORY") == "true" {
+		for rid, r := range l.Runs {
+			var p openProof
+			if err := read(dir, "live/"+r.Workflow+"-after-sql.json", &p); err != nil {
+				return err
+			}
+			n := s.Nodes[rid][0]
+			if p.Run != rid || p.Namespace != s.Namespace || p.Branch != n.Branch || p.Shard != n.Shard || p.Next > int64(len(r.Events)) {
+				return fmt.Errorf("changed child identity %s", rid)
+			}
+			var prefix history.History
+			if err := read(dir, "live/"+r.Workflow+"-before-open/"+rid+".json", &prefix); err != nil {
+				return err
+			}
+			if int64(len(prefix.Events))+1 != p.Next || !proto.Equal(&prefix, &history.History{Events: r.Events[:p.Next-1]}) {
+				return fmt.Errorf("changed child prefix %s", rid)
+			}
+		}
 	}
 	for i := range s.Current {
 		old := s.Current[i].Status

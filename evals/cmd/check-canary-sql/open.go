@@ -43,6 +43,11 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 		kind = "ResetSignals"
 	} else if workflow == "local-42" && os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
 		kind, queue = "LocalDecision", "sdk-local"
+	} else if os.Getenv("CANARY_CHILD_HISTORY") == "true" {
+		kind, queue = "CancelTarget", "sdk-cancel"
+		if workflow == "cancel-parent" {
+			kind = "CancelHandoffParent"
+		}
 	}
 	if x.ID != id || x.Workflow != workflow || x.Shard <= 0 || x.Next != int64(len(sdk.Events)+1) ||
 		proto.Unmarshal(x.Data, &info) != nil || proto.Unmarshal(x.State, &state) != nil ||
@@ -72,10 +77,22 @@ func openIdentity(s *snapshot, workflow, id string, sdk *history.History) (openP
 	if len(stored.Events) < 4 || !proto.Equal(&stored, sdk) {
 		return p, fmt.Errorf("open history")
 	}
+	started := 0
 	for i, event := range stored.Events {
-		if event.EventId != int64(i+1) || (kind != "ResetSignals" && !heldActivity() && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED) {
+		if kind == "CancelHandoffParent" && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+			if event.GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "started" {
+				return p, fmt.Errorf("unexpected child readiness signal")
+			}
+			started++
+		} else if kind != "ResetSignals" && !heldActivity() && event.EventType == enum.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
 			return p, fmt.Errorf("open sequence")
 		}
+		if event.EventId != int64(i+1) {
+			return p, fmt.Errorf("open sequence")
+		}
+	}
+	if kind == "CancelHandoffParent" && started != 4 {
+		return p, fmt.Errorf("ready children=%d", started)
 	}
 	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(&stored)
 	if err != nil {
@@ -91,6 +108,8 @@ func checkOpen(dir, workflow, stage string) error {
 		valid = workflow == "reset-signals"
 	} else if os.Getenv("CANARY_LOCAL_HISTORY") == "true" {
 		valid = workflow == "local-42"
+	} else if os.Getenv("CANARY_CHILD_HISTORY") == "true" {
+		valid = workflow == "cancel-parent" || workflow == "cancel-control" || workflow == "cancel-context" || workflow == "cancel-external" || workflow == "cancel-activity"
 	}
 	if !valid || (stage != "before" && stage != "after") {
 		return fmt.Errorf("unexpected open stage")
