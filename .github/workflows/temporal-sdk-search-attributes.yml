@@ -1,9 +1,6 @@
 name: Temporal SDK search attributes
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec29-child-search-attributes]
-    paths: [.github/workflows/temporal-sdk-search-attributes.yml]
 permissions:
   contents: read
 jobs:
