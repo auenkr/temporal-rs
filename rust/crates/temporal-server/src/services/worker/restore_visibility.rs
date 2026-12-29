@@ -9,7 +9,7 @@ use temporal_common::{
     error::{ErrorKind, ServiceError},
     primitives::SYSTEM_NAMESPACE_ID,
 };
-use temporal_namespace::{Namespace, Registry};
+use temporal_namespace::{Lookup, Namespace, Registry};
 use temporal_persistence_visibility_manager::{
     CountWorkflowExecutionsRequest, ListWorkflowExecutionsRequest, VisibilityManager,
 };
@@ -38,7 +38,7 @@ type MakeProvider = dyn Fn(&str, &str) -> Result<Provider, String> + Send + Sync
 struct Targets {
     registry: Arc<Registry>,
     local: String,
-    remote: Option<String>,
+    remote: Routing,
     control_id: String,
     bindings: Mutex<Bindings>,
     make: Box<MakeProvider>,
@@ -58,20 +58,34 @@ fn eligible(ns: &Namespace, current: &str) -> bool {
         && ns.active_cluster_name() == current
 }
 
-fn target_allowed(ns: &Namespace, current: &str, remote: Option<&str>, starting: bool) -> bool {
-    let Some(peer) = remote else {
+#[derive(Clone)]
+enum Routing {
+    Local,
+    Named(String),
+    Replicas,
+}
+
+fn target_allowed(ns: &Namespace, current: &str, remote: &Routing, starting: bool) -> bool {
+    if matches!(remote, Routing::Local) {
         return eligible(ns, current);
-    };
+    }
     dedicated(ns.name())
         && ns.id() != SYSTEM_NAMESPACE_ID
         && ns.state() == NamespaceState::Registered
         && ns.is_global()
-        && !peer.trim().is_empty()
-        && peer != current
         && ns.is_on_cluster(current)
         && ns.is_on_cluster(ns.active_cluster_name())
-        && ns.cluster_names().iter().all(|c| c == current || c == peer)
-        && (!starting || (ns.is_on_cluster(peer) && ns.active_cluster_name() == current))
+        && (!starting || ns.active_cluster_name() == current)
+        && match remote {
+            Routing::Named(peer) => {
+                !peer.trim().is_empty()
+                    && peer != current
+                    && ns.cluster_names().iter().all(|c| c == current || c == peer)
+                    && (!starting || ns.is_on_cluster(peer))
+            }
+            Routing::Replicas => ns.cluster_names().iter().all(|c| !c.trim().is_empty()),
+            Routing::Local => false,
+        }
 }
 
 impl Targets {
@@ -93,7 +107,7 @@ impl Targets {
             .by_id(id)
             .await
             .map_err(Provider::lookup_error)?;
-        if ns.id() != id || !target_allowed(&ns, &self.local, self.remote.as_deref(), false) {
+        if ns.id() != id || !target_allowed(&ns, &self.local, &self.remote, false) {
             return Err(invalid());
         }
         // Only the first eligible UUID can consume a pending name. No I/O under the lock.
@@ -138,7 +152,7 @@ impl RestoreActivities for Targets {
 
 /// Pin the allowed UUIDs at construction. Never resolve an unknown job by name.
 pub async fn build_targets(shared: &Shared, targets: &[&str]) -> Result<Box<dyn Service>, String> {
-    build(shared, targets, false, None).await
+    build(shared, targets, false, Routing::Local).await
 }
 
 /// Explicit single global target on an isolated queue. Pin both cluster names.
@@ -148,7 +162,15 @@ pub async fn build_replicated(
     target: &str,
     peer: &str,
 ) -> Result<Box<dyn Service>, String> {
-    build(shared, &[target], false, Some(peer)).await
+    build(shared, &[target], false, Routing::Named(peer.into())).await
+}
+
+/// Pin a registered global target while allowing its replica set to change.
+pub(super) async fn build_with_replica_discovery(
+    shared: &Shared,
+    target: &str,
+) -> Result<Box<dyn Service>, String> {
+    build(shared, &[target], false, Routing::Replicas).await
 }
 
 /// Explicitly reserve exact local names for targets registered after Worker startup.
@@ -157,14 +179,14 @@ pub async fn build_discovering(
     shared: &Shared,
     targets: &[&str],
 ) -> Result<Box<dyn Service>, String> {
-    build(shared, targets, true, None).await
+    build(shared, targets, true, Routing::Local).await
 }
 
 async fn build(
     shared: &Shared,
     targets: &[&str],
     discover: bool,
-    remote: Option<&str>,
+    remote: Routing,
 ) -> Result<Box<dyn Service>, String> {
     let control = std::env::var(GLOBAL_NAMESPACE).map_err(|e| e.to_string())?;
     if !dedicated(&control)
@@ -199,16 +221,19 @@ async fn build(
             Err(e) => return Err(e.to_string()),
         };
         if ns.name() != target
-            || !target_allowed(&ns, current, remote, true)
+            || !target_allowed(&ns, current, &remote, true)
             || owner.id() == ns.id()
             || allowed
                 .insert(ns.id().to_owned(), target.to_owned())
                 .is_some()
         {
-            return Err(if remote.is_some() {
-                "restore needs a registered global target active here with the named peer".into()
-            } else {
-                "restore needs distinct registered local targets".into()
+            return Err(match remote {
+                Routing::Named(_) => {
+                    "restore needs a registered global target active here with the named peer"
+                        .into()
+                }
+                Routing::Replicas => "restore needs a registered global target active here".into(),
+                Routing::Local => "restore needs distinct registered local targets".into(),
             });
         }
     }
@@ -223,15 +248,35 @@ async fn build(
     let metadata = shared.cluster.clone();
     let clients = shared.clients.clone();
     let local = current.to_owned();
-    let peer = remote.map(str::to_owned);
+    let routing = remote.clone();
+    let scope = if matches!(routing, Routing::Replicas) {
+        if allowed.len() != 1 {
+            return Err("replica discovery requires one pinned target".into());
+        }
+        let (id, name) = allowed.iter().next().unwrap();
+        Some((registry.clone(), id.clone(), name.clone()))
+    } else {
+        None
+    };
     let dial: temporal_worker::dlq::Dial = Arc::new(move |cluster| {
         if cluster == local {
             return Ok(admin.clone());
         }
-        if peer.is_none() {
-            return Err(ServiceError::invalid_argument("non-local restore request"));
-        }
-        if peer.as_deref() != Some(cluster) {
+        let permitted = match &routing {
+            Routing::Local => {
+                return Err(ServiceError::invalid_argument("non-local restore request"));
+            }
+            Routing::Named(peer) => peer == cluster,
+            Routing::Replicas => scope.as_ref().is_some_and(|(registry, id, name)| {
+                registry.cached(Lookup::Id(id)).is_some_and(|ns| {
+                    ns.id() == id
+                        && ns.name() == name
+                        && target_allowed(&ns, &local, &routing, false)
+                        && ns.is_on_cluster(cluster)
+                })
+            }),
+        };
+        if !permitted {
             // A newly added cluster must not be contacted or counted as skipped.
             return Err(ServiceError::unavailable(
                 "restore destination outside pinned scope",
@@ -246,7 +291,7 @@ async fn build(
         }
         Ok(clients.admin(cluster)?)
     });
-    if let Some(peer) = remote {
+    if let Routing::Named(peer) = &remote {
         dial(peer).map_err(|e| e.to_string())?;
     }
     let config = shared.dynamic_config.clone();
@@ -272,7 +317,7 @@ async fn build(
     let routes = Targets {
         registry: registry.clone(),
         local: current.to_owned(),
-        remote: remote.map(str::to_owned),
+        remote,
         control_id: owner.id().into(),
         bindings: Mutex::new(bindings),
         make: Box::new(make),
@@ -307,22 +352,45 @@ fn restore_remote_scope() {
     };
     let pair = &["peer", "local"];
     let ns = make("local", pair, true);
-    assert!(target_allowed(&ns, "local", Some("peer"), true));
-    assert!(!target_allowed(&ns, "local", None, false));
+    let named = Routing::Named("peer".into());
+    assert!(target_allowed(&ns, "local", &named, true));
+    assert!(!target_allowed(&ns, "local", &Routing::Local, false));
     let failover = make("peer", pair, true);
-    assert!(!target_allowed(&failover, "local", Some("peer"), true));
-    assert!(target_allowed(&failover, "local", Some("peer"), false));
+    assert!(!target_allowed(&failover, "local", &named, true));
+    assert!(target_allowed(&failover, "local", &named, false));
+    assert!(!target_allowed(
+        &failover,
+        "local",
+        &Routing::Replicas,
+        true
+    ));
+    assert!(target_allowed(
+        &failover,
+        "local",
+        &Routing::Replicas,
+        false
+    ));
     for blocked in [
         make("local", pair, false),
         make("peer", &["peer"], true),
         make("other", pair, true),
-        make("local", &["peer", "local", "other"], true),
+        make("local", &["local", ""], true),
     ] {
-        assert!(!target_allowed(&blocked, "local", Some("peer"), false));
+        assert!(!target_allowed(&blocked, "local", &named, false));
+        assert!(!target_allowed(
+            &blocked,
+            "local",
+            &Routing::Replicas,
+            false
+        ));
     }
     let removed = make("local", &["local"], true);
-    assert!(!target_allowed(&removed, "local", Some("peer"), true));
-    assert!(target_allowed(&removed, "local", Some("peer"), false));
+    assert!(!target_allowed(&removed, "local", &named, true));
+    assert!(target_allowed(&removed, "local", &named, false));
+    assert!(target_allowed(&removed, "local", &Routing::Replicas, true));
+    let added = make("local", &["peer", "local", "other"], true);
+    assert!(!target_allowed(&added, "local", &named, false));
+    assert!(target_allowed(&added, "local", &Routing::Replicas, false));
 }
 
 pub struct RestoreVisibility {

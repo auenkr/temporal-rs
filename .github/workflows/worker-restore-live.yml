@@ -4,7 +4,7 @@ on:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap, startup-remote, peer-outage]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap, startup-remote, peer-outage, peer-discovery]
         default: rust-rust
 permissions:
   contents: read
@@ -35,7 +35,8 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_DISCOVER_PEERS: ${{ inputs.path == 'peer-discovery' }}
       RESTORE_OUTAGE: ${{ inputs.path == 'peer-outage' }}
       RESTORE_REMOTE_STARTUP: ${{ inputs.path == 'startup-remote' }}
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
@@ -118,6 +119,11 @@ jobs:
             grep -F 'RESTORE_RETRY' "$calls"
             git diff --exit-code HEAD -- "$worker" crates/temporal-worker/src/global.rs
             git diff HEAD -- crates > "$RESULTS/outage-rust.patch"
+          elif [[ "$RESTORE_DISCOVER_PEERS" == true ]]; then
+            git diff --exit-code HEAD -- crates
+            rustfmt --check --edition 2024 --config skip_children=true "$worker"
+            cargo test --locked -p temporal-server --features worker-batch --lib services::worker::restore_visibility:: | tee "$RESULTS/scope.log"
+            grep -F 'restore_remote_scope ... ok' "$RESULTS/scope.log"
           elif [[ "$RESTORE_REMOTE_STARTUP" == true ]]; then
             git diff --exit-code HEAD -- crates
             rustfmt --check --edition 2024 --config skip_children=true "$worker"
