@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,6 +74,17 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
 	defer cancel()
+	if live == "history" && os.Getenv("CANARY_APPEND_FAULT") == "true" {
+		if os.Getenv("CANARY_CURSOR_CRASH") != "true" {
+			return fmt.Errorf("append fixture requires cursor crash")
+		}
+		listener, err := appendProxy()
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		env = append(env, fmt.Sprintf("DB_PORT=%d", listener.Addr().(*net.TCPAddr).Port))
+	}
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Impl: impl, Binaries: binaries, Env: env, LogDir: dir,
@@ -124,6 +136,9 @@ func run() error {
 			cmd.Env = append(cmd.Env, "CANARY_CURSOR=true")
 			if os.Getenv("CANARY_CURSOR_CRASH") == "true" {
 				cmd.Env = append(cmd.Env, "CANARY_CURSOR_CRASH=true")
+				if os.Getenv("CANARY_APPEND_FAULT") == "true" {
+					cmd.Env = append(cmd.Env, "CANARY_APPEND_FAULT=true")
+				}
 			}
 		}
 	} else if os.Getenv("CANARY_CURSOR") == "true" {

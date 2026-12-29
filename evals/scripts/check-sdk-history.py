@@ -46,6 +46,37 @@ def verify_recovery(death, expected, recovered, settled):
     require(recovered == settled, "lost settled events after recovery")
 
 
+def verify_append(records, ns, run, step, settled):
+    signal = f"append-{step}"
+    rid = run + "-" + signal
+    original = records["original"]
+    require(original == records["retry"] and original["namespace"] == ns
+            and original["workflowExecution"] == {"workflowId": "canary-01", "runId": run}
+            and original["signalName"] == signal and original["requestId"] == rid
+            and original["identity"] == "append-fixture", "changed request")
+    require(records["ended"][0] == rid and records["ended"][1], "missing failed call")
+    phase, request, start, boundary, signals, nodes, waiter = records["inflight"]
+    require(records["stopped"] == records["inflight"] and request == rid
+            and start == 329 + 4 * (step - 1) and signals == nodes == step - 1,
+            "wrong SQL signal evidence")
+    if step == 1:
+        require(phase == "node-insert-blocked" and waiter > 0 and boundary == start,
+                "missing blocked insert")
+    else:
+        require(phase == "commit-response-held" and waiter == 0 and start < boundary <= start + 4,
+                "missing committed signal")
+    prior = records["prior"]
+    require(start - 1 <= len(prior) <= start + 3 and prior == settled[:len(prior)]
+            and (step == 2 or len(prior) == start - 1), "wrong pre-retry prefix")
+    require(records["accepted"] == [rid, start + 4, 1] and len(settled) == start + 3,
+            "missing signal after retry")
+    for events, count in ((prior, step - 1), (settled, 1)):
+        matches = [e["workflowExecutionSignaledEventAttributes"] for e in events
+                   if e.get("workflowExecutionSignaledEventAttributes", {}).get("signalName") == signal]
+        require(len(matches) == count and all(a["input"] == original["input"] for a in matches),
+                "signal multiplicity or payload")
+
+
 def event_sequence(events):
     # Compare every position, including workflow tasks. IDs of separate
     # executions, worker identities and wall-clock timestamps differ.
@@ -82,6 +113,8 @@ require(not rust_history or growing, "Rust History requires open cursor comparis
 closed_transfer = os.getenv("CANARY_CURSOR") == "true"
 swap_history = os.getenv("CANARY_SWAP_HISTORY") == "true"
 crash_cursor = os.getenv("CANARY_CURSOR_CRASH") == "true"
+append_fault = os.getenv("CANARY_APPEND_FAULT") == "true"
+require(not append_fault or crash_cursor, "missing crash mode")
 require(not crash_cursor or swap_history, "cursor death requires History swap")
 require(not swap_history or (growing and not rust_history), "invalid History transfer")
 role = "history" if swap_history else "frontend"
@@ -151,6 +184,28 @@ for arm in arms:
                     settled = sdk["load"](path / f"prefix-{transfer}" / f"{run}.json")
                     recovered = sdk["load"](path / f"recovered-{transfer}" / f"{run}.json")
                     verify_recovery(death, wanted, recovered, settled)
+                    if append_fault:
+                        records = {key: sdk["load"](live / f"{name}-{key}.json")
+                                   for key in ("original", "retry", "inflight", "stopped", "accepted")}
+                        records["ended"] = sdk["load"](live / (name + ".ended"))
+                        records["prior"] = sdk["load"](path / f"before-retry-{transfer}" / f"{run}.json")["events"]
+                        verify_append(records, ns, run, transfer, settled["events"])
+                        print("append", transfer, records["inflight"], "pre-retry events", len(records["prior"]))
+                        for field in ("id", "commit", "duplicate", "prior"):
+                            bad = copy.deepcopy(records)
+                            if field == "id":
+                                bad["retry"]["requestId"] = "wrong"
+                            elif field == "commit":
+                                bad["stopped"][4] = 2
+                            elif field == "duplicate":
+                                bad["accepted"][2] = 2
+                            else:
+                                bad["prior"].clear()
+                            try:
+                                verify_append(bad, ns, run, transfer, settled["events"])
+                            except ValueError:
+                                continue
+                            raise ValueError("accepted invalid append " + field)
                     print("recovered", len(recovered["events"]), "events behind Rust Frontend",
                           before["frontend"]["pid"], "after", death["signal"])
                     for change in ({"signal": "SIGTERM"}, {"pid": after[role]["pid"]},
@@ -221,5 +276,5 @@ for arm in arms:
     else:
         require(outcomes == baseline, "application event order or results differ")
 require(len(ids) == 9 * len(arms), "wrong run count")
-controls = 62 if crash_cursor else 54 if growing else 48 if cursor else 64
+controls = 70 if append_fault else 62 if crash_cursor else 54 if growing else 48 if cursor else 64
 print(len(ids), "closed runs and", controls, "public rejection controls passed")

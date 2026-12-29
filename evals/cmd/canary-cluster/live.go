@@ -67,7 +67,12 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 				barrier[1] == "" || barrier[2] != float64(17) || barrier[3] != float64(2+3*i) || barrier[4] == "" {
 				return fmt.Errorf("invalid cursor barrier %s", id)
 			}
-			pid, err := c.CrashCanaryService(role)
+			var pid int
+			if os.Getenv("CANARY_APPEND_FAULT") == "true" {
+				pid, err = interruptAppend(ctx, c, dir, id, barrier[1].(string), i+1)
+			} else {
+				pid, err = c.CrashCanaryService(role)
+			}
 			if err != nil {
 				return err
 			}
@@ -142,6 +147,11 @@ func replace(ctx context.Context, c *cluster.Cluster, impl map[string]string, ro
 		}
 		if err := os.Rename(ready, filepath.Join(dir, id+".resume")); err != nil {
 			return err
+		}
+		if os.Getenv("CANARY_APPEND_FAULT") == "true" {
+			if err := acceptedAppend(ctx, filepath.Join(dir, id), i+1); err != nil {
+				return err
+			}
 		}
 	}
 	return <-done
