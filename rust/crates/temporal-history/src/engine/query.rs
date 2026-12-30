@@ -95,9 +95,10 @@ async fn dispatch(
         let client = Arc::clone(client);
         let headers = temporal_common::headers::scope::current();
         let deadline = tokio::time::Instant::now() + timeout;
-        tokio::spawn(temporal_common::headers::scope::scope(headers, async move {
-            tokio::time::timeout_at(deadline, client.query_workflow(rpc)).await
-        }))
+        tokio::spawn(temporal_common::headers::scope::scope(
+            headers,
+            async move { tokio::time::timeout_at(deadline, client.query_workflow(rpc)).await },
+        ))
         .await
         .map_err(|e| ServiceError::internal(e.to_string()))?
         .map_err(|_| ServiceError::deadline_exceeded("sticky query timed out"))?
