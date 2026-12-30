@@ -1516,12 +1516,18 @@ func (c *taskCohort) exerciseTraffic(t *testing.T, ctx context.Context, a *resto
 	_, err := c.db.Exec(ctx, "UPDATE restore_phase SET phase='traffic'")
 	must(err)
 	fresh := map[string]string{}
-	for i := range 32 {
+	count := 32
+	rollover := os.Getenv("RESTORE_ROLLOVER") == "true"
+	if rollover {
+		require.NotEmpty(t, c.cut)
+		count = 64
+	}
+	for i := range count {
 		r, err := dest.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: fmt.Sprintf("ack-control-%02d", i), TaskQueue: "unpolled"}, "target")
 		must(err)
 		fresh[r.GetRunID()] = r.GetID()
 	}
-	require.Len(t, fresh, 32)
+	require.Len(t, fresh, count)
 	require.Eventually(t, func() bool {
 		var n int
 		err := c.db.QueryRow(ctx, `SELECT count(*) FROM restore_audit WHERE phase='traffic' AND source='tasks'
@@ -1529,6 +1535,30 @@ AND substring((row_key->>'task_queue_id')::bytea FROM 1 FOR 16)=uuid_send($1::te
 		return err == nil && n >= len(fresh)
 	}, 30*time.Second, 250*time.Millisecond)
 	c.ackSample(t, ctx, id, "enqueued")
+	var pending map[string]matchingCut
+	if rollover {
+		pending = c.pendingPartitions(t, ctx, id, fresh, nil)
+		old := a.peers[0]
+		side := os.Getenv("RESTORE_MATCHING_NEXT")
+		_, err := verifiedExecutable(old.Process.Pid, side)
+		must(err)
+		must(old.Process.Kill())
+		require.Error(t, old.Wait())
+		c.pendingPartitions(t, ctx, id, fresh, pending)
+		service := *a
+		service.env = old.Env
+		next, err := service.launch(ctx, os.Getenv(strings.ToUpper(side)+"_SERVER"), "matching-rollover", "matching")
+		must(err)
+		a.peers[0] = next
+		require.NotEqual(t, old.Process.Pid, next.Process.Pid)
+		_, err = verifiedExecutable(next.Process.Pid, side)
+		must(err)
+		must(awaitRestore(ctx, "rollover Matching ready", func(ctx context.Context) error {
+			_, err := a.workflow.DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{Namespace: target, TaskQueue: &tq.TaskQueue{Name: "unpolled"}, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
+			return err
+		}))
+		t.Logf("rollover %s pid=%d -> %d pending=%d", side, old.Process.Pid, next.Process.Pid, count)
+	}
 	poll := func() (*wf.PollWorkflowTaskQueueResponse, error) {
 		attempt, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
@@ -1565,7 +1595,71 @@ AND substring((row_key->>'task_queue_id')::bytea FROM 1 FOR 16)=uuid_send($1::te
 		require.Empty(t, task.TaskToken)
 		require.Nil(t, task.WorkflowExecution)
 	}
-	t.Log("32 distinct fresh tasks completed and no extra delivery")
+	if rollover {
+		c.pendingPartitions(t, ctx, id, nil, pending)
+	}
+	t.Logf("%d distinct fresh tasks completed and no extra delivery", count)
+}
+
+func (c *taskCohort) pendingPartitions(t *testing.T, ctx context.Context, id string, fresh map[string]string, prior map[string]matchingCut) map[string]matchingCut {
+	t.Helper()
+	rows, err := c.db.Query(ctx, `
+SELECT a.task_id,a.data,q.range_id,q.data,
+       EXISTS (SELECT 1 FROM tasks t WHERE t.range_hash=q.range_hash AND t.task_queue_id=q.task_queue_id AND t.task_id=a.task_id AND t.data=a.data)
+FROM restore_audit a JOIN task_queues q ON q.range_hash=(a.row_key->>'range_hash')::bigint AND q.task_queue_id=(a.row_key->>'task_queue_id')::bytea
+WHERE a.phase='traffic' AND a.source='tasks' AND substring(q.task_queue_id FROM 1 FOR 16)=uuid_send($1::text::uuid) ORDER BY a.seq`, id)
+	require.NoError(t, err)
+	defer rows.Close()
+	partitions := make(map[string]matchingCut)
+	seen := make(map[string]bool)
+	for rows.Next() {
+		var taskID, generation int64
+		var payload, data []byte
+		var present bool
+		require.NoError(t, rows.Scan(&taskID, &payload, &generation, &data, &present))
+		var queue persistence.TaskQueueInfo
+		var task persistence.AllocatedTaskInfo
+		require.NoError(t, proto.Unmarshal(data, &queue))
+		require.NoError(t, proto.Unmarshal(payload, &task))
+		require.NotNil(t, task.Data)
+		require.Equal(t, taskID, task.TaskId)
+		require.Equal(t, id, task.Data.NamespaceId)
+		require.Equal(t, int64(2), task.Data.ScheduledEventId)
+		require.Equal(t, id, queue.NamespaceId)
+		require.Equal(t, enums.TASK_QUEUE_TYPE_WORKFLOW, queue.TaskType)
+		require.False(t, seen[task.Data.RunId])
+		seen[task.Data.RunId] = true
+		current := matchingCut{generation, queue.AckLevel}
+		if fresh != nil {
+			require.Contains(t, fresh, task.Data.RunId)
+			require.Equal(t, fresh[task.Data.RunId], task.Data.WorkflowId)
+			require.True(t, present)
+			require.Greater(t, taskID, queue.AckLevel)
+			require.Equal(t, generation, (taskID-1)/100000+1)
+			if prior != nil {
+				require.Equal(t, prior[queue.Name].generation, generation)
+				require.GreaterOrEqual(t, queue.AckLevel, prior[queue.Name].ack)
+			}
+		} else {
+			require.Contains(t, prior, queue.Name)
+			require.Greater(t, generation, prior[queue.Name].generation)
+			require.GreaterOrEqual(t, queue.AckLevel, taskID, queue.Name)
+		}
+		partitions[queue.Name] = current
+	}
+	require.NoError(t, rows.Err())
+	require.Len(t, seen, 64)
+	require.ElementsMatch(t, []string{"unpolled", "/_sys/unpolled/1", "/_sys/unpolled/2", "/_sys/unpolled/3"}, partitionNames(partitions))
+	t.Logf("rollover offline=%t drained=%t tasks=%d partitions(range,ack)=%v", prior != nil && fresh != nil, fresh == nil, len(seen), partitions)
+	return partitions
+}
+
+func partitionNames(partitions map[string]matchingCut) []string {
+	names := make([]string, 0, len(partitions))
+	for name := range partitions {
+		names = append(names, name)
+	}
+	return names
 }
 
 type matchingCut struct {

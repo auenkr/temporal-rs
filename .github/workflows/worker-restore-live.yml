@@ -2,6 +2,10 @@ name: Scoped restore heartbeat recovery
 on:
   workflow_dispatch:
     inputs:
+      rollover:
+        description: Restart the successor with pending work on four partitions (paired only)
+        type: boolean
+        default: false
       path:
         type: choice
         options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-remote, peer-outage, peer-discovery, peer-rotation, peer-exclusion, peer-rejoin, peer-midjoin, peer-midtakeover, peer-lag, lag-takeover, lag-effects, lag-drain, lag-ack, matching-replace, rust-matching-replace, matching-replace-paired]
@@ -22,6 +26,7 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       RESTORE_PAIRED: ${{ inputs.path == 'matching-replace-paired' }}
+      RESTORE_ROLLOVER: ${{ inputs.rollover }}
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       SQL_HOST: 127.0.0.1
@@ -55,6 +60,8 @@ jobs:
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
       RESTORE_MIXED: ${{ inputs.path == 'mixed-transfer' }}
     steps:
+      - if: inputs.rollover && inputs.path != 'matching-replace-paired'
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: true
