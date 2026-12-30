@@ -61,6 +61,13 @@ then Rust Frontend, History and Matching. The Worker stays Go.
 
 - Actions 52631590258 at 72c03784c: `postgres12_pgx`, `mysql8` and `sqlite` passed. `postgres12` failed only in the
   read-only part, because the test expected Go's transaction to fail (see lib/pq above).
+- At aaf88a5d1 CI 52636325065 passed. Worker components 52636325086 passed at the second attempt: at the first, only
+  `TestRustContention/CreateWorkflow` on MySQL failed, as Rust won none of 50 races (it needs one, eight earlier runs
+  had 1 to 5). The test uses pools without metrics, so this looks like chance, but the cause was not looked into.
+- At c06b4bdbc, which has the same Rust code: Task queue scanner 52630530764, Shard compatibility 52630530986,
+  Frontend namespace and workflow interoperability 52630530961, History CHASM handoff 52630531055, CHASM interop
+  52630531010, Matching describe parity 52630530960 and History readiness lifecycle 52630530990 passed.
+- Not tested: a lost connection, and a server with Elasticsearch or Cassandra.
 
 ## Found on the way, not changed
 
