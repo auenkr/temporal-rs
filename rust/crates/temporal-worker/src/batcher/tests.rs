@@ -169,6 +169,16 @@ impl WorkflowService for Cluster {
         request: Request<RequestCancelWorkflowExecutionRequest>,
     ) -> Result<Response<RequestCancelWorkflowExecutionResponse>, Status> {
         let request = request.into_inner();
+        if std::env::var_os("EVAL_BATCH_PENDING").is_some() {
+            let target = request.workflow_execution.as_ref().unwrap();
+            println!(
+                "ledger {} {} {}",
+                target.workflow_id, target.run_id, request.request_id
+            );
+            let mut reply = String::new();
+            std::io::stdin().read_line(&mut reply).unwrap();
+            assert_eq!(reply.trim(), "ok");
+        }
         let result = self.result(request.workflow_execution.as_ref());
         self.calls().cancellations.push(request);
         result.map(|()| Response::new(Default::default()))
@@ -754,4 +764,29 @@ fn zero_values_of_the_input_get_defaults() {
     assert_eq!(kind_of(&error), ("", true));
     let error = crate::service_error(&ServiceError::unavailable("x"));
     assert_eq!(kind_of(&error), ("Unavailable", true));
+}
+
+#[tokio::test]
+#[ignore = "requires the evals batch ledger coordinator"]
+async fn ledger_pending_targets() {
+    let pending = std::env::var("EVAL_BATCH_PENDING").unwrap();
+    let cluster = Cluster::new(0);
+    let operation = Operation::CancellationOperation(BatchOperationCancellation::default());
+    let mut input = input(BatchOperationType::CancelWorkflow, operation, |request| {
+        request.target_executions = pending
+            .split_whitespace()
+            .map(|number| Execution {
+                r#type: ExecutionType::Workflow.into(),
+                business_id: format!("w{number}"),
+                run_id: format!("r{number}"),
+            })
+            .collect();
+    });
+    input.concurrency = 1;
+    let worker = batcher(&cluster, "test", "id");
+    let result = run_batch(worker, context(None), input).await.unwrap();
+    let count = pending.split_whitespace().count() as i64;
+    assert_eq!(result.success_count, count);
+    assert_eq!(result.error_count, 0);
+    assert!(cluster.calls().lists.is_empty());
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
@@ -29,6 +31,13 @@ type closingFrontend struct {
 
 func (frontend closingFrontend) RequestCancelWorkflowExecution(_ context.Context, request *workflowservice.RequestCancelWorkflowExecutionRequest, _ ...grpc.CallOption) (*workflowservice.RequestCancelWorkflowExecutionResponse, error) {
 	target := request.WorkflowExecution
+	if frontend.mode == "ledger" {
+		fmt.Printf("ledger %s %s %s\n", target.WorkflowId, target.RunId, request.RequestId)
+		var reply string
+		if _, err := fmt.Fscanln(os.Stdin, &reply); err != nil || reply != "ok" {
+			panic("missing ledger reply")
+		}
+	}
 	fmt.Printf("closing %s %s %s %s\n", frontend.mode, target.WorkflowId, target.RunId, request.RequestId)
 	if frontend.mode == "explicit" && (target.WorkflowId == "w8" || target.WorkflowId == "w9" || target.WorkflowId == "w10") {
 		return nil, serviceerror.NewNotFound("closed")
@@ -37,7 +46,12 @@ func (frontend closingFrontend) RequestCancelWorkflowExecution(_ context.Context
 }
 
 func TestClosingTargetReplay(t *testing.T) {
-	for mode, expected := range map[string]int{"query": 10, "unsaved": 8, "explicit": 11} {
+	cases := map[string]int{"query": 10, "unsaved": 8, "explicit": 11}
+	pending := strings.Fields(os.Getenv("EVAL_BATCH_PENDING"))
+	if len(pending) > 0 {
+		cases = map[string]int{"ledger": len(pending)}
+	}
+	for mode, expected := range cases {
 		worker := &activities{}
 		worker.FrontendClient = closingFrontend{mode: mode}
 		batch := &batchspb.BatchOperationInput{
@@ -52,7 +66,7 @@ func TestClosingTargetReplay(t *testing.T) {
 		before := HeartBeatDetails{TotalEstimate: 11}
 		config := batchProcessorConfig{targetExecutionType: enumspb.EXECUTION_TYPE_WORKFLOW, concurrency: 1}
 		client := &mocks.Client{}
-		if mode != "explicit" {
+		if mode != "explicit" && mode != "ledger" {
 			if mode == "query" {
 				before.CurrentPage, before.SuccessCount, before.PageToken = 1, 2, []byte("2")
 			}
@@ -77,9 +91,13 @@ func TestClosingTargetReplay(t *testing.T) {
 				})).Return(response, nil).Once()
 			}
 		} else {
-			for number := range 11 {
+			for i := range expected {
+				number := fmt.Sprint(i)
+				if mode == "ledger" {
+					number = pending[i]
+				}
 				config.initialTargetExecutions = append(config.initialTargetExecutions, &commonpb.Execution{
-					Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: fmt.Sprintf("w%d", number), RunId: fmt.Sprintf("r%d", number),
+					Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: "w" + number, RunId: "r" + number,
 				})
 			}
 		}

@@ -71,3 +71,14 @@ jobs:
       - working-directory: rust
         if: success() || failure()
         run: rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/{pages,tests}.rs
+      - name: Crash and replace Worker test processes against the eval-only ledger
+        timeout-minutes: 12
+        shell: bash
+        run: |
+          export GO_PROBE="$RUNNER_TEMP/go-probe"
+          (cd go && go test -c -o "$GO_PROBE" -overlay=../evals/worker/testdata/closing/overlay.json ./service/worker/batcher)
+          (cd rust && cargo test --locked -p temporal-worker --lib --no-run --message-format=json) > "$RUNNER_TEMP/build.jsonl"
+          RUST_PROBE=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="temporal_worker" and .executable!=null) | .executable' "$RUNNER_TEMP/build.jsonl")
+          test -x "$RUST_PROBE"
+          export RUST_PROBE
+          timeout 480 python3 evals/worker/testdata/closing/ledger.py
