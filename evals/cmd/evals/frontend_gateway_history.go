@@ -269,6 +269,11 @@ func gatewayHistorySwap(ctx context.Context, services *cluster.Cluster, original
 				return err
 			}
 			defer peer.Close()
+			if os.Getenv("GATEWAY_STICKY_REASSIGN") == "true" {
+				return gatewayReassign(ctx, peer, func() error {
+					return stalledGatewayQuery(ctx, peer, options, original, services)
+				})
+			}
 			return stalledGatewayQuery(ctx, peer, options, original, services)
 		}
 		return nil
