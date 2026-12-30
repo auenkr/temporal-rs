@@ -44,6 +44,12 @@ Production migration guards and tracked dispatch remain unchanged.
 The focused `scheduler_buffer_one` comparison includes a fresh control and
 `scheduler_selected_arrivals`. The latter imports attempts 1, -1, 0, 0
 (SKIP, BUFFER_ONE, SKIP, BUFFER_ONE). Before releasing the first reply, both
-original entries must be byte-equivalent by protobuf value, the processing
+original entries must match their imported protobuf values, the processing
 mark must advance and both arrivals must count as skipped. The existing
 handover checks then require two ordered completions and payload continuity.
+
+[Actions 52752289625](https://github.com/auenkr/temporal-rs/actions/runs/52752289625)
+passed on `2af5ef232` with PostgreSQL and one iteration. Both the fresh
+control and selected-arrivals case passed against the Go baseline. Go-to-Rust,
+Rust-to-Go and Rust-to-Rust each retained the original waiter at index 1,
+reported two skips and completed two ordered executions with matching payloads.
