@@ -4,7 +4,7 @@ on:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap, startup-remote, peer-outage, peer-discovery, peer-rotation, peer-exclusion, peer-rejoin, peer-midjoin, peer-midtakeover]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap, startup-remote, peer-outage, peer-discovery, peer-rotation, peer-exclusion, peer-rejoin, peer-midjoin, peer-midtakeover, peer-lag]
         default: rust-rust
 permissions:
   contents: read
@@ -35,14 +35,15 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-midtakeover') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-lag') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_LAG: ${{ inputs.path == 'peer-lag' }}
       RESTORE_MIDTAKEOVER: ${{ inputs.path == 'peer-midtakeover' }}
       RESTORE_MIDJOIN: ${{ inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' }}
       RESTORE_REJOIN: ${{ inputs.path == 'peer-rejoin' }}
       RESTORE_EXCLUDE: ${{ inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' }}
       RESTORE_ROTATE: ${{ inputs.path == 'peer-rotation' }}
       RESTORE_DISCOVER_PEERS: ${{ inputs.path == 'peer-discovery' }}
-      RESTORE_OUTAGE: ${{ inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
+      RESTORE_OUTAGE: ${{ inputs.path == 'peer-lag' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
       RESTORE_REMOTE_STARTUP: ${{ inputs.path == 'startup-remote' }}
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
       RESTORE_MIXED: ${{ inputs.path == 'mixed-transfer' }}
@@ -64,6 +65,11 @@ jobs:
             test -z "$(gofmt -l worker/testdata/restore_transport_test.go)"
             cp worker/testdata/restore_transport_test.go cmd/evals/
             cp worker/testdata/restore_transport_test.go "$RESULTS/"
+          fi
+          if [[ "$RESTORE_LAG" == true ]]; then
+            sed -i '/cmd.Env, cmd.Stdout, cmd.Stderr = c.env, log, log/a\    if c.name == "standby" \&\& label == "peers" { cmd.Env = append(cmd.Env, "RESTORE_HOLD_CACHE="+filepath.Join(os.Getenv("RESULTS"), "hold-cache")) }' cmd/evals/global_restore.go
+            grep -F RESTORE_HOLD_CACHE cmd/evals/global_restore.go
+            git diff -- cmd/evals/global_restore.go > "$RESULTS/lag-launch.patch"
           fi
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
@@ -176,10 +182,20 @@ jobs:
               grep -F 'DefaultWorkerTaskQueue + "-parked"' service/frontend/operator_handler_restore.go
               sed -i '/return \&adminservice.RefreshWorkflowTasksResponse{}, nil/i\    println("RESTORE_RECEIVED", request.NamespaceId, request.Execution.WorkflowId, request.Execution.RunId, request.MinNamespaceConfigVersion)' service/frontend/admin_handler.go
               grep -F 'RESTORE_RECEIVED' service/frontend/admin_handler.go
-              if [[ "$RESTORE_EXCLUDE" == true ]]; then
+              if [[ "$RESTORE_EXCLUDE" == true || "$RESTORE_LAG" == true ]]; then
                 sed -i '/^func (adh \*AdminHandler) RefreshWorkflowTasks(/,/^}/ { /defer log.CapturePanic/a\    println("RESTORE_REQUEST", request.GetNamespaceId(), request.GetExecution().GetWorkflowId(), request.GetExecution().GetRunId(), request.GetMinNamespaceConfigVersion())
                 }' service/frontend/admin_handler.go
                 grep -F 'RESTORE_REQUEST' service/frontend/admin_handler.go
+              fi
+              if [[ "$RESTORE_LAG" == true ]]; then
+                sed -i '/^func (adh \*AdminHandler) RefreshWorkflowTasks(/,/^}/ { /defer log.CapturePanic/a\    defer func() { if err != nil { println("RESTORE_REJECT", request.GetExecution().GetRunId(), err.Error()) } }()
+                }' service/frontend/admin_handler.go
+                grep -F 'RESTORE_REJECT' service/frontend/admin_handler.go
+                registry=common/namespace/nsregistry/registry.go
+                sed -i '/^import (/a\    "os"
+                /for _, aNamespace := range namespacesDb {/a\        if path := os.Getenv("RESTORE_HOLD_CACHE"); path != "" \&\& aNamespace.Name().String() == "evals-restore-target" { if id, err := os.ReadFile(path); err == nil \&\& string(id) == aNamespace.ID().String() { if prior := newIDToNamespace[aNamespace.ID()]; prior != nil { println("RESTORE_LAG", string(id), prior.ConfigVersion(), aNamespace.ConfigVersion()); continue } } }' "$registry"
+                grep -F RESTORE_HOLD_CACHE "$registry"
+                git diff -- "$registry" > "$RESULTS/lag-registry.patch"
               fi
               # Use the real Go Bean and visibility manager without the local page barrier.
               if [[ "$RESTORE_OUTAGE" == true ]]; then

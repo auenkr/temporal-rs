@@ -251,7 +251,7 @@ func cycleReplica(t *testing.T, ctx context.Context, a, b *restoreCluster, job r
 }
 
 // Stop only the standby Frontend. Keep the same Worker, History stores and activity attempt.
-func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side, owner, runID string, job restore.RestoreJobInput, runs map[string]string, retire context.CancelFunc) time.Time {
+func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side, owner, runID string, job restore.RestoreJobInput, runs map[string]string, retire context.CancelFunc, held string) time.Time {
 	t.Helper()
 	must := func(err error) { t.Helper(); require.NoError(t, err) }
 	dir := os.Getenv("RESULTS")
@@ -274,6 +274,52 @@ func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side
 		hb = restore.RefreshHeartbeat{}
 		return proto.Unmarshal(raw, &info) == nil && info.LastHeartbeatUpdateTime != nil && converter.GetDefaultDataConverter().FromPayloads(info.LastHeartbeatDetails, &hb) == nil
 	}
+	var lagStart time.Time
+	var lagSchedule int64
+	if held != "" {
+		require.Equal(t, int64(1), job.RestoreVersion)
+		var retries []string
+		require.Eventually(t, func() bool {
+			retries = nil
+			for _, line := range strings.Split(logs("active-scoped-"+side), "\n") {
+				if strings.HasPrefix(line, "RESTORE_RETRY ") {
+					retries = append(retries, line)
+				}
+			}
+			return len(retries) >= 2
+		}, 100*time.Second, 250*time.Millisecond)
+		fields := strings.Fields(retries[0])
+		require.Len(t, fields, 4)
+		rid := fields[3]
+		require.Contains(t, runs, rid)
+		for _, line := range retries {
+			require.Equal(t, "RESTORE_RETRY standby "+job.NamespaceID+" "+rid, line)
+		}
+		since := time.Now()
+		require.Eventually(t, func() bool {
+			return read() && info.LastHeartbeatUpdateTime.AsTime().After(since) && !hb.RefreshStartTime.IsZero()
+		}, 75*time.Second, 250*time.Millisecond)
+		lagStart, lagSchedule = hb.RefreshStartTime, schedule
+		require.Equal(t, owner, info.StartedIdentity)
+		require.Equal(t, int32(1), info.Attempt)
+		require.Empty(t, hb.PageToken)
+		require.False(t, hb.ListingDone)
+		require.Equal(t, restore.RefreshStats{TotalEstimate: 3, RefreshStartTime: lagStart}, hb.RefreshStats)
+		must(os.WriteFile(filepath.Join(dir, "lag.pb"), raw, 0600))
+		must(os.WriteFile(filepath.Join(dir, "lag-run"), []byte(rid), 0600))
+		ns, err := admin.NewAdminServiceClient(b.conn).GetNamespace(ctx, &admin.GetNamespaceRequest{Attributes: &admin.GetNamespaceRequest_Namespace{Namespace: "evals-restore-target"}})
+		must(err)
+		require.Equal(t, job.NamespaceID, ns.Info.Id)
+		require.Equal(t, job.RestoreVersion, ns.ConfigVersion)
+		require.Equal(t, job.RestoreID, ns.GetRestoreInfo().GetRestoreId())
+		require.Contains(t, logs("standby-peers"), "RESTORE_LAG "+job.NamespaceID+" 0 1")
+		require.Equal(t, 1, strings.Count(logs("active-go"), "RESTORE_RECEIVED "))
+		require.Contains(t, logs("active-go"), "RESTORE_RECEIVED "+job.NamespaceID+" "+runs[rid]+" "+rid+" 1")
+		require.NotContains(t, logs("standby-go"), "RESTORE_RECEIVED ")
+		require.GreaterOrEqual(t, strings.Count(logs("standby-go"), "RESTORE_REJECT "+rid+" "), 2)
+		t.Logf("held standby v0 schedule=%d checkpoint=0/3 retries=%d run=%s", schedule, len(retries), rid)
+		must(os.Remove(held))
+	}
 	require.Eventually(t, func() bool {
 		token, err := os.ReadFile(filepath.Join(dir, "evals-restore-target.token"))
 		return err == nil && len(token) > 0 && read() && string(token) == string(hb.PageToken)
@@ -287,6 +333,13 @@ func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side
 	must(os.WriteFile(filepath.Join(dir, "before-outage.pb"), raw, 0600))
 	for _, name := range []string{"active-go", "standby-go"} {
 		require.Equal(t, 1, strings.Count(logs(name), "RESTORE_RECEIVED "))
+	}
+	if held != "" {
+		require.Equal(t, lagStart, saved.RefreshStartTime)
+		require.Equal(t, lagSchedule, sid)
+		t.Logf("standby caught up schedule=%d checkpoint=1/3 token=%d bytes", sid, len(hb.PageToken))
+		must(os.WriteFile(filepath.Join(dir, "evals-restore-target.release"), nil, 0600))
+		return lagStart
 	}
 	if os.Getenv("RESTORE_EXCLUDE") == "true" {
 		var first string
@@ -592,6 +645,16 @@ func TestRestoreTransport(t *testing.T) {
 		count, err := dest.CountWorkflow(ctx, &wf.CountWorkflowExecutionsRequest{Namespace: target})
 		return err == nil && count.Count == 3
 	}, 30*time.Second, 200*time.Millisecond)
+	lag := os.Getenv("RESTORE_LAG") == "true"
+	var held string
+	if lag {
+		held = filepath.Join(dir, "hold-cache")
+		must(os.WriteFile(held, []byte(id), 0600))
+		require.Eventually(t, func() bool {
+			data, err := os.ReadFile(filepath.Join(dir, "namespace-logs", "standby-peers.log"))
+			return err == nil && strings.Contains(string(data), "RESTORE_LAG "+id+" 0 0")
+		}, 30*time.Second, 250*time.Millisecond)
+	}
 	_, err = a.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: target})
 	must(err)
 	get := &admin.GetNamespaceRequest{Attributes: &admin.GetNamespaceRequest_Namespace{Namespace: target}}
@@ -636,7 +699,7 @@ func TestRestoreTransport(t *testing.T) {
 	if outage {
 		require.False(t, ring)
 		a.env = append(a.env, "GITHUB_ACTIONS=true", "RESTORE_DIR="+dir, "RESTORE_OVERLAP=1")
-		if side == "rust" && (retire != nil || exclude) {
+		if side == "rust" && (retire != nil || exclude || lag) {
 			a.env = append(a.env, "TEMPORAL_WORKER_RESTORE_EVAL_TARGET="+target, "TEMPORAL_WORKER_RESTORE_EVAL_DISCOVER_PEERS=true")
 		} else if side == "rust" {
 			a.env = append(a.env, "TEMPORAL_WORKER_RESTORE_EVAL_TARGET="+target, "TEMPORAL_WORKER_RESTORE_EVAL_PEER=standby")
@@ -770,7 +833,7 @@ func TestRestoreTransport(t *testing.T) {
 	if transfer {
 		identity, schedule, start = transferRestore(t, ctx, a, owner, selected, successor, controlID, first, run.GetRunID())
 	} else if outage {
-		start = outageRestore(t, ctx, a, b, side, identity, run.GetRunID(), job, runs, retire)
+		start = outageRestore(t, ctx, a, b, side, identity, run.GetRunID(), job, runs, retire, held)
 		if takeover {
 			require.True(t, midjoin && exclude)
 			identity, schedule = replaceRejoinedWorker(t, ctx, a, owner, first, run.GetRunID(), id)
@@ -820,7 +883,7 @@ func TestRestoreTransport(t *testing.T) {
 		t.Helper()
 		data, err := os.ReadFile(filepath.Join(dir, "namespace-logs", c.name+"-go.log"))
 		must(err)
-		if outage && !exclude && retire == nil && c == b {
+		if outage && !lag && !exclude && retire == nil && c == b {
 			recovered, err := os.ReadFile(filepath.Join(dir, "namespace-logs", "standby-recovered.log"))
 			must(err)
 			require.Equal(t, 2, strings.Count(string(recovered), "RESTORE_RECEIVED "))
@@ -837,6 +900,29 @@ func TestRestoreTransport(t *testing.T) {
 		}
 		for rid, wid := range runs {
 			want = append(want, fmt.Sprintf("RESTORE_RECEIVED %s %s %s %d", id, wid, rid, job.RestoreVersion))
+		}
+		if lag {
+			if c == b {
+				rid, err := os.ReadFile(filepath.Join(dir, "lag-run"))
+				must(err)
+				rejected := 0
+				for _, line := range strings.Split(string(data), "\n") {
+					if strings.HasPrefix(line, "RESTORE_REJECT ") {
+						require.Contains(t, line, "RESTORE_REJECT "+string(rid)+" ")
+						require.Contains(t, line, "is at config version 0 on this host, below the required 1")
+						rejected++
+					}
+				}
+				require.GreaterOrEqual(t, rejected, 2)
+				expected := append([]string{}, want...)
+				for range rejected {
+					expected = append(expected, fmt.Sprintf("RESTORE_RECEIVED %s %s %s 1", id, runs[string(rid)], rid))
+				}
+				require.ElementsMatch(t, expected, requests)
+				t.Logf("standby ingress=%d version rejections=%d successful=%d", len(requests), rejected, len(got))
+			} else {
+				require.ElementsMatch(t, want, requests)
+			}
 		}
 		if exclude {
 			if c == b {
@@ -892,10 +978,10 @@ func TestRestoreTransport(t *testing.T) {
 		}))
 		checkReceiver(c)
 	}
-	if !midjoin && os.Getenv("RESTORE_REJOIN") != "true" {
+	if !lag && !midjoin && os.Getenv("RESTORE_REJOIN") != "true" {
 		return
 	}
-	require.True(t, exclude)
+	require.True(t, exclude || lag)
 	db, err := pgx.Connect(ctx, "host=127.0.0.1 port=5432 user=temporal password=temporal sslmode=disable dbname=global_active")
 	must(err)
 	defer db.Close(ctx)
@@ -919,7 +1005,10 @@ func TestRestoreTransport(t *testing.T) {
 	finalVersion := job.RestoreVersion + 3
 	require.Equal(t, enums.NAMESPACE_RESTORE_STATE_COMPLETED, closedNamespace.RestoreInfo.State)
 	rejoin := time.Now()
-	if midjoin {
+	if lag {
+		finalVersion = job.RestoreVersion + 1
+		require.Equal(t, finalVersion, closedNamespace.ConfigVersion)
+	} else if midjoin {
 		require.Equal(t, finalVersion, closedNamespace.ConfigVersion)
 	} else {
 		require.Equal(t, job.RestoreVersion+2, closedNamespace.ConfigVersion)
