@@ -225,3 +225,29 @@ emitted LOW task 1048590 with force true, close transfer ACK false and
 next event 4. All three positions moved from 1048590 to 1048591 in epoch
 1 with exactly three events. The close transfer ACK is observed, not
 hard-coded: it depends on transfer queue progress.
+
+## Forced LOW snapshots across unequal shard counts
+
+Pinned Go's `stream_sender.go:shouldProcessTask` hashes namespace and workflow
+using the client shard count before checking target clusters and namespace
+membership. It does not exclude SyncWorkflowState. Rust already checks the
+stream shard pair and, for unequal counts, verifies the source hash and skips
+non-owning destinations before conversion. Removing the equal-count condition
+only for forced, explicitly LOW, tiered SyncWorkflowState reuses those checks.
+Completed-state validation, target filtering, unsupported mapped transitions,
+single-stack and isolation guards remain unchanged.
+
+Dispatch `mapped_closed_state=true` for four jobs. Both implementations use
+four source shards and a Go standby. The probe verifies both reported shard
+counts and selects a workflow mapping 3/4 to 1/2 or 1/4 to 5/8. In the latter
+case, reader 1/8 must begin at or before the task, advance both lane bounds
+past it without a payload, then durably acknowledge it on native reconnect.
+The receiving reader's SQL positions are checked on the source shard using
+the actual destination reader ID, not a fixed shard-1 checkpoint.
+
+[Run 52763441459](https://github.com/auenkr/temporal-rs/actions/runs/52763441459)
+on 6c3201af2 passed all four comparisons, formatting and five focused sender
+tests in both Rust jobs. All owners received forced LOW task 1048590 and
+advanced all three positions from 1048590 to 1048591 in epoch 1 with three
+unchanged events. Both 1/8 siblings emitted no payload and reached 1048591
+on both scans and all three native ACK positions.
