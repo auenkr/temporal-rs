@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -102,7 +101,7 @@ func (r *childRelay) RecordChildExecutionCompleted(ctx context.Context, req *his
 	return resp, err
 }
 
-func startChildRelay(base, child *common.WorkflowExecution) (*childRelay, func(), error) {
+func startChildRelay() (*childRelay, func(), error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:18989")
 	if err != nil {
 		return nil, nil, err
@@ -112,12 +111,19 @@ func startChildRelay(base, child *common.WorkflowExecution) (*childRelay, func()
 		listener.Close()
 		return nil, nil, err
 	}
-	r := &childRelay{Listener: listener, upstream: historyservice.NewHistoryServiceClient(conn), child: child, base: base,
-		committed: make(chan struct{}), cut: make(chan struct{}), retried: make(chan struct{}), failures: make(chan error, 1)}
+	r := &childRelay{Listener: listener, upstream: historyservice.NewHistoryServiceClient(conn), failures: make(chan error, 1)}
 	s := grpc.NewServer()
 	historyservice.RegisterHistoryServiceServer(s, r)
 	go s.Serve(r)
 	return r, func() { s.Stop(); conn.Close() }, nil
+}
+
+func (r *childRelay) arm(base, child *common.WorkflowExecution) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.base, r.child = base, child
+	r.committed, r.cut, r.retried = make(chan struct{}), make(chan struct{}), make(chan struct{})
+	r.calls, r.first, r.remote = 0, nil, ""
 }
 
 func (r *childRelay) wait(ctx context.Context, signal chan struct{}) error {
@@ -174,8 +180,8 @@ func (r *childRelay) verify(pid int, taskID int64) error {
 	path := filepath.Join(os.Getenv("RESULTS"), "child-net", fmt.Sprintf("%s.%d.%d", r.child.RunId, pid, taskID))
 	raw, err := os.ReadFile(path)
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	if err != nil || r.calls != 2 || !strings.Contains(strings.ReplaceAll(lines[len(lines)-1], " ", ""), "NotFound") {
-		return fmt.Errorf("sender pid=%d task=%s answers=%q calls=%d: %v", pid, strconv.FormatInt(taskID, 10), raw, r.calls, err)
+	if err != nil || r.calls != 2 || len(lines) != 2 || !strings.Contains(lines[0], "Unavailable") || strings.Contains(lines[0], "connection refused") || !strings.Contains(lines[1], "NotFound") {
+		return fmt.Errorf("sender pid=%d task=%d answers=%q calls=%d: %v", pid, taskID, raw, r.calls, err)
 	}
 	fmt.Printf("child network verified pid=%d task=%d calls=%d sender=%q\n", pid, taskID, r.calls, raw)
 	return nil

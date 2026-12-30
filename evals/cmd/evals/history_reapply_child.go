@@ -26,7 +26,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func resetChildRedirect(suite context.Context, active *restoreCluster, db *workerCluster, name, ns, target string, deleted bool) error {
+func resetChildRedirect(suite context.Context, active *restoreCluster, db *workerCluster, name, ns, target string, deleted bool, relay *childRelay) error {
 	ctx, cancel := context.WithTimeout(suite, 3*time.Minute)
 	defer cancel()
 	parent, child := smokeStartRequest(name), smokeStartRequest(name)
@@ -157,14 +157,8 @@ func resetChildRedirect(suite context.Context, active *restoreCluster, db *worke
 		}
 		notify.ParentInitiatedVersion--
 	}
-	var relay *childRelay
-	if os.Getenv("REAPPLY_CHILD_NETWORK") == "true" {
-		var stop func()
-		relay, stop, err = startChildRelay(base, execution)
-		if err != nil {
-			return err
-		}
-		defer stop()
+	if relay != nil {
+		relay.arm(base, execution)
 	}
 	result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("after-two-resets")}}}
 	if err := task(child, execution, 3, &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
