@@ -45,3 +45,8 @@ The branch-scoped entries were 38.57 MiB (production with registry) and
 [Hit proof 52669073394](https://github.com/auenkr/temporal-rs/actions/runs/52669073394)
 on `9ea622f99` requires both hit outputs true. The disposable workflow was
 removed after dispatch to leave only the main publishing path.
+
+The hit job passed in 33s with `production=true worker-batch=true`. The three
+reported SHA-256 values matched the cold job exactly. These job durations
+exclude queue time. This proof exercised release reuse only. It did not
+dispatch full CI, the matrix, or live service comparisons.
