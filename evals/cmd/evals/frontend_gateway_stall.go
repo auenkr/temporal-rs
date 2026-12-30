@@ -15,8 +15,6 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -110,7 +108,7 @@ func stalledGatewayQuery(ctx context.Context, options client.Options, frontend s
 		start := time.Now()
 		code, body, err := queryThroughGateway(ctx, id, run.GetRunID(), header)
 		elapsed := time.Since(start)
-		// Give Matching time to discard the expired waiter before submission.
+		// Submit after HTTP expiry but inside the SDK's sticky timeout.
 		time.Sleep(250 * time.Millisecond)
 		close(gate.release)
 		if err != nil {
@@ -137,7 +135,7 @@ func stalledGatewayQuery(ctx context.Context, options client.Options, frontend s
 		timeout := time.Duration(ms) * time.Millisecond
 		if entered < 0 || entered >= timeout || entered >= elapsed || elapsed < timeout-100*time.Millisecond || elapsed > timeout+time.Second || code != 504 ||
 			compact.String() != `{"code":4,"message":"query timed out before a worker could process it"}` || result.answer != gate.answer ||
-			status.Code(result.err) != codes.NotFound || status.Convert(result.err).Message() != "query task not found, or already expired" {
+			result.err != nil {
 			mismatch = errors.Join(mismatch, fmt.Errorf("unexpected stalled query outcome at %s", header))
 		}
 		if err := ready(); err != nil {
