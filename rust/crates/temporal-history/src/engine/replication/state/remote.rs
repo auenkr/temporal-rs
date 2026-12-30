@@ -48,12 +48,17 @@ impl RootBatch {
                 let attrs = WorkflowExecutionStartedEventAttributes::of(start)?;
                 let retry_tail =
                     status == WorkflowExecutionStatus::TimedOut && timeout_retry_start(attrs);
-                if attrs.continued_execution_run_id.is_empty()
+                let cron_root = status == WorkflowExecutionStatus::Completed
+                    && !expected_successor.is_empty()
+                    && cron_start(attrs);
+                let cron_tail = status == WorkflowExecutionStatus::Canceled && cron_start(attrs);
+                if (attrs.continued_execution_run_id.is_empty() && !cron_root)
                     || crate::time::from_proto_duration(attrs.first_workflow_task_backoff.as_ref())
                         <= crate::time::Duration::ZERO
                     || (expected_successor.is_empty()
                         && status != WorkflowExecutionStatus::Completed
                         && !retry_tail
+                        && !cron_tail
                         && !(matches!(
                             status,
                             WorkflowExecutionStatus::Failed
@@ -155,9 +160,7 @@ impl RootBatch {
                     return Ok(Self::Closed);
                 }
                 let (completion, successor) = match (status, next.event_type()) {
-                    (WorkflowExecutionStatus::Completed, EventType::WorkflowExecutionCompleted)
-                        if expected_successor.is_empty() =>
-                    {
+                    (WorkflowExecutionStatus::Completed, EventType::WorkflowExecutionCompleted) => {
                         let close = WorkflowExecutionCompletedEventAttributes::of(next)?;
                         (
                             close.workflow_task_completed_event_id,
@@ -334,6 +337,16 @@ fn missing_timeout_retry(
         && valid_timeout_attempt(start, owner)
 }
 
+fn cron_start(start: &WorkflowExecutionStartedEventAttributes) -> bool {
+    start.initiator() == ContinueAsNewInitiator::CronSchedule
+        && start.attempt == 1
+        && !start.cron_schedule.is_empty()
+        && start.continued_failure.is_none()
+        && start.retry_policy.is_none()
+        && crate::time::from_proto_duration(start.first_workflow_task_backoff.as_ref())
+            > crate::time::Duration::ZERO
+}
+
 fn valid_successor(
     start: &WorkflowExecutionStartedEventAttributes,
     info: &WorkflowExecutionInfo,
@@ -350,6 +363,7 @@ fn valid_successor(
     match start.initiator() {
         ContinueAsNewInitiator::Retry => start.attempt >= 2 && start.continued_failure.is_some(),
         ContinueAsNewInitiator::Workflow => start.attempt == 1,
+        ContinueAsNewInitiator::CronSchedule => cron_start(start),
         _ => false,
     }
 }
@@ -429,7 +443,14 @@ impl WorkflowApi {
             && info.attempt >= 2
             && info.attempt == info.retry_maximum_attempts;
         let timeout_retry = timed_attempt && linked && attempts_left;
-        let linked_status = timeout_retry
+        let cron = !info.cron_schedule.is_empty()
+            && !info.has_retry_policy
+            && info.attempt == 1
+            && last.event_id == 5
+            && ((linked && status == WorkflowExecutionStatus::Completed)
+                || (!linked && successor && status == WorkflowExecutionStatus::Canceled));
+        let linked_status = cron
+            || timeout_retry
             || matches!(
                 status,
                 WorkflowExecutionStatus::Failed | WorkflowExecutionStatus::ContinuedAsNew
@@ -619,6 +640,13 @@ impl WorkflowApi {
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
         let workflow_initiated = start.initiator() == ContinueAsNewInitiator::Workflow;
+        if cron {
+            if !cron_start(start) || start.cron_schedule != info.cron_schedule {
+                return Err(Error::invalid_argument("invalid cron snapshot start"));
+            }
+        } else if start.initiator() == ContinueAsNewInitiator::CronSchedule {
+            return Err(Error::NotPorted("unsupported cron snapshot close"));
+        }
         let retry_tail = exhausted || (deadline_timeout && timed_attempt);
         if timed_attempt {
             let types = start
@@ -644,7 +672,7 @@ impl WorkflowApi {
             || start.original_execution_run_id != execution.run_id
             || start.first_execution_run_id != info.first_execution_run_id
             || (successor && !valid_successor(start, info, &execution.run_id))
-            || (workflow_tail && !retry_tail && !workflow_initiated)
+            || (workflow_tail && !retry_tail && !workflow_initiated && !cron)
             || (timeout_root && !valid_timeout_root(start, info))
             || (timed_attempt && successor && !valid_timeout_attempt(start, info))
             || (!successor && !start.continued_execution_run_id.is_empty())
@@ -687,7 +715,13 @@ impl WorkflowApi {
                     &info.first_execution_run_id,
                     last.version,
                     None,
-                    |child| !timeout_retry || retry_after_timeout(info, child),
+                    |child| {
+                        if cron {
+                            cron_start(child) && child.cron_schedule == info.cron_schedule
+                        } else {
+                            !timeout_retry || retry_after_timeout(info, child)
+                        }
+                    },
                     |owner, tail| timeout_retry && missing_timeout_retry(info, owner, tail),
                 )
                 .await?
@@ -723,6 +757,9 @@ impl WorkflowApi {
                 let previous = predecessor.execution_info();
                 let version = predecessor.last_write_version()?;
                 let valid_start = match predecessor.execution_state().status() {
+                    WorkflowExecutionStatus::Completed => {
+                        cron && previous.cron_schedule == start.cron_schedule
+                    }
                     WorkflowExecutionStatus::TimedOut => retry_after_timeout(previous, start),
                     WorkflowExecutionStatus::Failed => {
                         !timed_attempt
@@ -1055,6 +1092,34 @@ mod tests {
         assert_eq!(check(4, "").unwrap(), RootBatch::Closed);
         assert!(check(3, "").is_err());
         assert!(check(4, "next").is_err());
+    }
+
+    #[test]
+    fn delayed_cron_root_requires_schedule_and_successor() {
+        let mut attrs = WorkflowExecutionStartedEventAttributes {
+            initiator: ContinueAsNewInitiator::CronSchedule as i32,
+            cron_schedule: "@every 3s".into(),
+            attempt: 1,
+            first_workflow_task_backoff: Some(prost_types::Duration {
+                seconds: 2,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        let check = |attrs, next: &str| {
+            let status = WorkflowExecutionStatus::Completed;
+            RootBatch::Start.validate(&[event(1, attrs)], status, 5, next)
+        };
+        assert_eq!(
+            check(attrs.clone(), "next").unwrap(),
+            RootBatch::DelayedSchedule
+        );
+        assert!(check(attrs.clone(), "").is_err());
+        attrs.attempt = 2;
+        assert!(check(attrs.clone(), "next").is_err());
+        attrs.attempt = 1;
+        attrs.cron_schedule.clear();
+        assert!(check(attrs, "next").is_err());
     }
 
     #[test]

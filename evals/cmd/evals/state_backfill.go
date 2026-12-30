@@ -166,7 +166,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	if remainingOrders {
 		tail = "timeout-exhausted"
 	}
-	focusedTail := expiry || tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted" || tail == "timeout-root"
+	focusedTail := tail == "cron" || expiry || tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted" || tail == "timeout-root"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
 	if focusedTail {
@@ -256,7 +256,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				continue
 			}
 			kind = "continue-" + strings.TrimSuffix(tail, "-tail")
-			if tail == "timeout-root" || expiry {
+			if tail == "cron" || tail == "timeout-root" || expiry {
 				kind = tail
 			}
 			if tail == "timeout-exhausted" && len(scenario.order) == 2 {
@@ -340,6 +340,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 				if !proto.Equal(item.branches, got.ExecutionInfo.VersionHistories) || got.ExecutionInfo.Attempt != item.state.ExecutionInfo.Attempt {
 					return fmt.Errorf("%s branch or attempt changed for %s", kind, item.run.RunId)
+				}
+				if kind == "cron" && got.ExecutionInfo.CronSchedule != item.state.ExecutionInfo.CronSchedule {
+					return fmt.Errorf("cron schedule changed for %s", item.run.RunId)
 				}
 				if expiry {
 					if typeList && !slices.Equal(got.ExecutionInfo.RetryNonRetryableErrorTypes, item.state.ExecutionInfo.RetryNonRetryableErrorTypes) {
@@ -884,13 +887,17 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		}
 		var outcome *command.Command
 		switch {
-		case index == size-1 && kind == "continue-canceled":
+		case index == size-1 && (kind == "continue-canceled" || kind == "cron"):
 			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION, Attributes: &command.Command_CancelWorkflowExecutionCommandAttributes{
 				CancelWorkflowExecutionCommandAttributes: &command.CancelWorkflowExecutionCommandAttributes{Details: successorInput()},
 			}}
-		case index == size-1 && kind != "continue-failed":
+		case kind == "cron" || (index == size-1 && kind != "continue-failed"):
+			result := successorInput()
+			if kind == "cron" {
+				result.Payloads[0].Data = []byte(fmt.Sprintf("%q", item.run.RunId))
+			}
 			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
-				CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: successorInput()},
+				CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: result},
 			}}
 		case kind == "retry" || index == size-1:
 			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, Attributes: &command.Command_FailWorkflowExecutionCommandAttributes{
@@ -931,6 +938,13 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		if index < size-1 {
 			next := chain[index+1]
 			next.run.RunId = closeEvent.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+			if kind == "cron" {
+				ended := closeEvent.GetWorkflowExecutionCompletedEventAttributes()
+				if ended.GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(ended.GetResult(), outcome.GetCompleteWorkflowExecutionCommandAttributes().GetResult()) {
+					return nil, fmt.Errorf("invalid cron completion %v", closeEvent)
+				}
+				next.run.RunId = ended.NewExecutionRunId
+			}
 			if kind == "retry" {
 				ended := closeEvent.GetWorkflowExecutionFailedEventAttributes()
 				if ended.GetRetryState() != enums.RETRY_STATE_IN_PROGRESS || !proto.Equal(ended.GetFailure(), reason) {
@@ -941,7 +955,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			if next.run.RunId == "" || next.run.RunId == item.run.RunId || next.run.RunId == old.run.RunId {
 				return nil, fmt.Errorf("invalid %s link", kind)
 			}
-		} else if kind == "continue-canceled" {
+		} else if kind == "continue-canceled" || kind == "cron" {
 			closed := closeEvent.GetWorkflowExecutionCanceledEventAttributes()
 			if closed.GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(closed.GetDetails(), successorInput()) {
 				return nil, fmt.Errorf("unexpected canceled terminal event %v", closeEvent)
@@ -965,6 +979,12 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		if kind == "retry" {
 			if start.Attempt != int32(index+1) || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_RETRY || !proto.Equal(start.ContinuedFailure, reason) || start.GetFirstWorkflowTaskBackoff().AsDuration() != time.Second<<index {
 				return nil, fmt.Errorf("unexpected retry metadata")
+			}
+		} else if kind == "cron" {
+			result := chain[index-1].events.Events[4].GetWorkflowExecutionCompletedEventAttributes().GetResult()
+			if start.Attempt != 1 || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || start.CronSchedule != req.CronSchedule ||
+				start.GetFirstWorkflowTaskBackoff().AsDuration() <= 0 || start.ContinuedFailure != nil || !proto.Equal(start.LastCompletionResult, result) {
+				return nil, fmt.Errorf("invalid cron successor %v", start)
 			}
 		} else if rootTimeout || (retryTimeout && index >= 2) {
 			attempt, limit := index, size-1
