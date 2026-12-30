@@ -16,6 +16,7 @@ import (
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -59,7 +60,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		deferredIndex = 2
 	case "scheduler_selected_arrivals":
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer, skip, buffer}
-	case "scheduler_selected_skip", "scheduler_pending_update", "scheduler_pending_resume":
+	case "scheduler_selected_skip", "scheduler_pending_update", "scheduler_pending_resume", "scheduler_pending_budget":
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer}
 	case "scheduler_selected_buffer":
 		policies = []enumspb.ScheduleOverlapPolicy{buffer, buffer}
@@ -125,10 +126,17 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	}
 	openSlot := name == "scheduler_pending_open_slot"
 	arrivals := openSlot || name == "scheduler_selected_arrivals"
-	resume := name == "scheduler_pending_resume"
+	budget := name == "scheduler_pending_budget"
+	resume := name == "scheduler_pending_resume" || budget
 	if resume {
 		s.Schedule.State.LimitedActions = true
 		s.Schedule.State.RemainingActions = 0
+		if budget {
+			s.Schedule.State.RemainingActions = 2
+			if time.Until(now.Truncate(time.Hour).Add(time.Hour)) < 10*time.Minute {
+				s.Schedule.Spec.Interval[0].Phase = durationpb.New(30 * time.Minute)
+			}
+		}
 	}
 	selected := arrivals || name == "scheduler_selected_skip" || name == "scheduler_selected_buffer" || name == "scheduler_pending_update" || resume
 	if selected {
@@ -163,6 +171,17 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		}
 		if root.GetInfo().GetActionCount() != actions || root.GetInfo().GetOverlapSkipped() != skipped {
 			return fmt.Errorf("persisted counts want actions=%d skipped=%d got %v", actions, skipped, root.GetInfo())
+		}
+		if budget {
+			state := root.GetSchedule().GetState()
+			if !state.GetLimitedActions() || state.GetRemainingActions() != 2 || (actions > 0 && state.GetPaused()) {
+				return fmt.Errorf("unexpected automatic action budget: %v", state)
+			}
+			if !state.GetPaused() {
+				phase := s.Schedule.Spec.Interval[0].GetPhase().AsDuration()
+				_, err := checkGeneratorRow(ctx, ns, id, time.Hour, phase, 2, root.GetInfo().GetUpdateTime())
+				return err
+			}
 		}
 		return nil
 	}
@@ -488,6 +507,9 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 					return err
 				}
 				info := d.GetFrontendResponse().GetInfo()
+				if budget && len(info.GetFutureActionTimes()) != 2 {
+					return fmt.Errorf("Go expected two future actions, got %v", info)
+				}
 				if info.GetActionCount() != 2 || info.GetOverlapSkipped() != skipped || info.GetBufferSize() != 0 || len(info.GetRunningWorkflows()) != 0 || len(info.GetRecentActions()) != 2 || info.RecentActions[0].GetStartWorkflowResult().GetRunId() != first || info.RecentActions[1].GetStartWorkflowResult().GetRunId() != second {
 					return fmt.Errorf("Go counts/order %v", info)
 				}

@@ -54,7 +54,12 @@ pub(super) fn supported(s: &SchedulerState, period: i64) -> bool {
                 || (s.schedule_id.starts_with("chain-buffer-")
                     && p.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32)
         })
-        && matches!(spec.interval.as_slice(),[i] if i.interval.is_some_and(|d|d.seconds==period && d.nanos==0) && i.phase.unwrap_or_default()==Default::default())
+        && matches!(spec.interval.as_slice(), [interval]
+            if interval.interval.is_some_and(|d| d.seconds == period && d.nanos == 0)
+                && (interval.phase.unwrap_or_default() == Default::default()
+                    || (period == 3600 && s.schedule_id.starts_with("chain-buffer-")
+                        && schedule.state.as_ref().is_some_and(|state| state.limited_actions && state.remaining_actions > 0)
+                        && interval.phase.is_some_and(|phase| phase.seconds == 1800 && phase.nanos == 0))))
         && *spec
             == (ScheduleSpec {
                 interval: spec.interval.clone(),

@@ -65,14 +65,14 @@ impl PureTaskHandler for Generate {
         if active::period(schedule).is_some() {
             return active::generate(ctx, root, h, invoker);
         }
-        let inactive = state.paused;
+        let manual_only = state.paused;
         #[cfg(feature = "eval-scheduler-chain")]
-        let inactive = inactive || buffer::supported(s, ctx.data(invoker)?);
+        let manual_only = manual_only || buffer::supported(s, ctx.data(invoker)?);
         #[cfg(feature = "eval-scheduler-chain")]
-        if !inactive {
+        if !manual_only {
             return super::outbound::generate(ctx, root, h, invoker);
         }
-        if !inactive
+        if !manual_only
             || s.sentinel
             || s.closed
             || s.workflow_migration.is_some()
@@ -88,9 +88,9 @@ impl PureTaskHandler for Generate {
             .ok_or_else(|| ServiceError::internal("missing schedule info"))?;
         let now = ctx.now();
         let g = ctx.data(h)?;
-        let end = now
-            .max(from_proto_timestamp(info.update_time.as_ref()))
+        let start = from_proto_timestamp(info.update_time.as_ref())
             .max(from_proto_timestamp(g.last_processed_time.as_ref()));
+        let end = now.max(start);
         let mark = end.max(watermark(g));
         let seed = format!("{}-{}", s.namespace_id, s.schedule_id);
         let spec = SpecBuilder::new(|| DEFAULT_WARN_ITERATIONS, || 14 * 86400)
@@ -107,7 +107,12 @@ impl PureTaskHandler for Generate {
             10
         };
         let mut future = Vec::with_capacity(count);
-        let mut after = end;
+        let cursor = if !state.paused && state.remaining_actions > 0 {
+            start
+        } else {
+            end
+        };
+        let mut after = cursor;
         let mut next = None;
         for i in 0..count.max(1) {
             let Some((_, fire)) = spec
@@ -117,6 +122,11 @@ impl PureTaskHandler for Generate {
             else {
                 break;
             };
+            if fire <= end {
+                return Err(ServiceError::failed_precondition(
+                    "automatic action due during manual scheduler handover",
+                ));
+            }
             next.get_or_insert(fire);
             if i < count {
                 future.push(to_proto_timestamp(fire));
@@ -142,7 +152,7 @@ impl PureTaskHandler for Generate {
         s.last_event_time = latest;
         s.idle_close_time = None;
         let g = ctx.data_mut(h)?;
-        g.last_processed_time = Some(to_proto_timestamp(end));
+        g.last_processed_time = Some(to_proto_timestamp(cursor));
         g.last_processed_task_time = Some(to_proto_timestamp(mark));
         g.future_action_times = future;
         let log = match ctx.component(h, LOG)? {

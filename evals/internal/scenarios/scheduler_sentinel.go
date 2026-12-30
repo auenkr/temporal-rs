@@ -155,7 +155,7 @@ func schedulerScenario(original, name string) Scenario {
 			"scheduler_mixed_skip", "scheduler_mixed_buffer", "scheduler_selected_skip",
 			"scheduler_selected_buffer", "scheduler_unblocked_buffer", "scheduler_selected_arrivals",
 			"scheduler_pending_open_slot", "scheduler_pending_patch", "scheduler_pending_update",
-			"scheduler_pending_resume":
+			"scheduler_pending_resume", "scheduler_pending_budget":
 			pairs := [][2]string{{cluster.Go, cluster.Go}}
 			if original == cluster.Rust {
 				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}, {cluster.Rust, cluster.Rust}}

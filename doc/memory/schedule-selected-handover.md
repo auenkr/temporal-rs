@@ -144,3 +144,23 @@ passed against pinned Go. The resumed case kept waiter index 1 with zero
 skips and exactly two ordered runs with matching payloads for Go-to-Rust,
 Rust-to-Go and Rust-to-Rust. This supersedes build failure 52800368018:
 read scheduler data after the mutable component lookup to avoid E0502.
+
+## Resume before the next automatic action
+
+At Go pin `6f1263af4`, ProcessTimeRange keeps the action cursor at the
+last update on an empty active interval (EnableGeneratorJitterFix defaults
+to true). The task watermark advances independently. Manual starts neither
+consume the automatic budget nor suppress the next generator wake.
+
+The instrumented manual pair now permits a positive limited budget during
+UpdateSchedule pause/resume. It still rejects budget changes, unlimited
+resume and non-manual batches. If an automatic action is already due,
+the generator fails before advancing past it; dispatching that action is
+not covered here. Production admission is unchanged.
+
+`scheduler_pending_budget` in `scheduler_patch` repeats the held-reply
+resume/pause/resume and stale-token checks with two automatic actions left.
+The hourly fixture uses a half-hour phase near the top of the hour to keep
+the comparison before the next tick. Inspect the persisted action cursor,
+task watermark, two future times and next wake while resumed and after
+both manual completions. Final Go Describe must also show two future times.
