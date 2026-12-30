@@ -31,9 +31,27 @@ overlays, fault jobs or shared action implementations are required.
   Recheck it before each arm and after comparison. Release runs also
   retain registered.txt. No scenario input enables instrumented variants.
 
-No run was dispatched for this implementation. When authorized, compare
-cold and warm runs within each profile and check the artifact and all
-four arm results. The timings below predate this workflow.
+## Release proof
+
+[Run 52667354109](https://github.com/auenkr/temporal-rs/actions/runs/52667354109)
+at 3e70aa49f used a one-time branch push trigger with the release profile.
+Commit 07d396b8c restored the manual workflow byte for byte. Both exact
+keys missed. The Go tools step took 184 seconds, the fresh client 118
+seconds and the production Rust step 876 seconds. All four arms started.
+The executable and fixture hashes passed before each arm and after the
+comparison. Formatting passed. [Artifact 18208250519](https://github.com/auenkr/temporal-rs/actions/runs/52667354109/artifacts/18208250519)
+contains the build decisions, registry, hashes and available traces.
+
+The job failed. Both Go History arms and the Rust History arm starting
+with Go Frontend passed. The arm starting with Rust Frontend and Rust
+History had swapped to Go Frontend for the unpolled query check. Its
+fourth 250m request returned HTTP 499 after 251 ms with
+`{"code":1,"message":"Timeout expired"}`. The preceding six calls in
+that arm returned the expected HTTP 504 and code 4. The strict check
+stopped that arm before recovery and the final cross-arm comparisons.
+No retry was dispatched. This demonstrates the cold fallback path only.
+Warm restore, net savings and a fully passing release comparison remain
+unverified. The following audit timings predate this workflow.
 
 ## Original audit
 
