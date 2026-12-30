@@ -182,7 +182,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	combined := unlimited || cronTypes || tail == "cron-policy-success" || tail == "cron-policy-failure" || tail == "cron-policy-timeout"
 	cron := combined || tail == "cron" || tail == "cron-failure" || tail == "cron-mixed" || tail == "cron-timeout" || tail == "cron-result-timeout"
 	threeRuns := tail == "timeout-retry" || tail == "cron-mixed" || tail == "cron-result-timeout" || (combined && !cronListed && tail != "cron-policy-success")
-	retryChild := tail == "retry-parent-canceled-tail"
+	retryChild := strings.HasSuffix(tail, "retry-parent-canceled-tail")
 	parentClose := retryChild || tail == "parent-canceled-tail" || tail == "nested-parent-canceled-tail"
 	cancellation := parentClose || tail == "external-canceled-tail" || tail == "requested-canceled-tail" || tail == "canceled-tail"
 	includeRoot := (cancellation && !retryChild) || tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
@@ -880,7 +880,7 @@ func spawnSnapshotChild(ctx context.Context, active *restoreCluster, req *wf.Sta
 	}
 	attrs := &command.StartChildWorkflowExecutionCommandAttributes{
 		WorkflowId: child.WorkflowId, WorkflowType: child.WorkflowType, TaskQueue: child.TaskQueue,
-		Input: child.Input, RetryPolicy: child.RetryPolicy,
+		Input: child.Input, RetryPolicy: child.RetryPolicy, WorkflowRunTimeout: child.WorkflowRunTimeout,
 		ParentClosePolicy: enums.PARENT_CLOSE_POLICY_REQUEST_CANCEL, WorkflowExecutionTimeout: child.WorkflowExecutionTimeout, WorkflowTaskTimeout: child.WorkflowTaskTimeout,
 	}
 	spawn := &command.Command{CommandType: enums.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
@@ -913,7 +913,9 @@ func spawnSnapshotChild(ctx context.Context, active *restoreCluster, req *wf.Sta
 func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns, kind string, size int) ([]*snapshotRun, error) {
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
-	retryChild := kind == "continue-retry-parent-canceled"
+	retryChild := strings.HasSuffix(kind, "retry-parent-canceled")
+	childTimeout := strings.HasSuffix(kind, "timeout-retry-parent-canceled")
+	unlimitedChild := retryChild && strings.HasPrefix(kind, "continue-unlimited-")
 	if retryChild {
 		configureSuccessor(req, "retry")
 	} else {
@@ -962,7 +964,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 	unlisted := kind == "unlisted-timeout"
 	cutoff := kind == "cutoff-retry" || kind == "cutoff-continue" || unlisted
 	rootTimeout := kind == "timeout-root" || kind == "expire-retry" || kind == "cutoff-retry" || unlisted
-	if rootTimeout {
+	if rootTimeout || childTimeout {
 		req.Input = successorInput()
 		req.WorkflowRunTimeout = durationpb.New(4 * time.Second)
 		req.WorkflowTaskTimeout = durationpb.New(2 * time.Second)
@@ -972,6 +974,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 	}
 	if kind == "retry" || retryChild {
 		req.RetryPolicy.MaximumAttempts = int32(size)
+		if unlimitedChild {
+			req.RetryPolicy.MaximumAttempts = 0
+		}
 	}
 	if expiry {
 		req.WorkflowTaskTimeout = durationpb.New(time.Second)
@@ -1017,7 +1022,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			req.RetryPolicy = cutoffPolicy
 		}
 	}
-	if startedTask && (cronTimeout || rootTimeout || (listed && size == 1)) {
+	if startedTask && (cronTimeout || rootTimeout || childTimeout || (listed && size == 1)) {
 		req.WorkflowTaskTimeout = req.WorkflowRunTimeout
 	} else if startedTask && expiry {
 		req.WorkflowTaskTimeout = req.WorkflowExecutionTimeout
@@ -1138,7 +1143,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 				}
 			}
 		}
-		if terminate || cronTimer || rootTimeout || (index == size-1 && (kind == "continue-timeout" || expiry || listed)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
+		if terminate || cronTimer || rootTimeout || (childTimeout && !requested) || (index == size-1 && (kind == "continue-timeout" || expiry || listed)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
 			count := 3
 			if startedTask {
 				task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
@@ -1387,7 +1392,10 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			return nil, fmt.Errorf("invalid %s start or result: %v", kind, start)
 		}
 		fmt.Printf("source %s attempt=%d initiator=%s backoff=%s\n", kind, start.Attempt, start.Initiator, start.GetFirstWorkflowTaskBackoff().AsDuration())
-		if kind == "retry" || retryChild {
+		if retryChild && (start.GetRetryPolicy() == nil || start.RetryPolicy.MaximumAttempts != req.RetryPolicy.MaximumAttempts) {
+			return nil, fmt.Errorf("unexpected child retry policy: %v", start.GetRetryPolicy())
+		}
+		if kind == "retry" || (retryChild && !childTimeout) {
 			if start.Attempt != int32(index+1) || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_RETRY || !proto.Equal(start.ContinuedFailure, reason) || start.GetFirstWorkflowTaskBackoff().AsDuration() != time.Second<<index {
 				return nil, fmt.Errorf("unexpected retry metadata")
 			}
@@ -1428,10 +1436,13 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 				start.GetFirstWorkflowTaskBackoff().AsDuration() <= 0 || !proto.Equal(start.ContinuedFailure, failed) || !proto.Equal(start.LastCompletionResult, result) {
 				return nil, fmt.Errorf("invalid cron successor %v", start)
 			}
-		} else if rootTimeout || (retryTimeout && index >= 2) {
+		} else if rootTimeout || childTimeout || (retryTimeout && index >= 2) {
 			attempt, limit := index, size-1
-			if rootTimeout {
+			if rootTimeout || childTimeout {
 				attempt, limit = index+1, size
+				if unlimitedChild {
+					limit = 0
+				}
 				if expiry {
 					limit++
 				}
