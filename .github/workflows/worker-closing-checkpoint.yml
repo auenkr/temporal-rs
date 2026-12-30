@@ -1,0 +1,38 @@
+name: Worker closing checkpoint
+on:
+  push:
+    branches: [t3/codex-batch-closing-targets]
+    paths: [.github/workflows/worker-closing-checkpoint.yml]
+permissions:
+  contents: read
+jobs:
+  checkpoint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          key: test --locked -p temporal-worker --lib
+      - working-directory: rust
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/pages.rs
+          cargo test --locked -p temporal-worker --lib closing_target_checkpoint | tee "$RUNNER_TEMP/rust.log"
+          grep 'test result: ok. 1 passed;' "$RUNNER_TEMP/rust.log"
+      - working-directory: go
+        if: success() || failure()
+        shell: bash
+        run: |
+          test -z "$(gofmt -l ../evals/worker/testdata/closing/closing_target_test.go)"
+          go test -v -overlay=../evals/worker/testdata/closing/overlay.json ./service/worker/batcher -run '^TestClosingTargetCheckpoint$' -count=1 | tee "$RUNNER_TEMP/go.log"
+          grep '^--- PASS: TestClosingTargetCheckpoint ' "$RUNNER_TEMP/go.log"
