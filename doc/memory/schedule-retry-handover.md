@@ -3,6 +3,15 @@
 How CHASM retries a scheduled start, at Go pin 6f1263af4
 (`chasm/lib/scheduler/invoker_tasks.go`), and what Rust takes over.
 
+## Combined validation
+
+Run 52636926644 failed during namespace lookup after takeover, before
+the candidate emitted a retry_return trace. Commit 94622d833 uses a fresh
+connection and waits up to five seconds for DescribeNamespace readiness.
+Run 52645806935 (artifact 18199409028) passed all five cases on each arm,
+including retry_return and both attempt 11 drops. Full run 52645810698
+passed all 13 jobs. Later due scenarios require separate verification.
+
 ## Go's rules
 
 The buffered start stores all retry state: `Attempt` and `BackoffTime`.
