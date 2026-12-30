@@ -47,4 +47,16 @@ The [manual provisioning workflow](../../.github/workflows/deployment-provision-
 
 The paired jobs download by the producer's exact artifact name from the same run. They check the archive against the producer job's SHA-256 output before extraction, then verify the four binaries, evidence, Go module files, Cargo lockfile, checkout and submodule revisions, platform, executable bits and fault marker. The archive preserves workspace-relative executable paths. The peer checkouts supply the schema and setup script. The fixture uses the runtime peer selector only for the live test. Both peers retain the same assertions, isolated PostgreSQL services and distinct provision-live and provision-go results. A failed paired build uploads available diagnostics as provision-build-failure. A missing or expired bundle requires rebuilding the producer.
 
-No dispatch was requested for this change. The earlier timings predate the split. On the first authorized paired run, compare the two provision.sha256 files and inspect independent live logs, histories and receipts. Check a single-peer selection separately for no binary transfer. Artifact overhead and elapsed savings are unmeasured.
+## Paired verification on December 30, 2026
+
+[Run 52667068463](https://github.com/auenkr/temporal-rs/actions/runs/52667068463) passed resize_bounds at `f36dfbc7b`. The producer skipped its single-peer test. Both peers verified `provision.tar` SHA-256 `1e2b1b23da1ef96c7a0df6307af67243241af63b2ce2d9ea76f60364d1d4cbea` before extraction. Their downloaded provision.sha256 manifests matched byte for byte across four executables and nine evidence files. The rollback patch remained present and both formatting patches were empty.
+
+| Job | Queue | Execution | Artifact transfer step | Live test including schema |
+| --- | ---: | ---: | --- | ---: |
+| [Producer](https://github.com/auenkr/temporal-rs/actions/runs/52667068463/job/162989122405) | 6m29s | 6m39s | 11s upload | Skipped |
+| [Go](https://github.com/auenkr/temporal-rs/actions/runs/52667068463/job/162994983971) | 6m21s | 5m59s | 3s download | 5m31s |
+| [Mixed](https://github.com/auenkr/temporal-rs/actions/runs/52667068463/job/162994984055) | 12m07s | 5m55s | 3s download | 5m31s |
+
+Queue uses job creation to start. Execution uses start to completion and includes transfer. The 31m12s elapsed time includes 18m36s of critical-path queueing, 12m34s of producer and mixed execution and two seconds of orchestration. All three jobs consumed 18m33s of runner time combined. Packaging took 1s. Transfer steps for the 170,344,988-byte [build artifact](https://github.com/auenkr/temporal-rs/actions/runs/52667068463/artifacts/18206907582) totaled 17s across jobs, excluding packaging, checks and peer results uploads. Verification took about 0.8s each by log timestamps.
+
+[Go evidence](https://github.com/auenkr/temporal-rs/actions/runs/52667068463/artifacts/18207621578) and [mixed evidence](https://github.com/auenkr/temporal-rs/actions/runs/52667068463/artifacts/18208245649) show distinct run IDs, two rejected stale retries with zero stale writes per peer, six dual replays each and identical effects of 1→3, 4→2 and 4→2. All three updates validated successfully at two polls. The mixed case exercised both replacement directions. This confirms paired reuse. Single-peer execution and controlled before/after savings remain unmeasured.
