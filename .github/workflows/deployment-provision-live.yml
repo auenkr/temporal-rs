@@ -1,7 +1,5 @@
 name: Isolated controller provisioning
 on:
-  push:
-    branches: [wip/dec30-resize-recovery]
   workflow_dispatch:
     inputs:
       resize_recovery:
@@ -51,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON((github.event_name == 'push' || inputs.resize_recovery || inputs.resize_drift) && '["mixed","go"]' || '["mixed"]') }}
+        peers: ${{ fromJSON((inputs.resize_recovery || inputs.resize_drift) && '["mixed","go"]' || '["mixed"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -72,17 +70,17 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
-      RESIZE_RECOVERY: ${{ (github.event_name == 'push' || inputs.resize_recovery) && '1' || '0' }}
+      RESIZE_RECOVERY: ${{ inputs.resize_recovery && '1' || '0' }}
       RESIZE_PEERS: ${{ matrix.peers }}
-      RESIZE_DRIFT: ${{ (github.event_name == 'push' || inputs.resize_recovery || inputs.resize_drift) && '1' || '0' }}
-      RESIZE_INTERRUPT: ${{ ((github.event_name == 'push' || inputs.resize_recovery || inputs.resize_drift) || inputs.resize_interrupt) && '1' || '0' }}
-      CONTROLLER_RESIZE: ${{ ((github.event_name == 'push' || inputs.resize_recovery || inputs.resize_drift) || inputs.resize_interrupt || inputs.controller_resize) && '1' || '0' }}
+      RESIZE_DRIFT: ${{ (inputs.resize_recovery || inputs.resize_drift) && '1' || '0' }}
+      RESIZE_INTERRUPT: ${{ (inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt) && '1' || '0' }}
+      CONTROLLER_RESIZE: ${{ (inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize) && '1' || '0' }}
       CONTROLLER_ACTIONS: ${{ inputs.controller_actions && '1' || '0' }}
-      CONTROLLER_TIMERS: ${{ ((github.event_name == 'push' || inputs.resize_recovery || inputs.resize_drift) || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
+      CONTROLLER_TIMERS: ${{ (inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
       CONTROLLER_INTERRUPT: ${{ inputs.controller_interrupt && '1' || '0' }}
-      CONTROLLER_SWITCH: ${{ ((github.event_name == 'push' || inputs.resize_recovery || inputs.resize_drift) || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
-      PROVISION_SCALING: ${{ ((github.event_name == 'push' || inputs.resize_recovery || inputs.resize_drift) || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
-      PROVISION_RUST_CONTROLLER: ${{ ((github.event_name == 'push' || inputs.resize_recovery || inputs.resize_drift) || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
+      CONTROLLER_SWITCH: ${{ (inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
+      PROVISION_SCALING: ${{ (inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
+      PROVISION_RUST_CONTROLLER: ${{ (inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results

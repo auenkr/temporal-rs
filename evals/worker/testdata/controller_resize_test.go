@@ -22,9 +22,9 @@ import (
 	"go.temporal.io/sdk/worker"
 )
 
-func recoveryMode()bool{return os.Getenv("RESIZE_RECOVERY")=="1"}
-func driftResize() bool { return os.Getenv("RESIZE_DRIFT") == "1" }
-func goControl() bool   { return driftResize() && os.Getenv("RESIZE_PEERS") == "go" }
+func recoveryMode() bool { return os.Getenv("RESIZE_RECOVERY") == "1" }
+func driftResize() bool  { return os.Getenv("RESIZE_DRIFT") == "1" }
+func goControl() bool    { return driftResize() && os.Getenv("RESIZE_PEERS") == "go" }
 func downWorker() string {
 	if goControl() {
 		return "go-switch-patch"
@@ -67,7 +67,7 @@ func registerResize(w worker.Worker) {
 		if _, err = fmt.Fprintf(f, "%s->%d", prior, r.UpdatedSize); err != nil {
 			return err
 		}
-		if err = os.WriteFile(observedPath(), []byte(fmt.Sprint(r.UpdatedSize)), 0600); err != nil || !lostResize() || os.Getenv("SWITCH_WORKER")=="go-switch-recovery" {
+		if err = os.WriteFile(observedPath(), []byte(fmt.Sprint(r.UpdatedSize)), 0600); err != nil || !lostResize() || os.Getenv("SWITCH_WORKER") == "go-switch-recovery" {
 			return err
 		}
 		if err = f.Sync(); err != nil {
@@ -90,13 +90,15 @@ func verifyResize(t *testing.T, ctx context.Context, cli client.Client, env []st
 		&wci.WorkerControllerInstanceWorkflowArgs{NamespaceName: ns, NamespaceId: nsID, DeploymentName: "eval-rust-created", BuildId: "created"})
 	require.NoError(t, err)
 	s.run = run.GetRunID()
-	workers:=[]string{"go-switch-add",downWorker(),"go-switch-final"}
-    if recoveryMode(){
-        workers[2]="rust-switch-recovery"
-        if goControl(){workers[2]="go-switch-recovery"}
-        workers=append(workers,"go-switch-final")
-    }
-    for i, next := range workers {
+	workers := []string{"go-switch-add", downWorker(), "go-switch-final"}
+	if recoveryMode() {
+		workers[2] = "rust-switch-recovery"
+		if goControl() {
+			workers[2] = "go-switch-recovery"
+		}
+		workers = append(workers, "go-switch-final")
+	}
+	for i, next := range workers {
 		group := map[string]any{"spec": map[string]any{"task_types": []int{1}, "compute": map[string]any{"provider_type": "test-worker-set"}, "scaling": map[string]any{"scaling_algorithm": "rate-based"}}}
 		req := map[string]any{"identity": "resize-fixture", "upsert_scaling_groups": map[string]any{"primary": group}}
 		u, err := cli.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: s.id, RunID: s.run, UpdateName: "update-worker-controller-instance", WaitForStage: client.WorkflowUpdateStageCompleted, Args: []any{req}})
@@ -104,20 +106,22 @@ func verifyResize(t *testing.T, ctx context.Context, cli client.Client, env []st
 		require.NoError(t, u.Get(ctx, nil))
 		s.advance(next)
 		state := s.dump()
-		want := []int{3, 2, 2,4}[i]
+		want := []int{3, 2, 2, 4}[i]
 		require.EqualValues(t, want, state.ScalingStatus["primary"]["worker_count"])
 		observed, err := os.ReadFile(observedPath())
 		require.NoError(t, err)
 		expected := want
 		if driftResize() {
-			expected = []int{4, 1, 1,4}[i]
+			expected = []int{4, 1, 1, 4}[i]
 		}
 		require.Equal(t, fmt.Sprint(expected), string(observed))
 		desc, err := cli.DescribeWorkflowExecution(ctx, s.id, "")
 		require.NoError(t, err)
 		require.Equal(t, run.GetRunID(), desc.WorkflowExecutionInfo.FirstRunId)
 		t.Logf("persisted desired=%d observed=%s worker=%s", want, observed, s.identity)
-        if recoveryMode() && i==2{s.observeRecovery()}
+		if recoveryMode() && i == 2 {
+			s.observeRecovery()
+		}
 	}
 }
 
@@ -160,8 +164,10 @@ func resizePoll(ctx context.Context, r *instance.PullStatsActivityRequest) (*ins
 	prior := r.ScalingStatus["primary"]
 	polls, _ := prior["polls"].(float64)
 	metrics := wci.QueueTypeScalingMetrics{}
-	if recoveryMode() && polls>=2 {metrics=wci.QueueTypeScalingMetrics{LastArrivalRate:2,LastProcessingRate:2}}
-    if polls == 0 || recoveryMode() && polls>=4 {
+	if recoveryMode() && polls >= 2 {
+		metrics = wci.QueueTypeScalingMetrics{LastArrivalRate: 2, LastProcessingRate: 2}
+	}
+	if polls == 0 || recoveryMode() && polls >= 4 {
 		metrics = wci.QueueTypeScalingMetrics{LastArrivalRate: 100, LastProcessingRate: 2, LastBacklogCount: 1000}
 	}
 	resp, err := rateDecision(ctx, prior, metrics)
@@ -175,7 +181,9 @@ func resizePoll(ctx context.Context, r *instance.PullStatsActivityRequest) (*ins
 	if lostResize() {
 		// Keep the second stats deadline before the fresh one-minute validation timer.
 		interval := 40 * time.Second
-        if recoveryMode() && polls>=2{interval=30*time.Second}
+		if recoveryMode() && polls >= 2 {
+			interval = 30 * time.Second
+		}
 		resp.NextPoll = &interval
 	}
 	return &instance.PullStatsActivityResponse{Actions: resp.Actions, UpdatedScalingStatus: map[string]wci.ScalingAlgorithmStatus{"primary": resp.Status}, NextPollSeconds: uint32(resp.NextPoll.Seconds())}, nil
@@ -326,43 +334,51 @@ func (s *controllerSwitch) interruptResize(run string) {
 	t.Logf("verified reconciliation %s to %s run=%s activity=%s observed=%d writes=1", origin, replacement, run, id, to)
 }
 
-func (s *controllerSwitch) observeRecovery(){
-    t:=s.t
-    initial:=s.dump()
-    original,err:=os.Stat(observedPath())
-    require.NoError(t,err)
-    path:=filepath.Join(os.Getenv("RESULTS"),s.run+".resize")
-    for poll:=3;poll<=5;poll++{
-        deadline:=time.Now().Add(65*time.Second)
-        for {
-            require.True(t,time.Now().Before(deadline),"waiting for poll %d",poll)
-            state:=s.dump()
-            if state.ScalingStatus["primary"]["polls"]!=float64(poll){time.Sleep(time.Second);continue}
-            require.Equal(t,initial.Spec,state.Spec)
-            require.Equal(t,initial.ConflictToken,state.ConflictToken)
-            require.Equal(t,"success",string(state.ValidationStatus.Status))
-            if poll>=4{require.True(t,state.ValidationStatus.LastValidationTime.After(initial.ValidationStatus.LastValidationTime))}
-            desired,observed,writes:=2,"1",0
-            if poll==5{
-                receipt,err:=os.ReadFile(path)
-                if os.IsNotExist(err) || len(receipt)==0{time.Sleep(time.Second);continue}
-                require.NoError(t,err)
-                require.Equal(t,"1->4",string(receipt))
-                desired,observed,writes=4,"4",1
-            }else{
-                _,err:=os.Stat(path)
-                require.True(t,os.IsNotExist(err))
-                info,err:=os.Stat(observedPath())
-                require.NoError(t,err)
-                require.True(t,os.SameFile(original,info))
-                require.Equal(t,original.ModTime(),info.ModTime())
-            }
-            require.EqualValues(t,desired,state.ScalingStatus["primary"]["worker_count"])
-            capacity,err:=os.ReadFile(observedPath())
-            require.NoError(t,err)
-            require.Equal(t,observed,string(capacity))
-            t.Logf("verified recovery poll=%d desired=%d observed=%s validation=success writes=%d",poll,desired,observed,writes)
-            break
-        }
-    }
+func (s *controllerSwitch) observeRecovery() {
+	t := s.t
+	initial := s.dump()
+	original, err := os.Stat(observedPath())
+	require.NoError(t, err)
+	path := filepath.Join(os.Getenv("RESULTS"), s.run+".resize")
+	for poll := 3; poll <= 5; poll++ {
+		deadline := time.Now().Add(65 * time.Second)
+		for {
+			require.True(t, time.Now().Before(deadline), "waiting for poll %d", poll)
+			state := s.dump()
+			if state.ScalingStatus["primary"]["polls"] != float64(poll) {
+				time.Sleep(time.Second)
+				continue
+			}
+			require.Equal(t, initial.Spec, state.Spec)
+			require.Equal(t, initial.ConflictToken, state.ConflictToken)
+			require.Equal(t, "success", string(state.ValidationStatus.Status))
+			if poll >= 4 {
+				require.True(t, state.ValidationStatus.LastValidationTime.After(initial.ValidationStatus.LastValidationTime))
+			}
+			desired, observed, writes := 2, "1", 0
+			if poll == 5 {
+				receipt, err := os.ReadFile(path)
+				if os.IsNotExist(err) || len(receipt) == 0 {
+					time.Sleep(time.Second)
+					continue
+				}
+				require.NoError(t, err)
+				require.Equal(t, "1->4", string(receipt))
+				desired, observed, writes = 4, "4", 1
+			} else {
+				_, err := os.Stat(path)
+				require.True(t, os.IsNotExist(err))
+				info, err := os.Stat(observedPath())
+				require.NoError(t, err)
+				require.True(t, os.SameFile(original, info))
+				require.Equal(t, original.ModTime(), info.ModTime())
+			}
+			require.EqualValues(t, desired, state.ScalingStatus["primary"]["worker_count"])
+			capacity, err := os.ReadFile(observedPath())
+			require.NoError(t, err)
+			require.Equal(t, observed, string(capacity))
+			t.Logf("verified recovery poll=%d desired=%d observed=%s validation=success writes=%d", poll, desired, observed, writes)
+			break
+		}
+	}
 }

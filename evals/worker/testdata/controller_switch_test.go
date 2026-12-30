@@ -163,7 +163,7 @@ func (s *controllerSwitch) advance(next string) {
 	var updates, checks, timers int
 	var resizeID, pullID int64
 	var retried, stale int
-    recovering:=recoveryMode() && strings.HasSuffix(s.identity,"-recovery")
+	recovering := recoveryMode() && strings.HasSuffix(s.identity, "-recovery")
 	var last string
 	for _, ev := range hist.Events {
 		require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
@@ -195,8 +195,13 @@ func (s *controllerSwitch) advance(next string) {
 			}
 		}
 		if a := ev.GetActivityTaskStartedEventAttributes(); lostResize() && a != nil && a.ScheduledEventId == resizeID {
-			if recovering{require.EqualValues(t,1,a.Attempt);require.Nil(t,a.LastFailure);require.Equal(t,s.identity,a.Identity);continue}
-            require.EqualValues(t, 2, a.Attempt)
+			if recovering {
+				require.EqualValues(t, 1, a.Attempt)
+				require.Nil(t, a.LastFailure)
+				require.Equal(t, s.identity, a.Identity)
+				continue
+			}
+			require.EqualValues(t, 2, a.Attempt)
 			require.Equal(t, s.identity, a.Identity)
 			require.Equal(t, e.TIMEOUT_TYPE_START_TO_CLOSE, a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())
 			retried++
@@ -216,11 +221,11 @@ func (s *controllerSwitch) advance(next string) {
 	}
 	require.Equal(t, s.identity, last)
 	require.Equal(t, 1, updates)
-	if recovering{
-        require.Equal(t,7,checks)
-        require.Equal(t,6,timers)
-        require.Equal(t,[]string{"PullStats","ValidateSpec","PullStats","PullStats","UpdateWorkerSetSize","ValidateSpec","InvokeWorkersToRegisterTaskQueues"},actions)
-    }else if timerMode() && (resizeOrigin(s.identity) == "go-switch-add" || resizeOrigin(s.identity) == downWorker()) {
+	if recovering {
+		require.Equal(t, 7, checks)
+		require.Equal(t, 6, timers)
+		require.Equal(t, []string{"PullStats", "ValidateSpec", "PullStats", "PullStats", "UpdateWorkerSetSize", "ValidateSpec", "InvokeWorkersToRegisterTaskQueues"}, actions)
+	} else if timerMode() && (resizeOrigin(s.identity) == "go-switch-add" || resizeOrigin(s.identity) == downWorker()) {
 		if lostResize() {
 			require.Equal(t, 1, retried)
 		}
