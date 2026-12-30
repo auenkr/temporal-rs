@@ -104,6 +104,23 @@ The replacement completes attempt 2. It repeats exactly the operations after
 the checkpoint, with the same request IDs in Go and Rust, and each target has
 one cancellation request in its history.
 
+### During the first count
+
+A batch counts its targets before it lists them, and has no checkpoint yet. The
+fixture holds that count and kills the Frontend, with a heartbeat timeout of 60
+seconds:
+
+| Mode | Frontend | Worker | Go, attempt 1 | Rust that counts once |
+|---|---|---|---|---|
+| `recount` | back at once | goes on | completes | fails at once, needs attempt 2 |
+| `countloss` | back once the count failed | reports, then replaced | failed after 10 s, `DeadlineExceeded`, `context deadline exceeded` | failed at once, `Unavailable`, `transport error` |
+| `countcrash` | back once the count failed | killed during the outage | heartbeat timeout, after trying for 10 s | heartbeat timeout, without trying again |
+
+In the last two the replacement, Go or Rust, counts once more, starts from the
+first page and repeats no cancellation: 11 of 11, no error, one request in each
+target. The cost of counting once was an attempt and its backoff, not a wrong
+result. `dd83e7aa5` had already made Rust repeat the count.
+
 When an outage starts long before a fetch, a Go Worker can fail that fetch even
 though the Frontend is back, probably because its gRPC client still waits to
 connect again. That happened once with an earlier crash point of the `outage`
@@ -138,6 +155,7 @@ cancellation request in each target.
 | `dc6e1890a` | same, Frontend crashes after the last page | [52606215153](https://github.com/auenkr/temporal-rs/actions/runs/52606215153) | same result |
 | `38c9500c3` | page fetch asked once, Frontend lost during it | [52623233325](https://github.com/auenkr/temporal-rs/actions/runs/52623233325) | Go passes; Rust needs attempt 2 in `refetch` and gives up at once in `loss` and `losscrash` |
 | `dd83e7aa5` | page fetch repeated | [52623308430](https://github.com/auenkr/temporal-rs/actions/runs/52623308430) | all 44 live arms, 13 SDK scenarios and the unit tests pass |
+| `732b81d3a` | control: count asked once, Frontend lost during it | [52642474102](https://github.com/auenkr/temporal-rs/actions/runs/52642474102) | Go passes; Rust needs attempt 2 in `recount` and gives up at once in `countloss` and `countcrash` |
 
 On `fbf217363` the [crash takeover](https://github.com/auenkr/temporal-rs/actions/runs/52589770151) (15 targets, none
 repeated or skipped, both directions) and the [checkpoint
@@ -165,11 +183,11 @@ successes saved, `loss` 6 and the others 2.
 - The heartbeats that are sent at once or refused are compared with a fake
   server only, not in a live batch.
 - An outage is one crash of the only Frontend, for up to 24 seconds.
-- The failed page fetches are lists of workflows. The count at the start of a
-  batch repeats in the same way, but only a unit test covers it.
+- The failed page fetches and counts are those of workflow batches. For
+  activities and Nexus operations the difference is only read from the source.
 - Stop timeouts were only tested with the CI patch, as no server sets one.
 - Peers are Go. The Go Frontend has an overlay that refuses or holds the page
-  fetch and holds the heartbeat (`evals/worker/testdata/batch_flush_gate.go`).
+  fetch and holds the count and the heartbeat (`evals/worker/testdata/batch_flush_gate.go`).
 - Only cancellations are covered, with one Worker at a time.
 - The Go SDK also gives up, and cancels, when `ResourceExhausted` comes with a
   retry delay beyond the deadline. Rust does not read that delay.
