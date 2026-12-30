@@ -20,7 +20,46 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
+    "go.temporal.io/server/common/sdk"
+    common "go.temporal.io/api/common/v1"
 )
+
+func boundsMode()bool{return os.Getenv("RESIZE_BOUNDS")=="1"}
+func boundPayload(minimum,maximum int64)*common.Payload{
+    p,err:=sdk.PreferProtoDataConverter.ToPayload(map[string]int64{"min_count":minimum,"max_count":maximum,"initial_count":minimum})
+    if err!=nil{panic(err)}
+    return p
+}
+func boundConfig(p *common.Payload)(wci.ScalingAlgorithmConfig,error){
+    if !boundsMode(){return nil,os.ErrPermission}
+    var cfg map[string]int64
+    if err:=sdk.PreferProtoDataConverter.FromPayload(p,&cfg);err!=nil{return nil,err}
+    min,max:=cfg["min_count"],cfg["max_count"]
+    if len(cfg)!=3 || cfg["initial_count"]!=min || !(min==3 && max==4 || min==1 && (max==2 || max==4)){return nil,os.ErrPermission}
+    return wci.ScalingAlgorithmConfig{"min_count":min,"initial_count":min,"max_count":max},nil
+}
+func registerBound(ctx context.Context,p *common.Payload,prior wci.ScalingAlgorithmStatus)(wci.ScalingAlgorithmStatus,error){
+    cfg,err:=boundConfig(p)
+    if err!=nil{return nil,err}
+    a,err:=algo.NewScalingAlgorithmRateBased(ctx)
+    if err!=nil{return nil,err}
+    if err=a.ValidateConfig(ctx,cfg);err!=nil{return nil,err}
+    result,err:=a.TaskQueueRegistrationActions(ctx,cfg,prior)
+    if err!=nil{return nil,err}
+    if len(result.Actions)!=1 || result.Actions[0].Action!=algo.ActionTypeUpdateWorkerSetSize || result.Actions[0].Count==nil{return nil,os.ErrInvalid}
+    count:=*result.Actions[0].Count
+    if count<1 || count>4{return nil,os.ErrInvalid}
+    observed,err:=os.ReadFile(observedPath())
+    if err!=nil{return nil,err}
+    path:=filepath.Join(os.Getenv("RESULTS"),activity.GetInfo(ctx).WorkflowExecution.RunID+".bound")
+    f,err:=os.OpenFile(path,os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600)
+    if err!=nil{return nil,err}
+    defer f.Close()
+    if _,err=fmt.Fprintf(f,"%s->%d",observed,count);err!=nil{return nil,err}
+    if err=os.WriteFile(observedPath(),[]byte(fmt.Sprint(count)),0600);err!=nil{return nil,err}
+    result.Status["polls"]=prior["polls"]
+    return result.Status,nil
+}
 
 func recoveryMode() bool { return os.Getenv("RESIZE_RECOVERY") == "1" }
 func driftResize() bool  { return os.Getenv("RESIZE_DRIFT") == "1" }
@@ -98,20 +137,47 @@ func verifyResize(t *testing.T, ctx context.Context, cli client.Client, env []st
 		}
 		workers = append(workers, "go-switch-final")
 	}
-	for i, next := range workers {
+	if boundsMode(){
+        prefix:="rust-switch-"
+        if goControl(){prefix="go-switch-"}
+        workers=append(workers[:2],prefix+"minimum",prefix+"maximum",prefix+"widen","go-switch-final")
+    }
+    for i, next := range workers {
 		group := map[string]any{"spec": map[string]any{"task_types": []int{1}, "compute": map[string]any{"provider_type": "test-worker-set"}, "scaling": map[string]any{"scaling_algorithm": "rate-based"}}}
-		req := map[string]any{"identity": "resize-fixture", "upsert_scaling_groups": map[string]any{"primary": group}}
+		var payload *common.Payload
+        var previous time.Time
+        owner,runID:=s.identity,s.run
+        if i>=3 && boundsMode(){
+            b:=[][2]int64{{3,4},{1,2},{1,4}}[i-3]
+            payload=boundPayload(b[0],b[1])
+            group["update_mask"]=[]string{"scaler.details"}
+            group["spec"].(map[string]any)["scaling"].(map[string]any)["config"]=payload
+            previous=s.dump().ValidationStatus.LastValidationTime
+            if i>3{require.NoError(t,os.WriteFile(observedPath(),[]byte("4"),0600))}
+        }
+        req := map[string]any{"identity": "resize-fixture", "upsert_scaling_groups": map[string]any{"primary": group}}
 		u, err := cli.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: s.id, RunID: s.run, UpdateName: "update-worker-controller-instance", WaitForStage: client.WorkflowUpdateStageCompleted, Args: []any{req}})
 		require.NoError(t, err)
 		require.NoError(t, u.Get(ctx, nil))
 		s.advance(next)
 		state := s.dump()
-		want := []int{3, 2, 2, 4}[i]
+		want := []int{3, 2, 2, 4,2,2}[i]
+        if payload!=nil{
+            want=[]int{3,2,2}[i-3]
+            require.Equal(t,payload.Data,state.Spec.ScalingGroupSpecs["primary"].Scaling.Config.GetData())
+            require.Equal(t,"success",string(state.ValidationStatus.Status))
+            require.True(t,state.ValidationStatus.LastValidationTime.After(previous))
+            require.EqualValues(t,2,state.ScalingStatus["primary"]["polls"])
+            effect,err:=os.ReadFile(filepath.Join(os.Getenv("RESULTS"),runID+".bound"))
+            require.NoError(t,err)
+            require.Equal(t,[]string{"1->3","4->2","4->2"}[i-3],string(effect))
+            t.Logf("verified bounds step=%d owner=%s desired=%d effect=%s validation=success polls=2",i-2,owner,want,effect)
+        }
 		require.EqualValues(t, want, state.ScalingStatus["primary"]["worker_count"])
 		observed, err := os.ReadFile(observedPath())
 		require.NoError(t, err)
 		expected := want
-		if driftResize() {
+		if driftResize() && payload==nil {
 			expected = []int{4, 1, 1, 4}[i]
 		}
 		require.Equal(t, fmt.Sprint(expected), string(observed))

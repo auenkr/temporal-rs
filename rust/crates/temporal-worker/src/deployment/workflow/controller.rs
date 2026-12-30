@@ -34,11 +34,19 @@ enum Mode {
     Resize,
 }
 
+// Admit only the three serialized JSON fixtures.
+fn test_bounds(scaling:&Value)->Option<(i64,i64)>{
+    [(3,4),(1,2),(1,4)].into_iter().find(|&(low,high)|{
+        let config=json!({"initial_count":low,"max_count":high,"min_count":low});
+        *scaling==json!({"scaling_algorithm":"rate-based","config":{"metadata":{"encoding":STANDARD.encode("json/plain")},"data":STANDARD.encode(config.to_string())}})
+    })
+}
+
 fn local(spec: &Value, resize: bool) -> Result<(), Error> {
     let provider = &spec["compute"];
     if resize {
         if *provider != json!({"provider_type":"test-worker-set"})
-            || spec["scaling"] != json!({"scaling_algorithm":"rate-based"})
+            || (spec["scaling"] != json!({"scaling_algorithm":"rate-based"}) && test_bounds(&spec["scaling"]).is_none())
             || !spec["region_ids"].is_null()
             || spec["task_types"] != json!([1])
         {
@@ -98,6 +106,8 @@ fn updated(mut groups: Groups, args: &Update, resize: bool) -> Result<Groups, Er
             || mask.as_array().is_some_and(Vec::is_empty)
         {
             groups.entry(name.clone()).or_insert_with(|| spec.clone());
+        } else if resize && mask==&json!(["scaler.details"]) && test_bounds(&spec["scaling"]).is_some(){
+            groups.get_mut(name).ok_or_else(||invalid("missing group"))?["scaling"]=spec["scaling"].clone();
         } else if mask
             .as_array()
             .is_some_and(|paths| paths.len() == 1 && paths[0] == "provider.details")
@@ -124,7 +134,7 @@ pub fn register_test_controller(
     namespace: String,
     ns_id: String,
 ) -> Result<(), String> {
-    register(registry, namespace, ns_id, Mode::Basic)
+    register(registry, namespace, ns_id, Mode::Basic, None)
 }
 
 /// Opt-in private timer fixture with a shortened initial poll and validation interval.
@@ -133,7 +143,7 @@ pub fn register_test_controller_timers(
     namespace: String,
     ns_id: String,
 ) -> Result<(), String> {
-    register(registry, namespace, ns_id, Mode::Timers)
+    register(registry, namespace, ns_id, Mode::Timers, None)
 }
 
 /// Select the private stats scenario. The fixture supplies the simulated InvokeWorker activity.
@@ -142,7 +152,7 @@ pub fn register_test_controller_actions(
     namespace: String,
     ns_id: String,
 ) -> Result<(), String> {
-    register(registry, namespace, ns_id, Mode::Invoke)
+    register(registry, namespace, ns_id, Mode::Invoke, None)
 }
 
 /// Private worker-set registry. The driver supplies only a file-backed resize activity.
@@ -151,7 +161,7 @@ pub fn register_test_controller_resize(
     namespace: String,
     ns_id: String,
 ) -> Result<(), String> {
-    register(registry, namespace, ns_id, Mode::Resize)
+    register(registry, namespace, ns_id, Mode::Resize, None)
 }
 
 // Fixed no-sync test settings. Dispatch-rate suppression is disabled.
@@ -205,11 +215,18 @@ fn rate_poll(
     Ok((status, (planned != current).then_some(planned)))
 }
 
+type RegistrationWrite=fn(&str,i64)->Result<(), Error>;
+
+pub fn register_test_controller_bounds(registry:&mut Registry,namespace:String,ns_id:String,write:RegistrationWrite)->Result<(),String>{
+    register(registry,namespace,ns_id,Mode::Resize,Some(write))
+}
+
 fn register(
     registry: &mut Registry,
     namespace: String,
     ns_id: String,
     mode: Mode,
+    write:Option<RegistrationWrite>,
 ) -> Result<(), String> {
     let timers = mode != Mode::Basic;
     let actions = mode == Mode::Invoke;
@@ -250,12 +267,22 @@ fn register(
                 })
                 .map_err(invalid)?;
                 validate(&groups,resize)?;
+                let bounds=groups.get("primary").and_then(|g|test_bounds(&g["scaling"]));
+                if bounds.is_some() && (write.is_none() || action==PULL){
+                    return Err(invalid("bounds require the private registration-only fixture"));
+                }
                 let mut scaling = Groups::new();
                 let mut decisions = Vec::new();
                 if timers && action != CHECK {
                     for name in groups.keys() {
                         let prior = &request["scaling_status"][name];
-                        if resize && action==REGISTER && prior.is_null(){
+                        if let (REGISTER,Some((low,high)),Some(commit))=(action,bounds,write){
+                            let planned=prior["worker_count"].as_i64().filter(|n|(1..=4).contains(n)).ok_or_else(||invalid("invalid prior plan"))?.clamp(low,high);
+                            commit(&ctx.info.workflow_execution.run_id,planned)?;
+                            let mut state=prior.clone();
+                            state["worker_count"]=json!(planned);
+                            scaling.insert(name.clone(),state);
+                        }else if resize && action==REGISTER && prior.is_null(){
                             scaling.insert(name.clone(),json!({"worker_count":1,"polls":0}));
                         }else if action == PULL {
                             let n = prior["polls"].as_u64().unwrap_or_default();
