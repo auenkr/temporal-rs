@@ -33,3 +33,25 @@ Duplicates and replay after stale rejection retained the shared
 execution deadline, close times, attempts, links, branches and decoded
 SQL history. Stale delivery returned Aborted without a refetch or
 changes to the checked SQL rows.
+
+## Expiry with a started workflow task
+
+Use `expiry_started=true` for the same two chains with an outstanding
+task. At the same Go pin, `TimeoutWorkflow` in `service/history/workflow/util.go`
+force-closes the started task before recording the execution timeout.
+The fixture holds the task token and checks the references to schedule 2
+and start 3, the FORCE_CLOSE_COMMAND cause, and the TIMEOUT close at
+event 5 with no successor. Compare the deadline to the final event time.
+Event 3 now records the task start.
+
+The Rust five-event guard admits actual expiry while excluding early
+retry cutoff and listed non-retryable timeout types. The run deadline
+must match the execution deadline, with the close at or after it.
+The fetched start and close timestamps must match snapshot metadata.
+Existing ancestry and current-run selection checks still apply.
+
+[Run 52828306760](https://github.com/auenkr/temporal-rs/actions/runs/52828306760)
+on `dd9e16b55` passed formatting, 17 Rust tests and all four paired
+jobs. Both receivers verified 18 orders and 46 run histories each.
+Duplicate delivery did not refetch history. All stale replays returned
+Aborted without changing storage or displacing the expired current run.
