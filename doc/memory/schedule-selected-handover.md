@@ -210,3 +210,26 @@ passed the regression but required formatting changes. No hourly eval
 was dispatched. The failed run never reached the post-rejection SQL
 check for that arm, so a fresh live pending-patch run is still needed
 to establish end-to-end success on the fix.
+
+## Live pending-patch rejection verified after marker fix
+
+[Focused Actions 52848556033](https://github.com/auenkr/temporal-rs/actions/runs/52848556033/job/163600161207)
+passed on `eaada21f81ea5635fa91f5e5d7843b99a422dc52` above `35e859f00`.
+The prior hourly run 52844401849 finished before dispatch. No duplicate
+was present. Select `scheduler_pending_patch`, one iteration, PostgreSQL,
+History Rust and other services Go. The focused selector uses the original
+case, transport overlay and eval-scheduler-chain build. It keeps the grouped
+scheduler_patch cases intact and checks the exact scenario in both reports.
+[Artifact 18283986327](https://github.com/auenkr/temporal-rs/actions/runs/52848556033/artifacts/18283986327)
+belongs to the tested revision.
+
+The stale owner's rejection matched its request and the observed range
+change in all four directions. Go to Go and Go to Rust each moved 2 to 3,
+Rust to Go moved 7 to 8, and Rust to Rust moved 12 to 13. For the last
+arm, request `sched-buffer-4e47d8e1-ebe3-4ce5-b5d5-3e5836cacced` produced
+a complete rejection line. Before and after resuming the old owner, the
+replacement retained run `da4ddf42-5655-404a-acc1-bae4c41db453`, one target
+execution, the pending leader and the unchanged deferred action. All arms
+reached phase 2 with five skips, deferred index 2 and exactly two ordered
+executions with matching payloads. This satisfies the outstanding live
+check for the marker fix. It does not rerun the entire grouped matrix.
