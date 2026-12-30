@@ -285,3 +285,27 @@ In both jobs the missing run was restored with three events, and epoch 1
 positions moved from [1048590, 1048591, 1048590] to [1048591, 1048591,
 1048591]. This verifies a terminated root with transition history disabled,
 not general recovery of all workflow types or failure retry policies.
+
+## Mapped LOW-only receiver backfill
+
+Use both `snapshot_backfill=true` and `mapped_closed_state=true`. Pinned
+Go's ExecutableWorkflowStateTask selects the destination by namespace and
+workflow, not the source shard number. Rust now admits SyncWorkflowState
+through the mapped source check using its raw identity. That identity must
+match the snapshot, hash to the sending shard under the source count and
+hash to the receiving shard under the destination count. The existing
+forced LOW, completed-state, namespace, version, target and isolation checks
+still apply. No other mapped payload was enabled.
+
+The synthetic HIGH ACK must be checked against the actual source shard and
+destination reader ID. The probe waits for that pair before stopping standby,
+then verifies an absent execution before reconnect and exactly one SQL row
+across all standby shards with next event ID 4 after reconstruction.
+
+[Run 52768886781](https://github.com/auenkr/temporal-rs/actions/runs/52768886781)
+on 1869c6c94 passed all four jobs, formatting and focused receiver tests.
+With a Go sender, Go and Rust both restored 3/4 to 1/2 and 1/4 to 5/8.
+Each reproduced the three events and advanced epoch 1 positions from
+[1048590, 1048591, 1048590] to [1048591, 1048591, 1048591]. In both 4 to 8
+jobs sibling 1/8 scanned past the snapshot on both lanes without a payload,
+acknowledged 1048591 on all scopes and stored no copy of the run.
