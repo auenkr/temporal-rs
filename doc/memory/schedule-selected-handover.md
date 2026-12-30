@@ -31,3 +31,19 @@ for `scheduler_mixed_skip`, `scheduler_mixed_buffer`, `scheduler_selected_skip`,
 case reported two skips and deferred index 2 across all three candidate
 owner pairs. Candidate timings cover three pairs versus one for the baseline;
 they are not per-handover latency comparisons.
+
+## Fresh arrivals behind a selected pair
+
+At Go pin `6f1263af4`, Invoker.addTasks independently arms ProcessBuffer
+for new starts and Execute for an eligible pending start. ProcessBuffer
+considers an existing deferred BUFFER_ONE before later arrivals. In the
+instrumented manual import path, allow only attempt-zero entries after the
+validated pair. Schedule both tasks; do not reset the leader or its waiter.
+Production migration guards and tracked dispatch remain unchanged.
+
+The focused `scheduler_buffer_one` comparison includes a fresh control and
+`scheduler_selected_arrivals`. The latter imports attempts 1, -1, 0, 0
+(SKIP, BUFFER_ONE, SKIP, BUFFER_ONE). Before releasing the first reply, both
+original entries must be byte-equivalent by protobuf value, the processing
+mark must advance and both arrivals must count as skipped. The existing
+handover checks then require two ordered completions and payload continuity.

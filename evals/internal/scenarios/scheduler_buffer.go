@@ -19,8 +19,11 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func SchedulerBufferOne(original string) Scenario {
-	return schedulerScenario(original, "scheduler_buffer_one")
+func SchedulerBufferOne(original string) []Scenario {
+	return []Scenario{
+		schedulerScenario(original, "scheduler_buffer_one"),
+		schedulerScenario(original, "scheduler_selected_arrivals"),
+	}
 }
 func SchedulerMixed(original string) []Scenario {
 	return []Scenario{
@@ -50,6 +53,8 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	policies := []enumspb.ScheduleOverlapPolicy{buffer, buffer, buffer}
 	deferredIndex := 1
 	switch name {
+	case "scheduler_selected_arrivals":
+		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer, skip, buffer}
 	case "scheduler_selected_skip":
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer}
 	case "scheduler_selected_buffer":
@@ -113,7 +118,8 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		at := timestamppb.New(t)
 		batch = append(batch, &schedulespb.BufferedStart{Manual: true, OverlapPolicy: policy, ActualTime: at, NominalTime: at, DesiredTime: at, RequestId: "sched-buffer-" + uuid.NewString(), WorkflowId: target.WorkflowId + "-" + t.Format(time.RFC3339)})
 	}
-	selected := name == "scheduler_selected_skip" || name == "scheduler_selected_buffer"
+	arrivals := name == "scheduler_selected_arrivals"
+	selected := arrivals || name == "scheduler_selected_skip" || name == "scheduler_selected_buffer"
 	if selected {
 		batch[0].Attempt, batch[1].Attempt = 1, -1
 		seed.State.InvokerState.LastProcessedTime = timestamppb.New(now)
@@ -237,8 +243,14 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 				return fmt.Errorf("want two retained: %v", i)
 			}
 			a, b := i.BufferedStarts[0], i.BufferedStarts[1]
-			if selected && (!proto.Equal(a, starts[0]) || !proto.Equal(b, starts[1]) || !i.GetLastProcessedTime().AsTime().Equal(now)) {
+			if selected && (!proto.Equal(a, starts[0]) || !proto.Equal(b, starts[1])) {
 				return fmt.Errorf("selected batch changed before acknowledgment: %v", i)
+			}
+			if selected {
+				mark := i.GetLastProcessedTime().AsTime()
+				if (arrivals && !mark.After(now)) || (!arrivals && !mark.Equal(now)) {
+					return fmt.Errorf("unexpected processing mark %v after import at %v (arrivals=%t)", mark, now, arrivals)
+				}
 			}
 			if a.RequestId != starts[0].RequestId || a.Attempt != 1 || a.RunId != "" || b.RequestId != starts[1].RequestId || b.Attempt != -1 || b.RunId != "" {
 				return fmt.Errorf("selection %v", i)
