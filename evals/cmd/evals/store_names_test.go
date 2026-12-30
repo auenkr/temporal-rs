@@ -3,11 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"testing"
 	"time"
@@ -24,22 +21,11 @@ import (
 
 const storeNamesMetrics = "127.0.0.1:9097"
 
-// Go reports connection pools every minute.
-const storePoolInterval = 70 * time.Second
-
-var (
-	storeSample = regexp.MustCompile(`(?m)^(\w+)\{(.*)\} `)
-	storeLabel  = regexp.MustCompile(`(\w+)="((?:[^"\\]|\\.)*)"`)
-	poolMetric  = regexp.MustCompile(`persistence_(sql|session)_`)
-)
-
 type storeNames struct {
 	info  *workflowservice.GetClusterInfoResponse
 	admin *adminservice.DescribeClusterResponse
 	// The metrics of listing executions, with the names of the store and its database.
 	list []string
-	// The metrics of the SQL connection pools, with the kind of database.
-	pools []string
 }
 
 // TestStoreNames compares what a Go and a Rust Frontend call their stores with the SQL plugin
@@ -66,20 +52,6 @@ func TestStoreNames(t *testing.T) {
 			t.Error("metrics differ")
 		}
 	})
-	t.Run("pool metrics", func(t *testing.T) {
-		t.Logf("Go:   %q", goNames.pools)
-		t.Logf("Rust: %q", rustNames.pools)
-		// Go's SQLite plugin has no database handle, which is what reports them.
-		if (len(goNames.pools) == 0) != (plugin == "sqlite") {
-			t.Fatal("unexpected Go metrics")
-		}
-		if len(goNames.pools) > 0 && len(rustNames.pools) == 0 {
-			t.Skip("known gap: Rust does not report connection pools")
-		}
-		if !slices.Equal(goNames.pools, rustNames.pools) {
-			t.Error("metrics differ")
-		}
-	})
 }
 
 func sameResponse(t *testing.T, want, got proto.Message) {
@@ -95,16 +67,10 @@ func readStoreNames(t *testing.T, plugin, impl string) storeNames {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
-	env, err := serverEnvironment()
-	if err != nil {
-		t.Fatal(err)
-	}
 	c, err := cluster.Start(ctx, cluster.Config{
-		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")},
-		Impl:     map[string]string{"frontend": impl, "matching": cluster.Go, "history": cluster.Go, "worker": cluster.Go},
-		// The last value of a variable counts.
-		Env: append(env, "DB="+plugin,
-			"MYSQL_SEEDS="+os.Getenv("SQL_HOST"), "MYSQL_USER="+os.Getenv("SQL_USER"), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD")),
+		Binaries:   map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")},
+		Impl:       map[string]string{"frontend": impl, "matching": cluster.Go, "history": cluster.Go, "worker": cluster.Go},
+		Env:        storeEnvironment(t, plugin),
 		ServiceEnv: map[string][]string{"frontend": {"PROMETHEUS_ENDPOINT=" + storeNamesMetrics}},
 		LogDir:     filepath.Join(os.Getenv("RESULTS"), plugin, impl),
 	})
@@ -116,7 +82,6 @@ func readStoreNames(t *testing.T, plugin, impl string) storeNames {
 			t.Errorf("%s: %v", impl, err)
 		}
 	}()
-	started := time.Now()
 	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
@@ -137,8 +102,8 @@ func readStoreNames(t *testing.T, plugin, impl string) storeNames {
 	// Visibility metrics appear with the first read.
 	for {
 		_, err = frontend.ListWorkflowExecutions(ctx, &workflowservice.ListWorkflowExecutionsRequest{Namespace: "temporal-system", PageSize: 1})
-		if err == nil && time.Since(started) > storePoolInterval {
-			names.list, names.pools, err = storeMetrics(ctx)
+		if err == nil {
+			names.list, err = storeMetrics(ctx)
 		}
 		if err == nil && len(names.list) > 0 {
 			return names
@@ -151,36 +116,28 @@ func readStoreNames(t *testing.T, plugin, impl string) storeNames {
 	}
 }
 
-func storeMetrics(ctx context.Context) (list, pools []string, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+storeNamesMetrics+"/metrics", nil)
+func storeEnvironment(t *testing.T, plugin string) []string {
+	t.Helper()
+	env, err := serverEnvironment()
 	if err != nil {
-		return nil, nil, err
+		t.Fatal(err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	// The last value of a variable counts.
+	return append(env, "DB="+plugin,
+		"MYSQL_SEEDS="+os.Getenv("SQL_HOST"), "MYSQL_USER="+os.Getenv("SQL_USER"), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
+}
+
+func storeMetrics(ctx context.Context) ([]string, error) {
+	samples, err := scrapeMetrics(ctx, storeNamesMetrics)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("metrics status %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, sample := range storeSample.FindAllStringSubmatch(string(body), -1) {
-		labels := map[string]string{}
-		for _, label := range storeLabel.FindAllStringSubmatch(sample[2], -1) {
-			labels[label[1]] = label[2]
-		}
-		if plugin, ok := labels["visibility_plugin_name"]; ok && labels["operation"] == "ListWorkflowExecutions" {
-			list = append(list, fmt.Sprintf("%s %s %s", sample[1], plugin, labels["visibility_index_name"]))
-		}
-		if poolMetric.MatchString(sample[1]) {
-			pools = append(pools, fmt.Sprintf("%s %s", sample[1], labels["db_kind"]))
+	var list []string
+	for _, s := range samples {
+		if plugin, ok := s.labels["visibility_plugin_name"]; ok && s.labels["operation"] == "ListWorkflowExecutions" {
+			list = append(list, fmt.Sprintf("%s %s %s", s.name, plugin, s.labels["visibility_index_name"]))
 		}
 	}
 	slices.Sort(list)
-	slices.Sort(pools)
-	return slices.Compact(list), slices.Compact(pools), nil
+	return slices.Compact(list), nil
 }

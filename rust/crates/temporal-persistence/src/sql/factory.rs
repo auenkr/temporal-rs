@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use temporal_common::metrics::Handler;
 use temporal_config::Sql;
 
 use super::cluster_metadata::SqlClusterMetadataStore;
-use super::config::{DbKind, connect};
+use super::config::{DbKind, connect, connect_with_metrics};
 use super::db::{Db, Dialect};
 use super::execution::SqlExecutionStore;
 use super::namespace::SqlMetadataStore;
@@ -29,10 +30,20 @@ pub struct SqlFactory {
 
 impl SqlFactory {
     pub async fn new(cfg: &Sql, cluster_name: &str) -> Result<Self> {
+        Self::with_db(connect(DbKind::Main, cfg).await?, cfg, cluster_name)
+    }
+
+    /// Reports the connection pool to `metrics`.
+    pub async fn with_metrics(cfg: &Sql, cluster_name: &str, metrics: &Handler) -> Result<Self> {
+        let db = connect_with_metrics(DbKind::Main, cfg, metrics).await?;
+        Self::with_db(db, cfg, cluster_name)
+    }
+
+    fn with_db(db: Arc<Db>, cfg: &Sql, cluster_name: &str) -> Result<Self> {
         let task_scan_partitions = u32::try_from(cfg.task_scan_partitions.max(1))
             .map_err(|e| PersistenceError::Other(format!("taskScanPartitions: {e}")))?;
         Ok(Self {
-            db: connect(DbKind::Main, cfg).await?,
+            db,
             cluster_name: cluster_name.into(),
             task_scan_partitions,
         })

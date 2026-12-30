@@ -15,9 +15,11 @@ use sqlx::Executor as _;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use temporal_common::metrics::Handler;
 use temporal_config::{Sql, Tls};
 
 use super::db::{Connector, Db, Dialect, convert_sql_error};
+use super::pool_metrics::PoolMetrics;
 use crate::error::{PersistenceError, Result};
 
 /// Which of the two schemas a database holds.
@@ -49,57 +51,80 @@ fn unsupported(what: impl Display) -> PersistenceError {
 
 /// Opens a connection pool and checks that the database answers.
 pub async fn connect(kind: DbKind, cfg: &Sql) -> Result<Arc<Db>> {
+    open(kind, cfg, None).await
+}
+
+/// Like [`connect`], and reports the pool to `metrics`. As in Go, SQLite has nothing to report.
+pub async fn connect_with_metrics(kind: DbKind, cfg: &Sql, metrics: &Handler) -> Result<Arc<Db>> {
+    open(kind, cfg, Some(metrics)).await
+}
+
+async fn open(kind: DbKind, cfg: &Sql, metrics: Option<&Handler>) -> Result<Arc<Db>> {
     if cfg.password_command.is_some() {
         // Go runs the command again for each new connection, which sqlx has no hook for.
         return Err(unsupported("passwordCommand"));
     }
     match cfg.plugin_name.as_str() {
-        "postgres12" | "postgres12_pgx" if cfg.database_name.is_empty() => {
-            let mut errors = Vec::new();
-            for name in DEFAULT_POSTGRES_DATABASES {
-                match open(
-                    cfg,
-                    Connector::Postgres(pg_pool(cfg)?, postgres(cfg, name)?.into(), max_idle(cfg)),
-                )
-                .await
-                {
-                    Ok(db) => return Ok(db),
-                    Err(e) => errors.push(e.to_string()),
-                }
-            }
-            Err(PersistenceError::Unavailable(format!(
-                "unable to connect to DB, tried default DB names: {}, errors: [{}]",
-                DEFAULT_POSTGRES_DATABASES.join(","),
-                errors.join(" ")
-            )))
+        "postgres12" | "postgres12_pgx" | "mysql8" => {}
+        "sqlite" => return connect_sqlite(cfg).await,
+        name => {
+            return Err(other(format!(
+                "not supported plugin {name}, only supported: [mysql8 postgres12 postgres12_pgx sqlite]"
+            )));
         }
-        "postgres12" | "postgres12_pgx" => {
-            let options = postgres(cfg, &cfg.database_name)?;
-            let connector = Connector::Postgres(pg_pool(cfg)?, options.into(), max_idle(cfg));
-            open(cfg, connector).await
+    }
+    let Some(metrics) = metrics else {
+        return connect_server(kind, cfg).await.map(Arc::new);
+    };
+    let metrics = PoolMetrics::new(metrics, kind, cfg.max_conns);
+    metrics.refresh_attempt();
+    match connect_server(kind, cfg).await {
+        Ok(db) => Ok(db.reporting(metrics)),
+        Err(e) => {
+            metrics.refresh_failure("error");
+            Err(e)
         }
-        "mysql8" => {
-            let (options, session) = mysql(kind, cfg)?;
-            let pool = MySqlPoolOptions::new()
-                .max_connections(max_connections(cfg, UNLIMITED_CONNECTIONS)?)
-                .max_lifetime(max_lifetime(cfg))
-                .after_connect(move |conn, _| {
-                    let session = session.clone();
-                    Box::pin(async move { conn.execute(session.as_str()).await.map(|_| ()) })
-                });
-            open(cfg, Connector::MySql(pool, options.into(), max_idle(cfg))).await
-        }
-        "sqlite" => connect_sqlite(cfg).await,
-        name => Err(other(format!(
-            "not supported plugin {name}, only supported: [mysql8 postgres12 postgres12_pgx sqlite]"
-        ))),
     }
 }
 
-async fn open(cfg: &Sql, connector: Connector) -> Result<Arc<Db>> {
+/// For PostgreSQL and MySQL.
+async fn connect_server(kind: DbKind, cfg: &Sql) -> Result<Db> {
+    if cfg.plugin_name == "mysql8" {
+        let (options, session) = mysql(kind, cfg)?;
+        let pool = MySqlPoolOptions::new()
+            .max_connections(max_connections(cfg, UNLIMITED_CONNECTIONS)?)
+            .max_lifetime(max_lifetime(cfg))
+            .after_connect(move |conn, _| {
+                let session = session.clone();
+                Box::pin(async move { conn.execute(session.as_str()).await.map(|_| ()) })
+            });
+        return checked(cfg, Connector::MySql(pool, options.into(), max_idle(cfg))).await;
+    }
+    if !cfg.database_name.is_empty() {
+        let options = postgres(cfg, &cfg.database_name)?;
+        let connector = Connector::Postgres(pg_pool(cfg)?, options.into(), max_idle(cfg));
+        return checked(cfg, connector).await;
+    }
+    let mut errors = Vec::new();
+    for name in DEFAULT_POSTGRES_DATABASES {
+        let options = postgres(cfg, name)?;
+        let connector = Connector::Postgres(pg_pool(cfg)?, options.into(), max_idle(cfg));
+        match checked(cfg, connector).await {
+            Ok(db) => return Ok(db),
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    Err(PersistenceError::Unavailable(format!(
+        "unable to connect to DB, tried default DB names: {}, errors: [{}]",
+        DEFAULT_POSTGRES_DATABASES.join(","),
+        errors.join(" ")
+    )))
+}
+
+async fn checked(cfg: &Sql, connector: Connector) -> Result<Db> {
     let db = Db::new(&cfg.plugin_name, &cfg.database_name, connector, "");
     ping(&db).await?;
-    Ok(Arc::new(db))
+    Ok(db)
 }
 
 async fn ping(db: &Db) -> Result<()> {

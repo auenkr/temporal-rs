@@ -17,6 +17,7 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
 use sqlx::{Column, Database, MySql, Postgres, Row as _, Sqlite, Transaction, TypeInfo};
 
+use super::pool_metrics::{PoolMetrics, Reporter};
 use crate::blob::DataBlob;
 use crate::error::{PersistenceError, Result};
 use crate::time::{self, Time};
@@ -433,6 +434,8 @@ pub struct Db {
     pool: RwLock<(Connected, Option<Instant>)>,
     /// How SQLite starts a transaction.
     sqlite_begin: &'static str,
+    metrics: Option<PoolMetrics>,
+    reporter: OnceLock<Reporter>,
 }
 
 impl Db {
@@ -454,7 +457,30 @@ impl Db {
             pool: RwLock::new((connector.connect(), None)),
             connector,
             sqlite_begin,
+            metrics: None,
+            reporter: OnceLock::new(),
         }
+    }
+
+    /// Reports the pool and its refreshes from now on, until it is closed.
+    pub(super) fn reporting(mut self, metrics: PoolMetrics) -> Arc<Self> {
+        self.metrics = Some(metrics);
+        let db = Arc::new(self);
+        db.reporter
+            .get_or_init(|| Reporter::start(Arc::downgrade(&db)));
+        db
+    }
+
+    pub(super) fn report_pool(&self) {
+        let Some(metrics) = &self.metrics else {
+            return;
+        };
+        let (open, idle) = match self.pool() {
+            Pool::Postgres(p) => (p.size(), p.num_idle()),
+            Pool::MySql(p) => (p.size(), p.num_idle()),
+            Pool::Sqlite(p) => (p.size(), p.num_idle()),
+        };
+        metrics.report(open, idle);
     }
 
     pub fn dialect(&self) -> Dialect {
@@ -498,6 +524,9 @@ impl Db {
     }
 
     pub async fn close(&self) {
+        if let Some(reporter) = self.reporter.get() {
+            reporter.stop();
+        }
         match self.pool() {
             Pool::Postgres(p) => p.close().await,
             Pool::MySql(p) => p.close().await,
@@ -555,9 +584,15 @@ impl Db {
         }
     }
 
-    fn refresh(&self) {
+    pub(super) fn refresh(&self) {
         let mut guard = self.pool.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(metrics) = &self.metrics {
+            metrics.refresh_attempt();
+        }
         if guard.1.is_some_and(|t| t.elapsed() < MIN_REFRESH_INTERVAL) {
+            if let Some(metrics) = &self.metrics {
+                metrics.refresh_failure("throttle");
+            }
             return;
         }
         tracing::warn!(database = %self.database_name, "reconnecting to the database");

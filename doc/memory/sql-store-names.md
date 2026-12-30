@@ -22,18 +22,9 @@ other: a store name cannot tell `pgx` from `lib/pq`.
 before, so changing the stores alone would not have fixed it.
 Other uses in Go only compare the name with Elasticsearch's, or treat both PostgreSQL names alike.
 
-## Pool metrics: a gap
+## Pool metrics
 
-With PostgreSQL and MySQL, Go's `DatabaseHandle` counts connects and reconnects, and reports the pool every
-minute with the label `db_kind` (`main` or `visibility`). Rust defines these metrics in
-`temporal-common/src/metrics/defs.rs` and records none of them, so dashboards built on them are empty:
-
-- `persistence_sql_max_open_conn`, `persistence_sql_open_conn`, `persistence_sql_idle_conn` and
-  `persistence_sql_in_use`, for both kinds
-- `persistence_session_refresh_attempts`, and `persistence_session_refresh_failures` after a failure
-
-Go's SQLite plugin has no such handle and reports none, like Rust. To close the gap, `Db` in
-`sql/db.rs` needs a metrics handler and the kind of database. Not done.
+See [sql-pool-metrics.md](sql-pool-metrics.md).
 
 ## Comparison
 
@@ -43,8 +34,6 @@ four processes share.
 
 - The two responses must be equal except for version and membership info.
 - Listing executions must produce the same visibility metrics with the same store and database labels.
-- The pool metrics must have the same names and kinds. While Rust has none, that part is skipped, not passed.
-  Once Rust reports any, they must all match.
 
 ## Evidence
 
