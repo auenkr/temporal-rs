@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "service/history/workflow/cancel_evidence_test.go": "../evals/worker/testdata/closing/cancel_evidence_test.go"
+  }
+}

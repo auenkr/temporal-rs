@@ -1,0 +1,46 @@
+name: Worker cancellation evidence
+on:
+  workflow_dispatch:
+  push:
+    branches: [wip/dec30-cancel-evidence-6f24981fa]
+permissions:
+  contents: read
+jobs:
+  exchange:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          key: test --locked -p temporal-history --lib
+      - name: Compare active execution records and cancellation events in both directions
+        shell: bash
+        run: |
+          export CANCEL_EVIDENCE=$(mktemp -d)
+          go_evidence() {
+            (cd go && go test -v -overlay=../evals/worker/testdata/closing/history-overlay.json ./service/history/workflow -run '^TestMutableStateSuite$/^ReplicationMultipleBatchesEnabled$/^TestCancellationEvidence$' -count=1) | tee "$RUNNER_TEMP/go.log"
+            grep 'PASS: TestMutableStateSuite/ReplicationMultipleBatchesEnabled/TestCancellationEvidence ' "$RUNNER_TEMP/go.log"
+          }
+          go_evidence
+          cd rust
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-history --lib cancellation_evidence | tee "$RUNNER_TEMP/rust.log"
+          grep 'test result: ok. 1 passed;' "$RUNNER_TEMP/rust.log"
+          cd ..
+          READ_RUST=1 go_evidence
+      - name: Check formatting
+        if: success() || failure()
+        run: |
+          test -z "$(gofmt -l evals/worker/testdata/closing/cancel_evidence_test.go)"
+          cd rust
+          rustup toolchain install --no-self-update
+          rustfmt --check --edition 2024 crates/temporal-history/src/workflow/mutable_state/tests/close.rs

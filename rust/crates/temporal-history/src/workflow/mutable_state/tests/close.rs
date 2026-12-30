@@ -287,3 +287,46 @@ fn deletion_names_the_archetype() {
     let expected = temporal_common::farm::fingerprint32(b"workflow.workflow");
     assert_eq!(archetype_id, expected);
 }
+
+#[test]
+fn cancellation_evidence() {
+    let mut previous = None;
+    for id in ["db5d38bb-8c98-5640-bb3d-b1819326096a", "other-caller"] {
+        let (mut state, _) = run_after_first_task();
+        let event = state
+            .add_workflow_execution_cancel_requested(RequestCancelWorkflowExecutionRequest {
+                cancel_request: Some(FrontendCancelRequest {
+                    request_id: id.into(),
+                    identity: "same".into(),
+                    reason: "same".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(state.execution_info().cancel_request_id, id);
+        assert!(event.attributes.is_some());
+        assert!(event.links.is_empty());
+        if let Some(attrs) = previous.replace(event.attributes.clone()) {
+            assert_eq!(attrs, event.attributes);
+        }
+        if let Some(dir) = std::env::var_os("CANCEL_EVIDENCE") {
+            let path = |name: &str| std::path::Path::new(&dir).join(format!("{name}{id}"));
+            let info = state.execution_info().encode_to_vec();
+            std::fs::write(path("rust-info"), info).unwrap();
+            std::fs::write(path("rust-event"), event.encode_to_vec()).unwrap();
+            let info = std::fs::read(path("go-info")).unwrap();
+            let info = WorkflowExecutionInfo::decode(info.as_slice()).unwrap();
+            assert!(info.cancel_requested);
+            assert_eq!(info.cancel_request_id, id);
+            let data = std::fs::read(path("go-event")).unwrap();
+            let other = HistoryEvent::decode(data.as_slice()).unwrap();
+            assert_eq!(other.attributes, event.attributes);
+            assert!(other.links.is_empty());
+        }
+        let (mut replay, _) = run_after_first_task();
+        replay.apply_workflow_execution_cancel_requested();
+        assert!(replay.execution_info().cancel_requested);
+        assert!(replay.execution_info().cancel_request_id.is_empty());
+    }
+}
