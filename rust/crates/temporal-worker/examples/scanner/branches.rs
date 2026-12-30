@@ -119,7 +119,7 @@ pub async fn loopback_history() -> anyhow::Result<std::sync::Arc<dyn HistoryServ
             std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
                 && matches!(
                     (plugin.as_str(), port.as_str()),
-                    ("postgres12", "5432") | ("mysql8", "33306")
+                    ("postgres12" | "postgres12_pgx", "5432") | ("mysql8", "33306")
                 )
                 && matches!(
                     std::env::var("SCENARIO").as_deref(),

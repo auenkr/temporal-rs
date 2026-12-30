@@ -123,7 +123,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	transient := os.Getenv("SCANNER_TRANSIENT") == "1"
 	endpoint := "127.0.0.1:7234"
 	if transient {
-		postgres := plugin == "postgres12" && address == "127.0.0.1:5432"
+		postgres := (plugin == "postgres12" || plugin == "postgres12_pgx") && address == "127.0.0.1:5432"
 		mysql := plugin == "mysql8" && address == "127.0.0.1:33306"
 		if !crash || (!postgres && !mysql) || os.Getenv("GITHUB_ACTIONS") != "true" {
 			t.Fatal("transient scanner requires disposable SQL crash fixture")
