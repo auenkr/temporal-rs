@@ -1,0 +1,30 @@
+name: History terminal tail checks
+on:
+  push:
+    branches: [wip/dec30-tails-schedule-6eb80c59c]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: cargo fmt --all --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: false
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: |
+          cargo test --locked -p temporal-history --lib engine::replication::state::remote::tests:: | tee "$RUNNER_TEMP/remote.log"
+          grep -F 'run_timeout_requires_terminal_close_without_retry_policy ... ok' "$RUNNER_TEMP/remote.log"
+          grep -F 'canceled_tail_requires_matching_completion_and_no_successor ... ok' "$RUNNER_TEMP/remote.log"
+        shell: bash
