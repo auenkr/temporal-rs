@@ -1,7 +1,8 @@
 use super::*;
 use temporal_proto::temporal::api::enums::v1::{
-    ContinueAsNewInitiator, RetryState, WorkflowExecutionStatus,
+    ContinueAsNewInitiator, RetryState, TimeoutType, WorkflowExecutionStatus,
 };
+use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;
 use temporal_proto::temporal::api::history::v1::{
     WorkflowExecutionCanceledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
     WorkflowExecutionTimedOutEventAttributes, WorkflowTaskCompletedEventAttributes,
@@ -73,13 +74,16 @@ impl RootBatch {
             }
             (Self::RunTimeout, [close])
                 if close.event_id == last
-                    && close.event_type() == EventType::WorkflowExecutionTimedOut
-                    && expected_successor.is_empty() =>
+                    && close.event_type() == EventType::WorkflowExecutionTimedOut =>
             {
                 let attrs = WorkflowExecutionTimedOutEventAttributes::of(close)?;
-                if attrs.retry_state() != RetryState::RetryPolicyNotSet
-                    || !attrs.new_execution_run_id.is_empty()
-                {
+                let retry = if expected_successor.is_empty() {
+                    RetryState::RetryPolicyNotSet
+                } else {
+                    RetryState::InProgress
+                };
+                let successor = &attrs.new_execution_run_id;
+                if attrs.retry_state() != retry || successor != expected_successor {
                     return Err(invalid());
                 }
                 Ok(Self::Closed)
@@ -169,6 +173,16 @@ impl RootBatch {
     }
 }
 
+fn timeout_retry_start(start: &WorkflowExecutionStartedEventAttributes) -> bool {
+    start.initiator() == ContinueAsNewInitiator::Retry
+        && start.attempt == 2
+        && start.retry_policy.is_some()
+        && matches!(
+            start.continued_failure.as_ref().and_then(|f| f.failure_info.as_ref()),
+            Some(FailureInfo::TimeoutFailureInfo(info)) if info.timeout_type() == TimeoutType::StartToClose
+        )
+}
+
 fn valid_successor(
     start: &WorkflowExecutionStartedEventAttributes,
     info: &WorkflowExecutionInfo,
@@ -246,6 +260,16 @@ impl WorkflowApi {
             return Err(Error::NotPorted("unsupported snapshot successor identity"));
         }
         let status = execution.status();
+        let timeout_retry = status == WorkflowExecutionStatus::TimedOut
+            && successor
+            && linked
+            && info.has_retry_policy
+            && (info.retry_maximum_attempts == 0 || info.retry_maximum_attempts >= 2);
+        let linked_status = timeout_retry
+            || matches!(
+                status,
+                WorkflowExecutionStatus::Failed | WorkflowExecutionStatus::ContinuedAsNew
+            );
         let chain = linked || successor || status == WorkflowExecutionStatus::ContinuedAsNew;
         let workflow_tail = successor
             && !linked
@@ -266,18 +290,15 @@ impl WorkflowApi {
                     && (uuid::Uuid::parse_str(&info.new_execution_run_id).is_err()
                         || info.new_execution_run_id == execution.run_id
                         || info.new_execution_run_id == info.first_execution_run_id
-                        || !matches!(
-                            execution.status(),
-                            WorkflowExecutionStatus::Failed
-                                | WorkflowExecutionStatus::ContinuedAsNew
-                        ))))
+                        || !linked_status)))
         {
             return Err(Error::NotPorted("unsupported snapshot successor chain"));
         }
         match execution.status() {
             WorkflowExecutionStatus::Terminated if last.event_id == 3 => {}
             WorkflowExecutionStatus::TimedOut
-                if workflow_tail && last.event_id == 3 && !info.has_retry_policy => {}
+                if last.event_id == 3
+                    && (timeout_retry || (workflow_tail && !info.has_retry_policy)) => {}
             WorkflowExecutionStatus::Canceled
                 if workflow_tail && last.event_id >= 5 && last.event_id % 3 == 2 => {}
             WorkflowExecutionStatus::Completed
@@ -419,6 +440,9 @@ impl WorkflowApi {
             || start.first_execution_run_id != info.first_execution_run_id
             || (successor && !valid_successor(start, info, &execution.run_id))
             || (workflow_tail && start.initiator() != ContinueAsNewInitiator::Workflow)
+            || (timeout_retry
+                && (start.initiator() != ContinueAsNewInitiator::Workflow
+                    || start.retry_policy.is_none()))
             || (!successor && !start.continued_execution_run_id.is_empty())
         {
             return Err(Error::invalid_argument("snapshot start identity mismatch"));
@@ -452,12 +476,13 @@ impl WorkflowApi {
             } else if linked {
                 let key =
                     WorkflowKey::new(&info.namespace_id, &info.workflow_id, &execution.run_id);
-                if let Some(late) = backfill::current_successor(
+                if let Some(late) = backfill::checked_current_successor(
                     shard.as_ref(),
                     &key,
                     &info.first_execution_run_id,
                     last.version,
                     None,
+                    |child| !timeout_retry || timeout_retry_start(child),
                 )
                 .await?
                     && !matches!(late, backfill::Late::Continuation(child) if child == info.new_execution_run_id)
@@ -492,6 +517,12 @@ impl WorkflowApi {
                 let previous = predecessor.execution_info();
                 let version = predecessor.last_write_version()?;
                 let valid_start = match predecessor.execution_state().status() {
+                    WorkflowExecutionStatus::TimedOut => {
+                        previous.attempt == 1
+                            && previous.has_retry_policy
+                            && previous.first_execution_run_id != start.continued_execution_run_id
+                            && timeout_retry_start(start)
+                    }
                     WorkflowExecutionStatus::Failed => {
                         start.initiator() == ContinueAsNewInitiator::Retry
                             && previous.attempt.checked_add(1) == Some(start.attempt)
@@ -618,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn run_timeout_requires_terminal_close_without_retry_policy() {
+    fn run_timeout_requires_consistent_retry_state_and_link() {
         let check = |retry: RetryState, next: &str, expected: &str| {
             let close = event(
                 3,
@@ -632,6 +663,10 @@ mod tests {
         };
         let no_policy = RetryState::RetryPolicyNotSet;
         assert_eq!(check(no_policy, "", "").unwrap(), RootBatch::Closed);
+        let retry = RetryState::InProgress;
+        assert_eq!(check(retry, "next", "next").unwrap(), RootBatch::Closed);
+        assert!(check(retry, "other", "next").is_err());
+        assert!(check(no_policy, "next", "next").is_err());
         assert!(check(RetryState::InProgress, "", "").is_err());
         assert!(check(RetryState::Timeout, "", "").is_err());
         assert!(check(no_policy, "next", "").is_err());
