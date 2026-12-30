@@ -947,33 +947,35 @@ func TestRestoreTransport(t *testing.T) {
 			want = append(want, fmt.Sprintf("RESTORE_RECEIVED %s %s %s %d", id, wid, rid, job.RestoreVersion))
 		}
 		if lag {
-			if c == b {
-				rid, err := os.ReadFile(filepath.Join(dir, "lag-run"))
-				must(err)
-				rejected := 0
-				for _, line := range strings.Split(string(data), "\n") {
-					if strings.HasPrefix(line, "RESTORE_REJECT ") {
-						require.Contains(t, line, "RESTORE_REJECT "+string(rid)+" ")
-						require.Contains(t, line, "is at config version 0 on this host, below the required 1")
-						rejected++
-					}
+			rid, err := os.ReadFile(filepath.Join(dir, "lag-run"))
+			must(err)
+			require.Contains(t, runs, string(rid))
+			first := fmt.Sprintf("RESTORE_RECEIVED %s %s %s 1", id, runs[string(rid)], rid)
+			rejected := 0
+			for _, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(line, "RESTORE_REJECT ") {
+					require.Contains(t, line, "RESTORE_REJECT "+string(rid)+" ")
+					require.Contains(t, line, "is at config version 0 on this host, below the required 1")
+					rejected++
 				}
-				require.GreaterOrEqual(t, rejected, 2)
-				expected := append([]string{}, want...)
-				for range rejected {
-					expected = append(expected, fmt.Sprintf("RESTORE_RECEIVED %s %s %s 1", id, runs[string(rid)], rid))
-				}
-				require.ElementsMatch(t, expected, requests)
-				t.Logf("standby ingress=%d version rejections=%d successful=%d", len(requests), rejected, len(got))
-			} else {
-				if lagTakeover {
-					rid, err := os.ReadFile(filepath.Join(dir, "lag-run"))
-					must(err)
-					require.Contains(t, runs, string(rid))
-					want = append(want, fmt.Sprintf("RESTORE_RECEIVED %s %s %s 1", id, runs[string(rid)], rid))
-				}
-				require.ElementsMatch(t, want, requests)
 			}
+			if c == b {
+				require.GreaterOrEqual(t, rejected, 2)
+			} else if lagTakeover {
+				// Only the uncheckpointed first execution may succeed twice.
+				want = append(want, first)
+				if rejected > 0 {
+					require.Less(t, strings.LastIndex(string(data), "RESTORE_REJECT "), strings.Index(string(data), first))
+				}
+			} else {
+				require.Zero(t, rejected)
+			}
+			expected := append([]string{}, want...)
+			for range rejected {
+				expected = append(expected, first)
+			}
+			require.ElementsMatch(t, expected, requests)
+			t.Logf("%s ingress=%d version rejections=%d successful=%d", c.name, len(requests), rejected, len(got))
 		}
 		if exclude {
 			if c == b {
