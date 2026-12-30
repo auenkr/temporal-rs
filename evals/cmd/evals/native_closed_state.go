@@ -8,6 +8,7 @@ import (
 
 	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
+	command "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
 	api "go.temporal.io/api/enums/v1"
 	events "go.temporal.io/api/history/v1"
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func tieredClosedState(ctx context.Context, active, standby *restoreCluster, name, ns string) error {
@@ -86,6 +88,20 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 			expectedStatus = api.WORKFLOW_EXECUTION_STATUS_FAILED
 		}
 		run, want, err = closedSnapshotRoot(local, active, name, ns, 1, outcome == "failed")
+		if err != nil {
+			return err
+		}
+	case "canceled", "timed_out":
+		if count != 4 || backfill || os.Getenv("TIERED_EXISTING_SNAPSHOT") != "true" {
+			return fmt.Errorf("closed root reuse requires existing equal-shard snapshot mode")
+		}
+		expectedStatus = api.WORKFLOW_EXECUTION_STATUS_CANCELED
+		if outcome == "timed_out" {
+			expectedStatus = api.WORKFLOW_EXECUTION_STATUS_TIMED_OUT
+			req.WorkflowExecutionTimeout = durationpb.New(5 * time.Second)
+			req.WorkflowTaskTimeout = durationpb.New(2 * time.Second)
+		}
+		run, want, err = cancelOrTimeoutRoot(local, active.workflow, req, expectedStatus)
 		if err != nil {
 			return err
 		}
@@ -270,6 +286,58 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		return existingSnapshot(local, active, standby, name, run, captured, checkHistory)
 	}
 	return nil
+}
+
+func cancelOrTimeoutRoot(ctx context.Context, client wf.WorkflowServiceClient, req *wf.StartWorkflowExecutionRequest, outcome api.WorkflowExecutionStatus) (*common.WorkflowExecution, *events.History, error) {
+	started, err := client.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+	details := &common.Payloads{Payloads: []*common.Payload{{Data: []byte(run.RunId)}}}
+	if outcome == api.WORKFLOW_EXECUTION_STATUS_CANCELED {
+		if _, err := client.RequestCancelWorkflowExecution(ctx, &wf.RequestCancelWorkflowExecutionRequest{
+			Namespace: req.Namespace, WorkflowExecution: run, Identity: req.Identity, RequestId: uuid.NewString(),
+		}); err != nil {
+			return nil, nil, err
+		}
+		task, err := client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{
+			Namespace: req.Namespace, TaskQueue: req.TaskQueue, Identity: req.Identity,
+		})
+		if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || len(task.GetTaskToken()) == 0 {
+			return nil, nil, fmt.Errorf("poll canceled root: %v %v", task, err)
+		}
+		cancel := &command.Command{
+			CommandType: api.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION,
+			Attributes: &command.Command_CancelWorkflowExecutionCommandAttributes{
+				CancelWorkflowExecutionCommandAttributes: &command.CancelWorkflowExecutionCommandAttributes{Details: details},
+			},
+		}
+		if _, err := client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+			Namespace: req.Namespace, TaskToken: task.TaskToken, Identity: req.Identity, Commands: []*command.Command{cancel},
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
+	var closed *events.History
+	err = awaitRestore(ctx, "source closed "+outcome.String(), func(call context.Context) error {
+		got, err := fullLocalHistory(call, client, req.Namespace, run)
+		if err != nil {
+			return err
+		}
+		if outcome == api.WORKFLOW_EXECUTION_STATUS_CANCELED {
+			if len(got.Events) != 6 || got.Events[2].GetWorkflowExecutionCancelRequestedEventAttributes() == nil ||
+				!proto.Equal(got.Events[5].GetWorkflowExecutionCanceledEventAttributes().GetDetails(), details) {
+				return fmt.Errorf("unexpected cancellation history: %v", got)
+			}
+		} else if len(got.Events) != 3 || got.Events[2].GetWorkflowExecutionTimedOutEventAttributes() == nil ||
+			got.Events[2].GetWorkflowExecutionTimedOutEventAttributes().GetNewExecutionRunId() != "" {
+			return fmt.Errorf("expected timeout without successor: %v", got)
+		}
+		closed = got
+		return nil
+	})
+	return run, closed, err
 }
 
 func tieredShardContext(ctx context.Context, source, target int64) context.Context {
