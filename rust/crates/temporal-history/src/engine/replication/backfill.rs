@@ -2,6 +2,7 @@
 use super::*;
 use temporal_client::AdminClient;
 use temporal_common::error::ErrorKind;
+use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
 use temporal_proto::temporal::server::api::workflow::v1::BaseExecutionInfo;
 use temporal_proto::temporal::server::api::{
     adminservice::v1 as admin, errordetails::v1::RetryReplicationFailure,
@@ -137,6 +138,56 @@ pub(super) fn retry(
 pub(super) enum Late {
     Continuation(String),
     Reset,
+}
+
+pub(super) async fn terminated_root(
+    shard: &dyn ShardContext,
+    key: &WorkflowKey,
+    version: i64,
+    clock: i64,
+) -> Result<Option<String>> {
+    let mut request = WorkflowKeyRequest {
+        shard_id: shard.shard_id(),
+        namespace_id: key.namespace_id.clone(),
+        workflow_id: key.workflow_id.clone(),
+        run_id: String::new(),
+        archetype_id: workflow_archetype_id(),
+    };
+    request.run_id = match shard.get_current_execution(request.clone()).await {
+        Ok(current) if current.run_id != key.run_id => current.run_id,
+        Ok(_) => return Ok(None),
+        Err(error) if is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let record = shard.get_workflow_execution(request.clone()).await?;
+    let info = &record.state.execution_info;
+    let run = &record.state.execution_state;
+    if run.state() != State::Completed
+        || run.status() != WorkflowExecutionStatus::Terminated
+        || run.run_id != request.run_id
+        || info.first_execution_run_id != request.run_id
+        || info.original_execution_run_id != request.run_id
+        || !info.new_execution_run_id.is_empty()
+        || !info.parent_workflow_id.is_empty()
+        || !info.transition_history.is_empty()
+        || info.base_execution_info.is_some()
+        || info.last_running_clock <= 0
+        || clock <= info.last_running_clock
+    {
+        return Ok(None);
+    }
+    let Some(histories) = info.version_histories.as_ref() else {
+        return Ok(None);
+    };
+    let branch = version_history::current(histories)?;
+    if histories.histories.len() != 1
+        || branch.items.len() != 1
+        || branch.items[0].version != version
+        || branch.items[0].event_id.checked_add(1) != Some(record.state.next_event_id)
+    {
+        return Ok(None);
+    }
+    Ok(Some(request.run_id))
 }
 
 // Walk from current toward the delayed run. The result is the immediate

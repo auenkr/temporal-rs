@@ -777,14 +777,35 @@ impl WorkflowApi {
                     return Err(Error::invalid_argument("invalid successor predecessor"));
                 }
                 let time = crate::time::time_value(first.event_time.as_ref());
-                late_for = backfill::current_successor(
-                    shard.as_ref(),
-                    &key,
-                    &start.first_execution_run_id,
-                    version,
-                    Some(&previous_run_id),
-                )
-                .await?;
+                let reuse = if !direct
+                    && !former
+                    && version == active_version
+                    && ns.active_cluster_name() == source
+                    && origin == source
+                    && previous_run_id.is_empty()
+                    && start.workflow_id == key.workflow_id
+                    && start.original_execution_run_id == key.run_id
+                    && start.first_execution_run_id == key.run_id
+                    && start.parent_workflow_execution.is_none()
+                    && history.items.len() == 1
+                    && batches.len() == 1
+                    && batches[0].len() == 2
+                    && last.event_type() == EventType::WorkflowTaskScheduled
+                {
+                    backfill::terminated_root(shard.as_ref(), &key, version, last.task_id).await?
+                } else {
+                    None
+                };
+                if reuse.is_none() {
+                    late_for = backfill::current_successor(
+                        shard.as_ref(),
+                        &key,
+                        &start.first_execution_run_id,
+                        version,
+                        Some(&previous_run_id),
+                    )
+                    .await?;
+                }
                 if former && late_for.is_some() {
                     return Err(Error::NotPorted(
                         "former-owner start with a current successor",
@@ -840,7 +861,8 @@ impl WorkflowApi {
                         previous_version,
                     )
                 } else {
-                    previous_run_id.clear();
+                    let replacing = reuse.is_some();
+                    previous_run_id = reuse.unwrap_or_default();
                     (
                         MutableState::new(
                             shard.clone(),
@@ -850,12 +872,14 @@ impl WorkflowApi {
                             &key.run_id,
                             time,
                         ),
-                        if late_for.is_some() {
+                        if replacing {
+                            CreateWorkflowMode::UpdateCurrent
+                        } else if late_for.is_some() {
                             CreateWorkflowMode::BypassCurrent
                         } else {
                             CreateWorkflowMode::BrandNew
                         },
-                        0,
+                        if replacing { version } else { 0 },
                     )
                 };
                 lease.install(state)?;
