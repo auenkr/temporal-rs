@@ -134,6 +134,7 @@ jobs:
               test "$(grep -c "^gateway-deadline replay=" "$RESULTS/$arm.trace")" = 8
               test "$(grep -c "^gateway-interrupt " "$RESULTS/$arm.trace")" = 9
               test "$(grep -c "^gateway-short timeout=" "$RESULTS/$arm.trace")" = 8
+              test "$(grep -c "^gateway-wire " "$RESULTS/$arm.trace")" = 4
               grep -F "gateway-stall completed" "$RESULTS/$arm.trace"
               grep -F "gateway-route phase=successor" "$RESULTS/$arm.trace"
               test "$(grep -c "^gateway-reassign " "$RESULTS/$arm.trace")" = 6
