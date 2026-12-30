@@ -1,7 +1,8 @@
 use super::*;
 use crate::workflow::retry::{is_retryable, retry_start_to_close};
 use temporal_proto::temporal::api::enums::v1::{
-    ContinueAsNewInitiator, RetryState, TimeoutType, WorkflowExecutionStatus, WorkflowTaskFailedCause,
+    ContinueAsNewInitiator, RetryState, TimeoutType, WorkflowExecutionStatus,
+    WorkflowTaskFailedCause,
 };
 use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::{
