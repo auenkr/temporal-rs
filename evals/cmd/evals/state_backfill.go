@@ -161,6 +161,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := os.Getenv("SNAPSHOT_TOKEN_CASE")
+	cronListed := tail == "cron-listed-failure" || tail == "cron-listed-timeout"
+	cronTypes := cronListed || tail == "cron-other-failure" || tail == "cron-other-timeout"
 	finite := tail == "cron-finite-failure" || tail == "cron-finite-timeout"
 	if finite {
 		tail = strings.Replace(tail, "cron-finite-", "cron-policy-", 1)
@@ -175,9 +177,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	if remainingOrders {
 		tail = "timeout-exhausted"
 	}
-	combined := tail == "cron-policy-success" || tail == "cron-policy-failure" || tail == "cron-policy-timeout"
+	combined := cronTypes || tail == "cron-policy-success" || tail == "cron-policy-failure" || tail == "cron-policy-timeout"
 	cron := combined || tail == "cron" || tail == "cron-failure" || tail == "cron-mixed" || tail == "cron-timeout" || tail == "cron-result-timeout"
-	threeRuns := tail == "timeout-retry" || tail == "cron-mixed" || tail == "cron-result-timeout" || (combined && tail != "cron-policy-success")
+	threeRuns := tail == "timeout-retry" || tail == "cron-mixed" || tail == "cron-result-timeout" || (combined && !cronListed && tail != "cron-policy-success")
 	focusedTail := cron || expiry || tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted" || tail == "timeout-root"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
@@ -380,8 +382,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					!proto.Equal(got.ExecutionInfo.RetryInitialInterval, item.state.ExecutionInfo.RetryInitialInterval)) {
 					return fmt.Errorf("cron retry policy changed for %s", item.run.RunId)
 				}
-				if expiry {
-					if typeList && !slices.Equal(got.ExecutionInfo.RetryNonRetryableErrorTypes, item.state.ExecutionInfo.RetryNonRetryableErrorTypes) {
+				if expiry || cronTypes {
+					if (typeList || cronTypes) && !slices.Equal(got.ExecutionInfo.RetryNonRetryableErrorTypes, item.state.ExecutionInfo.RetryNonRetryableErrorTypes) {
 						return fmt.Errorf("%s changed non-retryable types for %s", kind, item.run.RunId)
 					}
 					deadline := chain[0].state.ExecutionInfo.WorkflowExecutionExpirationTime
@@ -791,18 +793,27 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
 	configureSuccessor(req, kind)
-	combined := kind == "cron-policy-success" || kind == "cron-policy-failure" || kind == "cron-policy-timeout"
-	cronTimeout := kind == "cron-timeout" || kind == "cron-result-timeout" || kind == "cron-policy-timeout"
+	cronListed := kind == "cron-listed-failure" || kind == "cron-listed-timeout"
+	cronTypes := cronListed || kind == "cron-other-failure" || kind == "cron-other-timeout"
+	combined := cronTypes || kind == "cron-policy-success" || kind == "cron-policy-failure" || kind == "cron-policy-timeout"
+	cronTimeout := kind == "cron-timeout" || kind == "cron-result-timeout" || kind == "cron-policy-timeout" || kind == "cron-listed-timeout" || kind == "cron-other-timeout"
 	cron := combined || kind == "cron" || kind == "cron-failure" || kind == "cron-mixed" || cronTimeout
 	if combined || kind == "cron-mixed" || cronTimeout {
 		configureSuccessor(req, "cron")
 	}
 	if combined {
 		limit := size - 1
-		if kind == "cron-policy-success" {
+		if kind == "cron-policy-success" || cronTypes {
 			limit = 2
 		}
 		req.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: int32(limit)}
+		if cronTypes {
+			types := []string{"cronfailure", "TemporalTimeout:Heartbeat", "TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE"}
+			if cronListed {
+				types = append(types, "CronFailure", "TemporalTimeout:StartToClose")
+			}
+			req.RetryPolicy.NonRetryableErrorTypes = types
+		}
 		if strings.HasPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "cron-finite-") {
 			req.RetryPolicy.MaximumInterval = durationpb.New(2 * time.Second)
 		}
@@ -891,6 +902,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			if index+1 == int(req.RetryPolicy.MaximumAttempts) {
 				cronState = enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED
 			}
+			if cronListed && (cronTimeout || index == size-2) {
+				cronState = enums.RETRY_STATE_NON_RETRYABLE_FAILURE
+			}
 		}
 		if cronTimer || rootTimeout || (index == size-1 && (kind == "continue-timeout" || expiry || listed)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
 			// Leave the scheduled task unpolled until the Go run timer fires.
@@ -978,6 +992,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				reason = &failure.Failure{Message: fmt.Sprintf("cron failure %d", index), FailureInfo: &failure.Failure_ApplicationFailureInfo{
 					ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "CronFailure", Details: details},
 				}}
+				if cronListed && index < size-2 {
+					reason.GetApplicationFailureInfo().Type = "Transient"
+				}
 			}
 			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, Attributes: &command.Command_FailWorkflowExecutionCommandAttributes{
 				FailWorkflowExecutionCommandAttributes: &command.FailWorkflowExecutionCommandAttributes{Failure: reason},
@@ -1076,10 +1093,13 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			}
 			attempt, initiator := int32(1), enums.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE
 			if combined {
+				if cronTypes && !slices.Equal(start.GetRetryPolicy().GetNonRetryableErrorTypes(), req.RetryPolicy.NonRetryableErrorTypes) {
+					return nil, fmt.Errorf("unexpected source cron non-retryable types")
+				}
 				if !proto.Equal(start.RetryPolicy, chain[0].events.Events[0].GetWorkflowExecutionStartedEventAttributes().RetryPolicy) {
 					return nil, fmt.Errorf("cron retry policy not inherited")
 				}
-				if index < size-1 && kind != "cron-policy-success" {
+				if index < size-1 && kind != "cron-policy-success" && kind != "cron-listed-timeout" {
 					attempt, initiator = int32(index+1), enums.CONTINUE_AS_NEW_INITIATOR_RETRY
 					delay := time.Second << (index - 1)
 					if cap := req.RetryPolicy.GetMaximumInterval().AsDuration(); cap > 0 {
