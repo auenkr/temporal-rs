@@ -195,3 +195,33 @@ on 04255773c passed Go to Rust and Rust to Go. At epoch 3 LOW advanced from
 respectively by direction. Both native standbys matched all three events
 and advanced every position to 3145728 past signal 1048586. Formatting and
 five sender tests passed. No runtime divergence was observed.
+
+## Forced LOW workflow snapshots
+
+With transition history disabled, pinned Go's workflow/task_generator.go
+creates a forced LOW SyncWorkflowState task for a closed workflow requested
+through GenerateLastHistoryReplicationTasks. replication/raw_task_converter.go
+checks completion, sanitizes the snapshot and includes the force flag, the
+close transfer ACK derived from the local transfer queue, and raw task info.
+Rust already generated this task but the stream rejected it. The tiered
+sender now uses the existing state converter and carries the persisted force
+flag and original task on the wire. Only equal-shard, explicitly LOW, forced
+workflow state is enabled here. Target filtering still applies. No mapped,
+single-stack, HSM, isolated lane or Rust receiver support was added.
+
+Dispatch `closed_state=true` instead of the split replay probe. The Go
+standby first applies the termination, then stops. Generate a migration
+task targeted at standby. The direct History stream checks LOW priority,
+the source task, identity, version, target, force, sanitized transaction
+and close IDs, terminated state and next event ID. HIGH must scan past the
+task without sending it. Disconnect without acknowledging and verify the
+prior three positions before restarting standby. The native reader must
+advance all three past the task with identical local history. This tests
+an already-closed replica, not recovery of missing workflow state.
+
+[Run 52761440439](https://github.com/auenkr/temporal-rs/actions/runs/52761440439)
+on c37c71fc3 passed both senders, five sender tests and formatting. Both
+emitted LOW task 1048590 with force true, close transfer ACK false and
+next event 4. All three positions moved from 1048590 to 1048591 in epoch
+1 with exactly three events. The close transfer ACK is observed, not
+hard-coded: it depends on transfer queue progress.
