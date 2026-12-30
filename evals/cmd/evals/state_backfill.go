@@ -849,9 +849,6 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			req.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: int32(size)}
 		}
 	}
-	if startedTimeout && (cronTimeout || rootTimeout) {
-		req.WorkflowTaskTimeout = req.WorkflowRunTimeout
-	}
 	if kind == "retry" {
 		req.RetryPolicy.MaximumAttempts = int32(size)
 	}
@@ -864,6 +861,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		} else {
 			req.WorkflowExecutionTimeout = durationpb.New(5 * time.Second)
 		}
+	}
+	if startedTimeout && (cronTimeout || rootTimeout) {
+		req.WorkflowTaskTimeout = req.WorkflowRunTimeout
+	} else if startedTimeout && expiry {
+		req.WorkflowTaskTimeout = req.WorkflowExecutionTimeout
 	}
 	types := []string{"TemporalTimeout:Heartbeat", "TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE", "Transient"}
 	var listedPolicy *common.RetryPolicy
@@ -954,7 +956,8 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 					return nil, fmt.Errorf("unexpected timeout task history: %v", item.events)
 				}
 			}
-			close := item.events.Events[count-1].GetWorkflowExecutionTimedOutEventAttributes()
+			timeoutEvent := item.events.Events[count-1]
+			close := timeoutEvent.GetWorkflowExecutionTimedOutEventAttributes()
 			if listed || unlisted {
 				policy := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes().GetRetryPolicy()
 				if !slices.Equal(policy.GetNonRetryableErrorTypes(), types) {
@@ -980,7 +983,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				want = enums.RETRY_STATE_TIMEOUT
 				start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
 				deadline := start.GetWorkflowExecutionExpirationTime().AsTime()
-				closed := item.events.Events[2].GetEventTime().AsTime()
+				closed := timeoutEvent.GetEventTime().AsTime()
 				delay := min(4*time.Second<<(start.GetAttempt()-1), 10*time.Second)
 				if !closed.Before(deadline) || !closed.Add(delay).After(deadline) || start.GetAttempt() >= start.GetRetryPolicy().GetMaximumAttempts() {
 					return nil, fmt.Errorf("expected early retry cutoff: %v", item.events)
@@ -988,7 +991,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			} else if expiry {
 				want = enums.RETRY_STATE_TIMEOUT
 				deadline := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes().GetWorkflowExecutionExpirationTime()
-				if deadline == nil || item.events.Events[2].GetEventTime().AsTime().Before(deadline.AsTime()) {
+				if deadline == nil || timeoutEvent.GetEventTime().AsTime().Before(deadline.AsTime()) {
 					return nil, fmt.Errorf("timeout before execution deadline: %v", item.events)
 				}
 			} else if exhaust {
