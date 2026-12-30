@@ -221,6 +221,7 @@ fn register(
     {
         return Err("expected disposable deployment namespace".into());
     }
+    let recovery = resize && std::env::var("RESIZE_RECOVERY").as_deref() == Ok("1");
     for action in [CHECK, REGISTER].into_iter().chain(timers.then_some(PULL)) {
         let scope = namespace.clone();
         registry.activity(action, move |ctx, input| {
@@ -260,7 +261,7 @@ fn register(
                             let n = prior["polls"].as_u64().unwrap_or_default();
                             let mut status = json!({"polls":n.saturating_add(1)});
                             if resize {
-                                let (arrival,dispatch,backlog)=if n==0{(100.,2.,1000)}else{(0.,0.,0)};
+                                let (arrival,dispatch,backlog)=if n==0 || recovery && n>=4 {(100.,2.,1000)}else if recovery && n>=2 {(2.,2.,0)}else{(0.,0.,0)};
                                 let (mut rate,count)=rate_poll(prior,arrival,dispatch,backlog,chrono::Utc::now().timestamp_millis())?;
                                 rate["polls"]=json!(n.saturating_add(1));
                                 status=rate;
@@ -294,6 +295,9 @@ fn register(
                 }
                 if action == PULL {
                     let mut reply = json!({"scaling_status":scaling,"next_poll_seconds":80});
+                    if recovery {
+                        reply["next_poll_seconds"]=json!(if request["scaling_status"]["primary"]["polls"].as_u64().unwrap_or_default() >= 2 {30}else{40});
+                    }
                     if !decisions.is_empty() {
                         reply["actions"] = json!(decisions);
                     }

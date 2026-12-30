@@ -2,6 +2,10 @@ name: Isolated controller provisioning
 on:
   workflow_dispatch:
     inputs:
+      resize_recovery:
+        description: Observe two steady polls and new demand after stale resize rejection
+        type: boolean
+        default: false
       resize_drift:
         description: Compare changed capacity on retry with pinned Go
         type: boolean
@@ -45,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.resize_drift && '["mixed","go"]' || '["mixed"]') }}
+        peers: ${{ fromJSON((inputs.resize_recovery || inputs.resize_drift) && '["mixed","go"]' || '["mixed"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -66,16 +70,17 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
+      RESIZE_RECOVERY: ${{ inputs.resize_recovery && '1' || '0' }}
       RESIZE_PEERS: ${{ matrix.peers }}
-      RESIZE_DRIFT: ${{ inputs.resize_drift && '1' || '0' }}
-      RESIZE_INTERRUPT: ${{ (inputs.resize_drift || inputs.resize_interrupt) && '1' || '0' }}
-      CONTROLLER_RESIZE: ${{ (inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize) && '1' || '0' }}
+      RESIZE_DRIFT: ${{ (inputs.resize_recovery || inputs.resize_drift) && '1' || '0' }}
+      RESIZE_INTERRUPT: ${{ (inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt) && '1' || '0' }}
+      CONTROLLER_RESIZE: ${{ (inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize) && '1' || '0' }}
       CONTROLLER_ACTIONS: ${{ inputs.controller_actions && '1' || '0' }}
-      CONTROLLER_TIMERS: ${{ (inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
+      CONTROLLER_TIMERS: ${{ (inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
       CONTROLLER_INTERRUPT: ${{ inputs.controller_interrupt && '1' || '0' }}
-      CONTROLLER_SWITCH: ${{ (inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
-      PROVISION_SCALING: ${{ (inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
-      PROVISION_RUST_CONTROLLER: ${{ (inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
+      CONTROLLER_SWITCH: ${{ (inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
+      PROVISION_SCALING: ${{ (inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
+      PROVISION_RUST_CONTROLLER: ${{ (inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results
@@ -150,6 +155,17 @@ jobs:
             elif [[ "$RESIZE_INTERRUPT" == 1 ]]; then
               test "$(grep -c 'verified reconciliation ' "$RESULTS/live.log")" = 2
               test "$(find "$RESULTS" -name '*.resize.reconciled' | wc -l)" = 2
+            fi
+            if [[ "$RESIZE_RECOVERY" == 1 ]]; then
+              test "$(grep -c 'verified switch ' "$RESULTS/live.log")" = 4
+              test "$(grep -c 'verified dual replay ' "$RESULTS/live.log")" = 4
+              test "$(grep -c 'verified fired timers ' "$RESULTS/live.log")" = 2
+              test "$(grep -c 'verified resize ' "$RESULTS/live.log")" = 2
+              test "$(grep -c 'persisted desired=' "$RESULTS/live.log")" = 4
+              test "$(find "$RESULTS" -name '*.resize' | wc -l)" = 3
+              grep -o 'verified recovery .*' "$RESULTS/live.log" > "$RESULTS/recovery"
+              test "$(wc -l < "$RESULTS/recovery")" = 3
+              exit 0
             fi
             test "$(grep -c 'verified switch ' "$RESULTS/live.log")" = 3
             test "$(grep -c 'verified dual replay ' "$RESULTS/live.log")" = 3
