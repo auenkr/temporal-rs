@@ -21,6 +21,17 @@ pub(super) fn manual(b: &BufferedStart) -> bool {
 }
 pub(super) const TIMER_SECONDS: i64 = 20;
 
+pub(super) fn full_slot(starts: &[BufferedStart], fire: chrono::DateTime<chrono::Utc>) -> bool {
+    matches!(starts, [leader, waiting]
+        if leader.attempt == 1 && leader.has_callback && leader.completed.is_none()
+            && !leader.run_id.is_empty() && leader.start_time.is_some()
+            && waiting.attempt == -1 && waiting.run_id.is_empty() && waiting.start_time.is_none()
+            && !waiting.has_callback && waiting.completed.is_none()
+            && from_proto_timestamp(leader.actual_time.as_ref()) + chrono::Duration::seconds(TIMER_SECONDS)
+                == from_proto_timestamp(waiting.actual_time.as_ref())
+            && from_proto_timestamp(waiting.actual_time.as_ref()) < fire)
+}
+
 pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     let timers = s.schedule_id.starts_with("chain-timers-");
     let period = if timers { TIMER_SECONDS } else { 3600 };
@@ -52,6 +63,10 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     let time = |start: &BufferedStart| from_proto_timestamp(start.actual_time.as_ref());
     let first = match starts.as_slice() {
         [only] if timers => time(only),
+        [leader, _, incoming] if timers && incoming.attempt == 0
+            && incoming.run_id.is_empty() && incoming.start_time.is_none()
+            && !incoming.has_callback && incoming.completed.is_none()
+            && full_slot(&starts[..2], time(incoming)) => time(leader),
         [left, right] if (time(left) - time(right)).abs() == chrono::Duration::seconds(period) => {
             time(left).min(time(right))
         }

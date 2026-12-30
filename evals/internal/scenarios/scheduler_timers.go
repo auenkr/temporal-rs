@@ -29,7 +29,17 @@ func SchedulerTimerOverlap(original string) Scenario {
 	return schedulerScenario(original, "scheduler_timer_overlap")
 }
 
-func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, owners [2]string, overlap bool) error {
+func SchedulerTimerFull(original string) Scenario {
+	return schedulerScenario(original, "scheduler_timer_full")
+}
+
+func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, owners [2]string, name string) error {
+	releaseTick := 2
+	if name == "scheduler_timer_full" {
+		releaseTick = 4
+	}
+	overlap := name == "scheduler_timer_overlap" || name == "scheduler_timer_full"
+	skips := func(tick int) int64 { return int64(max(0, min(tick, releaseTick)-2)) }
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
 	s.Schedule.State.Paused = false
@@ -85,7 +95,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 			return err
 		}
 		state := root.GetSchedule().GetState()
-		if state.GetPaused() || !state.GetLimitedActions() || state.GetRemainingActions() != int64(2-count) || root.GetConflictToken() != s.ConflictToken+int64(count) || root.GetInfo().GetActionCount() != int64(count) || root.GetInfo().GetOverlapSkipped() != 0 {
+		if state.GetPaused() || !state.GetLimitedActions() || state.GetRemainingActions() != int64(2-count) || root.GetConflictToken() != s.ConflictToken+int64(count) || root.GetInfo().GetActionCount() != int64(count) || root.GetInfo().GetOverlapSkipped() != skips(tick) {
 			return fmt.Errorf("tick %d unexpected scheduler state: %v", tick, root)
 		}
 		_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
@@ -144,7 +154,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 			} else if err := check(1); err != nil {
 				return err
 			}
-			for tick := index + 1; tick <= 3; tick++ {
+			for tick := index + 1; tick <= releaseTick+1; tick++ {
 				at := first.Add(time.Duration(tick-1) * timerInterval)
 				if err := eventually(ctx, 4*time.Second, func() error { return armed(at) }); err != nil {
 					return err
@@ -157,8 +167,11 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				if err := eventually(ctx, 15*time.Second, func() error { return check(tick) }); err != nil {
 					return err
 				}
-				if blocked && tick == 2 {
-					fmt.Printf("scheduler timer overlap from=%s to=%s active=%s deferred=1 remaining=1 executions=1\n", owners[0], owners[1], runs[0])
+				if blocked && tick >= 2 {
+					fmt.Printf("scheduler timer overlap from=%s to=%s active=%s deferred=1 remaining=1 executions=1 tick=%d skipped=%d\n", owners[0], owners[1], runs[0], tick, skips(tick))
+					if tick < releaseTick {
+						continue
+					}
 					if err := w.Start(); err != nil {
 						return err
 					}

@@ -137,8 +137,10 @@ impl PureTaskHandler for Generate {
                         if timers && leader.attempt == 1 && leader.has_callback
                             && !leader.run_id.is_empty() && leader.start_time.is_some()
                             && from_proto_timestamp(leader.actual_time.as_ref()) + period == fire);
-                    if last > end || last + period <= end || retained.len() + count != 2
-                        || (!running && retained.iter().any(|entry| entry.completed.is_none()))
+                    let full = timers && buffer::full_slot(retained, fire);
+                    if last > end || last + period <= end
+                        || (!full && (retained.len() + count != 2
+                            || (!running && retained.iter().any(|entry| entry.completed.is_none()))))
                     {
                         return Err(ServiceError::failed_precondition("unexpected automatic time range"));
                     }

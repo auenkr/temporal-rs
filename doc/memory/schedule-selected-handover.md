@@ -269,3 +269,14 @@ After release the original run and one distinct successor completed with
 no skips. The third wake advanced both watermarks without a third execution
 or another token change. This covers BUFFER_ONE, not SKIP or a full slot
 at the next arrival.
+
+## Active restart and a full BUFFER_ONE slot
+
+`scheduler_timer_full` restarts the same History implementation after tick
+one while the workflow is still active. Tick two occupies the slot. Pinned
+Go's `ProcessBuffer` includes the attempt -1 waiter before new arrivals,
+so ticks three and four increment `OverlapSkipped` without selecting a new
+start. Rust admits a transient third entry only for the instrumented timer
+pair with an acknowledged leader, its original waiter and a later, unstarted
+arrival. The existing buffer processor discards that arrival. The worker
+starts after tick four; tick five checks the exhausted budget.
