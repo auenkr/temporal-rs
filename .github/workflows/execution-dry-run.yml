@@ -1,5 +1,8 @@
 name: Executions scanner dry run
 on:
+  push:
+    branches: [wip/dec30-execution-registry]
+    paths: [rust/crates/temporal-server/src/services/worker/executions_scan.rs]
   workflow_call:
 permissions:
   contents: read
@@ -64,10 +67,10 @@ jobs:
       - name: Compare pinned Go Admin mock with Rust proposals
         run: |
           snapshot() {
-            psql -XAt -v ON_ERROR_STOP=1 -d temporal_scanner_eval -c 'SELECT row_to_json(e) FROM executions e ORDER BY workflow_id; SELECT row_to_json(n) FROM history_node n ORDER BY shard_id,tree_id,node_id'
+            psql -XAt -v ON_ERROR_STOP=1 -d temporal_scanner_eval -c 'SELECT row_to_json(e) FROM executions e ORDER BY workflow_id; SELECT row_to_json(n) FROM history_node n ORDER BY shard_id,tree_id,node_id; SELECT row_to_json(ns) FROM namespaces ns'
           }
           snapshot > "$RUNNER_TEMP/before"
-          test "$(wc -l < "$RUNNER_TEMP/before")" -eq 16
+          test "$(wc -l < "$RUNNER_TEMP/before")" -eq 17
           (cd rust && cargo test --locked -p temporal-server --features worker-batch --lib --no-run) &
           compile=$!
           (cd go && go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestExecutionOracle$' ./service/worker/scanner/executions)
