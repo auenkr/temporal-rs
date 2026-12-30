@@ -4,7 +4,7 @@ on:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap, startup-remote, peer-outage, peer-discovery, peer-rotation, peer-exclusion, peer-rejoin, peer-midjoin, peer-midtakeover, peer-lag, lag-takeover, lag-effects, lag-drain, lag-ack]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap, startup-remote, peer-outage, peer-discovery, peer-rotation, peer-exclusion, peer-rejoin, peer-midjoin, peer-midtakeover, peer-lag, lag-takeover, lag-effects, lag-drain, lag-ack, matching-replace]
         default: rust-rust
 permissions:
   contents: read
@@ -35,19 +35,20 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-lag' || inputs.path == 'lag-takeover' || inputs.path == 'lag-effects' || inputs.path == 'lag-drain' || inputs.path == 'lag-ack') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
-      RESTORE_ACK: ${{ inputs.path == 'lag-ack' }}
-      RESTORE_DRAIN: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' }}
-      RESTORE_EFFECTS: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' }}
-      RESTORE_LAG_TAKEOVER: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' }}
-      RESTORE_LAG: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' }}
+      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-lag' || inputs.path == 'lag-takeover' || inputs.path == 'lag-effects' || inputs.path == 'lag-drain' || inputs.path == 'lag-ack' || inputs.path == 'matching-replace') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_MATCHING_REPLACE: ${{ inputs.path == 'matching-replace' }}
+      RESTORE_ACK: ${{ inputs.path == 'matching-replace' || inputs.path == 'lag-ack' }}
+      RESTORE_DRAIN: ${{ inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' }}
+      RESTORE_EFFECTS: ${{ inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' }}
+      RESTORE_LAG_TAKEOVER: ${{ inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' }}
+      RESTORE_LAG: ${{ inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' }}
       RESTORE_MIDTAKEOVER: ${{ inputs.path == 'peer-midtakeover' }}
       RESTORE_MIDJOIN: ${{ inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' }}
       RESTORE_REJOIN: ${{ inputs.path == 'peer-rejoin' }}
       RESTORE_EXCLUDE: ${{ inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' }}
       RESTORE_ROTATE: ${{ inputs.path == 'peer-rotation' }}
       RESTORE_DISCOVER_PEERS: ${{ inputs.path == 'peer-discovery' }}
-      RESTORE_OUTAGE: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
+      RESTORE_OUTAGE: ${{ inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
       RESTORE_REMOTE_STARTUP: ${{ inputs.path == 'startup-remote' }}
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
       RESTORE_MIXED: ${{ inputs.path == 'mixed-transfer' }}
@@ -66,9 +67,14 @@ jobs:
         run: |
           mkdir -p ../bin "$RESULTS"
           if [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
+            gofmt -d worker/testdata/restore_transport_test.go
             test -z "$(gofmt -l worker/testdata/restore_transport_test.go)"
             cp worker/testdata/restore_transport_test.go cmd/evals/
             cp worker/testdata/restore_transport_test.go "$RESULTS/"
+          fi
+          if [[ "$RESTORE_MATCHING_REPLACE" == true ]]; then
+            sed -i '/for _, service := range .*"matching", "history"} {/a\        if offset == 0 \&\& service == "matching" { m, err := c.launch(ctx, os.Getenv("GO_SERVER"), "matching-original", service); if err != nil { return err }; c.peers = append(c.peers, m); continue }' cmd/evals/global_restore.go
+            grep -F matching-original cmd/evals/global_restore.go
           fi
           if [[ "$RESTORE_LAG" == true ]]; then
             sed -i '/cmd.Env, cmd.Stdout, cmd.Stderr = c.env, log, log/a\    if c.name == "standby" \&\& label == "peers" { cmd.Env = append(cmd.Env, "RESTORE_HOLD_CACHE="+filepath.Join(os.Getenv("RESULTS"), "hold-cache")) }' cmd/evals/global_restore.go
@@ -246,10 +252,14 @@ jobs:
             if [[ "$RESTORE_ACK" == true ]]; then limit=10m; fi
             sides=(go rust)
             if [[ "$RESTORE_EFFECTS" == true ]]; then sides=(go-go go rust); fi
+            if [[ "$RESTORE_MATCHING_REPLACE" == true ]]; then sides=(go rust); fi
             if [[ "$RESTORE_REMOTE_STARTUP" == true ]]; then sides=(rust); fi
             if [[ "$RESTORE_CASE" == ring && "$RESTORE_MIXED" != true ]]; then sides=(rust); fi
             for side in "${sides[@]}"; do
               export RESTORE_PATH="$side" RESULTS="$root/$side"
+              if [[ "$RESTORE_MATCHING_REPLACE" == true ]]; then
+                export RESTORE_PATH=go RESTORE_MATCHING_NEXT="$side"
+              fi
               mkdir "$RESULTS"
               for cluster in active standby; do
                 scripts/setup-postgres.sh "global_$cluster" "visibility_$cluster"

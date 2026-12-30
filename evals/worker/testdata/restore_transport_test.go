@@ -1308,6 +1308,7 @@ type taskCohort struct {
 	db      *pgx.Conn
 	ids     []int64
 	present map[int64]bool
+	cut     map[int64]matchingCut
 }
 
 func captureCohort(t *testing.T, ctx context.Context, db *pgx.Conn, id string, runs map[string]string) *taskCohort {
@@ -1391,6 +1392,12 @@ func observeDrain(t *testing.T, ctx context.Context, cohorts []*taskCohort, a *r
 	t.Helper()
 	start := time.Now()
 	ack := os.Getenv("RESTORE_ACK") == "true"
+	swap := os.Getenv("RESTORE_MATCHING_NEXT")
+	if swap != "" {
+		require.True(t, ack)
+		require.Contains(t, []string{"go", "rust"}, swap)
+		probeClosedQueue(t, ctx, a)
+	}
 	samples := []int{0, 15, 30, 60, 90}
 	if ack {
 		samples = append(samples, 120)
@@ -1414,6 +1421,9 @@ func observeDrain(t *testing.T, ctx context.Context, cohorts []*taskCohort, a *r
 			cancel()
 			t.Logf("post-close poll at %ds returned no workflow task", seconds)
 		}
+	}
+	if swap != "" {
+		cohorts[0].replaceMatching(t, ctx, a, id, swap)
 	}
 	if ack {
 		cohorts[0].exerciseTraffic(t, ctx, a, dest, id)
@@ -1453,6 +1463,16 @@ WHERE a.source IN ('tasks','tasks_v2') AND a.seq=ANY($1) ORDER BY a.seq`, c.ids)
 		require.Equal(t, enums.TASK_QUEUE_TYPE_WORKFLOW, q.TaskType)
 		if len(q.Subqueues) > 0 {
 			require.Equal(t, q.Subqueues[0].AckLevel, q.AckLevel)
+		}
+		if label == "cut" && present && task <= q.AckLevel {
+			c.cut[seq] = matchingCut{generation, q.AckLevel}
+		}
+		if cut, ok := c.cut[seq]; ok {
+			require.GreaterOrEqual(t, q.AckLevel, cut.ack)
+			if label == "traffic-75" {
+				require.Greater(t, generation, cut.generation)
+				require.Positive(t, traffic)
+			}
 		}
 		total++
 		if task <= q.AckLevel {
@@ -1528,4 +1548,66 @@ AND substring((row_key->>'task_queue_id')::bytea FROM 1 FOR 16)=uuid_send($1::te
 		require.Nil(t, task.WorkflowExecution)
 	}
 	t.Log("32 distinct fresh tasks completed and no extra delivery")
+}
+
+type matchingCut struct {
+	generation int64
+	ack        int64
+}
+
+// Let ordinary polls encounter stale copies while all original runs are closed.
+func probeClosedQueue(t *testing.T, ctx context.Context, a *restoreCluster) {
+	t.Helper()
+	results := make(chan error, 12)
+	for range cap(results) {
+		go func() {
+			poll, cancel := context.WithTimeout(ctx, 12*time.Second)
+			defer cancel()
+			task, err := a.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: "evals-restore-target", TaskQueue: &tq.TaskQueue{Name: "unpolled"}, Identity: "restore-replacement"})
+			if status.Code(err) == codes.DeadlineExceeded {
+				err = nil
+			}
+			if task != nil && (len(task.TaskToken) > 0 || task.WorkflowExecution != nil) {
+				err = fmt.Errorf("stale delivery %v", task.WorkflowExecution)
+			}
+			results <- err
+		}()
+	}
+	for range cap(results) {
+		require.NoError(t, <-results)
+	}
+	t.Log("12 bounded polls yielded no stale task")
+}
+
+func (c *taskCohort) replaceMatching(t *testing.T, ctx context.Context, a *restoreCluster, id, side string) {
+	t.Helper()
+	must := func(err error) { t.Helper(); require.NoError(t, err) }
+	c.cut = make(map[int64]matchingCut)
+	c.ackSample(t, ctx, id, "cut")
+	require.NotEmpty(t, c.cut, "replacement requires acknowledged residual rows")
+	old := a.peers[0]
+	require.Equal(t, []string{"--service", "matching"}, old.Args[len(old.Args)-2:])
+	_, err := verifiedExecutable(old.Process.Pid, "go")
+	must(err)
+	must(old.Process.Kill())
+	require.Error(t, old.Wait())
+	c.ackSample(t, ctx, id, "offline")
+	// Launch with the original service environment, excluding scoped Worker options.
+	service := *a
+	service.env = old.Env
+	next, err := service.launch(ctx, os.Getenv(strings.ToUpper(side)+"_SERVER"), "matching-next", "matching")
+	must(err)
+	a.peers[0] = next
+	require.NotEqual(t, old.Process.Pid, next.Process.Pid)
+	_, err = verifiedExecutable(next.Process.Pid, side)
+	must(err)
+	t.Logf("Matching Go pid=%d replaced by %s pid=%d acknowledged residuals=%v", old.Process.Pid, side, next.Process.Pid, c.cut)
+	must(awaitRestore(ctx, "successor Matching ready", func(ctx context.Context) error {
+		_, err := a.workflow.DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{Namespace: "evals-restore-target", TaskQueue: &tq.TaskQueue{Name: "unpolled"}, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
+		return err
+	}))
+	probeClosedQueue(t, ctx, a)
+	c.ackSample(t, ctx, id, "successor")
+	_, err = verifiedExecutable(next.Process.Pid, side)
+	must(err)
 }
