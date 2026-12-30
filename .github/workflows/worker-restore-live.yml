@@ -69,12 +69,13 @@ jobs:
         run: |
           mkdir -p ../bin "$RESULTS"
           if [[ "$RESTORE_CASE" == transport || "$RESTORE_CASE" == ring ]]; then
+            gofmt -d worker/testdata/restore_transport_test.go
             test -z "$(gofmt -l worker/testdata/restore_transport_test.go)"
             cp worker/testdata/restore_transport_test.go cmd/evals/
             cp worker/testdata/restore_transport_test.go "$RESULTS/"
           fi
           if [[ "$RESTORE_MATCHING_REPLACE" == true ]]; then
-            sed -i '/for _, service := range .*"matching", "history" {/a\        if offset == 0 \&\& service == "matching" { m, err := c.launch(ctx, os.Getenv("GO_SERVER"), "matching-original", service); if err != nil { return err }; c.peers = append(c.peers, m); continue }' cmd/evals/global_restore.go
+            sed -i '/for _, service := range .*"matching", "history"} {/a\        if offset == 0 \&\& service == "matching" { m, err := c.launch(ctx, os.Getenv("GO_SERVER"), "matching-original", service); if err != nil { return err }; c.peers = append(c.peers, m); continue }' cmd/evals/global_restore.go
             grep -F matching-original cmd/evals/global_restore.go
           fi
           if [[ "$RESTORE_LAG" == true ]]; then
