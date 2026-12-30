@@ -59,7 +59,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		deferredIndex = 2
 	case "scheduler_selected_arrivals":
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer, skip, buffer}
-	case "scheduler_selected_skip":
+	case "scheduler_selected_skip", "scheduler_pending_update":
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer}
 	case "scheduler_selected_buffer":
 		policies = []enumspb.ScheduleOverlapPolicy{buffer, buffer}
@@ -125,7 +125,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	}
 	openSlot := name == "scheduler_pending_open_slot"
 	arrivals := openSlot || name == "scheduler_selected_arrivals"
-	selected := arrivals || name == "scheduler_selected_skip" || name == "scheduler_selected_buffer"
+	selected := arrivals || name == "scheduler_selected_skip" || name == "scheduler_selected_buffer" || name == "scheduler_pending_update"
 	if selected {
 		batch[0].Attempt = 1
 		if !openSlot {
@@ -162,6 +162,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		return nil
 	}
 	var first, second string
+	var replayUpdate func(schedulerpb.SchedulerServiceClient) error
 	var done *schedulerpb.InvokerState
 	env.Cluster.HoldSchedulerReply = !stable
 	defer func() { env.Cluster.HoldSchedulerReply = false }()
@@ -320,6 +321,13 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		if err := pendingSchedulerTask(ctx, ns, id, true); err != nil {
 			return err
 		}
+		if name == "scheduler_pending_update" {
+			var updateErr error
+			replayUpdate, updateErr = updatePendingNotes(ctx, c, env.Namespace, ns, id)
+			if updateErr != nil {
+				return updateErr
+			}
+		}
 		if err := replaceSchedulerOwner(ctx, env, ns, id, pending, first, owner, recovery, waiting); err != nil {
 			return err
 		}
@@ -357,6 +365,11 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	}
 	for phase, impl := range owners {
 		err = run(impl, func(c schedulerpb.SchedulerServiceClient) error {
+			if replayUpdate != nil {
+				if err := replayUpdate(c); err != nil {
+					return err
+				}
+			}
 			if live {
 				for _, req := range patches {
 					if err := send(c, req); err != nil {

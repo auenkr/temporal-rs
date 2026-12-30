@@ -81,6 +81,23 @@ pub fn update(
         .ok_or_else(|| ServiceError::internal("missing invoker"))?;
     let i = ctx.data(inv)?;
     let s = ctx.data(root)?;
+    let can_update = i.buffered_starts.is_empty();
+    #[cfg(feature = "eval-scheduler-chain")]
+    let can_update = can_update
+        || (buffer::supported(s, i)
+            && buffer::importable(i)
+            && matches!(i.buffered_starts.as_slice(), [leader, waiter]
+                if leader.attempt == 1 && waiter.attempt == -1)
+            && request.memo.is_none()
+            && request.search_attributes.is_none()
+            && s.schedule
+                .as_ref()
+                .zip(schedule.state.as_ref())
+                .is_some_and(|(current, state)| {
+                    let mut expected = current.clone();
+                    expected.state.get_or_insert_default().notes = state.notes.clone();
+                    expected == schedule
+                }));
     if schedule.spec.is_none()
         || schedule
             .action
@@ -91,7 +108,7 @@ pub fn update(
         || s.info
             .as_ref()
             .is_none_or(|info| !info.running_workflows.is_empty() || info.buffer_size != 0)
-        || !i.buffered_starts.is_empty()
+        || !can_update
         || !i.cancel_workflows.is_empty()
         || !i.terminate_workflows.is_empty()
     {

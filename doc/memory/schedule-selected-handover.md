@@ -96,3 +96,25 @@ passed on `18c0d315b` (PostgreSQL, one iteration). Both patch cases passed
 against pinned Go. Go-to-Rust, Rust-to-Go and Rust-to-Rust retained index 2
 and reported five skips: three before replacement and two new triggers
 afterward. Each completed exactly two ordered runs with matching payloads.
+
+## Update while the first start is awaiting acknowledgment
+
+At Go pin `6f1263af4`, Scheduler.Update checks the token and replaces the
+schedule without clearing the invoker. The instrumented Rust exception is
+limited to changing notes on a paused manual schedule with an attempt-1
+leader and an attempt-minus-one BUFFER_ONE waiter. It excludes changes to
+the action, policy, spec, pause flag, memo and search attributes. Production
+still rejects updates with buffered starts.
+
+The `scheduler_patch` selector includes `scheduler_pending_update`. Update
+the stored schedule while the SKIP leader's reply is held, then try a fresh
+request ID with the old token and require FailedPrecondition. Replay the
+original ID before and after replacing History. Check the same schedule run,
+one token increment, unchanged update time on replay, retained start IDs and
+ordered completion of both workflows with the original payloads.
+
+[Actions 52786975608](https://github.com/auenkr/temporal-rs/actions/runs/52786975608)
+passed on `84f9e51b5` (PostgreSQL, one iteration). All three scenarios
+passed against pinned Go. The update case reported no skips, the original
+waiter at index 1 and two ordered completions with matching payloads for
+Go-to-Rust, Rust-to-Go and Rust-to-Rust.

@@ -160,11 +160,12 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := os.Getenv("SNAPSHOT_TOKEN_CASE")
+	expiry := tail == "expire-retry" || tail == "expire-continue" || tail == "cutoff-retry" || tail == "cutoff-continue"
 	remainingOrders := tail == "timeout-orders"
 	if remainingOrders {
 		tail = "timeout-exhausted"
 	}
-	focusedTail := tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted" || tail == "timeout-root"
+	focusedTail := expiry || tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted" || tail == "timeout-root"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
 	if focusedTail {
@@ -244,7 +245,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		}
 		scenarios = orders
 	}
-	if tail == "timeout-root" {
+	if tail == "timeout-root" || (expiry && tail != "cutoff-continue") {
 		scenarios = append(scenarios, delivery{"continue", []int{0}})
 	}
 	for _, scenario := range scenarios {
@@ -254,7 +255,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				continue
 			}
 			kind = "continue-" + strings.TrimSuffix(tail, "-tail")
-			if tail == "timeout-root" {
+			if tail == "timeout-root" || expiry {
 				kind = tail
 			}
 			if tail == "timeout-exhausted" && len(scenario.order) == 2 {
@@ -339,6 +340,13 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				if !proto.Equal(item.branches, got.ExecutionInfo.VersionHistories) || got.ExecutionInfo.Attempt != item.state.ExecutionInfo.Attempt {
 					return fmt.Errorf("%s branch or attempt changed for %s", kind, item.run.RunId)
 				}
+				if expiry {
+					deadline := chain[0].state.ExecutionInfo.WorkflowExecutionExpirationTime
+					if deadline == nil || !proto.Equal(got.ExecutionInfo.WorkflowExecutionExpirationTime, deadline) ||
+						!proto.Equal(got.ExecutionInfo.CloseTime, item.state.ExecutionInfo.CloseTime) {
+						return fmt.Errorf("%s deadline or close time changed for %s", kind, item.run.RunId)
+					}
+				}
 			}
 			if relay.stateReads.Load() != before {
 				return fmt.Errorf("%s duplicate fetch", kind)
@@ -378,7 +386,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		wantReads := int32(chainReads / 2)
 		if remainingOrders {
 			wantReads = 22 * 4
-		} else if tail == "timeout-root" {
+		} else if tail == "timeout-root" || (expiry && tail != "cutoff-continue") {
 			wantReads = 1 + 2*2 + 6*3
 		} else if tail == "timeout-retry" {
 			wantReads = 6 * 3
@@ -736,7 +744,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
 	configureSuccessor(req, kind)
-	rootTimeout := kind == "timeout-root"
+	expiry := kind == "expire-retry" || kind == "expire-continue"
+	cutoff := kind == "cutoff-retry" || kind == "cutoff-continue"
+	rootTimeout := kind == "timeout-root" || kind == "expire-retry" || kind == "cutoff-retry"
 	if rootTimeout {
 		req.Input = successorInput()
 		req.WorkflowRunTimeout = durationpb.New(4 * time.Second)
@@ -747,6 +757,30 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 	}
 	if kind == "retry" {
 		req.RetryPolicy.MaximumAttempts = int32(size)
+	}
+	if expiry {
+		req.WorkflowTaskTimeout = durationpb.New(time.Second)
+		if rootTimeout {
+			// Expire during the final run with another attempt still available.
+			req.WorkflowExecutionTimeout = durationpb.New([]time.Duration{0, 2, 7, 13}[size] * time.Second)
+			req.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: int32(size + 1)}
+		} else {
+			req.WorkflowExecutionTimeout = durationpb.New(5 * time.Second)
+		}
+	}
+	var cutoffPolicy *common.RetryPolicy
+	if cutoff {
+		attempts := size
+		if !rootTimeout {
+			attempts--
+		}
+		cutoffPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(4 * time.Second), BackoffCoefficient: 2, MaximumInterval: durationpb.New(10 * time.Second), MaximumAttempts: int32(attempts + 1)}
+		req.WorkflowTaskTimeout = durationpb.New(time.Second)
+		req.WorkflowExecutionTimeout = durationpb.New([]time.Duration{0, 5, 13, 24}[attempts] * time.Second)
+		if rootTimeout {
+			req.WorkflowRunTimeout = durationpb.New(2 * time.Second)
+			req.RetryPolicy = cutoffPolicy
+		}
 	}
 	resp, err := active.workflow.StartWorkflowExecution(ctx, req)
 	if err != nil {
@@ -763,9 +797,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		reason.GetApplicationFailureInfo().NonRetryable = true
 	}
 	exhaust := kind == "continue-timeout-exhausted" || (rootTimeout && size > 1)
-	retryTimeout := kind == "continue-timeout-retry" || exhaust
+	retryTimeout := kind == "continue-timeout-retry" || exhaust || cutoff
 	for index, item := range chain {
-		if rootTimeout || (index == size-1 && kind == "continue-timeout") || (retryTimeout && index > 0 && (exhaust || index == 1)) {
+		if rootTimeout || (index == size-1 && (kind == "continue-timeout" || expiry)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
 			// Leave the scheduled task unpolled until the Go run timer fires.
 			err := awaitRestore(ctx, "source run timeout", func(call context.Context) error {
 				events, err := fullLocalHistory(call, active.workflow, name, item.run)
@@ -791,7 +825,22 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				continue
 			}
 			want := enums.RETRY_STATE_RETRY_POLICY_NOT_SET
-			if exhaust {
+			if cutoff {
+				want = enums.RETRY_STATE_TIMEOUT
+				start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
+				deadline := start.GetWorkflowExecutionExpirationTime().AsTime()
+				closed := item.events.Events[2].GetEventTime().AsTime()
+				delay := min(4*time.Second<<(start.GetAttempt()-1), 10*time.Second)
+				if !closed.Before(deadline) || !closed.Add(delay).After(deadline) || start.GetAttempt() >= start.GetRetryPolicy().GetMaximumAttempts() {
+					return nil, fmt.Errorf("expected early retry cutoff: %v", item.events)
+				}
+			} else if expiry {
+				want = enums.RETRY_STATE_TIMEOUT
+				deadline := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes().GetWorkflowExecutionExpirationTime()
+				if deadline == nil || item.events.Events[2].GetEventTime().AsTime().Before(deadline.AsTime()) {
+					return nil, fmt.Errorf("timeout before execution deadline: %v", item.events)
+				}
+			} else if exhaust {
 				want = enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED
 			}
 			if close.GetRetryState() != want || close.GetNewExecutionRunId() != "" {
@@ -826,7 +875,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				next.WorkflowRunTimeout = durationpb.New(2 * time.Second)
 				next.WorkflowTaskTimeout = durationpb.New(time.Second)
 			}
-			if retryTimeout {
+			if cutoff {
+				next := outcome.GetContinueAsNewWorkflowExecutionCommandAttributes()
+				next.WorkflowRunTimeout = durationpb.New(2 * time.Second)
+				next.RetryPolicy = cutoffPolicy
+			} else if retryTimeout {
 				next := outcome.GetContinueAsNewWorkflowExecutionCommandAttributes()
 				next.WorkflowRunTimeout = durationpb.New(4 * time.Second)
 				next.WorkflowTaskTimeout = durationpb.New(2 * time.Second)
@@ -883,10 +936,18 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			attempt, limit := index, size-1
 			if rootTimeout {
 				attempt, limit = index+1, size
+				if expiry {
+					limit++
+				}
+			}
+			backoff := time.Second << (attempt - 2)
+			if cutoff {
+				backoff *= 4
+				limit++
 			}
 			if start.Attempt != int32(attempt) || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_RETRY ||
 				start.ContinuedFailure.GetTimeoutFailureInfo().GetTimeoutType() != enums.TIMEOUT_TYPE_START_TO_CLOSE ||
-				start.GetFirstWorkflowTaskBackoff().AsDuration() != time.Second<<(attempt-2) || start.GetRetryPolicy().GetMaximumAttempts() != int32(limit) {
+				start.GetFirstWorkflowTaskBackoff().AsDuration() != backoff || start.GetRetryPolicy().GetMaximumAttempts() != int32(limit) {
 				return nil, fmt.Errorf("unexpected timeout retry metadata: %v", start)
 			}
 		} else if start.Attempt != 1 || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_WORKFLOW {
