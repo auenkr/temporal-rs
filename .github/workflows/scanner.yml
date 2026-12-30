@@ -35,7 +35,7 @@ on:
       history_transient_store:
         description: Database for history_transient_only
         type: choice
-        options: [postgres12, mysql8]
+        options: [postgres12, postgres12_pgx, mysql8]
         default: postgres12
       execution_only:
         description: Read-only execution validation and fixture cursor handoffs
@@ -110,7 +110,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        store: ${{ fromJSON(inputs.pgx_only && '["postgres12_pgx"]' || inputs.history_transient_only && (inputs.history_transient_store == 'mysql8' && '["mysql8"]' || '["postgres12"]') || '["postgres12","mysql8"]') }}
+        store: ${{ fromJSON((inputs.pgx_only || (inputs.history_transient_only && inputs.history_transient_store == 'postgres12_pgx')) && '["postgres12_pgx"]' || inputs.history_transient_only && (inputs.history_transient_store == 'mysql8' && '["mysql8"]' || '["postgres12"]') || '["postgres12","mysql8"]') }}
         scenario: ${{ fromJSON(inputs.pgx_only && '["scan","history-store","history-disabled","server","history-server","history-shutdown"]' || inputs.history_transient_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.execution_only && '["execution-read"]' || inputs.history_server_only && '["history-disabled","history-server","history-shutdown"]' || inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["execution-read","history-disabled","history-server","history-shutdown","history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
     services:
       postgres:
