@@ -189,3 +189,11 @@ the singleton SKIP start, transfer, cursor and exhausted budget together.
 The held-reply owner swap checks a single target and unchanged run through
 completion, duplicate callback and final Go read. This is not a mixed manual
 backlog, multi-tick catchup or production admission change.
+
+[Focused Actions run 52839621545](https://github.com/auenkr/temporal-rs/actions/runs/52839621545)
+passed on `20caa1c2c` (PostgreSQL, one iteration). Go→Go, Go→Rust,
+Rust→Go and Rust→Rust each logged `executions=1` with the same run ID
+before and after resuming the old owner. The pre-swap and final Go checks
+confirmed the deterministic hourly request and workflow IDs, zero remaining
+actions from a budget of one, a single token increment and no pause. Each
+target completed once and retained its original payload after callback replay.
