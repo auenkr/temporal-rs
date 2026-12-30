@@ -38,6 +38,8 @@ type mappedColdProbe struct {
 	verifyStream     atomic.Int32
 	pendingWatermark atomic.Bool
 	lastCursor       atomic.Int64
+	exhausted        atomic.Pointer[time.Time]
+	rawVerify        atomic.Pointer[pb.ReplicationTaskInfo]
 	tasks            [5]atomic.Int64
 	streams          [5]atomic.Int32
 	held             [5]atomic.Int64
@@ -63,7 +65,10 @@ func (p *mappedColdProbe) hold(ack int64) bool {
 	for step := int64(3); step >= 2; step-- {
 		if task := p.tasks[step].Load(); task > 0 && ack > task && p.released.Load() < step {
 			if (step == 2 && !p.repaired.Load()) || (step == 3 && !p.replayed.Load() && !(deliverMappedDelta() && p.deltaBytes.Load() > 0)) {
-				p.unsafe.Store(true)
+				// A NACK may advance past the task only after durable DLQ.
+				if step != 3 || p.exhausted.Load() == nil {
+					p.unsafe.Store(true)
+				}
 			}
 			p.held[step].Store(ack)
 			return true
@@ -88,6 +93,18 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 	first := p.initial.Load()
 	if first == nil || (s != nil && (s.ArchetypeId != standaloneType() || s.RunId != first.RunId || s.WorkflowId != first.WorkflowId || s.NamespaceId != first.NamespaceId)) || (v != nil && (v.ArchetypeId != standaloneType() || v.RunId != first.RunId || v.WorkflowId != first.WorkflowId || v.NamespaceId != first.NamespaceId)) {
 		return p.fail("wrong activity identity")
+	}
+	if v != nil {
+		sample, err := cleanupRead(ctx, &workerCluster{restoreCluster: p.source}, 0, task.SourceTaskId)
+		data, decodeErr := hex.DecodeString(sample.task)
+		var stored pb.ReplicationTaskInfo
+		if err != nil || decodeErr != nil || proto.Unmarshal(data, &stored) != nil || !proto.Equal(&stored, task.RawTaskInfo) {
+			return p.fail("Verify metadata differs from durable source task")
+		}
+		fmt.Printf("Verify matches persisted source task=%d transition=%d\n", task.SourceTaskId, step)
+		if step == 3 {
+			p.rawVerify.Store(task.RawTaskInfo)
+		}
 	}
 	artifact := s.GetVersionedTransitionArtifact()
 	base := artifact.GetSyncWorkflowStateMutationAttributes().GetExclusiveStartVersionedTransition()
@@ -145,6 +162,9 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 				return p.fail("expected another stream after Verify loss")
 			}
 			p.verifyStream.Store(stream)
+			if exhaustMapped() {
+				fmt.Printf("exhaust Verify stream=%d raw=%t rawID=%d\n", stream, task.RawTaskInfo != nil, task.GetRawTaskInfo().GetTaskId())
+			}
 			p.verifyAgain.Store(true)
 			return nil
 		}
@@ -219,8 +239,12 @@ func (p *mappedColdProbe) repair(ctx context.Context, down grpc.ServerStream) er
 			p.outageStart.CompareAndSwap(nil, &now)
 			elapsed := time.Since(*p.outageStart.Load())
 			outage := os.Getenv("MAPPED_OUTAGE") == "true"
-			if firstFailure || (outage && elapsed < 30*time.Second) {
-				fmt.Printf("repair injected Unavailable task=%d cursor=%d attempt=%d stream=%d elapsed=%s\n", task, s.slow, p.failures.Add(1), p.verifyStream.Load(), elapsed)
+			if firstFailure || (outage && elapsed < 30*time.Second) || (exhaustMapped() && p.failures.Load() < 80) {
+				attempt := p.failures.Add(1)
+				if exhaustMapped() && attempt == 80 {
+					p.exhausted.Store(&now)
+				}
+				fmt.Printf("repair injected Unavailable task=%d cursor=%d attempt=%d stream=%d elapsed=%s\n", task, s.slow, attempt, p.verifyStream.Load(), elapsed)
 				return status.Error(codes.Unavailable, "fixture dropped intermediate repair response")
 			}
 			if outage {
@@ -336,6 +360,12 @@ func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name
 				return err
 			}
 		}
+		if step == 3 && exhaustMapped() {
+			dead, err := p.observeExhaustion(ctx, db, run)
+			if err != nil || dead {
+				return err
+			}
+		}
 		if step == 2 || step == 3 {
 			if err := awaitRestore(ctx, "cold recovery before ACK release", func(ctx context.Context) error {
 				task := p.tasks[step].Load()
@@ -368,6 +398,11 @@ func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name
 		s, err := cleanupRead(ctx, db, p.tasks[2].Load(), p.tasks[3].Load())
 		if err != nil || s.prefix || s.task != "absent" || s.slow <= p.tasks[4].Load() || p.unsafe.Load() {
 			return fmt.Errorf("waiting for natural cleanup: %v", err)
+		}
+		if exhaustMapped() {
+			if dead, err := p.deadLetter(ctx, run); err != nil || dead {
+				return fmt.Errorf("unexpected DLQ after recovery: %v", err)
+			}
 		}
 		return checkMappedBeat(ctx, name, ns, run, 3, mappedBeat(run.RunId+"-4"), a, b, c)
 	})
