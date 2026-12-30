@@ -41,7 +41,8 @@ impl RootBatch {
         match &attrs.external_workflow_execution {
             None if attrs.external_initiated_event_id == 0 => Ok(()),
             Some(sender)
-                if attrs.external_initiated_event_id >= 5
+                if (attrs.external_initiated_event_id >= 5
+                    || (attrs.external_initiated_event_id == 0 && attrs.cause.is_empty()))
                     && attrs.identity == "history-service"
                     && !sender.workflow_id.is_empty()
                     && uuid::Uuid::parse_str(&sender.run_id).is_ok_and(|id| !id.is_nil()) =>
@@ -333,6 +334,30 @@ impl RootBatch {
             _ => Err(invalid()),
         }
     }
+}
+
+fn valid_cancel_parent(
+    info: &WorkflowExecutionInfo,
+    start: &WorkflowExecutionStartedEventAttributes,
+    request: &WorkflowExecutionCancelRequestedEventAttributes,
+) -> bool {
+    let Some(sender) = request.external_workflow_execution.as_ref() else {
+        return false;
+    };
+    request.external_initiated_event_id == 0
+        && request.identity == "history-service"
+        && request.cause.is_empty()
+        && start.parent_workflow_execution.as_ref() == Some(sender)
+        && start.root_workflow_execution.as_ref() == Some(sender)
+        && start.parent_workflow_namespace_id == info.namespace_id
+        && info.parent_namespace_id == info.namespace_id
+        && info.parent_workflow_id == sender.workflow_id
+        && info.parent_run_id == sender.run_id
+        && info.root_workflow_id == sender.workflow_id
+        && info.root_run_id == sender.run_id
+        && info.parent_initiated_id >= 5
+        && info.parent_initiated_id == start.parent_initiated_event_id
+        && info.parent_initiated_version == start.parent_initiated_event_version
 }
 
 fn timeout_retry_start(start: &WorkflowExecutionStartedEventAttributes) -> bool {
@@ -793,6 +818,10 @@ impl WorkflowApi {
                 "snapshot namespace version not yet observed",
             ));
         }
+        let parent_close = cancellation
+            && info.cancel_requested
+            && !successor
+            && !info.parent_workflow_id.is_empty();
         if !namespace.is_global()
             || namespace.active_cluster_name() != source
             || services.clusters.current_cluster_name() == source
@@ -808,7 +837,7 @@ impl WorkflowApi {
                 != source
             || branch.tree_id != execution.run_id
             || !branch.ancestors.is_empty()
-            || !info.parent_workflow_id.is_empty()
+            || (!info.parent_workflow_id.is_empty() && !parent_close)
             || info.base_execution_info.is_some()
             || info.time_skipping_info.is_some()
             || !info.sub_state_machines_by_type.is_empty()
@@ -917,6 +946,13 @@ impl WorkflowApi {
                 .find(|event| event.event_type() == EventType::WorkflowExecutionCancelRequested)
                 .ok_or_else(|| Error::unavailable("missing cancellation request"))?;
             let attrs = WorkflowExecutionCancelRequestedEventAttributes::of(request)?;
+            let external = attrs.external_workflow_execution.is_some();
+            let zero_origin = external && attrs.external_initiated_event_id == 0;
+            if (parent_close || zero_origin || start.parent_workflow_execution.is_some())
+                && (!parent_close || !valid_cancel_parent(info, start, attrs))
+            {
+                return Err(Error::invalid_argument("invalid parent cancellation"));
+            }
             if let Some(sender) = &attrs.external_workflow_execution
                 && (sender.workflow_id == info.workflow_id
                     || sender.run_id == execution.run_id
@@ -1589,10 +1625,51 @@ mod tests {
         let run = "f0000000-0000-4000-8000-000000000001";
         let service = "history-service";
         assert!(check("sender", run, 5, service).is_ok());
-        assert!(check("sender", run, 0, service).is_err());
+        assert!(check("sender", run, 1, service).is_err());
         assert!(check("sender", "invalid", 5, service).is_err());
         assert!(check("", run, 5, service).is_err());
         assert!(check("sender", run, 5, "client").is_err());
+    }
+
+    #[test]
+    fn parent_close_requires_matching_child_start_and_root() {
+        let sender = WorkflowExecution {
+            workflow_id: "parent".into(),
+            run_id: "f0000000-0000-4000-8000-000000000001".into(),
+        };
+        let mut info = WorkflowExecutionInfo {
+            namespace_id: "ns".into(),
+            parent_namespace_id: "ns".into(),
+            parent_workflow_id: sender.workflow_id.clone(),
+            parent_run_id: sender.run_id.clone(),
+            root_workflow_id: sender.workflow_id.clone(),
+            root_run_id: sender.run_id.clone(),
+            parent_initiated_id: 5,
+            parent_initiated_version: 1,
+            ..Default::default()
+        };
+        let start = WorkflowExecutionStartedEventAttributes {
+            parent_workflow_execution: Some(sender.clone()),
+            root_workflow_execution: Some(sender.clone()),
+            parent_workflow_namespace_id: "ns".into(),
+            parent_initiated_event_id: 5,
+            parent_initiated_event_version: 1,
+            ..Default::default()
+        };
+        let mut request = WorkflowExecutionCancelRequestedEventAttributes {
+            external_workflow_execution: Some(sender),
+            identity: "history-service".into(),
+            ..Default::default()
+        };
+        assert!(valid_cancel_parent(&info, &start, &request));
+        request.external_initiated_event_id = 5;
+        assert!(!valid_cancel_parent(&info, &start, &request));
+        request.external_initiated_event_id = 0;
+        info.parent_initiated_id = 6;
+        assert!(!valid_cancel_parent(&info, &start, &request));
+        info.parent_initiated_id = 5;
+        info.root_run_id.clear();
+        assert!(!valid_cancel_parent(&info, &start, &request));
     }
 
     #[test]

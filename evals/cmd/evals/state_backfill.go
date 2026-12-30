@@ -182,7 +182,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	combined := unlimited || cronTypes || tail == "cron-policy-success" || tail == "cron-policy-failure" || tail == "cron-policy-timeout"
 	cron := combined || tail == "cron" || tail == "cron-failure" || tail == "cron-mixed" || tail == "cron-timeout" || tail == "cron-result-timeout"
 	threeRuns := tail == "timeout-retry" || tail == "cron-mixed" || tail == "cron-result-timeout" || (combined && !cronListed && tail != "cron-policy-success")
-	cancellation := tail == "external-canceled-tail" || tail == "requested-canceled-tail" || tail == "canceled-tail"
+	parentClose := tail == "parent-canceled-tail"
+	cancellation := parentClose || tail == "external-canceled-tail" || tail == "requested-canceled-tail" || tail == "canceled-tail"
 	includeRoot := cancellation || tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
 	focusedTail := cron || expiry || includeRoot || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
 	var takeover []func() error
@@ -286,6 +287,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		}
 		scenarios = orders
 	}
+	if parentClose {
+		scenarios = nil
+	}
 	if includeRoot {
 		scenarios = append(scenarios, delivery{"continue", []int{0}})
 	}
@@ -309,7 +313,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			}
 		}
 		fmt.Printf("delivering %s order=%v\n", kind, scenario.order)
-		chain, err := snapshotSuccessor(local, active, name, ns, kind, len(scenario.order))
+		chain, err := snapshotSuccessor(local, active, source, name, ns, kind, len(scenario.order))
 		if err != nil {
 			return err
 		}
@@ -387,6 +391,16 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				if cancellation && got.ExecutionInfo.CancelRequested != item.state.ExecutionInfo.CancelRequested {
 					return fmt.Errorf("cancel request flag changed for %s", item.run.RunId)
 				}
+				if parentClose {
+					info := got.ExecutionInfo
+					start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
+					parent := start.GetParentWorkflowExecution()
+					if info.ParentNamespaceId != ns || info.ParentWorkflowId != parent.GetWorkflowId() || info.ParentRunId != parent.GetRunId() ||
+						info.ParentInitiatedId != 5 || info.ParentInitiatedVersion != start.GetParentInitiatedEventVersion() ||
+						info.RootWorkflowId != parent.GetWorkflowId() || info.RootRunId != parent.GetRunId() {
+						return fmt.Errorf("parent ancestry changed for %s", item.run.RunId)
+					}
+				}
 				if combined && (!got.ExecutionInfo.HasRetryPolicy || got.ExecutionInfo.RetryMaximumAttempts != item.state.ExecutionInfo.RetryMaximumAttempts ||
 					!proto.Equal(got.ExecutionInfo.RetryInitialInterval, item.state.ExecutionInfo.RetryInitialInterval)) {
 					return fmt.Errorf("cron retry policy changed for %s", item.run.RunId)
@@ -438,7 +452,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	const chainReads = 2 * (2*2 + 6*3)
 	if focusedTail {
 		wantReads := int32(chainReads / 2)
-		if cancelRetry {
+		if parentClose {
+			wantReads = 1
+		} else if cancelRetry {
 			wantReads = 2*2 + 6*3 + 4
 		} else if finite {
 			wantReads = 2*2 + 4*5 + 4*7
@@ -469,7 +485,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		var chain []*snapshotRun
 		var root, owner *snapshotRun
 		prepare := func() error {
-			runs, err := snapshotSuccessor(local, active, name, ns, "continue", 3)
+			runs, err := snapshotSuccessor(local, active, source, name, ns, "continue", 3)
 			if err != nil {
 				return err
 			}
@@ -847,7 +863,50 @@ func requestSnapshotCancellation(ctx context.Context, active *restoreCluster, na
 	return sender, err
 }
 
-func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, kind string, size int) ([]*snapshotRun, error) {
+func startSnapshotChild(ctx context.Context, active *restoreCluster, ns string, child *wf.StartWorkflowExecutionRequest) (*common.WorkflowExecution, *common.WorkflowExecution, error) {
+	req := smokeStartRequest(child.Namespace)
+	req.WorkflowId = shardOnePrefixed(ns, "snapshot-parent-")
+	started, err := active.workflow.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	parent := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+	task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: req.Namespace, TaskQueue: req.TaskQueue, Identity: req.Identity})
+	if err != nil || !proto.Equal(task.GetWorkflowExecution(), parent) || task.GetStartedEventId() != 3 {
+		return nil, nil, fmt.Errorf("parent poll %v: %v", parent, err)
+	}
+	attrs := &command.StartChildWorkflowExecutionCommandAttributes{
+		WorkflowId: child.WorkflowId, WorkflowType: child.WorkflowType, TaskQueue: child.TaskQueue,
+		ParentClosePolicy: enums.PARENT_CLOSE_POLICY_REQUEST_CANCEL, WorkflowExecutionTimeout: child.WorkflowExecutionTimeout, WorkflowTaskTimeout: child.WorkflowTaskTimeout,
+	}
+	spawn := &command.Command{CommandType: enums.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
+		Attributes: &command.Command_StartChildWorkflowExecutionCommandAttributes{StartChildWorkflowExecutionCommandAttributes: attrs}}
+	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+		Namespace: req.Namespace, Identity: req.Identity, TaskToken: task.TaskToken, Commands: []*command.Command{spawn},
+	}); err != nil {
+		return nil, nil, err
+	}
+	var run *common.WorkflowExecution
+	err = awaitRestore(ctx, "child start", func(call context.Context) error {
+		events, err := fullLocalHistory(call, active.workflow, req.Namespace, parent)
+		if err != nil {
+			return err
+		}
+		if len(events.Events) < 6 {
+			return fmt.Errorf("waiting for child start")
+		}
+		init := events.Events[4].GetStartChildWorkflowExecutionInitiatedEventAttributes()
+		started := events.Events[5].GetChildWorkflowExecutionStartedEventAttributes()
+		run = started.GetWorkflowExecution()
+		if init.GetParentClosePolicy() != enums.PARENT_CLOSE_POLICY_REQUEST_CANCEL || started.GetInitiatedEventId() != 5 || run.GetWorkflowId() != child.WorkflowId || run.GetRunId() == "" {
+			return fmt.Errorf("unexpected child start: %v", events)
+		}
+		return nil
+	})
+	return parent, run, err
+}
+
+func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns, kind string, size int) ([]*snapshotRun, error) {
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
 	configureSuccessor(req, kind)
@@ -954,11 +1013,21 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 	} else if startedTask && expiry {
 		req.WorkflowTaskTimeout = req.WorkflowExecutionTimeout
 	}
-	resp, err := active.workflow.StartWorkflowExecution(ctx, req)
-	if err != nil {
-		return nil, err
+	var parent *common.WorkflowExecution
+	var err error
+	old := &snapshotRun{}
+	if kind == "continue-parent-canceled" {
+		parent, old.run, err = startSnapshotChild(ctx, active, ns, req)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		resp, err := active.workflow.StartWorkflowExecution(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		old.run = &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: resp.RunId}
 	}
-	old := &snapshotRun{run: &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: resp.RunId}}
 	chain := []*snapshotRun{old}
 	for len(chain) < size {
 		chain = append(chain, &snapshotRun{run: &common.WorkflowExecution{WorkflowId: req.WorkflowId}})
@@ -985,7 +1054,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		delayed := kind == "continue-delayed-terminated"
 		terminate := (kind == "continue-terminated" || delayed) && index == size-1
 		external := kind == "continue-external-canceled"
-		requested := (external || kind == "continue-requested-canceled") && index == size-1
+		requested := (parent != nil || external || kind == "continue-requested-canceled") && index == size-1
 		var sender *common.WorkflowExecution
 		if requested || (terminate && !delayed && !startedTask) {
 			if err := awaitRestore(ctx, "source task scheduled", func(call context.Context) error {
@@ -1009,7 +1078,24 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 					return nil, fmt.Errorf("%s initial poll %v: %v", kind, item.run, err)
 				}
 			}
-			if external {
+			if parent != nil {
+				sender = parent
+				if _, err := active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: parent, Reason: "trigger parent close policy"}); err != nil {
+					return nil, err
+				}
+				if err := awaitRestore(ctx, "parent close cancellation", func(call context.Context) error {
+					state, err := source.DescribeMutableState(call, &hs.DescribeMutableStateRequest{NamespaceId: ns, Execution: item.run})
+					if err != nil {
+						return err
+					}
+					if !state.GetDatabaseMutableState().GetExecutionInfo().GetCancelRequested() {
+						return fmt.Errorf("waiting for parent close policy")
+					}
+					return nil
+				}); err != nil {
+					return nil, err
+				}
+			} else if external {
 				sender, err = requestSnapshotCancellation(ctx, active, name, ns, item.run)
 				if err != nil {
 					return nil, err
@@ -1217,7 +1303,15 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			if external {
 				identity, initiated = "history-service", 5
 			}
-			if cancel.GetCause() != item.run.RunId || cancel.GetIdentity() != identity || cancel.GetExternalInitiatedEventId() != initiated || !proto.Equal(cancel.GetExternalWorkflowExecution(), sender) {
+			cause := item.run.RunId
+			if parent != nil {
+				identity, cause = "history-service", ""
+				start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
+				if !proto.Equal(start.GetParentWorkflowExecution(), parent) || !proto.Equal(start.GetRootWorkflowExecution(), parent) || start.GetParentInitiatedEventId() != 5 {
+					return nil, fmt.Errorf("unexpected child ancestry: %v", start)
+				}
+			}
+			if cancel.GetCause() != cause || cancel.GetIdentity() != identity || cancel.GetExternalInitiatedEventId() != initiated || !proto.Equal(cancel.GetExternalWorkflowExecution(), sender) {
 				return nil, fmt.Errorf("unexpected cancellation request: %v", item.events)
 			}
 		}
