@@ -139,8 +139,25 @@ pause until its refresh. Go Matching did this about 87 times in 0.5 s, Rust Matc
 in 0.1 s. The worker gets nothing and the activity does not change. The probe now waits 2 s after a
 move, because Matching does not tell when it has refreshed.
 
+### Different stamp settings in the two clusters
+
+The stamp values `active` and `standby` of the workflow set the increment in only that cluster. The
+cluster that handles the failure of an attempt decides whether the stamp changes, and the other one
+copies it, whatever its own setting is. So each mismatch prevents the early start in one direction:
+
+| Increment only in | Retry failed in the first cluster, then failover | Retry failed in the second, then failback |
+|---|---|---|
+| the first cluster | stamp 1, one task, starts after its backoff | stamp 0, starts 37 to 39 s early |
+| the second cluster | stamp 0, two tasks if overdue, starts 38 to 39 s early | stamp 1, starts after its backoff |
+
+An activity that fails in both clusters keeps the stamp of the first failure and adds the second:
+`moved` has stamp 1 in attempt 3 with either mismatch. No attempt was lost, started twice or
+rejected because of the mismatch. Overdue retries were dispatched 0.44 to 1.69 s after the failover
+and 0.11 to 0.95 s after the failback. Go only and mixed Go and Rust agree. To prevent early starts
+in both directions, both clusters need the setting. That is the same in Go, and stays off by default.
+
 Limits: Frontend and Worker are Go, with one partition and unversioned workers. All services of a
-cluster use the same value of the stamp setting, and so do both clusters.
+cluster use the same value of the stamp setting, and it does not change while they run.
 
 ## Timeout loop: no change
 
@@ -192,3 +209,7 @@ the early retry on failback. It passed in 16 of 18 jobs; `both_history` with the
 had refreshed. With the wait after a move both passed, in `52646610331` on `9428f2a05` and
 `52656182543` on `8350cf312`. The other 16 were not repeated with that wait. No Rust code changed
 since `24b8a225f`, so format, Clippy and unit tests were not repeated.
+
+Different stamp settings: run `52659271215` on `62ec72a71`, with the increment in only the first or
+only the second cluster. All-Go, `both_go`, `go_both`, `matching_history` and `history_matching`
+passed with both.

@@ -36,6 +36,8 @@ type retriedActivity struct {
 	queue       *tq.TaskQueue
 	first, last *wf.PollActivityTaskQueueResponse
 	beat        *commonpb.Payloads
+	stamp       int32
+	renewed     bool // whether the latest retry incremented the stamp
 }
 
 // activityMatchingStart polls retried activities in both clusters across a failover and back.
@@ -46,16 +48,18 @@ type retriedActivity struct {
 // only rarely: it must dispatch the attempt as soon as it becomes active. The backoff of
 // "waiting" ends after the failover, and its second attempt outlasts the failback. That attempt
 // starts before its backoff ends, in Go as well: see dispatches. "returning" is the same for the
-// failback: the second owner schedules it, and its backoff ends after the failback. With ACTIVITY_RETRY_STAMP=true,
-// the servers run with system.enableActivityRetryStampIncrement, which prevents that.
+// failback: the second owner schedules it, and its backoff ends after the failback.
+//
+// system.enableActivityRetryStampIncrement prevents the early starts. ACTIVITY_RETRY_STAMP tells
+// where it is set: "increment" is both clusters, "active" or "standby" only that one. The cluster
+// that handles the failure of an attempt decides, and the other one copies the stamp.
 func activityMatchingStart(ctx context.Context, active, standby *restoreCluster, name, ns string, clients []hs.HistoryServiceClient, read func(context.Context, int, *commonpb.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
 	cells := []*restoreCluster{active, standby}
-	stamps := os.Getenv("ACTIVITY_RETRY_STAMP") == "true"
-	stamp := func(attempt int32) int32 {
-		if stamps {
-			return attempt - 1
-		}
-		return 0
+	stamps := os.Getenv("ACTIVITY_RETRY_STAMP")
+	switch stamps {
+	case "", "default", "increment", "active", "standby":
+	default:
+		return fmt.Errorf("unknown ACTIVITY_RETRY_STAMP: %q", stamps)
 	}
 	// Starts a workflow that schedules the activities.
 	start := func(cell int, activities ...*retriedActivity) error {
@@ -162,7 +166,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		err = awaitRestore(ctx, fmt.Sprintf("%s persisted %s attempt=%d started=%t version=%d", cells[cell].name, a.id, attempt, started, version), func(ctx context.Context) error {
 			s, err := read(ctx, cell, a.run)
 			info = s.GetActivityInfos()[a.event]
-			if err != nil || s.GetNextEventId() != int64(5+a.together) || len(s.GetActivityInfos()) != a.together || info.GetAttempt() != attempt || info.GetVersion() != version || info.GetStamp() != stamp(attempt) ||
+			if err != nil || s.GetNextEventId() != int64(5+a.together) || len(s.GetActivityInfos()) != a.together || info.GetAttempt() != attempt || info.GetVersion() != version || info.GetStamp() != a.stamp ||
 				(info.GetStartedEventId() != common.EmptyEventID) != started || !proto.Equal(info.GetLastHeartbeatDetails(), a.beat) {
 				return fmt.Errorf("next=%d activity=%v: %w", s.GetNextEventId(), info, err)
 			}
@@ -200,7 +204,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		late := got.GetStartedTime().AsTime().Sub(due)
 		fmt.Printf("%s took %s attempt=%d version=%d after polling %v, %v after it was due\n", cells[cell].name, a.id, attempt, version, time.Since(asked), late)
 		if late < 0 {
-			if stamps {
+			if a.renewed {
 				return fmt.Errorf("%s started %s %v too early", cells[cell].name, a.id, -late)
 			}
 			fmt.Printf("early start: %s began %s attempt=%d %v before its backoff ended\n", cells[cell].name, a.id, attempt, -late)
@@ -221,6 +225,11 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		_, err := cells[cell].workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: a.last.TaskToken, Identity: "worker-" + cells[cell].name, Failure: &failure.Failure{
 			Message: fmt.Sprintf("%s-%d", a.id, attempt), FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "temporary"}},
 		}})
+		a.renewed = stamps == "increment" || stamps == cells[cell].name
+		if a.renewed {
+			a.stamp++
+		}
+		fmt.Printf("%s failed %s attempt=%d, stamp now %d\n", cells[cell].name, a.id, attempt, a.stamp)
 		return err
 	}
 	// Moves the namespace and waits until both History services know.
@@ -298,7 +307,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	}
 	// Checks when Matching got each task of the second attempts. More than one, or one before the
 	// end of the backoff, comes from the first attempt: its transfer task waited in the inactive
-	// cluster. If retries increment the stamp, that task is obsolete and only the timer is left.
+	// cluster. If the retry incremented the stamp, that task is obsolete and only the timer is left.
 	dispatches := func(cell int, a *retriedActivity, due time.Time) error {
 		tasks, err := newer(cell, a, 0)
 		if err != nil {
@@ -310,11 +319,11 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		}
 		first := tasks[0].GetData().GetCreateTime().AsTime()
 		for _, task := range tasks {
-			if task.GetData().GetStamp() != stamp(2) {
+			if task.GetData().GetStamp() != a.stamp {
 				return fmt.Errorf("task of %s has stamp %d", a.id, task.GetData().GetStamp())
 			}
 		}
-		if stamps {
+		if a.renewed {
 			if len(tasks) != 1 || first.Before(due) {
 				return fmt.Errorf("%d tasks of %s, the first %v after it was due", len(tasks), a.id, first.Sub(due))
 			}

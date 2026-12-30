@@ -197,6 +197,13 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 		count := map[string]string{"active": "4", "standby": "8", "replica": "2"}[c.name]
 		c.env = append(c.env, "NUM_HISTORY_SHARDS="+count)
 	}
+	// DYNAMIC_CONFIG_ACTIVE and DYNAMIC_CONFIG_STANDBY replace DYNAMIC_CONFIG in one cluster.
+	if path := os.Getenv("DYNAMIC_CONFIG_" + strings.ToUpper(c.name)); path != "" {
+		if path, err = filepath.Abs(path); err != nil {
+			return err
+		}
+		c.env = append(c.env, "DYNAMIC_CONFIG_FILE_PATH="+path)
+	}
 	if gate := os.Getenv("NATIVE_CRASH"); gate != "" && offset == 0 {
 		c.env = append(c.env, "SOURCE_CRASH_GATE="+gate)
 	}
