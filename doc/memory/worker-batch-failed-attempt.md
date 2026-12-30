@@ -247,3 +247,32 @@ alone does not identify the RPC. The 60 s heartbeat, expected retryable
 DeadlineExceeded report, 9–11 s count window, empty checkpoint, attempt 2,
 replays and 11 unique cancellations remain required. No runtime change or new
 Actions run accompanied this diagnostic change. Artifact capture is unverified.
+
+### Focused verification on 4877b9cb0
+
+[Run 52670145148](https://github.com/auenkr/temporal-rs/actions/runs/52670145148)
+passed [Go](https://github.com/auenkr/temporal-rs/actions/runs/52670145148/job/163002968285)
+and [Rust](https://github.com/auenkr/temporal-rs/actions/runs/52670145148/job/163002968304).
+Downloaded `countloss-go` (18208900047) and `countloss-rust` (18208171000).
+Each contained `flush.log` plus both Worker and both Frontend logs per case.
+
+| First → second | Count failure observed | Frontend away |
+|---|---:|---:|
+| Go → Go | 9.947 s | 10.206 s |
+| Go → Rust | 9.945 s | 10.202 s |
+| Rust → Go | 9.940 s | 10.199 s |
+| Rust → Rust | 10.039 s | 10.298 s |
+
+Each first attempt recorded retryable `DeadlineExceeded` with `context deadline
+exceeded` and no checkpoint. Attempt 2 counted once, repeated no cancellations
+and finished 11/11 with zero errors. Both replayers accepted all 12 events in
+each case. Both initial Rust Workers logged connection refusal at the count
+deadline and the batch failure in the same millisecond. Neither logged `Failed
+to report an activity`. The restarted Frontend listeners logged startup 111 ms
+and 185 ms after those markers respectively. These logs do not count report
+RPC attempts.
+
+**Original failure still open.** Rust → Rust passed within 1 ms of the old
+count timing and 4 ms of the old outage duration. This verifies capture on
+success and one successful recovery per combination. It does not demonstrate
+a runtime fix, establish a cause or verify capture during another failure.
