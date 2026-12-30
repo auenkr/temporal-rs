@@ -1,8 +1,6 @@
 name: Worker cancellation evidence
 on:
   workflow_dispatch:
-  push:
-    branches: [wip/dec30-cancel-evidence-6f24981fa]
 permissions:
   contents: read
 jobs:
