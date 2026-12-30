@@ -23,6 +23,9 @@ func SchedulerPatch(original string) []Scenario {
 		schedulerScenario(original, "scheduler_pending_resume"),
 	}
 }
+func SchedulerPendingPatch(original string) Scenario {
+	return schedulerScenario(original, "scheduler_pending_patch")
+}
 func SchedulerPendingBudget(original string) Scenario {
 	return schedulerScenario(original, "scheduler_pending_budget")
 }
