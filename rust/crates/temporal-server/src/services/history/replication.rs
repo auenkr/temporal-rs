@@ -273,7 +273,10 @@ impl Receiver {
                         is_close_transfer_task_acked: snapshot.is_close_transfer_task_acked,
                     }))
                     .await?;
-                    tracing::info!(task_id = task.source_task_id, "applied LOW workflow snapshot");
+                    tracing::info!(
+                        task_id = task.source_task_id,
+                        "applied LOW workflow snapshot"
+                    );
                     continue;
                 }
                 if let Some(VerifyVersionedTransitionTaskAttributes(verify)) = task.attributes {
@@ -436,7 +439,8 @@ fn validate_snapshot_source(
         || raw.workflow_id != info.workflow_id
         || raw.run_id != run.run_id
         || run.state() != WorkflowExecutionState::Completed
-        || (!raw.target_clusters.is_empty() && !raw.target_clusters.iter().any(|name| name == local))
+        || (!raw.target_clusters.is_empty()
+            && !raw.target_clusters.iter().any(|name| name == local))
     {
         return Err(Error::invalid_argument("invalid workflow snapshot source"));
     }
@@ -560,6 +564,52 @@ impl Progress {
 mod tests {
     use super::*;
     use temporal_proto::temporal::server::api::replication::v1::ReplicationTask;
+
+    #[test]
+    fn snapshot_source_must_match_closed_run_and_tip() {
+        use temporal_persistence::version_history::{item, new_histories, new_history};
+        use temporal_proto::temporal::server::api::persistence::v1 as pb;
+
+        let mut raw = ReplicationTaskInfo {
+            task_id: 12,
+            task_type: TaskType::ReplicationSyncWorkflowState as i32,
+            namespace_id: "ns".into(),
+            workflow_id: "workflow".into(),
+            run_id: "run".into(),
+            version: 1,
+            priority: TaskPriority::Low as i32,
+            is_force_replication: true,
+            target_clusters: vec!["standby".into()],
+            ..Default::default()
+        };
+        let history = new_history(Vec::new(), vec![item(3, 1)]);
+        let mut state = pb::WorkflowMutableState {
+            execution_info: Some(pb::WorkflowExecutionInfo {
+                namespace_id: raw.namespace_id.clone(),
+                workflow_id: raw.workflow_id.clone(),
+                version_histories: Some(new_histories(history)),
+                ..Default::default()
+            }),
+            execution_state: Some(pb::WorkflowExecutionState {
+                run_id: raw.run_id.clone(),
+                state: WorkflowExecutionState::Completed as i32,
+                ..Default::default()
+            }),
+            next_event_id: 4,
+            ..Default::default()
+        };
+        validate_snapshot_source(&raw, &state, 12, "standby").unwrap();
+        assert!(validate_snapshot_source(&raw, &state, 11, "standby").is_err());
+        assert!(validate_snapshot_source(&raw, &state, 12, "other").is_err());
+        state.next_event_id = 5;
+        assert!(validate_snapshot_source(&raw, &state, 12, "standby").is_err());
+        state.next_event_id = 4;
+        raw.version = 2;
+        assert!(validate_snapshot_source(&raw, &state, 12, "standby").is_err());
+        raw.version = 1;
+        raw.run_id = "other".into();
+        assert!(validate_snapshot_source(&raw, &state, 12, "standby").is_err());
+    }
 
     #[test]
     fn mapped_verify_retry_defaults_and_source_identity() {
