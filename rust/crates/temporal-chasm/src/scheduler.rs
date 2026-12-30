@@ -6,7 +6,7 @@ use crate::task::{PureTaskHandler, TaskAttributes, TaskHandler, TaskInvocation};
 use crate::type_id::generate_type_id;
 use temporal_common::{
     clock::add,
-    error::ServiceError,
+    error::{ErrorKind, ServiceError},
     go::Duration,
     timestamp::{from_proto_duration, from_proto_timestamp, to_proto_duration, to_proto_timestamp},
 };
@@ -35,6 +35,7 @@ pub use listing::list_info;
 pub use listing::{describe_hourly, isolated_hourly};
 pub use migration::{can_migrate, initialize_migration};
 pub mod invoker;
+pub mod retry;
 
 /// The part of Go's `Tweakables` that is ported.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,13 +57,8 @@ pub fn archetype() -> u32 {
     generate_type_id("scheduler.scheduler")
 }
 pub fn library() -> Library {
-    let library = Library::new("scheduler");
-    #[cfg(feature = "eval-scheduler-chain")]
-    let library = library.task(crate::task::TaskType::pure(
-        "processBuffer",
-        buffer::Process,
-    ));
-    library
+    Library::new("scheduler")
+        .task(crate::task::TaskType::pure("processBuffer", retry::Process))
         .task(crate::task::TaskType::side_effect(
             "migrateToWorkflow",
             reverse::Export,

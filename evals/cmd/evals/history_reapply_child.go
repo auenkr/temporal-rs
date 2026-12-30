@@ -5,6 +5,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,6 +15,7 @@ import (
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	server "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc"
@@ -22,11 +26,10 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func resetChildRedirect(ctx context.Context, active *restoreCluster, db *workerCluster, name, ns string) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+func resetChildRedirect(suite context.Context, active *restoreCluster, db *workerCluster, name, ns, target string, deleted bool) error {
+	ctx, cancel := context.WithTimeout(suite, 3*time.Minute)
 	defer cancel()
 	parent, child := smokeStartRequest(name), smokeStartRequest(name)
-	deleted := os.Getenv("REAPPLY_CHILD_RETENTION") == "true"
 	if deleted {
 		parent.WorkflowExecutionTimeout = durationpb.New(5 * time.Minute)
 		child.WorkflowExecutionTimeout = durationpb.New(5 * time.Minute)
@@ -111,6 +114,21 @@ func resetChildRedirect(ctx context.Context, active *restoreCluster, db *workerC
 		want = fmt.Sprintf("workflow execution not found for workflow ID %q and run ID %q", base.WorkflowId, base.RunId)
 		fmt.Printf("removed recorded parent=%s current=%s\n", base.RunId, current.RunId)
 	}
+	hold := ""
+	if target != "" && os.Getenv("REAPPLY_CHILD_CRASH") == "true" {
+		if _, err := uuid.Parse(execution.RunId); err != nil {
+			return err
+		}
+		hold = filepath.Join(os.Getenv("RESULTS"), "child-gate", execution.RunId)
+		if err := os.WriteFile(hold, nil, 0600); err != nil {
+			return err
+		}
+		defer os.Remove(hold)
+	} else if target != "" {
+		if err := swapPendingChild(suite, ctx, active, db, parent, base, current, execution, target, deleted, ""); err != nil {
+			return err
+		}
+	}
 	conn, err := grpc.NewClient("passthrough:///127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
 	if err != nil {
 		return err
@@ -118,7 +136,7 @@ func resetChildRedirect(ctx context.Context, active *restoreCluster, db *workerC
 	defer conn.Close()
 	notify := &historyservice.RecordChildExecutionCompletedRequest{NamespaceId: ns, ParentExecution: base, ParentInitiatedId: 5, ParentInitiatedVersion: h.Events[4].Version, ChildExecution: execution, ChildFirstExecutionRunId: uuid.NewString()}
 	reject := func() error {
-		_, err := historyservice.NewHistoryServiceClient(conn).RecordChildExecutionCompleted(ctx, notify)
+		_, err := historyservice.NewHistoryServiceClient(conn).RecordChildExecutionCompleted(ctx, notify, grpc.WaitForReady(hold != ""))
 		if status.Code(err) != codes.NotFound || status.Convert(err).Message() != want {
 			return fmt.Errorf("redirect rejection: %v", err)
 		}
@@ -147,6 +165,20 @@ func resetChildRedirect(ctx context.Context, active *restoreCluster, db *workerC
 	closed, err := fullLocalHistory(ctx, c, name, execution)
 	if err != nil || len(closed.GetEvents()) != 5 || !proto.Equal(closed.Events[0].GetWorkflowExecutionStartedEventAttributes().GetParentWorkflowExecution(), base) {
 		return fmt.Errorf("child history %v: %v", closed, err)
+	}
+	if hold != "" {
+		if !proto.Equal(closed.Events[4].GetWorkflowExecutionCompletedEventAttributes().GetResult(), result) {
+			return fmt.Errorf("wrong committed child result")
+		}
+		if err := swapPendingChild(suite, ctx, active, db, parent, base, current, execution, target, deleted, hold); err != nil {
+			return err
+		}
+		if recovered, err := fullLocalHistory(ctx, c, name, execution); err != nil || !proto.Equal(closed, recovered) {
+			return fmt.Errorf("committed child history changed: %v", err)
+		}
+		if err := os.Remove(hold); err != nil {
+			return err
+		}
 	}
 	if err := awaitRestoreFor(ctx, 25*time.Second, "real child delivery", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, c, name, current)
@@ -225,6 +257,138 @@ WHERE e.run_id=decode('%x','hex') AND e.next_event_id=10 AND c.status=1 AND p.in
 		}
 		fmt.Printf("unrelated current protected parent=%s child=%s stale=%s\n", reused.RunId, next.RunId, execution.RunId)
 	}
-	fmt.Printf("child redirect verified original=%s current=%s child=%s\n", base.RunId, current.RunId, execution.RunId)
+	fmt.Printf("child redirect verified original=%s current=%s child=%s target=%s deleted=%t\n", base.RunId, current.RunId, execution.RunId, target, deleted)
 	return nil
+}
+
+// The graceful case holds polling. The crash case holds only the outbound RPC.
+func swapPendingChild(suite, ctx context.Context, active *restoreCluster, db *workerCluster, parent *wf.StartWorkflowExecutionRequest, base, current, child *common.WorkflowExecution, target string, deleted bool, hold string) error {
+	b, p, c := uuid.MustParse(base.RunId), uuid.MustParse(current.RunId), uuid.MustParse(child.RunId)
+	childStatus, childNext := 1, 3
+	if hold != "" {
+		childStatus, childNext = 2, 6
+	}
+	snapshot := func() (string, int64, error) {
+		row, err := db.sql(ctx, fmt.Sprintf(`SELECT e.db_record_version,encode(m.data,'hex'),encode(k.data,'hex'),
+(SELECT count(*) FROM executions WHERE run_id=decode('%x','hex'))
+FROM executions e JOIN current_executions pc USING (shard_id,namespace_id,workflow_id,run_id)
+JOIN child_execution_info_maps m USING (shard_id,namespace_id,workflow_id,run_id)
+JOIN executions k ON k.namespace_id=e.namespace_id AND k.run_id=decode('%x','hex')
+JOIN current_executions kc ON kc.shard_id=k.shard_id AND kc.namespace_id=k.namespace_id AND kc.workflow_id=k.workflow_id AND kc.run_id=k.run_id
+WHERE e.run_id=decode('%x','hex') AND pc.status=1 AND kc.status=%d AND e.next_event_id=11 AND k.next_event_id=%d AND m.initiated_id=5`, b[:], c[:], p[:], childStatus, childNext))
+		if err != nil {
+			return "", 0, err
+		}
+		var version int64
+		var pendingHex, childHex string
+		var remaining int
+		if _, err := fmt.Sscan(strings.ReplaceAll(row, "|", " "), &version, &pendingHex, &childHex, &remaining); err != nil {
+			return "", 0, fmt.Errorf("read pending linkage: %w", err)
+		}
+		var pending persistence.ChildExecutionInfo
+		var info persistence.WorkflowExecutionInfo
+		data, err := hex.DecodeString(pendingHex)
+		if err != nil || proto.Unmarshal(data, &pending) != nil || pending.StartedWorkflowId != child.WorkflowId || pending.StartedRunId != child.RunId || pending.InitiatedEventId != 5 || pending.StartedEventId != 6 {
+			return "", 0, fmt.Errorf("pending link %v", &pending)
+		}
+		data, err = hex.DecodeString(childHex)
+		if err != nil || proto.Unmarshal(data, &info) != nil || info.ParentWorkflowId != base.WorkflowId || info.ParentRunId != base.RunId || info.ParentInitiatedId != 5 || info.ParentInitiatedVersion != pending.Version || (remaining == 0) != deleted {
+			return "", 0, fmt.Errorf("child link parent=%s initiated=%d version=%d pending=%d remaining=%d", info.ParentRunId, info.ParentInitiatedId, info.ParentInitiatedVersion, pending.Version, remaining)
+		}
+		return row, version, nil
+	}
+	var taskID int64
+	if hold != "" {
+		id, err := heldNotification(ctx, active, db, child, hold, taskID)
+		if err != nil {
+			return err
+		}
+		taskID = id
+	}
+	before, version, err := snapshot()
+	if err != nil {
+		return err
+	}
+	swap := resetSwap{target: target, nextID: 11, crash: hold != ""}
+	// launch uses exec.CommandContext. The next case needs this same owner.
+	if err := swap.replace(suite, active, db, parent, current.RunId, version); err != nil {
+		return err
+	}
+	if hold != "" {
+		if id, err := heldNotification(ctx, active, db, child, hold, taskID); err != nil || id != taskID {
+			return fmt.Errorf("recovered task=%d expected=%d: %v", id, taskID, err)
+		}
+	}
+	after, _, err := snapshot()
+	if err != nil {
+		return err
+	}
+	if before != after {
+		// Go can redrive the parent's StartChild task and refresh the closed
+		// child's task generation. Require evidence of that specific refresh.
+		if hold == "" || target != "GO_SERVER" {
+			return fmt.Errorf("pending child linkage changed during replacement")
+		}
+		old, fresh := strings.Split(before, "|"), strings.Split(after, "|")
+		if len(old) != 4 || len(fresh) != 4 || old[0] != fresh[0] || old[1] != fresh[1] || old[3] != fresh[3] {
+			return fmt.Errorf("parent or pending entry changed during refresh")
+		}
+		var a, b persistence.WorkflowExecutionInfo
+		prev, _ := hex.DecodeString(old[2])
+		next, _ := hex.DecodeString(fresh[2])
+		if proto.Unmarshal(prev, &a) != nil || proto.Unmarshal(next, &b) != nil || !proto.Equal(a.ParentClock, b.ParentClock) || a.ParentNamespaceId != b.ParentNamespaceId || b.TaskGenerationShardClockTimestamp <= a.TaskGenerationShardClockTimestamp {
+			return fmt.Errorf("unexpected child change generation=%d -> %d", a.TaskGenerationShardClockTimestamp, b.TaskGenerationShardClockTimestamp)
+		}
+		log, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", "active-reset-sdk-GO_SERVER.log"))
+		found := false
+		for _, line := range strings.Split(string(log), "\n") {
+			if strings.Contains(line, "Refreshing terminal child workflow to recover completion notification") && strings.Contains(line, child.RunId) && strings.Contains(line, current.RunId) {
+				found = true
+				if err := os.WriteFile(hold+".refresh", []byte(line), 0600); err != nil {
+					return err
+				}
+			}
+		}
+		if err != nil || !found {
+			return fmt.Errorf("no matching Go refresh log: %v", err)
+		}
+		fmt.Printf("verified terminal refresh child=%s generation=%d->%d\n", child.RunId, a.TaskGenerationShardClockTimestamp, b.TaskGenerationShardClockTimestamp)
+	}
+	fmt.Printf("child linkage preserved target=%s deleted=%t original=%s current=%s child=%s version=%d\n", target, deleted, base.RunId, current.RunId, child.RunId, version)
+	return nil
+}
+
+func heldNotification(ctx context.Context, active *restoreCluster, db *workerCluster, child *common.WorkflowExecution, hold string, expected int64) (int64, error) {
+	pid := active.peers[0].Process.Pid
+	var id int64
+	err := awaitRestoreFor(ctx, 45*time.Second, "child transfer held before RPC", func(ctx context.Context) error {
+		markers, err := filepath.Glob(fmt.Sprintf("%s.%d.*", hold, pid))
+		if err != nil || len(markers) == 0 {
+			return fmt.Errorf("waiting for pid=%d task=%d markers=%v: %v", pid, expected, markers, err)
+		}
+		path := markers[0]
+		if expected != 0 {
+			path = fmt.Sprintf("%s.%d.%d", hold, pid, expected)
+		}
+		fmt.Printf("child notification markers=%v\n", markers)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		id, err = strconv.ParseInt(string(raw), 10, 64)
+		return err
+	})
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("missing transfer marker pid=%d task=%d: %v", pid, id, err)
+	}
+	key := uuid.MustParse(child.RunId)
+	row, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(t.data,'hex') FROM transfer_tasks t JOIN executions e USING (shard_id)
+WHERE e.run_id=decode('%x','hex') AND t.task_id=%d`, key[:], id))
+	var task persistence.TransferTaskInfo
+	data, decode := hex.DecodeString(row)
+	if err != nil || decode != nil || proto.Unmarshal(data, &task) != nil || task.TaskId != id || task.TaskType != server.TASK_TYPE_TRANSFER_CLOSE_EXECUTION || task.RunId != child.RunId || task.WorkflowId != child.WorkflowId {
+		return 0, fmt.Errorf("invalid pending close task=%d got %v: %v", id, &task, err)
+	}
+	fmt.Printf("held child close pid=%d task=%d child=%s\n", pid, id, child.RunId)
+	return id, nil
 }

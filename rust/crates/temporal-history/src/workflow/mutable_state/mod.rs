@@ -173,6 +173,8 @@ pub struct Settings {
     /// For CHASM schedules without a positive catch-up window. It can be below the minimum.
     pub schedule_default_catchup_window: Duration,
     pub schedule_min_catchup_window: Duration,
+    pub schedule_retry_initial_interval: Duration,
+    pub schedule_retry_maximum_interval: Duration,
 }
 
 impl Default for Settings {
@@ -221,6 +223,8 @@ impl Default for Settings {
             workflow_id_reuse_minimal_interval: Duration::from_secs(1),
             schedule_default_catchup_window: Duration::from_hours(8760),
             schedule_min_catchup_window: Duration::from_secs(10),
+            schedule_retry_initial_interval: Duration::from_secs(1),
+            schedule_retry_maximum_interval: Duration::from_mins(1),
         }
     }
 }

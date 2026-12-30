@@ -104,7 +104,10 @@ async fn main() -> anyhow::Result<()> {
         anyhow::ensure!(env::var("PROVISION_SCALING")? == "1");
         let register = if env::var("CONTROLLER_TIMERS").as_deref() == Ok("1") {
             anyhow::ensure!(switching && env::var("CONTROLLER_INTERRUPT").as_deref() != Ok("1"));
-            if env::var("CONTROLLER_ACTIONS").as_deref() == Ok("1") {
+            if env::var("CONTROLLER_RESIZE").as_deref() == Ok("1") {
+                anyhow::ensure!(env::var("CONTROLLER_ACTIONS").as_deref() != Ok("1"));
+                temporal_worker::deployment::workflow::register_test_controller_resize
+            } else if env::var("CONTROLLER_ACTIONS").as_deref() == Ok("1") {
                 temporal_worker::deployment::workflow::register_test_controller_actions
             } else {
                 temporal_worker::deployment::workflow::register_test_controller_timers
@@ -136,6 +139,47 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         anyhow::ensure!(identity.starts_with("rust-switch-"));
+        if env::var("CONTROLLER_RESIZE").as_deref() == Ok("1") {
+            let scope = namespace.clone();
+            registry.activity("UpdateWorkerSetSize", move |ctx, input| {
+                let allowed = ctx.info.namespace == scope
+                    && ctx.info.task_queue == "eval-controller-switch"
+                    && ctx.info.workflow_type == "temporal-sys-worker-controller-instance-workflow"
+                    && ctx.info.workflow_execution.workflow_id
+                        == "temporal-sys-worker-controller-instance:eval-rust-created:created"
+                    && ctx.info.attempt == 1;
+                async move {
+                    use std::io::Write;
+                    use temporal_workflow::{Error, value};
+                    let invalid =
+                        || Error::application("invalid simulated resize", "ProviderFixture", true);
+                    let req: serde_json::Value =
+                        value::from_json(value::first(input.as_ref())).map_err(|_| invalid())?;
+                    let size = req["updated_size"]
+                        .as_u64()
+                        .filter(|v| (1..=4).contains(v))
+                        .ok_or_else(invalid)?;
+                    if !allowed
+                        || req["compute_config"]
+                            != serde_json::json!({"provider_type":"test-worker-set"})
+                    {
+                        return Err(invalid());
+                    }
+                    let root =
+                        std::path::PathBuf::from(env::var_os("RESULTS").ok_or_else(invalid)?);
+                    let run = uuid::Uuid::parse_str(&ctx.info.workflow_execution.run_id)
+                        .map_err(|_| invalid())?;
+                    let observed =
+                        std::fs::read_to_string(root.join("capacity")).map_err(|_| invalid())?;
+                    let mut effect = std::fs::File::create_new(root.join(format!("{run}.resize")))
+                        .map_err(|_| invalid())?;
+                    write!(effect, "{observed}->{size}").map_err(|_| invalid())?;
+                    std::fs::write(root.join("capacity"), size.to_string())
+                        .map_err(|_| invalid())?;
+                    Ok(None)
+                }
+            });
+        }
         if env::var("CONTROLLER_ACTIONS").as_deref() == Ok("1") {
             anyhow::ensure!(env::var("CONTROLLER_TIMERS")? == "1");
             let scope = namespace.clone();

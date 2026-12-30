@@ -8,7 +8,7 @@ mod rpc;
 
 pub use cache::WorkflowCache;
 pub use heartbeat::HeartbeatGroup;
-pub use rpc::Frontend;
+pub use rpc::{CALL_TIMEOUT, Frontend, repeat_within};
 
 use std::sync::{Arc, Mutex};
 

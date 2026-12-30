@@ -3,6 +3,7 @@ use super::chasm_backend::Backend;
 use super::*;
 use temporal_chasm::{
     component_ref::ComponentRef, context::Intent, live::Tree, registry::Registry, scheduler,
+    scheduler::retry::Attempt,
 };
 use temporal_common::metrics::Handler;
 use temporal_proto::temporal::server::api::persistence::v1::chasm_node_metadata::Attributes;
@@ -165,10 +166,14 @@ impl MutableState {
             return Ok(false);
         }
         let sentinel = self.scheduler_sentinel()?;
-        let (path, kind) = if sentinel {
-            ("", "scheduler.idle")
+        let id = temporal_chasm::type_id::generate_type_id;
+        let expected: &[_] = if sentinel {
+            &[("", id("scheduler.idle"))]
         } else {
-            ("Generator", "scheduler.generate")
+            &[
+                ("Generator", id("scheduler.generate")),
+                ("Invoker", id("scheduler.processBuffer")),
+            ]
         };
         let mut due = None;
         for (name, node) in &self.chasm_nodes {
@@ -179,10 +184,14 @@ impl MutableState {
                 continue;
             };
             for task in &component.pure_tasks {
-                if name != path || task.type_id != temporal_chasm::type_id::generate_type_id(kind) {
+                let at = time_value(task.scheduled_time.as_ref());
+                if !expected.contains(&(name.as_str(), task.type_id)) {
+                    // Go adds this one with the last action, before its start succeeds.
+                    if name.is_empty() && task.type_id == id("scheduler.idle") && at > self.now() {
+                        continue;
+                    }
                     return Err(Error::NotPorted("scheduler timer"));
                 }
-                let at = time_value(task.scheduled_time.as_ref());
                 due = Some(due.map_or(at, |existing: Time| existing.min(at)));
             }
         }
@@ -437,6 +446,41 @@ impl MutableState {
                 scheduler::active::request(ctx, root)
             },
         )?))
+    }
+
+    /// The attempt that `scheduler_request` is for.
+    pub(crate) fn scheduler_attempt(&self) -> Result<Attempt> {
+        let invoker = self.scheduler_invoker_state()?;
+        let start = invoker.buffered_starts.first();
+        Ok(Attempt {
+            number: start.map_or(0, |start| start.attempt),
+            time: self.now(),
+            initial_interval: self.settings.schedule_retry_initial_interval,
+            maximum_interval: self.settings.schedule_retry_maximum_interval,
+        })
+    }
+
+    pub(crate) fn fail_scheduler_start(
+        &mut self,
+        request_id: &str,
+        attempt: i64,
+        retry_at: Option<prost_types::Timestamp>,
+        metrics: &Handler,
+    ) -> Result<()> {
+        let nodes = self.chasm_nodes.clone();
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let mut tree = Tree::load(registry()?, &backend, nodes)?;
+        tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            |ctx, root| scheduler::retry::record_failure(ctx, root, request_id, attempt, retry_at),
+        )?;
+        Self::commit_tree(tree, &mut backend)
     }
 
     pub(crate) fn acknowledge_scheduler_start(

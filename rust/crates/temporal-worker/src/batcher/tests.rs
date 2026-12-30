@@ -36,6 +36,7 @@ use temporal_proto::temporal::{
     },
 };
 use temporal_workflow::{ActivityContext, ActivityInfo};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
@@ -98,6 +99,15 @@ impl Cluster {
         }
     }
 
+    /// The next error for a kind of call.
+    fn outage(&self, call: &str) -> Result<(), Status> {
+        let mut errors = self.errors.lock().unwrap();
+        match errors.get_mut(call).and_then(Vec::pop) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     /// The numbers of the workflows on a page. A token is the number of the first one.
     fn page(&self, token: &Bytes, size: i32) -> (std::ops::Range<usize>, Bytes) {
         let token = std::str::from_utf8(token).unwrap();
@@ -122,6 +132,7 @@ impl WorkflowService for Cluster {
         let request = request.into_inner();
         assert_eq!(request.namespace, "test");
         self.calls().counts.push(request.query);
+        self.outage("count")?;
         Ok(Response::new(CountWorkflowExecutionsResponse {
             count: self.workflows as i64,
             ..Default::default()
@@ -133,6 +144,7 @@ impl WorkflowService for Cluster {
         request: Request<ListWorkflowExecutionsRequest>,
     ) -> Result<Response<ListWorkflowExecutionsResponse>, Status> {
         let request = request.into_inner();
+        self.outage("list")?;
         if request.query.starts_with("(invalid") {
             return Err(Status::invalid_argument("no such query"));
         }
@@ -586,6 +598,39 @@ async fn batches_that_cannot_run_fail() {
                     false): no such query";
     assert_eq!(error.failure().message, expected);
     assert!(cluster.calls().signals.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_is_fetched_again_for_ten_seconds() {
+    let refused = || Status::unavailable("connection refused");
+    let cluster = Cluster::new(3);
+    cluster.fail("count", vec![refused()]);
+    cluster.fail("list", vec![refused(); 3]);
+    let run = || {
+        run_batch(
+            batcher(&cluster, "test", "id"),
+            context(None),
+            signal(QUERY),
+        )
+    };
+    let progress = run().await.unwrap();
+    assert_eq!((progress.success_count, progress.error_count), (3, 0));
+    assert_eq!(cluster.calls().counts.len(), 2);
+    assert_eq!(cluster.calls().lists, ["", "2"]);
+
+    cluster.fail("list", vec![refused(); 50]);
+    let start = Instant::now();
+    let error = run().await.unwrap_err();
+    assert_eq!(start.elapsed().as_secs(), 10);
+    let expected = "failed to fetch next page: context deadline exceeded";
+    assert_eq!(error.failure().message, expected);
+    assert_eq!(kind_of(&error), ("wrapError", true));
+
+    // Nothing is gained from asking again.
+    cluster.fail("list", vec![Status::permission_denied("no")]);
+    let start = Instant::now();
+    assert!(run().await.is_err());
+    assert_eq!(start.elapsed().as_secs(), 0);
 }
 
 #[tokio::test]

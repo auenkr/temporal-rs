@@ -3,7 +3,8 @@
 // batch waiting for the page until its Worker stops (stop), or until the server gives up on the
 // attempt because the next heartbeat gets no answer (timeout, alive). With a stop timeout the Worker
 // stops (grace) or crashes (gracekill) during that fetch, or gets the page once the checkpoint
-// arrived (drain). Or only the second heartbeat reaches History too late (late).
+// arrived (drain). Or only the second heartbeat reaches History too late (late). Or holds a page
+// fetch once until the Frontend crashes (refetch, loss, losscrash).
 package frontend
 
 import (
@@ -24,6 +25,7 @@ import (
 type flushGate struct {
 	sync.Mutex
 	firstBeat time.Time
+	pages     int
 	fetching  bool
 	arrived   chan struct{}
 	failed    chan struct{}
@@ -58,6 +60,13 @@ func batchFlushList(ctx context.Context, request *workflowservice.ListWorkflowEx
 	if mode == "late" || mode == "outage" {
 		return nil
 	}
+	crash := mode == "refetch" || mode == "loss" || mode == "losscrash"
+	if crash {
+		// The Frontend that comes after the crash holds nothing.
+		if _, err := os.Stat(filepath.Join(dir, "list-held")); err == nil {
+			return nil
+		}
+	}
 	// By then at least one tick is buffered behind the first heartbeat.
 	buffered := 3 * time.Second
 	if timeout := batchHeartbeatTimeout(); timeout != nil {
@@ -65,7 +74,11 @@ func batchFlushList(ctx context.Context, request *workflowservice.ListWorkflowEx
 	}
 	g := &batchFlush
 	g.Lock()
+	g.pages++
 	ready := !g.fetching && !g.firstBeat.IsZero() && time.Since(g.firstBeat) > buffered
+	if mode == "refetch" {
+		ready = !g.fetching && g.pages == 2
+	}
 	g.fetching = g.fetching || ready
 	g.Unlock()
 	if !ready {
@@ -116,6 +129,10 @@ func batchFlushBeat(ctx context.Context, request *workflowservice.RecordActivity
 	g := &batchFlush
 	g.Lock()
 	hold := g.fetching || mode == "late" && !g.firstBeat.IsZero()
+	if mode == "loss" {
+		_, err := os.Stat(filepath.Join(dir, "list-held"))
+		hold = err == nil
+	}
 	if g.firstBeat.IsZero() {
 		g.firstBeat = time.Now()
 		if err := os.WriteFile(filepath.Join(dir, "first"), data, 0600); err != nil {

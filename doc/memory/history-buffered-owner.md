@@ -739,3 +739,72 @@ Rust opened more streams in this bounded comparison. Neither arm
 lost state or acknowledged the pending task early. No runtime or
 generic CHASM guard changes. Both format patches were empty. The
 manual-only two-direction selector and documentation were not rerun.
+
+## Mapped Verify exhaustion at the pinned retry limit
+
+Manual selector `mapped-exhaust` rejects exactly 80 real repair
+responses following loss of transition 3 and the initial Verify.
+It then permits all requests. The source task must remain intact
+throughout the failures. Each arm gets separate disposable PostgreSQL
+databases. No retry settings, service deadlines or DLQ data are edited.
+
+Pinned Go 6f1263af4e13f70502187053004d4680d582e043 uses 80 total
+attempts (common/backoff/retrypolicy.go), 10 minutes expiration,
+1 s initial delay, multiplier 1.2 and 5 s maximum interval. The
+executable task tracker calls MarkPoisonPill on NACK before advancing
+its low watermark. DLQ v2 defaults on. ReplicationDLQMaxRetryAttempts
+defaults to zero, meaning unlimited retries for a failed DLQ write.
+That setting is independent of the repair retry budget.
+
+[52633956170](https://github.com/auenkr/temporal-rs/actions/runs/52633956170)
+at 689c0fd0e failed. Retained observations follow.
+
+* Go → Rust exhausted the injected failures in 158.192 s. Rust kept
+  reconnecting and repaired on stream 85 at 160.189 s. No DLQ row
+  appeared. The next heartbeat replicated and cleanup reached 1048586.
+  Rust receiver retry and DLQ parity remains unresolved.
+* Rust → Go NACKed at 340.353 s. Verify had no RawTaskInfo. Pinned Go
+  logged a caught panic in ExecutableTaskImpl.MarkPoisonPill at
+  executable_task.go:969. The stream restarted and repaired at 341.964 s
+  with no DLQ entry. Final convergence did not establish DLQ parity.
+* Go → Go NACKed at 339.328 s and recorded task 1048583 in the v2
+  replication DLQ, source shard 1, standby shard 5. The first probe
+  withheld ACK 1048584 for a further 30 s. Another Verify arrived
+  during the hold and the probe failed its no-prior-ACK assertion.
+  The follow-up releases the ACK upon matching durable DLQ evidence
+  and observes the standby after release.
+
+[52638813831](https://github.com/auenkr/temporal-rs/actions/runs/52638813831)
+at cc4c5a3b4 passed the isolated Go control. Attempt 80 failed at
+340.885 s on stream 5. The standby logged NACK then DLQ enqueue 16 ms
+later. The decoded v2 row matched the original task, run, activity,
+namespace, transition and source shard. The legacy DLQ was empty.
+While covering ACK 1048584 was held the source retained task 1048583
+at inclusive cursor 1048583. After release the cursor passed the task
+and natural cleanup removed it. The DLQ row remained and the standby
+heartbeat stayed at transition 2 for at least 30 s. Resuming RPCs
+alone did not redrive the task. No DLQ merge or deletion was requested.
+
+### Rust sender metadata fix
+
+[52639048249](https://github.com/auenkr/temporal-rs/actions/runs/52639048249)
+at bebd18c18 passed Rust → Go exhaustion and normal post-repair delivery.
+Pinned Go raw_task_converter.go attaches the serialized source task
+after conversion. Rust now uses tasks::serialization::to_replication
+on the original task when emitting a mapped standalone Verify. It
+does not synthesize a task from the verification attributes.
+
+The relay compared decoded source SQL and Verify metadata with
+proto.Equal for transitions 2 and 3. Go NACKed task 1048583 after
+80 failures in 345.144 s on stream 7 and logged DLQ enqueue 720 ms
+later. No captured panic appeared. With ACK 1048584 held and the
+source cursor still 1048583, the decoded DLQ payload equaled the
+Verify metadata. After ACK release the source task disappeared,
+the matching DLQ entry remained and the standby was still at 2
+after at least 30 s, matching the isolated Go control.
+
+The separate normal arm verified transition 2, delivered a 600-byte
+transition 3 mutation before ACK release, reached cursor 1048586
+and cleaned up. The format patches were empty. Rust receiver retry
+and DLQ policy remains open. Generic CHASM handling is unchanged.
+The final manual workflow and notes were not rerun together.
