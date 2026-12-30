@@ -21,3 +21,13 @@ The unblocked case imports a deferred BUFFER_ONE followed by fresh SKIP,
 BUFFER_ONE and BUFFER_ONE. The former waiter must lead, the first new
 BUFFER_ONE must wait and the other two must count as skipped. Only a single
 leading deferred BUFFER_ONE followed by fresh starts is accepted on this path.
+
+## Verification
+
+[Actions 52735075286](https://github.com/auenkr/temporal-rs/actions/runs/52735075286)
+passed on `87bb1b0ed` with PostgreSQL and one iteration. Both columns passed
+for `scheduler_mixed_skip`, `scheduler_mixed_buffer`, `scheduler_selected_skip`,
+`scheduler_selected_buffer` and `scheduler_unblocked_buffer`. The unblocked
+case reported two skips and deferred index 2 across all three candidate
+owner pairs. Candidate timings cover three pairs versus one for the baseline;
+they are not per-handover latency comparisons.
