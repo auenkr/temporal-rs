@@ -38,7 +38,7 @@ Each client request is sent twice. Compare the complete source and target
 history, count, request set, empty buffer, current owner and physical
 history rows after both initial delivery and replay. One successful
 remote read is allowed per run. This path excludes unflushed buffers,
-child runs, forks, continuations,
+child runs, forks, workflow-origin signals in continuations,
 retry policies, cron and non-root CHASM nodes.
 
 [Focused run 52857694476](https://github.com/auenkr/temporal-rs/actions/runs/52857694476)
@@ -90,3 +90,33 @@ eight histories (completed and failed at 6, 9, 21 and 18 events), including
 ordered client duplicates, workflow sender identity and transfer cleanup.
 Duplicate delivery preserved ownership, persisted IDs and history without
 another fetch. No Rust-source divergence was observed in these layouts.
+
+## Continue-As-New client signals
+
+Pinned Go `go/service/history/workflow/mutable_state_impl.go:666` builds
+the successor with `NewMutableState`, which allocates a fresh pending
+request set at `:372`. The previous run's signal IDs do not follow it.
+Use `cancellation=signal-tail` for the Go-source chain comparison. Each
+run receives the same workflow-wide request ID and a private run ID,
+each sent twice with run-specific payloads. Expect exactly two signals
+in that order, and only those two IDs in each run's stored set.
+
+[Run 52863320604](https://github.com/auenkr/temporal-rs/actions/runs/52863320604)
+showed why fixed signal positions are incorrect. Go `signalworkflow/api.go:84`
+does not create a task during first-task backoff. The two signals and
+one schedule occupy events 2–4. Keep waiting for the schedule when a
+signal arrives during backoff. Start 5 and completion 6 must reference
+the actual schedule, and completion 6 must reference start 5.
+
+The fixture covers both two-run orders and every three-run order. Linked
+runs must not become current; the completed tail remains current through
+duplicate and stale predecessor delivery. Check the complete history,
+branch, attempt, links and request set after replay. The Rust path keeps
+the workflow-initiated ancestry checks and excludes external signals in
+chains, retry policies, cron, children, forks and unflushed buffers.
+
+[Focused run 52864260974](https://github.com/auenkr/temporal-rs/actions/runs/52864260974)
+on `350630fab` passed 24 Rust tests and all eight delivery orders on both
+Go→Go and Go→Rust. Each receiver verified 22 runs: eight roots scheduled
+at event 2 and fourteen successors scheduled at event 4. Each run retained
+its own two request IDs; stale predecessors never displaced the tail.
