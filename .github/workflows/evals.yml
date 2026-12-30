@@ -286,6 +286,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod
+          cache: ${{ github.ref == 'refs/heads/main' }}
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
@@ -301,7 +302,8 @@ jobs:
           interval=5s
           if [[ "$SCHEDULER_BACKOFF_HANDBACK" == true ]]; then interval=25s; fi
           printf '\ncallback.retryPolicy.initialInterval:\n  - value: %s\n' "$interval" >> evals/config/matrix.yaml
-      - name: Build the Go server and schema tool
+      - name: Select standard or instrumented Go server
+        id: go_recipe
         working-directory: go
         env:
           CGO_ENABLED: "0"
@@ -338,8 +340,14 @@ jobs:
             python3 ../evals/scripts/blocker-transport.py "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/blocker.json")
           fi
-          go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
-          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          if (( ${#overlay[@]} )); then
+            go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
+            go build -o "$SQL_TOOL" ./cmd/tools/sql
+          else
+            echo 'standard=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: ./.github/actions/go-server-tools
+        if: steps.go_recipe.outputs.standard == 'true'
       - name: Check exact Matching descriptor comparison
         if: inputs.matching_trace && inputs.scenario == 'matching_force'
         working-directory: evals

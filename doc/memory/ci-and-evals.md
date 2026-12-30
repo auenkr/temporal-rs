@@ -241,3 +241,23 @@ receiver jobs download the Rust executable. Each of the six jobs still
 starts a fresh PostgreSQL service, initializes both schemas and edits its
 own checkout of the dynamic configuration. No database or results are
 shared. Both build jobs must pass before the matrix starts.
+
+### Reusing the pinned Go executables
+
+After checkout with submodules and setup-go using go/go.mod, call
+`./.github/actions/go-server-tools`. The defaults are bin/temporal-server-go
+and bin/temporal-sql-tool. Optional server and sql inputs set destinations.
+Build the eval harness independently. Instrumented server builds keep their
+own overlays and bypass this action.
+
+Only a push or manual dispatch on main can publish the shared entry. The
+Go job in evals-matrix seeds it on a main run. A cold branch builds locally
+on its runner. The exact key covers the Go submodule commit and tree
+(including local replacements), module pins, Go version, target, CPU settings,
+experiments, CGO and both recipe files. Clean builds disable VCS stamping and
+trim paths. Dirty trees, custom GOFLAGS or a workspace bypass reuse.
+Restores require an exact hit, executable files, matching SHA-256 sums and
+Go build metadata. An invalid entry rebuilds both binaries. Caches are
+immutable, so rotate the recipe for a damaged shared entry. Setup-go cache
+writes in the converted jobs are limited to main. Workflow artifacts remain
+separate from the cross-run cache.
