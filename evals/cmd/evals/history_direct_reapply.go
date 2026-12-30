@@ -107,6 +107,15 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		return cmd.Run()
 	}
+	var relay *childRelay
+	if os.Getenv("REAPPLY_CHILD_NETWORK") == "true" {
+		var stop func()
+		relay, stop, err = startChildRelay()
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
 	var lastVersion, lastEpoch int64
 	for phase, binary := range []string{active.peers[0].Path, os.Getenv("GO_SERVER")} {
 		if phase == 1 {
@@ -182,8 +191,15 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 				return fmt.Errorf("phase %d clock: %w", phase, err)
 			}
 		}
+		if os.Getenv("REAPPLY_CHILD_NETWORK") == "true" {
+			for _, deleted := range []bool{false, true} {
+				if err := resetChildRedirect(ctx, active, db, name, ns, "", deleted, relay); err != nil {
+					return fmt.Errorf("network phase=%d deleted=%t: %w", phase, deleted, err)
+				}
+			}
+		}
 		if os.Getenv("REAPPLY_CHILD_REDIRECT") == "true" {
-			if err := resetChildRedirect(ctx, active, db, name, ns, "", os.Getenv("REAPPLY_CHILD_RETENTION") == "true"); err != nil {
+			if err := resetChildRedirect(ctx, active, db, name, ns, "", os.Getenv("REAPPLY_CHILD_RETENTION") == "true", nil); err != nil {
 				return fmt.Errorf("phase %d child redirect: %w", phase, err)
 			}
 		}
@@ -261,7 +277,7 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 		}
 		for _, deleted := range []bool{false, true} {
 			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
-				if err := resetChildRedirect(ctx, active, db, name, ns, target, deleted); err != nil {
+				if err := resetChildRedirect(ctx, active, db, name, ns, target, deleted, nil); err != nil {
 					return fmt.Errorf("child swap target=%s deleted=%t: %w", target, deleted, err)
 				}
 			}
