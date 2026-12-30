@@ -44,7 +44,9 @@ impl RootBatch {
                 Self::cancel_request(request)
             }
             (
-                WorkflowExecutionStatus::Completed | WorkflowExecutionStatus::Failed,
+                WorkflowExecutionStatus::Completed
+                | WorkflowExecutionStatus::Failed
+                | WorkflowExecutionStatus::ContinuedAsNew,
                 EventType::WorkflowExecutionSignaled,
             ) => {
                 let signal = WorkflowExecutionSignaledEventAttributes::of(request)?;
@@ -936,7 +938,8 @@ impl WorkflowApi {
             && successor == (info.attempt > 1);
         let retry_cancel = child_retry && successor && info.cancel_requested;
         let signaled = !fork
-            && !chain
+            && ((linked && status == WorkflowExecutionStatus::ContinuedAsNew)
+                || (!linked && cron_close))
             && !child
             && !scheduled
             && !info.has_retry_policy
@@ -945,8 +948,7 @@ impl WorkflowApi {
             && info.signal_count > 0
             && last.event_id > info.signal_count
             && last.event_id - info.signal_count >= 5
-            && (last.event_id - info.signal_count) % 3 == 2
-            && cron_close;
+            && (last.event_id - info.signal_count) % 3 == 2;
         let cancellation = status == WorkflowExecutionStatus::Canceled
             && !fork
             && !linked
@@ -955,7 +957,7 @@ impl WorkflowApi {
             && matches!(last.event_id, 5 | 6 | 9)
             && info.cancel_requested == (last.event_id != 5);
         match execution.status() {
-            WorkflowExecutionStatus::Completed | WorkflowExecutionStatus::Failed if signaled => {}
+            _ if signaled => {}
             WorkflowExecutionStatus::Terminated if !successor && last.event_id == 3 => {}
             WorkflowExecutionStatus::Terminated
                 if !fork
@@ -1148,6 +1150,9 @@ impl WorkflowApi {
                 return Err(Error::invalid_argument("duplicate snapshot signal"));
             }
             if signal.external_workflow_execution.is_some() {
+                if chain {
+                    return Err(Error::NotPorted("workflow signal in snapshot chain"));
+                }
                 external_ids.insert(signal.request_id.as_str());
             }
         }
@@ -1246,6 +1251,9 @@ impl WorkflowApi {
             return Err(Error::invalid_argument("invalid child retry ancestry"));
         }
         let plain_cancel = cancellation && !retry_cancel && !cron_cancel;
+        if signaled && successor && !workflow_initiated {
+            return Err(Error::invalid_argument("invalid signal run ancestry"));
+        }
         if (termination || plain_cancel || continued_child || signaled)
             && (start.attempt != 1
                 || execution.first_execution_run_id != info.first_execution_run_id
