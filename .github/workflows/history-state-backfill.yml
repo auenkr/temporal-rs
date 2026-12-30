@@ -8,7 +8,64 @@ on:
 permissions:
   contents: read
 jobs:
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p ../bin
+          go build -o ../bin/temporal-server-go ./cmd/server
+          go build -o ../bin/temporal-sql-tool ./cmd/tools/sql
+      - working-directory: evals
+        run: go build -o ../bin/evals ./cmd/evals
+      - run: tar -czf backfill-go.tgz bin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: backfill-go
+          path: backfill-go.tgz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo fmt -p temporal-history -- --check
+          cargo test --locked -p temporal-history --lib engine::replication::state::remote::tests
+          cargo build --locked -p temporal-server
+      - run: tar -czf backfill-rust.tgz rust/target/debug/temporal-server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: backfill-rust
+          path: backfill-rust.tgz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
   paired:
+    needs: [go, rust]
     strategy:
       fail-fast: false
       matrix:
@@ -46,33 +103,23 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          go-version-file: go/go.mod
-          cache-dependency-path: |
-            go/go.sum
-            evals/go.sum
-      - working-directory: go
-        env:
-          CGO_ENABLED: '0'
-        run: |
-          mkdir -p ../bin ../results
-          go build -o "$GO_SERVER" ./cmd/server
-          go build -o "$SQL_TOOL" ./cmd/tools/sql
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+          name: backfill-go
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         if: matrix.peers == 'receiver'
         with:
-          workspaces: rust
-      - working-directory: rust
-        if: matrix.peers == 'receiver'
+          name: backfill-rust
+      - name: Restore executables for this case
         run: |
-          rustup toolchain install --no-self-update
-          cargo fmt -p temporal-history -- --check
-          cargo test --locked -p temporal-history --lib engine::replication::state::remote::tests
-          cargo build --locked -p temporal-server
+          mkdir -p results
+          tar -xzf backfill-go.tgz
+          if [[ "$RESTORE_RUST_PEERS" == receiver ]]; then
+            tar -xzf backfill-rust.tgz
+            test -x "$RUST_SERVER"
+          fi
       - working-directory: evals
         run: |
-          go build -o ../bin/evals ./cmd/evals
           bash scripts/setup-postgres.sh global_active visibility_active
           bash scripts/setup-postgres.sh global_standby visibility_standby
           printf '\nhistory.enableTransitionHistory:\n  - value: false\nhistory.shardIOConcurrency:\n  - value: 4\n' >> "$DYNAMIC_CONFIG"

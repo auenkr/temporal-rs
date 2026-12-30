@@ -230,3 +230,14 @@ a successful selector on that path. An empty package list skips Cargo package
 steps. A failed or cancelled selector cannot authorize downstream work.
 Keep one active full integration run and batch new changes into the newest
 pending candidate. Keep dispatched refs frozen.
+
+### History snapshot backfill
+
+The six cases differ in peer selection and token handling at runtime.
+Build the Go server, SQL tool and eval harness once. Build the Rust server
+and run the History formatting and remote state tests once in parallel.
+Job-local tar archives retain executable permissions. Only the three
+receiver jobs download the Rust executable. Each of the six jobs still
+starts a fresh PostgreSQL service, initializes both schemas and edits its
+own checkout of the dynamic configuration. No database or results are
+shared. Both build jobs must pass before the matrix starts.
