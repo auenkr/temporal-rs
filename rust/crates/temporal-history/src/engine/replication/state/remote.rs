@@ -169,6 +169,12 @@ impl RootBatch {
                 }
                 Ok(Self::DelayedSchedule)
             }
+            (Self::DelayedSchedule, [signal])
+                if signal.event_type() == EventType::WorkflowExecutionSignaled =>
+            {
+                Self::task_input(signal, status)?;
+                Ok(Self::DelayedSchedule)
+            }
             (Self::DelayedSchedule, [schedule])
                 if schedule.event_type() == EventType::WorkflowTaskScheduled =>
             {

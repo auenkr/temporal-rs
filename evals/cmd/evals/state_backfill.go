@@ -1471,11 +1471,29 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		if err != nil || len(item.events.GetEvents()) != count {
 			return nil, fmt.Errorf("%s history %v: %v", kind, item.events, err)
 		}
-		for offset, signal := range signals {
-			attrs := item.events.Events[2+offset].GetWorkflowExecutionSignaledEventAttributes()
-			if attrs.GetRequestId() != signal.RequestId || attrs.Identity != signal.Identity || attrs.SignalName != signal.SignalName || !proto.Equal(attrs.Input, signal.Input) {
-				return nil, fmt.Errorf("unexpected signal %d for %s: %v", offset, item.run.RunId, attrs)
+		if len(signals) != 0 {
+			var schedule int64
+			for _, event := range item.events.Events[1:4] {
+				if event.GetWorkflowTaskScheduledEventAttributes() != nil && schedule == 0 {
+					schedule = event.EventId
+					continue
+				}
+				attrs := event.GetWorkflowExecutionSignaledEventAttributes()
+				if len(signals) == 0 || attrs == nil {
+					return nil, fmt.Errorf("unexpected signal chain event: %v", event)
+				}
+				signal := signals[0]
+				signals = signals[1:]
+				if attrs.RequestId != signal.RequestId || attrs.Identity != signal.Identity || attrs.SignalName != signal.SignalName || !proto.Equal(attrs.Input, signal.Input) {
+					return nil, fmt.Errorf("unexpected signal for %s: %v", item.run.RunId, attrs)
+				}
 			}
+			started := item.events.Events[4].GetWorkflowTaskStartedEventAttributes()
+			done := item.events.Events[5].GetWorkflowTaskCompletedEventAttributes()
+			if schedule == 0 || started.GetScheduledEventId() != schedule || done.GetScheduledEventId() != schedule || done.GetStartedEventId() != 5 {
+				return nil, fmt.Errorf("invalid signal chain task links: %v", item.events)
+			}
+			fmt.Printf("signal chain run=%d schedule=%d\n", index, schedule)
 		}
 		if requested {
 			requestIndex := 2
