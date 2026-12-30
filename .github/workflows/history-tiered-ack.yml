@@ -2,6 +2,11 @@ name: History tiered replication acknowledgement
 on:
   workflow_dispatch:
     inputs:
+      initial_sender:
+        description: History implementation before replay
+        type: choice
+        options: [both, go, rust]
+        default: both
       swap_sender:
         description: Replace active History with the other implementation before replay
         type: boolean
@@ -19,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: [go, sender]
+        peers: ${{ fromJSON(inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go"]' || '["go","sender"]') }}
     services:
       postgres:
         image: postgres:17.5

@@ -262,8 +262,10 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	var durable, ackEpoch int64
 	var delivered proto.Message
 	expectedEvents := 2
+	lastTask := first.SourceTaskId
 	if pauseLow {
 		expectedEvents++
+		lastTask = signal.SourceTaskId
 	}
 	if err := awaitRestoreFor(local, limit, "native reconnect delivered history and persisted acknowledgement", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
@@ -271,8 +273,19 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 			return fmt.Errorf("standby history differs: %v", err)
 		}
 		owner, ack, err := pollCheckpoint(ctx)
-		if err != nil || ack <= first.SourceTaskId {
-			return fmt.Errorf("native checkpoint %d behind task %d: %v", ack, first.SourceTaskId, err)
+		if err != nil || ack <= lastTask {
+			return fmt.Errorf("native checkpoint %d behind task %d: %v", ack, lastTask, err)
+		}
+		if pauseLow {
+			epoch, scopes, err := replicationReaderScopes(ctx)
+			if err != nil {
+				return err
+			}
+			ids, err := tieredPositions(scopes)
+			if err != nil || epoch != current || ids[0] <= lastTask || ids[2] < split[2] {
+				return fmt.Errorf("final tiered epoch=%d positions=%v after split=%v signal=%d: %v", epoch, ids, split, lastTask, err)
+			}
+			fmt.Printf("tiered delivered epoch=%d positions=%v signal=%d\n", epoch, ids, lastTask)
 		}
 		durable = ack
 		ackEpoch, delivered = owner, got
