@@ -216,3 +216,17 @@ Full Evals runs keep the all-Go baseline, seven production swaps and the negativ
 Only the explicit -isolated-worker flag passes TEMPORAL_WORKER_BATCH_NAMESPACE to the cluster. It requires WORKER_IMPL=rust and the full scenario set. The harness checks executable paths and PIDs, requires a new Rust PID after restart_worker and checks every started batch workflow task and activity against its exact namespace-qualified identity. The SDK worker on the application queue remains separate. Missing or mixed ownership fails the comparison.
 
 This covers the dedicated namespace runtime only. Unrestricted shared production polling, arbitrary namespaces, global system queues, scanners and namespace replication are outside this mode. Those opt-ins are not inherited. Focused scenarios keep their existing selectors. Selecting a general Rust Worker without the isolated mode remains unsupported.
+
+## Full CI scheduling
+
+On main and explicit full dispatches, the affected job skips before runner
+allocation. Check and the two evaluation builds can queue together. Expect
+12 successful jobs and one skipped selector on a green full run. Check uses
+the workspace, Go harness and proto comparisons. Explicit full dispatches
+also compare namespace cleanup. Cache writes remain restricted to main.
+
+Limited runs still compare against origin/main. Both downstream jobs require
+a successful selector on that path. An empty package list skips Cargo package
+steps. A failed or cancelled selector cannot authorize downstream work.
+Keep one active full integration run and batch new changes into the newest
+pending candidate. Keep dispatched refs frozen.
