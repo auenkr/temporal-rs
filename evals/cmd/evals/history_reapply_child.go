@@ -170,14 +170,22 @@ func resetChildRedirect(suite context.Context, active *restoreCluster, db *worke
 		if !proto.Equal(closed.Events[4].GetWorkflowExecutionCompletedEventAttributes().GetResult(), result) {
 			return fmt.Errorf("wrong committed child result")
 		}
-		if err := swapPendingChild(suite, ctx, active, db, parent, base, current, execution, target, deleted, hold); err != nil {
-			return err
+		if os.Getenv("REAPPLY_CHILD_ACK") == "true" {
+			if err := loseChildAck(suite, ctx, active, db, parent, current, execution, target, deleted, hold, result); err != nil {
+				return err
+			}
+		} else {
+			if err := swapPendingChild(suite, ctx, active, db, parent, base, current, execution, target, deleted, hold); err != nil {
+				return err
+			}
 		}
 		if recovered, err := fullLocalHistory(ctx, c, name, execution); err != nil || !proto.Equal(closed, recovered) {
 			return fmt.Errorf("committed child history changed: %v", err)
 		}
-		if err := os.Remove(hold); err != nil {
-			return err
+		if os.Getenv("REAPPLY_CHILD_ACK") != "true" {
+			if err := os.Remove(hold); err != nil {
+				return err
+			}
 		}
 	}
 	if err := awaitRestoreFor(ctx, 25*time.Second, "real child delivery", func(ctx context.Context) error {
@@ -361,7 +369,7 @@ WHERE e.run_id=decode('%x','hex') AND pc.status=1 AND kc.status=%d AND e.next_ev
 func heldNotification(ctx context.Context, active *restoreCluster, db *workerCluster, child *common.WorkflowExecution, hold string, expected int64) (int64, error) {
 	pid := active.peers[0].Process.Pid
 	var id int64
-	err := awaitRestoreFor(ctx, 45*time.Second, "child transfer held before RPC", func(ctx context.Context) error {
+	err := awaitRestoreFor(ctx, 45*time.Second, "child transfer held", func(ctx context.Context) error {
 		markers, err := filepath.Glob(fmt.Sprintf("%s.%d.*", hold, pid))
 		if err != nil || len(markers) == 0 {
 			return fmt.Errorf("waiting for pid=%d task=%d markers=%v: %v", pid, expected, markers, err)
@@ -391,4 +399,89 @@ WHERE e.run_id=decode('%x','hex') AND t.task_id=%d`, key[:], id))
 	}
 	fmt.Printf("held child close pid=%d task=%d child=%s\n", pid, id, child.RunId)
 	return id, nil
+}
+
+// Lose the transfer acknowledgement after a successful parent RPC. The new
+// owner must issue the same RPC from the original task before we release it.
+func loseChildAck(suite, ctx context.Context, active *restoreCluster, db *workerCluster, parent *wf.StartWorkflowExecutionRequest, current, child *common.WorkflowExecution, target string, deleted bool, hold string, result *common.Payloads) error {
+	reply := func(expected int64, want string) (int64, error) {
+		id, err := heldNotification(ctx, active, db, child, hold, expected)
+		if err != nil {
+			return 0, err
+		}
+		pid := active.peers[0].Process.Pid
+		raw, err := os.ReadFile(fmt.Sprintf("%s.reply.%d.%d", hold, pid, id))
+		if err != nil || string(raw) != want || (expected != 0 && id != expected) {
+			return 0, fmt.Errorf("child reply pid=%d task=%d got=%q expected=%s: %v", pid, id, raw, want, err)
+		}
+		fmt.Printf("child reply pid=%d task=%d status=%s child=%s\n", pid, id, raw, child.RunId)
+		return id, nil
+	}
+	taskID, err := reply(0, "ok")
+	if err != nil {
+		return err
+	}
+	p, c := uuid.MustParse(current.RunId), uuid.MustParse(child.RunId)
+	snapshot := func() (string, error) {
+		return db.sql(ctx, fmt.Sprintf(`SELECT e.db_record_version,encode(e.data,'hex'),encode(e.state,'hex')
+FROM executions e JOIN current_executions pc USING (shard_id,namespace_id,workflow_id,run_id)
+JOIN executions k ON k.namespace_id=e.namespace_id AND k.run_id=decode('%x','hex')
+JOIN current_executions kc ON kc.shard_id=k.shard_id AND kc.namespace_id=k.namespace_id AND kc.workflow_id=k.workflow_id AND kc.run_id=k.run_id
+WHERE e.run_id=decode('%x','hex') AND pc.status=1 AND e.next_event_id=12 AND kc.status=2 AND k.next_event_id=6
+AND NOT EXISTS (SELECT 1 FROM child_execution_info_maps m WHERE m.run_id=e.run_id)`, c[:], p[:]))
+	}
+	before, err := snapshot()
+	if err != nil {
+		return err
+	}
+	version, err := strconv.ParseInt(strings.Split(before, "|")[0], 10, 64)
+	if err != nil {
+		return fmt.Errorf("parent not committed: %w", err)
+	}
+	h, err := fullLocalHistory(ctx, active.workflow, parent.Namespace, current)
+	if err != nil || len(h.GetEvents()) != 11 {
+		return fmt.Errorf("parent history before kill %v: %v", h, err)
+	}
+	event := h.Events[10].GetChildWorkflowExecutionCompletedEventAttributes()
+	if event.GetInitiatedEventId() != 5 || event.GetStartedEventId() != 6 || !proto.Equal(event.GetWorkflowExecution(), child) || !proto.Equal(event.GetResult(), result) {
+		return fmt.Errorf("missing committed parent result %v", event)
+	}
+	check := func() error {
+		if row, err := snapshot(); err != nil || row != before {
+			return fmt.Errorf("parent execution changed on replay: %v", err)
+		}
+		if after, err := fullLocalHistory(ctx, active.workflow, parent.Namespace, current); err != nil || !proto.Equal(h, after) {
+			return fmt.Errorf("parent history changed on replay: %v", err)
+		}
+		return nil
+	}
+	fmt.Printf("committed parent before kill run=%s event=11 version=%d task=%d\n", current.RunId, version, taskID)
+	swap := resetSwap{target: target, nextID: 12, crash: true}
+	if err := swap.replace(suite, active, db, parent, current.RunId, version); err != nil {
+		return err
+	}
+	if _, err := reply(taskID, "not-found"); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := os.Remove(hold); err != nil {
+		return err
+	}
+	if err := awaitRestoreFor(ctx, 90*time.Second, "child close transfer removed", func(ctx context.Context) error {
+		count, err := db.sql(ctx, fmt.Sprintf(`SELECT count(*) FROM transfer_tasks t JOIN executions e USING (shard_id)
+WHERE e.run_id=decode('%x','hex') AND (t.task_id=%d OR position(convert_to('%s','UTF8') IN t.data)>0)`, c[:], taskID, c.String()))
+		if err != nil || count != "0" {
+			return fmt.Errorf("remaining child transfer rows=%s: %v", count, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	fmt.Printf("child acknowledgement recovered target=%s deleted=%t task=%d parent=%s\n", target, deleted, taskID, current.RunId)
+	return nil
 }
