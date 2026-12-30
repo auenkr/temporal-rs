@@ -260,7 +260,18 @@ func gatewayHistorySwap(ctx context.Context, services *cluster.Cluster, original
 	}
 	r := gatewayHistoryRun{id: id, run: run.GetRunID()}
 	if open {
-		return r.pollAcrossSwap(ctx, sdk, options, original, successor, swap)
+		if err := r.pollAcrossSwap(ctx, sdk, options, original, successor, swap); err != nil {
+			return err
+		}
+		if os.Getenv("GATEWAY_STICKY_CLEANUP") == "true" {
+			peer, err := client.DialContext(ctx, options)
+			if err != nil {
+				return err
+			}
+			defer peer.Close()
+			return stalledGatewayQuery(ctx, peer, options, original, services)
+		}
+		return nil
 	}
 	for i := 0; i < 7; i++ {
 		if err := sdk.SignalWorkflow(ctx, id, r.run, fmt.Sprintf("signal-%d", i), i); err != nil {
