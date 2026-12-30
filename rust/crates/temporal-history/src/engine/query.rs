@@ -90,22 +90,74 @@ async fn dispatch(
     temporal_common::headers::scope::propagate_current(rpc.metadata_mut());
     let reply = if let Some(timeout) = timeout {
         rpc.set_timeout(timeout);
-        // Go resets the non-session sticky dispatch context. Dropping the
-        // caller must not discard a worker reply inside this separate window.
-        let client = Arc::clone(client);
-        let headers = temporal_common::headers::scope::current();
-        let deadline = tokio::time::Instant::now() + timeout;
-        tokio::spawn(temporal_common::headers::scope::scope(
-            headers,
-            async move { tokio::time::timeout_at(deadline, client.query_workflow(rpc)).await },
-        ))
-        .await
-        .map_err(|e| ServiceError::internal(e.to_string()))?
-        .map_err(|_| ServiceError::deadline_exceeded("sticky query timed out"))?
+        tokio::time::timeout(timeout, client.query_workflow(rpc))
+            .await
+            .map_err(|_| ServiceError::deadline_exceeded("sticky query timed out"))?
     } else {
         client.query_workflow(rpc).await
     };
     Ok(reply?.into_inner())
+}
+
+struct StickyDispatch {
+    shard: Weak<dyn ShardContext>,
+    key: WorkflowKey,
+    queue: String,
+    started: i64,
+    timeout: std::time::Duration,
+    running: bool,
+}
+
+impl StickyDispatch {
+    async fn clear_if_current(self) -> Result<()> {
+        let Some(shard) = self.shard.upgrade().filter(|s| s.is_valid()) else {
+            return Ok(());
+        };
+        let engine = shard.engine().await?;
+        let api = engine
+            .workflows()
+            .ok_or_else(|| Error::unavailable("workflow engine not configured"))?;
+        let mut lease = match api.running(&shard, self.key, None).await {
+            Err(Error::Service(s)) if s.code() == Code::NotFound => return Ok(()),
+            other => other?,
+        };
+        let state = lease.state().expect("loaded");
+        let info = state.execution_info();
+        let timeout = info
+            .sticky_schedule_to_start_timeout
+            .and_then(|d| std::time::Duration::try_from(d).ok());
+        // A later completion can bind even the same queue name again.
+        if info.session_state.is_none()
+            && state.session_worker_queue().is_empty()
+            && info.sticky_task_queue == self.queue
+            && info.last_completed_workflow_task_started_event_id == self.started
+            && timeout == Some(self.timeout)
+        {
+            state.clear_sticky_task_queue(StickyClearReason::ResetStickyTaskQueue);
+        }
+        lease.release()?;
+        Ok(())
+    }
+
+    async fn send(
+        self,
+        client: Arc<dyn MatchingService>,
+        request: matching::QueryWorkflowRequest,
+    ) -> Result<Option<matching::QueryWorkflowResponse>> {
+        match dispatch(&client, request, Some(self.timeout)).await {
+            Ok(reply) => return Ok(Some(reply)),
+            Err(e)
+                if matches!(e.code(), Code::DeadlineExceeded | Code::Cancelled)
+                    || matches!(e.kind(), ErrorKind::StickyWorkerUnavailable) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if self.running {
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.clear_if_current())
+                .await
+                .map_err(|_| ServiceError::deadline_exceeded("sticky reset timed out"))??;
+        }
+        Ok(None)
+    }
 }
 
 impl WorkflowApi {
@@ -253,38 +305,37 @@ impl WorkflowApi {
                 }),
                 ..Default::default()
             };
+            let started = info.last_completed_workflow_task_started_event_id;
+            let queue = info.sticky_task_queue.clone();
             lease.release()?;
-            // A bound run has no timeout. Its query waits for the worker as long as the caller does.
-            if sticky && (session.is_some() || timeout.is_some()) {
-                let sticky_timeout = if session.is_some() { None } else { timeout };
-                match dispatch(client, dispatch_request.clone(), sticky_timeout).await {
+            if sticky && let Some(bound) = session {
+                match dispatch(client, dispatch_request.clone(), None).await {
                     Ok(result) => return Ok(response(namespace, &key, result)),
                     Err(e)
-                        if session.is_some_and(|session| {
-                            session.exclusive_worker
-                                || !matches!(e.kind(), ErrorKind::StickyWorkerUnavailable)
-                        }) =>
-                    {
-                        return Err(e.into());
-                    }
-                    Err(e)
-                        if matches!(e.code(), Code::DeadlineExceeded | Code::Cancelled)
-                            || matches!(e.kind(), ErrorKind::StickyWorkerUnavailable) => {}
+                        if !bound.exclusive_worker
+                            && matches!(e.kind(), ErrorKind::StickyWorkerUnavailable) => {}
                     Err(e) => return Err(e.into()),
                 }
-                if running && session.is_none() {
-                    let reset = api::ResetStickyTaskQueueRequest {
-                        namespace_id: key.namespace_id.clone(),
-                        execution: dispatch_request
-                            .query_request
-                            .as_ref()
-                            .and_then(|r| r.execution.clone()),
-                    };
-                    if let Err(e) = self.reset_sticky_task_queue(reset).await
-                        && !matches!(&e,Error::Service(s) if s.code()==Code::NotFound)
-                    {
-                        return Err(e);
-                    }
+            } else if sticky && let Some(timeout) = timeout {
+                // Like Go's separate contexts, dispatch and cache cleanup survive
+                // caller expiry. Only the caller may fall back to the normal queue.
+                let attempt = StickyDispatch {
+                    shard: self.shard.clone(),
+                    key: key.clone(),
+                    queue,
+                    started,
+                    timeout,
+                    running,
+                };
+                let task = attempt.send(Arc::clone(client), dispatch_request.clone());
+                let reply = tokio::spawn(temporal_common::headers::scope::scope(
+                    temporal_common::headers::scope::current(),
+                    task,
+                ))
+                .await
+                .map_err(|e| Error::internal(e.to_string()))??;
+                if let Some(result) = reply {
+                    return Ok(response(namespace, &key, result));
                 }
             }
             dispatch_request.task_queue = Some(normal);

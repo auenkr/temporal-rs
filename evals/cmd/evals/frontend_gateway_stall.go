@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
@@ -44,12 +45,20 @@ func expiredQueryTask(err error) bool {
 	return status.Code(err) == codes.NotFound && status.Convert(err).Message() == message
 }
 
-func stalledGatewayQuery(ctx context.Context, peer client.Client, options client.Options, frontend string) error {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+func stalledGatewayQuery(ctx context.Context, peer client.Client, options client.Options, frontend string, services *cluster.Cluster) error {
+	limit := 20 * time.Second
+	if services != nil {
+		limit = 90 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
+	routes := make(chan string, 16)
 	late := make(chan lateQueryResult, 4)
 	observe := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		err := invoke(ctx, method, req, reply, cc, opts...)
+		if task, ok := reply.(*wf.PollWorkflowTaskQueueResponse); services != nil && ok && err == nil && task.Query != nil {
+			routes <- req.(*wf.PollWorkflowTaskQueueRequest).TaskQueue.Name
+		}
 		if q, ok := req.(*wf.RespondQueryTaskCompletedRequest); ok {
 			var answer string
 			if converter.GetDefaultDataConverter().FromPayloads(q.QueryResult, &answer) == nil && answer != "ready" {
@@ -98,7 +107,7 @@ func stalledGatewayQuery(ctx context.Context, peer client.Client, options client
 		return err
 	}
 	defer w.Stop()
-	run, err := sdk.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue, WorkflowExecutionTimeout: time.Minute}, "GatewayStall")
+	run, err := sdk.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue, WorkflowExecutionTimeout: max(time.Minute, limit+10*time.Second)}, "GatewayStall")
 	if err != nil {
 		return err
 	}
@@ -123,6 +132,22 @@ func stalledGatewayQuery(ctx context.Context, peer client.Client, options client
 	}{
 		{"sticky", 250}, {"sticky", 750}, {"expired", 250}, {"normal", 750},
 	} {
+		var binding stickyBinding
+		if services != nil {
+			if test.mode != "expired" {
+				continue
+			}
+			if err := ready(); err != nil {
+				return err
+			}
+			binding, err = readStickyBinding(ctx, run.GetRunID(), "before")
+			if err != nil || binding.queue == "" || binding.timeout != stickyTimeout {
+				return fmt.Errorf("expected persisted sticky queue before expiry: %+v (%v)", binding, err)
+			}
+			for len(routes) > 0 {
+				<-routes
+			}
+		}
 		if test.mode == "normal" {
 			_, err := peer.WorkflowService().ResetStickyTaskQueue(ctx, &wf.ResetStickyTaskQueueRequest{
 				Namespace: options.Namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: run.GetRunID()},
@@ -176,6 +201,9 @@ func stalledGatewayQuery(ctx context.Context, peer client.Client, options client
 			!valid || !expiredQueryTask(duplicate) {
 			mismatch = errors.Join(mismatch, fmt.Errorf("unexpected %s query outcome at %s", test.mode, header))
 		}
+		if services != nil {
+			mismatch = errors.Join(mismatch, checkStickyRow(ctx, run.GetRunID(), "expired", binding))
+		}
 		if err := ready(); err != nil {
 			return err
 		}
@@ -186,6 +214,9 @@ func stalledGatewayQuery(ctx context.Context, peer client.Client, options client
 			return fmt.Errorf("stalled query recovery HTTP %d: %.256s (%v)", code, body, err)
 		}
 		fmt.Printf("gateway-stall recovery timeout=%s run=%s SDK=ready HTTP=ready\n", header, run.GetRunID())
+		if services != nil {
+			mismatch = errors.Join(mismatch, verifyStickyCleanup(ctx, services, run.GetRunID(), binding, routes, queue, ready))
+		}
 	}
 	if err := sdk.SignalWorkflow(ctx, id, run.GetRunID(), "finish", "done"); err != nil {
 		return err
