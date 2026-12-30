@@ -6,6 +6,10 @@ on:
     paths: ['rust/**', 'evals/**', '.github/workflows/history-state-backfill.yml']
   workflow_dispatch:
     inputs:
+      execution_expiry:
+        description: Only execution deadline expiration on roots, retries and continued runs
+        type: boolean
+        default: false
       timeout_roots:
         description: Timeout roots and regression checks for continued timeout chains
         type: boolean
@@ -96,7 +100,7 @@ jobs:
       fail-fast: false
       matrix:
         peers: [go, receiver]
-        token_case: ${{ fromJSON(inputs.timeout_roots && '["timeout-root","timeout-exhausted","timeout-orders"]' || inputs.timeout_orders && '["timeout-orders"]' || inputs.timeout_exhausted && '["timeout-exhausted"]' || inputs.timeout_retry && '["timeout-retry"]' || inputs.timeout_tail && '["timeout-tail"]' || inputs.canceled_tail && '["canceled-tail"]' || inputs.failed_tail && '["failed-tail"]' || '["baseline","restart","promote"]') }}
+        token_case: ${{ fromJSON(inputs.execution_expiry && '["expire-retry","expire-continue"]' || inputs.timeout_roots && '["timeout-root","timeout-exhausted","timeout-orders"]' || inputs.timeout_orders && '["timeout-orders"]' || inputs.timeout_exhausted && '["timeout-exhausted"]' || inputs.timeout_retry && '["timeout-retry"]' || inputs.timeout_tail && '["timeout-tail"]' || inputs.canceled_tail && '["canceled-tail"]' || inputs.failed_tail && '["failed-tail"]' || '["baseline","restart","promote"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
