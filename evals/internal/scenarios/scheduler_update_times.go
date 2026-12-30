@@ -29,6 +29,47 @@ func SchedulerUpdateHandoff(owner string) Scenario {
 	return schedulerScenario(owner, "scheduler_update_handoff")
 }
 
+func updatePendingNotes(ctx context.Context, client schedulerpb.SchedulerServiceClient, namespace, ns, id string) (func(schedulerpb.SchedulerServiceClient) error, error) {
+	run, before, err := schedulerRoot(ctx, ns, id, true)
+	if err != nil {
+		return nil, err
+	}
+	if before.GetSchedule().GetState() == nil {
+		return nil, fmt.Errorf("missing pending schedule state")
+	}
+	replacement := proto.Clone(before.Schedule).(*schedulepb.Schedule)
+	replacement.State.Notes = "updated while awaiting start acknowledgment"
+	req := &schedulerpb.UpdateScheduleRequest{NamespaceId: ns, FrontendRequest: &workflowservice.UpdateScheduleRequest{
+		Namespace: namespace, ScheduleId: id, RequestId: uuid.NewString(), Schedule: replacement,
+		ConflictToken: binary.LittleEndian.AppendUint64(nil, uint64(before.ConflictToken)),
+	}}
+	if _, err := client.UpdateSchedule(ctx, req); err != nil {
+		return nil, fmt.Errorf("update pending schedule: %w", err)
+	}
+	var updated *timestamppb.Timestamp
+	replay := func(owner schedulerpb.SchedulerServiceClient) error {
+		if _, err := owner.UpdateSchedule(ctx, req); err != nil {
+			return fmt.Errorf("replay pending update: %w", err)
+		}
+		current, state, err := schedulerRoot(ctx, ns, id, true)
+		if err != nil {
+			return err
+		}
+		at := state.GetInfo().GetUpdateTime()
+		if current != run || state.GetConflictToken() != before.ConflictToken+1 || !proto.Equal(state.GetSchedule(), replacement) || at == nil || (updated != nil && !proto.Equal(at, updated)) {
+			return fmt.Errorf("pending update changed on replay: %v", state)
+		}
+		updated = at
+		return nil
+	}
+	stale := proto.Clone(req).(*schedulerpb.UpdateScheduleRequest)
+	stale.FrontendRequest.RequestId = uuid.NewString()
+	if _, err := client.UpdateSchedule(ctx, stale); status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "mismatched conflict token" {
+		return nil, fmt.Errorf("stale pending update: %v", err)
+	}
+	return replay, replay(client)
+}
+
 type updateHandoff struct {
 	env      *Env
 	from, to string
