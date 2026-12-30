@@ -36,6 +36,14 @@ enum RootBatch {
 }
 
 impl RootBatch {
+    fn client_cancel(request: &HistoryEvent) -> Result<()> {
+        let attrs = WorkflowExecutionCancelRequestedEventAttributes::of(request)?;
+        if attrs.external_initiated_event_id != 0 || attrs.external_workflow_execution.is_some() {
+            return Err(Error::unavailable("unexpected external cancellation"));
+        }
+        Ok(())
+    }
+
     fn after_schedule(status: WorkflowExecutionStatus) -> Self {
         match status {
             WorkflowExecutionStatus::Terminated => Self::Termination,
@@ -195,12 +203,7 @@ impl RootBatch {
                     && request.event_id == 3
                     && request.event_type() == EventType::WorkflowExecutionCancelRequested =>
             {
-                let attrs = WorkflowExecutionCancelRequestedEventAttributes::of(request)?;
-                if attrs.external_initiated_event_id != 0
-                    || attrs.external_workflow_execution.is_some()
-                {
-                    return Err(invalid());
-                }
+                Self::client_cancel(request)?;
                 Ok(Self::CancelRequested)
             }
             (Self::CancelRequested, [start])
@@ -217,6 +220,23 @@ impl RootBatch {
                     return Err(invalid());
                 }
                 Ok(Self::TaskCompletion)
+            }
+            (Self::TaskCompletion, [done, request, schedule])
+                if status == WorkflowExecutionStatus::Canceled
+                    && last == 9
+                    && expected_successor.is_empty()
+                    && done.event_id == 4
+                    && done.event_type() == EventType::WorkflowTaskCompleted
+                    && request.event_type() == EventType::WorkflowExecutionCancelRequested
+                    && schedule.event_type() == EventType::WorkflowTaskScheduled =>
+            {
+                let task = WorkflowTaskCompletedEventAttributes::of(done)?;
+                if task.scheduled_event_id != 2 || task.started_event_id != 3 {
+                    return Err(invalid());
+                }
+                Self::client_cancel(request)?;
+                WorkflowTaskScheduledEventAttributes::of(schedule)?;
+                Ok(Self::TaskStart)
             }
             (Self::TaskCompletion | Self::CancelCompletion, [done, next])
                 if done.event_type() == EventType::WorkflowTaskCompleted =>
@@ -732,8 +752,8 @@ impl WorkflowApi {
             && !scheduled
             && !info.has_retry_policy
             && info.attempt == 1
-            && matches!(last.event_id, 5 | 6)
-            && info.cancel_requested == (last.event_id == 6);
+            && matches!(last.event_id, 5 | 6 | 9)
+            && info.cancel_requested == (last.event_id != 5);
         match execution.status() {
             WorkflowExecutionStatus::Terminated if !successor && last.event_id == 3 => {}
             WorkflowExecutionStatus::Terminated
@@ -1491,6 +1511,38 @@ mod tests {
         assert!(check(timeout, "", "next").is_err());
         assert!(check(no_policy, "next", "").is_err());
         assert!(check(no_policy, "", "next").is_err());
+    }
+
+    #[test]
+    fn flushed_client_cancel_requires_the_first_completed_task() {
+        let check = |started, external, last| {
+            let done = event(
+                4,
+                WorkflowTaskCompletedEventAttributes {
+                    scheduled_event_id: 2,
+                    started_event_id: started,
+                    ..Default::default()
+                },
+            );
+            let request = event(
+                5,
+                WorkflowExecutionCancelRequestedEventAttributes {
+                    external_initiated_event_id: external,
+                    ..Default::default()
+                },
+            );
+            let schedule = event(6, WorkflowTaskScheduledEventAttributes::default());
+            RootBatch::TaskCompletion.validate(
+                &[done, request, schedule],
+                WorkflowExecutionStatus::Canceled,
+                last,
+                "",
+            )
+        };
+        assert_eq!(check(3, 0, 9).unwrap(), RootBatch::TaskStart);
+        assert!(check(2, 0, 9).is_err());
+        assert!(check(3, 1, 9).is_err());
+        assert!(check(3, 0, 8).is_err());
     }
 
     #[test]

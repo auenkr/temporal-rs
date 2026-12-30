@@ -953,12 +953,24 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			}
 		}
 		if requested {
+			var held *wf.PollWorkflowTaskQueueResponse
+			if startedTask {
+				held, err = active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+				if err != nil || !proto.Equal(held.GetWorkflowExecution(), item.run) || held.GetStartedEventId() != 3 || len(held.GetTaskToken()) == 0 {
+					return nil, fmt.Errorf("%s initial poll %v: %v", kind, item.run, err)
+				}
+			}
 			for range 2 {
 				_, err := active.workflow.RequestCancelWorkflowExecution(ctx, &wf.RequestCancelWorkflowExecutionRequest{
 					Namespace: name, WorkflowExecution: item.run, Identity: req.Identity,
 					FirstExecutionRunId: old.run.RunId, RequestId: item.run.RunId, Reason: item.run.RunId,
 				})
 				if err != nil {
+					return nil, err
+				}
+			}
+			if held != nil {
+				if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: held.TaskToken}); err != nil {
 					return nil, err
 				}
 			}
@@ -1127,12 +1139,24 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		count := 5
 		if requested {
 			count = 6
+			if startedTask {
+				count = 9
+			}
 		}
 		if err != nil || len(item.events.GetEvents()) != count {
 			return nil, fmt.Errorf("%s history %v: %v", kind, item.events, err)
 		}
 		if requested {
-			cancel := item.events.Events[2].GetWorkflowExecutionCancelRequestedEventAttributes()
+			requestIndex := 2
+			if startedTask {
+				requestIndex = 4
+				first := item.events.Events[3].GetWorkflowTaskCompletedEventAttributes()
+				second := item.events.Events[7].GetWorkflowTaskCompletedEventAttributes()
+				if first.GetScheduledEventId() != 2 || first.GetStartedEventId() != 3 || second.GetScheduledEventId() != 6 || second.GetStartedEventId() != 7 {
+					return nil, fmt.Errorf("unexpected cancellation task links: %v", item.events)
+				}
+			}
+			cancel := item.events.Events[requestIndex].GetWorkflowExecutionCancelRequestedEventAttributes()
 			if cancel.GetCause() != item.run.RunId || cancel.GetIdentity() != req.Identity {
 				return nil, fmt.Errorf("unexpected cancellation request: %v", item.events)
 			}
