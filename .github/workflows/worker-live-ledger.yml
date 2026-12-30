@@ -1,0 +1,56 @@
+name: Live cancellation ledger across History handover
+on:
+  push:
+    branches: [wip/dec30-live-ledger-e86748ed9]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/bin/temporal-server
+      DBNAME: live_ledger
+      VISIBILITY_DBNAME: live_ledger_visibility
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: evals/go.sum
+      - uses: ./.github/actions/go-server-tools
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: false
+      - uses: ./.github/actions/rust-release
+      - name: Verify both History replacements against persisted winners
+        working-directory: evals
+        run: |
+          set -euo pipefail
+          bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          fixture=worker/testdata/live_ledger_test.go
+          gofmt -d "$fixture"
+          cp "$fixture" cmd/evals/
+          CGO_ENABLED=0 go test -mod=mod -v -count=1 -timeout=12m -run '^TestLiveLedger$' ./cmd/evals | tee "$RUNNER_TEMP/ledger.log"
+          grep -F -- '--- PASS: TestLiveLedger (' "$RUNNER_TEMP/ledger.log"
