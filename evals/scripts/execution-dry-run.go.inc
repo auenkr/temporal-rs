@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/namespace/nsregistry"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/persistence/sql"
@@ -157,6 +158,31 @@ func TestExecutionOracle(t *testing.T) {
 			findings := scan.validate(state)
 			if fixtures[i] == "expired" {
 				require.Len(t, findings, 1)
+				for _, fault := range []error{serviceerror.NewNamespaceNotFound(fixtureID), serviceerror.NewUnavailable("metadata outage")} {
+					store := nsregistry.NewMockPersistence(ctrl)
+					req := &persistence.GetNamespaceRequest{ID: fixtureID}
+					gomock.InOrder(
+						store.EXPECT().GetNamespace(gomock.Any(), req).Return(nil, fault),
+						store.EXPECT().GetNamespace(gomock.Any(), req).Return(&persistence.GetNamespaceResponse{Namespace: detail(), NotificationVersion: 1}, nil),
+					)
+					live := nsregistry.NewRegistry(store, false, "active", dynamicconfig.GetDurationPropertyFn(time.Hour),
+						dynamicconfig.GetBoolPropertyFn(false), metrics.NoopMetricsHandler, logger, namespace.NewDefaultReplicationResolverFactory(), nsregistry.DefaultNamespaceStateChanged)
+					recorder := adminservicemock.NewMockAdminServiceClient(ctrl)
+					probe := &task{ctx: ctx, logger: logger, registry: live, adminClient: recorder}
+					// A cold ID read after validation goes through Go's real registry.
+					require.NoError(t, probe.handleFailures(state, findings))
+					_, err := live.RefreshNamespaceById(namespace.ID(fixtureID))
+					require.NoError(t, err)
+					recorder.EXPECT().DeleteWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, r *adminservice.DeleteWorkflowExecutionRequest, _ ...grpc.CallOption) (*adminservice.DeleteWorkflowExecutionResponse, error) {
+						require.Equal(t, fixtureName, r.Namespace)
+						require.Equal(t, chasm.WorkflowArchetype, r.Archetype)
+						require.Equal(t, wf, r.Execution.WorkflowId)
+						require.Equal(t, run, r.Execution.RunId)
+						return &adminservice.DeleteWorkflowExecutionResponse{}, nil
+					})
+					require.NoError(t, probe.handleFailures(state, findings))
+					t.Logf("registry persistence %T suppressed, one exact mock request after refresh", fault)
+				}
 				for _, lookupErr := range []error{serviceerror.NewNotFound("gone"), serviceerror.NewNamespaceNotFound(fixtureID), serviceerror.NewInternal("retry")} {
 					missing := namespace.NewMockRegistry(ctrl)
 					missing.EXPECT().GetNamespaceByID(namespace.ID(fixtureID)).Return(nil, lookupErr).Times(1)

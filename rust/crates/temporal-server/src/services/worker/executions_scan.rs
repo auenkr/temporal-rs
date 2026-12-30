@@ -55,9 +55,116 @@ mod tests {
         sql::SqlFactory,
     };
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use temporal_common::error::ServiceError;
     use temporal_dynamicconfig::{Collection, MemoryClient};
+    use temporal_namespace::{Lookup, NamespacePage, NamespacePersistence, NamespaceRecord};
+    use temporal_namespace_store::Namespaces;
     use temporal_persistence::{PersistenceError, types::PageRequest};
     use temporal_workflow::{ActivityContext, ActivityInfo};
+
+    const ID: &str = "11111111-1111-4111-8111-111111111111";
+
+    struct MetadataFault {
+        sql: Namespaces,
+        transient: bool,
+        reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl NamespacePersistence for MetadataFault {
+        async fn get_namespace(&self, lookup: Lookup<'_>) -> Result<NamespaceRecord, ServiceError> {
+            if let Lookup::Id(id) = lookup {
+                assert_eq!(id, ID);
+                if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(if self.transient {
+                        ServiceError::unavailable("metadata outage")
+                    } else {
+                        ServiceError::namespace_not_found(id)
+                    });
+                }
+            }
+            self.sql.get_namespace(lookup).await
+        }
+
+        async fn list_namespaces(&self, _: i32, _: Vec<u8>) -> Result<NamespacePage, ServiceError> {
+            // Simulate eviction on full refresh without changing the SQL namespace.
+            Ok(NamespacePage::default())
+        }
+    }
+
+    async fn recovery(
+        scan: &Scan,
+        store: Arc<MetadataFault>,
+        mut ctx: ActivityContext,
+        oracle: &str,
+    ) {
+        let first = tokio::sync::Notify::new();
+        for recovered in [false, true] {
+            if recovered {
+                scan.namespaces.refresh_by_id(ID).await.unwrap();
+                ctx.info.attempt += 1;
+            }
+            let rows = Mutex::new(String::new());
+            let activity = scan.run(ctx.clone(), |finding| {
+                let mut rows = rows.lock().unwrap();
+                if rows.is_empty() {
+                    assert!(scan.namespaces.cached(Lookup::Id(ID)).is_some());
+                    first.notify_one();
+                }
+                if let Some(request) = &finding.proposal {
+                    assert!(recovered);
+                    assert_eq!(request.namespace, NAMESPACE);
+                    assert_eq!(request.archetype, "workflow.workflow");
+                    let execution = request.execution.as_ref().unwrap();
+                    assert_eq!(execution.workflow_id, "execution-read-expired");
+                    assert_eq!(execution.run_id, "22222222-2222-4222-8222-000000000003");
+                }
+                let key = finding.key;
+                rows.push_str(&format!(
+                    "{} {} {} {} {}\n",
+                    key.shard_id,
+                    key.workflow_id,
+                    key.run_id,
+                    finding.proposal.is_some(),
+                    finding.tags.join(",")
+                ));
+            });
+            let outcome = if recovered {
+                activity.await
+            } else {
+                let evict = async {
+                    first.notified().await;
+                    scan.namespaces.start().await.unwrap();
+                    scan.namespaces.stop();
+                    assert!(scan.namespaces.cached(Lookup::Id(ID)).is_none());
+                };
+                let ((), result) = tokio::join!(biased; evict, activity);
+                result
+            };
+            if store.transient && !recovered {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.application_info().unwrap().r#type, "ScannerRead");
+                assert!(error.is_retryable(&[]));
+            } else {
+                outcome.unwrap();
+            }
+            assert_eq!(
+                store.reads.load(Ordering::SeqCst),
+                if recovered { 2 } else { 1 }
+            );
+            let rows = rows.into_inner().unwrap();
+            if recovered {
+                assert_eq!(rows, oracle);
+            } else {
+                assert_eq!(rows, oracle.replace(" true ", " false "));
+            }
+            println!(
+                "transient={} recovered={recovered} rows=12",
+                store.transient
+            );
+        }
+    }
     #[tokio::test]
     #[ignore = "Actions-only disposable read-only PostgreSQL"]
     async fn paired() {
@@ -190,7 +297,7 @@ mod tests {
                 }
                 let report = Mutex::new(String::new());
                 let outcome = scan
-                    .run(ctx, |f| {
+                    .run(ctx.clone(), |f| {
                         let k = f.key;
                         if let Some(request) = &f.proposal {
                             assert_eq!(request.namespace, NAMESPACE);
@@ -226,6 +333,36 @@ mod tests {
                 };
                 assert_eq!(report, std::fs::read_to_string(expected).unwrap());
                 println!("deep={deep}\n{report}");
+                if deep {
+                    for transient in [false, true] {
+                        let store = Arc::new(MetadataFault {
+                            sql: Namespaces(metadata.clone()),
+                            transient,
+                            reads: AtomicUsize::new(0),
+                        });
+                        let probe = Scan {
+                            inventory: Inventory::parse(&raw, 2).unwrap(),
+                            namespace: NAMESPACE.into(),
+                            executions: scan.executions.clone(),
+                            namespaces: temporal_namespace::Registry::new(
+                                store.clone(),
+                                "active",
+                                keys::NAMESPACE_CACHE_REFRESH_INTERVAL.get(&scan.config),
+                                keys::FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ
+                                    .get(&scan.config),
+                                &scan.metrics,
+                            ),
+                            config: scan.config.clone(),
+                            metrics: scan.metrics.clone(),
+                        };
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(90),
+                            recovery(&probe, store, ctx.clone(), &report),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
             }
         }
         scan.namespaces.stop();
