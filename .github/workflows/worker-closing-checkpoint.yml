@@ -57,7 +57,7 @@ jobs:
               print(lang, actual)
           PY
           for lang in go rust; do
-            grep '^closing ' "$lang.log" | sort > "$lang.calls"
+            sed 's/^test batcher::tests::closing_target_replay ... //' "$lang.log" | grep '^closing ' | sort > "$lang.calls"
           done
           diff -u go.calls rust.calls
           python3 - <<'PY' | sort > expected
