@@ -4,8 +4,8 @@ use temporal_proto::temporal::api::enums::v1::{
 };
 use temporal_proto::temporal::api::history::v1::{
     WorkflowExecutionCanceledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
-    WorkflowTaskCompletedEventAttributes, WorkflowTaskScheduledEventAttributes,
-    WorkflowTaskStartedEventAttributes,
+    WorkflowExecutionTimedOutEventAttributes, WorkflowTaskCompletedEventAttributes,
+    WorkflowTaskScheduledEventAttributes, WorkflowTaskStartedEventAttributes,
 };
 use temporal_proto::temporal::server::api::adminservice::v1::GetWorkflowExecutionRawHistoryV2Request;
 use temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState;
@@ -17,6 +17,7 @@ enum RootBatch {
     TaskStart,
     TaskCompletion,
     Termination,
+    RunTimeout,
     Closed,
 }
 
@@ -58,11 +59,24 @@ impl RootBatch {
             {
                 WorkflowExecutionStartedEventAttributes::of(start)?;
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
-                Ok(if status == WorkflowExecutionStatus::Terminated {
-                    Self::Termination
-                } else {
-                    Self::TaskStart
+                Ok(match status {
+                    WorkflowExecutionStatus::Terminated => Self::Termination,
+                    WorkflowExecutionStatus::TimedOut => Self::RunTimeout,
+                    _ => Self::TaskStart,
                 })
+            }
+            (Self::RunTimeout, [close])
+                if close.event_id == last
+                    && close.event_type() == EventType::WorkflowExecutionTimedOut
+                    && expected_successor.is_empty() =>
+            {
+                let attrs = WorkflowExecutionTimedOutEventAttributes::of(close)?;
+                if attrs.retry_state() != RetryState::RetryPolicyNotSet
+                    || !attrs.new_execution_run_id.is_empty()
+                {
+                    return Err(invalid());
+                }
+                Ok(Self::Closed)
             }
             (Self::Termination, [close])
                 if close.event_id == last
@@ -231,7 +245,9 @@ impl WorkflowApi {
             && !linked
             && matches!(
                 status,
-                WorkflowExecutionStatus::Failed | WorkflowExecutionStatus::Canceled
+                WorkflowExecutionStatus::Failed
+                    | WorkflowExecutionStatus::Canceled
+                    | WorkflowExecutionStatus::TimedOut
             );
         if chain
             && (fork
@@ -254,6 +270,8 @@ impl WorkflowApi {
         }
         match execution.status() {
             WorkflowExecutionStatus::Terminated if last.event_id == 3 => {}
+            WorkflowExecutionStatus::TimedOut
+                if workflow_tail && last.event_id == 3 && !info.has_retry_policy => {}
             WorkflowExecutionStatus::Canceled
                 if workflow_tail && last.event_id >= 5 && last.event_id % 3 == 2 => {}
             WorkflowExecutionStatus::Completed
@@ -586,6 +604,27 @@ mod tests {
             RootBatch::DelayedSchedule
         );
         assert!(check(ContinueAsNewInitiator::Retry).is_err());
+    }
+
+    #[test]
+    fn run_timeout_requires_terminal_close_without_retry_policy() {
+        let check = |retry: RetryState, next: &str, expected: &str| {
+            let close = event(
+                3,
+                WorkflowExecutionTimedOutEventAttributes {
+                    retry_state: retry as i32,
+                    new_execution_run_id: next.into(),
+                    ..Default::default()
+                },
+            );
+            RootBatch::RunTimeout.validate(&[close], WorkflowExecutionStatus::TimedOut, 3, expected)
+        };
+        let no_policy = RetryState::RetryPolicyNotSet;
+        assert_eq!(check(no_policy, "", "").unwrap(), RootBatch::Closed);
+        assert!(check(RetryState::InProgress, "", "").is_err());
+        assert!(check(RetryState::Timeout, "", "").is_err());
+        assert!(check(no_policy, "next", "").is_err());
+        assert!(check(no_policy, "", "next").is_err());
     }
 
     #[test]
