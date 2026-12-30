@@ -216,7 +216,7 @@ force-closed task. The parent-close request must still come from the
 immediate parent, not the retry timer. A linked timeout requires an
 in-progress close and a StartToClose retry in its direct successor.
 The receiver checks both directions against stored neighbors. Negative
-limits, exhausted links, listed timeout types, combined cron retries, unrelated
+limits, exhausted retry links, listed timeout retries, unrelated
 ancestors and unflushed buffers remain unsupported.
 
 [Focused run 52850564710](https://github.com/auenkr/temporal-rs/actions/runs/52850564710)
@@ -243,10 +243,40 @@ child can establish ownership. Direct neighbors must agree on ancestry,
 schedule and the link. Success carries the exact completion result;
 failure carries the failure and preserves the prior result. A canceled
 tail can attest to one missing intermediate, not an unrelated chain.
-Cron child timeouts and combined retry policies remain outside this case.
+The extended comparison below covers timeout and combined policy cases.
 
 [Focused run 52852386572](https://github.com/auenkr/temporal-rs/actions/runs/52852386572)
 on `bc2a763c8` passed 23 Rust tests and all eight paired jobs. Each
 receiver verified 32 delivery orders and 88 histories, including both
 two-run orders and every three-run permutation. Duplicate and stale
 replays preserved current ownership and stored histories without refetch.
+
+## Cron child timeouts and combined retry policies
+
+At Go `6f1263af4e13f70502187053004d4680d582e043`,
+`go/service/history/timer_queue_active_task_executor.go:699` checks the
+execution deadline and attempts a retry before considering cron. A run
+timeout supplies a StartToClose failure on the next start, not the close.
+`go/service/history/workflow/retry.go:274` increments the attempt only
+for a retry. Cron starts reset it to one and retain the schedule, policy,
+parent, root and last successful result. A zero limit cannot exhaust.
+
+Dispatch `history-state-backfill.yml` with `cancellation=cron-child-extended`.
+The two-run finite failure and timeout fixtures close the parent during
+attempt two. With three runs the same policy exhausts at two and the
+parent closes after cron resets. Unlimited fixtures stop by parent close
+instead. The no-policy timeout follows a success in three-run histories,
+checking that the timeout does not discard the earlier result.
+
+For a tail-first gap the first child attempt must name the missing run,
+the canceled owner must be newer, and its start must agree on ancestry,
+schedule, retry policy, expected attempt and prior result for a missing
+retry. Ordinary non-child first attempts do not gain this exception.
+Direct neighbors verify the recorded result, failure or timeout and the
+retry-versus-cron initiator. Only the terminal child can become current.
+
+[Focused run 52853968044](https://github.com/auenkr/temporal-rs/actions/runs/52853968044)
+on `126191118` passed 23 Rust tests and all 18 comparison jobs. Each
+receiver checked 72 orders and 198 histories across nine cases. Both
+two-run orders and every three-run permutation retained the canceled
+child, including duplicate and stale replay without a history refetch.
