@@ -240,6 +240,11 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 		if err := gatewayQueryExpiry(ctx, peer, successor); err != nil {
 			return err
 		}
+		if os.Getenv("GATEWAY_QUERY_STALL") == "true" {
+			if err := stalledGatewayQuery(ctx, peer, options, successor); err != nil {
+				return err
+			}
+		}
 	}
 	full, err := r.beginPoll(ctx, fullToken, false, "true")
 	if err != nil {
