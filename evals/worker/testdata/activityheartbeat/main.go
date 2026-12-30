@@ -27,10 +27,11 @@ import (
 
 type fake struct {
 	workflowservice.UnimplementedWorkflowServiceServer
-	name   string
-	mu     sync.Mutex
-	polled bool
-	events []string
+	name    string
+	mu      sync.Mutex
+	polled  bool
+	retries int
+	events  []string
 }
 
 func (f *fake) add(event string) {
@@ -75,7 +76,7 @@ func (f *fake) PollActivityTaskQueue(ctx context.Context, _ *workflowservice.Pol
 		return nil, ctx.Err()
 	}
 	heartbeat := time.Second
-	if f.name == "refusal" {
+	if f.name == "refusal" || f.name == "retry-failure" {
 		heartbeat = 5 * time.Second
 	} else if strings.HasPrefix(f.name, "stop-") || strings.HasPrefix(f.name, "grace-") {
 		heartbeat = 10 * time.Second
@@ -110,6 +111,16 @@ func (f *fake) RecordActivityTaskHeartbeat(ctx context.Context, request *workflo
 	if f.name == "refusal" && number == 1 {
 		f.add("refused 1")
 		return nil, status.Error(codes.FailedPrecondition, "eval")
+	}
+	if f.name == "retry-failure" && number == 2 {
+		f.mu.Lock()
+		f.retries++
+		attempt := f.retries
+		f.mu.Unlock()
+		if attempt <= 5 {
+			f.add("unavailable 2")
+			return nil, status.Error(codes.Unavailable, "eval")
+		}
 	}
 	if f.name == "outage" && number == 1 {
 		return nil, status.Error(codes.Unavailable, "eval")
@@ -202,7 +213,7 @@ func (f *fake) probe(ctx context.Context) error {
 }
 
 func main() {
-	names := []string{"first-failure", "first-completion", "failure", "completion", "buffered-failure", "buffered-completion", "refusal", "silence", "outage", "gone", "stop-sent", "grace-held", "grace-expired"}
+	names := []string{"first-failure", "first-completion", "failure", "completion", "buffered-failure", "retry-failure", "buffered-completion", "refusal", "silence", "outage", "gone", "stop-sent", "grace-held", "grace-expired"}
 	for range 20 {
 		// The SDK sends what it held back and cancels that at the same time.
 		names = append(names, "stop-held")

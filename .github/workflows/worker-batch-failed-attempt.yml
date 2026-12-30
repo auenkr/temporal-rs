@@ -1,6 +1,11 @@
 name: System Worker batch recovery after a failed attempt
 on:
   workflow_dispatch:
+    inputs:
+      heartbeat_only:
+        description: Compare the pinned Go SDK and Rust heartbeat runtime only
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -28,7 +33,7 @@ jobs:
           # What a stopping Go worker held back may or may not arrive.
           grep '^heartbeat stop-held: ' "$RUNNER_TEMP/go.log" | sort | uniq -c
           grep '^heartbeat ' "$RUNNER_TEMP/go.log" | grep -v ' stop-held: ' | sort | tee "$RUNNER_TEMP/go.heartbeat"
-          test "$(wc -l < "$RUNNER_TEMP/go.heartbeat")" = 13
+          test "$(wc -l < "$RUNNER_TEMP/go.heartbeat")" = 14
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -37,12 +42,14 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install --no-self-update
-          cargo fmt -p temporal-workflow -- --check
+          cargo test --locked -p temporal-workflow --lib worker::rpc::tests
           rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/{targets,tests}.rs
           cargo test --locked -p temporal-workflow --test activity_heartbeat --no-fail-fast -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/rust.log"
           grep -oE 'heartbeat [a-z-]+: .*' "$RUNNER_TEMP/rust.log" | grep -v ' stop-held: ' | sort > "$RUNNER_TEMP/rust.heartbeat"
           diff -u "$RUNNER_TEMP/go.heartbeat" "$RUNNER_TEMP/rust.heartbeat"
+          cargo fmt -p temporal-workflow -- --check
   checks:
+    if: ${{ !inputs.heartbeat_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -68,6 +75,7 @@ jobs:
           cargo ${{ matrix.command }}
   # Both servers are the same in all live jobs.
   build:
+    if: ${{ !inputs.heartbeat_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:

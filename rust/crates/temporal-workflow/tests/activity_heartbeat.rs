@@ -43,6 +43,8 @@ enum Case {
     Completion,
     /// The activity fails before its last heartbeat is sent.
     BufferedFailure,
+    /// The final buffered heartbeat succeeds on its sixth send.
+    RetryFailure,
     /// The activity completes before its last heartbeat is sent.
     BufferedCompletion,
     /// The server refuses the first heartbeat for a reason that does not end the activity.
@@ -138,6 +140,18 @@ impl WorkflowService for Service {
             Case::Failure | Case::Completion => 2,
             _ => 0,
         };
+        if self.0.case == Case::RetryFailure && number == 2 {
+            let mut refuse = false;
+            self.0.events.send_modify(|events| {
+                if events.iter().filter(|e| *e == "unavailable 2").count() < 5 {
+                    events.push("unavailable 2".into());
+                    refuse = true;
+                }
+            });
+            if refuse {
+                return Err(Status::unavailable("eval"));
+            }
+        }
         if self.0.case == Case::Outage && number == 1 {
             return Err(Status::unavailable("eval"));
         }
@@ -197,7 +211,7 @@ fn task(case: Case) -> PollActivityTaskQueueResponse {
         start_to_close_timeout: seconds(60),
         // Heartbeats are 0.8, 4 or 8 seconds apart.
         heartbeat_timeout: seconds(match case {
-            Case::Refusal => 5,
+            Case::Refusal | Case::RetryFailure => 5,
             Case::StopSent | Case::StopHeld | Case::GraceHeld | Case::GraceExpired => 10,
             _ => 1,
         }),
@@ -286,7 +300,10 @@ async fn run(name: &str, case: Case) -> String {
             if matches!(case, Case::Failure | Case::Completion) {
                 service.wait_for("arrived 2").await;
             }
-            if matches!(case, Case::Failure | Case::BufferedFailure) {
+            if matches!(
+                case,
+                Case::Failure | Case::BufferedFailure | Case::RetryFailure
+            ) {
                 return Err(Error::application("eval", "", false));
             }
             Ok(None)
@@ -319,7 +336,9 @@ async fn run(name: &str, case: Case) -> String {
         stop.cancel();
     }
     let end = match case {
-        Case::FirstFailure | Case::Failure | Case::BufferedFailure => "ended failed",
+        Case::FirstFailure | Case::Failure | Case::BufferedFailure | Case::RetryFailure => {
+            "ended failed"
+        }
         Case::StopSent | Case::StopHeld | Case::GraceExpired | Case::Gone => "ended failed",
         _ => "ended completed",
     };
@@ -349,6 +368,13 @@ async fn an_attempt_gives_up_a_heartbeat_that_was_sent_later() {
     assert_eq!(events, format!("{expected}failed"));
     let events = run("completion", Case::Completion).await;
     assert_eq!(events, format!("{expected}completed"));
+}
+
+#[tokio::test]
+async fn final_heartbeat_retries_within_the_throttle_interval() {
+    let events = run("retry-failure", Case::RetryFailure).await;
+    let retries = "unavailable 2, ".repeat(5);
+    assert_eq!(events, format!("stored 1, {retries}stored 2, ended failed"));
 }
 
 #[tokio::test]

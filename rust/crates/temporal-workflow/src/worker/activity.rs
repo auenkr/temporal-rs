@@ -234,10 +234,9 @@ impl Shared {
             namespace: self.config.namespace.clone(),
             resource_id: resource.to_owned(),
         };
-        let timeout = interval.clamp(Duration::from_secs(1), Duration::from_secs(10));
         let result = self
             .client
-            .call_within(timeout, request, |mut c, r| async move {
+            .heartbeat(interval, request, |mut c, r| async move {
                 c.record_activity_task_heartbeat(r).await
             })
             .await;

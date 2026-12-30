@@ -140,11 +140,42 @@ impl Client {
     {
         repeat_within(timeout, |left| self.send(request.clone(), left, &send)).await
     }
+
+    /// The SDK derives the retry policy from the heartbeat context before
+    /// nesting the shorter RPC deadline. Its interceptor starts at 200 ms * 2.
+    pub(super) async fn heartbeat<Q: Clone, T, F>(
+        &self,
+        interval: Duration,
+        request: Q,
+        send: impl Fn(Frontend, Request<Q>) -> F,
+    ) -> Result<T, ServiceError>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        let budget = interval.max(Duration::from_secs(1));
+        let cap = (budget / 10).max(Duration::from_millis(200));
+        retry_with_policy(budget.min(CALL_TIMEOUT), 400, cap, |left| {
+            self.send(request.clone(), left, &send)
+        })
+        .await
+    }
 }
 
 /// Repeats a call like the clients of the Go SDK. `send` gets the time that is left.
 pub async fn repeat_within<T, F>(
     timeout: Duration,
+    send: impl Fn(Duration) -> F,
+) -> Result<T, ServiceError>
+where
+    F: Future<Output = Result<T, ServiceError>>,
+{
+    retry_with_policy(timeout, 200, Duration::from_secs(6), send).await
+}
+
+async fn retry_with_policy<T, F>(
+    timeout: Duration,
+    initial_ms: i64,
+    cap: Duration,
     send: impl Fn(Duration) -> F,
 ) -> Result<T, ServiceError>
 where
@@ -159,8 +190,8 @@ where
             Err(error) => error,
         };
         attempt += 1;
-        let delay = backoff::exponential(go::Duration::from_millis(200), 2.0, attempt);
-        let delay = backoff::jitter(delay.min(go::Duration::from_secs(6)), 0.2).to_std();
+        let delay = backoff::exponential(go::Duration::from_millis(initial_ms), 2.0, attempt);
+        let delay = backoff::jitter(delay.min(cap.into()), 0.2).to_std();
         if !is_retryable(&error) {
             return Err(error);
         }
@@ -255,6 +286,24 @@ mod tests {
         let target = Target::Host("127.0.0.1:7233".into());
         let frontend = Frontend::new(Connection::new(target, Default::default()).unwrap());
         Client::new(frontend, &WorkerConfig::new("test", "queue", "worker"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_calls_keep_their_original_retry_delays() {
+        let attempts = Cell::new(0);
+        let budget = Duration::from_secs(4);
+        let start = Instant::now();
+        let error = client()
+            .call_within(budget, (), |_, _| {
+                attempts.set(attempts.get() + 1);
+                async { Err::<Response<()>, _>(Status::unavailable("offline")) }
+            })
+            .await
+            .unwrap_err();
+        // Four delays take at most 3.6s, five take at least 4.96s.
+        assert_eq!(attempts.get(), 5);
+        assert_eq!(Code::from(error.status().code), Code::DeadlineExceeded);
+        assert_eq!(start.elapsed(), budget);
     }
 
     #[tokio::test(start_paused = true)]
