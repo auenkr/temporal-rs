@@ -868,3 +868,37 @@ or `mapped-exhaust` for exhaustion without a write fault. The tests
 used pinned Go 6f1263af4e13f70502187053004d4680d582e043. No DLQ
 redrive, ambiguous commit or process restart during a write was tested.
 The manual-only selector restoration and notes were not rerun.
+
+## Stock Frontend connection age during mapped repair
+
+[52655058576](https://github.com/auenkr/temporal-rs/actions/runs/52655058576)
+passed at 020c6e2a6 on 00c6b9c28 with pinned Go
+6f1263af4e13f70502187053004d4680d582e043. Manual selector
+`mapped-rollover` ages the existing connection for 55 seconds before
+starting the activity. It skips the 12-minute fixture override and
+keeps stock Frontend max age (5 minutes plus 70 seconds grace).
+The relay requires a max_age GOAWAY on the affected stream between
+55 and 79 rejected repairs. It releases after 80 errors across streams.
+
+* Go → Rust saw GOAWAY after 63 failures. Verify for task 1048583
+  moved from stream 5 to 7. The interval between the first two failures
+  on stream 7 was 1.028 s, down from 4.276 s before rollover. Repair
+  succeeded after 17 further failures at 322.403 s.
+* Go → Go saw GOAWAY after 76 failures. The same task moved from
+  stream 5 to 6. The interval fell from 4.476 s to 1.026 s. Repair
+  succeeded after four further failures at 333.237 s.
+
+Both receivers restarted backoff and accepted the next repair after
+80 aggregate failures. Neither delivery individually exhausted the
+80-attempt budget. In both arms the original task bytes and range 1
+remained intact at inclusive cursor 1048583 through repair. The relay
+validated Verify metadata against SQL, held the covering ACK through
+three-cluster SQL and Describe convergence, then observed 1048584.
+The next heartbeat reached 1048586. Both faulted tasks disappeared
+naturally and both legacy and v2 DLQs were empty at final inspection.
+
+All six focused Rust tests passed and both format patches were empty.
+Connection age jitter can move rollover outside the asserted window.
+This run covers one rollover per arm. It does not establish a global
+retry cap across repeated reconnects. No runtime changes. Manual-only
+workflow restoration and documentation were not rerun.
