@@ -14,6 +14,21 @@ Pinned Go `service/matching/pri_task_reader.go` initializes `lastGCTime` at read
 
 Only the isolated active Go Matching process gets `matching-predecessor.yaml`. Both successor languages use the original config. The Rust predecessor is unchanged. The cut still requires a nonempty set of physical rows with original keys and payloads at or below persisted ack. The offline sample now requires every selected row to survive SIGKILL before launching the successor. Empty cuts still fail. No retry or skipped arm counts as success.
 
-## Focused test proposal (not dispatched)
+## Corrected paired observation
 
-Use one manual `worker-restore-live.yml` run with `path=matching-replace` on the corrected branch to isolate Go→Go and Go→Rust. Inspect both per-arm config files, nonzero `retainedAtOrBelowAck` at `cut`, matching `offline` rows, distinct verified processes, and the successor config log. Require monotonic persisted ack, advanced ownership and fresh traffic on each cut partition, no stale polls, 32 distinct completions per arm and no extra delivery. Inspect `traffic-75` for normal physical cleanup. If paired validation is required instead, run `matching-replace-paired` once, retaining the two Rust predecessor controls and all 20 checksum checks. Do not run both by default. The correction has not yet been exercised on Actions.
+Run [52673097943](https://github.com/auenkr/temporal-rs/actions/runs/52673097943/job/163008860641) on `d6299272f8968ef9771018f19b81337b61c4a7fe`, artifact `restore-live` 18210616103, failed overall. Both corrected Go predecessor arms passed. All four cuts had persisted ack covering all seven inserts. Counts below are original physical rows still present at or below ack.
+
+| Matching | Cut | Offline | Successor | Test time | Outcome |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Go → Go | 7 | 7 | 7 | 400.16s | pass |
+| Go → Rust | 7 | 7 | 7 | 390.70s | pass |
+| Rust → Go | 0 | — | — | 301.97s | failed before kill at `restore_transport_test.go:1637` |
+| Rust → Rust | 4 | 4 | 4 | 401.58s | pass |
+
+The Go predecessor config scoped 15m to `evals-restore-target` / `unpolled`. Both replacement logs name the original `evals/config/global-restore.yaml` for the successor. Rust → Rust inherited its unmodified environment. These are launch settings, not a direct runtime readback. For all three completed swaps, ack never regressed, range IDs advanced from 1 to 2, 12 pre- and 12 post-kill probes per arm found no stale work, and each completed 32 distinct fresh tasks without extra delivery. Original rows were absent at traffic samples 0, 15, 30 and 75 seconds. Rust → Go passed only the pre-kill probe and had no retained row to test. There is no evidence about its successor in this run. Keep the strict gate and address Rust predecessor retention separately.
+
+All 20 SHA-256 checks passed. Artifact `lag-products.sha256` prefixes are `dac3ac48f607` Go server, `0b283f57c049` SQL tool, `fe0abc4d27e4` Rust server, `074f21247c3b` Go launcher and `a8ef02d2bd0a` Rust launcher. One build set served all arms. Job time 31m18s (03:42:24–04:13:42 UTC), test step 25m03s. No full-run speedup claim because one arm stopped early.
+
+## Original focused test proposal
+
+Use `matching-replace` to isolate Go predecessors or `matching-replace-paired` for all four arms, not both by default. The paired run above already exercised the correction.
