@@ -261,3 +261,11 @@ leader exactly one interval earlier, reusing the existing buffer processor.
 The eval requires one execution and one remaining action before starting
 the worker, then checks the deferred action's desired time against the first
 close time and verifies the exhausted third wake.
+
+[Focused Actions run 52858467467](https://github.com/auenkr/temporal-rs/actions/runs/52858467467)
+passed on `bfd36925d` (PostgreSQL, one iteration). Go→Go, Go→Rust and
+Rust→Go each reported `deferred=1 remaining=1 executions=1` at tick two.
+After release the original run and one distinct successor completed with
+no skips. The third wake advanced both watermarks without a third execution
+or another token change. This covers BUFFER_ONE, not SKIP or a full slot
+at the next arrival.
