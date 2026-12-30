@@ -167,7 +167,9 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 			if stream <= p.lostVerify.Load() {
 				return p.fail("expected another stream after Verify loss")
 			}
-			p.verifyStream.Store(stream)
+			if previous := p.verifyStream.Swap(stream); exhaustMapped() && previous != 0 && previous != stream && p.failures.Load() != 0 {
+				return p.fail("repair retry budget interrupted by a new Verify stream")
+			}
 			if exhaustMapped() {
 				fmt.Printf("exhaust Verify stream=%d raw=%t rawID=%d\n", stream, task.RawTaskInfo != nil, task.GetRawTaskInfo().GetTaskId())
 			}

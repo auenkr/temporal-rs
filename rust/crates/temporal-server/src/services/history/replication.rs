@@ -43,11 +43,27 @@ impl Receiver {
         let attempts = keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_MAX_ATTEMPTS
             .get(config)
             .get();
-        Exponential::new(keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_WAIT.get(config).get())
-            .coefficient(keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_BACKOFF_COEFFICIENT.get(config).get())
-            .maximum(keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_MAX_INTERVAL.get(config).get())
-            .expiration(keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_EXPIRATION.get(config).get())
-            .max_attempts(u32::try_from(attempts).unwrap_or(0))
+        Exponential::new(
+            keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_WAIT
+                .get(config)
+                .get(),
+        )
+        .coefficient(
+            keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_BACKOFF_COEFFICIENT
+                .get(config)
+                .get(),
+        )
+        .maximum(
+            keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_MAX_INTERVAL
+                .get(config)
+                .get(),
+        )
+        .expiration(
+            keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_EXPIRATION
+                .get(config)
+                .get(),
+        )
+        .max_attempts(u32::try_from(attempts).unwrap_or(0))
     }
 
     // Keep retrying the DLQ write itself. Restarting repair at this point
@@ -59,7 +75,10 @@ impl Receiver {
         source_shard: i32,
         raw: ReplicationTaskInfo,
     ) -> Result<()> {
-        if !keys::ENABLE_HISTORY_REPLICATION_DLQV2.get(&self.config).get() {
+        if !keys::ENABLE_HISTORY_REPLICATION_DLQV2
+            .get(&self.config)
+            .get()
+        {
             return Err(Error::NotPorted("mapped Verify legacy DLQ"));
         }
         let task = from_replication(raw)?;
@@ -69,11 +88,28 @@ impl Receiver {
                 return Err(Error::unavailable("replication shard closed"));
             }
             attempts += 1;
-            match self.writer.write(remote, self.clusters.current_cluster_name(), source_shard, &task, false).await {
+            match self
+                .writer
+                .write(
+                    remote,
+                    self.clusters.current_cluster_name(),
+                    source_shard,
+                    &task,
+                    false,
+                )
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(error) => {
-                    tracing::warn!(task_id = task.task_id, attempts, ?error, "mapped Verify DLQ write failed");
-                    let limit = keys::REPLICATION_DLQ_MAX_RETRY_ATTEMPTS.get(&self.config).get();
+                    tracing::warn!(
+                        task_id = task.task_id,
+                        attempts,
+                        ?error,
+                        "mapped Verify DLQ write failed"
+                    );
+                    let limit = keys::REPLICATION_DLQ_MAX_RETRY_ATTEMPTS
+                        .get(&self.config)
+                        .get();
                     if limit > 0 && attempts >= limit {
                         return Err(Error::unavailable("mapped Verify DLQ write limit"));
                     }
@@ -173,7 +209,11 @@ impl Receiver {
                 return Err(Error::unavailable("replication shard closed"));
             }
             let ack = progress.advance(&batch)?;
-            let first_pending = batch.replication_tasks.iter().map(|t| t.source_task_id).min();
+            let first_pending = batch
+                .replication_tasks
+                .iter()
+                .map(|t| t.source_task_id)
+                .min();
             for task in batch.replication_tasks {
                 if source_count != self.shards {
                     let (namespace, workflow) = match &task.attributes {
@@ -216,22 +256,39 @@ impl Receiver {
                             }
                             attempts = attempts.saturating_add(1);
                             let Some(status) = Box::pin(api.verify_standalone_transition(
-                                remote, admin.as_ref(), client.cluster_id, verify.clone(), transition,
-                            )).await? else {
+                                remote,
+                                admin.as_ref(),
+                                client.cluster_id,
+                                verify.clone(),
+                                transition,
+                            ))
+                            .await?
+                            else {
                                 return Ok(());
                             };
                             if !mapped || status.code() != tonic::Code::Unavailable {
                                 return Err(Error::unavailable(status.to_string()));
                             }
-                            let retry = policy.get_or_insert_with(|| Self::verify_policy(&self.config));
-                            if let Some(delay) = retry.next_delay(started.elapsed().into(), attempts, &status) {
+                            let retry =
+                                policy.get_or_insert_with(|| Self::verify_policy(&self.config));
+                            if let Some(delay) =
+                                retry.next_delay(started.elapsed().into(), attempts, &status)
+                            {
                                 tokio::time::sleep(delay.to_std()).await;
                                 continue;
                             }
-                            let raw = task.raw_task_info.ok_or_else(|| Error::invalid_argument("missing Verify source task"))?;
+                            let raw = task.raw_task_info.ok_or_else(|| {
+                                Error::invalid_argument("missing Verify source task")
+                            })?;
                             validate_verify_source(&raw, &verify, transition, task.source_task_id)?;
-                            tracing::warn!(task_id = task.source_task_id, attempts, "mapped Verify repair exhausted");
-                            return self.persist_failed_verify(shard.as_ref(), remote, server.shard_id, raw).await;
+                            tracing::warn!(
+                                task_id = task.source_task_id,
+                                attempts,
+                                "mapped Verify repair exhausted"
+                            );
+                            return self
+                                .persist_failed_verify(shard.as_ref(), remote, server.shard_id, raw)
+                                .await;
                         }
                     };
                     tokio::pin!(apply);
@@ -321,15 +378,27 @@ fn validate_verify_source(
     transition: VersionedTransition,
     id: i64,
 ) -> Result<()> {
-    if id <= 0 || raw.task_id != id || raw.task_type != TaskType::ReplicationSyncVersionedTransition as i32
-        || raw.namespace_id != verify.namespace_id || raw.workflow_id != verify.workflow_id
-        || raw.run_id != verify.run_id || raw.archetype_id != verify.archetype_id
-        || raw.versioned_transition != Some(transition) || raw.first_event_id != 0
-        || raw.next_event_id != 0 || !raw.new_run_id.is_empty() || raw.is_force_replication
+    if id <= 0
+        || raw.task_id != id
+        || raw.task_type != TaskType::ReplicationSyncVersionedTransition as i32
+        || raw.namespace_id != verify.namespace_id
+        || raw.workflow_id != verify.workflow_id
+        || raw.run_id != verify.run_id
+        || raw.archetype_id != verify.archetype_id
+        || raw.versioned_transition != Some(transition)
+        || raw.first_event_id != 0
+        || raw.next_event_id != 0
+        || !raw.new_run_id.is_empty()
+        || raw.is_force_replication
         || raw.last_version_history_item.is_some()
-        || raw.current_version_history.as_ref().is_some_and(|h| !h.items.is_empty())
+        || raw
+            .current_version_history
+            .as_ref()
+            .is_some_and(|h| !h.items.is_empty())
     {
-        return Err(Error::invalid_argument("mismatched mapped Verify source task"));
+        return Err(Error::invalid_argument(
+            "mismatched mapped Verify source task",
+        ));
     }
     Ok(())
 }
@@ -414,7 +483,11 @@ mod tests {
         let policy = Receiver::verify_policy(&temporal_dynamicconfig::Collection::noop());
         assert!(policy.base_delay(Duration::ZERO.into(), 79).is_some());
         assert!(policy.base_delay(Duration::ZERO.into(), 80).is_none());
-        assert!(policy.base_delay(Duration::from_secs(601).into(), 1).is_none());
+        assert!(
+            policy
+                .base_delay(Duration::from_secs(601).into(), 1)
+                .is_none()
+        );
         let reference = VersionedTransition {
             namespace_failover_version: 1,
             transition_count: 3,
