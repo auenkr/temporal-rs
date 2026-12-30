@@ -182,6 +182,11 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 				return fmt.Errorf("phase %d clock: %w", phase, err)
 			}
 		}
+		if os.Getenv("REAPPLY_CHILD_REDIRECT") == "true" {
+			if err := resetChildRedirect(ctx, active, db, name, ns); err != nil {
+				return fmt.Errorf("phase %d child redirect: %w", phase, err)
+			}
+		}
 		if os.Getenv("REAPPLY_REMOTE_OPTIONS") == "true" {
 			if err := reapplyRemoteOptions(ctx, active, db, name, send, phase == 0 && mode == "sender"); err != nil {
 				return fmt.Errorf("phase %d options: %w", phase, err)
@@ -219,6 +224,16 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 				return fmt.Errorf("expected one committed mutation for phase %d: %v", phase, err)
 			}
 		}
+		if phase == 1 && os.Getenv("REAPPLY_PUBLIC_RESET") == "true" {
+			if mode != "sender" || active.address != "127.0.0.1:7233" {
+				return fmt.Errorf("public reset requires isolated Rust and Go peers")
+			}
+			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+				if err := publicResetRetry(ctx, active, db, name, target, false); err != nil {
+					return fmt.Errorf("public reset to %s: %w", target, err)
+				}
+			}
+		}
 		if phase == 1 && os.Getenv("REAPPLY_SDK_SWAP") == "true" {
 			if mode != "sender" || active.address != "127.0.0.1:7233" {
 				return fmt.Errorf("SDK swap requires isolated Rust and Go peers")
@@ -237,6 +252,28 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 		if phase == 0 {
 			if err := proof("after"); err != nil {
 				return err
+			}
+		}
+	}
+	if os.Getenv("REAPPLY_CURRENT_RESET") == "true" {
+		if mode != "sender" || active.address != "127.0.0.1:7233" {
+			return fmt.Errorf("current reset requires isolated Rust and Go peers")
+		}
+		for _, frontend := range []string{"GO_SERVER", "RUST_SERVER"} {
+			if frontend == "RUST_SERVER" {
+				if err := active.swap(ctx, os.Getenv(frontend), "current-reset-rust"); err != nil {
+					return err
+				}
+			}
+			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+				pid := active.frontend.Process.Pid
+				if path, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err != nil || path != os.Getenv(frontend) {
+					return fmt.Errorf("frontend %s pid=%d path=%s: %v", frontend, pid, path, err)
+				}
+				if err := publicResetRetry(ctx, active, db, name, target, true); err != nil {
+					return fmt.Errorf("current reset frontend=%s target=%s: %w", frontend, target, err)
+				}
+				fmt.Printf("current reset verified frontend=%s pid=%d target=%s\n", frontend, pid, target)
 			}
 		}
 	}

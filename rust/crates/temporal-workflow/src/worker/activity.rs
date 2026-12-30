@@ -160,7 +160,10 @@ impl Shared {
                     drop(guard);
                     held_back = false;
                     if answer.is_final {
-                        tokio::time::sleep(interval).await;
+                        tokio::select! {
+                            () = tokio::time::sleep(interval) => {}
+                            () = self.stopping.cancelled() => {}
+                        }
                         held_back = beats.has_changed().unwrap_or(false);
                     }
                 }

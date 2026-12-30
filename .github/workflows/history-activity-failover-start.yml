@@ -7,6 +7,9 @@ on:
         type: choice
         options: [matching, history]
         default: matching
+      modes:
+        description: Which services are Rust, out of go, sender, receiver, history, matching and both
+        default: '["go","matching","history","both"]'
 permissions:
   contents: read
 concurrency:
@@ -16,6 +19,10 @@ jobs:
   paired:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        peers: ${{ fromJSON(inputs.modes || '["go","matching","history","both"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -71,7 +78,7 @@ jobs:
           (cd go && CGO_ENABLED=0 go build -o "$GO_SERVER" ./cmd/server && CGO_ENABLED=0 go build -o "$SQL_TOOL" ./cmd/tools/sql)
           (cd evals && go build -o ../bin/evals ./cmd/evals)
           wait "$rust"
-      - name: All Go, then Rust History on the first, second and both clusters
+      - name: Failover and failback
         working-directory: evals
         shell: bash
         env:
@@ -82,7 +89,7 @@ jobs:
             printf 'matching.numTaskqueueWritePartitions:\n  - value: 1\nmatching.numTaskqueueReadPartitions:\n  - value: 1\n' >> "$DYNAMIC_CONFIG"
           fi
           failed=0
-          for peers in go sender receiver history; do
+          for peers in ${{ matrix.peers }}; do
             export RESTORE_RUST_PEERS="$peers" RESULTS="$GITHUB_WORKSPACE/results/$peers"
             mkdir -p "$RESULTS"
             for db in global_active visibility_active global_standby visibility_standby; do
@@ -94,15 +101,16 @@ jobs:
             echo "::group::$peers"
             if ../bin/evals global-restore 2>&1 | tee "$RESULTS/control.log"; then outcome=passed; else outcome=failed; failed=1; fi
             echo "::endgroup::"
-            case "$peers" in go) want=0 ;; history) want=2 ;; *) want=1 ;; esac
-            test "$(grep -c ' Rust history pid=' "$RESULTS/control.log")" = "$want" || { outcome="$outcome, wrong servers"; failed=1; }
+            case "$peers" in go) want='0 0' ;; matching) want='0 2' ;; history) want='2 0' ;; both) want='2 2' ;; *) want='1 0' ;; esac
+            rust="$(grep -c ' Rust history pid=' "$RESULTS/control.log") $(grep -c ' Rust matching pid=' "$RESULTS/control.log" || true)"
+            test "$rust" = "$want" || { outcome="$outcome, wrong servers"; failed=1; }
             echo "- $peers: $outcome" | tee -a "$GITHUB_STEP_SUMMARY"
           done
           exit "$failed"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: history-activity-failover-start
+          name: history-activity-failover-start-${{ matrix.peers }}
           path: |
             results/revision.txt
             results/*/*.log

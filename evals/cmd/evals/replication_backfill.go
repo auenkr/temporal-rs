@@ -135,6 +135,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		return down.SendMsg(reply)
 	}
+	if r.cleanup != nil && r.cleanup.cold != nil && method == adminservice.AdminService_SyncWorkflowState_FullMethodName {
+		return r.cleanup.cold.repair(ctx, down)
+	}
 	if r.cleanup != nil && r.cleanup.repair != nil && method == adminservice.AdminService_SyncWorkflowState_FullMethodName {
 		return r.cleanup.repair.snapshot(ctx, down, r.cleanup)
 	}
@@ -290,6 +293,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
 			if down.RecvMsg(req) != nil {
 				return
+			}
+			if r.cleanup != nil && r.cleanup.cold != nil && stream != 0 && strings.Join(md.Get("temporal-client-shard-id"), "") == "5" && r.cleanup.cold.hold(req.GetSyncReplicationState().GetInclusiveLowWatermark()) {
+				continue
 			}
 			if r.cleanup != nil && stream != 0 && (!unequalCleanup() || strings.Join(md.Get("temporal-client-shard-id"), "") == "5") && r.cleanup.hold(req.GetSyncReplicationState().GetInclusiveLowWatermark()) {
 				if r.cleanup.repair != nil {
@@ -722,7 +728,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if liveMapped() {
 				for _, task := range batch.ReplicationTasks {
 					source, target := strings.Join(md.Get("temporal-server-shard-id"), ""), strings.Join(md.Get("temporal-client-shard-id"), "")
-					if r.cleanup.repair != nil {
+					if r.cleanup.cold != nil {
+						if err := r.cleanup.cold.frame(ctx, task, source, target, stream); err != nil {
+							return err
+						}
+					} else if r.cleanup.repair != nil {
 						if err := r.cleanup.repair.frame(r.cleanup, task, source, target, stream); err != nil {
 							return err
 						}

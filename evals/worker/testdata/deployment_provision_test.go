@@ -86,7 +86,11 @@ workercontroller.scaling_algorithms.enabled:
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	require.NoError(t, cmd.Start())
 	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	switching := os.Getenv("CONTROLLER_SWITCH") == "1"
 	for _, owner := range []string{"go", "rust"} {
+		if switching && owner == "go" {
+			continue
+		}
 		for _, build := range []string{"created", "rollback"} {
 			if os.Getenv("PROVISION_SCALING") == "1" && build == "rollback" {
 				continue
@@ -104,6 +108,15 @@ workercontroller.scaling_algorithms.enabled:
 				}
 				absent(version)
 				absent(controller)
+				var sw *controllerSwitch
+				if switching {
+					sw = &controllerSwitch{t: t, ctx: ctx, cli: cli, env: cmd.Env, id: controller}
+					if os.Getenv("CONTROLLER_INTERRUPT") == "1" {
+						sw.provider = openProvider(t)
+					}
+					sw.start("rust-switch-create")
+					defer func() { sw.stop() }()
+				}
 				queue := primitives.PerNSWorkerTaskQueue
 				if owner == "rust" {
 					queue = "eval-provision-parent"
@@ -209,8 +222,12 @@ workercontroller.scaling_algorithms.enabled:
 					require.Equal(t, vid, first(version))
 					require.Equal(t, cid, first(controller))
 					if os.Getenv("PROVISION_SCALING") == "1" {
-						verifyScaling(t, ctx, cli, owner, ns, name, build, parent, version, controller, expected, req.RequestId)
-						if os.Getenv("PROVISION_RUST_CONTROLLER") == "1" && owner == "rust" {
+						if sw != nil {
+							sw.run = cid
+							sw.advance("go-switch-add")
+						}
+						verifyScaling(t, ctx, cli, owner, ns, name, build, parent, version, controller, expected, req.RequestId, sw)
+						if !switching && os.Getenv("PROVISION_RUST_CONTROLLER") == "1" && owner == "rust" {
 							it := cli.GetWorkflowHistory(ctx, controller, cid, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 							var updates, tasks, checks int
 							var actions []string
@@ -256,7 +273,7 @@ workercontroller.scaling_algorithms.enabled:
 	require.Equal(t, initial, servers.PIDs())
 }
 
-func verifyScaling(t *testing.T, ctx context.Context, cli client.Client, owner, ns, name, build, parent, version, controller string, expected *compute.ComputeConfigSummary, createID string) {
+func verifyScaling(t *testing.T, ctx context.Context, cli client.Client, owner, ns, name, build, parent, version, controller string, expected *compute.ComputeConfigSummary, createID string, sw *controllerSwitch) {
 	t.Helper()
 	key := name + "." + build
 	current := func() string {
@@ -283,8 +300,13 @@ func verifyScaling(t *testing.T, ctx context.Context, cli client.Client, owner, 
 			req.ComputeConfigScalingGroups = map[string]*compute.ComputeConfigScalingGroupUpdate{"secondary": change}
 			expected.ScalingGroups["secondary"] = &compute.ComputeConfigScalingGroupSummary{TaskQueueTypes: types, ProviderType: "test-invoke"}
 		}
-		_, err = cli.WorkflowService().UpdateWorkerDeploymentVersionComputeConfig(ctx, req)
-		require.NoError(t, err, step)
+		interrupted := sw != nil && sw.provider != nil && step != "remove"
+		if interrupted {
+			sw.interrupt(ctx, step, req)
+		} else {
+			_, err = cli.WorkflowService().UpdateWorkerDeploymentVersionComputeConfig(ctx, req)
+			require.NoError(t, err, step)
+		}
 		for deadline := time.Now().Add(40 * time.Second); ; {
 			r, err := cli.QueryWorkflow(ctx, version, "", wd.QueryDescribeVersion)
 			require.NoError(t, err)
@@ -324,6 +346,7 @@ func verifyScaling(t *testing.T, ctx context.Context, cli client.Client, owner, 
 		}
 		it := cli.GetWorkflowHistory(ctx, version, before, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		var scheduled, bootstrap int64
+		var attempt int32
 		var completed, signals, validation, after int
 		for it.HasNext() {
 			ev, err := it.Next()
@@ -352,6 +375,9 @@ func verifyScaling(t *testing.T, ctx context.Context, cli client.Client, owner, 
 				require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &input))
 				require.True(t, proto.Equal(&input, &d.UpdateWorkerControllerInstanceInput{Version: req.DeploymentVersion, Identity: identity, UpsertScalingGroups: req.ComputeConfigScalingGroups, RemoveScalingGroups: req.RemoveComputeConfigScalingGroups}))
 			}
+			if a := ev.GetActivityTaskStartedEventAttributes(); a != nil && a.ScheduledEventId == scheduled {
+				attempt = a.Attempt
+			}
 			if a := ev.GetActivityTaskCompletedEventAttributes(); a != nil && a.ScheduledEventId == scheduled {
 				require.NotEmpty(t, a.Identity)
 				require.Equal(t, owner == "rust", a.Identity == "rust-provision")
@@ -370,10 +396,16 @@ func verifyScaling(t *testing.T, ctx context.Context, cli client.Client, owner, 
 				signals++
 			}
 		}
+		if interrupted {
+			require.EqualValues(t, 2, attempt)
+		}
 		require.Equal(t, 1, completed)
 		require.Positive(t, after)
 		require.Equal(t, validation+1, signals)
 		t.Logf("summary counts step=%s total=%d validation=%d", step, signals, validation)
+		if sw != nil {
+			sw.advance(map[string]string{"add": "rust-switch-patch", "patch": "go-switch-remove", "remove": "rust-switch-final"}[step])
+		}
 		t.Logf("verified scaling %s groups=%d completions=%d signals=%d", step, len(expected.ScalingGroups), completed, signals-validation)
 	}
 }

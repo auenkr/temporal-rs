@@ -1,9 +1,6 @@
 name: Store names
 # Compares the store names, store metrics and connection pool metrics of Go and Rust with each SQL plugin.
 on:
-  push:
-    branches: [worker/pgx-store-name, worker/sql-pool-metrics]
-    paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
 
 permissions:

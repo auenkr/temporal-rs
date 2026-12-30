@@ -567,3 +567,175 @@ The focused tests check run, reader, failover version, future transition
 and eviction boundaries. The live runs used warm sender processes.
 They do not establish restart, live resize or missing intermediate delta
 behavior. Manual selector restoration and this note were not rerun.
+
+## Intermediate heartbeat repair and cold sender recovery
+
+[52616441079](https://github.com/auenkr/temporal-rs/actions/runs/52616441079)
+passed at 0dc9db5cf on dacc430a2 with pinned Go
+6f1263af4e13f70502187053004d4680d582e043. Both format patches were
+empty and three Rust replication handler tests passed. Manual selector
+`mapped-cold` uses separate disposable PostgreSQL fixtures for Go → Rust
+and Rust → Go, with 4 source, 8 standby and 2 replica shards. Only the
+standby stream from shard 1 to 5 is faulted.
+
+In both directions the relay disconnected before sending task 1048581.
+The standby had the root but no LastHeartbeat. Warm Verify triggered
+SyncWorkflowState from version 1, transition 1. Both returned a mutation
+containing heartbeat transition 2 while the durable cursor was 1048580.
+The relay held covering ACKs through SQL and local Describe checks on
+all three clusters, then observed cursor 1048582.
+
+The relay withheld task 1048583 before delivery. With sender History
+offline the task bytes and cursor 1048582 were unchanged, both other
+readers had passed the task and standby still held transition 2.
+Before stopping, Go had prepared a delta from 2 and Rust a snapshot.
+Rust chooses a mutation base from earlier Sync frames on the same stream
+in handler/replication.rs. Verify and the separate repair RPC do not
+populate that stream's activity_bases. This can increase payload size.
+
+New sender processes on the same databases reacquired range 2 from 1.
+Both replayed 1048583 as a full snapshot on new streams. All three
+clusters agreed on heartbeat count 2, payload and recorded time before
+ACK release. The slow cursor reached 2097152. Follow-up task 2097153
+used base 3 in both arms, all readers passed it and both withheld tasks
+disappeared naturally. Final heartbeat count was 3 at transition 4.
+
+This covers a controlled sender stop and restart with the receiver
+running. Abrupt power loss, live resizing and other CHASM archetypes
+remain untested here. No runtime or guard changes. The branch-only push
+trigger was removed after the run. Documentation and manual dispatch
+restoration were not rerun.
+
+## Reusing a mapped activity mutation base after Verify
+
+The extra snapshot in 52616441079 came from sender conversion. Pinned Go
+6f1263af4e13f70502187053004d4680d582e043 reads progress by run and target
+cluster in service/history/replication/raw_task_converter.go. The Verify
+path returns early. A later Sync can use LastSyncedTransition from
+progress_cache.go even though no Sync frame preceded it on the new stream.
+Rust retained enough host progress to emit Verify but only searched
+the current stream for mutation bases.
+
+For tracked eventless mapped standalone activities, Rust now falls back
+to the last sent transition for the same reader and workflow key when
+the stream has no earlier base. Sent progress is never an ACK. The
+existing first-sync, force, increasing-count, transition history,
+breakpoint and tombstone checks still gate mutation generation. A
+cold sender without progress sends a snapshot. Generic CHASM remains
+guarded. No persistence or cursor logic changed.
+
+[52618742123](https://github.com/auenkr/temporal-rs/actions/runs/52618742123)
+passed at 967b4f80a. In each arm the relay measured proto.Size of
+ReplicationTask 1048583 at transition 3 twice, before delivery as a
+delta from 2 and after cold sender restart as a snapshot. Go measured
+1167 and 1324 bytes. Rust measured 603 and 1147 bytes, a reduction of
+544 bytes (47%) for this task. These are uncompressed protobuf sizes
+from the same run within each arm. They do not measure throughput,
+CPU, compressed traffic or the size of the historical baseline frame.
+Both arms recovered and cleaned up with cursor 2097154.
+
+[52621109029](https://github.com/auenkr/temporal-rs/actions/runs/52621109029)
+passed at c5e06c665. Manual selector `mapped-delta` delivers the same
+post-repair transition instead of withholding it for `mapped-cold`.
+Go → Rust (1175 bytes) and Rust → Go (600 bytes) applied the delta
+from 2 while ACK 1048584 was held. SQL and local Describe agreed on
+the heartbeat payload, timestamp and count across all three clusters.
+Both reached cursor 1048586 after the follow-up and observed natural
+cleanup. No state or ACK divergence was observed. Both runs had empty
+format patches. Manual trigger restoration and documentation were
+not rerun.
+
+## Lost delta and repeated Verify on a warm sender
+
+[52623539282](https://github.com/auenkr/temporal-rs/actions/runs/52623539282)
+passed at 11cb7a25b on faf6a0d5b with pinned Go
+6f1263af4e13f70502187053004d4680d582e043. Manual selector `mapped-loss`
+first repaired transition 2 from 1. The relay dropped the next delta
+before standby apply and disconnected again after receiving its first
+Verify, before forwarding it. Go → Rust used streams 3, 4 and 5 for
+task 1048583. Rust → Go used 5, 6 and 7 for that same task ID.
+
+Both warm senders remembered transition 3 while the standby still
+stored heartbeat transition 2. The second Verify caused a real
+SyncWorkflowState request from 2. Both returned a mutation. The source
+still held task 1048583 with durable reader cursor 1048582 and no
+covering ACK at repair. SQL and local Describe agreed across all three
+clusters before ACK release. Cursor 1048584 followed, then task 1048585
+used base 3. Both reached 1048586 and naturally removed the two
+faulted tasks with three heartbeats at transition 4.
+
+This exercises repair with a valid older base and warm sender progress.
+It does not force a history breakpoint, cache expiry or a failed repair
+RPC. Cold snapshot fallback remains covered by 52618742123. No runtime
+or generic CHASM changes. Both format patches were empty. Documentation
+and manual trigger restoration were not rerun.
+
+## Transient repair RPC failure after delta loss
+
+[52625771459](https://github.com/auenkr/temporal-rs/actions/runs/52625771459)
+passed at 583a19343 on 8c86b8250 with pinned Go
+6f1263af4e13f70502187053004d4680d582e043. Manual selector `mapped-retry`
+extends `mapped-loss`. After dropping the delta and first Verify, the
+relay obtained a valid SyncWorkflowState reply from transition 2 and
+returned gRPC Unavailable once instead of forwarding that reply.
+The receiver initiated the next request without fixture retries.
+
+Go → Rust replayed Verify on stream 6 after failure on stream 5.
+Rust → Go retried the RPC without another observed Verify and used
+stream 7 for the follow-up. Both attempts in each arm saw identical
+source task 1048583 bytes, range 1, durable reader cursor 1048582,
+no covering ACK and standby heartbeat transition 2. Both successful
+replies contained mutations from 2. SQL and local Describe agreed
+across three clusters before ACK release. The cursor reached 1048584,
+then 1048586 after a mutation from 3. Both faulted tasks disappeared
+naturally and the final heartbeat count was three.
+
+The Rust receiver used an extra stream in this trace. No state loss
+or premature acknowledgement was observed. This tests one transient
+response loss, not sustained outages or retry exhaustion. No runtime
+or generic CHASM guard changes. Format patches were empty. The final
+manual trigger restoration and documentation were not rerun.
+
+## Bounded repair outage after mapped delta loss
+
+Manual selector `mapped-outage` drops valid transition 3 repair replies
+for 30 seconds with Unavailable. Only receiver requests drive retries.
+The original 90-second recovery deadline and service defaults remain.
+
+[52627535906](https://github.com/auenkr/temporal-rs/actions/runs/52627535906)
+at 53f0bb45d failed overall. Go → Rust passed with 15 rejected replies
+on streams 5 through 19, roughly two seconds apart. Stream 20 obtained
+the mutation at 30.040 s. Cursor 1048582, range 1 and task 1048583
+bytes stayed fixed. The follow-up reached 1048586 and cleanup passed.
+Rust propagates repair failure out of consume. The stream supervisor
+in temporal-server/src/services/history/replication.rs removes finished
+handles after scanning and sleeps one second between scans. It has
+no per-task attempt limit in that loop.
+
+Rust → Go exposed a mistaken fixture assertion. It required the cursor
+to stay fixed even when Go reported the first pending task. Pinned Go
+6f1263af4e13f70502187053004d4680d582e043 returns the queue front in
+ExecutableTaskTrackerImpl.LowWatermark. Rust persists that inclusive
+minimum and reports the last acknowledged ID as minimum minus one.
+The corrected check permits movement to the pending ID only when
+the relay observed that exact watermark. It rejects regressions,
+covering ACKs before repair, missing or changed task bytes and shard
+range changes.
+
+[52630202730](https://github.com/auenkr/temporal-rs/actions/runs/52630202730)
+at 865448e0b reran only Rust → Go and passed. Go remained on stream 7
+through 12 failures and recovered at 31.911 s. The relay observed
+1048583 after attempt 1. SQL first showed that pending minimum at
+attempt 4 and still retained identical task bytes in range 1 through
+repair. The cursor reached 1048584 after release and 1048586 after
+the next heartbeat. Both directions matched SQL and local Describe
+before releasing the covering ACK and naturally removed both tasks.
+
+Go's ExecutableTaskImpl.RetryPolicy uses the defaults in
+common/dynamicconfig/constants.go of 1 s initial delay, 1.2 multiplier,
+5 s maximum interval, 80 attempts and 10 minutes expiration. The
+observed RPC counts do not establish exhaustion of that task policy.
+Rust opened more streams in this bounded comparison. Neither arm
+lost state or acknowledged the pending task early. No runtime or
+generic CHASM guard changes. Both format patches were empty. The
+manual-only two-direction selector and documentation were not rerun.

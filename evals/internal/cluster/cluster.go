@@ -476,6 +476,11 @@ func tail(s string, n int) string {
 }
 
 func (c *Cluster) GatewayFrontend(ctx context.Context, config string, auth bool, keys string) error {
+	return c.GatewayFrontendAs(ctx, c.cfg.Impl["frontend"], config, auth, keys)
+}
+
+// GatewayFrontendAs swaps only the Frontend under the same gateway settings.
+func (c *Cluster) GatewayFrontendAs(ctx context.Context, impl, config string, auth bool, keys string) error {
 	previous := c.cfg.Env
 	defer func() { c.cfg.Env = previous }()
 	c.cfg.Env = append(append([]string{}, previous...), "DYNAMIC_CONFIG_FILE_PATH="+config)
@@ -485,7 +490,7 @@ func (c *Cluster) GatewayFrontend(ctx context.Context, config string, auth bool,
 			c.cfg.Env = append(c.cfg.Env, "TEMPORAL_JWT_KEY_SOURCE1=file://"+keys)
 		}
 	}
-	return c.SwapQuotaFrontend(ctx, c.cfg.Impl["frontend"])
+	return c.SwapQuotaFrontend(ctx, impl)
 }
 
 // SwapQuotaFrontend starts a fresh host bucket after the caller has stopped

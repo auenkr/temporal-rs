@@ -4,6 +4,7 @@ use temporal_frontend::chain::ClientCertificate;
 mod nexus;
 mod openapi;
 mod payloads;
+mod query_bytes;
 use crate::startup::Shared;
 use axum::{
     Router,
@@ -219,6 +220,66 @@ impl Decoder for Wire {
     }
 }
 
+fn query_timestamp(raw: &str) -> Result<Json, String> {
+    let utc = temporal_persistence_visibility::sql::CursorTime::parse_rfc3339_nano(raw)?;
+    // grpc-gateway uses this message for either protobuf timestamp bound.
+    if !(-62_135_596_800..=253_402_300_799).contains(&utc.timestamp()) {
+        return Err(format!("{raw} before 0001-01-01"));
+    }
+    let text = temporal_persistence::time::to_rfc3339_nano(utc);
+    Ok(Json::String(text))
+}
+
+#[test]
+fn query_timestamp_normalizes_before_decoding() {
+    for raw in [
+        "2024-02-29T1:02:03,123456789999Z",
+        "2024-02-29T02:32:03.123456789+01:30",
+    ] {
+        let parsed = query_timestamp(raw).unwrap();
+        assert_eq!(parsed, "2024-02-29T01:02:03.123456789Z");
+    }
+    assert!(query_timestamp("0001-01-01T00:00:00+00:01").is_err());
+    assert!(query_timestamp("9999-12-31T23:59:59-00:01").is_err());
+}
+
+#[test]
+fn query_timestamp_bindings() {
+    let (_, routes) = bindings().unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut times = Vec::new();
+    for route in routes {
+        if !matches!(route.verb, Method::GET | Method::DELETE) {
+            continue;
+        }
+        let mut pending = vec![route.method.input()];
+        while let Some(message) = pending.pop() {
+            if !seen.insert(message.full_name().to_owned()) {
+                continue;
+            }
+            for field in message.fields() {
+                if let Kind::Message(child) = field.kind() {
+                    match child.full_name() {
+                        "google.protobuf.Timestamp" | "google.protobuf.Duration" => {
+                            times.push((message.name().to_owned(), field.name().to_owned()));
+                        }
+                        _ => pending.push(child),
+                    }
+                }
+            }
+        }
+    }
+    times.sort();
+    let request = "ListScheduleMatchingTimesRequest";
+    assert_eq!(
+        times,
+        [
+            (request.to_owned(), "end_time".to_owned()),
+            (request.to_owned(), "start_time".to_owned()),
+        ]
+    );
+}
+
 // strconv.ParseInt checks the unsigned magnitude before applying signed bounds.
 fn query_integer(raw: &str, signed: bool, bits: u32) -> Result<Json, String> {
     let error = |reason: &str| {
@@ -284,6 +345,88 @@ fn query_integer_bounds() {
     }
 }
 
+// grpc-gateway normalizes complete field paths before filtering path variables.
+// Unknown fields and invalid descents keep their original spelling.
+fn normalized_query_key(mut message: MessageDescriptor, key: &str) -> Option<String> {
+    let mut parts = key.split('.').peekable();
+    let mut normalized = String::new();
+    while let Some(part) = parts.next() {
+        let field = message
+            .get_field_by_name(part)
+            .or_else(|| message.get_field_by_json_name(part))?;
+        normalized.push_str(field.name());
+        if parts.peek().is_some() {
+            let Kind::Message(child) = field.kind() else {
+                return None;
+            };
+            if field.is_list() || field.is_map() {
+                return None;
+            }
+            normalized.push('.');
+            message = child;
+        }
+    }
+    Some(normalized)
+}
+
+fn bind_query(body: &mut Json, binding: &Binding, text: &str) -> Result<(), Status> {
+    let descriptor = binding.method.input();
+    let mut query = std::collections::BTreeMap::new();
+    for (key, raw) in form_urlencoded::parse(text.as_bytes()) {
+        query.entry(key).or_insert_with(Vec::new).push(raw);
+    }
+    for (key, values) in query {
+        // The pinned gateway prepends a bracketed value to this key's values.
+        let bracket = key
+            .strip_suffix(']')
+            .filter(|s| !s.contains('\n'))
+            .and_then(|s| s.rsplit_once('['));
+        let (key, first) = match bracket {
+            Some((name, value)) => (name, Some(value)),
+            None => (key.as_ref(), None),
+        };
+        let normalized = normalized_query_key(descriptor.clone(), key);
+        let key = normalized.as_deref().unwrap_or(key);
+        if binding.parts.iter().any(|part| {
+            let Some(path) = part.strip_prefix('{').and_then(|p| p.strip_suffix('}')) else {
+                return false;
+            };
+            key == path || key.strip_prefix(path).is_some_and(|s| s.starts_with('.'))
+        }) {
+            continue;
+        }
+        let raw: Vec<_> = first
+            .into_iter()
+            .chain(values.iter().map(|v| v.as_ref()))
+            .collect();
+        parameter(body, descriptor.clone(), key, &raw, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn query_nested_repeated_values_keep_order() {
+    let (_, routes) = bindings().unwrap();
+    let mut count = 0;
+    for route in routes {
+        if route.method.name() != "DescribeTaskQueue" {
+            continue;
+        }
+        let mut body = json!({});
+        let text = concat!(
+            "taskQueue.name=x&taskQueue.name=y&taskQueue.kind=1&",
+            "versions.buildIds=b&versions.buildIds=a&versions.buildIds=b&",
+            "taskQueueTypes=2&taskQueueTypes=1"
+        );
+        bind_query(&mut body, &route, text).unwrap();
+        assert_eq!(body["taskQueue"], json!({"kind": 1}));
+        assert_eq!(body["versions"]["buildIds"], json!(["b", "a", "b"]));
+        assert_eq!(body["taskQueueTypes"], json!([2, 1]));
+        count += 1;
+    }
+    assert_eq!(count, 2);
+}
+
 fn parameter(
     body: &mut Json,
     descriptor: MessageDescriptor,
@@ -308,8 +451,13 @@ fn parameter(
         .entry(field.json_name())
         .or_insert_with(|| old.unwrap_or(Json::Null));
     if let Some(rest) = rest {
-        let Kind::Message(nested) = field.kind() else {
-            return Err(Status::invalid_argument("invalid nested field"));
+        let nested = match field.kind() {
+            Kind::Message(m) if !field.is_list() && !field.is_map() => m,
+            _ => {
+                return Err(Status::invalid_argument(format!(
+                    "invalid path: {key:?} is not a message"
+                )));
+            }
         };
         if entry.is_null() {
             *entry = json!({});
@@ -335,6 +483,7 @@ fn parameter(
                     strconv::quote(raw)
                 ))
             })?),
+            Kind::Bytes if query => Json::String(query_bytes::canonical(raw).map_err(invalid)?),
             Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 if query => {
                 query_integer(raw, true, 32).map_err(invalid)?
             }
@@ -346,6 +495,9 @@ fn parameter(
             }
             Kind::Uint64 | Kind::Fixed64 if query => {
                 query_integer(raw, false, 64).map_err(invalid)?
+            }
+            Kind::Message(m) if query && m.full_name() == "google.protobuf.Timestamp" => {
+                query_timestamp(raw).map_err(invalid)?
             }
             Kind::Enum(descriptor) if query => {
                 // grpc-gateway converts Atoi's machine integer to an int32 enum number.
@@ -414,14 +566,7 @@ async fn invoke(
         serde_json::from_slice(bytes).map_err(|e| Status::invalid_argument(e.to_string()))?
     };
     if method == Method::GET || method == Method::DELETE {
-        let mut query = std::collections::BTreeMap::new();
-        for (key, raw) in form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
-            query.entry(key).or_insert_with(Vec::new).push(raw);
-        }
-        for (key, values) in query {
-            let raw: Vec<&str> = values.iter().map(|value| value.as_ref()).collect();
-            parameter(&mut body, descriptor.clone(), &key, &raw, true)?;
-        }
+        bind_query(&mut body, binding, uri.query().unwrap_or_default())?;
     }
     for (part, actual) in binding.parts.iter().zip(path) {
         if let Some(key) = part.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
