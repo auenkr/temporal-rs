@@ -26,13 +26,27 @@ jobs:
         shell: bash
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/pages.rs
-          cargo test --locked -p temporal-worker --lib closing_target_checkpoint | tee "$RUNNER_TEMP/rust.log"
+          rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/tests.rs
+          cargo test --locked -p temporal-worker --lib closing_target_replay -- --nocapture | tee "$RUNNER_TEMP/rust.log"
           grep 'test result: ok. 1 passed;' "$RUNNER_TEMP/rust.log"
       - working-directory: go
         if: success() || failure()
         shell: bash
         run: |
+          gofmt -d ../evals/worker/testdata/closing/closing_target_test.go
           test -z "$(gofmt -l ../evals/worker/testdata/closing/closing_target_test.go)"
-          go test -v -overlay=../evals/worker/testdata/closing/overlay.json ./service/worker/batcher -run '^TestClosingTargetCheckpoint$' -count=1 | tee "$RUNNER_TEMP/go.log"
-          grep '^--- PASS: TestClosingTargetCheckpoint ' "$RUNNER_TEMP/go.log"
+          go test -v -overlay=../evals/worker/testdata/closing/overlay.json ./service/worker/batcher -run '^TestClosingTargetReplay$' -count=1 | tee "$RUNNER_TEMP/go.log"
+          grep '^--- PASS: TestClosingTargetReplay ' "$RUNNER_TEMP/go.log"
+      - shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          for lang in go rust; do
+            grep '^closing ' "$lang.log" | sort > "$lang.calls"
+          done
+          diff -u go.calls rust.calls
+          for number in {0..10}; do
+            echo "closing explicit w$number r$number"
+            if (( number >= 2 && number < 10 )); then echo "closing query w$number r$number"; fi
+          done | sort > expected
+          cut -d' ' -f1-4 go.calls | sort | diff -u expected -
+          test "$(awk '{print $5}' go.calls | sort -u | wc -l)" = 11
