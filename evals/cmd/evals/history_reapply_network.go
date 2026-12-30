@@ -180,9 +180,23 @@ func (r *childRelay) verify(pid int, taskID int64) error {
 	path := filepath.Join(os.Getenv("RESULTS"), "child-net", fmt.Sprintf("%s.%d.%d", r.child.RunId, pid, taskID))
 	raw, err := os.ReadFile(path)
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	if err != nil || r.calls != 2 || len(lines) != 2 || !strings.Contains(lines[0], "Unavailable") || strings.Contains(lines[0], "connection refused") || !strings.Contains(lines[1], "NotFound") {
+	if err != nil || r.calls != 2 || !validChildSender(lines) {
 		return fmt.Errorf("sender pid=%d task=%d answers=%q calls=%d: %v", pid, taskID, raw, r.calls, err)
 	}
-	fmt.Printf("child network verified pid=%d task=%d calls=%d sender=%q\n", pid, taskID, r.calls, raw)
+	fmt.Printf("child network verified pid=%d task=%d calls=%d senderResults=%d sender=%q\n", pid, taskID, r.calls, len(lines), raw)
 	return nil
+}
+
+// A sender can observe a canceled transport operation between the dropped
+// response and reconnect without delivering another RPC to the relay.
+func validChildSender(lines []string) bool {
+	if len(lines) == 2 && lines[0] == "*serviceerror.Unavailable error reading from server: EOF" {
+		return strings.HasPrefix(lines[1], "*serviceerror.NotFound ")
+	}
+	if len(lines) != 2 && len(lines) != 3 {
+		return false
+	}
+	return lines[0] == `Err(Status { code: Unavailable, message: "transport error", source: None })` &&
+		(len(lines) == 2 || lines[1] == `Err(Status { code: Unavailable, message: "operation was canceled", source: None })`) &&
+		strings.HasPrefix(lines[len(lines)-1], "Err(Status { code: NotFound,")
 }

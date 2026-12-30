@@ -162,6 +162,7 @@ jobs:
           flags=()
           if [[ "$REAPPLY_CHILD_NETWORK" == true ]]; then
             [[ "$REAPPLY_CHILD_SWAP" == false && "$REAPPLY_CHILD_REDIRECT" == false ]] || exit 1
+            go -C evals test ./cmd/evals -run ^TestChildSenderResults$ -count=1
             python3 evals/scripts/child-network.py
             flags+=("-overlay=$RESULTS/child-overlay.json")
           fi
@@ -342,7 +343,7 @@ jobs:
         if: env.REAPPLY_EXTERNAL_RESET == 'true' || env.REAPPLY_CHILD_NETWORK == 'true' || env.REAPPLY_CHILD_SWAP == 'true' || env.REAPPLY_CHILD_REDIRECT == 'true' || env.REAPPLY_CURRENT_RESET == 'true' || env.REAPPLY_PUBLIC_RESET == 'true' || env.REAPPLY_UPDATE_CALLBACKS == 'true' || env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
         run: |
           set -eo pipefail
-          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_external,reapply_child,reapply_network,reapply_close,reapply_options,reapply_clock,reapply_callbacks,reapply_update_callbacks,reapply_update_delivery,reapply_updates,reapply_delivery,reapply_public,reapply_sdk}.go evals/cmd/evals/replication_reapply.go | tee results/format.patch
+          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_external,reapply_child,reapply_network,reapply_network_test,reapply_close,reapply_options,reapply_clock,reapply_callbacks,reapply_update_callbacks,reapply_update_delivery,reapply_updates,reapply_delivery,reapply_public,reapply_sdk}.go evals/cmd/evals/replication_reapply.go | tee results/format.patch
           (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/{engine/child,engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,callbacks/update,chasm,options,reset,time_skipping}}.rs)
           (cd rust && rustfmt --edition 2024 --config skip_children=true --check crates/temporal-history/src/{engine/reset,workflow/mutable_state/mod}.rs)
           test ! -s results/format.patch
