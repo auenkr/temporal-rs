@@ -10,7 +10,7 @@ import (
 	wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/worker"
-    "go.temporal.io/server/common/sdk"
+	"go.temporal.io/server/common/sdk"
 )
 
 func timerMode() bool { return os.Getenv("CONTROLLER_TIMERS") == "1" }
@@ -45,15 +45,15 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 		fired, armed, signals = 0, 0, 0
 		calls = nil
 		var completed int
-		var pullID,resizeID int64
+		var pullID, resizeID int64
 		for _, ev := range s.history(run).Events {
 			require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
-			if a:=ev.GetActivityTaskFailedEventAttributes();a!=nil{
-                require.True(t,driftResize())
-                require.NotZero(t,resizeID)
-                require.Equal(t,resizeID,a.ScheduledEventId)
-                require.Equal(t,"StaleResize",a.Failure.GetApplicationFailureInfo().GetType())
-            }
+			if a := ev.GetActivityTaskFailedEventAttributes(); a != nil {
+				require.True(t, driftResize())
+				require.NotZero(t, resizeID)
+				require.Equal(t, resizeID, a.ScheduledEventId)
+				require.Equal(t, "StaleResize", a.Failure.GetApplicationFailureInfo().GetType())
+			}
 			require.Nil(t, ev.GetActivityTaskTimedOutEventAttributes())
 			if ev.GetTimerStartedEventAttributes() != nil {
 				armed++
@@ -63,7 +63,9 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 			}
 			if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
 				calls = append(calls, a.ActivityType.Name)
-                if a.ActivityType.Name=="UpdateWorkerSetSize"{resizeID=ev.EventId}
+				if a.ActivityType.Name == "UpdateWorkerSetSize" {
+					resizeID = ev.EventId
+				}
 				if a.ActivityType.Name == "PullStats" {
 					pullID = ev.EventId
 				}
@@ -86,17 +88,17 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 			}
 			if a := ev.GetSignalExternalWorkflowExecutionInitiatedEventAttributes(); a != nil {
 				require.Equal(t, "sync-validation-status", a.SignalName)
-                if driftResize(){
-                    var status wci.ValidationStatus
-                    require.NoError(t,sdk.PreferProtoDataConverter.FromPayloads(a.Input,&status))
-                    if signals==0{
-                        require.Equal(t,"failed",string(status.Status))
-                        require.Equal(t,"observed capacity changed",status.ErrMessage)
-                    }else{
-                        require.Equal(t,"success",string(status.Status))
-                        require.Empty(t,status.ErrMessage)
-                    }
-                }
+				if driftResize() {
+					var status wci.ValidationStatus
+					require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &status))
+					if signals == 0 {
+						require.Equal(t, "failed", string(status.Status))
+						require.Equal(t, "observed capacity changed", status.ErrMessage)
+					} else {
+						require.Equal(t, "success", string(status.Status))
+						require.Empty(t, status.ErrMessage)
+					}
+				}
 				signals++
 			}
 		}
@@ -108,7 +110,11 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 	}
 	require.Equal(t, 4, armed)
 	require.Equal(t, 2, fired)
-	if driftResize(){require.Equal(t,2,signals)}else{require.Equal(t,1,signals)}
+	if driftResize() {
+		require.Equal(t, 2, signals)
+	} else {
+		require.Equal(t, 1, signals)
+	}
 	require.Equal(t, timerCalls(), calls)
 	after := s.dump()
 	require.Equal(t, prior.Spec, after.Spec)

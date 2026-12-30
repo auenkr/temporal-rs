@@ -166,15 +166,15 @@ func (s *controllerSwitch) advance(next string) {
 	var last string
 	for _, ev := range hist.Events {
 		require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
-		if a:=ev.GetActivityTaskFailedEventAttributes();a!=nil{
-            require.True(t,driftResize())
-            require.NotZero(t,resizeID)
-            require.Equal(t,resizeID,a.ScheduledEventId)
-            require.Equal(t,s.identity,a.Identity)
-            require.Equal(t,"StaleResize",a.Failure.GetApplicationFailureInfo().GetType())
-            require.Equal(t,"observed capacity changed",a.Failure.Message)
-            stale++
-        }
+		if a := ev.GetActivityTaskFailedEventAttributes(); a != nil {
+			require.True(t, driftResize())
+			require.NotZero(t, resizeID)
+			require.Equal(t, resizeID, a.ScheduledEventId)
+			require.Equal(t, s.identity, a.Identity)
+			require.Equal(t, "StaleResize", a.Failure.GetApplicationFailureInfo().GetType())
+			require.Equal(t, "observed capacity changed", a.Failure.Message)
+			stale++
+		}
 		if a := ev.GetWorkflowExecutionStartedEventAttributes(); a != nil {
 			require.Equal(t, switchQueue, a.TaskQueue.Name)
 		}
@@ -218,8 +218,10 @@ func (s *controllerSwitch) advance(next string) {
 		if lostResize() {
 			require.Equal(t, 1, retried)
 		}
-		if driftResize(){require.Equal(t,1,stale)}
-        require.Equal(t, len(timerCalls())+2, checks+stale)
+		if driftResize() {
+			require.Equal(t, 1, stale)
+		}
+		require.Equal(t, len(timerCalls())+2, checks+stale)
 		require.Equal(t, 4, timers)
 		require.Equal(t, append(timerCalls(), "ValidateSpec", "InvokeWorkersToRegisterTaskQueues"), actions)
 	} else {
