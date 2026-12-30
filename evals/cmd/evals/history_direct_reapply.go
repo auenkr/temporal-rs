@@ -261,6 +261,18 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			}
 		}
 	}
+	if os.Getenv("REAPPLY_EXTERNAL_RESET") == "true" {
+		if mode != "sender" || active.address != "127.0.0.1:7233" {
+			return fmt.Errorf("external reset requires isolated Rust and Go peers")
+		}
+		for _, exclude := range []bool{false, true} {
+			for _, target := range []string{"RUST_SERVER", "GO_SERVER"} {
+				if err := resetExternalSignal(ctx, active, db, name, target, exclude); err != nil {
+					return fmt.Errorf("external reset target=%s exclude=%t: %w", target, exclude, err)
+				}
+			}
+		}
+	}
 	if os.Getenv("REAPPLY_CHILD_SWAP") == "true" {
 		if mode != "sender" || active.address != "127.0.0.1:7233" {
 			return fmt.Errorf("child swap requires isolated Rust and Go peers")

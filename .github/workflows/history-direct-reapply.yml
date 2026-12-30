@@ -2,9 +2,13 @@ name: History direct ReapplyEvents
 on:
   workflow_call:
   push:
-    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen, wip/dec30-6d9c48-external-reset]
   workflow_dispatch:
     inputs:
+      external_reset:
+        type: boolean
+        description: Reset after external signal delivery across both History swaps
+        default: false
       child_network:
         type: boolean
         description: Drop the successful response on loopback with History alive
@@ -83,7 +87,7 @@ jobs:
       fail-fast: false
       matrix:
         reset_id: ${{ fromJSON((inputs.current_reset || inputs.reset_ids || inputs.public_reset) && '["default","rollback"]' || '[""]') }}
-        history: ${{ fromJSON((inputs.child_network || inputs.child_response || inputs.child_ack || inputs.child_crash || inputs.child_swap || inputs.child_retention || inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON((inputs.external_reset || github.ref_name == 'wip/dec30-6d9c48-external-reset' || inputs.child_network || inputs.child_response || inputs.child_ack || inputs.child_crash || inputs.child_swap || inputs.child_retention || inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -112,6 +116,7 @@ jobs:
       REAPPLY_RESET_ID: ${{ matrix.reset_id }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
+      REAPPLY_EXTERNAL_RESET: ${{ (inputs.external_reset || github.ref_name == 'wip/dec30-6d9c48-external-reset') && 'true' || 'false' }}
       REAPPLY_CHILD_NETWORK: ${{ inputs.child_network && 'true' || 'false' }}
       REAPPLY_CHILD_RESPONSE: ${{ inputs.child_response && 'true' || 'false' }}
       REAPPLY_CHILD_ACK: ${{ (inputs.child_response || inputs.child_ack) && 'true' || 'false' }}
@@ -181,6 +186,13 @@ jobs:
           printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/reapply.trace"
           expected=8
+          if [[ "$REAPPLY_EXTERNAL_RESET" == true ]]; then
+            for target in GO_SERVER RUST_SERVER; do
+              for exclude in false true; do
+                test "$(grep -c "^external reset verified target=$target exclude=$exclude " "$RESULTS/reapply.trace")" = 1
+              done
+            done
+          fi
           proof="child linkage preserved"
           if [[ "$REAPPLY_CHILD_ACK" == true ]]; then
             proof="child acknowledgement recovered"
@@ -283,10 +295,10 @@ jobs:
           fi
           test "$(grep -c '^ReapplyEvents peer=127.0.0.1:7234 ' "$RESULTS/reapply.trace")" -eq "$expected"
       - name: Check formatting of direct reapplication
-        if: env.REAPPLY_CHILD_NETWORK == 'true' || env.REAPPLY_CHILD_SWAP == 'true' || env.REAPPLY_CHILD_REDIRECT == 'true' || env.REAPPLY_CURRENT_RESET == 'true' || env.REAPPLY_PUBLIC_RESET == 'true' || env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
+        if: env.REAPPLY_EXTERNAL_RESET == 'true' || env.REAPPLY_CHILD_NETWORK == 'true' || env.REAPPLY_CHILD_SWAP == 'true' || env.REAPPLY_CHILD_REDIRECT == 'true' || env.REAPPLY_CURRENT_RESET == 'true' || env.REAPPLY_PUBLIC_RESET == 'true' || env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
         run: |
           set -eo pipefail
-          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_child,reapply_network,reapply_close,reapply_options,reapply_callbacks,reapply_updates,reapply_delivery,reapply_public,reapply_sdk}.go evals/cmd/evals/replication_reapply.go | tee results/format.patch
+          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_external,reapply_child,reapply_network,reapply_close,reapply_options,reapply_callbacks,reapply_updates,reapply_delivery,reapply_public,reapply_sdk}.go evals/cmd/evals/replication_reapply.go | tee results/format.patch
           (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/{engine/child,engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,chasm,options,reset}}.rs)
           test ! -s results/format.patch
       - if: always()
