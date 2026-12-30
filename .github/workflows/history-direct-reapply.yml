@@ -17,6 +17,10 @@ on:
         type: boolean
         description: Compare disabled and cleared time-skipping options with pinned Go History
         default: false
+      child_crash:
+        type: boolean
+        description: Kill History after durable child completion before the parent RPC
+        default: false
       child_swap:
         type: boolean
         description: Replace History before child completion with retained and deleted parents
@@ -79,7 +83,7 @@ jobs:
       fail-fast: false
       matrix:
         reset_id: ${{ fromJSON((inputs.current_reset || inputs.reset_ids || inputs.public_reset) && '["default","rollback"]' || '[""]') }}
-        history: ${{ fromJSON((inputs.child_swap || inputs.child_retention || inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.update_delivery || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON((inputs.child_crash || inputs.child_swap || inputs.child_retention || inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.update_delivery || inputs.update_callbacks || inputs.remote_clock || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -111,7 +115,8 @@ jobs:
       REAPPLY_RESET_ID: ${{ matrix.reset_id }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
-      REAPPLY_CHILD_SWAP: ${{ inputs.child_swap && 'true' || 'false' }}
+      REAPPLY_CHILD_CRASH: ${{ inputs.child_crash && 'true' || 'false' }}
+      REAPPLY_CHILD_SWAP: ${{ (inputs.child_crash || inputs.child_swap) && 'true' || 'false' }}
       REAPPLY_CHILD_RETENTION: ${{ inputs.child_retention && 'true' || 'false' }}
       REAPPLY_CHILD_REDIRECT: ${{ (inputs.child_retention || inputs.child_redirect) && 'true' || 'false' }}
       REAPPLY_REMOTE_UPDATES: ${{ (inputs.reset_ids || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && 'true' || 'false' }}
@@ -134,7 +139,12 @@ jobs:
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           mkdir -p bin results
           go -C evals build -o ../bin/evals ./cmd/evals
-          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
+          flags=()
+          if [[ "$REAPPLY_CHILD_CRASH" == true ]]; then
+            python3 evals/scripts/child-notification-gate.py
+            flags+=("-overlay=$RESULTS/child-overlay.json")
+          fi
+          CGO_ENABLED=0 go -C go build "${flags[@]}" -o "$GO_SERVER" ./cmd/server
           CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         if: matrix.history == 'rust'
@@ -145,6 +155,9 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --bin temporal-server
+          if [[ "$REAPPLY_CHILD_CRASH" == true ]]; then
+            git restore crates/temporal-server/src/services/history/transfer.rs
+          fi
       - name: Compare active History with its fresh Go successor
         working-directory: evals
         run: |
@@ -163,6 +176,11 @@ jobs:
           fi
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/reapply.trace"
           expected=8
+          if [[ "$REAPPLY_CHILD_CRASH" == true ]]; then
+            test "$(grep -c "^child SIGKILL source=GO_SERVER " "$RESULTS/reapply.trace")" = 2
+            test "$(grep -c "^child SIGKILL source=RUST_SERVER " "$RESULTS/reapply.trace")" = 2
+            test "$(grep -c "^held child close " "$RESULTS/reapply.trace")" = 8
+          fi
           children=0
           removed=0
           if [[ "$REAPPLY_CHILD_REDIRECT" == true ]]; then children=2; fi
@@ -279,4 +297,6 @@ jobs:
             results/reapply-target.json
             results/namespace-logs/active-history-go.log
             results/namespace-logs/active-reapply-takeover.log
+            results/child-gate/*
+            results/namespace-logs/active-reset-sdk-GO_SERVER.log
           retention-days: 7
