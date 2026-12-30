@@ -94,11 +94,12 @@ before or during the final child run's first workflow task. Wait for the
 child's persisted cancellation flag before completing a held task. Only
 the child chain is sent to the receiver.
 
-The exception requires a direct child in the same namespace.
-The request sender must match both parent and root in the start and
-snapshot. The child-start initiation ID and version must match across
-both records. The cancellation itself has zero initiation ID, empty
-cause and history-service identity. Nested children, retry and cron chains,
+The exception requires a child in the same namespace as its parent.
+The request sender must match the immediate parent in the start and
+snapshot. For direct children this is also the root. The child-start
+initiation ID and version must match across both records. The
+cancellation itself has zero initiation ID, empty
+cause and history-service identity. Retry and cron chains,
 requests from the system policy workflow and unflushed buffers remain
 outside this case. The receiver does not fetch the parent history.
 
@@ -141,3 +142,27 @@ Each receiver covered 63 orders and 161 histories, including 18 orders
 and 46 histories for parent close. Both task states passed tail-first
 delivery `[2 0 1]`. Duplicate and stale replays preserved ancestry,
 history branches and current ownership without another fetch.
+
+## Nested parent close
+
+At Go `6f1263af4e13f70502187053004d4680d582e043`,
+`service/history/transfer_queue_active_task_executor.go:1175` takes the
+child's root from the parent's persisted root. At line 2275 the cancel
+request instead names the immediate parent. `workflow/mutable_state_impl.go:6730`
+copies both identities separately through Continue-As-New.
+
+The nested fixtures start a root, middle child and leaf, terminate the
+middle child and wait for cancellation before cleaning up the root.
+Only leaf snapshots are replicated. The receiver checks each ancestor
+against the start and stored metadata, including across linked runs.
+Both identifiers must agree for a direct parent or both must differ
+for a nested one. Neither ancestor can name a known leaf run. A distinct
+root cannot authorize cancellation. This checks consistency without
+fetching or independently reconstructing either ancestor's history.
+
+[Focused cancellation run 52846214678](https://github.com/auenkr/temporal-rs/actions/runs/52846214678)
+on `24f67e8b3` passed 22 Rust tests and all 18 comparison jobs. Each
+receiver checked 81 orders and 207 run histories. Nested cancellation
+accounted for 18 orders and 46 histories per receiver, before and during
+a started task. Both receivers retained the terminal leaf after duplicate
+and stale deliveries, including tail-first order `[2 0 1]`.
