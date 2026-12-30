@@ -15,3 +15,9 @@ The two selected cases compare the untouched pair and watermark while the
 first reply is held, then check recovery, callback ordering and both run IDs.
 The two fresh cases remain controls. Go-to-Go is the baseline for Go-to-Rust,
 Rust-to-Go and Rust-to-Rust.
+
+Go also re-enables a deferred start when no pending or running start remains.
+The unblocked case imports a deferred BUFFER_ONE followed by fresh SKIP,
+BUFFER_ONE and BUFFER_ONE. The former waiter must lead, the first new
+BUFFER_ONE must wait and the other two must count as skipped. Only a single
+leading deferred BUFFER_ONE followed by fresh starts is accepted on this path.

@@ -90,6 +90,9 @@ pub fn initialize_migration(
         if invoker.buffered_starts[0].attempt == 1 {
             retry::add_tasks(ctx, inv)?;
         } else {
+            if invoker.buffered_starts[0].attempt == -1 {
+                ctx.data_mut(inv)?.buffered_starts[0].attempt = 0;
+            }
             buffer::schedule(ctx, inv)?;
         }
     }

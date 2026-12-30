@@ -39,10 +39,13 @@ pub(super) fn importable(i: &InvokerState) -> bool {
     let selected = matches!(i.buffered_starts.as_slice(), [pending, deferred]
         if pending.attempt == 1 && deferred.attempt == -1
             && deferred.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32);
+    let unblocked = matches!(i.buffered_starts.as_slice(), [first, rest @ ..]
+        if first.attempt == -1 && first.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32
+            && rest.iter().all(|start| start.attempt == 0));
     let mut requests = std::collections::HashSet::new();
     let mut workflows = std::collections::HashSet::new();
     i.buffered_starts.iter().all(|b| {
-        (selected || b.attempt == 0)
+        (selected || unblocked || b.attempt == 0)
             && b.run_id.is_empty()
             && b.start_time.is_none()
             && !b.has_callback

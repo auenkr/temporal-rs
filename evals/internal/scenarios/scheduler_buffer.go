@@ -28,6 +28,7 @@ func SchedulerMixed(original string) []Scenario {
 		schedulerScenario(original, "scheduler_mixed_buffer"),
 		schedulerScenario(original, "scheduler_selected_skip"),
 		schedulerScenario(original, "scheduler_selected_buffer"),
+		schedulerScenario(original, "scheduler_unblocked_buffer"),
 	}
 }
 func SchedulerPublic(original string) []Scenario {
@@ -53,6 +54,9 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer}
 	case "scheduler_selected_buffer":
 		policies = []enumspb.ScheduleOverlapPolicy{buffer, buffer}
+	case "scheduler_unblocked_buffer":
+		policies = []enumspb.ScheduleOverlapPolicy{buffer, skip, buffer, buffer}
+		deferredIndex = 2
 	case "scheduler_collision":
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer, skip, skip, buffer}
 	case "scheduler_mixed_skip", "scheduler_patch", "scheduler_public", "scheduler_public_trace":
@@ -113,6 +117,9 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	if selected {
 		batch[0].Attempt, batch[1].Attempt = 1, -1
 		seed.State.InvokerState.LastProcessedTime = timestamppb.New(now)
+	}
+	if name == "scheduler_unblocked_buffer" {
+		batch[0].Attempt = -1
 	}
 	if !live {
 		seed.State.InvokerState.BufferedStarts = batch
