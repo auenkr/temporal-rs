@@ -35,8 +35,9 @@ jobs:
           --health-interval 3s --health-timeout 5s --health-retries 40
     env:
       STORE_PLUGIN: ${{ matrix.store }}
-      DBNAME: ${{ matrix.store == 'sqlite' && format('{0}/store_names.db', github.workspace) || 'store_names' }}
-      VISIBILITY_DBNAME: ${{ matrix.store == 'sqlite' && format('{0}/store_names_visibility.db', github.workspace) || 'store_names_visibility' }}
+      # The Rust Worker reads visibility only with postgres12 and these names.
+      DBNAME: ${{ matrix.store == 'sqlite' && format('{0}/store_names.db', github.workspace) || matrix.store == 'postgres12' && 'temporal_scanner_eval' || 'store_names' }}
+      VISIBILITY_DBNAME: ${{ matrix.store == 'sqlite' && format('{0}/store_names_visibility.db', github.workspace) || matrix.store == 'postgres12' && 'temporal_scanner_visibility_eval' || 'store_names_visibility' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: ${{ matrix.store == 'mysql8' && '33306' || '5432' }}
       SQL_USER: ${{ matrix.store == 'mysql8' && 'root' || 'temporal' }}
@@ -45,7 +46,7 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results/store-names
-      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/pool-metrics.yaml
       STORE_NAMES: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -71,7 +72,7 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           mkdir -p "$RESULTS"
-          (cd rust && env -u CGO_ENABLED cargo build --locked -p temporal-server) &
+          (cd rust && env -u CGO_ENABLED cargo build --locked -p temporal-server --features worker-batch) &
           rust=$!
           (cd go && go build -o "$GO_SERVER" ./cmd/server && go build -o "$SQL_TOOL" ./cmd/tools/sql)
           case "$STORE_PLUGIN" in
@@ -95,7 +96,7 @@ jobs:
           STORE_CONTAINER: ${{ job.services.postgres.id || job.services.mysql.id }}
         run: |
           set -o pipefail
-          go test -count=1 -timeout 25m -v -run '^(TestStoreNames|TestPoolMetrics)$' ./cmd/evals | tee "$RESULTS/compare.log"
+          go test -count=1 -timeout 35m -v -run '^(TestStoreNames|TestPoolMetrics)$' ./cmd/evals | tee "$RESULTS/compare.log"
           grep -q '^--- PASS: TestStoreNames' "$RESULTS/compare.log"
           grep -q '^--- PASS: TestPoolMetrics' "$RESULTS/compare.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

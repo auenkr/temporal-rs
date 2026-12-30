@@ -1,0 +1,3 @@
+# The build ID scavenger is the only part of the Rust Worker without writes that reads visibility.
+worker.buildIdScavengerEnabled:
+  - value: true
