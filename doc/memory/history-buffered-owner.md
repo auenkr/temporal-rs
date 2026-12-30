@@ -902,3 +902,35 @@ Connection age jitter can move rollover outside the asserted window.
 This run covers one rollover per arm. It does not establish a global
 retry cap across repeated reconnects. No runtime changes. Manual-only
 workflow restoration and documentation were not rerun.
+
+## Two stock connection rollovers during one repair outage
+
+[52658628080](https://github.com/auenkr/temporal-rs/actions/runs/52658628080)
+passed at a62005796 on 626adeb17 with Go
+6f1263af4e13f70502187053004d4680d582e043. Manual selector
+`mapped-repeat` keeps stock Frontend connection age and retry policy.
+Only this case uses a 13-minute observation bound, a 16-minute eager
+activity timeout, an 18-minute per-arm limit and a 50-minute job.
+The relay requires two actual max_age GOAWAYs after 55–79 rejected
+repairs per delivery, then rejects three more replies before release.
+It checks the first retry interval on each replacement stream.
+
+* Go → Rust used streams 5, 6 and 9. The three deliveries saw 73, 68
+  and 3 failures. Backoff restarted at 0.906 s and 1.049 s. Repair
+  succeeded after 144 failures in 605.493 s.
+* Go → Go used streams 7, 8 and 10. The deliveries saw 76, 75 and 3
+  failures. Backoff restarted at 1.023 s and 0.933 s. Repair succeeded
+  after 154 failures in 649.548 s.
+
+Both arms exceeded 80 aggregate attempts and 10 minutes across
+deliveries. No single delivery exhausted its budget. The original
+task bytes and range 1 survived both rollovers. The inclusive cursor
+remained at or below task 1048583 until repair. All three clusters
+agreed on the heartbeat before ACK release. Cursors passed 1048583
+and reached 1048586 after the follow-up. Both faulted tasks disappeared
+naturally. Legacy and v2 DLQs were empty at final inspection.
+
+All six focused Rust tests passed with empty format patches. Stock
+connection age jitter can move a rollover outside the required window.
+This does not bound recovery during indefinite disconnection. No
+runtime changes. Manual-only restoration and notes were not rerun.
