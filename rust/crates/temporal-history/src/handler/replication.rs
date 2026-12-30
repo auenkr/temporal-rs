@@ -540,12 +540,21 @@ impl Sender {
         if !history.target_clusters.is_empty() && !history.target_clusters.contains(&self.remote) {
             return Ok(None);
         }
-        HistoryReader {
+        let next_event_id = history.next_event_id;
+        let mut payload = HistoryReader {
             shard: &*self.shard,
         }
         .read(key, history, task.task_id, task.visibility_time)
-        .await
-        .map(Some)
+        .await?;
+        if self.lanes.len() == 2
+            && let Some(Attributes::HistoryTaskAttributes(attrs)) = &mut payload.attributes
+            && attrs.base_execution_info.is_none()
+            && attrs.new_run_id.is_empty()
+            && let [item] = attrs.version_history_items.as_mut_slice()
+        {
+            item.event_id = next_event_id - 1;
+        }
+        Ok(Some(payload))
     }
 }
 

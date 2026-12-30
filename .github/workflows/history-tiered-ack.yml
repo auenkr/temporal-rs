@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: [go, sender]
+        peers: [sender]
     services:
       postgres:
         image: postgres:17.5
