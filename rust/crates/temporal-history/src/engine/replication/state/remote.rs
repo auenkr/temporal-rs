@@ -99,7 +99,9 @@ impl RootBatch {
                 ) && !expected_successor.is_empty()
                     && cron_start(attrs);
                 let cron_tail = status == WorkflowExecutionStatus::Canceled
-                    && (cron_start(attrs) || unlimited_cron_retry(attrs));
+                    && (cron_start(attrs)
+                        || unlimited_cron_retry(attrs)
+                        || (attrs.parent_workflow_execution.is_some() && cron_run(attrs)));
                 if (attrs.continued_execution_run_id.is_empty() && !cron_root)
                     || crate::time::from_proto_duration(attrs.first_workflow_task_backoff.as_ref())
                         <= crate::time::Duration::ZERO
@@ -595,7 +597,8 @@ fn missing_cron_retry(
     } else {
         return false;
     };
-    incoming.attempt > 1
+    let child_root = incoming.attempt == 1 && !incoming.parent_workflow_id.is_empty();
+    (incoming.attempt > 1 || child_root)
         && incoming.new_execution_run_id == tail.continued_execution_run_id
         && incoming.last_running_clock > 0
         && incoming.last_running_clock < owner.last_running_clock
@@ -703,10 +706,15 @@ fn follows_child_cron(
     close: &HistoryEvent,
     next: &WorkflowExecutionStartedEventAttributes,
 ) -> bool {
+    let policy_matches = if info.has_retry_policy {
+        matching_retry_policy(info, next)
+    } else {
+        next.retry_policy.is_none()
+    };
     valid_child_parent(info, next)
         && cron_start(next)
         && next.cron_schedule == info.cron_schedule
-        && next.retry_policy.is_none()
+        && policy_matches
         && next.continued_execution_run_id == info.original_execution_run_id
         && next.continued_failure.is_none()
         && WorkflowExecutionCompletedEventAttributes::of(close)
@@ -818,8 +826,7 @@ impl WorkflowApi {
         let child = !info.parent_workflow_id.is_empty();
         let cron_cancel = child
             && !info.cron_schedule.is_empty()
-            && !info.has_retry_policy
-            && info.attempt == 1
+            && (info.attempt == 1 || (info.has_retry_policy && info.attempt > 1))
             && successor
             && !linked
             && info.cancel_requested
@@ -895,7 +902,7 @@ impl WorkflowApi {
             && !fork
             && !linked
             && (!scheduled || cron_cancel)
-            && (retry_cancel || (!info.has_retry_policy && info.attempt == 1))
+            && (cron_cancel || retry_cancel || (!info.has_retry_policy && info.attempt == 1))
             && matches!(last.event_id, 5 | 6 | 9)
             && info.cancel_requested == (last.event_id != 5);
         match execution.status() {
@@ -932,9 +939,8 @@ impl WorkflowApi {
         let parent_close = child && cancellation && info.cancel_requested;
         let recurring_child = child
             && cron
-            && !combined
             && linked
-            && cron_close
+            && (cron_close || cron_timeout)
             && !info.cancel_requested
             && last.version == namespace.failover_version();
         let retrying_child = child_retry
@@ -1260,6 +1266,11 @@ impl WorkflowApi {
                 if retrying_child {
                     return follows_retry(next);
                 }
+                if cron_timeout {
+                    return valid_child_parent(info, next)
+                        && next.continued_execution_run_id == execution.run_id
+                        && follows_cron_timeout(start, next);
+                }
                 if failed_cron {
                     return valid_child_parent(info, next)
                         && next.continued_execution_run_id == execution.run_id
@@ -1352,10 +1363,14 @@ impl WorkflowApi {
                                 && !successor
                                 && status == WorkflowExecutionStatus::Canceled
                                 && owner.cancel_requested
-                                && cron_start(tail)
                                 && tail.cron_schedule == info.cron_schedule
-                                && tail.retry_policy.is_none()
+                                && tail.retry_policy == start.retry_policy
                                 && valid_child_parent(info, tail)
+                                && if combined && (failed_cron || cron_timeout) {
+                                    missing_cron_retry(info, start, owner, tail)
+                                } else {
+                                    cron_start(tail)
+                                }
                         } else if continued_child {
                             current
                                 && !successor
@@ -2249,6 +2264,21 @@ mod tests {
         owner.last_running_clock = 40;
         next.continued_execution_run_id = "other".into();
         assert!(!missing_cron_retry(&incoming, &second, &owner, &next));
+        let mut first = WorkflowExecutionInfo {
+            attempt: 1,
+            retry_maximum_attempts: 2,
+            new_execution_run_id: "second".into(),
+            last_running_clock: 10,
+            ..Default::default()
+        };
+        next.continued_execution_run_id = "second".into();
+        next.retry_policy = root.retry_policy.clone();
+        owner.retry_maximum_attempts = 2;
+        assert!(!missing_cron_retry(&first, &root, &owner, &next));
+        first.parent_workflow_id = "parent".into();
+        assert!(missing_cron_retry(&first, &root, &owner, &next));
+        owner.attempt = 2;
+        assert!(!missing_cron_retry(&first, &root, &owner, &next));
     }
 
     #[test]
