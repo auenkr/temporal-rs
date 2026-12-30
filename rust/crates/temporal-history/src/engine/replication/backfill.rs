@@ -215,7 +215,7 @@ pub(super) async fn current_successor(
         version,
         incoming_previous,
         |_| true,
-        |_, _| false,
+        |_, _, _| false,
     )
     .await
 }
@@ -227,7 +227,11 @@ pub(super) async fn checked_current_successor(
     version: i64,
     incoming_previous: Option<&str>,
     valid_child: impl FnOnce(&WorkflowExecutionStartedEventAttributes) -> bool,
-    allow_gap: impl Fn(&WorkflowExecutionInfo, &WorkflowExecutionStartedEventAttributes) -> bool,
+    allow_gap: impl Fn(
+        WorkflowExecutionStatus,
+        &WorkflowExecutionInfo,
+        &WorkflowExecutionStartedEventAttributes,
+    ) -> bool,
 ) -> Result<Option<Late>> {
     let mut req = WorkflowKeyRequest {
         shard_id: shard.shard_id(),
@@ -341,8 +345,7 @@ pub(super) async fn checked_current_successor(
         // If that intermediate exists, always walk and validate it normally.
         missing_child_allowed = child.is_none()
             && record.state.execution_state.state() == State::Completed
-            && record.state.execution_state.status() == WorkflowExecutionStatus::TimedOut
-            && allow_gap(info, start);
+            && allow_gap(record.state.execution_state.status(), info, start);
         child = Some(std::mem::replace(&mut req.run_id, previous.clone()));
     }
 }

@@ -369,6 +369,28 @@ fn missing_timeout_retry(
         && valid_timeout_attempt(start, owner)
 }
 
+fn missing_cron_retry(
+    incoming: &WorkflowExecutionInfo,
+    start: &WorkflowExecutionStartedEventAttributes,
+    owner: &WorkflowExecutionInfo,
+    tail: &WorkflowExecutionStartedEventAttributes,
+) -> bool {
+    incoming.attempt == 2
+        && incoming.retry_maximum_attempts == 3
+        && incoming.new_execution_run_id == tail.continued_execution_run_id
+        && incoming.last_running_clock > 0
+        && incoming.last_running_clock < owner.last_running_clock
+        && owner.attempt == 1
+        && owner.has_retry_policy
+        && owner.retry_maximum_attempts == 3
+        && owner.new_execution_run_id.is_empty()
+        && cron_start(tail)
+        && tail.continued_failure.is_some()
+        && tail.retry_policy == start.retry_policy
+        && tail.cron_schedule == start.cron_schedule
+        && tail.last_completion_result == start.last_completion_result
+}
+
 fn cron_retry_state(start: &WorkflowExecutionStartedEventAttributes) -> RetryState {
     match &start.retry_policy {
         None => RetryState::RetryPolicyNotSet,
@@ -380,11 +402,14 @@ fn cron_retry_state(start: &WorkflowExecutionStartedEventAttributes) -> RetrySta
 fn cron_run(start: &WorkflowExecutionStartedEventAttributes) -> bool {
     cron_start(start)
         || (start.initiator() == ContinueAsNewInitiator::Retry
-            && start.attempt == 2
+            && (2..=3).contains(&start.attempt)
             && start.continued_failure.is_some()
             && !start.continued_execution_run_id.is_empty()
             && !start.cron_schedule.is_empty()
-            && start.retry_policy.is_some()
+            && start
+                .retry_policy
+                .as_ref()
+                .is_some_and(|policy| start.attempt <= policy.maximum_attempts)
             && crate::time::from_proto_duration(start.first_workflow_task_backoff.as_ref())
                 > crate::time::Duration::ZERO)
 }
@@ -396,6 +421,7 @@ fn follows_cron_failure(
     let retry = cron_retry_state(prior) == RetryState::InProgress;
     cron_run(child)
         && (child.initiator() == ContinueAsNewInitiator::Retry) == retry
+        && (!retry || prior.attempt.checked_add(1) == Some(child.attempt))
         && child.retry_policy == prior.retry_policy
         && child.cron_schedule == prior.cron_schedule
         && child.last_completion_result == prior.last_completion_result
@@ -531,12 +557,12 @@ impl WorkflowApi {
         let cron_timer = timed_out && linked && last.event_id == 3;
         let scheduled = !info.cron_schedule.is_empty();
         let combined = scheduled && info.has_retry_policy;
-        let cron = scheduled
-            && (info.attempt == 1 || (combined && successor && info.attempt == 2))
-            && (cron_task || cron_timer);
+        let retry_attempt = combined && successor && (2..=3).contains(&info.attempt);
+        let cron = scheduled && (info.attempt == 1 || retry_attempt) && (cron_task || cron_timer);
         if combined
             && (!cron
-                || info.retry_maximum_attempts != 2
+                || !(2..=3).contains(&info.retry_maximum_attempts)
+                || info.attempt > info.retry_maximum_attempts
                 || !info.retry_non_retryable_error_types.is_empty())
         {
             return Err(Error::NotPorted("unsupported cron retry policy"));
@@ -722,7 +748,7 @@ impl WorkflowApi {
         }
         let failed_cron = cron && status == WorkflowExecutionStatus::Failed;
         let expected_close = if combined && (cron_timeout || failed_cron) {
-            if info.attempt == 1 {
+            if attempts_left {
                 RootBatch::Closed
             } else {
                 RootBatch::CronExhausted
@@ -856,7 +882,17 @@ impl WorkflowApi {
                             !timeout_retry || retry_after_timeout(info, child)
                         }
                     },
-                    |owner, tail| timeout_retry && missing_timeout_retry(info, owner, tail),
+                    |status, owner, tail| match status {
+                        WorkflowExecutionStatus::TimedOut => {
+                            timeout_retry && missing_timeout_retry(info, owner, tail)
+                        }
+                        WorkflowExecutionStatus::Canceled => {
+                            combined
+                                && (failed_cron || cron_timeout)
+                                && missing_cron_retry(info, start, owner, tail)
+                        }
+                        _ => false,
+                    },
                 )
                 .await?
                     && !matches!(late, backfill::Late::Continuation(child) if child == info.new_execution_run_id)
@@ -1293,6 +1329,40 @@ mod tests {
         assert!(follows_cron_failure(&retry, &next));
         next.retry_policy = None;
         assert!(!follows_cron_failure(&retry, &next));
+
+        let mut second = retry;
+        second.retry_policy.as_mut().unwrap().maximum_attempts = 3;
+        let third = WorkflowExecutionStartedEventAttributes {
+            attempt: 3,
+            continued_execution_run_id: "second".into(),
+            ..second.clone()
+        };
+        next.retry_policy = second.retry_policy.clone();
+        next.continued_execution_run_id = "third".into();
+        assert!(follows_cron_failure(&second, &third));
+        assert!(!follows_cron_failure(&second, &second));
+        assert!(!follows_cron_failure(&second, &next));
+        assert!(follows_cron_failure(&third, &next));
+        let incoming = WorkflowExecutionInfo {
+            attempt: 2,
+            retry_maximum_attempts: 3,
+            last_running_clock: 20,
+            new_execution_run_id: "third".into(),
+            ..Default::default()
+        };
+        let mut owner = WorkflowExecutionInfo {
+            attempt: 1,
+            has_retry_policy: true,
+            retry_maximum_attempts: 3,
+            last_running_clock: 40,
+            ..Default::default()
+        };
+        assert!(missing_cron_retry(&incoming, &second, &owner, &next));
+        owner.last_running_clock = 20;
+        assert!(!missing_cron_retry(&incoming, &second, &owner, &next));
+        owner.last_running_clock = 40;
+        next.continued_execution_run_id = "other".into();
+        assert!(!missing_cron_retry(&incoming, &second, &owner, &next));
     }
 
     #[test]

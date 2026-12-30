@@ -161,6 +161,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := os.Getenv("SNAPSHOT_TOKEN_CASE")
+	cronThree := tail == "cron-three-failure" || tail == "cron-three-timeout"
+	if cronThree {
+		tail = strings.Replace(tail, "cron-three-", "cron-policy-", 1)
+	}
 	typeList := tail == "listed-timeout" || tail == "unlisted-timeout"
 	expiry := typeList || tail == "expire-retry" || tail == "expire-continue" || tail == "cutoff-retry" || tail == "cutoff-continue"
 	remainingOrders := tail == "timeout-orders"
@@ -234,7 +238,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		{"retry", []int{2, 0, 1}}, {"continue", []int{2, 0, 1}},
 		{"retry", []int{2, 1, 0}}, {"continue", []int{2, 1, 0}},
 	}
-	if remainingOrders {
+	if remainingOrders || cronThree {
 		var orders []delivery
 		for _, base := range scenarios {
 			if base.kind != "continue" || len(base.order) != 3 {
@@ -242,7 +246,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			}
 			for pos := 0; pos <= len(base.order); pos++ {
 				order := slices.Insert(slices.Clone(base.order), pos, 3)
-				if slices.Equal(order, []int{0, 1, 2, 3}) || slices.Equal(order, []int{3, 2, 1, 0}) {
+				if remainingOrders && (slices.Equal(order, []int{0, 1, 2, 3}) || slices.Equal(order, []int{3, 2, 1, 0})) {
 					continue
 				}
 				orders = append(orders, delivery{"continue", order})
@@ -256,7 +260,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	for _, scenario := range scenarios {
 		kind := scenario.kind
 		if focusedTail {
-			if kind != "continue" || (threeRuns && len(scenario.order) != 3) {
+			if kind != "continue" || (!cronThree && threeRuns && len(scenario.order) != 3) {
 				continue
 			}
 			kind = "continue-" + strings.TrimSuffix(tail, "-tail")
@@ -348,7 +352,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				if cron && got.ExecutionInfo.CronSchedule != item.state.ExecutionInfo.CronSchedule {
 					return fmt.Errorf("cron schedule changed for %s", item.run.RunId)
 				}
-				if combined && (!got.ExecutionInfo.HasRetryPolicy || got.ExecutionInfo.RetryMaximumAttempts != 2 ||
+				if combined && (!got.ExecutionInfo.HasRetryPolicy || got.ExecutionInfo.RetryMaximumAttempts != item.state.ExecutionInfo.RetryMaximumAttempts ||
 					!proto.Equal(got.ExecutionInfo.RetryInitialInterval, item.state.ExecutionInfo.RetryInitialInterval)) {
 					return fmt.Errorf("cron retry policy changed for %s", item.run.RunId)
 				}
@@ -399,7 +403,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	const chainReads = 2 * (2*2 + 6*3)
 	if focusedTail {
 		wantReads := int32(chainReads / 2)
-		if remainingOrders {
+		if cronThree {
+			wantReads = 24 * 4
+		} else if remainingOrders {
 			wantReads = 22 * 4
 		} else if tail == "timeout-root" || (expiry && tail != "cutoff-continue") {
 			wantReads = 1 + 2*2 + 6*3
@@ -766,7 +772,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		configureSuccessor(req, "cron")
 	}
 	if combined {
-		req.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: 2}
+		req.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: int32(max(2, size-1))}
 	}
 	if cronTimeout {
 		req.WorkflowRunTimeout = durationpb.New(2 * time.Second)
@@ -849,7 +855,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		cronState := enums.RETRY_STATE_RETRY_POLICY_NOT_SET
 		if combined {
 			cronState = enums.RETRY_STATE_IN_PROGRESS
-			if index == 1 {
+			if index+1 == int(req.RetryPolicy.MaximumAttempts) {
 				cronState = enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED
 			}
 		}
@@ -1040,9 +1046,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				if !proto.Equal(start.RetryPolicy, chain[0].events.Events[0].GetWorkflowExecutionStartedEventAttributes().RetryPolicy) {
 					return nil, fmt.Errorf("cron retry policy not inherited")
 				}
-				if index == 1 && kind != "cron-policy-success" {
-					attempt, initiator = 2, enums.CONTINUE_AS_NEW_INITIATOR_RETRY
-					if start.GetFirstWorkflowTaskBackoff().AsDuration() != time.Second {
+				if index < size-1 && kind != "cron-policy-success" {
+					attempt, initiator = int32(index+1), enums.CONTINUE_AS_NEW_INITIATOR_RETRY
+					if start.GetFirstWorkflowTaskBackoff().AsDuration() != time.Second<<(index-1) {
 						return nil, fmt.Errorf("unexpected cron retry backoff")
 					}
 				}
