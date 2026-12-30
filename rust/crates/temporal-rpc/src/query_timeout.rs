@@ -85,7 +85,11 @@ mod tests {
         let cancelled = service_fn(|_: Request<Body>| async {
             Ok::<Response<Body>, Infallible>(Status::cancelled("Timeout expired").into_http())
         });
-        let reply = layer.layer(cancelled).oneshot(request(QUERY)).await.unwrap();
+        let reply = layer
+            .layer(cancelled)
+            .oneshot(request(QUERY))
+            .await
+            .unwrap();
         assert_eq!(reply.headers()["grpc-status"], "1");
         for request in [
             request("/other.Service/QueryWorkflow"),
