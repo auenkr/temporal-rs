@@ -58,20 +58,12 @@ jobs:
           workspaces: rust
           # Other branches can read only main's caches. Saving one per branch evicts those.
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build the production server and read its service registry
-        working-directory: rust
-        run: |
-          mkdir -p ../bin
-          cargo build --release -p temporal-server --locked
-          cp target/release/temporal-server ../bin/temporal-server
-          cargo run --quiet --release --locked -p temporal-server --example implemented_services > ../bin/registered.txt
-          cat ../bin/registered.txt
-      - name: Build the server with the isolated namespace Worker
-        working-directory: rust
-        run: |
-          cargo build --release --locked -p temporal-server --features worker-batch
-          cp target/release/temporal-server ../bin/temporal-server-worker-batch
-          ! cmp -s ../bin/temporal-server ../bin/temporal-server-worker-batch
+      - uses: ./.github/actions/rust-release
+      - uses: ./.github/actions/rust-release
+        with:
+          variant: worker-batch
+          destination: bin/temporal-server-worker-batch
+      - run: "! cmp -s bin/temporal-server bin/temporal-server-worker-batch"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-rust
