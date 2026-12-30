@@ -1,7 +1,5 @@
 name: Buffered signals from former History owner
 on:
-  push:
-    branches: [wip/dec29-8fbc44-buffered-ci]
   workflow_dispatch:
     inputs:
       promoted:
@@ -21,7 +19,7 @@ jobs:
   # A pair shares only immutable build products from this run. Singles build
   # in the fixture job as before, without an artifact transfer or extra runner.
   build:
-    if: github.event_name == 'push' || startsWith(inputs.promoted, 'pair-')
+    if: startsWith(inputs.promoted, 'pair-')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -35,7 +33,7 @@ jobs:
       - name: Select mapped scenarios and union of focused tests
         id: plan
         env:
-          PAIR: ${{ inputs.promoted || 'pair-verify' }}
+          PAIR: ${{ inputs.promoted }}
         run: |
           case "$PAIR" in
             pair-verify) scenarios='["mapped-repair","sender-verify"]' ;;
@@ -55,6 +53,9 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - &pin-go
+        name: Verify pinned Go source
+        run: test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
       - &setup-go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         if: env.BUILD_HERE == 'true'
@@ -64,19 +65,18 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
+      - &go-tools
+        uses: ./.github/actions/go-server-tools
+        if: env.BUILD_HERE == 'true'
       - &build-go
-        name: Check Go pin and build relay
+        name: Build relay
         if: env.BUILD_HERE == 'true'
         env:
           CGO_ENABLED: '0'
         run: |
           mkdir -p bin results
-          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           gofmt -d evals/cmd/evals/{global_restore,buffered_owner,buffered_duplicate,replication_backfill,multi_peer_cleanup,mapped_activity,mapped_standalone,mapped_repair,mapped_cold,mapped_exhaust,activity_failover}.go | tee results/format.patch
           go -C evals build -o ../bin/evals ./cmd/evals
-      - &go-tools
-        uses: ./.github/actions/go-server-tools
-        if: env.BUILD_HERE == 'true'
       - &toolchain
         working-directory: rust
         if: env.BUILD_HERE == 'true'
@@ -185,9 +185,10 @@ jobs:
       DYNAMIC_CONFIG: config/global-restore.yaml
     steps:
       - *checkout
+      - *pin-go
       - *setup-go
-      - *build-go
       - *go-tools
+      - *build-go
       - *toolchain
       - *rust-cache
       - *build-rust
@@ -201,7 +202,6 @@ jobs:
         run: |
           tar -xf "$RUNNER_TEMP/buffered.tar"
           test "$(cat results/revision)" = "$GITHUB_SHA"
-          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           sha256sum --check results/binaries.sha256
       - name: Compare retained and reapplied signals after cold restart
         env:
