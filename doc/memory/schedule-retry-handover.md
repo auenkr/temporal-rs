@@ -110,6 +110,19 @@ Four things that broke the live test, none in the retry code:
 Each live run had one iteration for each direction, on PostgreSQL, with a
 maximum of 20 seconds from `config/scheduler-update.yaml`.
 
+## Frontend readiness between cases
+
+Run 52636926644 passed all five Go baseline cases. Both candidate limit
+cases passed, then scheduler_retry_return reported a refused connection
+after Rust History took over and before any attempt trace. The remaining
+takeover passed. The original error lacked a call label. DescribeNamespace
+still used the long-lived SDK connection after a Frontend outage.
+
+This setup read now uses a new connection with a five-second deadline and
+gRPC WaitForReady. Errors identify the direction, limit mode and namespace.
+No case or schedule action is retried by the fixture change. The attempt,
+timing, request ID and durable result checks are unchanged.
+
 ## Limits
 
 * When a limited schedule uses its last action, Go moves the generator mark to
