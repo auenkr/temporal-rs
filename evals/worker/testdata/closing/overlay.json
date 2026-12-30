@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "service/worker/batcher/closing_target_test.go": "../evals/worker/testdata/closing/closing_target_test.go"
+  }
+}
