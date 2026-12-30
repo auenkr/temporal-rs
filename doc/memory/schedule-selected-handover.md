@@ -229,3 +229,11 @@ before its deadline. The third wake was armed before the second selection
 exhausted the budget. Its delivery must advance both generator watermarks
 without adding a third execution. Only `chain-timers-` in the instrumented
 build admits this interval and two-action BUFFER_ONE fixture.
+
+[Focused Actions run 52849144891](https://github.com/auenkr/temporal-rs/actions/runs/52849144891)
+passed on `f2cb4e137` (PostgreSQL, one iteration). Go→Go, Go→Rust and
+Rust→Go each delivered three distinct ticks 20 seconds apart. In both
+cross-owner cases the first owner handled tick one and its replacement
+handled ticks two and three. Remaining actions were 1, 0, 0. The final
+tick advanced both persisted watermarks with the same two completed run
+IDs, no extra token increment, zero skips and no further target execution.
