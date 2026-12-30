@@ -211,3 +211,14 @@ since `24b8a225f`, so format, Clippy and unit tests were not repeated.
 Different stamp settings: run `52659271215` on `62ec72a71`, with the increment in only the first or
 only the second cluster. All-Go, `both_go`, `go_both`, `matching_history` and `history_matching`
 passed with both.
+
+Multi-partition comparison (pending Actions): choose `probe=matching`, `partitions=4` in
+`history-activity-failover-start.yml`. For a focused comparison use modes
+`["go","matching_history","history_matching"]` and stamps `["default","increment","active","standby"]`.
+The default remains one partition with the existing modes and stamps. Separate concurrency groups
+let the two partition counts run independently. Both clusters get the same read/write count before
+any cluster-specific stamp override. Artifacts include the shared and override configs.
+
+Matching task IDs are local to a physical queue. The probe tracks the highest ID per persisted
+queue key and orders dispatches by creation time across queues. Four configured partitions do not
+guarantee that a particular retry visits every partition.
