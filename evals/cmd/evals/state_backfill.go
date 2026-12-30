@@ -180,12 +180,13 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		tail = "timeout-exhausted"
 	}
 	combined := unlimited || cronTypes || tail == "cron-policy-success" || tail == "cron-policy-failure" || tail == "cron-policy-timeout"
-	cron := combined || tail == "cron" || tail == "cron-failure" || tail == "cron-mixed" || tail == "cron-timeout" || tail == "cron-result-timeout"
+	cronChild := tail == "cron-parent-canceled-tail" || tail == "cron-failed-parent-canceled-tail"
+	cron := cronChild || combined || tail == "cron" || tail == "cron-failure" || tail == "cron-mixed" || tail == "cron-timeout" || tail == "cron-result-timeout"
 	threeRuns := tail == "timeout-retry" || tail == "cron-mixed" || tail == "cron-result-timeout" || (combined && !cronListed && tail != "cron-policy-success")
 	retryChild := strings.HasSuffix(tail, "retry-parent-canceled-tail")
-	parentClose := retryChild || tail == "parent-canceled-tail" || tail == "nested-parent-canceled-tail"
+	parentClose := cronChild || retryChild || tail == "parent-canceled-tail" || tail == "nested-parent-canceled-tail"
 	cancellation := parentClose || tail == "external-canceled-tail" || tail == "requested-canceled-tail" || tail == "canceled-tail"
-	includeRoot := (cancellation && !retryChild) || tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
+	includeRoot := (cancellation && !retryChild && !cronChild) || tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
 	focusedTail := cron || expiry || includeRoot || retryChild || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
@@ -880,7 +881,7 @@ func spawnSnapshotChild(ctx context.Context, active *restoreCluster, req *wf.Sta
 	}
 	attrs := &command.StartChildWorkflowExecutionCommandAttributes{
 		WorkflowId: child.WorkflowId, WorkflowType: child.WorkflowType, TaskQueue: child.TaskQueue,
-		Input: child.Input, RetryPolicy: child.RetryPolicy, WorkflowRunTimeout: child.WorkflowRunTimeout,
+		Input: child.Input, RetryPolicy: child.RetryPolicy, WorkflowRunTimeout: child.WorkflowRunTimeout, CronSchedule: child.CronSchedule,
 		ParentClosePolicy: enums.PARENT_CLOSE_POLICY_REQUEST_CANCEL, WorkflowExecutionTimeout: child.WorkflowExecutionTimeout, WorkflowTaskTimeout: child.WorkflowTaskTimeout,
 	}
 	spawn := &command.Command{CommandType: enums.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
@@ -913,6 +914,16 @@ func spawnSnapshotChild(ctx context.Context, active *restoreCluster, req *wf.Sta
 func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns, kind string, size int) ([]*snapshotRun, error) {
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
+	cronChild := kind == "cron-parent-canceled-tail" || kind == "cron-failed-parent-canceled-tail"
+	if cronChild {
+		if kind == "cron-parent-canceled-tail" {
+			kind = "cron"
+		} else if size == 2 {
+			kind = "cron-failure"
+		} else {
+			kind = "cron-mixed"
+		}
+	}
 	retryChild := strings.HasSuffix(kind, "retry-parent-canceled")
 	childTimeout := strings.HasSuffix(kind, "timeout-retry-parent-canceled")
 	unlimitedChild := retryChild && strings.HasPrefix(kind, "continue-unlimited-")
@@ -1041,7 +1052,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		if err != nil {
 			return nil, err
 		}
-	} else if kind == "continue-parent-canceled" || retryChild {
+	} else if kind == "continue-parent-canceled" || retryChild || cronChild {
 		parent, old.run, err = startSnapshotChild(ctx, active, ns, req)
 		root = parent
 		if err != nil {
