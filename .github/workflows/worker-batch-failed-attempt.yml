@@ -1,10 +1,16 @@
 name: System Worker batch recovery after a failed attempt
 on:
   workflow_dispatch:
+    inputs:
+      countloss_only:
+        description: Compare count failure reports from Go and Rust Workers only
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   runtime:
+    if: ${{ !inputs.countloss_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -43,6 +49,7 @@ jobs:
           grep -oE 'heartbeat [a-z-]+: .*' "$RUNNER_TEMP/rust.log" | grep -v ' stop-held: ' | sort > "$RUNNER_TEMP/rust.heartbeat"
           diff -u "$RUNNER_TEMP/go.heartbeat" "$RUNNER_TEMP/rust.heartbeat"
   checks:
+    if: ${{ !inputs.countloss_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -167,7 +174,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [buffered, inflight, timeout, stop, grace, gracekill, drain, outage, alive, late, refetch, loss, losscrash, recount, countloss, countcrash]
+        mode: ${{ fromJSON(inputs.countloss_only && '["countloss"]' || '["buffered","inflight","timeout","stop","grace","gracekill","drain","outage","alive","late","refetch","loss","losscrash","recount","countloss","countcrash"]') }}
         worker: [go, rust]
     services:
       postgres:
@@ -214,6 +221,7 @@ jobs:
         working-directory: evals/cmd/evals
         env:
           BATCH_FLUSH_TEST: "1"
+          BATCH_COUNT_LOG_DIR: ${{ runner.temp }}/batch-count
         run: |
           set -euo pipefail
           mode=${{ matrix.mode }}
@@ -266,3 +274,14 @@ jobs:
             grep -F -- "--- PASS: TestBatchFailedAttempt/$mode-$worker-to-$replacement (" "$log"
             grep -E "batch failed attempt $mode $worker->$replacement checkpoint=$outcome attempt=2 saved=[2468] total=11 errors=0" "$log"
           done
+      - name: Retain count failure and recovery logs for both replacements
+        if: always() && matrix.mode == 'countloss'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: countloss-${{ matrix.worker }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/batch-count/**/*-worker-*.log
+            ${{ runner.temp }}/batch-count/**/*-frontend-*.log
+            ${{ runner.temp }}/flush.log

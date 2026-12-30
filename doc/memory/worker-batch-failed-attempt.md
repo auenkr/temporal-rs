@@ -211,3 +211,39 @@ successes saved, `loss` 6 and the others 2.
 
 Repeat with `worker-batch-failed-attempt.yml`, which can be started by hand
 once it is on main.
+
+## Isolating the missing count failure report
+
+[Run 52642492910](https://github.com/auenkr/temporal-rs/actions/runs/52642492910)
+tested `91cca0c42`. The source and fixture are unchanged at follow-up base
+`88e097ff3`. Only the workflow trigger and notes differed. The separate `outage`
+mode passed for both Workers. These are the `countloss` observations from
+[Go](https://github.com/auenkr/temporal-rs/actions/runs/52642492910/job/162945545854)
+and [Rust](https://github.com/auenkr/temporal-rs/actions/runs/52642492910/job/162945545698).
+
+| First Worker → intended replacement | Failure marker after crash | Frontend away | First attempt observed by Describe |
+|---|---:|---:|---|
+| Go → Go | 9.940 s | 10.198 s | DeadlineExceeded |
+| Go → Rust | 9.941 s | 10.200 s | DeadlineExceeded |
+| Rust → Go | 9.938 s | 10.198 s | DeadlineExceeded |
+| Rust → Rust | 10.040 s | 10.302 s | heartbeat timeout |
+
+`loseFrontend` measures when it sees a Worker log marker. The Rust marker in
+`batcher/activity.rs` precedes returning the error. `worker/activity.rs` then
+reports it with `RespondActivityTaskFailed`. That call has its own 10 s budget
+in `worker/rpc.rs`. A nonretryable error can end it early. The Frontend interval
+ends when `StartService` returns, before the test client's Describe succeeds.
+The failed assertion precedes killing the first Worker and launching its
+replacement. Replacement behavior cannot explain this failure. The binary-only
+artifact cannot establish whether the RPC was attempted, rejected or exhausted.
+
+Manual `countloss_only=true` builds once and runs just the two first-Worker
+jobs with both replacements each. The default still runs the full suite.
+Artifacts `countloss-go` and `countloss-rust` retain `flush.log` and per-arm
+Worker and Frontend logs for seven days even on assertion failure. Compare
+`Failed to report an activity` and its status with the earlier count marker,
+`A call failed until its deadline` and Frontend startup times. A deadline log
+alone does not identify the RPC. The 60 s heartbeat, expected retryable
+DeadlineExceeded report, 9–11 s count window, empty checkpoint, attempt 2,
+replays and 11 unique cancellations remain required. No runtime change or new
+Actions run accompanied this diagnostic change. Artifact capture is unverified.

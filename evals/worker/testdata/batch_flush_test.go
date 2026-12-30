@@ -214,6 +214,10 @@ func startBatchFixture(t *testing.T, mode, impl string, rps float32, env ...stri
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
+	// Keep each countloss arm's logs past test cleanup, even on a fatal assertion.
+	if root := os.Getenv("BATCH_COUNT_LOG_DIR"); mode == "countloss" && root != "" {
+		dir = filepath.Join(root, filepath.Base(t.Name()), namespace)
+	}
 	serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace, "BATCH_FLUSH_DIR="+dir, "BATCH_FLUSH_MODE="+mode,
 		"TEMPORAL_WORKER_FRONTEND_URL=http://"+cluster.FrontendAddress, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
 	serverEnv = append(serverEnv, env...)
