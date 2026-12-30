@@ -103,3 +103,151 @@ from 1048582 to 1048587 past HIGH signal 1048586. Overall and HIGH stayed at
 1048581 through epoch 1 to 2; the Go standby then acknowledged 2097152 with
 three matching events, the same final position and event count as the Go control.
 The workflow is manual again with both senders enabled.
+
+## Replacement of the active History sender
+
+Set `swap_sender=true` in the same workflow. The default still closes only the
+shard. Replacement isolates the active History process, verifies its executable,
+kills it after the split ACK is durable, then verifies the other binary owns
+port 7234. Active Frontend, Matching and Worker remain running. The Go standby
+stays down until both HIGH tasks replay and the three SQL positions match.
+
+Pinned Go's raw_task_converter.go attaches SerializeReplicationTask output.
+Rust now attaches the original persisted task information on tiered HistoryV2
+frames before applying the frame priority. The probe checks the raw identity,
+type and visibility time, then compares the full protobuf on replay. A cold Go
+replacement has no XDC cache: GetXDCCacheValue reads the current branch through
+the signal (event 3), not the original start batch tip (event 2). Only for that
+direction and the first task, the expected single version item ends at 3.
+The underlying raw range, event blobs, and entire signal task must still match.
+Go to Rust compares both tasks exactly. No isolated lane support was enabled.
+
+[Run 52752327944](https://github.com/auenkr/temporal-rs/actions/runs/52752327944)
+on c934b6935 passed both replacements, focused sender tests and formatting.
+From epoch 1 to 2, Go to Rust retained [1048582, 1048582, 1048587] and Rust
+to Go retained [1048581, 1048581, 1048587]. Both Go standbys converged on
+three events and acknowledged 2097152. The run used the branch-only push
+trigger with replacement enabled; the final manual selector was not rerun.
+
+## Warm versus cold HistoryV2 replay
+
+The earlier distinction is about cache lifetime, not the sender language.
+Pinned Go's `getVersionHistoryAndEvents` uses the write-time version items
+from `getEventsFromCache` on a hit. On a miss `getBranchToken` calls
+`GetXDCCacheValue` on current mutable state. The raw task's event interval
+still bounds the history read. Closing a shard does not empty the host's
+cache; replacing the process does.
+
+Rust now uses the existing execution manager's write-side XDC cache instead
+of unconditionally truncating to the task boundary. Persistence validation
+still runs first. For a single-version tiered HistoryV2 batch without a base
+or successor, use the cached tip only for the same run, first ID, version,
+exclusive end, encoding and exact event bytes, with the expected cached
+version endpoint. Missing, expired or mismatched evidence leaves the durable
+branch tip intact. This does not enable isolated ACKs or change task bounds,
+polling, single-stack streams, or multi-batch and fork handling.
+
+The manual probe now supports `restart_sender=true` (same implementation)
+or `swap_sender=true` (opposite implementation, takes precedence). Both
+first close the shard and require exact warm replay, then replace History
+and require a second epoch increase with the same split checkpoint. Cold
+replay must change only the first version item's endpoint from 2 to 3.
+Both event payloads, raw ranges [1,3) and [3,4), and signal metadata remain
+unchanged. Neither option is required for the original warm-only control.
+
+[Run 52754716784](https://github.com/auenkr/temporal-rs/actions/runs/52754716784)
+on b51d6b936 passed Go to Go, Rust to Rust and Go to Rust, five focused
+sender tests and formatting. All three observed tip 2 then 3, held HIGH
+at 1048581 through epochs 1, 2 and 3 and converged on three events with
+native ACK 3145728. Rust to Go was not repeated with the added warm step.
+The temporary three-job push matrix was removed after verification.
+
+[Run 52756712304](https://github.com/auenkr/temporal-rs/actions/runs/52756712304)
+on 3b5d4c875 closes the Rust to Go warm-replay case. Dispatch with
+`initial_sender=rust` and `swap_sender=true` for just this direction;
+`initial_sender=both` remains the default. The Rust warm replay and Go
+cold replay retained [1048581, 1048581, 1048587] across epochs 1, 2 and 3.
+Both HIGH tasks replayed, with only the expected cold version tip change
+from 2 to 3. The Go standby's three events matched exactly. The probe now
+requires the final minimum past the signal, not just the start task, and
+checks all three durable positions in the replacement epoch. All reached
+3145728 past signal 1048586. Five sender guard tests and formatting passed;
+no sender change or guard relaxation was needed.
+
+## Delayed duplicate ACKs after handover
+
+Dispatch `duplicate_ack=true` to select both swaps by default. The probe saves
+the original LOW resume request, including timestamps, before closing the shard.
+After warm replay and process replacement it waits for both HIGH tasks and a
+strictly newer empty LOW bound. It sends the saved ACK twice on the new stream
+and follows it with a LOW-only advance. Observing that last write in SQL is
+the ordering check: simply reading the previous checkpoint after Send would
+also pass if the sender had not yet read either duplicate.
+
+Pinned Go's recvSyncReplicationState processes equal positions through the
+reader update path. Rust also allows equality at the durable floor. This case
+does not send a lower position or infer retirement from missing isolated lanes.
+No rewind, unsent-bound or isolation guards were changed.
+
+[Run 52759088826](https://github.com/auenkr/temporal-rs/actions/runs/52759088826)
+on 04255773c passed Go to Rust and Rust to Go. At epoch 3 LOW advanced from
+1048587 to 3145728 while overall and HIGH stayed at 1048582 and 1048581
+respectively by direction. Both native standbys matched all three events
+and advanced every position to 3145728 past signal 1048586. Formatting and
+five sender tests passed. No runtime divergence was observed.
+
+## Forced LOW workflow snapshots
+
+With transition history disabled, pinned Go's workflow/task_generator.go
+creates a forced LOW SyncWorkflowState task for a closed workflow requested
+through GenerateLastHistoryReplicationTasks. replication/raw_task_converter.go
+checks completion, sanitizes the snapshot and includes the force flag, the
+close transfer ACK derived from the local transfer queue, and raw task info.
+Rust already generated this task but the stream rejected it. The tiered
+sender now uses the existing state converter and carries the persisted force
+flag and original task on the wire. Only equal-shard, explicitly LOW, forced
+workflow state is enabled here. Target filtering still applies. No mapped,
+single-stack, HSM, isolated lane or Rust receiver support was added.
+
+Dispatch `closed_state=true` instead of the split replay probe. The Go
+standby first applies the termination, then stops. Generate a migration
+task targeted at standby. The direct History stream checks LOW priority,
+the source task, identity, version, target, force, sanitized transaction
+and close IDs, terminated state and next event ID. HIGH must scan past the
+task without sending it. Disconnect without acknowledging and verify the
+prior three positions before restarting standby. The native reader must
+advance all three past the task with identical local history. This tests
+an already-closed replica, not recovery of missing workflow state.
+
+[Run 52761440439](https://github.com/auenkr/temporal-rs/actions/runs/52761440439)
+on c37c71fc3 passed both senders, five sender tests and formatting. Both
+emitted LOW task 1048590 with force true, close transfer ACK false and
+next event 4. All three positions moved from 1048590 to 1048591 in epoch
+1 with exactly three events. The close transfer ACK is observed, not
+hard-coded: it depends on transfer queue progress.
+
+## Forced LOW snapshots across unequal shard counts
+
+Pinned Go's `stream_sender.go:shouldProcessTask` hashes namespace and workflow
+using the client shard count before checking target clusters and namespace
+membership. It does not exclude SyncWorkflowState. Rust already checks the
+stream shard pair and, for unequal counts, verifies the source hash and skips
+non-owning destinations before conversion. Removing the equal-count condition
+only for forced, explicitly LOW, tiered SyncWorkflowState reuses those checks.
+Completed-state validation, target filtering, unsupported mapped transitions,
+single-stack and isolation guards remain unchanged.
+
+Dispatch `mapped_closed_state=true` for four jobs. Both implementations use
+four source shards and a Go standby. The probe verifies both reported shard
+counts and selects a workflow mapping 3/4 to 1/2 or 1/4 to 5/8. In the latter
+case, reader 1/8 must begin at or before the task, advance both lane bounds
+past it without a payload, then durably acknowledge it on native reconnect.
+The receiving reader's SQL positions are checked on the source shard using
+the actual destination reader ID, not a fixed shard-1 checkpoint.
+
+[Run 52763441459](https://github.com/auenkr/temporal-rs/actions/runs/52763441459)
+on 6c3201af2 passed all four comparisons, formatting and five focused sender
+tests in both Rust jobs. All owners received forced LOW task 1048590 and
+advanced all three positions from 1048590 to 1048591 in epoch 1 with three
+unchanged events. Both 1/8 siblings emitted no payload and reached 1048591
+on both scans and all three native ACK positions.

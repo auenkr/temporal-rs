@@ -31,3 +31,25 @@ for `scheduler_mixed_skip`, `scheduler_mixed_buffer`, `scheduler_selected_skip`,
 case reported two skips and deferred index 2 across all three candidate
 owner pairs. Candidate timings cover three pairs versus one for the baseline;
 they are not per-handover latency comparisons.
+
+## Fresh arrivals behind a selected pair
+
+At Go pin `6f1263af4`, Invoker.addTasks independently arms ProcessBuffer
+for new starts and Execute for an eligible pending start. ProcessBuffer
+considers an existing deferred BUFFER_ONE before later arrivals. In the
+instrumented manual import path, allow only attempt-zero entries after the
+validated pair. Schedule both tasks; do not reset the leader or its waiter.
+Production migration guards and tracked dispatch remain unchanged.
+
+The focused `scheduler_buffer_one` comparison includes a fresh control and
+`scheduler_selected_arrivals`. The latter imports attempts 1, -1, 0, 0
+(SKIP, BUFFER_ONE, SKIP, BUFFER_ONE). Before releasing the first reply, both
+original entries must match their imported protobuf values, the processing
+mark must advance and both arrivals must count as skipped. The existing
+handover checks then require two ordered completions and payload continuity.
+
+[Actions 52752289625](https://github.com/auenkr/temporal-rs/actions/runs/52752289625)
+passed on `2af5ef232` with PostgreSQL and one iteration. Both the fresh
+control and selected-arrivals case passed against the Go baseline. Go-to-Rust,
+Rust-to-Go and Rust-to-Rust each retained the original waiter at index 1,
+reported two skips and completed two ordered executions with matching payloads.

@@ -32,6 +32,8 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		return err
 	}
 	defaults := os.Getenv("NATIVE_STANDBY") == "true"
+	swapSender := os.Getenv("TIERED_SENDER_SWAP") == "true"
+	coldSender := swapSender || os.Getenv("TIERED_SENDER_RESTART") == "true"
 	limit := 90 * time.Second
 	if defaults {
 		limit = 7 * time.Minute
@@ -45,6 +47,9 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	}); err != nil {
 		return err
 	}
+	if os.Getenv("TIERED_CLOSED_STATE") == "true" {
+		return tieredClosedState(ctx, active, standby, name, desc.NamespaceInfo.Id)
+	}
 	if err := standby.close(); err != nil {
 		return err
 	}
@@ -54,7 +59,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		return err
 	}
 	req := smokeStartRequest(name)
-	if defaults {
+	if defaults || coldSender {
 		req.WorkflowExecutionTimeout = durationpb.New(20 * time.Minute)
 	}
 	req.WorkflowId = shardOnePrefixed(desc.NamespaceInfo.Id, "native-")
@@ -81,6 +86,8 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	pauseLow := tiered && os.Getenv("TIERED_PAUSE_LOW") == "true"
 	var split [3]int64
 	var signal *replication.ReplicationTask
+	var priorAck *history.StreamWorkflowReplicationMessagesRequest
+	repeatAck := false
 	read := func() (*replication.ReplicationTask, error) {
 		call, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -126,6 +133,14 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 				if task.Priority != enums.TASK_PRIORITY_HIGH {
 					return nil, fmt.Errorf("unexpected task priority %v", task.Priority)
 				}
+				if coldSender {
+					raw := task.RawTaskInfo
+					if raw == nil || raw.TaskId != task.SourceTaskId || raw.TaskType != enums.TASK_TYPE_REPLICATION_HISTORY ||
+						raw.NamespaceId != attrs.NamespaceId || raw.WorkflowId != attrs.WorkflowId || raw.RunId != attrs.RunId ||
+						!proto.Equal(raw.VisibilityTime, task.VisibilityTime) {
+						return nil, fmt.Errorf("missing or inconsistent raw HistoryV2 task %d", task.SourceTaskId)
+					}
+				}
 				if held == nil {
 					held = task
 				} else if pauseLow && followup == nil && task.SourceTaskId > held.SourceTaskId {
@@ -141,7 +156,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 					if pauseLow {
 						command = enums.REPLICATION_FLOW_CONTROL_COMMAND_PAUSE
 					}
-					if err := sendTieredAck(call, stream, split, command); err != nil {
+					if err := sendTieredAck(call, stream, tieredAck(split, command)); err != nil {
 						return nil, err
 					}
 					if pauseLow {
@@ -161,13 +176,29 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 					}
 					fmt.Printf("paused LOW advanced from %d to %d past HIGH signal %d\n", split[2], low, signal.SourceTaskId)
 					split[2] = low
-					if err := sendTieredAck(call, stream, split, enums.REPLICATION_FLOW_CONTROL_COMMAND_RESUME); err != nil {
+					priorAck = tieredAck(split, enums.REPLICATION_FLOW_CONTROL_COMMAND_RESUME)
+					if err := sendTieredAck(call, stream, priorAck); err != nil {
 						return nil, err
 					}
 				} else if pauseLow && !proto.Equal(signal, followup) {
 					return nil, fmt.Errorf("signal task changed after shard reacquisition")
+				} else if repeatAck && low <= split[2] {
+					continue
 				} else if err := checkTieredAck(call, split); err != nil {
 					return nil, err
+				}
+				if repeatAck {
+					for attempt := 1; attempt <= 2; attempt++ {
+						if err := stream.Send(priorAck); err != nil {
+							return nil, fmt.Errorf("handover ACK repeat %d: %w", attempt, err)
+						}
+					}
+					before := split
+					split[2] = low
+					if err := sendTieredAck(call, stream, tieredAck(split, enums.REPLICATION_FLOW_CONTROL_COMMAND_RESUME)); err != nil {
+						return nil, fmt.Errorf("LOW barrier after duplicate ACKs: %w", err)
+					}
+					fmt.Printf("tiered duplicate ACKs after handover prior=%v barrier=%v\n", before, split)
 				}
 				return held, nil
 			}
@@ -180,12 +211,61 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if tiered {
 		next = split[0]
 	}
-	if _, err := source.CloseShard(ctx, &history.CloseShardRequest{ShardId: 1}); err != nil {
+	if coldSender {
+		if !pauseLow || signal == nil || len(active.peers) != 2 || os.Getenv("NATIVE_SOURCE_SWAP") == "" {
+			return fmt.Errorf("tiered replacement requires isolated active History and split signal checkpoint")
+		}
+		if _, err := source.CloseShard(ctx, &history.CloseShardRequest{ShardId: 1}); err != nil {
+			return err
+		}
+		warm, err := read()
+		if err != nil || !proto.Equal(first, warm) {
+			return fmt.Errorf("warm replay changed before cold restart: %v", err)
+		}
+		warmEpoch, cursor, err := pollCheckpoint(ctx)
+		if err != nil || warmEpoch <= epoch || cursor != next {
+			return fmt.Errorf("warm epoch %d->%d checkpoint %d->%d: %v", epoch, warmEpoch, next, cursor, err)
+		}
+		epoch = warmEpoch
+		from, to := "go", "rust"
+		if os.Getenv("RESTORE_RUST_PEERS") == "sender" {
+			from, to = "rust", "go"
+		}
+		if !swapSender {
+			to = from
+		}
+		if err := replaceDeliveryPeer(ctx, active, from, to, "tiered-replacement", 0, "history", "7234"); err != nil {
+			return err
+		}
+		conn.ResetConnectBackoff()
+		if err := awaitRestore(ctx, "replacement owns active workflow", func(call context.Context) error {
+			_, err := fullLocalHistory(call, active.workflow, name, run)
+			return err
+		}); err != nil {
+			return err
+		}
+	} else if _, err := source.CloseShard(ctx, &history.CloseShardRequest{ShardId: 1}); err != nil {
 		return err
 	}
+	repeatAck = swapSender && os.Getenv("TIERED_DUPLICATE_ACK") == "true"
 	replay, err := read()
-	if err != nil || !proto.Equal(first, replay) {
-		return fmt.Errorf("unacknowledged task %d not replayed: %v", first.SourceTaskId, err)
+	if err != nil {
+		return fmt.Errorf("replay task %d: %w", first.SourceTaskId, err)
+	}
+	if coldSender {
+		items := first.GetHistoryTaskAttributes().VersionHistoryItems
+		if len(items) != 1 || items[0].EventId != 2 || first.RawTaskInfo.FirstEventId != 1 || first.RawTaskInfo.NextEventId != 3 ||
+			signal.RawTaskInfo.FirstEventId != 3 || signal.RawTaskInfo.NextEventId != 4 {
+			return fmt.Errorf("unexpected original version history %v", items)
+		}
+		first = proto.Clone(first).(*replication.ReplicationTask)
+		first.GetHistoryTaskAttributes().VersionHistoryItems[0].EventId = 3
+	}
+	if !proto.Equal(first, replay) {
+		return fmt.Errorf("unacknowledged task changed: want %v got %v", first, replay)
+	}
+	if coldSender {
+		fmt.Printf("tiered warm tip=2 cold tip=3 unchanged raw range=[%d,%d) signal=%d\n", replay.RawTaskInfo.FirstEventId, replay.RawTaskInfo.NextEventId, signal.SourceTaskId)
 	}
 	current, cursor, err := pollCheckpoint(ctx)
 	if err != nil || current <= epoch || cursor != next {
@@ -204,8 +284,10 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	var durable, ackEpoch int64
 	var delivered proto.Message
 	expectedEvents := 2
+	lastTask := first.SourceTaskId
 	if pauseLow {
 		expectedEvents++
+		lastTask = signal.SourceTaskId
 	}
 	if err := awaitRestoreFor(local, limit, "native reconnect delivered history and persisted acknowledgement", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
@@ -213,8 +295,19 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 			return fmt.Errorf("standby history differs: %v", err)
 		}
 		owner, ack, err := pollCheckpoint(ctx)
-		if err != nil || ack <= first.SourceTaskId {
-			return fmt.Errorf("native checkpoint %d behind task %d: %v", ack, first.SourceTaskId, err)
+		if err != nil || ack <= lastTask {
+			return fmt.Errorf("native checkpoint %d behind task %d: %v", ack, lastTask, err)
+		}
+		if pauseLow {
+			epoch, scopes, err := replicationReaderScopes(ctx)
+			if err != nil {
+				return err
+			}
+			ids, err := tieredPositions(scopes)
+			if err != nil || epoch != current || ids[0] <= lastTask || ids[2] < split[2] {
+				return fmt.Errorf("final tiered epoch=%d positions=%v after split=%v signal=%d: %v", epoch, ids, split, lastTask, err)
+			}
+			fmt.Printf("tiered delivered epoch=%d positions=%v signal=%d\n", epoch, ids, lastTask)
 		}
 		durable = ack
 		ackEpoch, delivered = owner, got

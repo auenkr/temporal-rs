@@ -36,9 +36,10 @@ pub(super) fn supported(s: &SchedulerState, i: &InvokerState) -> bool {
         })
 }
 pub(super) fn importable(i: &InvokerState) -> bool {
-    let selected = matches!(i.buffered_starts.as_slice(), [pending, deferred]
+    let selected = matches!(i.buffered_starts.as_slice(), [pending, deferred, rest @ ..]
         if pending.attempt == 1 && deferred.attempt == -1
-            && deferred.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32);
+            && deferred.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32
+            && rest.iter().all(|start| start.attempt == 0));
     let unblocked = matches!(i.buffered_starts.as_slice(), [first, rest @ ..]
         if first.attempt == -1 && first.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32
             && rest.iter().all(|start| start.attempt == 0));

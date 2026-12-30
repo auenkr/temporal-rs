@@ -1,6 +1,32 @@
 name: History tiered replication acknowledgement
 on:
   workflow_dispatch:
+    inputs:
+      mapped_closed_state:
+        description: Probe closed LOW snapshots from four shards to both two and eight shards
+        type: boolean
+        default: false
+      closed_state:
+        description: Probe forced LOW workflow state for a closed execution instead of split replay
+        type: boolean
+        default: false
+      initial_sender:
+        description: History implementation before replay
+        type: choice
+        options: [both, go, rust]
+        default: both
+      swap_sender:
+        description: Replace active History with the other implementation before replay
+        type: boolean
+        default: false
+      duplicate_ack:
+        description: Swap senders and repeat the original split ACK twice on the replacement stream
+        type: boolean
+        default: false
+      restart_sender:
+        description: Restart the same sender process after warm replay (swap takes precedence)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -10,7 +36,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: [go, sender]
+        standby_shards: ${{ fromJSON(inputs.mapped_closed_state && '[2,8]' || '[4]') }}
+        peers: ${{ fromJSON(inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go"]' || '["go","sender"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -33,7 +60,13 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
+      TIERED_CLOSED_STATE: ${{ inputs.closed_state || inputs.mapped_closed_state }}
+      TIERED_STANDBY_SHARDS: ${{ matrix.standby_shards }}
       TIERED_PAUSE_LOW: 'true'
+      TIERED_SENDER_SWAP: ${{ inputs.swap_sender || inputs.duplicate_ack }}
+      TIERED_DUPLICATE_ACK: ${{ inputs.duplicate_ack }}
+      TIERED_SENDER_RESTART: ${{ inputs.restart_sender }}
+      NATIVE_SOURCE_SWAP: ${{ (inputs.swap_sender || inputs.restart_sender || inputs.duplicate_ack) && matrix.peers || '' }}
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
       DYNAMIC_CONFIG: config/global-restore.yaml
     steps:
@@ -51,7 +84,8 @@ jobs:
         run: |
           mkdir -p "$RESULTS"
           go build -o ../bin/evals ./cmd/evals
-      - if: matrix.peers == 'sender'
+      - name: Build Rust History for either side of replacement
+        if: matrix.peers == 'sender' || inputs.swap_sender || inputs.duplicate_ack
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
@@ -66,8 +100,23 @@ jobs:
           printf '\nhistory.enableTransitionHistory:\n  - value: false\nhistory.EnableReplicationTaskTieredProcessing:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
           cp "$DYNAMIC_CONFIG" "$RESULTS/"
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/tiered.log"
-          test "$(grep -c '^tiered SQL epoch=' "$RESULTS/tiered.log")" = 3
+          if [[ "$TIERED_CLOSED_STATE" == true ]]; then
+            grep -F 'LOW closed state delivered' "$RESULTS/tiered.log"
+            exit 0
+          fi
           grep -F 'paused LOW advanced' "$RESULTS/tiered.log"
+          if [[ "$TIERED_SENDER_SWAP" == true || "$TIERED_SENDER_RESTART" == true ]]; then
+            expected=4
+            if [[ "$TIERED_DUPLICATE_ACK" == true ]]; then
+              expected=5
+              grep -F 'tiered duplicate ACKs after handover' "$RESULTS/tiered.log"
+            fi
+            test "$(grep -c '^tiered SQL epoch=' "$RESULTS/tiered.log")" = "$expected"
+            grep -F 'delivery history ' "$RESULTS/tiered.log"
+            grep -F 'tiered warm tip=2 cold tip=3' "$RESULTS/tiered.log"
+          else
+            test "$(grep -c '^tiered SQL epoch=' "$RESULTS/tiered.log")" = 3
+          fi
           grep -F 'direct History replay' "$RESULTS/tiered.log"
           grep -F 'native ack epoch=' "$RESULTS/tiered.log"
       - name: Check replication sender guards
@@ -77,13 +126,14 @@ jobs:
       - name: Check probe and sender formatting
         if: always()
         run: |
-          gofmt -d evals/cmd/evals/{native_stream,native_tiered,replication_poll_live}.go > "$RUNNER_TEMP/go.diff"
+          gofmt -d evals/cmd/evals/{native_stream,native_tiered,native_closed_state,replication_poll_live}.go > "$RUNNER_TEMP/go.diff"
           cat "$RUNNER_TEMP/go.diff"
           cd rust
           rustfmt --edition 2024 --check crates/temporal-history/src/handler/replication.rs
+          rustfmt --edition 2024 --check crates/temporal-persistence/src/manager/execution.rs
           test ! -s "$RUNNER_TEMP/go.diff"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: tiered-${{ matrix.peers }}
+          name: tiered-${{ matrix.peers }}-${{ matrix.standby_shards }}
           path: results
