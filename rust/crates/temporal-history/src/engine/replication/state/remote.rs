@@ -398,12 +398,21 @@ fn valid_child_parent(
         && info.parent_initiated_version == start.parent_initiated_event_version
 }
 
+fn application_failure(failure: Option<&Failure>) -> bool {
+    matches!(
+        failure.and_then(|failure| failure.failure_info.as_ref()),
+        Some(FailureInfo::ApplicationFailureInfo(_))
+    )
+}
+
 fn child_retry_start(start: &WorkflowExecutionStartedEventAttributes) -> bool {
+    let follows_first = start.continued_execution_run_id == start.first_execution_run_id;
     start.parent_workflow_execution.is_some()
         && start.initiator() == ContinueAsNewInitiator::Retry
         && start.attempt >= 2
+        && follows_first == (start.attempt == 2)
         && start.cron_schedule.is_empty()
-        && start.continued_failure.is_some()
+        && application_failure(start.continued_failure.as_ref())
         && start.retry_policy.as_ref().is_some_and(|policy| {
             start.attempt <= policy.maximum_attempts
                 && is_retryable(
@@ -1110,7 +1119,9 @@ impl WorkflowApi {
                 || start.attempt != info.attempt
                 || (successor && !child_retry_start(start))
                 || (!successor && !valid_timeout_root(start, info))
-                || (failed_child && cron_retry_state(start, failure) != RetryState::InProgress))
+                || (failed_child
+                    && (!application_failure(failure)
+                        || cron_retry_state(start, failure) != RetryState::InProgress)))
         {
             return Err(Error::invalid_argument("invalid child retry ancestry"));
         }

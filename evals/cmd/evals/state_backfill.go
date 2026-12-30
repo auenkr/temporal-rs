@@ -185,8 +185,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	retryChild := tail == "retry-parent-canceled-tail"
 	parentClose := retryChild || tail == "parent-canceled-tail" || tail == "nested-parent-canceled-tail"
 	cancellation := parentClose || tail == "external-canceled-tail" || tail == "requested-canceled-tail" || tail == "canceled-tail"
-	includeRoot := cancellation || tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
-	focusedTail := cron || expiry || includeRoot || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
+	includeRoot := (cancellation && !retryChild) || tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
+	focusedTail := cron || expiry || includeRoot || retryChild || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
 	if focusedTail {
@@ -288,7 +288,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		}
 		scenarios = orders
 	}
-	if includeRoot && !retryChild {
+	if includeRoot {
 		scenarios = append(scenarios, delivery{"continue", []int{0}})
 	}
 	for _, scenario := range scenarios {
