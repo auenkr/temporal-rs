@@ -280,3 +280,37 @@ on `126191118` passed 23 Rust tests and all 18 comparison jobs. Each
 receiver checked 72 orders and 198 histories across nine cases. Both
 two-run orders and every three-run permutation retained the canceled
 child, including duplicate and stale replay without a history refetch.
+
+## Persisted but unflushed cancellation
+
+Do not turn a persisted buffer into a replicated history batch. At Go
+`6f1263af4e13f70502187053004d4680d582e043`, buffered events have the
+placeholder ID `-123` (`go/common/constants.go:20`) and do not advance
+the next event ID or version history (`go/service/history/ndc/buffer_event_flusher.go:54`).
+The following are distinct boundaries:
+
+- `replication/sync_state_retriever.go:135` returns `WorkflowNotReady`
+  before checking whether transition history is enabled. The raw task
+  converter skips state sync at `replication/raw_task_converter.go:775`.
+- `ndc/workflow_state_replicator.go:142` rejects a non-completed execution
+  even under force replication. `workflow/mutable_state_impl.go:8276`
+  also refuses to generate a workflow snapshot with buffered events.
+- Local NDC flushing is not permission to flush a remote buffer. It
+  requires local write ownership (`ndc/workflow.go:189`). Never infer
+  event IDs, batch boundaries or a terminal state from a buffered row.
+
+Dispatch `history-state-backfill.yml` with `cancellation=buffered`.
+The fixture holds task start 3, requests cancellation twice, and reloads
+the database state. It checks for one buffered request with next ID 4,
+probes source state sync and sends the actual running row to the target
+with force both off and on. After task completion, the same request
+attributes must appear at event 5, followed by the new task and a durable
+cancellation at event 9. Replaying the old running row must not change
+execution, owner or history rows or trigger another history fetch.
+
+[Focused run 52855587272](https://github.com/auenkr/temporal-rs/actions/runs/52855587272)
+on `fe18c89fb` passed 23 Rust tests and the Go→Go, Go→Rust and Rust→Go
+comparisons. Each observed `WorkflowNotReady`, no publication before
+flush and one successful fetch for the completed history despite replay.
+The existing Rust source and receiver guards match Go here. No production
+change or acceptance of synthetic completed snapshots with buffers is warranted.
