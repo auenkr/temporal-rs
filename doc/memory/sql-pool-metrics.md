@@ -48,7 +48,8 @@ down, only that it refuses writes or has too many connections.
 The comparison ends all sessions first, then stops the database for 17 seconds and starts it again.
 
 - All services survive, and the Frontend writes again within 2 seconds, in Go and Rust.
-- Ended sessions: the pools of both replace them. Rust counts nothing, Go nothing or a single attempt.
+- Ended sessions: the pools of both replace them. Rust counts nothing. Go counts nothing
+  for most services, at most 3 attempts for one (Frontend, `mysql8`).
 - Restart: every Go service counts dozens of attempts, with `error` and `throttle`. Rust counts none.
 - Afterwards both count idle connections that are dead already, until they want to use them. So `open` and `idle`
   can be higher than the real number, e.g. Go 11 for 1 and Rust 13 for 3 (Frontend, `mysql8`).
@@ -61,10 +62,14 @@ Attempts of each service before and after the restart, with the failures of Go a
 | `postgres12` | History | 5 to 42 | 16 | 21 | 2 to 2 |
 | `postgres12` | Matching | 43 to 170 | 16 | 144 | 2 to 2 |
 | `postgres12` | Worker | 2 to 41 | 16 | 22 | 2 to 2 |
-| `mysql8` | Frontend | 13 to 60 | 17 | 38 | 11 to 11 |
-| `mysql8` | History | 2 to 39 | 17 | 19 | 2 to 2 |
-| `mysql8` | Matching | 2 to 152 | 18 | 131 | 2 to 2 |
-| `mysql8` | Worker | 2 to 39 | 17 | 19 | 1 to 1 |
+| `postgres12_pgx` | Frontend | 9 to 51 | 16 | 30 | 6 to 6 |
+| `postgres12_pgx` | History | 5 to 40 | 15 | 20 | 2 to 2 |
+| `postgres12_pgx` | Matching | 5 to 116 | 16 | 95 | 2 to 2 |
+| `postgres12_pgx` | Worker | 2 to 38 | 17 | 18 | 1 to 1 |
+| `mysql8` | Frontend | 9 to 58 | 18 | 35 | 11 to 11 |
+| `mysql8` | History | 2 to 41 | 17 | 21 | 2 to 2 |
+| `mysql8` | Matching | 2 to 150 | 17 | 130 | 3 to 3 |
+| `mysql8` | Worker | 2 to 41 | 17 | 21 | 3 to 3 |
 
 Attempts and throttling before the restart come from the read-only step. To make Rust count the same, its pools would
 have to be replaced like Go's, which changes their behaviour.
@@ -108,9 +113,10 @@ then Rust for all four services. The Rust server needs the feature `worker-batch
   again on the merged code.
 - Those runs had a Go Worker and did not lose connections. The next ones do, with the same server code.
 - Actions 52660080207 at 1c62430aa: on `mysql8` the pools of all services passed. Only the check after the restart
-  failed, as it did not expect dead connections in the pools. The table has its values. On `postgres12` the Rust
+  failed, as it did not expect dead connections in the pools. On `postgres12` the Rust
   Worker refused the `tls` section.
-- Actions 52662824873 at adc4729f9: `postgres12` passed, with both pools of the Worker. The others were still running.
+- Actions 52662824873 at adc4729f9: all four plugins passed. The tables have its values. Both pools of the
+  Worker were compared on `postgres12`, only `main` on `postgres12_pgx` and `mysql8`, and none exists on `sqlite`.
 - Not tested: a network that drops packets without closing connections, a real failover, and a server with
   Elasticsearch or Cassandra.
 
