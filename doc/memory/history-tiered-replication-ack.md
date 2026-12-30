@@ -65,3 +65,41 @@ of LOW, failover ID and time, pause decoding, mode mismatches, malformed
 bounds and isolation rejection have unit coverage. A real LOW payload,
 live flow-control stalls, dynamic reconfiguration, Rust standby and
 default flush timing were outside this focused run.
+
+## Isolated ACK investigation and paused empty scans
+
+At the same Go pin, `stream_receiver.go` folds isolated member watermarks into the
+overall minimum. The sender's legacy path and `replication_reader_group.go` both
+persist the supplied overall, HIGH and default LOW values, not the member map.
+The receiver may therefore send an overall position below both priority positions.
+An absent map key does not prove retirement (see the SyncReplicationState proto).
+Do not discard the map, raise cleanup to the priority minimum, or resume member
+traffic from the default LOW position. Until there is a lane lifecycle, Rust
+continues rejecting nonempty member state, extra scopes, predicate groups and
+tagged traffic. Capability-only ACKs still work.
+
+The adjacent safe change is flow control. Go's `stream_sender.go` calls Wait for a
+converted payload, not for an empty scan. Rust now allows a paused lane to skip
+other-priority tasks and report its bound. It stops before converting a matching
+task, without advancing its cursor or repeatedly querying it, until resume.
+This is conservative for tasks which conversion would filter out. It does not
+implement Go's rate limiter or claim a live LOW payload test.
+
+With `TIERED_PAUSE_LOW=true` the focused workflow pauses LOW in the split ACK,
+waits for SQL, signals the same workflow, then requires empty LOW progress past
+the new HIGH task before resuming. Both HIGH tasks must replay protobuf-equal
+after shard reacquisition, followed by native standby convergence on three events.
+Run [52747812250](https://github.com/auenkr/temporal-rs/actions/runs/52747812250)
+on 5b3df3938 passed Go (LOW 1048584 to 1048587 past signal 1048586). Rust also
+advanced LOW (1048582 to 1048587) but the original task changed on replay.
+Go's XDC cache returns the version history captured with the batch; Rust rereads
+the branch after the signal. For tiered HistoryV2 with one version, no base and
+no successor, 9f419b7f3 uses the validated task's final event ID instead of the
+later branch tip. Polling, single-stack and complex histories are unchanged.
+
+Rust-only [52749712290](https://github.com/auenkr/temporal-rs/actions/runs/52749712290)
+on 9f419b7f3 passed the comparison, five sender tests and formatting. LOW moved
+from 1048582 to 1048587 past HIGH signal 1048586. Overall and HIGH stayed at
+1048581 through epoch 1 to 2; the Go standby then acknowledged 2097152 with
+three matching events, the same final position and event count as the Go control.
+The workflow is manual again with both senders enabled.

@@ -1,7 +1,5 @@
 name: History tiered replication acknowledgement
 on:
-  push:
-    branches: [t3/codex-history-lane-ack]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: [sender]
+        peers: [go, sender]
     services:
       postgres:
         image: postgres:17.5
