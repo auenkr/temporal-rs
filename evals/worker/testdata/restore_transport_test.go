@@ -538,7 +538,11 @@ func TestRestoreTransport(t *testing.T) {
 		side = "go"
 	}
 	require.Contains(t, []string{"go", "rust"}, side)
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	limit := 6 * time.Minute
+	if os.Getenv("RESTORE_ACK") == "true" {
+		limit = 9 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	must := func(err error) { t.Helper(); require.NoError(t, err) }
 	dir := os.Getenv("RESULTS")
@@ -1154,7 +1158,7 @@ func TestRestoreTransport(t *testing.T) {
 		}
 		checkTaskEffects(t, ctx, audit, a, dest, id, runs)
 		if standbyAudit != nil {
-			observeDrain(t, ctx, cohorts, a, id, runs)
+			observeDrain(t, ctx, cohorts, a, dest, id, runs)
 		}
 	}
 }
@@ -1383,15 +1387,22 @@ FROM restore_audit a WHERE a.source='%s' AND a.seq=ANY($1)`, table, table))
 	t.Logf("drain db=%s sample=%s transfer/visibility/matching inserted=%v retained=%v seq=%v", c.db.Config().Database, label, inserted, retained, remaining)
 }
 
-func observeDrain(t *testing.T, ctx context.Context, cohorts []*taskCohort, a *restoreCluster, id string, runs map[string]string) {
+func observeDrain(t *testing.T, ctx context.Context, cohorts []*taskCohort, a *restoreCluster, dest client.Client, id string, runs map[string]string) {
 	t.Helper()
 	start := time.Now()
-	for _, seconds := range []int{0, 15, 30, 60, 90} {
+	ack := os.Getenv("RESTORE_ACK") == "true"
+	samples := []int{0, 15, 30, 60, 90}
+	if ack {
+		samples = append(samples, 120)
+	}
+	for _, seconds := range samples {
 		time.Sleep(time.Until(start.Add(time.Duration(seconds) * time.Second)))
 		for _, c := range cohorts {
 			c.sample(t, ctx, fmt.Sprintf("%ds", seconds))
 		}
-		if seconds == 0 || seconds == 30 || seconds == 60 {
+		if ack {
+			cohorts[0].ackSample(t, ctx, id, fmt.Sprintf("idle-%d", seconds))
+		} else if seconds == 0 || seconds == 30 || seconds == 60 {
 			poll, cancel := context.WithTimeout(ctx, 10*time.Second)
 			task, err := a.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: "evals-restore-target", TaskQueue: &tq.TaskQueue{Name: "unpolled"}, Identity: "restore-drain"})
 			if err != nil {
@@ -1404,6 +1415,9 @@ func observeDrain(t *testing.T, ctx context.Context, cohorts []*taskCohort, a *r
 			t.Logf("post-close poll at %ds returned no workflow task", seconds)
 		}
 	}
+	if ack {
+		cohorts[0].exerciseTraffic(t, ctx, a, dest, id)
+	}
 	for _, c := range cohorts {
 		for rid, wid := range runs {
 			var count int
@@ -1413,4 +1427,105 @@ WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2 AND run_id=uuid_
 			require.Equal(t, 1, count)
 		}
 	}
+}
+
+// This fixture uses V1 Matching rows on subqueue zero. Join by both physical
+// partition keys and refuse to interpret a different storage format as V1.
+func (c *taskCohort) ackSample(t *testing.T, ctx context.Context, id, label string) {
+	t.Helper()
+	rows, err := c.db.Query(ctx, `
+SELECT a.seq,a.task_id,q.range_id,q.data,
+       EXISTS (SELECT 1 FROM tasks t WHERE t.range_hash=q.range_hash AND t.task_queue_id=q.task_queue_id AND t.task_id=a.task_id AND t.data=a.data),
+       (SELECT count(*) FROM restore_audit x WHERE x.phase='traffic' AND x.source='tasks' AND x.row_key->>'task_queue_id'=a.row_key->>'task_queue_id')
+FROM restore_audit a LEFT JOIN task_queues q ON q.range_hash=(a.row_key->>'range_hash')::bigint AND q.task_queue_id=(a.row_key->>'task_queue_id')::bytea
+WHERE a.source IN ('tasks','tasks_v2') AND a.seq=ANY($1) ORDER BY a.seq`, c.ids)
+	require.NoError(t, err)
+	defer rows.Close()
+	var total, live, covered, ackedLive int
+	for rows.Next() {
+		var seq, task, generation, traffic int64
+		var data []byte
+		var present bool
+		require.NoError(t, rows.Scan(&seq, &task, &generation, &data, &present, &traffic))
+		var q persistence.TaskQueueInfo
+		require.NoError(t, proto.Unmarshal(data, &q))
+		require.Equal(t, id, q.NamespaceId)
+		require.Equal(t, enums.TASK_QUEUE_TYPE_WORKFLOW, q.TaskType)
+		if len(q.Subqueues) > 0 {
+			require.Equal(t, q.Subqueues[0].AckLevel, q.AckLevel)
+		}
+		total++
+		if task <= q.AckLevel {
+			covered++
+			if present {
+				ackedLive++
+			}
+		}
+		if present {
+			live++
+		}
+		t.Logf("ack sample=%s seq=%d partition=%s range=%d task=%d ack=%d backlog=%d present=%t traffic=%d", label, seq, q.Name, generation, task, q.AckLevel, q.ApproximateBacklogCount, present, traffic)
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, 7, total)
+	t.Logf("ack summary sample=%s rows=%d persistedAckCovers=%d retained=%d retainedAtOrBelowAck=%d", label, total, covered, live, ackedLive)
+}
+
+func (c *taskCohort) exerciseTraffic(t *testing.T, ctx context.Context, a *restoreCluster, dest client.Client, id string) {
+	t.Helper()
+	must := func(err error) { t.Helper(); require.NoError(t, err) }
+	const target = "evals-restore-target"
+	_, err := c.db.Exec(ctx, "UPDATE restore_phase SET phase='traffic'")
+	must(err)
+	fresh := map[string]string{}
+	for i := range 32 {
+		r, err := dest.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: fmt.Sprintf("ack-control-%02d", i), TaskQueue: "unpolled"}, "target")
+		must(err)
+		fresh[r.GetRunID()] = r.GetID()
+	}
+	require.Len(t, fresh, 32)
+	require.Eventually(t, func() bool {
+		var n int
+		err := c.db.QueryRow(ctx, `SELECT count(*) FROM restore_audit WHERE phase='traffic' AND source='tasks'
+AND substring((row_key->>'task_queue_id')::bytea FROM 1 FOR 16)=uuid_send($1::text::uuid)`, id).Scan(&n)
+		return err == nil && n >= len(fresh)
+	}, 30*time.Second, 250*time.Millisecond)
+	c.ackSample(t, ctx, id, "enqueued")
+	poll := func() (*wf.PollWorkflowTaskQueueResponse, error) {
+		attempt, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		return a.workflow.PollWorkflowTaskQueue(attempt, &wf.PollWorkflowTaskQueueRequest{Namespace: target, TaskQueue: &tq.TaskQueue{Name: "unpolled"}, Identity: "restore-ack"})
+	}
+	for range len(fresh) {
+		task, err := poll()
+		must(err)
+		require.NotEmpty(t, task.TaskToken)
+		rid := task.WorkflowExecution.RunId
+		require.Contains(t, fresh, rid)
+		require.Equal(t, fresh[rid], task.WorkflowExecution.WorkflowId)
+		require.Equal(t, int64(3), task.StartedEventId)
+		delete(fresh, rid)
+		complete := &command.Command{
+			CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+			Attributes:  &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}},
+		}
+		_, err = a.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: target, TaskToken: task.TaskToken, Identity: "restore-ack", Commands: []*command.Command{complete}})
+		must(err)
+	}
+	require.Empty(t, fresh)
+	start := time.Now()
+	for _, seconds := range []int{0, 15, 30, 75} {
+		time.Sleep(time.Until(start.Add(time.Duration(seconds) * time.Second)))
+		label := fmt.Sprintf("traffic-%d", seconds)
+		c.sample(t, ctx, label)
+		c.ackSample(t, ctx, id, label)
+	}
+	task, err := poll()
+	if err != nil {
+		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	} else {
+		require.Empty(t, task.TaskToken)
+		require.Nil(t, task.WorkflowExecution)
+	}
+	t.Log("32 distinct fresh tasks completed and no extra delivery")
 }
