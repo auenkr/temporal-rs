@@ -55,7 +55,7 @@ mod tests {
         sql::SqlFactory,
     };
 
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use temporal_common::error::ServiceError;
     use temporal_dynamicconfig::{Collection, MemoryClient};
     use temporal_namespace::{Lookup, NamespacePage, NamespacePersistence, NamespaceRecord};
@@ -65,9 +65,17 @@ mod tests {
 
     const ID: &str = "11111111-1111-4111-8111-111111111111";
 
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum PolicyChange {
+        Missing,
+        Transient,
+        Extended,
+    }
+
     struct MetadataFault {
         sql: Namespaces,
-        transient: bool,
+        change: PolicyChange,
+        recovered: AtomicBool,
         reads: AtomicUsize,
     }
 
@@ -76,13 +84,22 @@ mod tests {
         async fn get_namespace(&self, lookup: Lookup<'_>) -> Result<NamespaceRecord, ServiceError> {
             if let Lookup::Id(id) = lookup {
                 assert_eq!(id, ID);
-                if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Err(if self.transient {
-                        ServiceError::unavailable("metadata outage")
-                    } else {
-                        ServiceError::namespace_not_found(id)
-                    });
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                if !self.recovered.load(Ordering::SeqCst) {
+                    return match self.change {
+                        PolicyChange::Missing => Err(ServiceError::namespace_not_found(id)),
+                        PolicyChange::Transient => Err(ServiceError::unavailable("metadata outage")),
+                        PolicyChange::Extended => {
+                            let mut record = self.sql.get_namespace(lookup).await?;
+                            record.namespace.config.as_mut().unwrap().retention.as_mut().unwrap().seconds = 20 * 86400;
+                            record.notification_version += 1;
+                            Ok(record)
+                        }
+                    };
                 }
+                let mut record = self.sql.get_namespace(lookup).await?;
+                record.notification_version += 2;
+                return Ok(record);
             }
             self.sql.get_namespace(lookup).await
         }
@@ -98,10 +115,12 @@ mod tests {
         store: Arc<MetadataFault>,
         mut ctx: ActivityContext,
         oracle: &str,
+        changed: &str,
     ) {
         let first = tokio::sync::Notify::new();
         for recovered in [false, true] {
             if recovered {
+                store.recovered.store(true, Ordering::SeqCst);
                 scan.namespaces.refresh_by_id(ID).await.unwrap();
                 ctx.info.attempt += 1;
             }
@@ -142,26 +161,29 @@ mod tests {
                 let ((), result) = tokio::join!(biased; evict, activity);
                 result
             };
-            if store.transient && !recovered {
+            if store.change == PolicyChange::Transient && !recovered {
                 let error = outcome.unwrap_err();
                 assert_eq!(error.application_info().unwrap().r#type, "ScannerRead");
                 assert!(error.is_retryable(&[]));
             } else {
                 outcome.unwrap();
             }
-            assert_eq!(
-                store.reads.load(Ordering::SeqCst),
-                if recovered { 2 } else { 1 }
-            );
+            let reads = store.reads.load(Ordering::SeqCst) - usize::from(recovered);
+            match store.change {
+                // The second lookup can hit the one-second negative cache.
+                PolicyChange::Missing => assert!((1..=2).contains(&reads)),
+                PolicyChange::Transient => assert_eq!(reads, 2),
+                PolicyChange::Extended => assert_eq!(reads, 1),
+            }
             let rows = rows.into_inner().unwrap();
             if recovered {
                 assert_eq!(rows, oracle);
             } else {
-                assert_eq!(rows, oracle.replace(" true ", " false "));
+                assert_eq!(rows, changed);
             }
             println!(
-                "transient={} recovered={recovered} rows=12",
-                store.transient
+                "policy={:?} recovered={recovered} rows=12 fault_phase_reads={reads}",
+                store.change
             );
         }
     }
@@ -334,10 +356,14 @@ mod tests {
                 assert_eq!(report, std::fs::read_to_string(expected).unwrap());
                 println!("deep={deep}\n{report}");
                 if deep {
-                    for transient in [false, true] {
+                    for change in [PolicyChange::Missing, PolicyChange::Transient, PolicyChange::Extended] {
+                        let changed = std::fs::read_to_string(format!("{path}.{change:?}")).unwrap();
+                        assert_eq!(changed.lines().count(), 12);
+                        assert!(!changed.contains(" true "));
                         let store = Arc::new(MetadataFault {
                             sql: Namespaces(metadata.clone()),
-                            transient,
+                            change,
+                            recovered: AtomicBool::new(false),
                             reads: AtomicUsize::new(0),
                         });
                         let probe = Scan {
@@ -357,7 +383,7 @@ mod tests {
                         };
                         tokio::time::timeout(
                             std::time::Duration::from_secs(90),
-                            recovery(&probe, store, ctx.clone(), &report),
+                            recovery(&probe, store, ctx.clone(), &report, &changed),
                         )
                         .await
                         .unwrap();

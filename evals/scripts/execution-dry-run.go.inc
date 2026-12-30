@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/persistence/sql"
+	"go.temporal.io/server/common/quotas"
 	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/postgresql"
 	"go.temporal.io/server/common/resolver"
 	"go.uber.org/mock/gomock"
@@ -120,6 +121,21 @@ func TestExecutionSeed(t *testing.T) {
 	require.NoError(t, os.WriteFile(path+".sql", []byte(script.String()), 0600))
 }
 func TestExecutionOracle(t *testing.T) {
+	host := quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 2 })
+	var limits []quotas.RateLimiter
+	for range 3 {
+		limits = append(limits, quotas.NewMultiRateLimiter([]quotas.RateLimiter{
+			quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 1 }), host,
+		}))
+	}
+	now := time.Now()
+	var decisions []bool
+	for _, i := range []int{0, 0, 1, 2} {
+		decisions = append(decisions, limits[i].AllowN(now, 1))
+	}
+	require.Equal(t, []bool{true, false, true, false}, decisions)
+	require.True(t, limits[2].AllowN(now.Add(time.Second), 1))
+	t.Log("shared host, per-shard decisions", decisions)
 	logger := log.NewNoopLogger()
 	ser := serialization.NewSerializer()
 	factory := sql.NewFactory(config.SQL{PluginName: "postgres12", DatabaseName: "temporal_scanner_eval", ConnectAddr: "127.0.0.1:5432", ConnectProtocol: "tcp", User: "temporal", Password: "temporal", MaxConns: 3}, resolver.NewNoopResolver(), "active", logger, metrics.NoopMetricsHandler, ser)
@@ -137,6 +153,48 @@ func TestExecutionOracle(t *testing.T) {
 	ns := detail()
 	registry.EXPECT().GetNamespaceByID(namespace.ID(fixtureID)).Return(namespace.NewNamespaceForTest(ns.Info, ns.Config, false, ns.ReplicationConfig, 0), nil).AnyTimes()
 	admin := adminservicemock.NewMockAdminServiceClient(ctrl)
+	for _, change := range []string{"Missing", "Transient", "Extended"} {
+		store := nsregistry.NewMockPersistence(ctrl)
+		req := &persistence.GetNamespaceRequest{ID: fixtureID}
+		read := store.EXPECT().GetNamespace(gomock.Any(), req)
+		switch change {
+		case "Missing":
+			read.Return(nil, serviceerror.NewNamespaceNotFound(fixtureID)).MinTimes(1)
+		case "Transient":
+			read.Return(nil, serviceerror.NewUnavailable("metadata outage")).Times(2)
+		case "Extended":
+			longer := detail()
+			longer.Config.Retention = durationpb.New(20 * 24 * time.Hour)
+			read.Return(&persistence.GetNamespaceResponse{Namespace: longer, NotificationVersion: 2}, nil).Times(1)
+		}
+		live := nsregistry.NewRegistry(store, false, "active", dynamicconfig.GetDurationPropertyFn(time.Hour),
+			dynamicconfig.GetBoolPropertyFn(false), metrics.NoopMetricsHandler, logger, namespace.NewDefaultReplicationResolverFactory(), nsregistry.DefaultNamespaceStateChanged)
+		probe := &task{executionManager: manager, ctx: ctx, logger: logger, registry: live, adminClient: adminservicemock.NewMockAdminServiceClient(ctrl), executionDataDurationBuffer: dynamicconfig.GetDurationPropertyFn(90 * 24 * time.Hour), enableHistoryEventIDValidator: dynamicconfig.GetBoolPropertyFn(true)}
+		var report strings.Builder
+		for i := range fixtures {
+			shard, wf, run := ids(i)
+			probe.shardID = shard
+			result, err := manager.GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{ShardID: shard, NamespaceID: fixtureID, WorkflowID: wf, RunID: run})
+			require.NoError(t, err)
+			state := &MutableState{WorkflowMutableState: result.State}
+			findings := probe.validate(state)
+			require.NoError(t, probe.handleFailures(state, findings))
+			var tags []string
+			for _, finding := range findings {
+				tags = append(tags, finding.failureType)
+			}
+			if fixtures[i] == "expired" || fixtures[i] == "buffer" {
+				want := "history_event_id_validator"
+				if change == "Extended" {
+					want = "mutable_state_validator_signal"
+				}
+				require.Equal(t, []string{want}, tags)
+			}
+			fmt.Fprintf(&report, "%d %s %s false %s\n", shard, wf, run, strings.Join(tags, ","))
+		}
+		t.Log(change, report.String())
+		require.NoError(t, os.WriteFile(os.Getenv("SCAN_ORACLE")+"."+change, []byte(report.String()), 0600))
+	}
 	for _, deep := range []bool{false, true} {
 		var removed string
 		admin.EXPECT().DeleteWorkflowExecution(gomock.Any(), gomock.Any()).Times(1).DoAndReturn(func(_ context.Context, r *adminservice.DeleteWorkflowExecutionRequest, _ ...grpc.CallOption) (*adminservice.DeleteWorkflowExecutionResponse, error) {

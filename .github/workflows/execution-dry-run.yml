@@ -1,5 +1,8 @@
 name: Executions scanner dry run
 on:
+  push:
+    branches: [wip/dec30-execution-policy-refresh]
+    paths: [rust/crates/temporal-worker/src/scanner/executions/dry_run.rs]
   workflow_call:
 permissions:
   contents: read
@@ -72,11 +75,12 @@ jobs:
           compile=$!
           (cd go && go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestExecutionOracle$' ./service/worker/scanner/executions)
           wait "$compile"
-          cp oracle.txt oracle.txt.deep oracle.txt.keys "$RUNNER_TEMP/proof/"
+          cp oracle.txt oracle.txt.deep oracle.txt.keys oracle.txt.Missing oracle.txt.Transient oracle.txt.Extended "$RUNNER_TEMP/proof/"
           cat oracle.txt
           cd rust
-          cargo test --locked -p temporal-worker --lib scanner::executions::dry_run::tests::retention_lookup_errors -- --exact | tee "$RUNNER_TEMP/proof/lookup"
-          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/proof/lookup"
+          cargo test --locked -p temporal-worker --lib scanner::executions::dry_run::tests:: | tee "$RUNNER_TEMP/proof/lookup"
+          grep -q 'retention_lookup_errors ... ok' "$RUNNER_TEMP/proof/lookup"
+          grep -q 'independent_shards_share_host_budget ... ok' "$RUNNER_TEMP/proof/lookup"
           cargo test --locked -p temporal-server --features worker-batch --lib services::worker::executions_scan::tests::paired -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/proof/result"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/proof/result"
           snapshot > "$RUNNER_TEMP/after"
