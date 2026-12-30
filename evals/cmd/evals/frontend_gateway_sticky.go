@@ -60,7 +60,7 @@ func checkStickyRow(ctx context.Context, run, phase string, before stickyBinding
 	if err != nil {
 		return err
 	}
-	if got.queue != "" || got.started != before.started {
+	if got != before {
 		return fmt.Errorf("unexpected persisted state at %s: %+v", phase, got)
 	}
 	return nil
@@ -101,6 +101,6 @@ func verifyStickyCleanup(ctx context.Context, services *cluster.Cluster, run str
 	if err := ready(); err != nil {
 		return err
 	}
-	check("successor", normal)
+	check("successor", before.queue)
 	return errors.Join(mismatch, checkStickyRow(ctx, run, "reloaded", before))
 }
