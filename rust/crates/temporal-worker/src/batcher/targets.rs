@@ -13,7 +13,9 @@ use temporal_proto::temporal::api::{
     },
 };
 use temporal_searchattribute::sadefs::TEMPORAL_NAMESPACE_DIVISION;
-use tonic::{Request, Status};
+use temporal_workflow::worker::{CALL_TIMEOUT, repeat_within};
+use tokio::time::timeout;
+use tonic::{Request, Response, Status};
 
 /// Where an execution of an admin batch for all namespaces is.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +40,27 @@ impl From<WorkflowExecution> for Target {
             ..Default::default()
         }
     }
+}
+
+/// Go counts and lists workflows with the methods of the SDK client, which repeat a call for ten
+/// seconds. A frontend that restarts does not fail the batch then. The lists of activities and Nexus
+/// operations go to the service of that client, which repeats nothing.
+async fn like_sdk<Q: Clone, R, F>(message: Q, send: impl Fn(Request<Q>) -> F) -> Result<R, Status>
+where
+    F: Future<Output = Result<Response<R>, Status>>,
+{
+    let result = repeat_within(CALL_TIMEOUT, |left| {
+        let mut request = Request::new(message.clone());
+        request.set_timeout(left);
+        let call = send(request);
+        async move {
+            match timeout(left, call).await {
+                Ok(result) => Ok(result?.into_inner()),
+                Err(_) => Err(Status::deadline_exceeded("context deadline exceeded").into()),
+            }
+        }
+    });
+    result.await.map_err(Status::from)
 }
 
 fn target(workflow_id: String, run_id: String) -> Target {
@@ -82,8 +105,8 @@ impl Kind {
         Ok(match self {
             Self::Workflow => {
                 let request = CountWorkflowExecutionsRequest { namespace, query };
-                let response = frontend.count_workflow_executions(Request::new(request));
-                response.await?.into_inner().count
+                let count = |request| frontend.count_workflow_executions(request);
+                like_sdk(request, count).await?.count
             }
             Self::Activity => {
                 let request = CountActivityExecutionsRequest { namespace, query };
@@ -114,8 +137,8 @@ impl Kind {
                     next_page_token,
                     query,
                 };
-                let response = frontend.list_workflow_executions(Request::new(request));
-                let page = response.await?.into_inner();
+                let list = |request| frontend.list_workflow_executions(request);
+                let page = like_sdk(request, list).await?;
                 let targets = page.executions.into_iter().map(|info| Target {
                     execution: info.execution.unwrap_or_default(),
                     division: info.search_attributes.and_then(|mut attributes| {

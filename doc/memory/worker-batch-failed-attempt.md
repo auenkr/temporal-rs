@@ -79,12 +79,35 @@ with a heartbeat timeout of 60 seconds. The Worker gives the heartbeat up,
 keeps the attempt and completes the batch in attempt 1 with the same process.
 Operations are retried during the outage and do not count as errors.
 
-A page fetch is different: it fails the attempt after 10 seconds, in both
-languages. In one run the *Go* Worker needed a second attempt for that reason
-(`failed to fetch next page: context deadline exceeded`). Its history does not
-say when the fetch began. The likely cause is the reconnect backoff of its gRPC
-client, which can outlast the outage. The test now crashes the Frontend after
-the last page was fetched.
+### During a page fetch
+
+Go lists and counts workflows with the SDK client, which repeats a call after
+`Unavailable` for 10 seconds. Rust asked the server's own client once. A
+Frontend that was away for 0.3 seconds during a page fetch therefore cost the
+Rust Worker its attempt (`failed to fetch next page: transport error`) and the
+10 second backoff, and nothing in Go. `dd83e7aa5` repeats the call as the SDK
+does, with the function that the calls of a Worker use, `repeat_within`. The
+failure text is now that of Go too: `context deadline exceeded`.
+
+Batches of activities and Nexus operations call `WorkflowService()` in Go, which
+repeats nothing, and Rust still does not either.
+
+The fixture holds a fetch in the Frontend and then kills the Frontend:
+
+| Mode | Frontend | Worker | Attempt 1 | Taken over from | Repeated |
+|---|---|---|---|---|---|
+| `refetch` | back at once | goes on | completes | - | nothing |
+| `loss` | back once the fetch failed | reports, then replaced | failed | the newest checkpoint, 6 of 8 done | 2 |
+| `losscrash` | back once the fetch failed | killed during the outage | heartbeat timeout | the first checkpoint, 2 of 8 done | 6 |
+
+The replacement completes attempt 2. It repeats exactly the operations after
+the checkpoint, with the same request IDs in Go and Rust, and each target has
+one cancellation request in its history.
+
+When an outage starts long before a fetch, a Go Worker can fail that fetch even
+though the Frontend is back, probably because its gRPC client still waits to
+connect again. That happened once with an earlier crash point of the `outage`
+mode, which now crashes the Frontend after the last page was fetched.
 
 ## Heartbeat timeout
 
@@ -113,22 +136,26 @@ cancellation request in each target.
 | `3e96955f3` | as before, stop timeout, outage and running Worker compared | [52602938309](https://github.com/auenkr/temporal-rs/actions/runs/52602938309) | Rust loses the held checkpoint in both `gracekill` arms and in the SDK scenario `grace-held`; the control job, with the old outage behaviour, loses the Rust attempt to a heartbeat timeout |
 | `1f2474648` | stop timeout fixed | [52603873831](https://github.com/auenkr/temporal-rs/actions/runs/52603873831) | 13 of 13 SDK scenarios equal, 34 live arms pass |
 | `dc6e1890a` | same, Frontend crashes after the last page | [52606215153](https://github.com/auenkr/temporal-rs/actions/runs/52606215153) | same result |
+| `38c9500c3` | page fetch asked once, Frontend lost during it | [52623233325](https://github.com/auenkr/temporal-rs/actions/runs/52623233325) | Go passes; Rust needs attempt 2 in `refetch` and gives up at once in `loss` and `losscrash` |
+| `dd83e7aa5` | page fetch repeated | [52623308430](https://github.com/auenkr/temporal-rs/actions/runs/52623308430) | all 44 live arms, 13 SDK scenarios and the unit tests pass |
 
 On `fbf217363` the [crash takeover](https://github.com/auenkr/temporal-rs/actions/runs/52589770151) (15 targets, none
 repeated or skipped, both directions) and the [checkpoint
 comparison](https://github.com/auenkr/temporal-rs/actions/runs/52589775014) pass as well. So do the [takeover](https://github.com/auenkr/temporal-rs/actions/runs/52597852159)
 and the [comparison](https://github.com/auenkr/temporal-rs/actions/runs/52597856769) on `00ead9377`, which has the runtime of
-`5cab59d2c`, and on `1f2474648` ([takeover](https://github.com/auenkr/temporal-rs/actions/runs/52603871777), [comparison](https://github.com/auenkr/temporal-rs/actions/runs/52603877014)).
+`5cab59d2c`, and on `1f2474648` ([takeover](https://github.com/auenkr/temporal-rs/actions/runs/52603871777), [comparison](https://github.com/auenkr/temporal-rs/actions/runs/52603877014)), and on `dd83e7aa5` ([takeover](https://github.com/auenkr/temporal-rs/actions/runs/52623342854), [comparison](https://github.com/auenkr/temporal-rs/actions/runs/52623347724)).
 
 The control job ran with the earlier crash point only. Its Go arm failed too, by
 the page fetch described above, so only the reason for the Rust failure counts.
 
-The 34 live arms are 24 failed attempts (six modes, four directions), 4 drains
-within the stop timeout and 6 with a Worker that goes on. Each of the 24 ends an attempt at a query cancellation of 11 targets, kills or
+The 44 live arms are 32 failed attempts (eight modes, four directions), 4 drains
+within the stop timeout and 8 with a Worker that goes on. Before `38c9500c3`
+there were 34, without the page fetch modes. Each of the 32 ends an attempt at a query cancellation of 11 targets, kills or
 stops the Worker before the retry and starts the other one. All four directions
 report 11 successes and no error, list first from the saved token, and leave
 one cancellation request in each target. Both replayers accept the history.
-Buffered arms, arms with a stop timeout and stopped Rust Workers leave 4 successes saved, the others 2.
+Buffered arms, arms with a stop timeout and stopped Rust Workers leave 4
+successes saved, `loss` 6 and the others 2.
 
 ## Limits
 
@@ -137,7 +164,9 @@ Buffered arms, arms with a stop timeout and stopped Rust Workers leave 4 success
   polls for them, so these results say nothing about it.
 - The heartbeats that are sent at once or refused are compared with a fake
   server only, not in a live batch.
-- The outage is one crash of the only Frontend, for 18 to 24 seconds.
+- An outage is one crash of the only Frontend, for up to 24 seconds.
+- The failed page fetches are lists of workflows. The count at the start of a
+  batch repeats in the same way, but only a unit test covers it.
 - Stop timeouts were only tested with the CI patch, as no server sets one.
 - Peers are Go. The Go Frontend has an overlay that refuses or holds the page
   fetch and holds the heartbeat (`evals/worker/testdata/batch_flush_gate.go`).

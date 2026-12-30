@@ -24,7 +24,8 @@ use tonic::{
 use super::WorkerConfig;
 use crate::HistoryPages;
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// `defaultRPCTimeout` of the Go SDK.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The frontend refuses polls without a deadline. It answers after a minute.
 const POLL_TIMEOUT: Duration = Duration::from_secs(70);
 const MAX_MESSAGE_SIZE: usize = 128 * 1024 * 1024;
@@ -137,27 +138,38 @@ impl Client {
     where
         F: Future<Output = Result<Response<T>, Status>>,
     {
-        let deadline = Instant::now() + timeout;
-        let mut attempt = 0;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let error = match self.send(request.clone(), left, &send).await {
-                Ok(response) => return Ok(response),
-                Err(error) => error,
-            };
-            attempt += 1;
-            let delay = backoff::exponential(go::Duration::from_millis(200), 2.0, attempt);
-            let delay = backoff::jitter(delay.min(go::Duration::from_secs(6)), 0.2).to_std();
-            if !is_retryable(&error) {
-                return Err(error);
-            }
-            if Instant::now() + delay >= deadline {
-                tokio::time::sleep_until(deadline).await;
-                let message = format!("context deadline exceeded: {error}");
-                return Err(Status::deadline_exceeded(message).into());
-            }
-            tokio::time::sleep(delay).await;
+        repeat_within(timeout, |left| self.send(request.clone(), left, &send)).await
+    }
+}
+
+/// Repeats a call like the clients of the Go SDK. `send` gets the time that is left.
+pub async fn repeat_within<T, F>(
+    timeout: Duration,
+    send: impl Fn(Duration) -> F,
+) -> Result<T, ServiceError>
+where
+    F: Future<Output = Result<T, ServiceError>>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut attempt = 0;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let error = match send(left).await {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        attempt += 1;
+        let delay = backoff::exponential(go::Duration::from_millis(200), 2.0, attempt);
+        let delay = backoff::jitter(delay.min(go::Duration::from_secs(6)), 0.2).to_std();
+        if !is_retryable(&error) {
+            return Err(error);
         }
+        if Instant::now() + delay >= deadline {
+            tokio::time::sleep_until(deadline).await;
+            tracing::warn!(%error, "A call failed until its deadline");
+            return Err(Status::deadline_exceeded("context deadline exceeded").into());
+        }
+        tokio::time::sleep(delay).await;
     }
 }
 
