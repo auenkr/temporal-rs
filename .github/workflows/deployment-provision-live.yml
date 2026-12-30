@@ -50,21 +50,21 @@ permissions:
   contents: read
 jobs:
   lifecycle:
-    strategy:
-      fail-fast: false
-      matrix:
-        peers: ${{ fromJSON((inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && '["mixed","go"]' || '["mixed"]') }}
+    # Single-peer selections run in place. Only paired selections publish a build.
+    outputs:
+      bundle: ${{ steps.package.outputs.bundle }}
+      checksum: ${{ steps.package.outputs.checksum }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
       postgres:
-        image: postgres:17.5
+        image: ${{ !(inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
-    env:
+    env: &provision-env
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       SQL_HOST: 127.0.0.1
@@ -76,7 +76,6 @@ jobs:
       DBNAME: temporal_provision_eval
       RESIZE_BOUNDS: ${{ inputs.resize_bounds && '1' || '0' }}
       RESIZE_RECOVERY: ${{ inputs.resize_recovery && '1' || '0' }}
-      RESIZE_PEERS: ${{ matrix.peers }}
       RESIZE_DRIFT: ${{ (inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && '1' || '0' }}
       RESIZE_INTERRUPT: ${{ (inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt) && '1' || '0' }}
       CONTROLLER_RESIZE: ${{ (inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize) && '1' || '0' }}
@@ -148,10 +147,46 @@ jobs:
           grep -F 'fixture version start refused' "$RESULTS/go-fault.patch"
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
-          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-      - working-directory: evals
+      - name: Package fixture-only executables and build evidence
+        id: package
+        if: env.RESIZE_DRIFT == '1'
         shell: bash
         run: |
+          test "$(cat results/revision)" = "$GITHUB_SHA"
+          test -s results/resize-bounds.json
+          files=(bin/{provision.test,temporal-server-go,temporal-sql-tool} rust/target/debug/examples/provision_live)
+          for file in "${files[@]}"; do test -x "$file"; done
+          printf '%s\n' "$RUNNER_OS/$RUNNER_ARCH" > results/platform
+          sha256sum go/{go.mod,go.sum} rust/Cargo.lock > results/locks.sha256
+          {
+            echo 'fixture=deployment-provision-live/rollback-fault'
+            echo 'server and sql CGO_ENABLED=0; temporal-worker dev --locked --features sdk --example provision_live'
+            echo "CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG CARGO_INCREMENTAL=$CARGO_INCREMENTAL"
+            (cd evals && go version && go env CGO_ENABLED GOOS GOARCH)
+            (cd rust && rustc -Vv && cargo -V)
+            sha256sum evals/go.{mod,sum} evals/cmd/evals/{deployment_provision,controller_switch,controller_interrupt,controller_timers,controller_actions,controller_resize}_test.go \
+              go/service/worker/workerdeployment/activities.go rust/crates/temporal-worker/examples/provision_live.rs
+          } > results/build-info
+          evidence=(results/{revision,go-revision,platform,locks.sha256,build-info,go-format.patch,format.patch,go-fault.patch,resize-bounds.json})
+          sha256sum "${files[@]}" "${evidence[@]}" > results/provision.sha256
+          tar -cf provision.tar "${files[@]}" "${evidence[@]}" results/provision.sha256
+          echo "checksum=$(sha256sum provision.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "bundle=provision-rollback-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: env.RESIZE_DRIFT == '1'
+        with:
+          name: ${{ steps.package.outputs.bundle }}
+          path: provision.tar
+          if-no-files-found: error
+          retention-days: 2
+      - name: Run single-peer lifecycle
+        if: env.RESIZE_DRIFT != '1'
+        env:
+          RESIZE_PEERS: mixed
+        working-directory: evals
+        shell: bash
+        run: &run-lifecycle |
+          scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           ../bin/provision.test -test.run '^TestProvisionLive$' -test.v -test.timeout=10m | tee "$RESULTS/live.log"
           if [[ "$CONTROLLER_RESIZE" == 1 ]]; then
             if [[ "$RESIZE_DRIFT" == 1 ]]; then
@@ -223,6 +258,59 @@ jobs:
           else
             test "$(grep -c 'verified rollback actions=' "$RESULTS/live.log")" = 2
           fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && (env.RESIZE_DRIFT != '1' || failure())
+        with:
+          name: ${{ env.RESIZE_DRIFT == '1' && 'provision-build-failure' || 'provision-live' }}
+          path: results
+
+  peers:
+    needs: lifecycle
+    if: inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift
+    strategy:
+      fail-fast: false
+      matrix:
+        peers: [mixed, go]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env: *provision-env
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ${{ needs.lifecycle.outputs.bundle }}
+      - name: Verify same-run rollback fixture before use
+        env:
+          EXPECTED: ${{ needs.lifecycle.outputs.checksum }}
+        shell: bash
+        run: |
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          echo "$EXPECTED  provision.tar" | sha256sum -c -
+          tar -xf provision.tar
+          sha256sum -c results/provision.sha256
+          sha256sum -c results/locks.sha256
+          test "$(cat results/platform)" = "$RUNNER_OS/$RUNNER_ARCH"
+          test "$(cat results/revision)" = "$GITHUB_SHA"
+          test "$(cat results/go-revision)" = "$(git -C go rev-parse HEAD)"
+          grep -F 'fixture version start refused' results/go-fault.patch
+          for file in bin/provision.test "$GO_SERVER" "$SQL_TOOL" "$PROVISION_WORKER"; do test -x "$file"; done
+      - name: Run isolated peer lifecycle
+        env:
+          RESIZE_PEERS: ${{ matrix.peers }}
+        working-directory: evals
+        shell: bash
+        run: *run-lifecycle
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
