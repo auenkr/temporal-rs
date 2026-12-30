@@ -25,6 +25,11 @@ def inventory():
         if service != "Operator":
             block = code.rsplit("handlers! {", 1)[1].split("}", 1)[0]
             handlers = re.findall(r":\s*(\w+)Request\s*=>", block)
+            trait = code.split(f"::{service}Service for {service}Handler {{", 1)[1].split("$(async fn", 1)[0]
+            handlers.extend(re.findall(
+                r"async\s+fn\s+\w+\s*\(\s*&self,\s*\w+:\s*Request<tonic::Streaming<(\w+)Request>>",
+                trait,
+            ))
         else:
             # Count explicit trait methods only. Generated interceptors implement
             # every method, including methods that delegate to tonic defaults.
