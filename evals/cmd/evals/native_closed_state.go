@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dgryski/go-farm"
+	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	api "go.temporal.io/api/enums/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
@@ -44,6 +45,22 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		req = smokeStartRequest(name)
 	}
 	fmt.Printf("LOW route source=%d/4 target=%d/%d\n", source, target, count)
+	backfill := os.Getenv("TIERED_SNAPSHOT_BACKFILL") == "true"
+	stop := func() error {
+		if err := standby.close(); err != nil {
+			return err
+		}
+		*standby = restoreCluster{name: "standby"}
+		return nil
+	}
+	if backfill {
+		if count != 4 {
+			return fmt.Errorf("snapshot backfill requires equal shard counts")
+		}
+		if err := stop(); err != nil {
+			return err
+		}
+	}
 	started, err := active.workflow.StartWorkflowExecution(local, req)
 	if err != nil {
 		return err
@@ -65,13 +82,14 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		}
 		return nil
 	}
-	if err := awaitRestore(local, "standby applied termination", checkHistory); err != nil {
-		return err
+	if !backfill {
+		if err := awaitRestore(local, "standby applied termination", checkHistory); err != nil {
+			return err
+		}
+		if err := stop(); err != nil {
+			return err
+		}
 	}
-	if err := standby.close(); err != nil {
-		return err
-	}
-	*standby = restoreCluster{name: "standby"}
 	epoch, scopes, err := mappedReaderScopes(ctx, source, target)
 	if err != nil {
 		return err
@@ -99,6 +117,7 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		return err
 	}
 	var id, high int64
+	var historyIDs []int64
 	for id == 0 || high <= id {
 		frame, err := stream.Recv()
 		if err != nil {
@@ -109,6 +128,7 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		case enums.TASK_PRIORITY_HIGH:
 			high = batch.ExclusiveHighWatermark
 			for _, task := range batch.ReplicationTasks {
+				historyIDs = append(historyIDs, task.SourceTaskId)
 				if task.GetHistoryTaskAttributes().GetRunId() != run.RunId || task.Priority != batch.Priority {
 					return fmt.Errorf("unexpected HIGH task %d", task.SourceTaskId)
 				}
@@ -136,6 +156,21 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		default:
 			return fmt.Errorf("unlabelled tiered frame")
 		}
+	}
+	if backfill {
+		if len(historyIDs) != 2 || historyIDs[0] >= historyIDs[1] || historyIDs[1] >= id {
+			return fmt.Errorf("expected start and termination before LOW %d, got %v", id, historyIDs)
+		}
+		before = [3]int64{id, high, id}
+		if err := sendTieredAck(call, stream, tieredAck(before, enums.REPLICATION_FLOW_CONTROL_COMMAND_RESUME)); err != nil {
+			return err
+		}
+		runID := uuid.MustParse(run.RunId)
+		row, err := (&workerCluster{restoreCluster: standby}).sql(ctx, fmt.Sprintf("SELECT count(*) FROM executions WHERE run_id=decode('%x','hex')", runID[:]))
+		if err != nil || row != "0" {
+			return fmt.Errorf("expected missing standby run, got %q: %v", row, err)
+		}
+		fmt.Printf("LOW missing standby run; withheld HIGH tasks=%v durable=%v\n", historyIDs, before)
 	}
 	cancel()
 	if count == 8 {
