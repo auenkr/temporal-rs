@@ -19,6 +19,7 @@ const heartbeats = 17 * time.Second
 type connectionLoss struct {
 	event         string
 	before, after map[string][]metricSample
+	during        map[string][]metricSample
 	// Until the Frontend could write again.
 	recovery time.Duration
 }
@@ -112,16 +113,19 @@ func endSessions(t *testing.T, plugin string) {
 }
 
 // restartDatabase stops the database for long enough that every service notices.
-func restartDatabase(t *testing.T) {
+func restartDatabase(t *testing.T, stopped func()) {
 	t.Helper()
 	container := os.Getenv("STORE_CONTAINER")
 	if out, err := exec.Command("docker", "stop", "-t", "20", container).CombinedOutput(); err != nil {
 		t.Fatalf("stop the database: %v: %s", err, out)
 	}
+	defer func() {
+		if out, err := exec.Command("docker", "start", container).CombinedOutput(); err != nil {
+			t.Fatalf("start the database: %v: %s", err, out)
+		}
+	}()
 	time.Sleep(heartbeats)
-	if out, err := exec.Command("docker", "start", container).CombinedOutput(); err != nil {
-		t.Fatalf("start the database: %v: %s", err, out)
-	}
+	stopped()
 }
 
 func loseConnections(t *testing.T, ctx context.Context, plugin, impl string, pids map[string]int, register func(string) error) []connectionLoss {
@@ -140,13 +144,22 @@ func loseConnections(t *testing.T, ctx context.Context, plugin, impl string, pid
 	var losses []connectionLoss
 	for _, event := range []struct {
 		name string
-		do   func()
+		do   func(*connectionLoss)
 	}{
-		{"sessions-ended", func() { endSessions(t, plugin) }},
-		{"database-restarted", func() { restartDatabase(t) }},
+		{"sessions-ended", func(*connectionLoss) { endSessions(t, plugin) }},
+		{"database-restarted", func(loss *connectionLoss) {
+			restartDatabase(t, func() {
+				if reconnectOnly() {
+					loss.during = read()
+				}
+			})
+		}},
 	} {
+		if reconnectOnly() && event.name != "database-restarted" {
+			continue
+		}
 		loss := connectionLoss{event: event.name, before: read()}
-		event.do()
+		event.do(&loss)
 		for start := time.Now(); ; time.Sleep(500 * time.Millisecond) {
 			err := register(event.name)
 			loss.recovery = time.Since(start)
@@ -168,6 +181,37 @@ func loseConnections(t *testing.T, ctx context.Context, plugin, impl string, pid
 		}
 	}
 	return losses
+}
+
+func reconnectOnly() bool {
+	return os.Getenv("SQL_RECONNECT_ONLY") == "true"
+}
+
+func compareReconnect(t *testing.T, goRun, rustRun poolRun) {
+	for impl, run := range map[string]poolRun{"Go": goRun, "Rust": rustRun} {
+		if len(run.losses) != 1 || run.losses[0].event != "database-restarted" {
+			t.Fatalf("%s: expected one isolated restart", impl)
+		}
+		loss := run.losses[0]
+		for service := range poolEndpoints {
+			before := refreshCounts(service, loss.before[service])
+			down := refreshCounts(service, loss.during[service])
+			after := refreshCounts(service, loss.after[service])
+			if before["attempts"] <= 0 {
+				t.Errorf("%s %s: missing baseline attempts", impl, service)
+			}
+			for _, counter := range []string{"attempts", "error", "throttle"} {
+				baseline, outage, recovered := before[counter], down[counter], after[counter]
+				t.Logf("%s %s %s: baseline=%v outage_delta=%v recovery_delta=%v", impl, service, counter, baseline, outage-baseline, recovered-outage)
+				if outage < baseline || recovered < outage {
+					t.Errorf("%s %s: %s decreased", impl, service, counter)
+				}
+			}
+			if impl == "Go" && down["error"] <= before["error"] {
+				t.Errorf("Go %s: no failed refresh while SQL was down", service)
+			}
+		}
+	}
 }
 
 // refreshCounts returns the attempts and failures of a service itself, without those of its start.

@@ -74,6 +74,22 @@ Attempts of each service before and after the restart, with the failures of Go a
 Attempts and throttling before the restart come from the read-only step. To make Rust count the same, its pools would
 have to be replaced like Go's, which changes their behaviour.
 
+## Isolated restart comparison
+
+On Actions only, dispatch **Store names** with `reconnect_only=true` to run `TestPoolMetrics` on
+`postgres12`, `postgres12_pgx` and `mysql8`. The default remains the full four-plugin comparison.
+The isolated mode skips store names, read-only writes and session termination so earlier faults cannot
+inflate the baseline. It stops only the job's SQL container and defers its restart even on scrape failure.
+
+In the artifact's `compare.log`, `TestPoolMetrics/reconnect` reports each service's attempts, error and
+throttle counters without startup (`server`) series. `outage_delta` spans the pre-stop scrape to the
+scrape after 17 seconds stopped; `recovery_delta` spans that scrape to one heartbeat window after a
+successful namespace registration. The services are scraped sequentially, not atomically.
+Require nonzero initial attempts, monotonic counters and Go refresh errors during downtime. Keep the
+existing survival, write recovery, Go attempt growth, Rust zero refresh errors and pool checks. A flat
+Rust counter is not proof of a healthy connection: sqlx can reconnect without refreshing the pool.
+Exact counts and throttle growth are diagnostic, not parity requirements. No isolated run yet.
+
 ## Comparison
 
 `TestPoolMetrics` in `evals/cmd/evals`, run by `.github/workflows/store-names.yml` for each SQL plugin, starts Go and

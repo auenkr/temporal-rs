@@ -68,6 +68,9 @@ func TestPoolMetrics(t *testing.T) {
 		t.Fatal("requires the dedicated Actions harness")
 	}
 	plugin := os.Getenv("STORE_PLUGIN")
+	if reconnectOnly() && (plugin == "sqlite" || os.Getenv("STORE_CONTAINER") == "") {
+		t.Fatal("reconnect requires a dedicated SQL container")
+	}
 	goRun, rustRun := readPools(t, plugin, cluster.Go), readPools(t, plugin, cluster.Rust)
 	for _, service := range slices.Sorted(maps.Keys(poolEndpoints)) {
 		t.Run(service, func(t *testing.T) {
@@ -100,6 +103,10 @@ func TestPoolMetrics(t *testing.T) {
 		return
 	}
 	t.Run("lost connections", func(t *testing.T) { compareLosses(t, plugin, goRun, rustRun) })
+	if reconnectOnly() {
+		t.Run("reconnect", func(t *testing.T) { compareReconnect(t, goRun, rustRun) })
+		return
+	}
 	t.Run("read-only database", func(t *testing.T) {
 		for impl, run := range map[string]poolRun{"Go": goRun, "Rust": rustRun} {
 			t.Logf("%s before: %v", impl, run.before)
@@ -257,6 +264,11 @@ func readPools(t *testing.T, plugin, impl string) poolRun {
 			Namespace: "pools-" + impl + "-" + name, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
 		})
 		return err
+	}
+	if reconnectOnly() {
+		run.losses = loseConnections(t, ctx, plugin, impl, c.PIDs(), register)
+		run.recovered = observePools(t, ctx, impl, c.PIDs())
+		return run
 	}
 	run.before = refreshes(run.services["frontend"].samples)
 	setReadOnly(t, plugin, true)
