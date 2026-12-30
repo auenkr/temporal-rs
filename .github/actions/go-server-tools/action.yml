@@ -1,0 +1,43 @@
+name: Pinned Go server and SQL tool
+description: Restore an exact pair or build the clean submodule with CGO disabled.
+inputs:
+  server:
+    description: Go server destination
+    default: bin/temporal-server-go
+  sql:
+    description: SQL tool destination
+    default: bin/temporal-sql-tool
+outputs:
+  hit:
+    description: Exact cache hit with verified binaries
+    value: ${{ steps.tools.outputs.hit }}
+  key:
+    description: Cache identity for the clean build
+    value: ${{ steps.recipe.outputs.key }}
+runs:
+  using: composite
+  steps:
+    - id: recipe
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/tools.sh" key
+    - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      id: restore
+      if: steps.recipe.outputs.key != ''
+      continue-on-error: true
+      with:
+        path: .go-server-tools
+        key: ${{ steps.recipe.outputs.key }}
+    - id: tools
+      shell: bash
+      env:
+        EXACT: ${{ steps.restore.outputs.cache-hit }}
+        KEY: ${{ steps.recipe.outputs.key }}
+        SERVER_OUT: ${{ inputs.server }}
+        SQL_OUT: ${{ inputs.sql }}
+      run: bash "$GITHUB_ACTION_PATH/tools.sh" install
+    - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.recipe.outputs.key != '' && steps.tools.outputs.hit != 'true' && steps.restore.outputs.cache-hit != 'true'
+      continue-on-error: true
+      with:
+        path: .go-server-tools
+        key: ${{ steps.recipe.outputs.key }}
