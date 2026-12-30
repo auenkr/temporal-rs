@@ -696,9 +696,7 @@ impl WorkflowApi {
             WorkflowExecutionStatus::Terminated if last.event_id == 3 => {}
             WorkflowExecutionStatus::TimedOut if last.event_id == 3 && timeout_close => {}
             WorkflowExecutionStatus::TimedOut
-                if last.event_id == 5
-                    && timeout_close
-                    && (cron_timeout || (!scheduled && !(expired && listed))) => {}
+                if last.event_id == 5 && timeout_close && (cron_timeout || !scheduled) => {}
             WorkflowExecutionStatus::Canceled
                 if workflow_tail && last.event_id >= 5 && last.event_id % 3 == 2 => {}
             WorkflowExecutionStatus::Completed

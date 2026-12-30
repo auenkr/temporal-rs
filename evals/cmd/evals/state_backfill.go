@@ -173,7 +173,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	if cronThree {
 		tail = strings.Replace(tail, "cron-three-", "cron-policy-", 1)
 	}
-	typeList := tail == "listed-timeout" || tail == "unlisted-timeout"
+	typeList := tail == "listed-timeout" || tail == "unlisted-timeout" || tail == "expire-listed"
 	expiry := typeList || tail == "expire-retry" || tail == "expire-continue" || tail == "cutoff-retry" || tail == "cutoff-continue"
 	remainingOrders := tail == "timeout-orders"
 	if remainingOrders {
@@ -836,8 +836,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		req.WorkflowRunTimeout = durationpb.New(2 * time.Second)
 		req.WorkflowTaskTimeout = durationpb.New(time.Second)
 	}
-	expiry := kind == "expire-retry" || kind == "expire-continue"
-	listed := kind == "listed-timeout"
+	listedExpiry := kind == "expire-listed"
+	expiry := kind == "expire-retry" || kind == "expire-continue" || listedExpiry
+	listed := kind == "listed-timeout" || listedExpiry
 	unlisted := kind == "unlisted-timeout"
 	cutoff := kind == "cutoff-retry" || kind == "cutoff-continue" || unlisted
 	rootTimeout := kind == "timeout-root" || kind == "expire-retry" || kind == "cutoff-retry" || unlisted
@@ -864,14 +865,18 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 	}
 	types := []string{"TemporalTimeout:Heartbeat", "TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE", "Transient"}
 	var listedPolicy *common.RetryPolicy
+	listedRunTimeout := durationpb.New(2 * time.Second)
 	if listed {
+		if listedExpiry {
+			listedRunTimeout = req.WorkflowExecutionTimeout
+		}
 		types = append(types, "TemporalTimeout:StartToClose")
 		listedPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2, NonRetryableErrorTypes: types}
 		req.WorkflowTaskTimeout = durationpb.New(time.Second)
 		if size == 1 {
 			// The type match takes precedence even when no attempts remain.
 			listedPolicy.MaximumAttempts = 1
-			req.WorkflowRunTimeout = durationpb.New(2 * time.Second)
+			req.WorkflowRunTimeout = listedRunTimeout
 			req.RetryPolicy = listedPolicy
 		}
 	}
@@ -977,7 +982,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				continue
 			}
 			want := enums.RETRY_STATE_RETRY_POLICY_NOT_SET
-			if listed {
+			if listed && !expiry {
 				want = enums.RETRY_STATE_NON_RETRYABLE_FAILURE
 			} else if cutoff {
 				want = enums.RETRY_STATE_TIMEOUT
@@ -1045,7 +1050,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			}
 			if listed && index == size-2 {
 				next := outcome.GetContinueAsNewWorkflowExecutionCommandAttributes()
-				next.WorkflowRunTimeout = durationpb.New(2 * time.Second)
+				next.WorkflowRunTimeout = listedRunTimeout
 				next.RetryPolicy = listedPolicy
 			} else if cutoff {
 				next := outcome.GetContinueAsNewWorkflowExecutionCommandAttributes()
