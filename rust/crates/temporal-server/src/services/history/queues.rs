@@ -31,7 +31,7 @@ pub struct Host {
     pub schedulers: Arc<Schedulers>,
     pub(super) config: Arc<Collection>,
     throttle: Arc<ThrottleState>,
-    writer: Arc<DlqWriter>,
+    pub(super) writer: Arc<DlqWriter>,
     rules: Arc<DlqErrorRules>,
 }
 

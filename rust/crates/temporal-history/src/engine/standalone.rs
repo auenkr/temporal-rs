@@ -153,6 +153,8 @@ impl WorkflowApi {
 
     /// Go may send a verification task after losing a stream even when the
     /// original mutation never arrived. Never hold the run lease across RPC.
+    /// Return the remote repair failure separately so the stream never
+    /// dead-letters local validation, ownership or persistence failures.
     pub async fn verify_standalone_transition(
         &self,
         source: &str,
@@ -160,7 +162,7 @@ impl WorkflowApi {
         target_cluster_id: i32,
         verify: rep::VerifyVersionedTransitionTaskAttributes,
         expected: VersionedTransition,
-    ) -> Result<()> {
+    ) -> Result<Option<tonic::Status>> {
         if verify.archetype_id != archetype()
             || verify.workflow_id.is_empty()
             || verify.run_id.is_empty()
@@ -183,7 +185,7 @@ impl WorkflowApi {
         target_cluster_id: i32,
         key: WorkflowKey,
         expected: VersionedTransition,
-    ) -> Result<()> {
+    ) -> Result<Option<tonic::Status>> {
         use temporal_chasm::transition_history::{StalenessError, check_staleness};
         let shard = self.shard()?;
         let ns = shard.services().namespaces.by_id(&key.namespace_id).await?;
@@ -207,7 +209,8 @@ impl WorkflowApi {
                 match check_staleness(history, &expected) {
                     Ok(()) => {
                         tracing::info!(run_id=%key.run_id, count=expected.transition_count,"verified covered standalone transition");
-                        return lease.release();
+                        lease.release()?;
+                        return Ok(None);
                     }
                     Err(StalenessError::StaleState(_)) => (),
                     Err(_) => {
@@ -236,12 +239,13 @@ impl WorkflowApi {
             target_cluster_id,
             archetype_id: archetype(),
         };
-        let artifact = remote
+        let artifact = match remote
             .sync_workflow_state(tonic::Request::new(request))
             .await
-            .map_err(|e| Error::unavailable(e.to_string()))?
-            .into_inner()
-            .versioned_transition_artifact;
+        {
+            Ok(reply) => reply.into_inner().versioned_transition_artifact,
+            Err(status) => return Ok(Some(status)),
+        };
         let sync = rep::SyncVersionedTransitionTaskAttributes {
             namespace_id: key.namespace_id.clone(),
             workflow_id: key.workflow_id.clone(),
@@ -261,7 +265,8 @@ impl WorkflowApi {
         )
         .map_err(|_| Error::unavailable("activity repair did not cover verification"))?;
         tracing::info!(run_id=%key.run_id, count=expected.transition_count,"repaired standalone transition");
-        lease.release()
+        lease.release()?;
+        Ok(None)
     }
 
     /// Apply eventless eager state only along a verified transition history.
@@ -519,10 +524,13 @@ impl WorkflowApi {
                     let (remote, cluster) = repair.ok_or_else(|| {
                         Error::unavailable("standalone repair still missing mutation base")
                     })?;
-                    return Box::pin(
+                    if let Some(status) = Box::pin(
                         self.repair_standalone(source, remote, cluster, key, transition),
                     )
-                    .await;
+                    .await?
+                    {
+                        return Err(Error::unavailable(status.to_string()));
+                    }
                 }
                 return Ok(());
             }

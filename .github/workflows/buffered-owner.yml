@@ -5,14 +5,14 @@ on:
       promoted:
         description: History promotion, duplicate delivery, sender recovery or replication cleanup scenario
         type: choice
-        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered, mapped-cold, mapped-delta, mapped-loss, mapped-retry, mapped-outage, mapped-exhaust]
+        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered, mapped-cold, mapped-delta, mapped-loss, mapped-retry, mapped-outage, mapped-exhaust, mapped-dlq]
         default: rust
 permissions:
   contents: read
 jobs:
   conflict:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.promoted == 'mapped-exhaust') && 45 || 35 }}
+    timeout-minutes: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust') && 45 || 35 }}
     services:
       postgres:
         image: postgres:17.5
@@ -29,7 +29,7 @@ jobs:
         ports: ['5433:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
       baseline:
-        image: ${{ (inputs.promoted == 'mapped-exhaust') && 'postgres:17.5' || '' }}
+        image: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust') && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
@@ -49,15 +49,16 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      UNEQUAL_CLEANUP: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      LIVE_MAPPED: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_STANDALONE: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_COLD: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold') && 'true' || 'false' }}
-      MAPPED_LOSS: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss') && 'true' || 'false' }}
-      MAPPED_RETRY: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry') && 'true' || 'false' }}
-      MAPPED_OUTAGE: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage') && 'true' || 'false' }}
-      MAPPED_EXHAUST: ${{ (inputs.promoted == 'mapped-exhaust') && 'true' || 'false' }}
+      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      UNEQUAL_CLEANUP: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      LIVE_MAPPED: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_STANDALONE: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_COLD: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold') && 'true' || 'false' }}
+      MAPPED_LOSS: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss') && 'true' || 'false' }}
+      MAPPED_RETRY: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry') && 'true' || 'false' }}
+      MAPPED_OUTAGE: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage') && 'true' || 'false' }}
+      MAPPED_EXHAUST: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust') && 'true' || 'false' }}
+      MAPPED_DLQ_FAULT: ${{ (inputs.promoted == 'mapped-dlq') && 'true' || 'false' }}
       MAPPED_DELTA: ${{ (inputs.promoted == 'mapped-delta') && 'true' || 'false' }}
       MAPPED_REPAIR: ${{ (inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       RUST_VERIFY: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
@@ -102,6 +103,9 @@ jobs:
           cargo build --locked -p temporal-server --bin temporal-server
           if [[ "$LIVE_MAPPED" == true ]]; then
             cargo test --locked -p temporal-history --lib handler::replication::tests
+            if [[ "$MAPPED_EXHAUST" == true ]]; then
+              cargo test --locked -p temporal-server --lib services::history::replication::tests
+            fi
             rustfmt --edition 2024 --config skip_children=true crates/temporal-common/src/shard.rs crates/temporal-history/src/{handler,handler/replication}.rs crates/temporal-server/src/services/{history,history/replication}.rs
             git diff -- crates > ../results/rust-format.patch
           fi
@@ -118,9 +122,15 @@ jobs:
           cd evals
           printf '\nhistory.shardUpdateMinInterval:\n  - value: 2s\nhistory.shardFirstUpdateInterval:\n  - value: 1s\nhistory.enableTransitionHistory:\n  - value: %s\n' "$MAPPED_STANDALONE" >> "$DYNAMIC_CONFIG"
           failed=0
+          # Keep a single execution attempt budget across the 80 replies.
+          # The default Frontend max_age can recycle the transport near attempt 79.
+          if [[ "$MAPPED_EXHAUST" == true ]]; then
+            printf '\nfrontend.keepAliveMaxConnectionAge:\n  - value: 12m\n' >> "$DYNAMIC_CONFIG"
+          fi
           owners=(receiver sender-rust)
           if [[ "$LIVE_MAPPED" == true ]]; then owners=(receiver sender); fi
           if [[ "$MAPPED_EXHAUST" == true ]]; then owners=(receiver sender go); fi
+          if [[ "$MAPPED_DLQ_FAULT" == true ]]; then owners=(receiver go recovery); fi
           if [[ "$MAPPED_REPAIR" == true ]]; then owners=(go receiver); fi
           if [[ "$RUST_VERIFY" == true ]]; then owners=(sender sender-rust); fi
           if [[ "$PROMOTED" == go ]]; then owners=(go sender); fi
@@ -129,7 +139,10 @@ jobs:
           for owner in "${owners[@]}"; do
             export RESTORE_RUST_PEERS="$owner" RESULTS="$GITHUB_WORKSPACE/results/$owner"
             if [[ "$owner" == "${owners[1]}" ]]; then export SQL_PORT=5433; fi
-            if [[ "$MAPPED_EXHAUST" == true && "$owner" == go ]]; then export SQL_PORT=5434; fi
+            if [[ "$MAPPED_EXHAUST" == true && "$owner" == "${owners[2]}" ]]; then export SQL_PORT=5434; fi
+            if [[ "$owner" == recovery ]]; then
+              export RESTORE_RUST_PEERS=receiver MAPPED_EXHAUST=false MAPPED_DLQ_FAULT=false
+            fi
             mkdir -p "$RESULTS"
             scripts/setup-postgres.sh global_active visibility_active
             scripts/setup-postgres.sh global_standby visibility_standby
@@ -141,11 +154,10 @@ jobs:
               grep -F 'cold intermediate requestBase=1' "$RESULTS/control.log" || failed=1
               if [[ "$MAPPED_EXHAUST" == true ]]; then
                 grep -F 'exhaust released after 80 errors' "$RESULTS/control.log" || failed=1
-                if [[ "$owner" == receiver ]]; then
-                  grep -F 'cold cleanup verified' "$RESULTS/control.log" || failed=1
-                else
-                  grep -F 'exhaust DLQ retained after source cleanup' "$RESULTS/control.log" || failed=1
+                if [[ "$MAPPED_DLQ_FAULT" == true ]]; then
+                  grep -F 'DLQ failures retained' "$RESULTS/control.log" || failed=1
                 fi
+                grep -F 'exhaust DLQ retained after source cleanup' "$RESULTS/control.log" || failed=1
                 continue
               fi
               if [[ "$MAPPED_LOSS" == true ]]; then

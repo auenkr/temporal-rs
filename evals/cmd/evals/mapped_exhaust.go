@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,25 @@ import (
 
 func exhaustMapped() bool {
 	return loseMappedDelta() && os.Getenv("MAPPED_OUTAGE") == "true" && os.Getenv("MAPPED_EXHAUST") == "true"
+}
+
+// Sequence advances survive the failed insert transaction. No task or
+// queue rows are injected or removed by the fixture.
+func (p *mappedColdProbe) blockDLQ(ctx context.Context) error {
+	if !exhaustMapped() || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_SCENARIO") != "buffered_owner" || os.Getenv("SQL_HOST") != "127.0.0.1" || p.receiver.name != "standby" {
+		return fmt.Errorf("DLQ fault requires isolated mapped standby")
+	}
+	_, err := (&workerCluster{restoreCluster: p.receiver}).sql(ctx, `
+CREATE SEQUENCE mapped_rejections;
+CREATE FUNCTION reject_mapped_dlq() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM nextval('mapped_rejections');
+  RAISE EXCEPTION 'temporary mapped DLQ outage';
+END $$;
+CREATE TRIGGER mapped_dlq BEFORE INSERT ON queue_messages FOR EACH ROW
+WHEN (NEW.queue_type=2 AND left(NEW.queue_name,17)='3_active_standby_')
+EXECUTE FUNCTION reject_mapped_dlq()`)
+	return err
 }
 
 // These databases belong to one disposable three-cluster case. Reject
@@ -55,6 +75,8 @@ func (p *mappedColdProbe) observeExhaustion(ctx context.Context, db *workerClust
 		return false, err
 	}
 	task := p.tasks[3].Load()
+	blocked := os.Getenv("MAPPED_DLQ_FAULT") == "true"
+	target := &workerCluster{restoreCluster: p.receiver}
 	for {
 		dead, err := p.deadLetter(ctx, run)
 		if err != nil {
@@ -66,6 +88,26 @@ func (p *mappedColdProbe) observeExhaustion(ctx context.Context, db *workerClust
 			return false, fmt.Errorf("unsafe exhaustion cursor=%d held=%d err=%v", s.slow, p.held[3].Load(), err)
 		}
 		elapsed := time.Since(*p.exhausted.Load())
+		if blocked {
+			if dead || p.held[3].Load() != 0 || p.replayed.Load() {
+				return false, fmt.Errorf("task advanced during DLQ write failure")
+			}
+			value, err := target.sql(ctx, "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM mapped_rejections")
+			if err != nil {
+				return false, err
+			}
+			failures, err := strconv.Atoi(value)
+			if err != nil {
+				return false, err
+			}
+			if failures >= 2 {
+				fmt.Printf("DLQ failures retained task=%d failures=%d cursor=%d held=0\n", task, failures, s.slow)
+				if _, err := target.sql(ctx, "DROP TRIGGER mapped_dlq ON queue_messages"); err != nil {
+					return false, err
+				}
+				blocked = false
+			}
+		}
 		fmt.Printf("exhaust released=%s cursor=%d held=%d dlq=%t repaired=%t\n", elapsed, s.slow, p.held[3].Load(), dead, p.replayed.Load())
 		if p.replayed.Load() {
 			if dead {

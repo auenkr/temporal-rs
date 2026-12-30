@@ -294,7 +294,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if down.RecvMsg(req) != nil {
 				return
 			}
-			if r.cleanup != nil && r.cleanup.cold != nil && stream != 0 && strings.Join(md.Get("temporal-client-shard-id"), "") == "5" && r.cleanup.cold.hold(req.GetSyncReplicationState().GetInclusiveLowWatermark()) {
+			if r.cleanup != nil && r.cleanup.cold != nil && stream != 0 && strings.Join(md.Get("temporal-client-shard-id"), "") == "5" && r.cleanup.cold.hold(ctx, req.GetSyncReplicationState().GetInclusiveLowWatermark()) {
 				continue
 			}
 			if r.cleanup != nil && stream != 0 && (!unequalCleanup() || strings.Join(md.Get("temporal-client-shard-id"), "") == "5") && r.cleanup.hold(req.GetSyncReplicationState().GetInclusiveLowWatermark()) {

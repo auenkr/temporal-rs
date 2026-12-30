@@ -808,3 +808,63 @@ transition 3 mutation before ACK release, reached cursor 1048586
 and cleaned up. The format patches were empty. Rust receiver retry
 and DLQ policy remains open. Generic CHASM handling is unchanged.
 The final manual workflow and notes were not rerun together.
+
+## Receiver retry budget and failed DLQ writes
+
+The mapped, single-lane standalone Verify path now distinguishes
+Unavailable from SyncWorkflowState from local validation, lease and
+persistence errors. Only that remote failure enters the configured
+exponential retry loop. Each attempt verifies state again and releases
+the run lease before RPC. A pending watermark keeps the first required
+task inclusive. At exhaustion, the receiver validates source identity,
+task type, transition and eventless shape before sending the original
+task to the host's v2 DLQ writer. Write failures retry the write itself.
+The receiver sends a covering ACK only after a successful write.
+
+The default DLQ write budget is unlimited. If a positive operator
+limit is reached, this path stops the stream without ACK rather than
+implementing Go's optional discard behavior. Legacy DLQ, other RPC
+codes, tiered streams and other CHASM archetypes are outside this
+change. The attempt count is per delivery and does not survive a
+receiver restart.
+
+[52643482407](https://github.com/auenkr/temporal-rs/actions/runs/52643482407)
+at 8f713000e failed overall. All six focused Rust tests passed.
+Go → Rust reached attempt 80 on stream 5 in 341.751 s. A disposable
+standby trigger rejected two v2 inserts. Its nontransactional sequence
+confirmed both failures while the original task bytes remained intact,
+the inclusive cursor was 1048583 and no covering ACK had arrived.
+After trigger removal the committed v2 payload matched the source and
+Verify. ACK 1048584 was released and natural cleanup retained the DLQ
+row. The independent recovery arm repaired on stream 5 after 12
+failures in 33.368 s, delivered the next heartbeat and cleaned up.
+[History readiness](https://github.com/auenkr/temporal-rs/actions/runs/52643482454)
+passed all four active jobs.
+
+The Go control received a transport GOAWAY with debug data
+`max_age` after attempt 79. The new Verify on stream 7 had a fresh
+retry budget. It recovered when the relay released the outage after
+80 total errors, so this arm could not establish DLQ disposition.
+The probe now rejects stream replacement during exhaustion. Only
+disposable exhaustion fixtures set frontend.keepAliveMaxConnectionAge
+to 12 minutes to isolate the retry budget from the default 5-minute
+connection age plus 70-second grace. Retry settings remain unchanged.
+The runner's Rust formatting patch was applied in the follow-up.
+
+[52651397502](https://github.com/auenkr/temporal-rs/actions/runs/52651397502)
+at f6090de5e passed all six focused Rust tests with empty format
+patches. The Go control reached 80 failures in 337.771 s on stream 5.
+Two rejected DLQ writes left source task 1048583 intact at inclusive
+cursor 1048583 with no covering ACK. Go logged two failed enqueues
+one second apart and a successful enqueue the following second.
+Rust without a DLQ fault exhausted at 340.237 s on stream 5. In both
+arms the decoded v2 entry equaled the original persisted task and
+Verify metadata. The relay checked the entry on receipt of covering
+ACK 1048584 and before forwarding it. Natural source cleanup left
+one matching DLQ row, no legacy row and the standby at transition 2.
+
+Use `mapped-dlq` for the two rejected-write cases and Rust recovery,
+or `mapped-exhaust` for exhaustion without a write fault. The tests
+used pinned Go 6f1263af4e13f70502187053004d4680d582e043. No DLQ
+redrive, ambiguous commit or process restart during a write was tested.
+The manual-only selector restoration and notes were not rerun.
