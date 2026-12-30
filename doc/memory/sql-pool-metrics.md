@@ -97,6 +97,17 @@ the stopped-to-recovered delta in the isolated test, not the absolute value, to 
 Every main pool must grow its counter after restart. Visibility may remain unused; report its delta
 without requiring traffic. This Rust-only series is outside the Go pool parity comparison.
 
+Focused Actions runs (all three plugins passed in each):
+
+- 52734242639 at 9525e008f: during the outage Go Frontend counted 34–38 attempts and 16–17
+  errors; Rust Frontend counted neither. Both resumed writes.
+- 52734547119 at 2d15e88aa: all twelve Rust service/plugin pairs opened new main connections
+  without adding handle refresh attempts. Before-to-after main connection increases, ordered
+  Frontend, History, Matching, Worker: postgres12 (4, 16, 3, 2), postgres12_pgx (4, 17, 3, 2),
+  mysql8 (3, 10, 3, 2). Frontend already had 223–633 opens before the stop under load.
+  The new counter shows recovery, not outage onset or failed connection attempts. Namespace
+  registration does not establish visibility recovery; that needs a dedicated read after restart.
+
 ## Comparison
 
 `TestPoolMetrics` in `evals/cmd/evals`, run by `.github/workflows/store-names.yml` for each SQL plugin, starts Go and
