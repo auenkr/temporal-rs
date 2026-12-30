@@ -183,10 +183,16 @@ async fn main() -> anyhow::Result<()> {
                         {
                             return Err(invalid());
                         }
-                        if observed != size.to_string(){
-                            let mut stale=std::fs::File::create_new(root.join(format!("{run}.resize.stale"))).map_err(|_|invalid())?;
-                            stale.write_all(pending.as_bytes()).map_err(|_|invalid())?;
-                            return Err(Error::application("observed capacity changed","StaleResize",true));
+                        if observed != size.to_string() {
+                            let mut stale =
+                                std::fs::File::create_new(root.join(format!("{run}.resize.stale")))
+                                    .map_err(|_| invalid())?;
+                            stale.write_all(pending.as_bytes()).map_err(|_| invalid())?;
+                            return Err(Error::application(
+                                "observed capacity changed",
+                                "StaleResize",
+                                true,
+                            ));
                         }
                         let mut ack = std::fs::File::create_new(
                             root.join(format!("{run}.resize.reconciled")),

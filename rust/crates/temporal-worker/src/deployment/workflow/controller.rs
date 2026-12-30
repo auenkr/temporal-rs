@@ -549,7 +549,12 @@ async fn run_controller(
     })))
 }
 
-async fn pull_stats(ctx: &Context, state: &Mutex<Controller>, mode: Mode, version:&str) -> Result<i64, Error> {
+async fn pull_stats(
+    ctx: &Context,
+    state: &Mutex<Controller>,
+    mode: Mode,
+    version: &str,
+) -> Result<i64, Error> {
     let actions = matches!(mode, Mode::Invoke | Mode::Resize);
     let resize = mode == Mode::Resize;
     let req = {
@@ -623,21 +628,23 @@ async fn pull_stats(ctx: &Context, state: &Mutex<Controller>, mode: Mode, versio
         for call in calls {
             let mut options = creation::activity_options(2);
             options.start_to_close = Duration::from_secs(120);
-            let now=ctx.now();
-            if let Err(error)=ctx.execute_activity(
-                options,
-                if resize {
-                    "UpdateWorkerSetSize"
-                } else {
-                    "InvokeWorker"
-                },
-                [call],
-            )
-            .get()
-            .await {
+            let now = ctx.now();
+            if let Err(error) = ctx
+                .execute_activity(
+                    options,
+                    if resize {
+                        "UpdateWorkerSetSize"
+                    } else {
+                        "InvokeWorker"
+                    },
+                    [call],
+                )
+                .get()
+                .await
+            {
                 // The planned count was already recorded. A provider error does not
                 // roll back the plan or stop the controller's periodic checks.
-                publish_validation(ctx,state,version,now,Some(error)).await;
+                publish_validation(ctx, state, version, now, Some(error)).await;
             }
         }
     }
@@ -656,13 +663,23 @@ async fn revalidate(ctx: &Context, state: &Mutex<Controller>, version: &str) {
     let now = ctx.now();
     let mut options = creation::activity_options(3);
     options.start_to_close = Duration::from_secs(15);
-    let error = ctx.execute_activity(options, CHECK, [value::json(&groups)]).get().await.err();
-    publish_validation(ctx,state,version,now,error).await;
+    let error = ctx
+        .execute_activity(options, CHECK, [value::json(&groups)])
+        .get()
+        .await
+        .err();
+    publish_validation(ctx, state, version, now, error).await;
 }
 
-async fn publish_validation(ctx:&Context,state:&Mutex<Controller>,version:&str,now:chrono::DateTime<chrono::Utc>,error:Option<Error>){
+async fn publish_validation(
+    ctx: &Context,
+    state: &Mutex<Controller>,
+    version: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    error: Option<Error>,
+) {
     let mut status = json!({"last_validation_time":now.to_rfc3339_opts(chrono::SecondsFormat::AutoSi,true),"status":"success"});
-    if let Some(e)=error {
+    if let Some(e) = error {
         use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;
         let Some(cause) = e.failure().cause.as_deref() else {
             return;
