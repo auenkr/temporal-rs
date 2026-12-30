@@ -177,3 +177,36 @@ passed on `acb31d44e` (PostgreSQL, one iteration). Go-to-Go, Go-to-Rust,
 Rust-to-Go and Rust-to-Rust each retained both future actions, skipped zero
 starts and completed the two manual runs in order with matching payloads.
 This run did not retry or resolve the separate stale-write timeout.
+
+## Pending patch stale rejection was split across log lines
+
+In [job 163501399706](https://github.com/auenkr/temporal-rs/actions/runs/52819519422/job/163501399706),
+inspect [artifact 18274416068](https://github.com/auenkr/temporal-rs/actions/runs/52819519422/artifacts/18274416068),
+`rust_history_matching-logs/30-history-rust.log` lines 102–103. The old
+Rust owner emitted the rejection prefix and the exact request ID
+`sched-buffer-0eff6e74-77c6-4ed2-a12b-fd29a3a88376`. A JSON shard-stop
+record interrupted the marker immediately after the ID. The reason on
+the next line says previous range 27, new range 28. The transfer warning
+for task 28311553 confirms ShardOwnershipLostError. Log 31 holds the
+same request and target run at range 28. The replacement check passed at
+20:08:49.675 UTC and the rejection appeared at 20:08:49.681 UTC. The
+probe failed at 20:08:57.682 UTC. Its resumed context lasts eight seconds,
+although waitFor prints its generic 90-second startup timeout.
+
+History stdout and stderr share a file. Formatted stderr arguments can
+be written separately. The probe requires a single line with the exact
+request and both range labels before it repeats the database checks.
+Do not accept an unrelated ownership warning or join arbitrary lines.
+Commit `773f0b7ea` formats each eval-scheduler-chain dispatch marker with
+its newline before write_all. The test writer injects a shard log after
+every write and contrasts the recorded split with the intact marker.
+This addresses interleaved formatting writes, without assuming arbitrary
+short writes are atomic. Production dispatch and the probe are unchanged.
+
+[Focused proof 52844531128](https://github.com/auenkr/temporal-rs/actions/runs/52844531128/job/163586331841)
+checked out `773f0b7eade76cebff6b518c4211cd062c86d339` and passed the
+feature-enabled regression and workspace formatting. The initial proof
+passed the regression but required formatting changes. No hourly eval
+was dispatched. The failed run never reached the post-rejection SQL
+check for that arm, so a fresh live pending-patch run is still needed
+to establish end-to-end success on the fix.
