@@ -118,3 +118,22 @@ passed on `84f9e51b5` (PostgreSQL, one iteration). All three scenarios
 passed against pinned Go. The update case reported no skips, the original
 waiter at index 1 and two ordered completions with matching payloads for
 Go-to-Rust, Rust-to-Go and Rust-to-Rust.
+
+## Pause and resume with a selected manual pair
+
+At Go pin `6f1263af4`, Scheduler.Update checks the conflict token and
+restarts the generator without resetting the invoker. ProcessBuffer applies
+useScheduledAction only to automatic starts. Manual starts can finish even
+when the schedule is paused or its remaining automatic actions are zero.
+
+`scheduler_pending_resume` in `scheduler_patch` imports a paused manual
+SKIP leader and BUFFER_ONE waiter with limited actions exhausted. While the
+first reply is held, use UpdateSchedule to resume, pause and resume again.
+Each transition checks replay, stale-token rejection and the exact pending
+pair and processing mark. Replace History while resumed, then check both
+completions and replay the last update across restarts.
+
+Only the instrumented chain permits this transition. The action budget,
+spec, policies and target cannot change. A resumed schedule must have zero
+remaining limited actions. This does not add active automatic overlap,
+PatchSchedule pause commands, or general unpaused migration support.

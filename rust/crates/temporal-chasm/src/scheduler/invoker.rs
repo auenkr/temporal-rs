@@ -58,6 +58,12 @@ pub fn record_successes(
         .as_ref()
         .and_then(active::period)
         .is_some();
+    let handle = ctx
+        .component(root, INVOKER)?
+        .ok_or_else(|| ServiceError::internal("missing invoker"))?;
+    let supported = active;
+    #[cfg(feature = "eval-scheduler-chain")]
+    let supported = supported || buffer::supported(scheduler, ctx.data(handle)?);
     if scheduler.closed
         || scheduler.sentinel
         || scheduler.workflow_migration.is_some()
@@ -65,7 +71,7 @@ pub fn record_successes(
             .schedule
             .as_ref()
             .and_then(|s| s.state.as_ref())
-            .is_some_and(|s| s.paused || active)
+            .is_some_and(|s| s.paused || supported)
     {
         return Err(ServiceError::failed_precondition(
             "unsupported scheduler execution",
@@ -74,9 +80,6 @@ pub fn record_successes(
     if active {
         active::pending(&ctx.as_context(), root)?;
     }
-    let handle = ctx
-        .component(root, INVOKER)?
-        .ok_or_else(|| ServiceError::internal("missing invoker"))?;
     let mut state = ctx.data(handle)?.clone();
     // Go indexes results by request ID, with the last result winning within a batch.
     let by_id: HashMap<_, _> = results.iter().map(|r| (r.request_id.as_str(), r)).collect();

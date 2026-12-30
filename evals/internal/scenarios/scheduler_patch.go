@@ -20,6 +20,7 @@ func SchedulerPatch(original string) []Scenario {
 		schedulerScenario(original, "scheduler_patch"),
 		schedulerScenario(original, "scheduler_pending_patch"),
 		schedulerScenario(original, "scheduler_pending_update"),
+		schedulerScenario(original, "scheduler_pending_resume"),
 	}
 }
 func triggerRequest(env *Env, ns, id string, policy enumspb.ScheduleOverlapPolicy) *schedulerpb.PatchScheduleRequest {

@@ -81,7 +81,8 @@ pub fn update(
         .ok_or_else(|| ServiceError::internal("missing invoker"))?;
     let i = ctx.data(inv)?;
     let s = ctx.data(root)?;
-    let can_update = i.buffered_starts.is_empty();
+    let can_update =
+        i.buffered_starts.is_empty() && (paused || active::period(&schedule).is_some());
     #[cfg(feature = "eval-scheduler-chain")]
     let can_update = can_update
         || (buffer::supported(s, i)
@@ -95,8 +96,12 @@ pub fn update(
                 .zip(schedule.state.as_ref())
                 .is_some_and(|(current, state)| {
                     let mut expected = current.clone();
-                    expected.state.get_or_insert_default().notes = state.notes.clone();
-                    expected == schedule
+                    let allowed =
+                        state.paused || (state.limited_actions && state.remaining_actions == 0);
+                    let change = expected.state.get_or_insert_default();
+                    change.notes = state.notes.clone();
+                    change.paused = state.paused;
+                    allowed && expected == schedule
                 }));
     if schedule.spec.is_none()
         || schedule
@@ -104,7 +109,6 @@ pub fn update(
             .as_ref()
             .and_then(|a| a.action.as_ref())
             .is_none()
-        || (!paused && active::period(&schedule).is_none())
         || s.info
             .as_ref()
             .is_none_or(|info| !info.running_workflows.is_empty() || info.buffer_size != 0)

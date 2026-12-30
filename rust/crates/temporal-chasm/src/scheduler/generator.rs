@@ -65,11 +65,14 @@ impl PureTaskHandler for Generate {
         if active::period(schedule).is_some() {
             return active::generate(ctx, root, h, invoker);
         }
+        let inactive = state.paused;
         #[cfg(feature = "eval-scheduler-chain")]
-        if !state.paused {
+        let inactive = inactive || buffer::supported(s, ctx.data(invoker)?);
+        #[cfg(feature = "eval-scheduler-chain")]
+        if !inactive {
             return super::outbound::generate(ctx, root, h, invoker);
         }
-        if !state.paused
+        if !inactive
             || s.sentinel
             || s.closed
             || s.workflow_migration.is_some()

@@ -59,7 +59,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		deferredIndex = 2
 	case "scheduler_selected_arrivals":
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer, skip, buffer}
-	case "scheduler_selected_skip", "scheduler_pending_update":
+	case "scheduler_selected_skip", "scheduler_pending_update", "scheduler_pending_resume":
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer}
 	case "scheduler_selected_buffer":
 		policies = []enumspb.ScheduleOverlapPolicy{buffer, buffer}
@@ -125,7 +125,12 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	}
 	openSlot := name == "scheduler_pending_open_slot"
 	arrivals := openSlot || name == "scheduler_selected_arrivals"
-	selected := arrivals || name == "scheduler_selected_skip" || name == "scheduler_selected_buffer" || name == "scheduler_pending_update"
+	resume := name == "scheduler_pending_resume"
+	if resume {
+		s.Schedule.State.LimitedActions = true
+		s.Schedule.State.RemainingActions = 0
+	}
+	selected := arrivals || name == "scheduler_selected_skip" || name == "scheduler_selected_buffer" || name == "scheduler_pending_update" || resume
 	if selected {
 		batch[0].Attempt = 1
 		if !openSlot {
@@ -321,11 +326,24 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		if err := pendingSchedulerTask(ctx, ns, id, true); err != nil {
 			return err
 		}
-		if name == "scheduler_pending_update" {
-			var updateErr error
-			replayUpdate, updateErr = updatePendingNotes(ctx, c, env.Namespace, ns, id)
-			if updateErr != nil {
-				return updateErr
+		if name == "scheduler_pending_update" || resume {
+			states := []bool{true}
+			if resume {
+				states = []bool{false, true, false}
+			}
+			for _, paused := range states {
+				var updateErr error
+				replayUpdate, updateErr = updatePendingState(ctx, c, env.Namespace, ns, id, paused)
+				if updateErr != nil {
+					return updateErr
+				}
+				_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
+				if err != nil {
+					return err
+				}
+				if len(inv.GetBufferedStarts()) != 2 || !proto.Equal(inv.BufferedStarts[0], pending) || !proto.Equal(inv.BufferedStarts[1], waiting) || !inv.GetLastProcessedTime().AsTime().Equal(now) {
+					return fmt.Errorf("pending starts changed after paused=%t: %v", paused, inv)
+				}
 			}
 		}
 		if err := replaceSchedulerOwner(ctx, env, ns, id, pending, first, owner, recovery, waiting); err != nil {
