@@ -209,6 +209,5 @@ had refreshed. With the wait after a move both passed, in `52646610331` on `9428
 since `24b8a225f`, so format, Clippy and unit tests were not repeated.
 
 Different stamp settings: run `52659271215` on `62ec72a71`, with the increment in only the first or
-only the second cluster. All-Go, `both_go`, `matching_history` and `history_matching` passed with
-both, and `go_both` with the first. `go_both` with the second was still waiting for a runner when
-this was written; `matching_history` covers Rust History as the only one that increments.
+only the second cluster. All-Go, `both_go`, `go_both`, `matching_history` and `history_matching`
+passed with both.
