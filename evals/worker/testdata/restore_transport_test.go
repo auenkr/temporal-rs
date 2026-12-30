@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1482,9 +1483,13 @@ WHERE a.source IN ('tasks','tasks_v2') AND a.seq=ANY($1) ORDER BY a.seq`, c.ids)
 		}
 		if cut, ok := c.cut[seq]; ok {
 			require.GreaterOrEqual(t, q.AckLevel, cut.ack)
+			if label == "offline" {
+				require.True(t, present, "acknowledged row %d disappeared before takeover", seq)
+			}
 			if label == "traffic-75" {
 				require.Greater(t, generation, cut.generation)
 				require.Positive(t, traffic)
+				require.False(t, present, "successor retained acknowledged row %d after fresh traffic", seq)
 			}
 		}
 		total++
@@ -1592,6 +1597,45 @@ func probeClosedQueue(t *testing.T, ctx context.Context, a *restoreCluster) {
 	t.Log("12 bounded polls yielded no stale task")
 }
 
+func (c *restoreCluster) launchRetainedMatching(ctx context.Context, predecessor string) (*exec.Cmd, error) {
+	label := "matching-original"
+	expected := "go"
+	if os.Getenv("RESTORE_RUST_MATCHING_FIRST") == "true" {
+		label = "matching-rust"
+		expected = "rust"
+	}
+	if c.name != "active" || os.Getenv("RESTORE_MATCHING_NEXT") == "" || predecessor != expected {
+		return nil, fmt.Errorf("expected active %s Matching predecessor", expected)
+	}
+	base, err := filepath.Abs(os.Getenv("DYNAMIC_CONFIG"))
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(base)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(os.Getenv("RESULTS"), "matching-predecessor.yaml")
+	data = append(data, `
+matching.taskDeleteInterval:
+  - value: 15m
+    constraints:
+      namespace: evals-restore-target
+      taskQueueName: unpolled
+`...)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return nil, err
+	}
+	service := *c
+	service.env = slices.Clone(c.env)
+	index := slices.Index(service.env, "DYNAMIC_CONFIG_FILE_PATH="+base)
+	if index < 0 {
+		return nil, fmt.Errorf("missing original Matching config %s", base)
+	}
+	service.env[index] = "DYNAMIC_CONFIG_FILE_PATH=" + path
+	return service.launch(ctx, os.Getenv(strings.ToUpper(predecessor)+"_SERVER"), label, "matching")
+}
+
 func (c *taskCohort) replaceMatching(t *testing.T, ctx context.Context, a *restoreCluster, id, side string) {
 	t.Helper()
 	must := func(err error) { t.Helper(); require.NoError(t, err) }
@@ -1611,7 +1655,13 @@ func (c *taskCohort) replaceMatching(t *testing.T, ctx context.Context, a *resto
 	c.ackSample(t, ctx, id, "offline")
 	// Launch with the original service environment, excluding scoped Worker options.
 	service := *a
-	service.env = old.Env
+	service.env = slices.Clone(old.Env)
+	index := slices.Index(service.env, "DYNAMIC_CONFIG_FILE_PATH="+filepath.Join(os.Getenv("RESULTS"), "matching-predecessor.yaml"))
+	require.NotEqual(t, -1, index)
+	base, err := filepath.Abs(os.Getenv("DYNAMIC_CONFIG"))
+	must(err)
+	service.env[index] = "DYNAMIC_CONFIG_FILE_PATH=" + base
+	t.Logf("%s predecessor retained unpolled rows with 15m delete interval, successor uses %s", predecessor, base)
 	next, err := service.launch(ctx, os.Getenv(strings.ToUpper(side)+"_SERVER"), "matching-next", "matching")
 	must(err)
 	a.peers[0] = next

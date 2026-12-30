@@ -4,14 +4,14 @@ on:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap, startup-remote, peer-outage, peer-discovery, peer-rotation, peer-exclusion, peer-rejoin, peer-midjoin, peer-midtakeover, peer-lag, lag-takeover, lag-effects, lag-drain, lag-ack, matching-replace, rust-matching-replace]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap, startup-remote, peer-outage, peer-discovery, peer-rotation, peer-exclusion, peer-rejoin, peer-midjoin, peer-midtakeover, peer-lag, lag-takeover, lag-effects, lag-drain, lag-ack, matching-replace, rust-matching-replace, matching-replace-paired]
         default: rust-rust
 permissions:
   contents: read
 jobs:
   lifecycle:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: ${{ inputs.path == 'matching-replace-paired' && 80 || 50 }}
     services:
       postgres:
         image: postgres:17.5
@@ -21,6 +21,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
+      RESTORE_PAIRED: ${{ inputs.path == 'matching-replace-paired' }}
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       SQL_HOST: 127.0.0.1
@@ -35,21 +36,21 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-lag' || inputs.path == 'lag-takeover' || inputs.path == 'lag-effects' || inputs.path == 'lag-drain' || inputs.path == 'lag-ack' || inputs.path == 'matching-replace' || inputs.path == 'rust-matching-replace') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-lag' || inputs.path == 'lag-takeover' || inputs.path == 'lag-effects' || inputs.path == 'lag-drain' || inputs.path == 'lag-ack' || inputs.path == 'matching-replace' || inputs.path == 'matching-replace-paired' || inputs.path == 'rust-matching-replace') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
       RESTORE_RUST_MATCHING_FIRST: ${{ inputs.path == 'rust-matching-replace' }}
-      RESTORE_MATCHING_REPLACE: ${{ inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' }}
-      RESTORE_ACK: ${{ inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' || inputs.path == 'lag-ack' }}
-      RESTORE_DRAIN: ${{ inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' }}
-      RESTORE_EFFECTS: ${{ inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' }}
-      RESTORE_LAG_TAKEOVER: ${{ inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' }}
-      RESTORE_LAG: ${{ inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' }}
+      RESTORE_MATCHING_REPLACE: ${{ inputs.path == 'matching-replace-paired' || inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' }}
+      RESTORE_ACK: ${{ inputs.path == 'matching-replace-paired' || inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' || inputs.path == 'lag-ack' }}
+      RESTORE_DRAIN: ${{ inputs.path == 'matching-replace-paired' || inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' }}
+      RESTORE_EFFECTS: ${{ inputs.path == 'matching-replace-paired' || inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' }}
+      RESTORE_LAG_TAKEOVER: ${{ inputs.path == 'matching-replace-paired' || inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' }}
+      RESTORE_LAG: ${{ inputs.path == 'matching-replace-paired' || inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' }}
       RESTORE_MIDTAKEOVER: ${{ inputs.path == 'peer-midtakeover' }}
       RESTORE_MIDJOIN: ${{ inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' }}
       RESTORE_REJOIN: ${{ inputs.path == 'peer-rejoin' }}
       RESTORE_EXCLUDE: ${{ inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' }}
       RESTORE_ROTATE: ${{ inputs.path == 'peer-rotation' }}
       RESTORE_DISCOVER_PEERS: ${{ inputs.path == 'peer-discovery' }}
-      RESTORE_OUTAGE: ${{ inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
+      RESTORE_OUTAGE: ${{ inputs.path == 'matching-replace-paired' || inputs.path == 'rust-matching-replace' || inputs.path == 'matching-replace' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
       RESTORE_REMOTE_STARTUP: ${{ inputs.path == 'startup-remote' }}
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
       RESTORE_MIXED: ${{ inputs.path == 'mixed-transfer' }}
@@ -73,22 +74,41 @@ jobs:
             cp worker/testdata/restore_transport_test.go cmd/evals/
             cp worker/testdata/restore_transport_test.go "$RESULTS/"
           fi
-          if [[ "$RESTORE_MATCHING_REPLACE" == true && "$RESTORE_RUST_MATCHING_FIRST" != true ]]; then
-            sed -i '/for _, service := range .*"matching", "history"} {/a\        if offset == 0 \&\& service == "matching" { m, err := c.launch(ctx, os.Getenv("GO_SERVER"), "matching-original", service); if err != nil { return err }; c.peers = append(c.peers, m); continue }' cmd/evals/global_restore.go
-            grep -F matching-original cmd/evals/global_restore.go
-          fi
-          if [[ "$RESTORE_LAG" == true ]]; then
-            sed -i '/cmd.Env, cmd.Stdout, cmd.Stderr = c.env, log, log/a\    if c.name == "standby" \&\& label == "peers" { cmd.Env = append(cmd.Env, "RESTORE_HOLD_CACHE="+filepath.Join(os.Getenv("RESULTS"), "hold-cache")) }' cmd/evals/global_restore.go
-            grep -F RESTORE_HOLD_CACHE cmd/evals/global_restore.go
-            git diff -- cmd/evals/global_restore.go > "$RESULTS/lag-launch.patch"
-          fi
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
           cp worker/testdata/restore_{live,routing,overlap,shared,compete}_test.go cmd/evals/
           cp cmd/evals/restore_{live,routing,overlap,shared,compete}_test.go "$RESULTS/"
           test -z "$(gofmt -l cmd/evals/restore_{live,routing,overlap,shared,compete}_test.go)"
-          go test -mod=mod -c -o ../bin/lifecycle.test ./cmd/evals
+          variants=(single)
+          if [[ "$RESTORE_PAIRED" == true ]]; then
+            variants=(go rust)
+            cp cmd/evals/global_restore.go "$RUNNER_TEMP/global_restore.go"
+          fi
+          for variant in "${variants[@]}"; do
+            output=../bin/lifecycle.test
+            evidence="$RESULTS"
+            if [[ "$RESTORE_PAIRED" == true ]]; then
+              cp "$RUNNER_TEMP/global_restore.go" cmd/evals/global_restore.go
+              RESTORE_RUST_MATCHING_FIRST=false
+              if [[ "$variant" == rust ]]; then RESTORE_RUST_MATCHING_FIRST=true; fi
+              output="../bin/lifecycle-$variant.test"
+              evidence="$RESULTS/$variant"
+              mkdir "$evidence"
+            fi
+            if [[ "$RESTORE_MATCHING_REPLACE" == true ]]; then
+              predecessor=go
+              if [[ "$RESTORE_RUST_MATCHING_FIRST" == true ]]; then predecessor=rust; fi
+              sed -i '/for _, service := range .*"matching", "history"} {/a\        if offset == 0 \&\& service == "matching" { m, err := c.launchRetainedMatching(ctx, "'"$predecessor"'"); if err != nil { return err }; c.peers = append(c.peers, m); continue }' cmd/evals/global_restore.go
+              grep -F "c.launchRetainedMatching(ctx, \"$predecessor\")" cmd/evals/global_restore.go
+            fi
+            if [[ "$RESTORE_LAG" == true ]]; then
+              sed -i '/cmd.Env, cmd.Stdout, cmd.Stderr = c.env, log, log/a\    if c.name == "standby" \&\& label == "peers" { cmd.Env = append(cmd.Env, "RESTORE_HOLD_CACHE="+filepath.Join(os.Getenv("RESULTS"), "hold-cache")) }' cmd/evals/global_restore.go
+              grep -F RESTORE_HOLD_CACHE cmd/evals/global_restore.go
+              git diff -- cmd/evals/global_restore.go > "$evidence/lag-launch.patch"
+            fi
+            go test -mod=mod -c -o "$output" ./cmd/evals
+          done
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
@@ -242,6 +262,15 @@ jobs:
           fi
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Pin same-job lag products and launchers
+        if: inputs.path == 'matching-replace-paired'
+        run: |
+          set -euo pipefail
+          test "$RESTORE_CASE:$RESTORE_MATCHING_REPLACE:$RESTORE_ACK:$RESTORE_LAG:$RESTORE_OUTAGE" = transport:true:true:true:true
+          test "$(cat "$RESULTS/revision")" = "$GITHUB_SHA"
+          if cmp -s bin/lifecycle-go.test bin/lifecycle-rust.test; then exit 1; fi
+          sha256sum "$GO_SERVER" "$SQL_TOOL" "$RUST_SERVER" "$PWD/bin/"lifecycle-{go,rust}.test > "$RESULTS/lag-products.sha256"
+          { (cd go && go version); (cd rust && rustc -Vv && cargo -V); uname -sm; } > "$RESULTS/toolchains"
       - working-directory: evals
         run: |
           set -euo pipefail
@@ -256,8 +285,19 @@ jobs:
             if [[ "$RESTORE_MATCHING_REPLACE" == true ]]; then sides=(go rust); fi
             if [[ "$RESTORE_REMOTE_STARTUP" == true ]]; then sides=(rust); fi
             if [[ "$RESTORE_CASE" == ring && "$RESTORE_MIXED" != true ]]; then sides=(rust); fi
-            for side in "${sides[@]}"; do
-              export RESTORE_PATH="$side" RESULTS="$root/$side"
+            if [[ "$RESTORE_PAIRED" == true ]]; then sides=(go/go go/rust rust/go rust/rust); fi
+            for arm in "${sides[@]}"; do
+              side="${arm##*/}"
+              launcher=../bin/lifecycle.test
+              if [[ "$RESTORE_PAIRED" == true ]]; then
+                sha256sum -c "$root/lag-products.sha256"
+                predecessor="${arm%/*}"
+                launcher="../bin/lifecycle-$predecessor.test"
+                export RESTORE_RUST_MATCHING_FIRST=false
+                if [[ "$predecessor" == rust ]]; then export RESTORE_RUST_MATCHING_FIRST=true; fi
+                echo "Matching $predecessor -> $side using $launcher"
+              fi
+              export RESTORE_PATH="$side" RESULTS="$root/$arm"
               if [[ "$RESTORE_MATCHING_REPLACE" == true ]]; then
                 export RESTORE_PATH=go RESTORE_MATCHING_NEXT="$side"
               fi
@@ -265,7 +305,7 @@ jobs:
               for cluster in active standby; do
                 scripts/setup-postgres.sh "global_$cluster" "visibility_$cluster"
               done
-              if ! ../bin/lifecycle.test -test.v -test.timeout="$limit" -test.run '^TestRestoreTransport$' 2>&1 | tee "$RESULTS/lifecycle.log" ||
+              if ! "$launcher" -test.v -test.timeout="$limit" -test.run '^TestRestoreTransport$' 2>&1 | tee "$RESULTS/lifecycle.log" ||
                  ! grep -F -- '--- PASS: TestRestoreTransport' "$RESULTS/lifecycle.log"; then
                 failed=1
                 tail -n 12 "$RESULTS"/namespace-logs/*scoped* || true
@@ -274,7 +314,7 @@ jobs:
                 grep -h '^RESTORE_RECEIVED' "$RESULTS"/namespace-logs/*go.log || true
                 grep -h '^RESTORE_RETRY' "$RESULTS"/namespace-logs/*scoped* | tail -n 12 || true
               fi
-              if [[ "$side" != "${sides[-1]}" ]]; then
+              if [[ "$arm" != "${sides[-1]}" ]]; then
                 for db in global_active visibility_active global_standby visibility_standby; do
                   PGPASSWORD=temporal dropdb --force -h 127.0.0.1 -p 5432 -U temporal "$db"
                 done
