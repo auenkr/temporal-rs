@@ -2,6 +2,10 @@ name: Isolated controller provisioning
 on:
   workflow_dispatch:
     inputs:
+      resize_interrupt:
+        description: Kill each private worker after the simulated resize and before its reply
+        type: boolean
+        default: false
       controller_resize:
         description: Resize the private simulated worker set after both replacements
         type: boolean
@@ -54,13 +58,14 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
-      CONTROLLER_RESIZE: ${{ inputs.controller_resize && '1' || '0' }}
+      RESIZE_INTERRUPT: ${{ inputs.resize_interrupt && '1' || '0' }}
+      CONTROLLER_RESIZE: ${{ (inputs.resize_interrupt || inputs.controller_resize) && '1' || '0' }}
       CONTROLLER_ACTIONS: ${{ inputs.controller_actions && '1' || '0' }}
-      CONTROLLER_TIMERS: ${{ (inputs.controller_resize || inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
+      CONTROLLER_TIMERS: ${{ (inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
       CONTROLLER_INTERRUPT: ${{ inputs.controller_interrupt && '1' || '0' }}
-      CONTROLLER_SWITCH: ${{ (inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
-      PROVISION_SCALING: ${{ (inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
-      PROVISION_RUST_CONTROLLER: ${{ (inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
+      CONTROLLER_SWITCH: ${{ (inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
+      PROVISION_SCALING: ${{ (inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
+      PROVISION_RUST_CONTROLLER: ${{ (inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results
@@ -126,8 +131,12 @@ jobs:
       - working-directory: evals
         shell: bash
         run: |
-          ../bin/provision.test -test.run '^TestProvisionLive$' -test.v -test.timeout=7m | tee "$RESULTS/live.log"
+          ../bin/provision.test -test.run '^TestProvisionLive$' -test.v -test.timeout=10m | tee "$RESULTS/live.log"
           if [[ "$CONTROLLER_RESIZE" == 1 ]]; then
+            if [[ "$RESIZE_INTERRUPT" == 1 ]]; then
+              test "$(grep -c 'verified reconciliation ' "$RESULTS/live.log")" = 2
+              test "$(find "$RESULTS" -name '*.resize.reconciled' | wc -l)" = 2
+            fi
             test "$(grep -c 'verified switch ' "$RESULTS/live.log")" = 3
             test "$(grep -c 'verified dual replay ' "$RESULTS/live.log")" = 3
             test "$(grep -c 'verified fired timers ' "$RESULTS/live.log")" = 2

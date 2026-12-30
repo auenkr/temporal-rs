@@ -44,6 +44,7 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 		fired, armed, signals = 0, 0, 0
 		calls = nil
 		var completed int
+		var pullID int64
 		for _, ev := range s.history(run).Events {
 			require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
 			require.Nil(t, ev.GetActivityTaskFailedEventAttributes())
@@ -56,6 +57,9 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 			}
 			if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
 				calls = append(calls, a.ActivityType.Name)
+				if a.ActivityType.Name == "PullStats" {
+					pullID = ev.EventId
+				}
 				if resizeMode() && a.ActivityType.Name == "UpdateWorkerSetSize" || actionMode() && a.ActivityType.Name == "InvokeWorker" {
 					require.EqualValues(t, 2, a.RetryPolicy.GetMaximumAttempts())
 					require.Equal(t, 2*time.Minute, a.StartToCloseTimeout.AsDuration())
@@ -66,7 +70,11 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 				}
 			}
 			if a := ev.GetActivityTaskCompletedEventAttributes(); a != nil {
-				require.Equal(t, s.identity, a.Identity)
+				expected := s.identity
+				if a.ScheduledEventId == pullID {
+					expected = resizeOrigin(expected)
+				}
+				require.Equal(t, expected, a.Identity)
 				completed++
 			}
 			if a := ev.GetSignalExternalWorkflowExecutionInitiatedEventAttributes(); a != nil {
@@ -93,7 +101,7 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 	require.Len(t, after.ScalingStatus, len(prior.Spec.ScalingGroupSpecs))
 	for name := range prior.Spec.ScalingGroupSpecs {
 		want := float64(1)
-		if name == "primary" && (len(prior.Spec.ScalingGroupSpecs) == 2 || resizeMode() && s.identity == "rust-switch-patch") {
+		if name == "primary" && (len(prior.Spec.ScalingGroupSpecs) == 2 || resizeMode() && resizeOrigin(s.identity) == "rust-switch-patch") {
 			want = 2
 		}
 		require.Equal(t, want, after.ScalingStatus[name]["polls"])
