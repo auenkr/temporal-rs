@@ -29,7 +29,7 @@ func SchedulerUpdateHandoff(owner string) Scenario {
 	return schedulerScenario(owner, "scheduler_update_handoff")
 }
 
-func updatePendingNotes(ctx context.Context, client schedulerpb.SchedulerServiceClient, namespace, ns, id string) (func(schedulerpb.SchedulerServiceClient) error, error) {
+func updatePendingState(ctx context.Context, client schedulerpb.SchedulerServiceClient, namespace, ns, id string, paused bool) (func(schedulerpb.SchedulerServiceClient) error, error) {
 	run, before, err := schedulerRoot(ctx, ns, id, true)
 	if err != nil {
 		return nil, err
@@ -38,6 +38,7 @@ func updatePendingNotes(ctx context.Context, client schedulerpb.SchedulerService
 		return nil, fmt.Errorf("missing pending schedule state")
 	}
 	replacement := proto.Clone(before.Schedule).(*schedulepb.Schedule)
+	replacement.State.Paused = paused
 	replacement.State.Notes = "updated while awaiting start acknowledgment"
 	req := &schedulerpb.UpdateScheduleRequest{NamespaceId: ns, FrontendRequest: &workflowservice.UpdateScheduleRequest{
 		Namespace: namespace, ScheduleId: id, RequestId: uuid.NewString(), Schedule: replacement,

@@ -108,6 +108,11 @@ pub fn handle_completion(
         }),
         start_workflow_status: status as i32,
     });
+    #[cfg(not(feature = "eval-scheduler-chain"))]
+    let manual_success = false;
+    #[cfg(feature = "eval-scheduler-chain")]
+    let manual_success =
+        status == Status::Completed && buffer::supported(ctx.data(root)?, ctx.data(inv)?);
     let s = ctx.data_mut(root)?;
     let schedule = s
         .schedule
@@ -117,7 +122,7 @@ pub fn handle_completion(
         .state
         .as_mut()
         .ok_or_else(|| ServiceError::internal("missing schedule state"))?;
-    if !state.paused {
+    if !state.paused && !manual_success {
         if !tracked
             || !matches!(status, Status::Failed | Status::TimedOut)
             || !schedule
