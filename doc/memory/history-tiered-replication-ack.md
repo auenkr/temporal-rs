@@ -173,3 +173,25 @@ requires the final minimum past the signal, not just the start task, and
 checks all three durable positions in the replacement epoch. All reached
 3145728 past signal 1048586. Five sender guard tests and formatting passed;
 no sender change or guard relaxation was needed.
+
+## Delayed duplicate ACKs after handover
+
+Dispatch `duplicate_ack=true` to select both swaps by default. The probe saves
+the original LOW resume request, including timestamps, before closing the shard.
+After warm replay and process replacement it waits for both HIGH tasks and a
+strictly newer empty LOW bound. It sends the saved ACK twice on the new stream
+and follows it with a LOW-only advance. Observing that last write in SQL is
+the ordering check: simply reading the previous checkpoint after Send would
+also pass if the sender had not yet read either duplicate.
+
+Pinned Go's recvSyncReplicationState processes equal positions through the
+reader update path. Rust also allows equality at the durable floor. This case
+does not send a lower position or infer retirement from missing isolated lanes.
+No rewind, unsent-bound or isolation guards were changed.
+
+[Run 52759088826](https://github.com/auenkr/temporal-rs/actions/runs/52759088826)
+on 04255773c passed Go to Rust and Rust to Go. At epoch 3 LOW advanced from
+1048587 to 3145728 while overall and HIGH stayed at 1048582 and 1048581
+respectively by direction. Both native standbys matched all three events
+and advanced every position to 3145728 past signal 1048586. Formatting and
+five sender tests passed. No runtime divergence was observed.
