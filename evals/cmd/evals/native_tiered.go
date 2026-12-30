@@ -46,7 +46,7 @@ func checkTieredAck(ctx context.Context, want [3]int64) error {
 }
 
 // Acknowledge only the empty LOW scan. HIGH still needs the HistoryV2 task.
-func sendTieredAck(ctx context.Context, stream history.HistoryService_StreamWorkflowReplicationMessagesClient, ids [3]int64, lowCommand enums.ReplicationFlowControlCommand) error {
+func tieredAck(ids [3]int64, lowCommand enums.ReplicationFlowControlCommand) *history.StreamWorkflowReplicationMessagesRequest {
 	now := timestamppb.Now()
 	state := func(id int64) *replication.ReplicationState {
 		return &replication.ReplicationState{
@@ -63,10 +63,15 @@ func sendTieredAck(ctx context.Context, stream history.HistoryService_StreamWork
 		SupportsNamespaceIsolation: true,
 	}
 	ack.LowPriorityState.FlowControlCommand = lowCommand
-	if err := stream.Send(&history.StreamWorkflowReplicationMessagesRequest{
+	return &history.StreamWorkflowReplicationMessagesRequest{
 		Attributes: &history.StreamWorkflowReplicationMessagesRequest_SyncReplicationState{SyncReplicationState: ack},
-	}); err != nil {
+	}
+}
+
+func sendTieredAck(ctx context.Context, stream history.HistoryService_StreamWorkflowReplicationMessagesClient, request *history.StreamWorkflowReplicationMessagesRequest) error {
+	if err := stream.Send(request); err != nil {
 		return err
 	}
-	return checkTieredAck(ctx, ids)
+	ack := request.GetSyncReplicationState()
+	return checkTieredAck(ctx, [3]int64{ack.InclusiveLowWatermark, ack.HighPriorityState.InclusiveLowWatermark, ack.LowPriorityState.InclusiveLowWatermark})
 }

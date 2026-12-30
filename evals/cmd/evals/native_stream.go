@@ -83,6 +83,8 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	pauseLow := tiered && os.Getenv("TIERED_PAUSE_LOW") == "true"
 	var split [3]int64
 	var signal *replication.ReplicationTask
+	var priorAck *history.StreamWorkflowReplicationMessagesRequest
+	repeatAck := false
 	read := func() (*replication.ReplicationTask, error) {
 		call, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -151,7 +153,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 					if pauseLow {
 						command = enums.REPLICATION_FLOW_CONTROL_COMMAND_PAUSE
 					}
-					if err := sendTieredAck(call, stream, split, command); err != nil {
+					if err := sendTieredAck(call, stream, tieredAck(split, command)); err != nil {
 						return nil, err
 					}
 					if pauseLow {
@@ -171,13 +173,29 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 					}
 					fmt.Printf("paused LOW advanced from %d to %d past HIGH signal %d\n", split[2], low, signal.SourceTaskId)
 					split[2] = low
-					if err := sendTieredAck(call, stream, split, enums.REPLICATION_FLOW_CONTROL_COMMAND_RESUME); err != nil {
+					priorAck = tieredAck(split, enums.REPLICATION_FLOW_CONTROL_COMMAND_RESUME)
+					if err := sendTieredAck(call, stream, priorAck); err != nil {
 						return nil, err
 					}
 				} else if pauseLow && !proto.Equal(signal, followup) {
 					return nil, fmt.Errorf("signal task changed after shard reacquisition")
+				} else if repeatAck && low <= split[2] {
+					continue
 				} else if err := checkTieredAck(call, split); err != nil {
 					return nil, err
+				}
+				if repeatAck {
+					for attempt := 1; attempt <= 2; attempt++ {
+						if err := stream.Send(priorAck); err != nil {
+							return nil, fmt.Errorf("handover ACK repeat %d: %w", attempt, err)
+						}
+					}
+					before := split
+					split[2] = low
+					if err := sendTieredAck(call, stream, tieredAck(split, enums.REPLICATION_FLOW_CONTROL_COMMAND_RESUME)); err != nil {
+						return nil, fmt.Errorf("LOW barrier after duplicate ACKs: %w", err)
+					}
+					fmt.Printf("tiered duplicate ACKs after handover prior=%v barrier=%v\n", before, split)
 				}
 				return held, nil
 			}
@@ -226,6 +244,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	} else if _, err := source.CloseShard(ctx, &history.CloseShardRequest{ShardId: 1}); err != nil {
 		return err
 	}
+	repeatAck = swapSender && os.Getenv("TIERED_DUPLICATE_ACK") == "true"
 	replay, err := read()
 	if err != nil {
 		return fmt.Errorf("replay task %d: %w", first.SourceTaskId, err)

@@ -11,6 +11,10 @@ on:
         description: Replace active History with the other implementation before replay
         type: boolean
         default: false
+      duplicate_ack:
+        description: Swap senders and repeat the original split ACK twice on the replacement stream
+        type: boolean
+        default: false
       restart_sender:
         description: Restart the same sender process after warm replay (swap takes precedence)
         type: boolean
@@ -48,9 +52,10 @@ jobs:
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
       TIERED_PAUSE_LOW: 'true'
-      TIERED_SENDER_SWAP: ${{ inputs.swap_sender }}
+      TIERED_SENDER_SWAP: ${{ inputs.swap_sender || inputs.duplicate_ack }}
+      TIERED_DUPLICATE_ACK: ${{ inputs.duplicate_ack }}
       TIERED_SENDER_RESTART: ${{ inputs.restart_sender }}
-      NATIVE_SOURCE_SWAP: ${{ (inputs.swap_sender || inputs.restart_sender) && matrix.peers || '' }}
+      NATIVE_SOURCE_SWAP: ${{ (inputs.swap_sender || inputs.restart_sender || inputs.duplicate_ack) && matrix.peers || '' }}
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
       DYNAMIC_CONFIG: config/global-restore.yaml
     steps:
@@ -69,7 +74,7 @@ jobs:
           mkdir -p "$RESULTS"
           go build -o ../bin/evals ./cmd/evals
       - name: Build Rust History for either side of replacement
-        if: matrix.peers == 'sender' || inputs.swap_sender
+        if: matrix.peers == 'sender' || inputs.swap_sender || inputs.duplicate_ack
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
@@ -86,7 +91,12 @@ jobs:
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/tiered.log"
           grep -F 'paused LOW advanced' "$RESULTS/tiered.log"
           if [[ "$TIERED_SENDER_SWAP" == true || "$TIERED_SENDER_RESTART" == true ]]; then
-            test "$(grep -c '^tiered SQL epoch=' "$RESULTS/tiered.log")" = 4
+            expected=4
+            if [[ "$TIERED_DUPLICATE_ACK" == true ]]; then
+              expected=5
+              grep -F 'tiered duplicate ACKs after handover' "$RESULTS/tiered.log"
+            fi
+            test "$(grep -c '^tiered SQL epoch=' "$RESULTS/tiered.log")" = "$expected"
             grep -F 'delivery history ' "$RESULTS/tiered.log"
             grep -F 'tiered warm tip=2 cold tip=3' "$RESULTS/tiered.log"
           else
