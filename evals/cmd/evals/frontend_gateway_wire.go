@@ -61,6 +61,15 @@ func gatewayWireDeadline(ctx context.Context, sdk client.Client, id, run string)
 		start := time.Now()
 		resp, err := observer.Do(req)
 		if err != nil {
+			// grpc-go's server timeout also closes the stream with CANCEL.
+			// This is distinct from a peer sending grpc-status: 1.
+			var reset http2.StreamError
+			elapsed := time.Since(start)
+			if os.Getenv("HISTORY_IMPL") == "go" && errors.As(err, &reset) && reset.Code == http2.ErrCodeCancel &&
+				elapsed >= time.Duration(ms-50)*time.Millisecond && elapsed <= time.Duration(ms+500)*time.Millisecond {
+				fmt.Printf("gateway-wire history=go timeout=%dm reset=CANCEL elapsed-ms=%d\n", ms, elapsed.Milliseconds())
+				continue
+			}
 			return err
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
