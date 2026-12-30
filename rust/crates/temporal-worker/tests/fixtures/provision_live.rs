@@ -141,7 +141,7 @@ async fn main() -> anyhow::Result<()> {
         anyhow::ensure!(identity.starts_with("rust-switch-"));
         if env::var("CONTROLLER_RESIZE").as_deref() == Ok("1") {
             let scope = namespace.clone();
-            let lost = env::var("RESIZE_INTERRUPT").as_deref() == Ok("1");
+            let lost = env::var("RESIZE_INTERRUPT").as_deref() == Ok("1") && identity != "rust-switch-recovery";
             registry.activity("UpdateWorkerSetSize", move |ctx, input| {
                 let allowed = ctx.info.namespace == scope
                     && ctx.info.task_queue == "eval-controller-switch"
