@@ -190,9 +190,7 @@ impl PureTaskHandler for Process {
         #[allow(unused)] task: &InvokerProcessBufferTask,
     ) -> Result<(), ServiceError> {
         #[cfg(feature = "eval-scheduler-chain")]
-        if !ctx.data(h)?.buffered_starts.is_empty()
-            && buffer::tracked(&ctx.as_context(), h)?
-        {
+        if !ctx.data(h)?.buffered_starts.is_empty() && buffer::tracked(&ctx.as_context(), h)? {
             return buffer::Process.execute(ctx, h, attributes, task);
         }
         let i = ctx.data(h)?;

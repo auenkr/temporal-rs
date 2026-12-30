@@ -39,9 +39,10 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     };
     if state.paused
         || !state.limited_actions
-        || !schedule.policies.as_ref().is_some_and(|policy| {
-            policy.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32
-        })
+        || !schedule
+            .policies
+            .as_ref()
+            .is_some_and(|policy| policy.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32)
     {
         return false;
     }
@@ -76,7 +77,8 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
                 && start.backoff_time.is_none()
                 && start.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32
                 && active::start(s, generation, fire).is_ok_and(|expected| {
-                    expected.request_id == start.request_id && expected.workflow_id == start.workflow_id
+                    expected.request_id == start.request_id
+                        && expected.workflow_id == start.workflow_id
                 })
         })
 }
@@ -86,7 +88,8 @@ pub(super) fn tracked(ctx: &Context<'_>, inv: Handle<Invoker>) -> Result<bool, S
     if state.buffered_starts.iter().all(manual) {
         return Ok(true);
     }
-    let root = ctx.parent::<Scheduler, _>(inv)?
+    let root = ctx
+        .parent::<Scheduler, _>(inv)?
         .ok_or_else(|| ServiceError::internal("missing scheduler"))?;
     Ok(automatic(ctx.data(root)?, state))
 }
@@ -207,12 +210,19 @@ impl PureTaskHandler for Process {
         if dispatch {
             if charge {
                 let scheduler = ctx.data_mut(root)?;
-                let state = scheduler.schedule.as_mut().and_then(|v| v.state.as_mut()).ok_or_else(invalid)?;
+                let state = scheduler
+                    .schedule
+                    .as_mut()
+                    .and_then(|v| v.state.as_mut())
+                    .ok_or_else(invalid)?;
                 if state.remaining_actions <= 0 {
                     return Err(invalid());
                 }
                 state.remaining_actions -= 1;
-                scheduler.conflict_token = scheduler.conflict_token.checked_add(1).ok_or_else(invalid)?;
+                scheduler.conflict_token = scheduler
+                    .conflict_token
+                    .checked_add(1)
+                    .ok_or_else(invalid)?;
             }
             ctx.add_task::<Execute>(
                 h,

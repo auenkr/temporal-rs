@@ -111,8 +111,8 @@ pub fn handle_completion(
     #[cfg(not(feature = "eval-scheduler-chain"))]
     let manual_success = false;
     #[cfg(feature = "eval-scheduler-chain")]
-    let manual_success =
-        status == Status::Completed && (buffer::supported(ctx.data(root)?, ctx.data(inv)?)
+    let manual_success = status == Status::Completed
+        && (buffer::supported(ctx.data(root)?, ctx.data(inv)?)
             || outbound::due(ctx.data(root)?, ctx.data(inv)?));
     let s = ctx.data_mut(root)?;
     let schedule = s

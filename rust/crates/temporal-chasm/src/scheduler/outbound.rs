@@ -16,7 +16,9 @@ use temporal_proto::temporal::{
     },
     server::{
         api::schedule::v1::BufferedStart,
-        chasm::lib::scheduler::proto::v1::{InvokerExecuteTask, InvokerState, SchedulerMigrationState},
+        chasm::lib::scheduler::proto::v1::{
+            InvokerExecuteTask, InvokerState, SchedulerMigrationState,
+        },
     },
 };
 use uuid::Uuid;
@@ -237,7 +239,8 @@ pub fn request(
             .map_err(|e| ServiceError::internal(e.to_string()))?;
         if b.manual {
             request.workflow_id_reuse_policy =
-                temporal_proto::temporal::api::enums::v1::WorkflowIdReusePolicy::AllowDuplicate as i32;
+                temporal_proto::temporal::api::enums::v1::WorkflowIdReusePolicy::AllowDuplicate
+                    as i32;
         }
         if let Some(last) = ctx.data_field(root, completion::LAST)? {
             request.last_completion_result = last
