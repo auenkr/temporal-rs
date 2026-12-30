@@ -180,7 +180,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		tail = "timeout-exhausted"
 	}
 	combined := unlimited || cronTypes || tail == "cron-policy-success" || tail == "cron-policy-failure" || tail == "cron-policy-timeout"
-	cronChild := tail == "cron-parent-canceled-tail" || tail == "cron-failed-parent-canceled-tail"
+	cronChild := tail == "cron-parent-canceled-tail" || tail == "cron-failed-parent-canceled-tail" || strings.HasPrefix(tail, "child-cron-")
+	childPolicy := cronChild && (strings.HasPrefix(tail, "child-cron-policy-") || strings.HasPrefix(tail, "child-cron-unlimited-"))
 	cron := cronChild || combined || tail == "cron" || tail == "cron-failure" || tail == "cron-mixed" || tail == "cron-timeout" || tail == "cron-result-timeout"
 	threeRuns := tail == "timeout-retry" || tail == "cron-mixed" || tail == "cron-result-timeout" || (combined && !cronListed && tail != "cron-policy-success")
 	retryChild := strings.HasSuffix(tail, "retry-parent-canceled-tail")
@@ -403,7 +404,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 						return fmt.Errorf("parent ancestry changed for %s", item.run.RunId)
 					}
 				}
-				if (combined || retryChild) && (!got.ExecutionInfo.HasRetryPolicy || got.ExecutionInfo.RetryMaximumAttempts != item.state.ExecutionInfo.RetryMaximumAttempts ||
+				if (combined || retryChild || childPolicy) && (!got.ExecutionInfo.HasRetryPolicy || got.ExecutionInfo.RetryMaximumAttempts != item.state.ExecutionInfo.RetryMaximumAttempts ||
 					!proto.Equal(got.ExecutionInfo.RetryInitialInterval, item.state.ExecutionInfo.RetryInitialInterval)) {
 					return fmt.Errorf("%s retry policy changed for %s", kind, item.run.RunId)
 				}
@@ -914,8 +915,13 @@ func spawnSnapshotChild(ctx context.Context, active *restoreCluster, req *wf.Sta
 func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns, kind string, size int) ([]*snapshotRun, error) {
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
-	cronChild := kind == "cron-parent-canceled-tail" || kind == "cron-failed-parent-canceled-tail"
-	if cronChild {
+	cronChild := kind == "cron-parent-canceled-tail" || kind == "cron-failed-parent-canceled-tail" || strings.HasPrefix(kind, "child-cron-")
+	if strings.HasPrefix(kind, "child-cron-") {
+		kind = strings.TrimPrefix(kind, "child-")
+		if kind == "cron-timeout" && size == 3 {
+			kind = "cron-result-timeout"
+		}
+	} else if cronChild {
 		if kind == "cron-parent-canceled-tail" {
 			kind = "cron"
 		} else if size == 2 {
@@ -944,7 +950,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 	}
 	if combined {
 		limit := size - 1
-		if kind == "cron-policy-success" || cronTypes {
+		if kind == "cron-policy-success" || cronTypes || cronChild {
 			limit = 2
 		}
 		req.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: int32(limit)}
@@ -1432,7 +1438,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 				if unlimited && (start.RetryPolicy == nil || start.RetryPolicy.MaximumAttempts != 0) {
 					return nil, fmt.Errorf("missing unlimited cron policy")
 				}
-				if cancelRetry || (index < size-1 && kind != "cron-policy-success" && kind != "cron-listed-timeout") {
+				if cancelRetry || ((index < size-1 || (cronChild && size == 2)) && kind != "cron-policy-success" && kind != "cron-listed-timeout") {
 					attempt, initiator = int32(index+1), enums.CONTINUE_AS_NEW_INITIATOR_RETRY
 					delay := time.Second << (index - 1)
 					if cap := req.RetryPolicy.GetMaximumInterval().AsDuration(); cap > 0 {
