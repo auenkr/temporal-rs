@@ -13,9 +13,6 @@ on:
       stamps:
         description: Whether a retry increments the stamp, out of default, increment, and active or standby for only that cluster
         default: '["default","increment"]'
-  push:
-    branches: [t3/claude-history-activity-retries]
-    paths: ['rust/**', 'evals/**', '.github/workflows/history-activity-failover-start.yml']
 permissions:
   contents: read
 concurrency:
@@ -70,8 +67,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.modes || '["go","both_go","go_both","matching_history","history_matching"]') }}
-        stamp: ${{ fromJSON(inputs.stamps || '["active","standby"]') }}
+        peers: ${{ fromJSON(inputs.modes) }}
+        stamp: ${{ fromJSON(inputs.stamps) }}
     services:
       postgres:
         image: postgres:17.5
