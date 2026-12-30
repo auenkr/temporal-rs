@@ -531,6 +531,52 @@ fn parameter(
     Ok(())
 }
 
+// grpc-gateway's timeoutDecode accepts a signed decimal int64 and one unit.
+// A zero duration leaves the request unbounded by this header.
+fn gateway_timeout(value: &str) -> Result<Option<Duration>, Status> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || Status::invalid_argument(format!("invalid grpc-timeout: {value}"));
+    let (digits, unit) = value.split_at_checked(value.len() - 1).ok_or_else(invalid)?;
+    let scale = match unit {
+        "H" => 3_600_000_000_000,
+        "M" => 60_000_000_000,
+        "S" => 1_000_000_000,
+        "m" => 1_000_000,
+        "u" => 1_000,
+        "n" => 1,
+        _ => return Err(invalid()),
+    };
+    let count = digits.parse::<i64>().map_err(|_| invalid())?;
+    let nanos = count.wrapping_mul(scale);
+    Ok((nanos != 0).then(|| Duration::from_nanos(nanos.max(0) as u64)))
+}
+
+#[test]
+fn gateway_timeout_matches_http_units() {
+    for (text, nanos) in [
+        ("1H", 3_600_000_000_000),
+        ("2M", 120_000_000_000),
+        ("+3S", 3_000_000_000),
+        ("2500m", 2_500_000_000),
+        ("2500000u", 2_500_000_000),
+        ("2500000000n", 2_500_000_000),
+        ("-1S", 0),
+    ] {
+        let expected = Some(Duration::from_nanos(nanos));
+        assert_eq!(gateway_timeout(text).unwrap(), expected);
+    }
+    for text in ["", "0S"] {
+        assert_eq!(gateway_timeout(text).unwrap(), None);
+    }
+    for text in ["1", "m", "3s", "1.5S", "9223372036854775808n"] {
+        let error = gateway_timeout(text).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), format!("invalid grpc-timeout: {text}"));
+    }
+}
+
 async fn invoke(
     certificate: Option<ClientCertificate>,
     gateway: &Gateway,
@@ -559,6 +605,11 @@ async fn invoke(
                 Status::not_found("Not Found")
             }
         })?;
+    let timeout = match headers_in.get("grpc-timeout") {
+        Some(value) => gateway_timeout(&String::from_utf8_lossy(value.as_bytes()))?,
+        None => None,
+    };
+    let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
     let descriptor = binding.method.input();
     let mut body = if bytes.is_empty() || method == Method::GET {
         json!({})
@@ -600,6 +651,9 @@ async fn invoke(
         .http_additional_forwarded_headers;
     for (name, value) in headers_in {
         let key = name.as_str();
+        if key == "grpc-timeout" {
+            continue;
+        }
         let forward = matches!(
             key,
             "authorization"
@@ -625,9 +679,21 @@ async fn invoke(
     }
     let mut grpc = Grpc::new(gateway.routes.clone());
     grpc.ready().await.expect("in-process Routes is infallible");
-    let response = grpc
-        .unary(request, binding.path.clone(), Wire(binding.method.output()))
-        .await?;
+    let expired = || Status::deadline_exceeded("context deadline exceeded");
+    if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(expired());
+        }
+        request.set_timeout(remaining);
+    }
+    let call = grpc.unary(request, binding.path.clone(), Wire(binding.method.output()));
+    let response = match deadline {
+        Some(end) => tokio::time::timeout_at(end, call)
+            .await
+            .map_err(|_| expired())??,
+        None => call.await?,
+    };
     let mut value =
         serde_json::to_value(response.into_inner()).map_err(|e| Status::internal(e.to_string()))?;
     if !Format::response(uri, headers_in).full {
