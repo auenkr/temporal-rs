@@ -108,8 +108,39 @@ as well), because the activity was seen as started at one of these looks. That l
 divergence but was timing: the probe now lets the inactive cluster look before attempt 1 starts,
 and fails it before the second look. Comparisons must not require the backoff after a failover.
 
-Limits: Frontend and Worker are Go, with one partition and unversioned workers. Rust Matching runs
-in both clusters or in neither.
+### Rust Matching in one cluster, and the stamp of retries
+
+A mode `first_second` chooses the Rust services of each cluster: `matching_history` runs Rust
+Matching in the first and Rust History in the second. The eight modes `matching_go`,
+`matching_history`, `both_go`, `both_history` and their mirror images have Rust Matching in exactly
+one cluster, with Rust History in none, either or both. All-Go is the control. Each ran with
+`system.enableActivityRetryStampIncrement` unset, which means false on both sides, and set to true.
+The probe checks the stamp in both History databases and in the tasks of Matching: 0 in every
+attempt by default, and the attempt minus one with the setting.
+
+There was no divergence, and no Rust code changed:
+
+| | Default | Stamp increment |
+|---|---|---|
+| Overdue retry, move to dispatch | failover 0.40 to 1.78 s, failback 0.02 to 1.01 s | failover 0.31 to 1.76 s, failback 0.01 to 0.87 s |
+| Tasks of the overdue second attempt | two, one starts | one |
+| Attempt pending with 58 s of backoff left | starts 38 to 42 s early, in both directions | starts after its backoff, in both directions |
+
+So the setting removes the early start: the retry changes the stamp, and the transfer task of
+attempt 1 becomes obsolete. The default keeps the early start in Go too, so Rust keeps the default.
+
+An early start on failback needs an activity that was **scheduled** while the second cluster was
+active (`returning` in the probe), because the task that waits is the transfer task of attempt 1.
+
+**Not a divergence: the old owner stores a task many times right after a move.** Each service
+refreshes its namespaces on its own. If Matching of the old owner is the last to know, a poll goes
+to History, which answers NamespaceNotActive; Matching stores the task again and retries without a
+pause until its refresh. Go Matching did this about 87 times in 0.5 s, Rust Matching about 25 times
+in 0.1 s. The worker gets nothing and the activity does not change. The probe now waits 2 s after a
+move, because Matching does not tell when it has refreshed.
+
+Limits: Frontend and Worker are Go, with one partition and unversioned workers. All services of a
+cluster use the same value of the stamp setting, and so do both clusters.
 
 ## Timeout loop: no change
 
@@ -153,3 +184,11 @@ without Rust Matching failed on a wrong count of servers in the workflow. Run `5
 `579f2c70a` passed except with Rust History and Matching together, by the race of the early start.
 Run `52620687737` on `37eb55d17` passed in all four modes. No Rust code changed since
 `24b8a225f`, so format, Clippy and unit tests were not repeated.
+
+Rust Matching in one cluster: run `52624660573` on `62d4843b4` passed in all nine modes with both
+settings of the stamp, with the early retry only on failover. Run `52634422012` on `52b44bf42` adds
+the early retry on failback. It passed in 16 of 18 jobs; `both_history` with the default and
+`go_matching` with the increment failed because the probe polled the old owner before its Matching
+had refreshed. With the wait after a move both passed, in `52646610331` on `9428f2a05` and
+`52656182543` on `8350cf312`. The other 16 were not repeated with that wait. No Rust code changed
+since `24b8a225f`, so format, Clippy and unit tests were not repeated.

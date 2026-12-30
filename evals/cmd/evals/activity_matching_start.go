@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -29,6 +30,9 @@ import (
 type retriedActivity struct {
 	id          string
 	event       int64
+	backoff     time.Duration
+	run         *commonpb.WorkflowExecution
+	together    int // activities of the workflow
 	queue       *tq.TaskQueue
 	first, last *wf.PollActivityTaskQueueResponse
 	beat        *commonpb.Payloads
@@ -41,42 +45,54 @@ type retriedActivity struct {
 // moves come long after these attempts were due, when the inactive cluster looks at its timer
 // only rarely: it must dispatch the attempt as soon as it becomes active. The backoff of
 // "waiting" ends after the failover, and its second attempt outlasts the failback. That attempt
-// starts before its backoff ends, in Go as well: see dispatches.
+// starts before its backoff ends, in Go as well: see dispatches. "returning" is the same for the
+// failback: the second owner schedules it, and its backoff ends after the failback. With ACTIVITY_RETRY_STAMP=true,
+// the servers run with system.enableActivityRetryStampIncrement, which prevents that.
 func activityMatchingStart(ctx context.Context, active, standby *restoreCluster, name, ns string, clients []hs.HistoryServiceClient, read func(context.Context, int, *commonpb.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
 	cells := []*restoreCluster{active, standby}
-	r := smokeStartRequest(name)
-	r.WorkflowExecutionTimeout = durationpb.New(30 * time.Minute)
-	var run *wf.StartWorkflowExecutionResponse
-	if err := awaitRestore(ctx, "started the workflow", func(ctx context.Context) (err error) {
-		run, err = active.workflow.StartWorkflowExecution(ctx, r)
-		return err
-	}); err != nil {
-		return err
-	}
-	ex := &commonpb.WorkflowExecution{WorkflowId: r.WorkflowId, RunId: run.RunId}
-	task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: r.TaskQueue, Identity: r.Identity})
-	if err != nil || !proto.Equal(task.GetWorkflowExecution(), ex) {
-		return fmt.Errorf("workflow task: %v %v", task, err)
-	}
-	const next = 7
-	moved := &retriedActivity{id: "moved", event: 5}
-	waiting := &retriedActivity{id: "waiting", event: 6}
-	both := []*retriedActivity{moved, waiting}
-	var commands []*cmd.Command
-	for _, a := range both {
-		a.queue = &tq.TaskQueue{Name: a.id + "-" + uuid.NewString(), Kind: enums.TASK_QUEUE_KIND_NORMAL}
-		backoff := 2 * time.Second
-		if a == waiting {
-			backoff = 150 * time.Second
+	stamps := os.Getenv("ACTIVITY_RETRY_STAMP") == "true"
+	stamp := func(attempt int32) int32 {
+		if stamps {
+			return attempt - 1
 		}
-		commands = append(commands, &cmd.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &cmd.Command_ScheduleActivityTaskCommandAttributes{
-			ScheduleActivityTaskCommandAttributes: &cmd.ScheduleActivityTaskCommandAttributes{
-				ActivityId: a.id, ActivityType: &commonpb.ActivityType{Name: "retried"}, TaskQueue: a.queue, StartToCloseTimeout: durationpb.New(20 * time.Minute),
-				RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(backoff), BackoffCoefficient: 1, MaximumAttempts: 5},
-			},
-		}})
+		return 0
 	}
-	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Commands: commands}); err != nil {
+	// Starts a workflow that schedules the activities.
+	start := func(cell int, activities ...*retriedActivity) error {
+		client := cells[cell].workflow
+		r := smokeStartRequest(name)
+		r.WorkflowExecutionTimeout = durationpb.New(30 * time.Minute)
+		var run *wf.StartWorkflowExecutionResponse
+		if err := awaitRestore(ctx, "started the workflow", func(ctx context.Context) (err error) {
+			run, err = client.StartWorkflowExecution(ctx, r)
+			return err
+		}); err != nil {
+			return err
+		}
+		ex := &commonpb.WorkflowExecution{WorkflowId: r.WorkflowId, RunId: run.RunId}
+		task, err := client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: r.TaskQueue, Identity: r.Identity})
+		if err != nil || !proto.Equal(task.GetWorkflowExecution(), ex) {
+			return fmt.Errorf("workflow task: %v %v", task, err)
+		}
+		var commands []*cmd.Command
+		for i, a := range activities {
+			a.event, a.run, a.together = int64(5+i), ex, len(activities)
+			a.queue = &tq.TaskQueue{Name: a.id + "-" + uuid.NewString(), Kind: enums.TASK_QUEUE_KIND_NORMAL}
+			commands = append(commands, &cmd.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &cmd.Command_ScheduleActivityTaskCommandAttributes{
+				ScheduleActivityTaskCommandAttributes: &cmd.ScheduleActivityTaskCommandAttributes{
+					ActivityId: a.id, ActivityType: &commonpb.ActivityType{Name: "retried"}, TaskQueue: a.queue, StartToCloseTimeout: durationpb.New(20 * time.Minute),
+					RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(a.backoff), BackoffCoefficient: 1, MaximumAttempts: 5},
+				},
+			}})
+		}
+		_, err = client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Commands: commands})
+		return err
+	}
+	moved := &retriedActivity{id: "moved", backoff: 2 * time.Second}
+	waiting := &retriedActivity{id: "waiting", backoff: 150 * time.Second}
+	returning := &retriedActivity{id: "returning", backoff: 150 * time.Second}
+	both := []*retriedActivity{moved, waiting}
+	if err := start(0, both...); err != nil {
 		return err
 	}
 
@@ -144,9 +160,9 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	// Waits until a cluster has an attempt.
 	settled := func(cell int, a *retriedActivity, attempt int32, started bool, version int64) (info *pb.ActivityInfo, err error) {
 		err = awaitRestore(ctx, fmt.Sprintf("%s persisted %s attempt=%d started=%t version=%d", cells[cell].name, a.id, attempt, started, version), func(ctx context.Context) error {
-			s, err := read(ctx, cell, ex)
+			s, err := read(ctx, cell, a.run)
 			info = s.GetActivityInfos()[a.event]
-			if err != nil || s.GetNextEventId() != next || len(s.GetActivityInfos()) != 2 || info.GetAttempt() != attempt || info.GetVersion() != version ||
+			if err != nil || s.GetNextEventId() != int64(5+a.together) || len(s.GetActivityInfos()) != a.together || info.GetAttempt() != attempt || info.GetVersion() != version || info.GetStamp() != stamp(attempt) ||
 				(info.GetStartedEventId() != common.EmptyEventID) != started || !proto.Equal(info.GetLastHeartbeatDetails(), a.beat) {
 				return fmt.Errorf("next=%d activity=%v: %w", s.GetNextEventId(), info, err)
 			}
@@ -159,7 +175,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	}
 	// Takes an attempt from Matching and checks it against what History stored.
 	take := func(cell int, a *retriedActivity, attempt int32, version int64) error {
-		before, err := read(ctx, cell, ex)
+		before, err := read(ctx, cell, a.run)
 		if err != nil {
 			return err
 		}
@@ -169,7 +185,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		if err != nil {
 			return err
 		}
-		if got.GetActivityId() != a.id || got.GetAttempt() != attempt || !proto.Equal(got.GetWorkflowExecution(), ex) || !proto.Equal(got.GetHeartbeatDetails(), a.beat) {
+		if got.GetActivityId() != a.id || got.GetAttempt() != attempt || !proto.Equal(got.GetWorkflowExecution(), a.run) || !proto.Equal(got.GetHeartbeatDetails(), a.beat) {
 			return fmt.Errorf("%s attempt %d on %s: %v", a.id, attempt, cells[cell].name, got)
 		}
 		info, err := settled(cell, a, attempt, true, version)
@@ -184,6 +200,9 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		late := got.GetStartedTime().AsTime().Sub(due)
 		fmt.Printf("%s took %s attempt=%d version=%d after polling %v, %v after it was due\n", cells[cell].name, a.id, attempt, version, time.Since(asked), late)
 		if late < 0 {
+			if stamps {
+				return fmt.Errorf("%s started %s %v too early", cells[cell].name, a.id, -late)
+			}
 			fmt.Printf("early start: %s began %s attempt=%d %v before its backoff ended\n", cells[cell].name, a.id, attempt, -late)
 		}
 		if attempt == 1 {
@@ -207,7 +226,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	// Moves the namespace and waits until both History services know.
 	shard := func(id string) uint32 { return farm.Fingerprint32([]byte(ns+"_"+id)) % 4 }
 	missing := uuid.NewString()
-	for shard(missing) != shard(ex.WorkflowId) {
+	for shard(missing) != shard(moved.run.WorkflowId) {
 		missing = uuid.NewString()
 	}
 	var moving time.Time
@@ -238,7 +257,14 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 				return err
 			}
 		}
-		return nil
+		// Matching refreshes its namespaces every second and does not tell when. Until then a poll
+		// of the old owner reaches History, which rejects it, and Matching stores the task again.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+			return nil
+		}
 	}
 	// Moves the namespace long after an attempt was due, and measures until Matching of the new
 	// owner created its task. The time includes the refresh of the namespaces, every second.
@@ -270,8 +296,9 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		}
 		return nil
 	}
-	// Prints when Matching got each task of an attempt. More than one, or one before the end of
-	// the backoff, comes from the first attempt: its transfer task waited in the inactive cluster.
+	// Checks when Matching got each task of the second attempts. More than one, or one before the
+	// end of the backoff, comes from the first attempt: its transfer task waited in the inactive
+	// cluster. If retries increment the stamp, that task is obsolete and only the timer is left.
 	dispatches := func(cell int, a *retriedActivity, due time.Time) error {
 		tasks, err := newer(cell, a, 0)
 		if err != nil {
@@ -281,7 +308,19 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 			created := task.GetData().GetCreateTime().AsTime()
 			fmt.Printf("task %d of %s on %s: %v after the move, %v after it was due\n", task.TaskId, a.id, cells[cell].name, created.Sub(moving), created.Sub(due))
 		}
-		if first := tasks[0].GetData().GetCreateTime().AsTime(); a == waiting && !first.Before(due) {
+		first := tasks[0].GetData().GetCreateTime().AsTime()
+		for _, task := range tasks {
+			if task.GetData().GetStamp() != stamp(2) {
+				return fmt.Errorf("task of %s has stamp %d", a.id, task.GetData().GetStamp())
+			}
+		}
+		if stamps {
+			if len(tasks) != 1 || first.Before(due) {
+				return fmt.Errorf("%d tasks of %s, the first %v after it was due", len(tasks), a.id, first.Sub(due))
+			}
+			return nil
+		}
+		if a != moved && !first.Before(due) {
 			return fmt.Errorf("the transfer task of %s did not survive until the failover", a.id)
 		}
 		return nil
@@ -304,7 +343,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 			return fmt.Errorf("Matching of %s stored %s again while inactive", cells[cell].name, a.id)
 		}
 		for i := range cells {
-			s, err := read(ctx, i, ex)
+			s, err := read(ctx, i, a.run)
 			if info := s.GetActivityInfos()[a.event]; err != nil || info.GetStartedEventId() != common.EmptyEventID || info.GetAttempt() != attempt || info.GetVersion() != version {
 				return fmt.Errorf("a poll while inactive changed %v to %v on %s: %w", before, info, cells[i].name, err)
 			}
@@ -339,22 +378,28 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 
 	// The inactive cluster looks at the transfer tasks of the first attempts as soon as it has
 	// them, and again after 2.4 to 3 seconds. A transfer task that finds its activity started
-	// goes away; one that finds it unstarted, in any attempt, stays until the failover. So let it
-	// look once before the attempts start, and let them fail before it looks again.
-	for _, a := range both {
-		if _, err := settled(1, a, 1, false, 1); err != nil {
-			return err
+	// goes away; one that finds it unstarted, in any attempt, stays until the namespace moves. So
+	// let it look once before the attempts start, and let them fail before it looks again.
+	first := func(owner int, version int64, activities ...*retriedActivity) error {
+		for _, a := range activities {
+			if _, err := settled(1-owner, a, 1, false, version); err != nil {
+				return err
+			}
 		}
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(500 * time.Millisecond):
-	}
-	for _, a := range both {
-		if err := take(0, a, 1, 1); err != nil {
-			return err
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
 		}
+		for _, a := range activities {
+			if err := take(owner, a, 1, version); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := first(0, 1, both...); err != nil {
+		return err
 	}
 	mark, err := stored(0, moved)
 	if err != nil {
@@ -408,6 +453,23 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		}
 	}
 
+	if err := start(1, returning); err != nil {
+		return err
+	}
+	if err := first(1, 2, returning); err != nil {
+		return err
+	}
+	if err := fail(1, returning); err != nil {
+		return err
+	}
+	for cell := range cells {
+		info, err := settled(cell, returning, 2, false, 2)
+		if err != nil {
+			return err
+		}
+		due[returning] = info.ScheduledTime.AsTime()
+	}
+
 	if mark, err = stored(1, moved); err != nil {
 		return err
 	}
@@ -428,6 +490,9 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	if err := overdue(0, moved, 3, due[moved], 11); err != nil {
 		return err
 	}
+	if ahead := time.Until(due[returning]); ahead <= 0 {
+		return fmt.Errorf("the backoff ended %v before the failback", -ahead)
+	}
 	if err := keeps(1, moved, 3, 2, tasks[len(tasks)-1].TaskId); err != nil {
 		return err
 	}
@@ -435,6 +500,15 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		return err
 	}
 	if err := idle(1, moved, 3, 11); err != nil {
+		return err
+	}
+	if err := dispatches(0, returning, due[returning]); err != nil {
+		return err
+	}
+	if err := take(0, returning, 2, 11); err != nil {
+		return err
+	}
+	if err := idle(1, returning, 2, 11); err != nil {
 		return err
 	}
 
@@ -447,7 +521,11 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 			return fmt.Errorf("completed a superseded attempt: %w", err)
 		}
 	}
-	for _, a := range both {
+	if err := complete(returning.first.TaskToken, returning); status.Code(err) != codes.NotFound {
+		return fmt.Errorf("completed a superseded attempt: %w", err)
+	}
+	all := []*retriedActivity{moved, waiting, returning}
+	for _, a := range all {
 		if err := complete(a.last.TaskToken, a); err != nil {
 			return fmt.Errorf("complete %s: %w", a.id, err)
 		}
@@ -456,34 +534,38 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		}
 	}
 	for _, cell := range cells {
-		if err := awaitRestore(ctx, cell.name+" has one start and completion of each activity", func(ctx context.Context) error {
-			h, err := cell.workflow.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: ex})
-			if err != nil {
+		for _, a := range all {
+			if err := awaitRestore(ctx, fmt.Sprintf("%s has one start and completion of %s", cell.name, a.id), func(ctx context.Context) error {
+				h, err := cell.workflow.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: a.run})
+				if err != nil {
+					return err
+				}
+				starts, completed := 0, 0
+				for _, event := range h.GetHistory().GetEvents() {
+					if s := event.GetActivityTaskStartedEventAttributes(); s.GetScheduledEventId() == a.event {
+						if s.Attempt != a.last.Attempt {
+							return fmt.Errorf("started attempt %d", s.Attempt)
+						}
+						starts++
+					}
+					if c := event.GetActivityTaskCompletedEventAttributes(); c.GetScheduledEventId() == a.event {
+						if event.Version != 11 {
+							return fmt.Errorf("completed with version %d", event.Version)
+						}
+						completed++
+					}
+				}
+				if starts != 1 || completed != 1 {
+					return fmt.Errorf("unexpected history %v", h)
+				}
+				return nil
+			}); err != nil {
 				return err
 			}
-			attempts, starts, completed := map[int64]int32{}, 0, 0
-			for _, event := range h.GetHistory().GetEvents() {
-				if s := event.GetActivityTaskStartedEventAttributes(); s != nil {
-					attempts[s.ScheduledEventId] = s.Attempt
-					starts++
-				}
-				if c := event.GetActivityTaskCompletedEventAttributes(); c != nil {
-					if event.Version != 11 {
-						return fmt.Errorf("completed with version %d", event.Version)
-					}
-					completed++
-				}
-			}
-			if starts != 2 || completed != 2 || attempts[moved.event] != 3 || attempts[waiting.event] != 2 {
-				return fmt.Errorf("unexpected history %v", h)
-			}
-			return nil
-		}); err != nil {
-			return err
 		}
 	}
 	for cell := range cells {
-		for _, a := range both {
+		for _, a := range all {
 			if got, err := poll(cell, a, 4*time.Second); err != nil || got != nil {
 				return fmt.Errorf("%s delivered %s after its completion: %v %w", cells[cell].name, a.id, got, err)
 			}
