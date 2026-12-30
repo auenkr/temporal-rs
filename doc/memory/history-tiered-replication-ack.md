@@ -365,3 +365,27 @@ and four receiver tests in each Rust-first job. All three positions advanced
 from 1048596 to 1048597 with five events. Each receiver returned OK, Aborted
 with retry from 5/1 to 0/0, then OK without changing the checked SQL rows
 or displacing the new run. The earlier termination case was not rerun.
+
+## Reuse after cancellation and timeout
+
+Pinned Go's NDC new-workflow transaction uses the same newer-clock and
+non-running-owner rule for Canceled and TimedOut. Rust already rebuilt
+both close events but excluded their statuses from independent root reuse.
+The two statuses now pass the same closed-root checks; a linked timeout
+successor, continued-as-new, running owner, reset, cross-version or older
+clock still cannot use this path.
+
+Use `existing_snapshot=true` and `reuse_outcomes=canceled_and_timed_out`
+or select `canceled` or `timed_out` individually. Cancellation is requested
+before polling the first workflow task. The worker acknowledges it with
+the run ID in the cancellation details. Timeout uses a five-second execution
+deadline without polling and requires a timeout event with no new run ID.
+
+[Run 52778223295](https://github.com/auenkr/temporal-rs/actions/runs/52778223295)
+on b807cc7f7 passed both receiver replacement directions for both statuses,
+formatting and four receiver tests in each Rust-first job. Cancellation
+preserved six events and advanced all cursors from 1048599 to 1048600.
+Timeout preserved three events and advanced from 1048590 to 1048591.
+Replaying the old snapshot before and after replacement returned OK,
+Aborted with retry from 6/1 (canceled) or 3/1 (timed out) to 0/0, then OK.
+Both local histories, the checked SQL rows and the newer owner were unchanged.
