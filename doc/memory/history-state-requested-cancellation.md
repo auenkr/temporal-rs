@@ -90,15 +90,15 @@ version of the parent's StartChildWorkflowExecutionInitiated event.
 
 With `cancellation=true`, the two parent cases start a Go child with
 REQUEST_CANCEL, verify the parent history, then terminate the parent
-before or during the child's first workflow task. Wait for the child's
-persisted cancellation flag before completing a held task. Only the
-closed child snapshot is sent to the receiver.
+before or during the final child run's first workflow task. Wait for the
+child's persisted cancellation flag before completing a held task. Only
+the child chain is sent to the receiver.
 
-The exception requires a direct first-run child in the same namespace.
+The exception requires a direct child in the same namespace.
 The request sender must match both parent and root in the start and
 snapshot. The child-start initiation ID and version must match across
 both records. The cancellation itself has zero initiation ID, empty
-cause and history-service identity. Nested and continued children,
+cause and history-service identity. Nested children, retry and cron chains,
 requests from the system policy workflow and unflushed buffers remain
 outside this case. The receiver does not fetch the parent history.
 
@@ -107,7 +107,7 @@ passed on Go but Rust rejected both child histories. The transfer
 executor's `createFirstWorkflowTask` issues a separate ScheduleWorkflowTask
 RPC after creating the child. A singleton start batch therefore has
 zero backoff in this case. Select the separate child-start validator
-only for parent-close candidates. Keep the positive backoff check for
+only for the first child run. Keep the positive backoff check for
 the ordinary delayed-start path.
 
 [Actions run 52842695256](https://github.com/auenkr/temporal-rs/actions/runs/52842695256)
@@ -116,3 +116,28 @@ Each receiver verified 47 delivery scenarios and 117 run histories.
 Both parent-close cases retained the parent and root IDs, initiation
 version, cancellation flag and current child after duplicate and stale
 delivery. Neither replay fetched history again.
+
+## Parent close after Continue-As-New
+
+At the same Go pin, `service/history/workflow/mutable_state_impl.go`
+copies parent and root execution information, including the original
+child initiation ID and version, into each workflow continuation.
+The transfer executor addresses the child by workflow ID and supplies
+the initial child run as `FirstExecutionRunId`. The parent can therefore
+cancel the final run without knowing its run ID.
+
+The `cancellation=true` parent cases also exercise both two-run orders
+and every three-run order. The first run uses separate child scheduling.
+Subsequent starts must be workflow-initiated and retain the original
+parent and root. Only the terminal cancellation may become current.
+Linked predecessors use bypass-current writes. When the tail arrives
+first, its recorded predecessor can identify one missing intermediate
+if its parent ancestry matches and the incoming first run names that
+intermediate. Stored neighbors must agree on the chain and parent.
+
+[Actions run 52844561340](https://github.com/auenkr/temporal-rs/actions/runs/52844561340)
+on `ed4e5226d` passed formatting, 22 Rust tests and all 14 paired jobs.
+Each receiver covered 63 orders and 161 histories, including 18 orders
+and 46 histories for parent close. Both task states passed tail-first
+delivery `[2 0 1]`. Duplicate and stale replays preserved ancestry,
+history branches and current ownership without another fetch.
