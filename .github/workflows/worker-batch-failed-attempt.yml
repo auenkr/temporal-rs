@@ -94,10 +94,6 @@ jobs:
           components=crates/temporal-worker/src/components.rs
           sed -i '/^            \.\.WorkerConfig::new(&plan\.namespace/i\ stop_timeout: temporal_common::go::Duration::from_secs(std::env::var("BATCH_STOP_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)),' "$components"
           test "$(grep -c BATCH_STOP_TIMEOUT "$components")" = 1
-          # Control: count once, as before dd83e7aa5.
-          targets=crates/temporal-worker/src/batcher/targets.rs
-          sed -i 's/like_sdk(request, count)\.await?\.count/count(Request::new(request)).await?.into_inner().count/' "$targets"
-          test "$(grep -c 'count(Request::new(request)).await?.into_inner().count$' "$targets")" = 1
           cargo build -p temporal-worker --locked --features sdk --example drainage
           cargo build -p temporal-server --locked --features worker-batch
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -173,7 +169,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [recount, countloss, countcrash]
+        mode: [buffered, inflight, timeout, stop, grace, gracekill, drain, outage, alive, late, refetch, loss, losscrash, recount, countloss, countcrash]
         worker: [go, rust]
     services:
       postgres:
