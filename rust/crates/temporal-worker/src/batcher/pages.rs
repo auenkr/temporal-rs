@@ -101,3 +101,32 @@ impl Pages {
         self.dropped += end;
     }
 }
+
+#[test]
+fn closing_target_checkpoint() {
+    for (remaining, reported) in [(8, 10), (9, 11)] {
+        let mut progress = Progress::default();
+        let mut pages = Pages::new(Page::new(0, vec![Target::default(); 2], "saved".into()));
+        pages.push(Page::new(1, vec![Target::default(); 2], "later".into()));
+        pages.record(0, true, &mut progress);
+        pages.record(0, true, &mut progress);
+        pages.record(1, true, &mut progress);
+        assert_eq!(progress.success_count, 2);
+        assert_eq!(progress.current_page, 1);
+        assert_eq!(progress.page_token, Bytes::from_static(b"saved"));
+        drop(pages);
+
+        let retry = Page::new(
+            progress.current_page,
+            vec![Target::default(); remaining],
+            Bytes::new(),
+        );
+        let mut resumed = Pages::new(retry);
+        for _ in 0..remaining {
+            resumed.record(0, true, &mut progress);
+        }
+        assert_eq!(progress.success_count, reported);
+        assert_eq!(progress.error_count, 0);
+        assert!(progress.page_token.is_empty());
+    }
+}
