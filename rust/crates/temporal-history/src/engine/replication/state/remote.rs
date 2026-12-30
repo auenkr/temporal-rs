@@ -17,6 +17,7 @@ use temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum RootBatch {
     Start,
+    ChildStart,
     DelayedSchedule,
     TaskStart,
     CancelRequested,
@@ -70,6 +71,19 @@ impl RootBatch {
     ) -> Result<Self> {
         let invalid = || Error::unavailable("unexpected snapshot task chain");
         match (self, batch) {
+            (Self::ChildStart, [start])
+                if start.event_type() == EventType::WorkflowExecutionStarted =>
+            {
+                let attrs = WorkflowExecutionStartedEventAttributes::of(start)?;
+                if attrs.parent_workflow_execution.is_none()
+                    || !attrs.continued_execution_run_id.is_empty()
+                    || crate::time::from_proto_duration(attrs.first_workflow_task_backoff.as_ref())
+                        != crate::time::Duration::ZERO
+                {
+                    return Err(invalid());
+                }
+                Ok(Self::DelayedSchedule)
+            }
             (Self::Start, [start]) if start.event_type() == EventType::WorkflowExecutionStarted => {
                 let attrs = WorkflowExecutionStartedEventAttributes::of(start)?;
                 let retry_tail =
@@ -899,7 +913,11 @@ impl WorkflowApi {
         };
         let mut batches = Vec::new();
         let mut expected = 1;
-        let mut phase = RootBatch::Start;
+        let mut phase = if parent_close {
+            RootBatch::ChildStart
+        } else {
+            RootBatch::Start
+        };
         loop {
             let page = remote
                 .get_workflow_execution_raw_history_v2(tonic::Request::new(request.clone()))
