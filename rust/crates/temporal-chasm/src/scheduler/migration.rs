@@ -88,7 +88,11 @@ pub fn initialize_migration(
     #[cfg(feature = "eval-scheduler-chain")]
     if buffer::supported(ctx.data(root)?, invoker) && buffer::importable(invoker) {
         if invoker.buffered_starts[0].attempt == 1 {
-            if invoker.buffered_starts.iter().any(|start| start.attempt == 0) {
+            if invoker
+                .buffered_starts
+                .iter()
+                .any(|start| start.attempt == 0)
+            {
                 buffer::schedule(ctx, inv)?;
             }
             retry::add_tasks(ctx, inv)?;
