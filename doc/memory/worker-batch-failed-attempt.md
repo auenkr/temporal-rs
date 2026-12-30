@@ -276,3 +276,37 @@ RPC attempts.
 count timing and 4 ms of the old outage duration. This verifies capture on
 success and one successful recovery per combination. It does not demonstrate
 a runtime fix, establish a cause or verify capture during another failure.
+
+### Failure report reconnect isolation on ae385ed69
+
+[52735399820](https://github.com/auenkr/temporal-rs/actions/runs/52735399820)
+passed two connection cuts on `78e7338b5`.
+[52736031399](https://github.com/auenkr/temporal-rs/actions/runs/52736031399)
+passed both plus the delayed listener on `479202da2` (3 passed, 8 filtered,
+16.55 s). Both runs passed rustfmt. The focused filter is
+`cargo test --locked -p temporal-workflow --test activity_heartbeat count_report_ -- --nocapture --test-threads=1`
+under rust/ on a disposable Actions runner.
+
+The real Rust activity Worker polls a loopback test Frontend through a TCP
+relay. All three cases use a 60 s heartbeat timeout and validate the token,
+namespace, identity, retryable DeadlineExceeded type and context deadline
+exceeded message on every received failure report.
+
+- Closing the poll connection before returning the count error allowed the
+  report to arrive on a new connection.
+- Holding the first report inside the handler and disconnecting before a reply
+  produced a second delivery and one accepted report. The first handler did
+  not commit anything.
+- Closing the listener and connection before issuing CountWorkflowExecutions
+  on the shared channel exercised the standard ten-second retry budget. The
+  count reached DeadlineExceeded, then the relay rebound 260 ms after the
+  marker. The Worker reconnected and reported the failure. The observed
+  sequence was activity running, disconnected, count deadline, listening,
+  reconnected, ended failed. The gates control event order. Retry jitter and
+  actual reconnect time remain variable.
+
+The first two cases inject the application error. The third checks the actual
+count RPC status before constructing the same error. These tests isolate the
+report path and do not run the batcher, Go Frontend initialization or History
+persistence. They do not reproduce or fix the lost report in 52642492910.
+No shared RPC or runtime changes. The temporary branch trigger was removed.
