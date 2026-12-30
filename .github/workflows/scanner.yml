@@ -103,7 +103,102 @@ jobs:
           grep -F 'rejects_target_overrides_before_opening_inventory ... ok' "$RUNNER_TEMP/inventory.log"
           rustfmt --edition 2024 --check --config skip_children=true crates/temporal-server/src/services/worker.rs crates/temporal-server/src/services/worker/scanner_target.rs
 
+  go-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/go-server-tools
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: scanner-go-tools
+          path: |
+            bin/temporal-server-go
+            bin/temporal-sql-tool
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+          overwrite: true
+
+  rust-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      scenarios: ${{ steps.select.outputs.scenarios }}
+    steps:
+      - id: select
+        env:
+          SCENARIOS: ${{ inputs.pgx_only && '["scan","history-store","history-disabled","server","history-server","history-shutdown"]' || inputs.history_transient_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.execution_only && '["execution-read"]' || inputs.history_server_only && '["history-disabled","history-server","history-shutdown"]' || inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["execution-read","history-disabled","history-server","history-shutdown","history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]' }}
+        run: echo "scenarios=$SCENARIOS" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          submodules: true
+          persist-credentials: false
+      - name: Verify scanner matrix equivalence against 75d8399a7
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re, subprocess
+          path = ".github/workflows/scanner.yml"
+          old = subprocess.check_output(["git", "show", "75d8399a7:" + path], text=True)
+          new = pathlib.Path(path).read_text()
+          def value(text, name):
+              return re.search(r"^ +"+name+r": (.+)$", text, re.M)[1].split(" ", 1)[1].rsplit(" ", 1)[0]
+          assert value(old, "store") == value(new, "store")
+          scenarios = value(new, "SCENARIOS")
+          assert value(old, "scenario") == "fromJSON(" + scenarios + ")"
+          assert value(new, "scenario") == "fromJSON(needs.rust-tools.outputs.scenarios)"
+          assert old.split("  compare:")[0] == new.split("  go-tools:")[0]
+          assert old.split("      - name: Install separate history inventory schema")[1] == new.split("      - name: Install separate history inventory schema")[1].replace("            rustup toolchain install --no-self-update\n", "")
+          for group in re.findall(r"'(\[.*?\])'", scenarios):
+              cases = json.loads(group)
+              required = set(cases) & {"server", "history-server", "history-disabled", "history-shutdown"}
+              assert bool(required) == bool(set(cases) & {"server", "history-server"})
+              assert set(cases) - {"server"}
+              print(len(cases), "scenarios, server needed", bool(required), cases)
+          assert len(cases) == len(set(cases)) == 17
+          PY
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      # Every current selection needs the example, including history-server replay.
+      - name: Build scanner example
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build -p temporal-worker --locked --features sdk --example scanner
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: scanner-example
+          path: rust/target/debug/examples/scanner
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+          overwrite: true
+      - name: Build Worker server only for server scenarios
+        id: server
+        if: contains(fromJSON(steps.select.outputs.scenarios), 'server') || contains(fromJSON(steps.select.outputs.scenarios), 'history-server')
+        working-directory: rust
+        run: cargo build -p temporal-server --locked --features worker-batch
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.server.outcome == 'success'
+        with:
+          name: scanner-rust-server
+          path: rust/target/debug/temporal-server
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+          overwrite: true
+
   compare:
+    needs: [go-tools, rust-tools]
     name: ${{ matrix.store }} / ${{ matrix.scenario }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -111,7 +206,7 @@ jobs:
       fail-fast: false
       matrix:
         store: ${{ fromJSON((inputs.pgx_only || (inputs.history_transient_only && inputs.history_transient_store == 'postgres12_pgx')) && '["postgres12_pgx"]' || inputs.history_transient_only && (inputs.history_transient_store == 'mysql8' && '["mysql8"]' || '["postgres12"]') || '["postgres12","mysql8"]') }}
-        scenario: ${{ fromJSON(inputs.pgx_only && '["scan","history-store","history-disabled","server","history-server","history-shutdown"]' || inputs.history_transient_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.execution_only && '["execution-read"]' || inputs.history_server_only && '["history-disabled","history-server","history-shutdown"]' || inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["execution-read","history-disabled","history-server","history-shutdown","history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
+        scenario: ${{ fromJSON(needs.rust-tools.outputs.scenarios) }}
     services:
       postgres:
         image: ${{ (matrix.store == 'postgres12' || matrix.store == 'postgres12_pgx') && 'postgres:17.5' || '' }}
@@ -154,22 +249,30 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          workspaces: rust
-      - name: Build the Rust worker
-        working-directory: rust
+          name: scanner-go-tools
+          path: bin
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: matrix.scenario != 'server'
+        with:
+          name: scanner-example
+          path: rust/target/debug/examples
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: contains(fromJSON('["server","history-server","history-shutdown","history-disabled"]'), matrix.scenario)
+        with:
+          name: scanner-rust-server
+          path: rust/target/debug
+      - name: Restore executables and select configuration
         run: |
-          rustup toolchain install --no-self-update
+          chmod +x "$GO_SERVER" "$SQL_TOOL"
+          if [[ "${{ matrix.scenario }}" != server ]]; then chmod +x "$SCANNER_WORKER"; fi
           if [[ "${{ matrix.scenario }}" =~ ^history-(server|shutdown|disabled)$ ]]; then
-            cargo build -p temporal-server --locked --features worker-batch
-            cargo build -p temporal-worker --locked --features sdk --example scanner
+            chmod +x "$RUST_SERVER"
             echo "DYNAMIC_CONFIG=$GITHUB_WORKSPACE/evals/config/history-scanner.yaml" >> "$GITHUB_ENV"
           elif [[ "${{ matrix.scenario }}" == server ]]; then
-            cargo build -p temporal-server --locked --features worker-batch
+            chmod +x "$RUST_SERVER"
             echo "DYNAMIC_CONFIG=$GITHUB_WORKSPACE/evals/config/dynamicconfig.yaml" >> "$GITHUB_ENV"
-          else
-            cargo build -p temporal-worker --locked --features sdk --example scanner
           fi
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -177,13 +280,11 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
-      - name: Build the Go cluster and install its schema
+      - name: Install isolated schema
         working-directory: go
         env:
           CGO_ENABLED: "0"
         run: |
-          go build -o "$GO_SERVER" ./cmd/server
-          go build -o "$SQL_TOOL" ./cmd/tools/sql
           if [[ "$SQL_PLUGIN" == mysql8 ]]; then
             for db in "$DBNAME" "$VISIBILITY_DBNAME"; do
               kind=temporal
@@ -231,5 +332,6 @@ jobs:
             grep -F 'early and later reads by attempt' "$RUNNER_TEMP/scanner.log"
             gofmt -d worker/testdata/scanner_store_test.go
             cd ../rust
+            rustup toolchain install --no-self-update
             rustfmt --edition 2024 --check crates/temporal-worker/examples/scanner/branches.rs
           fi
