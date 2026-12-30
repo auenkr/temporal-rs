@@ -774,7 +774,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			req.WorkflowExecutionTimeout = durationpb.New(5 * time.Second)
 		}
 	}
-	types := []string{"TemporalTimeout:Heartbeat", "TemporalTimeout:startToClose", "Transient"}
+	types := []string{"TemporalTimeout:Heartbeat", "TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE", "Transient"}
 	var listedPolicy *common.RetryPolicy
 	if listed {
 		types = append(types, "TemporalTimeout:StartToClose")
