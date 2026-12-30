@@ -181,7 +181,7 @@ func compareLosses(t *testing.T, plugin string, goRun, rustRun poolRun) {
 			pools := run.recovered[service]
 			t.Logf("%s %s, recovered:", impl, service)
 			logPools(t, impl, pools)
-			checkPools(t, impl, service, pools)
+			checkPools(t, impl, service, pools, true)
 			if pools.max == 0 {
 				t.Errorf("%s %s has no connections anymore", impl, service)
 			}

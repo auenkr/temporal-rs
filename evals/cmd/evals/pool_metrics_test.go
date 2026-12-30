@@ -84,8 +84,8 @@ func TestPoolMetrics(t *testing.T) {
 			if len(goPools.samples) == 0 {
 				t.Fatal("Go has no pool metrics")
 			}
-			checkPools(t, "Go", service, goPools)
-			checkPools(t, "Rust", service, rustPools)
+			checkPools(t, "Go", service, goPools, false)
+			checkPools(t, "Rust", service, rustPools, false)
 			// The other values depend on what the server does at that time.
 			want, got := fixedPools(goPools.samples), fixedPools(rustPools.samples)
 			if service == "worker" && !rustWorkerReadsVisibility(plugin) {
@@ -124,8 +124,9 @@ func logPools(t *testing.T, impl string, pools poolReading) {
 	t.Logf("%s: %d to %d connections", impl, pools.min, pools.max)
 }
 
-// checkPools checks the gauges against each other, the configuration and the open sockets.
-func checkPools(t *testing.T, impl, service string, pools poolReading) {
+// checkPools checks the gauges against each other, the configuration and the open sockets. Once
+// connections were lost, pools also count dead ones, until they want to use them.
+func checkPools(t *testing.T, impl, service string, pools poolReading, lost bool) {
 	t.Helper()
 	open := 0.0
 	for _, kind := range []string{"main", "visibility"} {
@@ -149,7 +150,7 @@ func checkPools(t *testing.T, impl, service string, pools poolReading) {
 		open += gauge["open_conn"]
 	}
 	// Pools count a connection while it opens, and the two do not report at the same time.
-	if open < float64(pools.min-1) || open > float64(pools.max+1) {
+	if open < float64(pools.min-1) || !lost && open > float64(pools.max+1) {
 		t.Errorf("%s reports %v connections, but has %d to %d", impl, open, pools.min, pools.max)
 	}
 }
