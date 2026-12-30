@@ -2,6 +2,7 @@ package batcher
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -118,4 +119,29 @@ func TestClosingTargetCheckpoint(t *testing.T) {
 			t.Fatalf("%d retry rows: %+v", remaining, progress)
 		}
 	}
+}
+
+func TestClosingTargetGap(t *testing.T) {
+	progress := HeartBeatDetails{TotalEstimate: 11}
+	var pages [3]page
+	for i := range pages {
+		p := &pages[i]
+		p.pageNumber = i
+		p.nextPageToken = []byte(fmt.Sprint(2 * (i + 1)))
+		p.executionInfos = make([]*workflowpb.WorkflowExecutionInfo, 2)
+		if i > 0 {
+			p.prev = &pages[i-1]
+			p.prev.next = p
+		}
+	}
+	for _, id := range []int{0, 0, 1, 2, 2, 1} {
+		p := &pages[id]
+		p.successCount++
+		recordCompletedPages(&progress, p)
+		wire, err := json.Marshal(progress)
+		require.NoError(t, err)
+		fmt.Printf("prefix %s\n", wire)
+	}
+	require.Equal(t, 6, progress.SuccessCount)
+	require.Equal(t, 3, progress.CurrentPage)
 }

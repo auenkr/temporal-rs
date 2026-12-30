@@ -25,8 +25,8 @@ jobs:
         shell: bash
         run: |
           rustup toolchain install --no-self-update
-          cargo test --locked -p temporal-worker --lib closing_target_ -- --nocapture | tee "$RUNNER_TEMP/rust.log"
-          grep 'test result: ok. 2 passed;' "$RUNNER_TEMP/rust.log"
+          cargo test --locked -p temporal-worker --lib closing_target_ -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/rust.log"
+          grep 'test result: ok. 3 passed;' "$RUNNER_TEMP/rust.log"
       - name: Check Go page accounting and cancellation replay
         working-directory: go
         if: success() || failure()
@@ -34,13 +34,28 @@ jobs:
         run: |
           gofmt -d ../evals/worker/testdata/closing/closing_target_test.go
           test -z "$(gofmt -l ../evals/worker/testdata/closing/closing_target_test.go)"
-          go test -v -overlay=../evals/worker/testdata/closing/overlay.json ./service/worker/batcher -run '^TestClosingTarget(Checkpoint|Replay)$' -count=1 | tee "$RUNNER_TEMP/go.log"
+          go test -v -overlay=../evals/worker/testdata/closing/overlay.json ./service/worker/batcher -run '^TestClosingTarget(Checkpoint|Replay|Gap)$' -count=1 | tee "$RUNNER_TEMP/go.log"
           grep '^--- PASS: TestClosingTargetCheckpoint ' "$RUNNER_TEMP/go.log"
           grep '^--- PASS: TestClosingTargetReplay ' "$RUNNER_TEMP/go.log"
+          grep '^--- PASS: TestClosingTargetGap ' "$RUNNER_TEMP/go.log"
       - name: Compare both Workers with the expected workflow, run and request IDs
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
+          python3 - <<'PY'
+          import base64, json, pathlib
+          expected = []
+          for count in [0, 2, 2, 2, 2, 6]:
+              token = base64.b64encode(str(count).encode()).decode() if count else None
+              expected.append(dict(PageToken=token, CurrentPage=count // 2, TotalEstimate=11,
+                                   SuccessCount=count, ErrorCount=0))
+          for lang in ("go", "rust"):
+              lines = pathlib.Path(lang + ".log").read_text().splitlines()
+              actual = [json.loads(line.split("prefix ", 1)[1]) for line in lines if "prefix {" in line]
+              if actual != expected:
+                  raise SystemExit(f"{lang} unexpected checkpoint sequence {actual}")
+              print(lang, actual)
+          PY
           for lang in go rust; do
             grep '^closing ' "$lang.log" | sort > "$lang.calls"
           done

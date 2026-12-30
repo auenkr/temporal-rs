@@ -130,3 +130,21 @@ fn closing_target_checkpoint() {
         assert!(progress.page_token.is_empty());
     }
 }
+
+#[test]
+fn closing_target_gap() {
+    let mut progress = Progress {
+        total_estimate: 11,
+        ..Default::default()
+    };
+    let page = |n, token| Page::new(n, vec![Target::default(); 2], Bytes::from_static(token));
+    let mut pages = Pages::new(page(0, b"2"));
+    pages.push(page(1, b"4"));
+    pages.push(page(2, b"6"));
+    for id in [0, 0, 1, 2, 2, 1] {
+        pages.record(id, true, &mut progress);
+        println!("prefix {}", serde_json::to_string(&progress).unwrap());
+    }
+    assert_eq!(progress.success_count, 6);
+    assert_eq!(progress.current_page, 3);
+}
