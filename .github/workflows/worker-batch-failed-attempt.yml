@@ -1,8 +1,6 @@
 name: System Worker batch recovery after a failed attempt
 on:
   workflow_dispatch:
-  push:
-    branches: [t3/claude-worker-batch-compatibility]
 permissions:
   contents: read
 jobs:
