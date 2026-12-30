@@ -161,3 +161,15 @@ sender tests and formatting. All three observed tip 2 then 3, held HIGH
 at 1048581 through epochs 1, 2 and 3 and converged on three events with
 native ACK 3145728. Rust to Go was not repeated with the added warm step.
 The temporary three-job push matrix was removed after verification.
+
+[Run 52756712304](https://github.com/auenkr/temporal-rs/actions/runs/52756712304)
+on 3b5d4c875 closes the Rust to Go warm-replay case. Dispatch with
+`initial_sender=rust` and `swap_sender=true` for just this direction;
+`initial_sender=both` remains the default. The Rust warm replay and Go
+cold replay retained [1048581, 1048581, 1048587] across epochs 1, 2 and 3.
+Both HIGH tasks replayed, with only the expected cold version tip change
+from 2 to 3. The Go standby's three events matched exactly. The probe now
+requires the final minimum past the signal, not just the start task, and
+checks all three durable positions in the replacement epoch. All reached
+3145728 past signal 1048586. Five sender guard tests and formatting passed;
+no sender change or guard relaxation was needed.
