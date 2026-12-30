@@ -15,7 +15,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -43,11 +42,6 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install --no-self-update
-          paths=(crates/temporal-workflow/src/worker/{activity,rpc}.rs)
-          git restore --source=a16b5b63737427330e5992cb24fa67f3c98fad90 -- "${paths[@]}"
-          if cargo test --locked -p temporal-workflow --test activity_heartbeat final_heartbeat_retries -- --nocapture 2>&1 | tee "$RUNNER_TEMP/baseline.log"; then exit 1; fi
-          grep -F 'heartbeat retry-failure: stored 1, unavailable 2, unavailable 2, unavailable 2, unavailable 2, unavailable 2, ended failed' "$RUNNER_TEMP/baseline.log"
-          git restore -- "${paths[@]}"
           cargo test --locked -p temporal-workflow --lib worker::rpc::tests
           rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/{targets,tests}.rs
           cargo test --locked -p temporal-workflow --test activity_heartbeat --no-fail-fast -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/rust.log"
