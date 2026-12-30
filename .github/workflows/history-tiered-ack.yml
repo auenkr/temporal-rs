@@ -2,6 +2,10 @@ name: History tiered replication acknowledgement
 on:
   workflow_dispatch:
     inputs:
+      closed_state:
+        description: Probe forced LOW workflow state for a closed execution instead of split replay
+        type: boolean
+        default: false
       initial_sender:
         description: History implementation before replay
         type: choice
@@ -51,6 +55,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
+      TIERED_CLOSED_STATE: ${{ inputs.closed_state }}
       TIERED_PAUSE_LOW: 'true'
       TIERED_SENDER_SWAP: ${{ inputs.swap_sender || inputs.duplicate_ack }}
       TIERED_DUPLICATE_ACK: ${{ inputs.duplicate_ack }}
@@ -89,6 +94,10 @@ jobs:
           printf '\nhistory.enableTransitionHistory:\n  - value: false\nhistory.EnableReplicationTaskTieredProcessing:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
           cp "$DYNAMIC_CONFIG" "$RESULTS/"
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/tiered.log"
+          if [[ "$TIERED_CLOSED_STATE" == true ]]; then
+            grep -F 'LOW closed state delivered' "$RESULTS/tiered.log"
+            exit 0
+          fi
           grep -F 'paused LOW advanced' "$RESULTS/tiered.log"
           if [[ "$TIERED_SENDER_SWAP" == true || "$TIERED_SENDER_RESTART" == true ]]; then
             expected=4
@@ -111,7 +120,7 @@ jobs:
       - name: Check probe and sender formatting
         if: always()
         run: |
-          gofmt -d evals/cmd/evals/{native_stream,native_tiered,replication_poll_live}.go > "$RUNNER_TEMP/go.diff"
+          gofmt -d evals/cmd/evals/{native_stream,native_tiered,native_closed_state,replication_poll_live}.go > "$RUNNER_TEMP/go.diff"
           cat "$RUNNER_TEMP/go.diff"
           cd rust
           rustfmt --edition 2024 --check crates/temporal-history/src/handler/replication.rs

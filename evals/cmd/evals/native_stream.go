@@ -47,6 +47,9 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	}); err != nil {
 		return err
 	}
+	if os.Getenv("TIERED_CLOSED_STATE") == "true" {
+		return tieredClosedState(ctx, active, standby, name, desc.NamespaceInfo.Id)
+	}
 	if err := standby.close(); err != nil {
 		return err
 	}

@@ -511,6 +511,45 @@ impl Sender {
                 }));
             }
         }
+        if let TaskKind::SyncWorkflowState {
+            version,
+            priority,
+            target_clusters,
+            is_force_replication: true,
+        } = &task.kind
+            && self.lanes.len() == 2
+            && self.target_count == services.config.shard_count
+            && *priority == TaskPriority::Low
+        {
+            if !target_clusters.is_empty() && !target_clusters.contains(&self.remote) {
+                return Ok(None);
+            }
+            let raw = crate::tasks::serialization::to_replication(&task)?
+                .ok_or_else(|| Error::internal("missing workflow state source task"))?;
+            let info = ReplicationTaskInfo {
+                task_type: TaskType::ReplicationSyncWorkflowState as i32,
+                task_id: task.task_id,
+                namespace_id: key.namespace_id.clone(),
+                workflow_id: key.workflow_id.clone(),
+                run_id: key.run_id.clone(),
+                version: *version,
+                priority: *priority as i32,
+                ..Default::default()
+            };
+            let Some(mut payload) =
+                super::replication_sync::convert(&*self.shard, info, task.visibility_time).await?
+            else {
+                return Ok(None);
+            };
+            let Some(Attributes::SyncWorkflowStateTaskAttributes(snapshot)) =
+                &mut payload.attributes
+            else {
+                return Err(Error::internal("missing workflow state snapshot"));
+            };
+            snapshot.is_force_replication = raw.is_force_replication;
+            payload.raw_task_info = Some(raw);
+            return Ok(Some(payload));
+        }
         if let TaskKind::SyncActivity {
             version,
             scheduled_event_id,
