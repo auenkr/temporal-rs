@@ -354,7 +354,8 @@ jobs:
         run: |
           test -z "$(gofmt -l cmd/matching-coverage internal/scenarios/matching_force.go)"
           go test -v ./cmd/matching-coverage
-      - name: Build the harness
+      - name: Build an instrumented harness or select the standard command
+        id: harness_recipe
         working-directory: evals
         run: |
           overlay=()
@@ -374,7 +375,13 @@ jobs:
             done
             echo 'MATCHING_TRACE_CALLER=evals' >> "$GITHUB_ENV"
           fi
-          go build "${overlay[@]}" -o ../bin/evals ./cmd/evals
+          if (( ${#overlay[@]} )); then
+            go build "${overlay[@]}" -o ../bin/evals ./cmd/evals
+          else
+            echo "standard=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: ./.github/actions/go-harness
+        if: steps.harness_recipe.outputs.standard == 'true'
       - name: Install the Rust toolchain
         working-directory: rust
         run: rustup toolchain install --no-self-update
