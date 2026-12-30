@@ -1,7 +1,5 @@
 name: Scoped restore heartbeat recovery
 on:
-  push:
-    branches: [wip/dec30-restore-lag-ack]
   workflow_dispatch:
     inputs:
       path:
@@ -37,19 +35,19 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-lag' || inputs.path == 'lag-takeover' || inputs.path == 'lag-effects' || inputs.path == 'lag-drain' || inputs.path == 'lag-ack') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'transport' }}
-      RESTORE_ACK: ${{ github.event_name == 'push' || inputs.path == 'lag-ack' }}
-      RESTORE_DRAIN: ${{ github.event_name == 'push' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' }}
-      RESTORE_EFFECTS: ${{ github.event_name == 'push' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' }}
-      RESTORE_LAG_TAKEOVER: ${{ github.event_name == 'push' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' }}
-      RESTORE_LAG: ${{ github.event_name == 'push' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' }}
+      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-lag' || inputs.path == 'lag-takeover' || inputs.path == 'lag-effects' || inputs.path == 'lag-drain' || inputs.path == 'lag-ack') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_ACK: ${{ inputs.path == 'lag-ack' }}
+      RESTORE_DRAIN: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' }}
+      RESTORE_EFFECTS: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' }}
+      RESTORE_LAG_TAKEOVER: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' }}
+      RESTORE_LAG: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' }}
       RESTORE_MIDTAKEOVER: ${{ inputs.path == 'peer-midtakeover' }}
       RESTORE_MIDJOIN: ${{ inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' }}
       RESTORE_REJOIN: ${{ inputs.path == 'peer-rejoin' }}
       RESTORE_EXCLUDE: ${{ inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' }}
       RESTORE_ROTATE: ${{ inputs.path == 'peer-rotation' }}
       RESTORE_DISCOVER_PEERS: ${{ inputs.path == 'peer-discovery' }}
-      RESTORE_OUTAGE: ${{ github.event_name == 'push' || inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
+      RESTORE_OUTAGE: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
       RESTORE_REMOTE_STARTUP: ${{ inputs.path == 'startup-remote' }}
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
       RESTORE_MIXED: ${{ inputs.path == 'mixed-transfer' }}
