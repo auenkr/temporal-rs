@@ -32,7 +32,7 @@ dispatch of [52757465333](https://github.com/auenkr/temporal-rs/actions/runs/527
 The two standalone workflows above are separate from this full CI run.
 
 **Failed on attempt 1**, 13:14:06–13:36:50 UTC on 2026-12-30 (22m44s).
-No rerun. Workspace checks passed including five Rust SQL pool tests,
+Attempt 2 is documented below. Workspace checks passed including five Rust SQL pool tests,
 independent_shards_share_host_budget, retention_lookup_errors and the
 9,893-message protobuf comparison. Go TestPoolMetrics and TestStoreNames
 explicitly skipped in this environment. Both builds and seven comparison
@@ -74,3 +74,48 @@ green combined verification.
 | rust_frontend_history | 163296664716 | 569 | 18244094059 |
 | rust_together | 163296664741 | 523 | 18245415998 |
 | All combinations passed (failed) | 163302278990 | 7 | none |
+
+## Failed jobs retry and artifact diagnosis
+
+The run and SHA lookup still showed one completed attempt and no duplicate
+CI run before one failed-jobs-only retry. The code and assertions stayed
+at a7293b64c21c559a3bf7453d45c02c604da72ac6. The original successful
+jobs retained their timestamps. [Attempt 2](https://github.com/auenkr/temporal-rs/actions/runs/52757465333/attempts/2)
+still has a **failure** conclusion, now solely from artifact selection.
+
+[Baseline job 163304588240](https://github.com/auenkr/temporal-rs/actions/runs/52757465333/job/163304588240)
+passed in 400s, 13:40:47–13:47:27 UTC. Its download log confirms the
+original bin-go 18242979078 and bin-rust 18245380016 with matching digests.
+[New baseline 18244788917](https://github.com/auenkr/temporal-rs/actions/runs/52757465333/artifacts/18244788917)
+was uploaded at 13:47:25 UTC. Its API SHA-256 is
+d685d86606d20e6c6ef9bab43a2f7ba86585671b245d990dd1a0cd3159a89111.
+Both baseline.json and worker_baseline.json contain the tested SHA, correct
+service identities and 22 passing scenarios. The isolated Rust Worker
+completed all ten queue_executors iterations, p50 9520.03ms and p95
+17860.69ms. The original timeout did not recur.
+
+[Verifier 163308432566](https://github.com/auenkr/temporal-rs/actions/runs/52757465333/job/163308432566)
+reported LANES=success and downloaded eight artifacts. Its list at
+13:47:32 includes **18245006521**, the failed 13:33:02 baseline from
+attempt 1, with digest 5881fb60d40dfa9b44aecf747b925646ef4912f9b3496b25d02d98187cdd1a41.
+It omitted 18244788917. Both are named evals-baseline and the older
+upload has the larger ID. The stale worker_baseline.json explains the
+sole verifier error. The seven other lane artifact IDs match the table.
+Their 21 JSON results have the same SHA and scenario names as the two
+retry results. The verifier accepted all 21, including the expected Rust
+service sets. Across the correct artifacts, all 23 results and 16 service
+combinations passed. GitHub did not record a green aggregate.
+
+For future retries use unique attempt-qualified artifact names and select
+the highest numeric attempt per lane for this run and SHA, retaining prior
+lanes that were not retried. Select before examining pass status. Fail on
+ambiguous or missing results and preserve all existing scenario, identity
+and lane checks. Never infer attempt order from the artifact ID.
+
+The original Go Frontend logged a 5.2309s update for the same workflow at
+13:32:23.193 UTC. Go History reported failed transaction starts and
+unknown shard status on multiple shards around the failed in-memory task.
+The history count reads all events after close. The evidence supports a
+persistence deadline during timeout processing but does not explain its
+cause. The retry resolves the scenario result only. No new full dispatch,
+artifact deletion, timeout change or assertion relaxation was made.
