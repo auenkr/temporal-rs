@@ -507,10 +507,13 @@ mod tests {
                     }
                     assert!(calls.is_empty(), "{row}: Go sent {calls:?}");
                     // A delivery that lost the race changes nothing.
-                    let stale = outcomes.iter().filter(|o| o.result.is_err()).map(|o| Outcome {
-                        attempt: o.attempt - 1,
-                        ..o.clone()
-                    });
+                    let stale = outcomes
+                        .iter()
+                        .filter(|o| o.result.is_err())
+                        .map(|o| Outcome {
+                            attempt: o.attempt - 1,
+                            ..o.clone()
+                        });
                     let stale: Vec<_> = stale.collect();
                     let mut record = |outcomes: Vec<Outcome>| {
                         tree.update::<Scheduler, _>(
@@ -550,7 +553,11 @@ mod tests {
                 let end = ends.filter(|at| *at > processed).min();
                 let (effects, timer) = tasks(invoker, processed);
                 let ready = i.buffered_starts.iter().any(|b| eligible(i, b));
-                assert_eq!(effects == ready_effects, ready, "{row}, {rust}: {effects:?}");
+                assert_eq!(
+                    effects == ready_effects,
+                    ready,
+                    "{row}, {rust}: {effects:?}"
+                );
                 assert_eq!(valid, ready, "{row}, {rust}");
                 // Go can miss a later timer while a start is ready. The result of that start arms it.
                 if rust || !ready {
