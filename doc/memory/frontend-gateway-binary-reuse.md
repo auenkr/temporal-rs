@@ -1,5 +1,42 @@
 # Gateway binary reuse audit, 30 December 2026
 
+## Manual gateway workflow
+
+[Frontend gateway handoffs](../../.github/workflows/frontend-gateway.yml)
+restores the four-arm comparison from 55e3347b3 with workflow_dispatch
+only. It requires the gateway probes through 863e2f81a and both shared
+actions. Branch commit 014dc7679 stages the unchanged action directories
+from 000978856. Skip that prerequisite commit when integrating onto a
+branch that already has the actions. No changes to evals.yml, source
+overlays, fault jobs or shared action implementations are required.
+
+- Both profiles install the pinned Go server and SQL tool through
+  go-server-tools. It checks exact restores, hashes and Go build metadata.
+  Clean builds use readonly modules, trimpath and disabled VCS stamping.
+  The comparison client is always rebuilt with CGO_ENABLED=0.
+- The default dev profile retains the existing locked debug build with
+  CARGO_PROFILE_DEV_DEBUG=0 and dependency caching. The production release
+  action cannot satisfy this profile. The release choice uses rust-release
+  with variant production, including its service registry. Keep profile
+  overrides scoped to dev so they cannot disable release reuse. Both
+  choices install bin/temporal-server for the process identity checks.
+- Shared actions rebuild on misses or rejected restores. Their executable
+  cache saves are restricted to main push or manual runs. A branch may have
+  no usable entry. Cache checks rely on the Actions cache trust boundary.
+  The manifest is a consistency check, not independent producer attestation.
+- The gateway-stalled-query artifact keeps the per-arm traces, reports and
+  query comparisons. build.txt records checkout, submodule revisions,
+  toolchain information, profile and action keys and hits. binaries.sha256
+  covers both servers, SQL tool, harness and two gateway fixture configs.
+  Recheck it before each arm and after comparison. Release runs also
+  retain registered.txt. No scenario input enables instrumented variants.
+
+No run was dispatched for this implementation. When authorized, compare
+cold and warm runs within each profile and check the artifact and all
+four arm results. The timings below predate this workflow.
+
+## Original audit
+
 Prioritize the stock Go server and SQL tool. Rebuild the eval client from
 the checkout. Consider exact Rust server reuse separately for harness-only
 changes. This proposal uses existing jobs and source inspection. No workflow
