@@ -29,15 +29,14 @@ type closingFrontend struct {
 func (frontend closingFrontend) RequestCancelWorkflowExecution(_ context.Context, request *workflowservice.RequestCancelWorkflowExecutionRequest, _ ...grpc.CallOption) (*workflowservice.RequestCancelWorkflowExecutionResponse, error) {
 	target := request.WorkflowExecution
 	fmt.Printf("closing %s %s %s %s\n", frontend.mode, target.WorkflowId, target.RunId, request.RequestId)
-	switch target.WorkflowId {
-	case "w0", "w1", "w10":
+	if frontend.mode == "explicit" && (target.WorkflowId == "w8" || target.WorkflowId == "w9" || target.WorkflowId == "w10") {
 		return nil, serviceerror.NewNotFound("closed")
 	}
 	return &workflowservice.RequestCancelWorkflowExecutionResponse{}, nil
 }
 
 func TestClosingTargetReplay(t *testing.T) {
-	for mode, expected := range map[string]int{"query": 10, "explicit": 11} {
+	for mode, expected := range map[string]int{"query": 10, "unsaved": 8, "explicit": 11} {
 		worker := &activities{}
 		worker.FrontendClient = closingFrontend{mode: mode}
 		batch := &batchspb.BatchOperationInput{
@@ -52,28 +51,34 @@ func TestClosingTargetReplay(t *testing.T) {
 		before := HeartBeatDetails{TotalEstimate: 11}
 		config := batchProcessorConfig{targetExecutionType: enumspb.EXECUTION_TYPE_WORKFLOW, concurrency: 1}
 		client := &mocks.Client{}
-		if mode == "query" {
-			before.CurrentPage, before.SuccessCount, before.PageToken = 1, 2, []byte("2")
+		if mode != "explicit" {
+			if mode == "query" {
+				before.CurrentPage, before.SuccessCount, before.PageToken = 1, 2, []byte("2")
+			}
 			config.initialPageToken = before.PageToken
 			config.adjustedQuery = worker.adjustQueryBatchTypeEnum("WorkflowType = 'x'", batch.BatchType)
-			for start := 2; start < 10; start += 2 {
+			end := before.SuccessCount + 8
+			for start := before.SuccessCount; start < end; start += 2 {
 				response := &workflowservice.ListWorkflowExecutionsResponse{}
 				for number := start; number < start+2; number++ {
 					response.Executions = append(response.Executions, &workflowpb.WorkflowExecutionInfo{
 						Execution: &commonpb.WorkflowExecution{WorkflowId: fmt.Sprintf("w%d", number), RunId: fmt.Sprintf("r%d", number)},
 					})
 				}
-				if start < 8 {
+				if start+2 < end {
 					response.NextPageToken = []byte(fmt.Sprint(start + 2))
 				}
 				client.On("ListWorkflow", mock.Anything, mock.MatchedBy(func(request *workflowservice.ListWorkflowExecutionsRequest) bool {
+					if start == 0 {
+						return len(request.NextPageToken) == 0
+					}
 					return string(request.NextPageToken) == fmt.Sprint(start)
 				})).Return(response, nil).Once()
 			}
 		} else {
 			for number := range 11 {
 				config.initialTargetExecutions = append(config.initialTargetExecutions, &commonpb.Execution{
-					BusinessId: fmt.Sprintf("w%d", number), RunId: fmt.Sprintf("r%d", number),
+					Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: fmt.Sprintf("w%d", number), RunId: fmt.Sprintf("r%d", number),
 				})
 			}
 		}

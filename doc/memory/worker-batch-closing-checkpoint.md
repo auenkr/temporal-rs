@@ -23,4 +23,58 @@ Actions runner only, from the repository root with Go checked out:
 (cd rust && cargo test -p temporal-worker --lib closing_target_checkpoint)
 ```
 
-Require one executed test per command. Neither command was dispatched here.
+Both commands passed with exactly one test and formatting checks in
+[52734284618](https://github.com/auenkr/temporal-rs/actions/runs/52734284618)
+at `ba03c310a` (workflow-only delta from `ab308372b`).
+
+## What a replacement can recover
+
+Go `processWorkflowsWithProactiveFetching` and Rust `process_pages` both
+re-list from the saved token for queries. For explicit lists they rebuild
+the page from the request. The replay eval supplies visibility pages and
+Frontend responses; it runs Go's coordinator with its real task processor
+and Rust's batch activity. It does not start a server or interrupt a process.
+The token numbers and target labels are synthetic, not live SQL cursors.
+
+| Restart | Saved successes | Inputs to the replacement | Expected successes |
+| --- | ---: | --- | ---: |
+| query | 2 | token 2, w2 through w9 | 10 |
+| unsaved query | 0 | empty token, w0 through w7 | 8 |
+| explicit list | 0 | empty token, w0 through w10, last three return NotFound | 11 |
+
+The last two arms hold the estimate (11), saved counts and cursor fixed.
+Only the list retains the three closed runs. Both Workers treat NotFound
+as a successful task, not evidence that the batch caused the closure.
+The [earlier live explicit handoff](https://github.com/auenkr/temporal-rs/actions/runs/52508412346/job/162447676148)
+also checked histories and SQL in both mixed directions. Unlike this
+fixture it did not have a zero-saved query control.
+
+For an opt-in, bounded set, submit typed workflow `TargetExecutions` with
+both business ID and run ID, no query, and a stable job ID. Both Frontends
+enforce the namespace limit (default 1,000) and mutually exclusive selectors.
+Do not silently convert a submitted query: pre-listing changes the time of
+selection, can exceed the request limit, and changes what Describe returns.
+
+## Why a Worker-only repair cannot guarantee attribution
+
+Compare two crashes after saving two successes: one after canceling w10,
+the other before calling it while another client cancels w10. Both can
+produce the same remaining list, estimate, and progress. Even if the run
+is known, the public cancel-requested event has cause and identity but no
+request ID. Another client can supply the same values. Go History stores
+`CancelRequestId` on active mutable state, not the event
+(`go/service/history/workflow/mutable_state_impl.go`); an already requested
+cancel is a successful no-op (`service/history/api/requestcancelworkflow`).
+Matching identity, reason, final state or a repeated successful RPC is
+therefore not proof. Smaller pages still leave a crash window after the RPC.
+
+Strict query recovery needs durable information **before** a run disappears.
+One design to evaluate jointly in Go and Rust is a durable per-job manifest
+of selected workflow/run pairs before issuing their calls, with idempotent
+replay and a committed boundary for retiring each page. That recovers task
+accounting under today's NotFound rules, not causal attribution. If the
+contract requires proving which batch canceled the run, also persist the
+winning request ID atomically with the effect, available across failover.
+An unmodified Go successor cannot consume a Rust-private manifest. Keep
+the live gate open until a shared design passes all four directions and an
+unrelated-closure control without changing query semantics.

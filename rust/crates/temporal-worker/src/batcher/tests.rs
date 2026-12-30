@@ -17,7 +17,7 @@ use temporal_proto::temporal::{
             BatchOperationTermination,
         },
         common::v1::{Execution, ResetOptions, WorkflowExecution, reset_options},
-        enums::v1::BatchOperationType,
+        enums::v1::{BatchOperationType, ExecutionType},
         workflow::v1::{ResetPointInfo, ResetPoints, WorkflowExecutionInfo},
         workflowservice::v1::{
             CountWorkflowExecutionsRequest, CountWorkflowExecutionsResponse,
@@ -489,10 +489,12 @@ async fn an_attempt_goes_on_from_the_last_heartbeat() {
 
 #[tokio::test]
 async fn closing_target_replay() {
-    for (mode, expected) in [("query", 10), ("explicit", 11)] {
-        let cluster = Cluster::new(10);
-        for closed in ["w0", "w1", "w10"] {
-            cluster.fail(closed, vec![Status::not_found("closed")]);
+    for (mode, expected) in [("query", 10), ("unsaved", 8), ("explicit", 11)] {
+        let cluster = Cluster::new(if mode == "query" { 10 } else { 8 });
+        if mode == "explicit" {
+            for closed in ["w8", "w9", "w10"] {
+                cluster.fail(closed, vec![Status::not_found("closed")]);
+            }
         }
         let operation = Operation::CancellationOperation(BatchOperationCancellation::default());
         let mut before = Progress {
@@ -500,17 +502,19 @@ async fn closing_target_replay() {
             ..Default::default()
         };
         let input = input(BatchOperationType::CancelWorkflow, operation, |request| {
-            if mode == "query" {
-                before.page_token = "2".into();
-                before.current_page = 1;
-                before.success_count = 2;
+            if mode != "explicit" {
+                if mode == "query" {
+                    before.page_token = "2".into();
+                    before.current_page = 1;
+                    before.success_count = 2;
+                }
                 request.visibility_query = QUERY.to_owned();
             } else {
                 request.target_executions = (0..11)
                     .map(|number| Execution {
+                        r#type: ExecutionType::Workflow.into(),
                         business_id: format!("w{number}"),
                         run_id: format!("r{number}"),
-                        ..Default::default()
                     })
                     .collect();
             }
@@ -524,6 +528,8 @@ async fn closing_target_replay() {
         assert!(calls.counts.is_empty());
         if mode == "query" {
             assert_eq!(calls.lists, ["2", "4", "6", "8"]);
+        } else if mode == "unsaved" {
+            assert_eq!(calls.lists, ["", "2", "4", "6"]);
         } else {
             assert!(calls.lists.is_empty());
         }
