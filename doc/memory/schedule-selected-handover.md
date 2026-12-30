@@ -280,3 +280,11 @@ start. Rust admits a transient third entry only for the instrumented timer
 pair with an acknowledged leader, its original waiter and a later, unstarted
 arrival. The existing buffer processor discards that arrival. The worker
 starts after tick four; tick five checks the exhausted budget.
+
+[Focused Actions run 52862647879](https://github.com/auenkr/temporal-rs/actions/runs/52862647879)
+passed on `bf9af96e0` (PostgreSQL, one iteration). Go→Go and Rust→Rust
+both retained the same active run and tick-two request through ticks two,
+three and four. Skips progressed 0, 1, 2 while executions and remaining
+budget both stayed at one. Release selected the original waiter exactly
+once. Tick five retained both completed run IDs, zero budget and two skips
+without another token increment.
