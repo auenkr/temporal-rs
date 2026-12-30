@@ -3,7 +3,8 @@ use temporal_proto::temporal::api::enums::v1::{
     ContinueAsNewInitiator, RetryState, WorkflowExecutionStatus,
 };
 use temporal_proto::temporal::api::history::v1::{
-    WorkflowExecutionTerminatedEventAttributes, WorkflowTaskCompletedEventAttributes,
+    WorkflowExecutionCanceledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
+    WorkflowExecutionTimedOutEventAttributes, WorkflowTaskCompletedEventAttributes,
     WorkflowTaskScheduledEventAttributes, WorkflowTaskStartedEventAttributes,
 };
 use temporal_proto::temporal::server::api::adminservice::v1::GetWorkflowExecutionRawHistoryV2Request;
@@ -16,10 +17,19 @@ enum RootBatch {
     TaskStart,
     TaskCompletion,
     Termination,
+    RunTimeout,
     Closed,
 }
 
 impl RootBatch {
+    fn after_schedule(status: WorkflowExecutionStatus) -> Self {
+        match status {
+            WorkflowExecutionStatus::Terminated => Self::Termination,
+            WorkflowExecutionStatus::TimedOut => Self::RunTimeout,
+            _ => Self::TaskStart,
+        }
+    }
+
     fn validate(
         self,
         batch: &[Stored<HistoryEvent>],
@@ -36,8 +46,12 @@ impl RootBatch {
                         <= crate::time::Duration::ZERO
                     || (expected_successor.is_empty()
                         && status != WorkflowExecutionStatus::Completed
-                        && !(status == WorkflowExecutionStatus::Failed
-                            && attrs.initiator() == ContinueAsNewInitiator::Workflow))
+                        && !(matches!(
+                            status,
+                            WorkflowExecutionStatus::Failed
+                                | WorkflowExecutionStatus::Canceled
+                                | WorkflowExecutionStatus::TimedOut
+                        ) && attrs.initiator() == ContinueAsNewInitiator::Workflow))
                 {
                     return Err(invalid());
                 }
@@ -47,7 +61,7 @@ impl RootBatch {
                 if schedule.event_type() == EventType::WorkflowTaskScheduled =>
             {
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
-                Ok(Self::TaskStart)
+                Ok(Self::after_schedule(status))
             }
             (Self::Start, [start, schedule])
                 if start.event_type() == EventType::WorkflowExecutionStarted
@@ -55,11 +69,20 @@ impl RootBatch {
             {
                 WorkflowExecutionStartedEventAttributes::of(start)?;
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
-                Ok(if status == WorkflowExecutionStatus::Terminated {
-                    Self::Termination
-                } else {
-                    Self::TaskStart
-                })
+                Ok(Self::after_schedule(status))
+            }
+            (Self::RunTimeout, [close])
+                if close.event_id == last
+                    && close.event_type() == EventType::WorkflowExecutionTimedOut
+                    && expected_successor.is_empty() =>
+            {
+                let attrs = WorkflowExecutionTimedOutEventAttributes::of(close)?;
+                if attrs.retry_state() != RetryState::RetryPolicyNotSet
+                    || !attrs.new_execution_run_id.is_empty()
+                {
+                    return Err(invalid());
+                }
+                Ok(Self::Closed)
             }
             (Self::Termination, [close])
                 if close.event_id == last
@@ -90,6 +113,17 @@ impl RootBatch {
                 }
                 if next.event_id != last {
                     return Err(invalid());
+                }
+                if status == WorkflowExecutionStatus::Canceled
+                    && next.event_type() == EventType::WorkflowExecutionCanceled
+                {
+                    let close = WorkflowExecutionCanceledEventAttributes::of(next)?;
+                    if !expected_successor.is_empty()
+                        || close.workflow_task_completed_event_id != done.event_id
+                    {
+                        return Err(invalid());
+                    }
+                    return Ok(Self::Closed);
                 }
                 let (completion, successor) = match (status, next.event_type()) {
                     (WorkflowExecutionStatus::Completed, EventType::WorkflowExecutionCompleted)
@@ -213,10 +247,17 @@ impl WorkflowApi {
         }
         let status = execution.status();
         let chain = linked || successor || status == WorkflowExecutionStatus::ContinuedAsNew;
-        let failed_tail = successor && !linked && status == WorkflowExecutionStatus::Failed;
+        let workflow_tail = successor
+            && !linked
+            && matches!(
+                status,
+                WorkflowExecutionStatus::Failed
+                    | WorkflowExecutionStatus::Canceled
+                    | WorkflowExecutionStatus::TimedOut
+            );
         if chain
             && (fork
-                || (!linked && !failed_tail && status != WorkflowExecutionStatus::Completed)
+                || (!linked && !workflow_tail && status != WorkflowExecutionStatus::Completed)
                 || !info.transition_history.is_empty()
                 || execution.first_execution_run_id != info.first_execution_run_id
                 || info.original_execution_run_id != execution.run_id
@@ -235,6 +276,10 @@ impl WorkflowApi {
         }
         match execution.status() {
             WorkflowExecutionStatus::Terminated if last.event_id == 3 => {}
+            WorkflowExecutionStatus::TimedOut
+                if workflow_tail && last.event_id == 3 && !info.has_retry_policy => {}
+            WorkflowExecutionStatus::Canceled
+                if workflow_tail && last.event_id >= 5 && last.event_id % 3 == 2 => {}
             WorkflowExecutionStatus::Completed
             | WorkflowExecutionStatus::Failed
             | WorkflowExecutionStatus::ContinuedAsNew
@@ -373,7 +418,7 @@ impl WorkflowApi {
             || start.original_execution_run_id != execution.run_id
             || start.first_execution_run_id != info.first_execution_run_id
             || (successor && !valid_successor(start, info, &execution.run_id))
-            || (failed_tail && start.initiator() != ContinueAsNewInitiator::Workflow)
+            || (workflow_tail && start.initiator() != ContinueAsNewInitiator::Workflow)
             || (!successor && !start.continued_execution_run_id.is_empty())
         {
             return Err(Error::invalid_argument("snapshot start identity mismatch"));
@@ -544,8 +589,8 @@ mod tests {
     }
 
     #[test]
-    fn delayed_failed_tail_requires_workflow_initiator() {
-        let check = |initiator: ContinueAsNewInitiator| {
+    fn delayed_terminal_tail_requires_workflow_initiator() {
+        let check = |initiator: ContinueAsNewInitiator, status, last| {
             let start = event(
                 1,
                 WorkflowExecutionStartedEventAttributes {
@@ -558,13 +603,69 @@ mod tests {
                     ..Default::default()
                 },
             );
-            RootBatch::Start.validate(&[start], WorkflowExecutionStatus::Failed, 5, "")
+            RootBatch::Start.validate(&[start], status, last, "")
         };
-        assert_eq!(
-            check(ContinueAsNewInitiator::Workflow).unwrap(),
-            RootBatch::DelayedSchedule
-        );
-        assert!(check(ContinueAsNewInitiator::Retry).is_err());
+        for (status, last) in [
+            (WorkflowExecutionStatus::Failed, 5),
+            (WorkflowExecutionStatus::TimedOut, 3),
+        ] {
+            assert_eq!(
+                check(ContinueAsNewInitiator::Workflow, status, last).unwrap(),
+                RootBatch::DelayedSchedule
+            );
+            assert!(check(ContinueAsNewInitiator::Retry, status, last).is_err());
+        }
+    }
+
+    #[test]
+    fn run_timeout_requires_terminal_close_without_retry_policy() {
+        let check = |retry: RetryState, next: &str, expected: &str| {
+            let close = event(
+                3,
+                WorkflowExecutionTimedOutEventAttributes {
+                    retry_state: retry as i32,
+                    new_execution_run_id: next.into(),
+                    ..Default::default()
+                },
+            );
+            RootBatch::RunTimeout.validate(&[close], WorkflowExecutionStatus::TimedOut, 3, expected)
+        };
+        let no_policy = RetryState::RetryPolicyNotSet;
+        assert_eq!(check(no_policy, "", "").unwrap(), RootBatch::Closed);
+        assert!(check(RetryState::InProgress, "", "").is_err());
+        assert!(check(RetryState::Timeout, "", "").is_err());
+        assert!(check(no_policy, "next", "").is_err());
+        assert!(check(no_policy, "", "next").is_err());
+    }
+
+    #[test]
+    fn canceled_tail_requires_matching_completion_and_no_successor() {
+        let check = |completion, successor: &str| {
+            let done = event(
+                4,
+                WorkflowTaskCompletedEventAttributes {
+                    scheduled_event_id: 2,
+                    started_event_id: 3,
+                    ..Default::default()
+                },
+            );
+            let close = event(
+                5,
+                WorkflowExecutionCanceledEventAttributes {
+                    workflow_task_completed_event_id: completion,
+                    ..Default::default()
+                },
+            );
+            RootBatch::TaskCompletion.validate(
+                &[done, close],
+                WorkflowExecutionStatus::Canceled,
+                5,
+                successor,
+            )
+        };
+        assert_eq!(check(4, "").unwrap(), RootBatch::Closed);
+        assert!(check(3, "").is_err());
+        assert!(check(4, "next").is_err());
     }
 
     #[test]

@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type snapshotStartOverride struct {
@@ -114,6 +115,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_COMPLETED
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED:
 			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_FAILED
+		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED:
+			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_CANCELED
+		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT:
+			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_TIMED_OUT
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW:
 			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
@@ -153,10 +158,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	if mode := os.Getenv("SNAPSHOT_TOKEN_CASE"); mode == "restart" || mode == "promote" {
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
-	failedTail := os.Getenv("SNAPSHOT_TOKEN_CASE") == "failed-tail"
+	tail := os.Getenv("SNAPSHOT_TOKEN_CASE")
+	focusedTail := tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
-	if failedTail {
+	if focusedTail {
 		rootSizes = nil
 	}
 	for _, tasks := range rootSizes {
@@ -217,11 +223,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		{"retry", []int{2, 1, 0}}, {"continue", []int{2, 1, 0}},
 	} {
 		kind := scenario.kind
-		if failedTail {
+		if focusedTail {
 			if kind != "continue" {
 				continue
 			}
-			kind = "continue-failed"
+			kind = "continue-" + strings.TrimSuffix(tail, "-tail")
 		}
 		fmt.Printf("delivering %s order=%v\n", kind, scenario.order)
 		chain, err := snapshotSuccessor(local, active, name, ns, kind, len(scenario.order))
@@ -306,7 +312,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		if err := check(); err != nil {
 			return err
 		}
-		if failedTail {
+		if focusedTail {
 			previous := chain[len(chain)-2]
 			stale := proto.Clone(previous.state).(*pb.WorkflowMutableState)
 			stale.ExecutionInfo.VersionHistories.Histories[0].Items[0].EventId--
@@ -326,14 +332,14 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			if err := check(); err != nil {
 				return err
 			}
-			fmt.Printf("failed tail retained current after stale predecessor order=%v\n", scenario.order)
+			fmt.Printf("%s tail retained current after stale predecessor order=%v\n", strings.TrimSuffix(tail, "-tail"), scenario.order)
 		}
 		takeover = append(takeover, check)
 	}
 	const chainReads = 2 * (2*2 + 6*3)
-	if failedTail {
+	if focusedTail {
 		if relay.stateReads.Load() != baseReads+chainReads/2 {
-			return fmt.Errorf("unexpected failed tail history reads %d", relay.stateReads.Load()-baseReads)
+			return fmt.Errorf("unexpected %s history reads %d", tail, relay.stateReads.Load()-baseReads)
 		}
 		return nil
 	}
@@ -701,12 +707,38 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		reason.GetApplicationFailureInfo().NonRetryable = true
 	}
 	for index, item := range chain {
+		if index == size-1 && kind == "continue-timeout" {
+			// Leave the scheduled task unpolled until the Go run timer fires.
+			err := awaitRestore(ctx, "source run timeout", func(call context.Context) error {
+				events, err := fullLocalHistory(call, active.workflow, name, item.run)
+				if err != nil {
+					return err
+				}
+				if len(events.Events) != 3 || events.Events[1].GetWorkflowTaskScheduledEventAttributes() == nil {
+					return fmt.Errorf("waiting for timeout: %v", events)
+				}
+				item.events = events
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			close := item.events.Events[2].GetWorkflowExecutionTimedOutEventAttributes()
+			if close.GetRetryState() != enums.RETRY_STATE_RETRY_POLICY_NOT_SET || close.GetNewExecutionRunId() != "" {
+				return nil, fmt.Errorf("unexpected timeout tail: %v", item.events)
+			}
+			break
+		}
 		task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
 		if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) || len(task.GetTaskToken()) == 0 {
 			return nil, fmt.Errorf("%s poll %v: %v", kind, item.run, err)
 		}
 		var outcome *command.Command
 		switch {
+		case index == size-1 && kind == "continue-canceled":
+			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION, Attributes: &command.Command_CancelWorkflowExecutionCommandAttributes{
+				CancelWorkflowExecutionCommandAttributes: &command.CancelWorkflowExecutionCommandAttributes{Details: successorInput()},
+			}}
 		case index == size-1 && kind != "continue-failed":
 			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
 				CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: successorInput()},
@@ -719,6 +751,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION, Attributes: &command.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
 				ContinueAsNewWorkflowExecutionCommandAttributes: &command.ContinueAsNewWorkflowExecutionCommandAttributes{WorkflowType: req.WorkflowType, TaskQueue: req.TaskQueue, Input: successorInput(), WorkflowTaskTimeout: req.WorkflowTaskTimeout},
 			}}
+			if kind == "continue-timeout" && index == size-2 {
+				next := outcome.GetContinueAsNewWorkflowExecutionCommandAttributes()
+				next.WorkflowRunTimeout = durationpb.New(2 * time.Second)
+				next.WorkflowTaskTimeout = durationpb.New(time.Second)
+			}
 		}
 		if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken, Commands: []*command.Command{outcome}}); err != nil {
 			return nil, err
@@ -741,6 +778,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			if next.run.RunId == "" || next.run.RunId == item.run.RunId || next.run.RunId == old.run.RunId {
 				return nil, fmt.Errorf("invalid %s link", kind)
 			}
+		} else if kind == "continue-canceled" {
+			closed := closeEvent.GetWorkflowExecutionCanceledEventAttributes()
+			if closed.GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(closed.GetDetails(), successorInput()) {
+				return nil, fmt.Errorf("unexpected canceled terminal event %v", closeEvent)
+			}
 		} else if kind == "continue-failed" {
 			closed := closeEvent.GetWorkflowExecutionFailedEventAttributes()
 			if !proto.Equal(closed.GetFailure(), reason) || closed.GetNewExecutionRunId() != "" || closed.GetRetryState() == enums.RETRY_STATE_IN_PROGRESS {
@@ -749,9 +791,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		} else if !proto.Equal(closeEvent.GetWorkflowExecutionCompletedEventAttributes().GetResult(), successorInput()) {
 			return nil, fmt.Errorf("invalid %s result", kind)
 		}
-		if index == 0 {
-			continue
-		}
+	}
+	for index := 1; index < size; index++ {
+		item := chain[index]
 		start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
 		if start.GetContinuedExecutionRunId() != chain[index-1].run.RunId || start.GetFirstExecutionRunId() != old.run.RunId || start.GetOriginalExecutionRunId() != item.run.RunId || !proto.Equal(start.GetInput(), successorInput()) {
 			return nil, fmt.Errorf("invalid %s start or result: %v", kind, start)

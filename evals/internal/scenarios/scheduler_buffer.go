@@ -68,7 +68,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		deferredIndex = 2
 	case "scheduler_collision":
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer, skip, skip, buffer}
-	case "scheduler_mixed_skip", "scheduler_patch", "scheduler_public", "scheduler_public_trace":
+	case "scheduler_mixed_skip", "scheduler_patch", "scheduler_pending_patch", "scheduler_public", "scheduler_public_trace":
 		// A SKIP trigger can lead, but the next SKIP cannot occupy the deferred slot.
 		policies = []enumspb.ScheduleOverlapPolicy{skip, skip, buffer, skip, buffer}
 		deferredIndex = 2
@@ -93,7 +93,8 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	collision := name == "scheduler_collision"
 	stable := name == "scheduler_public_trace"
 	public := stable || collision || name == "scheduler_public"
-	live := public || name == "scheduler_patch"
+	pendingPatch := name == "scheduler_pending_patch"
+	live := public || name == "scheduler_patch" || pendingPatch
 	send := func(c schedulerpb.SchedulerServiceClient, req *schedulerpb.PatchScheduleRequest) error {
 		if public {
 			// The Frontend channel can still be reconnecting after a History swap.
@@ -135,7 +136,11 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	if name == "scheduler_unblocked_buffer" {
 		batch[0].Attempt = -1
 	}
-	if !live {
+	if pendingPatch {
+		batch[0].Attempt = 1
+		seed.State.InvokerState.LastProcessedTime = timestamppb.New(now)
+		seed.State.InvokerState.BufferedStarts = batch[:1]
+	} else if !live {
 		seed.State.InvokerState.BufferedStarts = batch
 	}
 	starts := []*schedulespb.BufferedStart{batch[0], batch[deferredIndex]}
@@ -171,6 +176,29 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 			}
 			token = root.GetConflictToken()
 			for n, policy := range policies {
+				if pendingPatch && n == 0 {
+					if err := eventually(ctx, 40*time.Second, func() error {
+						_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
+						if err != nil {
+							return err
+						}
+						if len(inv.GetBufferedStarts()) != 1 || !proto.Equal(inv.BufferedStarts[0], starts[0]) || !inv.GetLastProcessedTime().AsTime().Equal(now) {
+							return fmt.Errorf("imported leader changed before patches: %v", inv)
+						}
+						desc, err := env.Client.DescribeWorkflowExecution(ctx, starts[0].WorkflowId, "")
+						if err != nil {
+							return err
+						}
+						first = desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+						if first == "" || !env.Cluster.SchedulerReplyHeld(starts[0].RequestId, starts[0].WorkflowId, first) {
+							return fmt.Errorf("waiting for imported leader reply")
+						}
+						return singleSchedulerTarget(ctx, ns, id)
+					}); err != nil {
+						return err
+					}
+					continue
+				}
 				// Align the first pair to a fresh second for the collision control.
 				if collision && n == 0 {
 					select {
@@ -255,7 +283,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 				return fmt.Errorf("want two retained: %v", i)
 			}
 			a, b := i.BufferedStarts[0], i.BufferedStarts[1]
-			if selected && (!proto.Equal(a, starts[0]) || !proto.Equal(b, starts[1])) {
+			if (selected || pendingPatch) && (!proto.Equal(a, starts[0]) || !proto.Equal(b, starts[1])) {
 				return fmt.Errorf("selected batch changed before acknowledgment: %v", i)
 			}
 			if selected {
@@ -270,6 +298,9 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 			d, err := env.Client.DescribeWorkflowExecution(ctx, a.WorkflowId, "")
 			if err != nil {
 				return err
+			}
+			if pendingPatch && first != d.GetWorkflowExecutionInfo().GetExecution().GetRunId() {
+				return fmt.Errorf("patch replaced imported run %s", first)
 			}
 			first = d.GetWorkflowExecutionInfo().GetExecution().GetRunId()
 			if first == "" || !env.Cluster.SchedulerReplyHeld(a.RequestId, a.WorkflowId, first) {

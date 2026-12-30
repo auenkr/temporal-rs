@@ -685,7 +685,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = scenarios.SchedulerPublic(impl["history"])
 	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_patch" {
-		selected = []scenarios.Scenario{scenarios.SchedulerPatch(impl["history"])}
+		selected = scenarios.SchedulerPatch(impl["history"])
 	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_mixed" {
 		selected = scenarios.SchedulerMixed(impl["history"])

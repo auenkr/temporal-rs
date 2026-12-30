@@ -6,6 +6,14 @@ on:
     paths: ['rust/**', 'evals/**', '.github/workflows/history-state-backfill.yml']
   workflow_dispatch:
     inputs:
+      timeout_tail:
+        description: Only Continue-As-New chains ending in a run timeout
+        type: boolean
+        default: false
+      canceled_tail:
+        description: Only Continue-As-New chains ending in a cancellation command
+        type: boolean
+        default: false
       failed_tail:
         description: Only Continue-As-New chains ending in a terminal failure
         type: boolean
@@ -72,7 +80,7 @@ jobs:
       fail-fast: false
       matrix:
         peers: [go, receiver]
-        token_case: ${{ fromJSON(inputs.failed_tail && '["failed-tail"]' || '["baseline","restart","promote"]') }}
+        token_case: ${{ fromJSON(inputs.timeout_tail && '["timeout-tail"]' || inputs.canceled_tail && '["canceled-tail"]' || inputs.failed_tail && '["failed-tail"]' || '["baseline","restart","promote"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
