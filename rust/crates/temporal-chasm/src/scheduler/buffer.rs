@@ -22,12 +22,10 @@ pub(super) fn manual(b: &BufferedStart) -> bool {
 pub(super) fn supported(s: &SchedulerState, i: &InvokerState) -> bool {
     s.schedule_id.starts_with("chain-buffer-")
         && super::outbound::supported(s, 3600)
-        && s.schedule.as_ref().is_some_and(|v| {
-            v.state.as_ref().is_some_and(|p| p.paused)
-                && v.policies
-                    .as_ref()
-                    .is_some_and(|p| p.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32)
-        })
+        && s.schedule
+            .as_ref()
+            .and_then(|schedule| schedule.state.as_ref())
+            .is_some_and(|state| state.paused)
         && i.cancel_workflows.is_empty()
         && i.terminate_workflows.is_empty()
         && !i.buffered_starts.is_empty()
@@ -37,11 +35,14 @@ pub(super) fn supported(s: &SchedulerState, i: &InvokerState) -> bool {
                     .starts_with(&format!("{}-target-", s.schedule_id))
         })
 }
-pub(super) fn fresh(i: &InvokerState) -> bool {
+pub(super) fn importable(i: &InvokerState) -> bool {
+    let selected = matches!(i.buffered_starts.as_slice(), [pending, deferred]
+        if pending.attempt == 1 && deferred.attempt == -1
+            && deferred.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32);
     let mut requests = std::collections::HashSet::new();
     let mut workflows = std::collections::HashSet::new();
     i.buffered_starts.iter().all(|b| {
-        b.attempt == 0
+        (selected || b.attempt == 0)
             && b.run_id.is_empty()
             && b.start_time.is_none()
             && !b.has_callback

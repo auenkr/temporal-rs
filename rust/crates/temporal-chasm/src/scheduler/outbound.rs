@@ -50,12 +50,9 @@ pub(super) fn supported(s: &SchedulerState, period: i64) -> bool {
             .as_ref()
             .is_some_and(|t| t.name == "completeWorkflow")
         && schedule.policies.as_ref().is_some_and(|p| {
-            p.overlap_policy
-                == if s.schedule_id.starts_with("chain-buffer-") {
-                    ScheduleOverlapPolicy::BufferOne as i32
-                } else {
-                    ScheduleOverlapPolicy::Skip as i32
-                }
+            p.overlap_policy == ScheduleOverlapPolicy::Skip as i32
+                || (s.schedule_id.starts_with("chain-buffer-")
+                    && p.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32)
         })
         && matches!(spec.interval.as_slice(),[i] if i.interval.is_some_and(|d|d.seconds==period && d.nanos==0) && i.phase.unwrap_or_default()==Default::default())
         && *spec
@@ -75,7 +72,7 @@ pub fn can_start(input: &SchedulerMigrationState) -> bool {
             return false;
         };
         if !buffer::supported(s, i)
-            || !buffer::fresh(i)
+            || !buffer::importable(i)
             || !s.info.as_ref().is_some_and(|v| v.action_count == 0)
             || paused
                 .last_completion_result

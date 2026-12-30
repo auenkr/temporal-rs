@@ -1,0 +1,17 @@
+# Selected manual starts across History handover
+
+Go calls Invoker.addTasks on migration without running workflows. A pair
+already selected as attempts 1 and -1 has no fresh start to process. Schedule
+Execute directly; reselecting would change the persisted processing mark.
+
+The eval-scheduler-chain fixture accepts one manual SKIP or BUFFER_ONE leader
+followed by a deferred BUFFER_ONE, with distinct request and workflow IDs,
+no backoff, no runs and no callbacks. The SKIP default does not override the
+deferred trigger's explicit policy. This is not support for automatic starts
+or for retrying a tracked RPC after a persisted backoff.
+
+Run evals.yml with scheduler_mixed, only History set to Rust, one iteration.
+The two selected cases compare the untouched pair and watermark while the
+first reply is held, then check recovery, callback ordering and both run IDs.
+The two fresh cases remain controls. Go-to-Go is the baseline for Go-to-Rust,
+Rust-to-Go and Rust-to-Rust.

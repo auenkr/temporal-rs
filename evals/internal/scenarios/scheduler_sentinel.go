@@ -150,7 +150,7 @@ func schedulerScenario(original, name string) Scenario {
 			id := "chain-buffer-" + real
 			return checkBufferOne(ctx, env, run, migrate(id), describe(id), original, original, name)
 		}
-		if name == "scheduler_public" || name == "scheduler_collision" || name == "scheduler_patch" || name == "scheduler_buffer_one" || name == "scheduler_mixed_skip" || name == "scheduler_mixed_buffer" {
+		if name == "scheduler_public" || name == "scheduler_collision" || name == "scheduler_patch" || name == "scheduler_buffer_one" || name == "scheduler_mixed_skip" || name == "scheduler_mixed_buffer" || name == "scheduler_selected_skip" || name == "scheduler_selected_buffer" {
 			pairs := [][2]string{{cluster.Go, cluster.Go}}
 			if original == cluster.Rust {
 				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}, {cluster.Rust, cluster.Rust}}
