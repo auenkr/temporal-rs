@@ -76,3 +76,17 @@ on `7e8226e55` passed 24 Rust tests and eight histories per receiver.
 Go→Go and Go→Rust both confirmed sender cleanup, completed and failed
 18-event histories, and duplicate snapshot replay without refetch.
 The fixture does not exercise a transfer still awaiting cleanup at close.
+
+## Rust-originated snapshots
+
+Dispatch `history-state-backfill.yml` with `cancellation=signal-rust`.
+This reuses the `signal` case with `sender` (Rust→Go) and `sender-rust`
+(Rust→Rust), leaving `cancellation=signal` for the Go source. The workflow
+already uses all 25 dispatch inputs, so extend the choice, not the input count.
+
+[Focused run 52861899874](https://github.com/auenkr/temporal-rs/actions/runs/52861899874)
+on `807cda8e7` passed 24 Rust tests and both receiver jobs. Each verified
+eight histories (completed and failed at 6, 9, 21 and 18 events), including
+ordered client duplicates, workflow sender identity and transfer cleanup.
+Duplicate delivery preserved ownership, persisted IDs and history without
+another fetch. No Rust-source divergence was observed in these layouts.
