@@ -155,6 +155,21 @@ func TestExecutionOracle(t *testing.T) {
 			scan := &task{executionManager: manager, ctx: ctx, logger: logger, registry: registry, adminClient: admin, shardID: shard, executionDataDurationBuffer: dynamicconfig.GetDurationPropertyFn(90 * 24 * time.Hour), enableHistoryEventIDValidator: dynamicconfig.GetBoolPropertyFn(deep)}
 			state := &MutableState{WorkflowMutableState: result.State}
 			findings := scan.validate(state)
+			if fixtures[i] == "expired" {
+				require.Len(t, findings, 1)
+				for _, lookupErr := range []error{serviceerror.NewNotFound("gone"), serviceerror.NewNamespaceNotFound(fixtureID), serviceerror.NewInternal("retry")} {
+					missing := namespace.NewMockRegistry(ctrl)
+					missing.EXPECT().GetNamespaceByID(namespace.ID(fixtureID)).Return(nil, lookupErr).Times(1)
+					probe := &task{ctx: ctx, logger: logger, registry: missing, adminClient: adminservicemock.NewMockAdminServiceClient(ctrl)}
+					err := probe.handleFailures(state, findings)
+					if _, retry := lookupErr.(*serviceerror.Internal); retry {
+						require.ErrorIs(t, err, lookupErr)
+					} else {
+						require.NoError(t, err)
+					}
+					t.Logf("post-validation lookup %T returned %v without Admin", lookupErr, err)
+				}
+			}
 			if deep && fixtures[i] == "absent" {
 				stale := proto.Clone(result.State).(*pb.WorkflowMutableState)
 				stale.ExecutionState.RunId = "33333333-3333-4333-8333-333333333333"

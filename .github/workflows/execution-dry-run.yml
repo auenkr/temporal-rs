@@ -75,6 +75,8 @@ jobs:
           cp oracle.txt oracle.txt.deep oracle.txt.keys "$RUNNER_TEMP/proof/"
           cat oracle.txt
           cd rust
+          cargo test --locked -p temporal-worker --lib scanner::executions::dry_run::tests::retention_lookup_errors -- --exact | tee "$RUNNER_TEMP/proof/lookup"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/proof/lookup"
           cargo test --locked -p temporal-server --features worker-batch --lib services::worker::executions_scan::tests::paired -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/proof/result"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/proof/result"
           snapshot > "$RUNNER_TEMP/after"
