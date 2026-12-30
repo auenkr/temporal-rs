@@ -1,5 +1,7 @@
 name: Frontend gateway handoffs
 on:
+  push:
+    branches: [wip/dec30-acb703-gateway-499]
   workflow_dispatch:
     inputs:
       rust_profile:
@@ -82,14 +84,14 @@ jobs:
           cargo build --locked -p temporal-server
           install -Dm755 target/debug/temporal-server "$RUST_SERVER"
       - name: Install production Rust release
-        if: inputs.rust_profile == 'release'
+        if: github.event_name == 'push' || inputs.rust_profile == 'release'
         id: rust_release
         uses: ./.github/actions/rust-release
         with:
           variant: production
       - name: Record executable identities and cache decisions
         env:
-          PROFILE: ${{ inputs.rust_profile }}
+          PROFILE: ${{ inputs.rust_profile || 'release' }}
           GO_KEY: ${{ steps.go_tools.outputs.key }}
           GO_HIT: ${{ steps.go_tools.outputs.hit }}
           RUST_KEY: ${{ steps.rust_release.outputs.key }}
