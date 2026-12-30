@@ -78,7 +78,9 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		}
 	}
 	tiered := os.Getenv("TIERED_ACK") == "true"
+	pauseLow := tiered && os.Getenv("TIERED_PAUSE_LOW") == "true"
 	var split [3]int64
+	var signal *replication.ReplicationTask
 	read := func() (*replication.ReplicationTask, error) {
 		call, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -88,6 +90,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 			return nil, err
 		}
 		var held *replication.ReplicationTask
+		var followup *replication.ReplicationTask
 		var low int64
 		for {
 			frame, err := stream.Recv()
@@ -120,17 +123,49 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 				if !tiered {
 					return task, nil
 				}
-				if held != nil || task.Priority != enums.TASK_PRIORITY_HIGH {
+				if task.Priority != enums.TASK_PRIORITY_HIGH {
+					return nil, fmt.Errorf("unexpected task priority %v", task.Priority)
+				}
+				if held == nil {
+					held = task
+				} else if pauseLow && followup == nil && task.SourceTaskId > held.SourceTaskId {
+					followup = task
+				} else {
 					return nil, fmt.Errorf("unexpected duplicate or wrong priority task")
 				}
-				held = task
 			}
 			if held != nil && low > held.SourceTaskId {
 				if split == [3]int64{} {
 					split = [3]int64{held.SourceTaskId, held.SourceTaskId, low}
-					if err := sendTieredAck(call, stream, split); err != nil {
+					command := enums.REPLICATION_FLOW_CONTROL_COMMAND_RESUME
+					if pauseLow {
+						command = enums.REPLICATION_FLOW_CONTROL_COMMAND_PAUSE
+					}
+					if err := sendTieredAck(call, stream, split, command); err != nil {
 						return nil, err
 					}
+					if pauseLow {
+						if _, err := active.workflow.SignalWorkflowExecution(call, &wf.SignalWorkflowExecutionRequest{
+							Namespace: name, WorkflowExecution: run, SignalName: "paused-low", RequestId: run.RunId,
+						}); err != nil {
+							return nil, err
+						}
+						continue
+					}
+				} else if pauseLow && (followup == nil || low <= followup.SourceTaskId) {
+					continue
+				} else if pauseLow && signal == nil {
+					signal = followup
+					if signal.SourceTaskId < split[2] {
+						return nil, fmt.Errorf("signal predates paused LOW checkpoint %v", split)
+					}
+					fmt.Printf("paused LOW advanced from %d to %d past HIGH signal %d\n", split[2], low, signal.SourceTaskId)
+					split[2] = low
+					if err := sendTieredAck(call, stream, split, enums.REPLICATION_FLOW_CONTROL_COMMAND_RESUME); err != nil {
+						return nil, err
+					}
+				} else if pauseLow && !proto.Equal(signal, followup) {
+					return nil, fmt.Errorf("signal task changed after shard reacquisition")
 				} else if err := checkTieredAck(call, split); err != nil {
 					return nil, err
 				}
@@ -168,9 +203,13 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	start := time.Now()
 	var durable, ackEpoch int64
 	var delivered proto.Message
+	expectedEvents := 2
+	if pauseLow {
+		expectedEvents++
+	}
 	if err := awaitRestoreFor(local, limit, "native reconnect delivered history and persisted acknowledgement", func(ctx context.Context) error {
 		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
-		if err != nil || len(want.Events) != 2 || !proto.Equal(want, got) {
+		if err != nil || len(want.Events) != expectedEvents || !proto.Equal(want, got) {
 			return fmt.Errorf("standby history differs: %v", err)
 		}
 		owner, ack, err := pollCheckpoint(ctx)

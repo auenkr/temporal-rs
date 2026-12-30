@@ -281,6 +281,7 @@ impl Sender {
         for (i, lane) in self.lanes.iter_mut().enumerate() {
             lane.acked = positions[i + 1];
             lane.paused = update.paused[i];
+            lane.blocked &= lane.paused;
         }
         Ok(())
     }
@@ -291,7 +292,7 @@ impl Sender {
             .map(|i| (self.turn + i) % self.lanes.len())
             .find(|&i| {
                 let lane = &self.lanes[i];
-                !lane.paused
+                !lane.blocked
                     && (lane.cursor != high
                         || lane
                             .last
@@ -318,6 +319,10 @@ impl Sender {
             if let Some(task) = TaskIterator::new(range).next(&source).await? {
                 let next = task.task_id + 1;
                 if lane.accepts(&task.kind) {
+                    if lane.paused {
+                        self.lanes[index].blocked = true;
+                        return Ok(None);
+                    }
                     tasks.extend(self.convert(task).await?);
                     if priority != TaskPriority::Unspecified {
                         for task in &mut tasks {
