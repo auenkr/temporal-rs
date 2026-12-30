@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/ringpop-go/hashring"
+	command "go.temporal.io/api/command/v1"
 	enums "go.temporal.io/api/enums/v1"
 	op "go.temporal.io/api/operatorservice/v1"
 	replication "go.temporal.io/api/replication/v1"
@@ -24,6 +25,7 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	admin "go.temporal.io/server/api/adminservice/v1"
+	serverenums "go.temporal.io/server/api/enums/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	restore "go.temporal.io/server/service/worker/restorenamespace"
 	"google.golang.org/grpc/codes"
@@ -183,7 +185,7 @@ func replaceScopedOwner(t *testing.T, ctx context.Context, a *restoreCluster, ow
 	must(os.Mkdir(nextDir, 0700))
 	a.env = append(a.env, "WORKER_GRPC_PORT=9240", "WORKER_MEMBERSHIP_PORT=8938", "RESTORE_DIR="+nextDir)
 	side := "rust"
-	if os.Getenv("RESTORE_PATH") == "rust" {
+	if os.Getenv("RESTORE_PATH") == "rust" || os.Getenv("RESTORE_PATH") == "go-go" {
 		side = "go"
 		must(os.WriteFile(filepath.Join(nextDir, "target.id"), []byte(targetID), 0600))
 	} else {
@@ -529,7 +531,12 @@ func TestRestoreTransport(t *testing.T) {
 	for key, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "EVALS_SCENARIO": "restore_live"} {
 		require.Equal(t, want, os.Getenv(key), key)
 	}
+	effects := os.Getenv("RESTORE_EFFECTS") == "true"
 	side := os.Getenv("RESTORE_PATH")
+	if side == "go-go" {
+		require.True(t, effects)
+		side = "go"
+	}
 	require.Contains(t, []string{"go", "rust"}, side)
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
@@ -644,6 +651,14 @@ func TestRestoreTransport(t *testing.T) {
 	defer dest.Close()
 	sys := dial("temporal-system")
 	defer sys.Close()
+	var audit *pgx.Conn
+	if effects {
+		var err error
+		audit, err = pgx.Connect(ctx, "host=127.0.0.1 port=5432 user=temporal password=temporal sslmode=disable dbname=global_active")
+		must(err)
+		defer audit.Close(ctx)
+		installTaskAudit(t, ctx, audit)
+	}
 	runs := map[string]string{}
 	for i := range 3 {
 		r, err := dest.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: fmt.Sprintf("transport-%d", i), TaskQueue: "unpolled"}, "target")
@@ -680,6 +695,10 @@ func TestRestoreTransport(t *testing.T) {
 		return err == nil && count.Count == 3
 	}, 30*time.Second, 200*time.Millisecond)
 	lagTakeover := os.Getenv("RESTORE_LAG_TAKEOVER") == "true"
+	if effects {
+		_, err = audit.Exec(ctx, "UPDATE restore_phase SET phase='original'")
+		must(err)
+	}
 	lag := os.Getenv("RESTORE_LAG") == "true"
 	var held string
 	if lag {
@@ -872,6 +891,10 @@ func TestRestoreTransport(t *testing.T) {
 		if lagTakeover {
 			require.True(t, lag)
 			replace = func(sid int64) (string, string) {
+				if effects {
+					_, err := audit.Exec(ctx, "UPDATE restore_phase SET phase='successor'")
+					must(err)
+				}
 				schedule = sid
 				var nextDir string
 				identity, nextDir = replaceScopedOwner(t, ctx, a, owner, id)
@@ -1103,5 +1126,148 @@ func TestRestoreTransport(t *testing.T) {
 			checkReceiver(c)
 		}
 		t.Logf("sample=%d closed run=%s history=%d SQL activity rows=0 elapsed=%s", sample, run.GetRunID(), length, time.Since(rejoin))
+	}
+	if effects {
+		checkTaskEffects(t, ctx, audit, a, dest, id, runs)
+	}
+}
+
+// Transactional insert audit retains committed rows even after queue cleanup.
+func installTaskAudit(t *testing.T, ctx context.Context, db *pgx.Conn) {
+	t.Helper()
+	_, err := db.Exec(ctx, `
+CREATE TABLE restore_phase(phase text);
+INSERT INTO restore_phase VALUES ('seed');
+CREATE TABLE restore_audit(seq bigserial, phase text, source text, task_id bigint, data bytea);
+CREATE FUNCTION observe_restore() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO restore_audit(phase,source,task_id,data)
+    SELECT phase,TG_TABLE_NAME,NEW.task_id,NEW.data FROM restore_phase;
+  RETURN NEW;
+END $$;`)
+	require.NoError(t, err)
+	for _, table := range []string{"transfer_tasks", "visibility_tasks", "tasks", "tasks_v2"} {
+		_, err := db.Exec(ctx, "CREATE TRIGGER observe_restore AFTER INSERT ON "+table+" FOR EACH ROW EXECUTE FUNCTION observe_restore()")
+		require.NoError(t, err)
+	}
+}
+
+func checkTaskEffects(t *testing.T, ctx context.Context, db *pgx.Conn, a *restoreCluster, dest client.Client, id string, runs map[string]string) {
+	t.Helper()
+	must := func(err error) { t.Helper(); require.NoError(t, err) }
+	first, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "lag-run"))
+	must(err)
+	rows, err := db.Query(ctx, "SELECT phase,source,task_id,data FROM restore_audit ORDER BY seq")
+	must(err)
+	defer rows.Close()
+	transfers := map[string][]string{}
+	matching := map[string][]int64{}
+	visibility := map[string][]string{}
+	for rows.Next() {
+		var phase, source, ns, wid, rid, kind string
+		var taskID, scheduled int64
+		var raw []byte
+		must(rows.Scan(&phase, &source, &taskID, &raw))
+		switch source {
+		case "transfer_tasks":
+			var task persistence.TransferTaskInfo
+			must(proto.Unmarshal(raw, &task))
+			if task.TaskType != serverenums.TASK_TYPE_TRANSFER_WORKFLOW_TASK {
+				continue
+			}
+			ns, wid, rid, scheduled = task.NamespaceId, task.WorkflowId, task.RunId, task.ScheduledEventId
+			kind = task.TaskType.String()
+		case "visibility_tasks":
+			var task persistence.VisibilityTaskInfo
+			must(proto.Unmarshal(raw, &task))
+			ns, wid, rid = task.NamespaceId, task.WorkflowId, task.RunId
+			kind = task.TaskType.String()
+		default:
+			var task persistence.AllocatedTaskInfo
+			must(proto.Unmarshal(raw, &task))
+			ns, wid, rid, scheduled = task.Data.NamespaceId, task.Data.WorkflowId, task.Data.RunId, task.Data.ScheduledEventId
+			kind = "Matching"
+		}
+		if ns != id {
+			continue
+		}
+		require.Equal(t, runs[rid], wid)
+		t.Logf("task phase=%s source=%s type=%s task=%d workflow=%s run=%s scheduled=%d", phase, source, kind, taskID, wid, rid, scheduled)
+		switch source {
+		case "visibility_tasks":
+			visibility[rid] = append(visibility[rid], phase)
+		case "transfer_tasks":
+			require.Equal(t, int64(2), scheduled)
+			transfers[rid] = append(transfers[rid], phase)
+		default:
+			require.Equal(t, int64(2), scheduled)
+			matching[rid] = append(matching[rid], taskID)
+		}
+	}
+	must(rows.Err())
+	for rid, wid := range runs {
+		want := []string{"seed", "successor"}
+		if rid == string(first) {
+			want = []string{"seed", "original", "successor"}
+		}
+		t.Logf("before poll workflow=%s transfers=%v visibility=%v matching=%v", wid, transfers[rid], visibility[rid], matching[rid])
+		require.Equal(t, want, transfers[rid])
+		for _, phase := range want {
+			require.Contains(t, visibility[rid], phase)
+		}
+		require.NotEmpty(t, matching[rid])
+	}
+	const target = "evals-restore-target"
+	seen := map[string]bool{}
+	for range runs {
+		poll, cancel := context.WithTimeout(ctx, 20*time.Second)
+		task, err := a.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: target, TaskQueue: &tq.TaskQueue{Name: "unpolled"}, Identity: "restore-effects"})
+		cancel()
+		must(err)
+		require.NotEmpty(t, task.TaskToken)
+		rid := task.WorkflowExecution.RunId
+		require.Equal(t, runs[rid], task.WorkflowExecution.WorkflowId)
+		require.False(t, seen[rid])
+		seen[rid] = true
+		require.Equal(t, int64(3), task.StartedEventId)
+		complete := &command.Command{
+			CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+			Attributes:  &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}},
+		}
+		_, err = a.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: target, TaskToken: task.TaskToken, Identity: "restore-effects", Commands: []*command.Command{complete}})
+		must(err)
+	}
+	for rid, wid := range runs {
+		h := dest.GetWorkflowHistory(ctx, wid, rid, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for i, want := range []enums.EventType{enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED} {
+			event, err := h.Next()
+			must(err)
+			require.Equal(t, int64(i+1), event.EventId)
+			require.Equal(t, want, event.EventType)
+		}
+		require.False(t, h.HasNext())
+	}
+	for _, cluster := range []string{"active", "standby"} {
+		open := func(name string) *pgx.Conn {
+			conn, err := pgx.Connect(ctx, "host=127.0.0.1 port=5432 user=temporal password=temporal sslmode=disable dbname="+name+"_"+cluster)
+			must(err)
+			return conn
+		}
+		store, vis := open("global"), open("visibility")
+		defer store.Close(ctx)
+		defer vis.Close(ctx)
+		for rid, wid := range runs {
+			require.Eventually(t, func() bool {
+				var n int
+				err := store.QueryRow(ctx, `SELECT count(*) FROM executions e JOIN current_executions c USING(shard_id,namespace_id,workflow_id,run_id)
+WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2 AND run_id=uuid_send($3::text::uuid) AND next_event_id=6 AND c.status=$4`, id, wid, rid, int32(enums.WORKFLOW_EXECUTION_STATUS_COMPLETED)).Scan(&n)
+				if err != nil || n != 1 {
+					return false
+				}
+				err = vis.QueryRow(ctx, "SELECT count(*) FROM executions_visibility WHERE namespace_id=$1 AND workflow_id=$2 AND run_id=$3 AND status=$4 AND close_time IS NOT NULL", id, wid, rid, int32(enums.WORKFLOW_EXECUTION_STATUS_COMPLETED)).Scan(&n)
+				return err == nil && n == 1
+			}, 30*time.Second, 250*time.Millisecond, cluster, wid)
+			t.Logf("durable cluster=%s workflow=%s run=%s history=5 current=completed visibility=closed", cluster, wid, rid)
+		}
 	}
 }
