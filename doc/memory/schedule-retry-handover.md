@@ -88,6 +88,20 @@ Two traps:
   in the same run, keeps Frontend down for four boundaries of 10 seconds with
   a window of 20 seconds, then replaces History. Two starts are then older
   than the window. All six actions must run once and none may be missed.
+* `scheduler_ready_*` in `evals/internal/scenarios/scheduler_ready.go`, in the
+  same run, has more ready starts than one task sends. Frontend stays down for
+  eight boundaries of 5 seconds, and History after them until every backoff has
+  ended. The last owner then finds eight ready starts and, in the ones without
+  a third owner, two more that came due meanwhile. All ten actions must run
+  once, with ten different runs, and none of the eight before that owner
+  starts. The mixed ones have a third History in between, which takes over
+  half way with Frontend still down, so that the starts are of both. The logs
+  show the first five starts together and the others some 20ms later, with
+  either owner; the test does not check that.
+
+A History that starts while Frontend is down counts few attempts: new starts
+were still at attempt 1 (Go) or 1 to 2 (Rust) after up to 20 seconds. This is
+the first trap below, and the takeover works all the same.
 
 Four things that broke the live test, none in the retry code:
 
@@ -122,6 +136,7 @@ Four things that broke the live test, none in the retry code:
 | cf8d81f25 | [52647634015](https://github.com/auenkr/temporal-rs/actions/runs/52647634015) | `scheduler_unlimited` still passes |
 | 5f7d496a4 | [52638267518](https://github.com/auenkr/temporal-rs/actions/runs/52638267518) | CI: all evals combinations passed. `check` is red on formatting, since corrected, and on `nexus_cancel.rs`, which this work does not touch |
 | cf8d81f25 | [52654980032](https://github.com/auenkr/temporal-rs/actions/runs/52654980032) | CI `check`: build and tests pass; formatting and Clippy are red only in `nexus_cancel.rs`. Clippy stops there, so `temporal-server` is not fully linted |
+| 7b8e97f29 | [52657546248](https://github.com/auenkr/temporal-rs/actions/runs/52657546248) | `scheduler_ready_*`: eight ready starts with Go alone, Rust to Go, Go to Rust, Go to Rust to Go and Rust to Go to Rust, all passed. This is 3f2289cc3 without the retry scenarios |
 
 Each live run had one iteration for each direction, on PostgreSQL, with a
 maximum of 20 seconds from `config/scheduler-update.yaml`.
@@ -144,7 +159,7 @@ timing, request ID and durable result checks are unchanged.
 * When a limited schedule uses its last action, Go moves the generator mark to
   now and Rust leaves it at the last boundary. Nothing reads it afterwards
   unless the schedule is updated, which has its own mark.
-* More than five ready starts, a full buffer and waits beyond 32 seconds with
+* A full buffer, more than ten ready starts and waits beyond a minute with
   several starts were compared in the replay only, not between live servers.
 * Rust refuses a start of a limited schedule whose token is more than 2000
   behind the current one.
