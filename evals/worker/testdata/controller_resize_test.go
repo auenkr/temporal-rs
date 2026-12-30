@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	e "go.temporal.io/api/enums/v1"
+
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,21 +12,31 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	e "go.temporal.io/api/enums/v1"
 	instance "go.temporal.io/auto-scaled-workers/wci/workflow"
 	wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	algo "go.temporal.io/auto-scaled-workers/wci/workflow/scaling_algorithm"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 )
 
+func driftResize() bool { return os.Getenv("RESIZE_DRIFT") == "1" }
+func goControl() bool   { return driftResize() && os.Getenv("RESIZE_PEERS") == "go" }
+func downWorker() string {
+	if goControl() {
+		return "go-switch-patch"
+	}
+	return "rust-switch-patch"
+}
 func lostResize() bool { return os.Getenv("RESIZE_INTERRUPT") == "1" }
 func resizeOrigin(identity string) string {
 	switch identity {
-	case "rust-switch-retry-up":
+	case "rust-switch-retry-up", "go-switch-retry-up":
 		return "go-switch-add"
 	case "go-switch-retry-down":
-		return "rust-switch-patch"
+		return downWorker()
 	}
 	return identity
 }
@@ -79,7 +89,7 @@ func verifyResize(t *testing.T, ctx context.Context, cli client.Client, env []st
 		&wci.WorkerControllerInstanceWorkflowArgs{NamespaceName: ns, NamespaceId: nsID, DeploymentName: "eval-rust-created", BuildId: "created"})
 	require.NoError(t, err)
 	s.run = run.GetRunID()
-	for i, next := range []string{"go-switch-add", "rust-switch-patch", "go-switch-final"} {
+	for i, next := range []string{"go-switch-add", downWorker(), "go-switch-final"} {
 		group := map[string]any{"spec": map[string]any{"task_types": []int{1}, "compute": map[string]any{"provider_type": "test-worker-set"}, "scaling": map[string]any{"scaling_algorithm": "rate-based"}}}
 		req := map[string]any{"identity": "resize-fixture", "upsert_scaling_groups": map[string]any{"primary": group}}
 		u, err := cli.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: s.id, RunID: s.run, UpdateName: "update-worker-controller-instance", WaitForStage: client.WorkflowUpdateStageCompleted, Args: []any{req}})
@@ -91,7 +101,11 @@ func verifyResize(t *testing.T, ctx context.Context, cli client.Client, env []st
 		require.EqualValues(t, want, state.ScalingStatus["primary"]["worker_count"])
 		observed, err := os.ReadFile(observedPath())
 		require.NoError(t, err)
-		require.Equal(t, fmt.Sprint(want), string(observed))
+		expected := want
+		if driftResize() {
+			expected = []int{4, 1, 1}[i]
+		}
+		require.Equal(t, fmt.Sprint(expected), string(observed))
 		desc, err := cli.DescribeWorkflowExecution(ctx, s.id, "")
 		require.NoError(t, err)
 		require.Equal(t, run.GetRunID(), desc.WorkflowExecutionInfo.FirstRunId)
@@ -102,7 +116,7 @@ func verifyResize(t *testing.T, ctx context.Context, cli client.Client, env []st
 func (s *controllerSwitch) verifyResizeEffect(run string, prior, after wci.WorkerControllerInstanceLocalState) {
 	t := s.t
 	from, to := 1, 3
-	if resizeOrigin(s.identity) == "rust-switch-patch" {
+	if resizeOrigin(s.identity) == downWorker() {
 		from, to = 3, 2
 	}
 	require.EqualValues(t, from, prior.ScalingStatus["primary"]["worker_count"])
@@ -115,6 +129,9 @@ func (s *controllerSwitch) verifyResizeEffect(run string, prior, after wci.Worke
 	}
 	receipt, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), run+".resize"))
 	require.NoError(t, err)
+	if driftResize() && from == 3 {
+		from = 4
+	}
 	require.Equal(t, fmt.Sprintf("%d->%d", from, to), string(receipt))
 	t.Logf("verified resize worker=%s run=%s observed=%s", s.identity, run, receipt)
 }
@@ -192,8 +209,19 @@ func reconcileResize(path string, observed []byte, size int32, id string) error 
 	if err != nil {
 		return err
 	}
-	if string(observed) != fmt.Sprint(size) || !strings.HasSuffix(string(receipt), "->"+fmt.Sprint(size)) || string(first) != id {
+	if !strings.HasSuffix(string(receipt), "->"+fmt.Sprint(size)) || string(first) != id {
 		return os.ErrInvalid
+	}
+	if string(observed) != fmt.Sprint(size) {
+		f, err := os.OpenFile(path+".stale", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if _, err = f.WriteString(id); err != nil {
+			return err
+		}
+		return temporal.NewNonRetryableApplicationError("observed capacity changed", "StaleResize", nil)
 	}
 	f, err := os.OpenFile(path+".reconciled", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -209,7 +237,10 @@ func (s *controllerSwitch) interruptResize(run string) {
 	origin := s.identity
 	to := 3
 	replacement := "rust-switch-retry-up"
-	if origin == "rust-switch-patch" {
+	if goControl() {
+		replacement = "go-switch-retry-up"
+	}
+	if origin == downWorker() {
 		to = 2
 		replacement = "go-switch-retry-down"
 	}
@@ -239,17 +270,25 @@ func (s *controllerSwitch) interruptResize(run string) {
 	observed, err := os.ReadFile(observedPath())
 	require.NoError(t, err)
 	require.Equal(t, fmt.Sprint(to), string(observed))
+	s.stop()
+	s.stop = func() {}
+	expected := to
+	marker := ".reconciled"
+	if driftResize() {
+		expected = map[int]int{3: 4, 2: 1}[to]
+		require.True(t, expected >= 1 && expected <= 4)
+		require.NoError(t, os.WriteFile(observedPath(), []byte(fmt.Sprint(expected)), 0600))
+		marker = ".stale"
+	}
 	files := []string{observedPath(), path}
 	stats := make([]os.FileInfo, len(files))
 	for i, file := range files {
 		stats[i], err = os.Stat(file)
 		require.NoError(t, err)
 	}
-	s.stop()
-	s.stop = func() {}
 	s.start(replacement)
 	for deadline := time.Now().Add(155 * time.Second); ; {
-		b, err := os.ReadFile(path + ".reconciled")
+		b, err := os.ReadFile(path + marker)
 		if err == nil && len(b) > 0 {
 			require.Equal(t, id, string(b))
 			break
@@ -265,5 +304,14 @@ func (s *controllerSwitch) interruptResize(run string) {
 	}
 	after := s.dump()
 	require.Equal(t, before.ScalingStatus, after.ScalingStatus)
+	if driftResize() {
+		_, statErr := os.Stat(path + ".reconciled")
+		require.True(t, os.IsNotExist(statErr))
+		readback, err := os.ReadFile(observedPath())
+		require.NoError(t, err)
+		require.Equal(t, fmt.Sprint(expected), string(readback))
+		t.Logf("verified stale rejection %s to %s run=%s activity=%s desired=%d observed=%d stale_writes=0", origin, replacement, run, id, to, expected)
+		return
+	}
 	t.Logf("verified reconciliation %s to %s run=%s activity=%s observed=%d writes=1", origin, replacement, run, id, to)
 }
