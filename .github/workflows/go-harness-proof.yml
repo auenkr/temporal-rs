@@ -25,9 +25,9 @@ jobs:
           HIT: ${{ steps.harness.outputs.hit }}
         run: |
           test -n "$KEY"
-          test "$HIT" = false
+          test "$HIT" = true
           bin/evals run -help
-          sha256sum bin/evals
+          echo "dd83f670652e1a87af08c61f02d42c27dffbb5874a1f1dbcee4f755408189b88  bin/evals" | sha256sum -c -
           export GITHUB_OUTPUT=$RUNNER_TEMP/keys
           touch "$GITHUB_OUTPUT"
           mv .go-harness "$RUNNER_TEMP/saved"
@@ -40,8 +40,3 @@ jobs:
           rm go/probe.go
           test ! -s "$GITHUB_OUTPUT"
           mv "$RUNNER_TEMP/saved" .go-harness
-      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
-        if: steps.harness.outputs.hit == 'false'
-        with:
-          path: .go-harness
-          key: ${{ steps.harness.outputs.key }}
