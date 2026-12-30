@@ -242,3 +242,11 @@ IDs, no extra token increment, zero skips and no further target execution.
 Go→Go. `SwapHistory` stops and starts History even for identical owner
 types. Reuse the same timer and persisted-state assertions without adding
 a third pair to the cross-owner scenario's three-minute timeout.
+
+[Focused Actions run 52854496692](https://github.com/auenkr/temporal-rs/actions/runs/52854496692)
+passed on `88c96f73a` (PostgreSQL, one iteration). Rust→Rust matched Go→Go:
+remaining actions were 1, 0, 0. Rust handled the first tick at 22:59:40 UTC
+on December 30, 2026. After restart it handled the persisted 23:00:00 wake
+and the exhausted 23:00:20 wake. Both run IDs remained unchanged on tick
+three, with no extra execution or token increment. Together with run
+52849144891 this covers all four owner pairs for separate timer deliveries.
