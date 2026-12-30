@@ -33,6 +33,8 @@ use tonic::{
 
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
+    BeforeReport,
+    DuringReport,
     /// The activity fails while the server still works on its first heartbeat.
     FirstFailure,
     /// The same, but the activity completes.
@@ -161,8 +163,26 @@ impl WorkflowService for Service {
 
     async fn respond_activity_task_failed(
         &self,
-        _: Request<RespondActivityTaskFailedRequest>,
+        request: Request<RespondActivityTaskFailedRequest>,
     ) -> Result<Response<RespondActivityTaskFailedResponse>, Status> {
+        if matches!(self.0.case, Case::BeforeReport | Case::DuringReport) {
+            let report = request.into_inner();
+            assert_eq!(report.task_token.as_ref(), b"token");
+            assert_eq!(report.identity, "me");
+            assert_eq!(report.namespace, "test");
+            let failure = report.failure.unwrap();
+            assert_eq!(failure.message, "context deadline exceeded");
+            use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;
+            let Some(FailureInfo::ApplicationFailureInfo(info)) = failure.failure_info else {
+                panic!("expected an application failure");
+            };
+            assert_eq!(info.r#type, "DeadlineExceeded");
+            assert!(!info.non_retryable);
+            if self.0.case == Case::DuringReport && self.0.events.borrow().is_empty() {
+                self.0.add("held report");
+                return std::future::pending().await;
+            }
+        }
         self.0.add("ended failed");
         Ok(Response::new(Default::default()))
     }
@@ -197,6 +217,7 @@ fn task(case: Case) -> PollActivityTaskQueueResponse {
         start_to_close_timeout: seconds(60),
         // Heartbeats are 0.8, 4 or 8 seconds apart.
         heartbeat_timeout: seconds(match case {
+            Case::BeforeReport | Case::DuringReport => 60,
             Case::Refusal => 5,
             Case::StopSent | Case::StopHeld | Case::GraceHeld | Case::GraceExpired => 10,
             _ => 1,
@@ -396,4 +417,98 @@ async fn a_worker_with_time_to_stop_holds_nothing_back() {
 async fn an_activity_ends_once_the_server_gave_up_on_it() {
     let events = run("gone", Case::Gone).await;
     assert_eq!(events, "refused 1, canceled, ended failed");
+}
+
+// Reproduce the initial count's error without running the count. Cut the live
+// poll connection either before the error returns or inside the report RPC.
+async fn reconnect_report(case: Case) {
+    use tokio::net::{TcpListener, TcpStream};
+
+    let fake = Arc::new(Fake {
+        case,
+        task: Mutex::new(Some(task(case))),
+        events: watch::Sender::new(Vec::new()),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(WorkflowServiceServer::new(Service(fake.clone())))
+            .serve_with_incoming(TcpIncoming::from(listener)),
+    );
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::Host(proxy.local_addr().unwrap().to_string());
+    let frontend = Frontend::new(Connection::new(target, Default::default()).unwrap());
+    let gate = fake.clone();
+    let relay = tokio::spawn(async move {
+        let (mut client, _) = proxy.accept().await.unwrap();
+        let mut upstream = TcpStream::connect(backend).await.unwrap();
+        let cut = if case == Case::BeforeReport {
+            "activity running"
+        } else {
+            "held report"
+        };
+        tokio::select! {
+            _ = gate.wait_for(cut) => {}
+            result = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+                panic!("connection ended before cut: {result:?}");
+            }
+        }
+        drop(client);
+        drop(upstream);
+        gate.add("disconnected");
+        let (mut client, _) = proxy.accept().await.unwrap();
+        let mut upstream = TcpStream::connect(backend).await.unwrap();
+        gate.add("reconnected");
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    });
+    let mut registry = Registry::new();
+    let gate = fake.clone();
+    registry.activity("probe", move |_, _| {
+        let gate = gate.clone();
+        async move {
+            if case == Case::BeforeReport {
+                gate.add("activity running");
+                gate.wait_for("disconnected").await;
+            }
+            Err(Error::application(
+                "context deadline exceeded",
+                "DeadlineExceeded",
+                false,
+            ))
+        }
+    });
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn(worker::run(
+        frontend,
+        WorkerConfig::new("test", "queue", "me"),
+        Arc::new(registry),
+        stop.clone(),
+    ));
+    fake.wait_for("ended failed").await;
+    stop.cancel();
+    worker.await.unwrap().unwrap();
+    relay.abort();
+    server.abort();
+    let first = if case == Case::BeforeReport {
+        "activity running"
+    } else {
+        "held report"
+    };
+    let events = fake.events.borrow().join(", ");
+    println!("count report: {events}");
+    assert_eq!(
+        events,
+        format!("{first}, disconnected, reconnected, ended failed")
+    );
+}
+
+#[tokio::test]
+async fn count_report_after_disconnect() {
+    reconnect_report(Case::BeforeReport).await;
+}
+
+#[tokio::test]
+async fn count_report_interrupted_before_reply() {
+    reconnect_report(Case::DuringReport).await;
 }
