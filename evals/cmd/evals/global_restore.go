@@ -390,7 +390,7 @@ func globalRestore() (err error) {
 		return fmt.Errorf("multi-peer cleanup requires isolated Actions PostgreSQL")
 	}
 	limit := 10 * time.Minute
-	if os.Getenv("NATIVE_STANDBY") == "true" {
+	if os.Getenv("NATIVE_STANDBY") == "true" || repeatedRollover() {
 		limit = 18 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), limit)

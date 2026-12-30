@@ -38,6 +38,9 @@ type mappedColdProbe struct {
 	verifyStream     atomic.Int32
 	agedStream       atomic.Int32
 	rollFailures     atomic.Int32
+	rollCount        atomic.Int32
+	firstRetry       atomic.Pointer[time.Time]
+	resetCount       atomic.Int32
 	pendingWatermark atomic.Bool
 	lastCursor       atomic.Int64
 	exhausted        atomic.Pointer[time.Time]
@@ -170,9 +173,11 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 				return p.fail("expected another stream after Verify loss")
 			}
 			if previous := p.verifyStream.Swap(stream); exhaustMapped() && previous != 0 && previous != stream && p.failures.Load() != 0 {
-				if !mappedRollover() || previous != p.agedStream.Load() || stream <= previous || !p.rollFailures.CompareAndSwap(0, p.failures.Load()) {
+				if !mappedRollover() || previous != p.agedStream.Load() || stream <= previous || (p.rollCount.Load() != 0 && !repeatedRollover()) || p.rollCount.Load() >= 2 {
 					return p.fail("repair retry budget interrupted by an unexpected Verify stream")
 				}
+				p.rollFailures.Store(p.failures.Load())
+				p.rollCount.Add(1)
 				fmt.Printf("rollover redelivery task=%d old=%d new=%d rejected=%d\n", task.SourceTaskId, previous, stream, p.rollFailures.Load())
 			}
 			if exhaustMapped() {
@@ -252,9 +257,28 @@ func (p *mappedColdProbe) repair(ctx context.Context, down grpc.ServerStream) er
 			p.outageStart.CompareAndSwap(nil, &now)
 			elapsed := time.Since(*p.outageStart.Load())
 			outage := os.Getenv("MAPPED_OUTAGE") == "true"
-			if firstFailure || (outage && elapsed < 30*time.Second) || (exhaustMapped() && p.failures.Load() < 80) {
+			limit := int32(80)
+			if repeatedRollover() {
+				limit = 161 // Two budgets of at most 79 errors and three more after redelivery.
+				if p.rollCount.Load() == 2 {
+					limit = p.rollFailures.Load() + 3
+				}
+			}
+			if firstFailure || (outage && elapsed < 30*time.Second) || (exhaustMapped() && p.failures.Load() < limit) {
 				attempt := p.failures.Add(1)
-				if exhaustMapped() && attempt == 80 {
+				if repeatedRollover() && p.rollCount.Load() > 0 {
+					switch attempt - p.rollFailures.Load() {
+					case 1:
+						p.firstRetry.Store(&now)
+					case 2:
+						start := p.firstRetry.Load()
+						if start == nil || now.Sub(*start) < 800*time.Millisecond || now.Sub(*start) >= 4*time.Second {
+							return p.fail("retry did not return to initial backoff")
+						}
+						fmt.Printf("rollover reset=%d stream=%d interval=%s cursor=%d\n", p.resetCount.Add(1), p.verifyStream.Load(), now.Sub(*start), s.slow)
+					}
+				}
+				if exhaustMapped() && attempt == limit {
 					p.exhausted.Store(&now)
 				}
 				fmt.Printf("repair injected Unavailable task=%d cursor=%d attempt=%d stream=%d elapsed=%s\n", task, s.slow, attempt, p.verifyStream.Load(), elapsed)
@@ -346,7 +370,7 @@ func deliverMappedDelta() bool {
 func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name, ns string) error {
 	if mappedRollover() {
 		// Age the existing connection before starting the timed activity.
-		// Do not change Frontend keepalive, task retry or activity deadlines.
+		// Keep stock Frontend keepalive and task retry settings.
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -360,6 +384,10 @@ func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name
 	}
 	ctx = metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	r := smokeStartRequest(name)
+	activityTimeout := 8 * time.Minute
+	if repeatedRollover() {
+		activityTimeout = 16 * time.Minute
+	}
 	id := "cold-" + uuid.NewString()
 	for farm.Fingerprint32([]byte(ns+"_"+id))%8 != 4 {
 		id = "cold-" + uuid.NewString()
@@ -367,7 +395,7 @@ func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name
 	res, err := a.workflow.StartActivityExecution(ctx, &wf.StartActivityExecutionRequest{
 		Namespace: name, ActivityId: id, RequestId: r.RequestId, Identity: r.Identity,
 		ActivityType: &common.ActivityType{Name: "cold"}, TaskQueue: r.TaskQueue,
-		StartToCloseTimeout: durationpb.New(8 * time.Minute), RequestEagerExecution: true,
+		StartToCloseTimeout: durationpb.New(activityTimeout), RequestEagerExecution: true,
 	})
 	t := res.GetEagerActivityTask()
 	if err != nil || t.GetActivityId() != id || t.GetActivityRunId() != res.GetRunId() || t.GetAttempt() != 1 || len(t.GetTaskToken()) == 0 {
@@ -390,6 +418,9 @@ func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name
 		if step == 3 && exhaustMapped() {
 			dead, err := p.observeExhaustion(ctx, db, run)
 			if err == nil && mappedRollover() {
+				if repeatedRollover() && (p.rollCount.Load() != 2 || p.resetCount.Load() != 2 || p.failures.Load() != p.rollFailures.Load()+3 || dead) {
+					return p.fail("expected two budget resets and recovery after release")
+				}
 				if p.agedStream.Load() == 0 || (!dead && p.rollFailures.Load() == 0) {
 					return p.fail("no observed connection rollover during retry")
 				}
