@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -132,6 +133,9 @@ func batchFlushBeat(ctx context.Context, request *workflowservice.RecordActivity
 	if mode == "loss" {
 		_, err := os.Stat(filepath.Join(dir, "list-held"))
 		hold = err == nil
+		if os.Getenv("BATCH_LOSS_TRACE") == "1" {
+			fmt.Printf("batch-loss ms=%d frontend=%d heartbeat page=%d after_hold=%t\n", time.Now().UnixMilli(), os.Getpid(), progress.CurrentPage, hold)
+		}
 	}
 	if g.firstBeat.IsZero() {
 		g.firstBeat = time.Now()

@@ -1,10 +1,16 @@
 name: System Worker batch recovery after a failed attempt
 on:
   workflow_dispatch:
+    inputs:
+      diagnose_loss:
+        description: Trace live Frontend loss with Rust source and both replacements
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   runtime:
+    if: ${{ !inputs.diagnose_loss }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -43,6 +49,7 @@ jobs:
           grep -oE 'heartbeat [a-z-]+: .*' "$RUNNER_TEMP/rust.log" | grep -v ' stop-held: ' | sort > "$RUNNER_TEMP/rust.heartbeat"
           diff -u "$RUNNER_TEMP/go.heartbeat" "$RUNNER_TEMP/rust.heartbeat"
   checks:
+    if: ${{ !inputs.diagnose_loss }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -84,6 +91,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
+      - name: Instrument the disposable Worker for loss diagnostics
+        if: inputs.diagnose_loss
+        run: python3 evals/worker/testdata/batch_loss_trace.py
       - name: Build the SDK Core workflow worker and SDK activity worker
         working-directory: rust
         run: |
@@ -166,8 +176,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [buffered, inflight, timeout, stop, grace, gracekill, drain, outage, alive, late, refetch, loss, losscrash]
-        worker: [go, rust]
+        mode: ${{ fromJSON(inputs.diagnose_loss && '["loss"]' || '["buffered","inflight","timeout","stop","grace","gracekill","drain","outage","alive","late","refetch","loss","losscrash"]') }}
+        worker: ${{ fromJSON(inputs.diagnose_loss && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -213,6 +223,7 @@ jobs:
         working-directory: evals/cmd/evals
         env:
           BATCH_FLUSH_TEST: "1"
+          BATCH_LOSS_TRACE: ${{ inputs.diagnose_loss && '1' || '0' }}
         run: |
           set -euo pipefail
           mode=${{ matrix.mode }}
@@ -252,3 +263,15 @@ jobs:
             grep -F -- "--- PASS: TestBatchFailedAttempt/$mode-$worker-to-$replacement (" "$log"
             grep -E "batch failed attempt $mode $worker->$replacement checkpoint=$outcome attempt=2 saved=[2468] total=11 errors=0" "$log"
           done
+          if [[ "$BATCH_LOSS_TRACE" == 1 ]]; then
+            grep -F 'rpc=RecordActivityTaskHeartbeatRequest' "$log" | grep -F 'phase=final'
+            grep -F 'rpc=RespondActivityTaskFailedRequest' "$log" | grep -F 'phase=final'
+            grep -F 'after_hold=true' "$log"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && inputs.diagnose_loss
+        with:
+          name: batch-loss-diagnostic
+          path: ${{ runner.temp }}/flush.log
+          if-no-files-found: error
+          retention-days: 7
