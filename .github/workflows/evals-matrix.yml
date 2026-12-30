@@ -4,6 +4,10 @@ name: Evals matrix
 
 on:
   workflow_call:
+    inputs:
+      cache_only:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -71,6 +75,7 @@ jobs:
 
   # Each lane has its own all-Go baseline, so that latencies are compared on the same machine.
   lane:
+    if: ${{ !(inputs.cache_only && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     name: ${{ matrix.control }}
     needs: [go, rust]
     runs-on: ubuntu-24.04
@@ -189,7 +194,7 @@ jobs:
       contents: read
     name: All combinations passed
     needs: lane
-    if: always()
+    if: ${{ always() && !(inputs.cache_only && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

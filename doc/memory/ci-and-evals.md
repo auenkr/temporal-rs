@@ -39,7 +39,8 @@ dispatch of `evals.yml` with a matrix, and each evals job builds both servers it
 
 ### What a run checks
 
-Runs on `main` check everything. Runs on other branches compare the branch with its merge base on main
+Runs on `main` require full coverage, including verified dispatch reuse as described below.
+Runs on other branches compare the branch with its merge base on main
 (`.github/scripts/affected.py`) and check:
 
 - clippy and tests of the crates that differ, also through `Cargo.lock` or `[workspace.dependencies]`,
@@ -221,11 +222,15 @@ This covers the dedicated namespace runtime only. Unrestricted shared production
 
 ## Full CI scheduling
 
-On main and explicit full dispatches, the affected job skips before runner
-allocation. Check and the two evaluation builds can queue together. Expect
+On main dispatches and explicit full dispatches, the affected job skips
+before runner allocation. Check and the two evaluation builds can queue together. Expect
 12 successful jobs and one skipped selector on a green full run. Check uses
 the workspace, Go harness and proto comparisons. Explicit full dispatches
 also compare namespace cleanup. Cache writes remain restricted to main.
+
+On a push to main, the affected job looks for full dispatch evidence before
+the builds queue. See [main CI reuse](ci-main-dispatch-reuse.md) for the
+required evidence, trusted cache builds and focused regression proof.
 
 Limited runs still compare against origin/main. Both downstream jobs require
 a successful selector on that path. An empty package list skips Cargo package
