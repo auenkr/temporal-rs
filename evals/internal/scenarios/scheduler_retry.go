@@ -28,24 +28,19 @@ const (
 )
 
 // SchedulerRetryHandoff moves a start that is waiting for its next attempt between Go and the given History.
-// The baseline runs the same four with Go on both sides.
+// The baseline runs the same scenarios with Go on both sides.
 func SchedulerRetryHandoff(owner string) []Scenario {
 	scenario := func(name, from, to string, limit bool) Scenario {
 		return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 			return schedulerRetry(ctx, env, from, to, limit)
 		}}
 	}
-	due := func(name, from, to string) Scenario {
-		return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
-			return schedulerDue(ctx, env, from, to)
-		}}
-	}
 	// The cluster stops after the last one. Those with a limit have only just restarted Frontend by then.
 	return []Scenario{
 		scenario("scheduler_retry_limit_return", owner, cluster.Go, true),
 		scenario("scheduler_retry_limit_takeover", cluster.Go, owner, true),
-		due("scheduler_retry_due_return", owner, cluster.Go),
-		due("scheduler_retry_due_takeover", cluster.Go, owner),
+		schedulerDueHandoff("scheduler_retry_due_return", owner, cluster.Go),
+		schedulerDueHandoff("scheduler_retry_due_takeover", cluster.Go, owner),
 		scenario("scheduler_retry_return", owner, cluster.Go, false),
 		scenario("scheduler_retry_takeover", cluster.Go, owner, false),
 	}
@@ -59,10 +54,41 @@ func schedulerRetry(ctx context.Context, env *Env, from, to string, limit bool) 
 	if limit {
 		period, lead, actions = 15*time.Second, 12*time.Second, 1
 	}
-	defer retryCleanup(ctx, env, from)
-	ns, id, fire, err := retryOutage(ctx, env, from, period, lead, 0, actions)
+	if err := env.Cluster.SwapHistory(ctx, from); err != nil {
+		return err
+	}
+	defer func() {
+		// Either fails if the service is running. A scenario that failed must not stop the next one.
+		ctx := context.WithoutCancel(ctx)
+		_ = env.Cluster.StartService(ctx, "frontend")
+		_ = env.Cluster.RecoverHistory(ctx, from)
+	}()
+	id := "retry-" + uuid.NewString()
+	n, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
 	if err != nil {
 		return err
+	}
+	ns := n.NamespaceInfo.Id
+	if err := retryWarm(ctx, env, ns); err != nil {
+		return err
+	}
+	// Frontend must have stopped before the boundary.
+	if wait := time.Until(time.Now().Truncate(period).Add(period)); wait < lead {
+		time.Sleep(wait + 100*time.Millisecond)
+	}
+	if err := retrySchedule(ctx, env, id, period, actions); err != nil {
+		return err
+	}
+	_, s, err := schedulerRoot(ctx, ns, id, true)
+	if err != nil || s == nil {
+		return fmt.Errorf("created schedule %v %v", s, err)
+	}
+	fire := s.GetInfo().GetCreateTime().AsTime().Truncate(period).Add(period)
+	if err := env.Cluster.StopService("frontend"); err != nil {
+		return err
+	}
+	if !time.Now().Before(fire) {
+		return fmt.Errorf("frontend stopped after the boundary %v", fire)
 	}
 
 	// Each new attempt must be later than the one before it by Go's delay.
@@ -178,7 +204,7 @@ func schedulerRetry(ctx context.Context, env *Env, from, to string, limit bool) 
 	}
 
 	if err := eventually(ctx, time.Until(fire.Add(period+20*time.Second)), func() error {
-		_, s, err := schedulerRoot(ctx, ns, id, true)
+		_, s, err = schedulerRoot(ctx, ns, id, true)
 		if err != nil {
 			return err
 		}
@@ -187,10 +213,6 @@ func schedulerRetry(ctx context.Context, env *Env, from, to string, limit bool) 
 		}
 		return nil
 	}); err != nil {
-		return err
-	}
-	_, s, err := schedulerRoot(ctx, ns, id, true)
-	if err != nil {
 		return err
 	}
 	for n, action := range s.Info.RecentActions {
@@ -210,142 +232,12 @@ func schedulerRetry(ctx context.Context, env *Env, from, to string, limit bool) 
 	return schedulerTargetCount(ctx, ns, id, int(actions))
 }
 
-// schedulerDue keeps Frontend down until the actions of several boundaries wait, some of them for longer than
-// their catch-up window, then replaces History. No action may be missed.
-func schedulerDue(ctx context.Context, env *Env, from, to string) error {
-	const period, window, waiting, actions = 10 * time.Second, 20 * time.Second, 4, 6
-	defer retryCleanup(ctx, env, from)
-	ns, id, fire, err := retryOutage(ctx, env, from, period, 9*time.Second, window, actions)
-	if err != nil {
-		return err
-	}
-	time.Sleep(time.Until(fire.Add((waiting-1)*period + 1500*time.Millisecond)))
-	if err := env.Cluster.StopService("history"); err != nil {
-		return err
-	}
-	stopped := time.Now()
-	_, invoker, _, err := schedulerCallbackRows(ctx, ns, id)
-	if err != nil {
-		return err
-	}
-	_, s, err := schedulerRoot(ctx, ns, id, true)
-	if err != nil {
-		return err
-	}
-	starts := invoker.GetBufferedStarts()
-	if len(starts) != waiting || s.GetSchedule().GetState().GetRemainingActions() != actions-waiting || s.GetInfo().GetActionCount() != 0 || s.GetInfo().GetMissedCatchupWindow() != 0 {
-		return fmt.Errorf("%d starts are waiting, want %d: %v %v", len(starts), waiting, starts, s)
-	}
-	late := 0
-	for n, start := range starts {
-		at := fire.Add(time.Duration(n) * period)
-		if !start.GetActualTime().AsTime().Equal(at) || start.GetRunId() != "" || start.GetAttempt() < 1 || n < waiting-1 && start.GetAttempt() < 4 {
-			return fmt.Errorf("wrong start %d for %v: %v", n, at, start)
-		}
-		if stopped.Sub(at) > window {
-			late++
-		}
-		fmt.Printf("due %s to %s start %d has attempt %d after %s\n", from, to, n+1, start.GetAttempt(), stopped.Sub(at))
-	}
-	if late < 2 {
-		return fmt.Errorf("only %d starts are older than the window", late)
-	}
-	if err := env.Cluster.StartService(ctx, "frontend"); err != nil {
-		return err
-	}
-	if err := env.Cluster.RecoverHistory(ctx, to); err != nil {
-		return err
-	}
-	if err := eventually(ctx, time.Until(fire.Add(actions*period+30*time.Second)), func() error {
-		_, s, err = schedulerRoot(ctx, ns, id, true)
-		if err != nil {
-			return err
-		}
-		if s.GetInfo().GetActionCount() != actions {
-			return fmt.Errorf("waiting for %d starts %v", actions, s)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	if _, invoker, _, err = schedulerCallbackRows(ctx, ns, id); err != nil {
-		return err
-	}
-	info := s.GetInfo()
-	if len(invoker.GetBufferedStarts()) != 0 || len(info.GetRecentActions()) != actions || info.GetMissedCatchupWindow() != 0 || info.GetBufferDropped() != 0 || s.GetSchedule().GetState().GetRemainingActions() != 0 {
-		return fmt.Errorf("wrong schedule after the outage %v %v", invoker, s)
-	}
-	started := map[time.Time]time.Time{}
-	for _, action := range info.RecentActions {
-		if action.GetStartWorkflowResult().GetRunId() == "" {
-			return fmt.Errorf("action without a run %v", action)
-		}
-		started[action.GetScheduleTime().AsTime()] = action.GetActualTime().AsTime()
-	}
-	for n := range actions {
-		at := fire.Add(time.Duration(n) * period)
-		earliest := at
-		if n < waiting && starts[n].GetBackoffTime() != nil {
-			earliest = starts[n].GetBackoffTime().AsTime()
-		}
-		if started[at].Before(earliest) {
-			return fmt.Errorf("action %d started at %v, not after %v: %v", n+1, started[at], earliest, s)
-		}
-		fmt.Printf("due %s to %s action %d started %s after its boundary\n", from, to, n+1, started[at].Sub(at))
-	}
-	return schedulerTargetCount(ctx, ns, id, actions)
-}
-
-// retryOutage creates a schedule on History and stops Frontend before the first boundary, which it returns.
-func retryOutage(ctx context.Context, env *Env, from string, period, lead, window time.Duration, actions int64) (string, string, time.Time, error) {
-	var fire time.Time
-	id := "retry-" + uuid.NewString()
-	if err := env.Cluster.SwapHistory(ctx, from); err != nil {
-		return "", id, fire, err
-	}
-	n, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
-	if err != nil {
-		return "", id, fire, err
-	}
-	ns := n.NamespaceInfo.Id
-	if err := retryWarm(ctx, env, ns); err != nil {
-		return ns, id, fire, err
-	}
-	// Frontend must have stopped before the boundary.
-	if wait := time.Until(time.Now().Truncate(period).Add(period)); wait < lead {
-		time.Sleep(wait + 100*time.Millisecond)
-	}
-	if err := retrySchedule(ctx, env, id, period, window, actions); err != nil {
-		return ns, id, fire, err
-	}
-	_, s, err := schedulerRoot(ctx, ns, id, true)
-	if err != nil || s == nil {
-		return ns, id, fire, fmt.Errorf("created schedule %v %v", s, err)
-	}
-	fire = s.GetInfo().GetCreateTime().AsTime().Truncate(period).Add(period)
-	if err := env.Cluster.StopService("frontend"); err != nil {
-		return ns, id, fire, err
-	}
-	if !time.Now().Before(fire) {
-		return ns, id, fire, fmt.Errorf("frontend stopped after the boundary %v", fire)
-	}
-	return ns, id, fire, nil
-}
-
-// retryCleanup leaves both services running. A scenario that failed must not stop the next one.
-func retryCleanup(ctx context.Context, env *Env, history string) {
-	// Either fails if the service is running.
-	ctx = context.WithoutCancel(ctx)
-	_ = env.Cluster.StartService(ctx, "frontend")
-	_ = env.Cluster.RecoverHistory(ctx, history)
-}
-
 // retryWarm lets History start one workflow. Without a connection from before, a call of Go to a stopped
 // Frontend waits for an address and does not fail, so that no attempt is counted.
 // Rust creates no schedule with a shorter interval.
 func retryWarm(ctx context.Context, env *Env, ns string) error {
 	id := "warm-" + uuid.NewString()
-	if err := retrySchedule(ctx, env, id, 5*time.Second, 0, 1); err != nil {
+	if err := retrySchedule(ctx, env, id, 5*time.Second, 1); err != nil {
 		return err
 	}
 	return eventually(ctx, 15*time.Second, func() error {
@@ -361,11 +253,7 @@ func retryWarm(ctx context.Context, env *Env, ns string) error {
 }
 
 // retrySchedule has its own connection. That of env can still be backing off after Frontend was down.
-func retrySchedule(ctx context.Context, env *Env, id string, period, window time.Duration, actions int64) error {
-	policies := &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL}
-	if window > 0 {
-		policies.CatchupWindow = durationpb.New(window)
-	}
+func retrySchedule(ctx context.Context, env *Env, id string, period time.Duration, actions int64) error {
 	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
@@ -375,7 +263,7 @@ func retrySchedule(ctx context.Context, env *Env, id string, period, window time
 	return eventually(ctx, 5*time.Second, func() error {
 		_, err := c.CreateSchedule(ctx, &workflowservice.CreateScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: id, Schedule: &schedulepb.Schedule{
 			Spec:     &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(period)}}},
-			Policies: policies,
+			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
 			State:    &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: actions},
 			Action:   &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{WorkflowId: id + "-target", WorkflowType: &commonpb.WorkflowType{Name: "retry"}, TaskQueue: &taskqueuepb.TaskQueue{Name: id}}}},
 		}})
