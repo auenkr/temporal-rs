@@ -1,0 +1,87 @@
+name: History tiered replication acknowledgement
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        peers: [go, sender]
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_PLUGIN: postgres12
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      NATIVE_STREAM: 'true'
+      TIERED_ACK: 'true'
+      RESTORE_RUST_PEERS: ${{ matrix.peers }}
+      DYNAMIC_CONFIG: config/global-restore.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - uses: ./.github/actions/go-server-tools
+      - name: Build native stream probe
+        working-directory: evals
+        run: |
+          mkdir -p "$RESULTS"
+          go build -o ../bin/evals ./cmd/evals
+      - if: matrix.peers == 'sender'
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server --bin temporal-server
+      - name: Compare native ACK and split checkpoint replay
+        working-directory: evals
+        shell: bash
+        run: |
+          scripts/setup-postgres.sh global_active visibility_active
+          scripts/setup-postgres.sh global_standby visibility_standby
+          cat config/replication-poll.yaml >> "$DYNAMIC_CONFIG"
+          printf '\nhistory.enableTransitionHistory:\n  - value: false\nhistory.EnableReplicationTaskTieredProcessing:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
+          cp "$DYNAMIC_CONFIG" "$RESULTS/"
+          ../bin/evals global-restore 2>&1 | tee "$RESULTS/tiered.log"
+          test "$(grep -c '^tiered SQL epoch=' "$RESULTS/tiered.log")" = 2
+          grep -F 'direct History replay' "$RESULTS/tiered.log"
+          grep -F 'native ack epoch=' "$RESULTS/tiered.log"
+      - name: Check replication sender guards
+        if: always() && matrix.peers == 'sender'
+        working-directory: rust
+        run: cargo test --locked -p temporal-history --lib handler::replication::
+      - name: Check probe and sender formatting
+        if: always()
+        run: |
+          gofmt -d evals/cmd/evals/{native_stream,native_tiered,replication_poll_live}.go > "$RUNNER_TEMP/go.diff"
+          cat "$RUNNER_TEMP/go.diff"
+          cd rust
+          rustfmt --edition 2024 --check crates/temporal-history/src/handler/replication.rs
+          test ! -s "$RUNNER_TEMP/go.diff"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: tiered-${{ matrix.peers }}
+          path: results
