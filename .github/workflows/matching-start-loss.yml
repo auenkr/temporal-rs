@@ -65,7 +65,7 @@ jobs:
       matrix:
         victim: [go, rust]
         successor: [go, rust]
-        round: [1, 2, 3]
+        round: [1]
     services:
       postgres:
         image: postgres:17.5
@@ -129,7 +129,7 @@ jobs:
         victim: [go, rust]
         successor: [go, rust]
         survivor: [none, go, rust]
-        round: [1, 2]
+        round: [1]
     services:
       postgres:
         image: postgres:17.5

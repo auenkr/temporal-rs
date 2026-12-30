@@ -38,7 +38,7 @@ type forwardedStart struct {
 
 	root, child string // hosts
 	original    chan pollResult
-	outcome     string // of the first poll after the crash, if its host survives
+	outcome     string // of the first poll, if its host survives
 }
 
 type pollResult struct {
@@ -424,26 +424,16 @@ func TestMatchingForwardedStartLoss(t *testing.T) {
 	check(serving(recovery, crashed))
 	t.Logf("%s to %s, survivor %s: serves after %v", victim, successor, survivor, time.Since(crash))
 
-	// The first poll of a surviving child is the only worker until it ends.
+	settled := make(chan struct{})
 	for _, c := range cases {
-		started, activity := false, c.kind != "workflow"
+		activity := c.kind != "workflow"
 		l.polls[c.queue] = func(ctx context.Context) (*polled, error) {
-			if c.lost == "root" && !started {
-				started = true
+			// A surviving child forwards each poll only once. After an error it keeps the poll to
+			// itself until the poll expires, so another worker has to come when there is a root.
+			if c.lost == "root" {
 				select {
-				case result := <-c.original:
-					switch {
-					case result.err != nil:
-						c.outcome = "original poll failed: " + result.err.Error()
-					case result.task == nil:
-						c.outcome = "original poll empty"
-					default:
-						c.outcome = fmt.Sprintf("original poll got attempt %d", result.task.attempt)
-					}
-					c.outcome += fmt.Sprintf(" after %.1fs", time.Since(crash).Seconds())
-					return result.task, result.err
+				case <-settled:
 				case <-ctx.Done():
-					c.outcome = "original poll still waits"
 					return nil, ctx.Err()
 				}
 			}
@@ -454,9 +444,10 @@ func TestMatchingForwardedStartLoss(t *testing.T) {
 			return direct(ctx, c)
 		}
 	}
-	// Ownership returns while the workers already try.
-	settled := make(chan time.Time, 1)
+	// Ownership returns while the other workers already try.
+	var ready time.Time
 	go func() {
+		defer close(settled)
 		for recovery.Err() == nil {
 			ok := true
 			for _, c := range cases {
@@ -476,7 +467,7 @@ func TestMatchingForwardedStartLoss(t *testing.T) {
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
-		settled <- time.Now()
+		ready = time.Now()
 	}()
 	arrivals, failures := map[*lostStart]time.Time{}, map[*lostStart]error{}
 	var lock sync.Mutex
@@ -487,7 +478,7 @@ func TestMatchingForwardedStartLoss(t *testing.T) {
 		arrivals[c], failures[c] = arrived, err
 		return nil
 	})
-	ready := <-settled
+	<-settled
 	t.Logf("%s to %s, survivor %s: owners settled after %v", victim, successor, survivor, ready.Sub(crash))
 	relay.lock.Lock()
 	defer relay.lock.Unlock()
@@ -520,8 +511,22 @@ func TestMatchingForwardedStartLoss(t *testing.T) {
 		if want := c.wantedStarts(); !slices.Equal(starts, want) {
 			t.Errorf("%s: History answered %v, want %v", name, starts, want)
 		}
-		if c.lost == "root" && c.kind != "once" && !strings.HasPrefix(c.outcome, "original poll got attempt 2") {
-			t.Errorf("%s: %s", name, c.outcome)
+		if c.lost == "root" {
+			select {
+			case result := <-c.original:
+				c.outcome = fmt.Sprintf("original poll ended with %v, %v", result.task, result.err)
+				t.Errorf("%s: %s", name, c.outcome)
+			default:
+				c.outcome = "original poll still waits"
+			}
+		}
+		// The poll that had the task ended, and so did the call of History that brought it.
+		if c.lost == "child" && !c.stored && c.point == historyReply {
+			if !slices.ContainsFunc(relay.calls[c.queue], func(call string) bool {
+				return strings.HasPrefix(call, "after Add") && strings.Contains(call, " Canceled ")
+			}) {
+				t.Errorf("%s: History did not get Canceled for the lost task", name)
+			}
 		}
 		t.Logf("RESULT %s-%s-%s %s recovered=%.1fs %q calls=%q", victim, successor, survivor, name, delay.Seconds(), c.outcome, relay.calls[c.queue])
 	}
