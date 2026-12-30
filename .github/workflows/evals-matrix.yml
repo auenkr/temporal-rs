@@ -78,7 +78,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Listed again in the job `complete`.
+        # Listed again in verify-evals.sh.
         include:
           - control: baseline
             rust: ""
@@ -174,15 +174,19 @@ jobs:
         env:
           RUST_SERVER: ${{ github.workspace }}/bin/temporal-server-worker-batch
         run: bash scripts/production-matrix.sh isolated-worker "$CONTROL" $RUST_SERVICES
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Publish evals attempt ${{ github.run_attempt }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: evals-${{ matrix.control }}
+          name: evals-${{ matrix.control }}-attempt-${{ github.run_attempt }}
           path: results
           if-no-files-found: error
 
   # A green run must mean that every combination ran, also after someone edits the list of lanes.
   complete:
+    permissions:
+      actions: read
+      contents: read
     name: All combinations passed
     needs: lane
     if: always()
@@ -193,43 +197,17 @@ jobs:
         with:
           pattern: evals-*
           path: results
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: verifier
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Identify the producing attempt of each lane
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > "$RUNNER_TEMP/evals-jobs.json"
       - name: Check the result of every combination
-        shell: bash
         env:
           LANES: ${{ needs.lane.result }}
-        run: |
-          failed=0
-          want=
-          check() {
-            local file=results/evals-$1/$2.json rust=$3 names
-            if ! names=$(jq -ce --arg rust "$rust" '
-              select(.status == "passed" and (.scenarios | length) > 0 and all(.scenarios[]; .status == "passed"))
-              | select(([.services | to_entries[] | select(.value.impl == "rust") | .key] | sort | join(" ")) == $rust)
-              | [.scenarios[].name] | sort' "$file"); then
-              echo "::error::$1: $2.json is missing, did not pass or ran other services than Rust '$rust'"
-              failed=1
-              return
-            fi
-            want=${want:-$names}
-            if [[ "$names" != "$want" ]]; then
-              echo "::error::$1: $2.json has other scenarios than the first run"
-              failed=1
-            fi
-            echo "- $2 in lane $1: $(jq length <<< "$names") scenarios passed, Rust: ${rust:-none}" | tee -a "$GITHUB_STEP_SUMMARY"
-          }
-          while IFS=: read -r control rust; do
-            check "$control" baseline ""
-            if [[ -n "$rust" ]]; then check "$control" "$control" "$rust"; fi
-            check "$control" "worker_$control" "${rust:+$rust }worker"
-          done <<'LANES'
-          baseline:
-          rust_frontend:frontend
-          rust_history:history
-          rust_matching:matching
-          rust_frontend_history:frontend history
-          rust_frontend_matching:frontend matching
-          rust_history_matching:history matching
-          rust_together:frontend history matching
-          LANES
-          [[ "$LANES" == success ]] || { echo "::error::The lanes ended with $LANES"; failed=1; }
-          exit "$failed"
+        run: bash verifier/.github/scripts/verify-evals.sh

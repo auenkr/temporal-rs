@@ -140,6 +140,9 @@ jobs:
 
   # Runs beside the checks. The run is green only if both are. Skipped if the branch cannot change the result.
   evals:
+    permissions:
+      contents: read
+      actions: read
     needs: affected
     if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || inputs.full || (needs.affected.result == 'success' && needs.affected.outputs.evals == 'true')) }}
     uses: ./.github/workflows/evals-matrix.yml

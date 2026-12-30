@@ -1,0 +1,82 @@
+name: Evals attempt proof
+on:
+  push:
+    branches: [wip/dec30-evals-attempts-74d5beb0d]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lane:
+    name: ${{ matrix.control }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        control: [baseline, rust_frontend, rust_history, rust_matching, rust_frontend_history, rust_frontend_matching, rust_history_matching, rust_together]
+    steps:
+      - name: Write a minimal comparison
+        env:
+          CONTROL: ${{ matrix.control }}
+        run: |
+          mkdir results
+          rust=${CONTROL#rust_}
+          rust=${rust//_/ }
+          if [[ $CONTROL == baseline ]]; then rust=''; fi
+          if [[ $CONTROL == rust_together ]]; then rust='frontend history matching'; fi
+          report() {
+            jq -n --arg sha "$GITHUB_SHA" --arg rust "$2" '
+              {commit:$sha,status:"passed",scenarios:[{name:"probe",status:"passed"}],
+              services: (["frontend","history","matching","worker"] | map(. as $s | {key:$s,value:{impl:(if ($rust|split(" ")|index($s)) then "rust" else "go" end)}}) | from_entries)}' > "results/$1.json"
+          }
+          report baseline ""
+          if [[ -n $rust ]]; then report "$CONTROL" "$rust"; fi
+          report "worker_$CONTROL" "${rust:+$rust }worker"
+          if [[ $CONTROL == baseline && $GITHUB_RUN_ATTEMPT == 1 ]]; then
+            sed -i 's/passed/failed/g' results/worker_baseline.json
+            echo 'Intentional first-attempt failure'
+            exit 1
+          fi
+      - name: Publish evals attempt ${{ github.run_attempt }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: evals-${{ matrix.control }}-attempt-${{ github.run_attempt }}
+          path: results
+          if-no-files-found: error
+
+  # A green run must mean that every combination ran, also after someone edits the list of lanes.
+  complete:
+    permissions:
+      actions: read
+      contents: read
+    name: All combinations passed
+    needs: lane
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: evals-*
+          path: results
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: verifier
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Identify the producing attempt of each lane
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > "$RUNNER_TEMP/evals-jobs.json"
+      - name: Check the result of every combination
+        env:
+          LANES: ${{ needs.lane.result }}
+        run: bash verifier/.github/scripts/verify-evals.sh
+      - name: Require the new baseline and all seven original lanes
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 2
+          test -f results/evals-baseline-attempt-1/worker_baseline.json
+          test -f results/evals-baseline-attempt-2/worker_baseline.json
+          test "$(find results -mindepth 1 -maxdepth 1 -name '*-attempt-1' | wc -l)" = 8
+          bash verifier/.github/scripts/test-evals-attempts.sh
