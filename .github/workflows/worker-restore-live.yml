@@ -4,7 +4,7 @@ on:
     inputs:
       path:
         type: choice
-        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap, startup-remote, peer-outage, peer-discovery, peer-rotation, peer-exclusion, peer-rejoin, peer-midjoin, peer-midtakeover, peer-lag, lag-takeover, lag-effects, lag-drain]
+        options: [rust-rust, both, go-rust, rust-go, compose, routing, overlap, shared, compete, discovery, transport, ring, transfer, mixed-transfer, startup, startup-routing, startup-overlap, startup-remote, peer-outage, peer-discovery, peer-rotation, peer-exclusion, peer-rejoin, peer-midjoin, peer-midtakeover, peer-lag, lag-takeover, lag-effects, lag-drain, lag-ack]
         default: rust-rust
 permissions:
   contents: read
@@ -35,18 +35,19 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       EVALS_SCENARIO: restore_live
       DYNAMIC_CONFIG: config/operator-lifecycle.yaml
-      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-lag' || inputs.path == 'lag-takeover' || inputs.path == 'lag-effects' || inputs.path == 'lag-drain') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
-      RESTORE_DRAIN: ${{ inputs.path == 'lag-drain' }}
-      RESTORE_EFFECTS: ${{ inputs.path == 'lag-drain' || inputs.path == 'lag-effects' }}
-      RESTORE_LAG_TAKEOVER: ${{ inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' }}
-      RESTORE_LAG: ${{ inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' }}
+      RESTORE_CASE: ${{ (inputs.path == 'startup-remote' || inputs.path == 'peer-outage' || inputs.path == 'peer-discovery' || inputs.path == 'peer-rotation' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-lag' || inputs.path == 'lag-takeover' || inputs.path == 'lag-effects' || inputs.path == 'lag-drain' || inputs.path == 'lag-ack') && 'transport' || (inputs.path == 'transfer' || inputs.path == 'mixed-transfer') && 'ring' || inputs.path || 'compete' }}
+      RESTORE_ACK: ${{ inputs.path == 'lag-ack' }}
+      RESTORE_DRAIN: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' }}
+      RESTORE_EFFECTS: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' }}
+      RESTORE_LAG_TAKEOVER: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' }}
+      RESTORE_LAG: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' }}
       RESTORE_MIDTAKEOVER: ${{ inputs.path == 'peer-midtakeover' }}
       RESTORE_MIDJOIN: ${{ inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' }}
       RESTORE_REJOIN: ${{ inputs.path == 'peer-rejoin' }}
       RESTORE_EXCLUDE: ${{ inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' }}
       RESTORE_ROTATE: ${{ inputs.path == 'peer-rotation' }}
       RESTORE_DISCOVER_PEERS: ${{ inputs.path == 'peer-discovery' }}
-      RESTORE_OUTAGE: ${{ inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
+      RESTORE_OUTAGE: ${{ inputs.path == 'lag-ack' || inputs.path == 'lag-drain' || inputs.path == 'lag-effects' || inputs.path == 'lag-takeover' || inputs.path == 'peer-lag' || inputs.path == 'peer-midtakeover' || inputs.path == 'peer-midjoin' || inputs.path == 'peer-rejoin' || inputs.path == 'peer-exclusion' || inputs.path == 'peer-rotation' || inputs.path == 'peer-outage' }}
       RESTORE_REMOTE_STARTUP: ${{ inputs.path == 'startup-remote' }}
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
       RESTORE_MIXED: ${{ inputs.path == 'mixed-transfer' }}
@@ -241,6 +242,8 @@ jobs:
             export DYNAMIC_CONFIG=config/global-restore.yaml
             root="$RESULTS"
             failed=0
+            limit=8m
+            if [[ "$RESTORE_ACK" == true ]]; then limit=10m; fi
             sides=(go rust)
             if [[ "$RESTORE_EFFECTS" == true ]]; then sides=(go-go go rust); fi
             if [[ "$RESTORE_REMOTE_STARTUP" == true ]]; then sides=(rust); fi
@@ -251,7 +254,7 @@ jobs:
               for cluster in active standby; do
                 scripts/setup-postgres.sh "global_$cluster" "visibility_$cluster"
               done
-              if ! ../bin/lifecycle.test -test.v -test.timeout=8m -test.run '^TestRestoreTransport$' 2>&1 | tee "$RESULTS/lifecycle.log" ||
+              if ! ../bin/lifecycle.test -test.v -test.timeout="$limit" -test.run '^TestRestoreTransport$' 2>&1 | tee "$RESULTS/lifecycle.log" ||
                  ! grep -F -- '--- PASS: TestRestoreTransport' "$RESULTS/lifecycle.log"; then
                 failed=1
                 tail -n 12 "$RESULTS"/namespace-logs/*scoped* || true
