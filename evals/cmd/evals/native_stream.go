@@ -32,6 +32,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		return err
 	}
 	defaults := os.Getenv("NATIVE_STANDBY") == "true"
+	swapSender := os.Getenv("TIERED_SENDER_SWAP") == "true"
 	limit := 90 * time.Second
 	if defaults {
 		limit = 7 * time.Minute
@@ -54,7 +55,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		return err
 	}
 	req := smokeStartRequest(name)
-	if defaults {
+	if defaults || swapSender {
 		req.WorkflowExecutionTimeout = durationpb.New(20 * time.Minute)
 	}
 	req.WorkflowId = shardOnePrefixed(desc.NamespaceInfo.Id, "native-")
@@ -126,6 +127,14 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 				if task.Priority != enums.TASK_PRIORITY_HIGH {
 					return nil, fmt.Errorf("unexpected task priority %v", task.Priority)
 				}
+				if swapSender {
+					raw := task.RawTaskInfo
+					if raw == nil || raw.TaskId != task.SourceTaskId || raw.TaskType != enums.TASK_TYPE_REPLICATION_HISTORY ||
+						raw.NamespaceId != attrs.NamespaceId || raw.WorkflowId != attrs.WorkflowId || raw.RunId != attrs.RunId ||
+						!proto.Equal(raw.VisibilityTime, task.VisibilityTime) {
+						return nil, fmt.Errorf("missing or inconsistent raw HistoryV2 task %d", task.SourceTaskId)
+					}
+				}
 				if held == nil {
 					held = task
 				} else if pauseLow && followup == nil && task.SourceTaskId > held.SourceTaskId {
@@ -180,12 +189,41 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if tiered {
 		next = split[0]
 	}
-	if _, err := source.CloseShard(ctx, &history.CloseShardRequest{ShardId: 1}); err != nil {
+	if swapSender {
+		if !pauseLow || signal == nil || len(active.peers) != 2 || os.Getenv("NATIVE_SOURCE_SWAP") == "" {
+			return fmt.Errorf("tiered replacement requires isolated active History and split signal checkpoint")
+		}
+		from, to := "go", "rust"
+		if os.Getenv("RESTORE_RUST_PEERS") == "sender" {
+			from, to = "rust", "go"
+		}
+		if err := replaceDeliveryPeer(ctx, active, from, to, "tiered-replacement", 0, "history", "7234"); err != nil {
+			return err
+		}
+		conn.ResetConnectBackoff()
+		if err := awaitRestore(ctx, "replacement owns active workflow", func(call context.Context) error {
+			_, err := fullLocalHistory(call, active.workflow, name, run)
+			return err
+		}); err != nil {
+			return err
+		}
+	} else if _, err := source.CloseShard(ctx, &history.CloseShardRequest{ShardId: 1}); err != nil {
 		return err
 	}
 	replay, err := read()
-	if err != nil || !proto.Equal(first, replay) {
-		return fmt.Errorf("unacknowledged task %d not replayed: %v", first.SourceTaskId, err)
+	if err != nil {
+		return fmt.Errorf("replay task %d: %w", first.SourceTaskId, err)
+	}
+	if swapSender && os.Getenv("RESTORE_RUST_PEERS") == "sender" {
+		items := first.GetHistoryTaskAttributes().VersionHistoryItems
+		if len(items) != 1 || items[0].EventId != 2 || signal.RawTaskInfo.NextEventId != 4 {
+			return fmt.Errorf("unexpected original version history %v", items)
+		}
+		first = proto.Clone(first).(*replication.ReplicationTask)
+		first.GetHistoryTaskAttributes().VersionHistoryItems[0].EventId = 3
+	}
+	if !proto.Equal(first, replay) {
+		return fmt.Errorf("unacknowledged task changed: want %v got %v", first, replay)
 	}
 	current, cursor, err := pollCheckpoint(ctx)
 	if err != nil || current <= epoch || cursor != next {

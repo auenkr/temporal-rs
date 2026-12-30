@@ -1,5 +1,7 @@
 name: History tiered replication acknowledgement
 on:
+  push:
+    branches: [t3/codex-history-lane-ack]
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,6 +36,8 @@ jobs:
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
       TIERED_PAUSE_LOW: 'true'
+      TIERED_SENDER_SWAP: 'true'
+      NATIVE_SOURCE_SWAP: ${{ matrix.peers }}
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
       DYNAMIC_CONFIG: config/global-restore.yaml
     steps:
@@ -51,7 +55,7 @@ jobs:
         run: |
           mkdir -p "$RESULTS"
           go build -o ../bin/evals ./cmd/evals
-      - if: matrix.peers == 'sender'
+      - name: Build Rust History for either side of replacement
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
@@ -68,6 +72,7 @@ jobs:
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/tiered.log"
           test "$(grep -c '^tiered SQL epoch=' "$RESULTS/tiered.log")" = 3
           grep -F 'paused LOW advanced' "$RESULTS/tiered.log"
+          grep -F 'delivery history ' "$RESULTS/tiered.log"
           grep -F 'direct History replay' "$RESULTS/tiered.log"
           grep -F 'native ack epoch=' "$RESULTS/tiered.log"
       - name: Check replication sender guards

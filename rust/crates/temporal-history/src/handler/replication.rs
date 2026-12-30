@@ -510,7 +510,6 @@ impl Sender {
                 }));
             }
         }
-        let key = task.workflow_key;
         if let TaskKind::SyncActivity {
             version,
             scheduled_event_id,
@@ -521,6 +520,7 @@ impl Sender {
             if !target_clusters.is_empty() && !target_clusters.contains(&self.remote) {
                 return Ok(None);
             }
+            let key = task.workflow_key;
             let info = ReplicationTaskInfo {
                 task_type: TaskType::ReplicationSyncActivity as i32,
                 task_id: task.task_id,
@@ -534,18 +534,25 @@ impl Sender {
             return super::replication_sync::convert(&*self.shard, info, task.visibility_time)
                 .await;
         }
+        let raw = if self.lanes.len() == 2 && matches!(task.kind, TaskKind::HistoryReplication(_)) {
+            crate::tasks::serialization::to_replication(&task)?
+        } else {
+            None
+        };
         let TaskKind::HistoryReplication(history) = task.kind else {
             return Err(Error::NotPorted("outbound non-HistoryV2 replication"));
         };
         if !history.target_clusters.is_empty() && !history.target_clusters.contains(&self.remote) {
             return Ok(None);
         }
+        let key = task.workflow_key;
         let next_event_id = history.next_event_id;
         let mut payload = HistoryReader {
             shard: &*self.shard,
         }
         .read(key, history, task.task_id, task.visibility_time)
         .await?;
+        payload.raw_task_info = raw;
         if self.lanes.len() == 2
             && let Some(Attributes::HistoryTaskAttributes(attrs)) = &mut payload.attributes
             && attrs.base_execution_info.is_none()
