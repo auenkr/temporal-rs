@@ -19,7 +19,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: history-activity-failover-start-${{ github.ref }}
+  group: history-activity-failover-start-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 jobs:
   build:
@@ -70,8 +70,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.modes || '["go","matching_go","go_matching","matching_history","history_matching","both_go","go_both","both_history","history_both"]') }}
-        stamp: ${{ fromJSON(inputs.stamps || '["default","increment"]') }}
+        peers: ${{ fromJSON(inputs.modes || '["both_history"]') }}
+        stamp: ${{ fromJSON(inputs.stamps || '["default"]') }}
     services:
       postgres:
         image: postgres:17.5

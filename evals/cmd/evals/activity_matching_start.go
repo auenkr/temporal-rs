@@ -257,7 +257,14 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 				return err
 			}
 		}
-		return nil
+		// Matching refreshes its namespaces every second and does not tell when. Until then a poll
+		// of the old owner reaches History, which rejects it, and Matching stores the task again.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+			return nil
+		}
 	}
 	// Moves the namespace long after an attempt was due, and measures until Matching of the new
 	// owner created its task. The time includes the refresh of the namespaces, every second.
