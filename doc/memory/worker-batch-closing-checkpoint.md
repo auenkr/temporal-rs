@@ -93,3 +93,26 @@ winning request ID atomically with the effect, available across failover.
 An unmodified Go successor cannot consume a Rust-private manifest. Keep
 the live gate open until a shared design passes all four directions and an
 unrelated-closure control without changing query semantics.
+
+## An incomplete page also blocks later completed pages
+
+[Focused Actions 52837126206](https://github.com/auenkr/temporal-rs/actions/runs/52837126206/job/163561184979)
+on `1c8ed5356` passed all three tests per Worker, formatting, the six
+serialized checkpoint comparisons and the 27 cancellation IDs per Worker.
+The earlier run 52836407545 missed the first Rust call in log extraction
+because the serial test label shared its line. The parser now retains it.
+
+With two targets per page, feed successes from pages 0, 0, 1, 2, 2, 1.
+Both Workers serialize success counts 0, 2, 2, 2, 2, 6. After five results
+page 2 is complete but page 1 has only one result. The saved token is
+still `2` and current page is 1, identical to the state after two results.
+The final result advances through both pages together to token `6`, page 3.
+This tests result ordering directly. It does not claim the live failure
+observed five cancellations or that visibility always removes those rows.
+
+The heartbeat fields cannot distinguish these two interruption points.
+More frequent saves of the same progress cannot recover the three results.
+Counting the later page without recording its membership would also risk
+double counting when the cursor replays it. A Rust-only counter adjustment
+would diverge from Go. Keep the [strict live gate](worker-batch-count-parity.md)
+at eleven and require an unrelated-closure control for a shared repair.
