@@ -264,7 +264,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	rootSizes := []int{1, 2, 3, 7, 17}
 	signaled := tail == "signal"
 	if signaled {
-		rootSizes = []int{1, 2}
+		rootSizes = []int{1, 2, 3}
 	} else if focusedTail {
 		rootSizes = nil
 	}
@@ -294,8 +294,19 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 				if signaled {
 					stored, err := read(ctx, target, run)
-					if err != nil || stored.GetExecutionInfo().GetSignalCount() != 1 || len(stored.GetBufferedEvents()) != 0 ||
-						!slices.Equal(snapshot.SignalRequestedIds, []string{run.RunId}) || !slices.Equal(stored.SignalRequestedIds, snapshot.SignalRequestedIds) {
+					var ids []string
+					for _, event := range events.Events {
+						if signal := event.GetWorkflowExecutionSignaledEventAttributes(); signal != nil {
+							ids = append(ids, signal.RequestId)
+						}
+					}
+					slices.Sort(ids)
+					sourceIDs := slices.Clone(snapshot.SignalRequestedIds)
+					storedIDs := slices.Clone(stored.GetSignalRequestedIds())
+					slices.Sort(sourceIDs)
+					slices.Sort(storedIDs)
+					if err != nil || stored.GetExecutionInfo().GetSignalCount() != int64(len(ids)) || len(stored.GetBufferedEvents()) != 0 ||
+						!slices.Equal(sourceIDs, ids) || !slices.Equal(storedIDs, ids) {
 						return fmt.Errorf("signal state count=%d source IDs=%v stored IDs=%v: %v", stored.GetExecutionInfo().GetSignalCount(), snapshot.SignalRequestedIds, stored.GetSignalRequestedIds(), err)
 					}
 				}
@@ -1594,11 +1605,24 @@ func closedSnapshotRoot(ctx context.Context, active *restoreCluster, name, ns st
 			FailWorkflowExecutionCommandAttributes: &command.FailWorkflowExecutionCommandAttributes{Failure: reason},
 		}}
 	}
-	signal := &wf.SignalWorkflowExecutionRequest{
-		Namespace: name, WorkflowExecution: run, SignalName: "snapshot-input", Input: result,
-		Identity: req.Identity, RequestId: run.RunId, Header: &common.Header{Fields: map[string]*common.Payload{"trace": result.Payloads[0]}},
-	}
-	deliver := func() error {
+	var signals []*wf.SignalWorkflowExecutionRequest
+	multiple := signaled && tasks == 3
+	sendSignal := func() error {
+		if len(signals) > 0 {
+			if _, err := active.workflow.SignalWorkflowExecution(ctx, signals[0]); err != nil {
+				return err
+			}
+		}
+		signal := &wf.SignalWorkflowExecutionRequest{
+			Namespace: name, WorkflowExecution: run, SignalName: "snapshot-input", Input: result,
+			Identity: req.Identity, RequestId: run.RunId, Header: &common.Header{Fields: map[string]*common.Payload{"trace": result.Payloads[0]}},
+		}
+		if multiple {
+			signal.RequestId = fmt.Sprintf("%s-%02d", run.RunId, 99-len(signals))
+			signal.Input = successorInput()
+			signal.Input.Payloads[0].Data = []byte(fmt.Sprintf("%q", signal.RequestId))
+		}
+		signals = append(signals, signal)
 		for range 2 {
 			if _, err := active.workflow.SignalWorkflowExecution(ctx, signal); err != nil {
 				return err
@@ -1606,12 +1630,20 @@ func closedSnapshotRoot(ctx context.Context, active *restoreCluster, name, ns st
 		}
 		return nil
 	}
-	if signaled && tasks == 1 {
-		if err := deliver(); err != nil {
-			return nil, nil, err
+	deliver := func() error {
+		if multiple {
+			if err := sendSignal(); err != nil {
+				return err
+			}
 		}
+		return sendSignal()
 	}
 	for index := range tasks {
+		if signaled && (tasks == 1 || multiple) {
+			if err := deliver(); err != nil {
+				return nil, nil, err
+			}
+		}
 		task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
 		if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || len(task.GetTaskToken()) == 0 {
 			return nil, nil, fmt.Errorf("poll root %s task %d: %v", run.RunId, index, err)
@@ -1631,18 +1663,24 @@ func closedSnapshotRoot(ctx context.Context, active *restoreCluster, name, ns st
 		}
 	}
 	events, err := fullLocalHistory(ctx, active.workflow, name, run)
-	count := 2 + 3*tasks
-	if signaled {
-		count++
-	}
+	count := 2 + 3*tasks + len(signals)
 	if err != nil || len(events.GetEvents()) != count {
 		return nil, nil, fmt.Errorf("root history length %d: %v", len(events.GetEvents()), err)
 	}
 	if signaled {
-		attrs := events.Events[2*tasks].GetWorkflowExecutionSignaledEventAttributes()
-		if attrs.GetSignalName() != signal.SignalName || attrs.RequestId != signal.RequestId || attrs.Identity != signal.Identity ||
-			!proto.Equal(attrs.Input, signal.Input) || !proto.Equal(attrs.Header, signal.Header) || attrs.ExternalWorkflowExecution != nil {
-			return nil, nil, fmt.Errorf("incorrect signal history: %v", events)
+		positions := []int{2 * tasks}
+		if multiple {
+			positions = []int{2, 3, 6, 7, 9, 10, 13, 14, 16, 17}
+		}
+		if len(positions) != len(signals) {
+			return nil, nil, fmt.Errorf("expected %d signals, sent %d", len(positions), len(signals))
+		}
+		for index, signal := range signals {
+			attrs := events.Events[positions[index]].GetWorkflowExecutionSignaledEventAttributes()
+			if attrs.GetSignalName() != signal.SignalName || attrs.RequestId != signal.RequestId || attrs.Identity != signal.Identity ||
+				!proto.Equal(attrs.Input, signal.Input) || !proto.Equal(attrs.Header, signal.Header) || attrs.ExternalWorkflowExecution != nil {
+				return nil, nil, fmt.Errorf("incorrect signal %d history: %v", index, events)
+			}
 		}
 	}
 	last := events.Events[len(events.Events)-1]

@@ -21,8 +21,8 @@ enum RootBatch {
     ChildStart,
     DelayedSchedule,
     TaskStart,
-    InputReceived,
-    InputCompletion,
+    InputReceived(i64),
+    InputCompletion(i64),
     TaskCompletion,
     Termination,
     RunTimeout,
@@ -80,6 +80,19 @@ impl RootBatch {
             WorkflowExecutionStatus::TimedOut => Self::RunTimeout,
             _ => Self::TaskStart,
         }
+    }
+
+    fn check_completion(self, done: &HistoryEvent) -> Result<()> {
+        let task = WorkflowTaskCompletedEventAttributes::of(done)?;
+        let schedule = match self {
+            Self::InputCompletion(id) => id,
+            _ => done.event_id - 2,
+        };
+        let started = done.event_id - 1;
+        if task.scheduled_event_id != schedule || task.started_event_id != started {
+            return Err(Error::unavailable("unexpected snapshot task chain"));
+        }
+        Ok(())
     }
 
     fn validate(
@@ -245,17 +258,24 @@ impl RootBatch {
                 WorkflowExecutionTerminatedEventAttributes::of(close)?;
                 Ok(Self::Closed)
             }
-            (Self::TaskStart, [request]) if last == 6 && request.event_id == 3 => {
+            (Self::TaskStart | Self::InputReceived(_), [request])
+                if request.event_type() == EventType::WorkflowExecutionSignaled
+                    || (last == 6 && request.event_id == 3) =>
+            {
                 Self::task_input(request, status)?;
-                Ok(Self::InputReceived)
+                let scheduled = match self {
+                    Self::InputReceived(id) => id,
+                    _ => request.event_id - 1,
+                };
+                Ok(Self::InputReceived(scheduled))
             }
-            (Self::InputReceived, [start])
+            (Self::InputReceived(scheduled), [start])
                 if start.event_type() == EventType::WorkflowTaskStarted =>
             {
-                if WorkflowTaskStartedEventAttributes::of(start)?.scheduled_event_id != 2 {
+                if WorkflowTaskStartedEventAttributes::of(start)?.scheduled_event_id != scheduled {
                     return Err(invalid());
                 }
-                Ok(Self::InputCompletion)
+                Ok(Self::InputCompletion(scheduled))
             }
             (Self::TaskStart, [start]) if start.event_type() == EventType::WorkflowTaskStarted => {
                 let task = WorkflowTaskStartedEventAttributes::of(start)?;
@@ -264,34 +284,28 @@ impl RootBatch {
                 }
                 Ok(Self::TaskCompletion)
             }
-            (Self::TaskCompletion, [done, request, schedule])
-                if last == 9
+            (Self::TaskCompletion | Self::InputCompletion(_), [done, inputs @ .., schedule])
+                if !inputs.is_empty()
                     && expected_successor.is_empty()
-                    && done.event_id == 4
                     && done.event_type() == EventType::WorkflowTaskCompleted
                     && schedule.event_type() == EventType::WorkflowTaskScheduled =>
             {
-                let task = WorkflowTaskCompletedEventAttributes::of(done)?;
-                if task.scheduled_event_id != 2 || task.started_event_id != 3 {
+                self.check_completion(done)?;
+                if status == WorkflowExecutionStatus::Canceled
+                    && (last != 9 || done.event_id != 4 || inputs.len() != 1)
+                {
                     return Err(invalid());
                 }
-                Self::task_input(request, status)?;
+                for input in inputs {
+                    Self::task_input(input, status)?;
+                }
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
                 Ok(Self::TaskStart)
             }
-            (Self::TaskCompletion | Self::InputCompletion, [done, next])
+            (Self::TaskCompletion | Self::InputCompletion(_), [done, next])
                 if done.event_type() == EventType::WorkflowTaskCompleted =>
             {
-                let task = WorkflowTaskCompletedEventAttributes::of(done)?;
-                let schedule = if self == Self::InputCompletion {
-                    2
-                } else {
-                    done.event_id - 2
-                };
-                let started = done.event_id - 1;
-                if task.scheduled_event_id != schedule || task.started_event_id != started {
-                    return Err(invalid());
-                }
+                self.check_completion(done)?;
                 if next.event_id < last && next.event_type() == EventType::WorkflowTaskScheduled {
                     WorkflowTaskScheduledEventAttributes::of(next)?;
                     return Ok(Self::TaskStart);
@@ -918,8 +932,10 @@ impl WorkflowApi {
             && !info.has_retry_policy
             && !info.cancel_requested
             && info.attempt == 1
-            && info.signal_count == 1
-            && matches!(last.event_id, 6 | 9)
+            && info.signal_count > 0
+            && last.event_id > info.signal_count
+            && last.event_id - info.signal_count >= 5
+            && (last.event_id - info.signal_count) % 3 == 2
             && cron_close;
         let cancellation = status == WorkflowExecutionStatus::Canceled
             && !fork
@@ -1106,21 +1122,30 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
-        if signaled {
-            let event = batches
-                .iter()
-                .flatten()
-                .find(|event| event.event_type() == EventType::WorkflowExecutionSignaled)
-                .ok_or_else(|| Error::unavailable("missing snapshot signal"))?;
-            let signal = WorkflowExecutionSignaledEventAttributes::of(event)?;
-            let valid = match snapshot.signal_requested_ids.as_slice() {
-                [] => signal.request_id.is_empty(),
-                [id] => !id.is_empty() && id == &signal.request_id,
-                _ => false,
-            };
-            if !valid {
-                return Err(Error::invalid_argument("snapshot signal request mismatch"));
+        let mut signal_ids = std::collections::HashSet::new();
+        let mut signal_count = 0;
+        for event in batches.iter().flatten() {
+            if event.event_type() != EventType::WorkflowExecutionSignaled {
+                continue;
             }
+            if !signaled {
+                return Err(Error::NotPorted("unsupported signaled snapshot"));
+            }
+            let signal = WorkflowExecutionSignaledEventAttributes::of(event)?;
+            signal_count += 1;
+            if !signal.request_id.is_empty() && !signal_ids.insert(signal.request_id.as_str()) {
+                return Err(Error::invalid_argument("duplicate snapshot signal"));
+            }
+        }
+        if signaled
+            && (signal_count != info.signal_count
+                || signal_ids.len() != snapshot.signal_requested_ids.len()
+                || snapshot
+                    .signal_requested_ids
+                    .iter()
+                    .any(|id| !signal_ids.remove(id.as_str())))
+        {
+            return Err(Error::invalid_argument("snapshot signal request mismatch"));
         }
         if child != start.parent_workflow_execution.is_some()
             || (child && !valid_child_parent(info, start))
@@ -1573,8 +1598,10 @@ impl WorkflowApi {
             };
             rebuilt.provide_own_namespace()?;
             rebuilt.apply_events(&execution.create_request_id, batches, NewRun::default())?;
-            if signaled && let Some(id) = snapshot.signal_requested_ids.first() {
-                rebuilt.add_signal_requested(id);
+            if signaled {
+                for id in &snapshot.signal_requested_ids {
+                    rebuilt.add_signal_requested(id);
+                }
             }
             rebuilt.apply_rebuilt_snapshot(snapshot)?;
             lease.install(rebuilt)?;
@@ -1971,7 +1998,7 @@ mod tests {
         let status = WorkflowExecutionStatus::Completed;
         assert_eq!(
             check("input", None, status).unwrap(),
-            RootBatch::InputReceived
+            RootBatch::InputReceived(2)
         );
         assert!(check("", None, status).is_err());
         assert!(check("input", Some(WorkflowExecution::default()), status).is_err());
@@ -2124,7 +2151,7 @@ mod tests {
             );
             phase.validate(&[start], status, 6, "")
         };
-        assert_eq!(check(0, 2).unwrap(), RootBatch::InputCompletion);
+        assert_eq!(check(0, 2).unwrap(), RootBatch::InputCompletion(2));
         assert!(check(1, 2).is_err());
         assert!(check(0, 3).is_err());
     }
