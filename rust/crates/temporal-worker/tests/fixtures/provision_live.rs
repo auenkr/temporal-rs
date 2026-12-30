@@ -178,11 +178,15 @@ async fn main() -> anyhow::Result<()> {
                         let pending =
                             std::fs::read_to_string(root.join(format!("{run}.resize.pending")))
                                 .map_err(|_| invalid())?;
-                        if observed != size.to_string()
-                            || pending != ctx.info.activity_id
+                        if pending != ctx.info.activity_id
                             || !receipt.ends_with(&format!("->{size}"))
                         {
                             return Err(invalid());
+                        }
+                        if observed != size.to_string(){
+                            let mut stale=std::fs::File::create_new(root.join(format!("{run}.resize.stale"))).map_err(|_|invalid())?;
+                            stale.write_all(pending.as_bytes()).map_err(|_|invalid())?;
+                            return Err(Error::application("observed capacity changed","StaleResize",true));
                         }
                         let mut ack = std::fs::File::create_new(
                             root.join(format!("{run}.resize.reconciled")),

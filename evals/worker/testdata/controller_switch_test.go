@@ -162,11 +162,19 @@ func (s *controllerSwitch) advance(next string) {
 	var actions []string
 	var updates, checks, timers int
 	var resizeID, pullID int64
-	var retried int
+	var retried, stale int
 	var last string
 	for _, ev := range hist.Events {
 		require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
-		require.Nil(t, ev.GetActivityTaskFailedEventAttributes())
+		if a:=ev.GetActivityTaskFailedEventAttributes();a!=nil{
+            require.True(t,driftResize())
+            require.NotZero(t,resizeID)
+            require.Equal(t,resizeID,a.ScheduledEventId)
+            require.Equal(t,s.identity,a.Identity)
+            require.Equal(t,"StaleResize",a.Failure.GetApplicationFailureInfo().GetType())
+            require.Equal(t,"observed capacity changed",a.Failure.Message)
+            stale++
+        }
 		if a := ev.GetWorkflowExecutionStartedEventAttributes(); a != nil {
 			require.Equal(t, switchQueue, a.TaskQueue.Name)
 		}
@@ -206,11 +214,12 @@ func (s *controllerSwitch) advance(next string) {
 	}
 	require.Equal(t, s.identity, last)
 	require.Equal(t, 1, updates)
-	if timerMode() && (resizeOrigin(s.identity) == "go-switch-add" || resizeOrigin(s.identity) == "rust-switch-patch") {
+	if timerMode() && (resizeOrigin(s.identity) == "go-switch-add" || resizeOrigin(s.identity) == downWorker()) {
 		if lostResize() {
 			require.Equal(t, 1, retried)
 		}
-		require.Equal(t, len(timerCalls())+2, checks)
+		if driftResize(){require.Equal(t,1,stale)}
+        require.Equal(t, len(timerCalls())+2, checks+stale)
 		require.Equal(t, 4, timers)
 		require.Equal(t, append(timerCalls(), "ValidateSpec", "InvokeWorkersToRegisterTaskQueues"), actions)
 	} else {
@@ -221,7 +230,7 @@ func (s *controllerSwitch) advance(next string) {
 	require.Equal(t, rid, hist.Events[len(hist.Events)-1].GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId())
 	before := s.query()
 	old := s.identity
-	fire := timerMode() && (next == "go-switch-add" || next == "rust-switch-patch")
+	fire := timerMode() && (next == "go-switch-add" || next == downWorker())
 	var prior wci.WorkerControllerInstanceLocalState
 	if fire {
 		prior = s.dump()
