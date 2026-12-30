@@ -233,3 +233,63 @@ execution, the pending leader and the unchanged deferred action. All arms
 reached phase 2 with five skips, deferred index 2 and exactly two ordered
 executions with matching payloads. This satisfies the outstanding live
 check for the marker fix. It does not rerun the entire grouped matrix.
+
+## One automatic hourly boundary
+
+`scheduler_pending_due` starts the migration cursor one second before the
+current UTC hour. Pinned Go `6f1263af4` generates the request from the
+pre-selection token and both fire timestamps. `useScheduledAction(true)`
+charges the selected start once, increments the token and does not pause.
+For `chain-due-concurrent-` only, the instrumented Rust generator commits
+the singleton SKIP start, transfer, cursor and exhausted budget together.
+The held-reply owner swap checks a single target and unchanged run through
+completion, duplicate callback and final Go read. This is not a mixed manual
+backlog, multi-tick catchup or production admission change.
+
+[Focused Actions run 52839621545](https://github.com/auenkr/temporal-rs/actions/runs/52839621545)
+passed on `20caa1c2c` (PostgreSQL, one iteration). Go→Go, Go→Rust,
+Rust→Go and Rust→Rust each logged `executions=1` with the same run ID
+before and after resuming the old owner. The pre-swap and final Go checks
+confirmed the deterministic hourly request and workflow IDs, zero remaining
+actions from a budget of one, a single token increment and no pause. Each
+target completed once and retained its original payload after callback replay.
+
+## Consecutive hourly BUFFER_ONE actions
+
+`scheduler_pending_hourly` migrates an empty invoker with two actions left
+and a cursor one second before the previous UTC hour. Both firings are due
+in one catchup range, so pinned Go generates both IDs with the **same**
+pre-selection token. Only the selected leader consumes budget; the second
+waits at attempt -1 across the held-reply ownership change. Completion sets
+its desired time to the leader's close time and releases it for selection.
+The scoped `chain-hourly-` path checks consecutive times and deterministic
+identities even when completion sorting moves the waiting entry first.
+This exercises a two-tick catchup, not two hours of wall-clock timer delivery.
+
+[Focused Actions run 52844401849](https://github.com/auenkr/temporal-rs/actions/runs/52844401849)
+passed on `8d6e2b103` (PostgreSQL, one iteration). Go→Go, Go→Rust,
+Rust→Go and Rust→Rust all reported `skipped=0`, `executions=2`,
+`ordered=true` and `payloads=true`. One action remained before and after
+the swap and after first acknowledgment. Both completions left zero actions,
+two token increments, no pause and no future actions on final Go Describe.
+The second workflow history carried the first workflow's completion result.
+
+## Separate generator timer deliveries
+
+`scheduler_pending_timers` uses a real 20-second interval on the Actions
+runner. The workflow time-skipping API does not provide a shared CHASM
+scheduler clock. Unlike hourly catchup, each timer generates one action
+with its own generation token. The first owner completes the first run and
+persists the next wake before replacement. The new owner must see that wake
+before its deadline. The third wake was armed before the second selection
+exhausted the budget. Its delivery must advance both generator watermarks
+without adding a third execution. Only `chain-timers-` in the instrumented
+build admits this interval and two-action BUFFER_ONE fixture.
+
+[Focused Actions run 52849144891](https://github.com/auenkr/temporal-rs/actions/runs/52849144891)
+passed on `f2cb4e137` (PostgreSQL, one iteration). Go→Go, Go→Rust and
+Rust→Go each delivered three distinct ticks 20 seconds apart. In both
+cross-owner cases the first owner handled tick one and its replacement
+handled ticks two and three. Remaining actions were 1, 0, 0. The final
+tick advanced both persisted watermarks with the same two completed run
+IDs, no extra token increment, zero skips and no further target execution.

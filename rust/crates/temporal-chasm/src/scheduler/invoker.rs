@@ -63,7 +63,8 @@ pub fn record_successes(
         .is_some();
     let supported = active;
     #[cfg(feature = "eval-scheduler-chain")]
-    let supported = supported || buffer::supported(scheduler, ctx.data(handle)?);
+    let supported = supported || buffer::supported(scheduler, ctx.data(handle)?)
+        || outbound::due(scheduler, ctx.data(handle)?);
     if scheduler.closed
         || scheduler.sentinel
         || scheduler.workflow_migration.is_some()
@@ -133,6 +134,8 @@ pub fn record_successes(
         .buffered_starts
         .retain(|b| !b.run_id.is_empty() || !seen.contains(&b.request_id));
     // The others of an active schedule are waiting for an attempt.
+    #[cfg(feature = "eval-scheduler-chain")]
+    let active = active || buffer::automatic(scheduler, &state);
     if !active && !settled(&state) {
         return Err(ServiceError::failed_precondition("pending invoker work"));
     }

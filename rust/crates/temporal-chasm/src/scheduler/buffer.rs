@@ -1,4 +1,4 @@
-//! Manual SKIP and BUFFER_ONE batches before the next automatic action.
+//! Selected SKIP and BUFFER_ONE batches for the handover eval.
 use super::{active::Execute, invoker::Invoker, *};
 use temporal_proto::temporal::{
     api::enums::v1::ScheduleOverlapPolicy,
@@ -19,6 +19,78 @@ pub(super) fn manual(b: &BufferedStart) -> bool {
         && b.actual_time == b.nominal_time
         && b.backoff_time.is_none()
 }
+pub(super) const TIMER_SECONDS: i64 = 20;
+
+pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
+    let timers = s.schedule_id.starts_with("chain-timers-");
+    let period = if timers { TIMER_SECONDS } else { 3600 };
+    if !(timers || s.schedule_id.starts_with("chain-hourly-"))
+        || !outbound::supported(s, period)
+        || !inv.cancel_workflows.is_empty()
+        || !inv.terminate_workflows.is_empty()
+    {
+        return false;
+    }
+    let Some(schedule) = &s.schedule else {
+        return false;
+    };
+    let Some(state) = &schedule.state else {
+        return false;
+    };
+    if state.paused
+        || !state.limited_actions
+        || !schedule.policies.as_ref().is_some_and(|policy| {
+            policy.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32
+        })
+    {
+        return false;
+    }
+    let starts = &inv.buffered_starts;
+    if starts.is_empty() {
+        return state.remaining_actions == 2;
+    }
+    let time = |start: &BufferedStart| from_proto_timestamp(start.actual_time.as_ref());
+    let first = match starts.as_slice() {
+        [only] if timers => time(only),
+        [left, right] if (time(left) - time(right)).abs() == chrono::Duration::seconds(period) => {
+            time(left).min(time(right))
+        }
+        _ => return false,
+    };
+    let selected = starts.iter().filter(|start| start.attempt == 1).count() as i64;
+    let Some(token) = s.conflict_token.checked_sub(selected) else {
+        return false;
+    };
+    state.remaining_actions == 2 - selected
+        && starts.iter().all(|start| {
+            let fire = time(start);
+            let Some(generation) = token.checked_add(i64::from(timers && fire > first)) else {
+                return false;
+            };
+            start.actual_time.is_some()
+                && start.actual_time == start.nominal_time
+                && fire.timestamp() % period == 0
+                && fire.timestamp_subsec_nanos() == 0
+                && !start.manual
+                && (-1..=1).contains(&start.attempt)
+                && start.backoff_time.is_none()
+                && start.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32
+                && active::start(s, generation, fire).is_ok_and(|expected| {
+                    expected.request_id == start.request_id && expected.workflow_id == start.workflow_id
+                })
+        })
+}
+
+pub(super) fn tracked(ctx: &Context<'_>, inv: Handle<Invoker>) -> Result<bool, ServiceError> {
+    let state = ctx.data(inv)?;
+    if state.buffered_starts.iter().all(manual) {
+        return Ok(true);
+    }
+    let root = ctx.parent::<Scheduler, _>(inv)?
+        .ok_or_else(|| ServiceError::internal("missing scheduler"))?;
+    Ok(automatic(ctx.data(root)?, state))
+}
+
 pub(super) fn supported(s: &SchedulerState, i: &InvokerState) -> bool {
     s.schedule_id.starts_with("chain-buffer-")
         && super::outbound::supported(s, 3600)
@@ -94,7 +166,8 @@ impl PureTaskHandler for Process {
     ) -> Result<(), ServiceError> {
         let invalid = || ServiceError::failed_precondition("unsupported scheduler buffer");
         let root = ctx.parent::<Scheduler, _>(h)?.ok_or_else(invalid)?;
-        if !supported(ctx.data(root)?, ctx.data(h)?) {
+        let charge = automatic(ctx.data(root)?, ctx.data(h)?);
+        if !charge && !supported(ctx.data(root)?, ctx.data(h)?) {
             return Err(invalid());
         }
         let now = to_proto_timestamp(ctx.now());
@@ -132,6 +205,15 @@ impl PureTaskHandler for Process {
             .checked_add(skipped)
             .ok_or_else(invalid)?;
         if dispatch {
+            if charge {
+                let scheduler = ctx.data_mut(root)?;
+                let state = scheduler.schedule.as_mut().and_then(|v| v.state.as_mut()).ok_or_else(invalid)?;
+                if state.remaining_actions <= 0 {
+                    return Err(invalid());
+                }
+                state.remaining_actions -= 1;
+                scheduler.conflict_token = scheduler.conflict_token.checked_add(1).ok_or_else(invalid)?;
+            }
             ctx.add_task::<Execute>(
                 h,
                 TaskAttributes::immediate(),

@@ -1,0 +1,139 @@
+package scenarios
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+const timerInterval = 20 * time.Second
+
+func SchedulerPendingTimers(original string) Scenario {
+	return schedulerScenario(original, "scheduler_pending_timers")
+}
+
+func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, owners [2]string) error {
+	s := seed.State.SchedulerState
+	ns, id := seed.NamespaceId, s.ScheduleId
+	s.Schedule.State.Paused = false
+	s.Schedule.State.LimitedActions = true
+	s.Schedule.State.RemainingActions = 2
+	s.Schedule.Policies.OverlapPolicy = enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE
+	target := s.Schedule.Action.GetStartWorkflow()
+	target.WorkflowType.Name = "completeWorkflow"
+	input, err := converter.GetDefaultDataConverter().ToPayloads(id)
+	if err != nil {
+		return err
+	}
+	target.Input = input
+	w := worker.New(env.Client, target.TaskQueue.Name, worker.Options{})
+	w.RegisterWorkflowWithOptions(bufferedWorkflow, workflow.RegisterOptions{Name: "completeWorkflow"})
+	if err := w.Start(); err != nil {
+		return err
+	}
+	defer w.Stop()
+	var first time.Time
+	var runs [2]string
+	armed := func(at time.Time) error {
+		generator, meta, err := readGenerator(ctx, ns, id)
+		if err != nil {
+			return err
+		}
+		for _, task := range meta.GetComponentAttributes().GetPureTasks() {
+			if task.GetScheduledTime().AsTime().Equal(at) && generator.GetLastProcessedTaskTime().AsTime().Before(at) && time.Now().Before(at) {
+				return nil
+			}
+		}
+		return fmt.Errorf("expected pending generator wake %v: %v", at, generator)
+	}
+	check := func(tick int) error {
+		count := min(tick, 2)
+		generator, _, err := readGenerator(ctx, ns, id)
+		if err != nil {
+			return err
+		}
+		boundary := first.Add(time.Duration(tick-1) * timerInterval)
+		if generator.GetLastProcessedTaskTime().AsTime().Before(boundary) || generator.GetLastProcessedTime().AsTime().Before(boundary) || len(generator.FutureActionTimes) != 2-count {
+			return fmt.Errorf("waiting for tick %d at %v: %v", tick, boundary, generator)
+		}
+		_, root, err := schedulerRoot(ctx, ns, id, true)
+		if err != nil {
+			return err
+		}
+		state := root.GetSchedule().GetState()
+		if state.GetPaused() || !state.GetLimitedActions() || state.GetRemainingActions() != int64(2-count) || root.GetConflictToken() != s.ConflictToken+int64(count) || root.GetInfo().GetActionCount() != int64(count) || root.GetInfo().GetOverlapSkipped() != 0 {
+			return fmt.Errorf("tick %d unexpected scheduler state: %v", tick, root)
+		}
+		_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
+		if err != nil {
+			return err
+		}
+		if len(inv.BufferedStarts) != count {
+			return fmt.Errorf("tick %d unexpected invoker: %v", tick, inv)
+		}
+		for index, start := range inv.BufferedStarts {
+			fire := first.Add(time.Duration(index) * timerInterval)
+			key := fmt.Appendf(nil, "%q-%q-%d-%d-%d", ns, id, s.ConflictToken+int64(index), fire.UnixMilli(), fire.UnixMilli())
+			if start.Manual || start.RequestId != "sched-auto-"+uuid.NewSHA1(uuid.Nil, key).String() || start.WorkflowId != target.WorkflowId+"-"+fire.Format(time.RFC3339) ||
+				!start.ActualTime.AsTime().Equal(fire) || !start.NominalTime.AsTime().Equal(fire) || start.GetCompleted().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED ||
+				start.RunId == "" || runs[index] != "" && runs[index] != start.RunId || index == 1 && runs[0] == start.RunId {
+				return fmt.Errorf("tick %d unexpected action %v", tick, start)
+			}
+			runs[index] = start.RunId
+		}
+		return schedulerTargetCount(ctx, ns, id, count)
+	}
+	for index, owner := range owners {
+		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
+			if index == 0 {
+				now := time.Now().UTC()
+				first = now.Truncate(timerInterval).Add(timerInterval)
+				if first.Sub(now) < 5*time.Second {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(time.Until(first)):
+					}
+					first = first.Add(timerInterval)
+				}
+				seed.State.GeneratorState.LastProcessedTime = timestamppb.Now()
+				if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
+					return err
+				}
+			} else if err := check(1); err != nil {
+				return err
+			}
+			for tick := index + 1; tick <= 3; tick++ {
+				at := first.Add(time.Duration(tick-1) * timerInterval)
+				if err := eventually(ctx, 4*time.Second, func() error { return armed(at) }); err != nil {
+					return err
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(time.Until(at)):
+				}
+				if err := eventually(ctx, 15*time.Second, func() error { return check(tick) }); err != nil {
+					return err
+				}
+				fmt.Printf("scheduler timers from=%s to=%s owner=%s tick=%d at=%s remaining=%d runs=%v\n", owners[0], owners[1], owner, tick, at.Format(time.RFC3339), max(2-tick, 0), runs)
+				if index == 0 {
+					return armed(at.Add(timerInterval))
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}

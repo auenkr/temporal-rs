@@ -37,7 +37,7 @@ impl SideEffectTaskHandler for Execute {
     ) -> Result<bool, ServiceError> {
         let i = ctx.data(h)?;
         #[cfg(feature = "eval-scheduler-chain")]
-        if i.buffered_starts.iter().all(buffer::manual) {
+        if buffer::tracked(ctx, h)? {
             return Ok(i
                 .buffered_starts
                 .iter()
@@ -204,7 +204,7 @@ pub(super) fn upcoming(
         .collect())
 }
 
-fn start(
+pub(super) fn start(
     s: &SchedulerState,
     start_token: i64,
     fire: chrono::DateTime<chrono::Utc>,

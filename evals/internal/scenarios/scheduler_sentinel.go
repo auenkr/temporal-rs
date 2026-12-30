@@ -82,6 +82,19 @@ func schedulerScenario(original, name string) Scenario {
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
+		if name == "scheduler_pending_timers" {
+			interval = timerInterval
+			pairs := [][2]string{{cluster.Go, cluster.Go}}
+			if original == cluster.Rust {
+				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}}
+			}
+			for _, pair := range pairs {
+				if err := checkSchedulerTimers(ctx, env, run, migrate("chain-timers-"+uuid.NewString()), pair); err != nil {
+					return fmt.Errorf("timers %s to %s: %w", pair[0], pair[1], err)
+				}
+			}
+			return nil
+		}
 		if name == "scheduler_to_workflow_active" {
 			if err := checkActiveExport(ctx, env, original, run, migrate(real), false, enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED); err != nil {
 				return err
@@ -155,13 +168,23 @@ func schedulerScenario(original, name string) Scenario {
 			"scheduler_mixed_skip", "scheduler_mixed_buffer", "scheduler_selected_skip",
 			"scheduler_selected_buffer", "scheduler_unblocked_buffer", "scheduler_selected_arrivals",
 			"scheduler_pending_open_slot", "scheduler_pending_patch", "scheduler_pending_update",
-			"scheduler_pending_resume", "scheduler_pending_budget":
+			"scheduler_pending_resume", "scheduler_pending_budget", "scheduler_pending_due", "scheduler_pending_hourly":
 			pairs := [][2]string{{cluster.Go, cluster.Go}}
 			if original == cluster.Rust {
 				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}, {cluster.Rust, cluster.Rust}}
 			}
 			for _, pair := range pairs {
+				if name == "scheduler_pending_due" {
+					id := "chain-due-concurrent-" + uuid.NewString()
+					if err := checkSchedulerDelivery(ctx, env, pair[0], run, migrate(id), describe(id), pair[1]); err != nil {
+						return fmt.Errorf("due %s to %s: %w", pair[0], pair[1], err)
+					}
+					continue
+				}
 				id := "chain-buffer-" + uuid.NewString()
+				if name == "scheduler_pending_hourly" {
+					id = "chain-hourly-" + uuid.NewString()
+				}
 				if err := checkBufferOne(ctx, env, run, migrate(id), describe(id), pair[0], pair[1], name); err != nil {
 					return fmt.Errorf("buffer %s to %s: %w", pair[0], pair[1], err)
 				}

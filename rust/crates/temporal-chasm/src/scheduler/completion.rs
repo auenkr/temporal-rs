@@ -112,7 +112,8 @@ pub fn handle_completion(
     let manual_success = false;
     #[cfg(feature = "eval-scheduler-chain")]
     let manual_success =
-        status == Status::Completed && buffer::supported(ctx.data(root)?, ctx.data(inv)?);
+        status == Status::Completed && (buffer::supported(ctx.data(root)?, ctx.data(inv)?)
+            || outbound::due(ctx.data(root)?, ctx.data(inv)?));
     let s = ctx.data_mut(root)?;
     let schedule = s
         .schedule
@@ -180,8 +181,12 @@ pub fn handle_completion(
         });
     }
     #[cfg(feature = "eval-scheduler-chain")]
+    let automatic = buffer::automatic(ctx.data(root)?, ctx.data(inv)?);
+    #[cfg(not(feature = "eval-scheduler-chain"))]
+    let automatic = false;
+    #[cfg(feature = "eval-scheduler-chain")]
     if !closed
-        && buffer::supported(ctx.data(root)?, ctx.data(inv)?)
+        && (automatic || buffer::supported(ctx.data(root)?, ctx.data(inv)?))
         && !ctx
             .data(inv)?
             .buffered_starts
@@ -211,7 +216,7 @@ pub fn handle_completion(
         if let Some(next) = i.buffered_starts.iter_mut().find(|b| b.attempt == 0) {
             next.desired_time = completion.close_time;
         }
-    } else if !settled(i) {
+    } else if !automatic && !settled(i) {
         return Err(ServiceError::failed_precondition("pending invoker work"));
     }
     i.buffered_starts.sort_by_key(|b| {

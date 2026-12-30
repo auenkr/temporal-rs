@@ -166,7 +166,7 @@ impl PureTaskHandler for Process {
     ) -> Result<bool, ServiceError> {
         let i = ctx.data(h)?;
         #[cfg(feature = "eval-scheduler-chain")]
-        if !i.buffered_starts.is_empty() && i.buffered_starts.iter().all(buffer::manual) {
+        if !i.buffered_starts.is_empty() && buffer::tracked(ctx, h)? {
             return buffer::Process.validate(ctx, h, invocation, task);
         }
         let root = ctx
@@ -191,7 +191,7 @@ impl PureTaskHandler for Process {
     ) -> Result<(), ServiceError> {
         #[cfg(feature = "eval-scheduler-chain")]
         if !ctx.data(h)?.buffered_starts.is_empty()
-            && ctx.data(h)?.buffered_starts.iter().all(buffer::manual)
+            && buffer::tracked(&ctx.as_context(), h)?
         {
             return buffer::Process.execute(ctx, h, attributes, task);
         }
