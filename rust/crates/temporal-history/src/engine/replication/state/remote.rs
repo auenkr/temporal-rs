@@ -48,8 +48,18 @@ impl RootBatch {
                 EventType::WorkflowExecutionSignaled,
             ) => {
                 let signal = WorkflowExecutionSignaledEventAttributes::of(request)?;
-                if signal.signal_name.is_empty() || signal.external_workflow_execution.is_some() {
-                    return Err(Error::unavailable("invalid client signal"));
+                if signal.signal_name.is_empty() {
+                    return Err(Error::unavailable("missing signal name"));
+                }
+                if let Some(sender) = &signal.external_workflow_execution {
+                    let valid = |id: &str| uuid::Uuid::parse_str(id).is_ok_and(|id| !id.is_nil());
+                    if signal.identity != "history-service"
+                        || sender.workflow_id.is_empty()
+                        || !valid(&sender.run_id)
+                        || !valid(&signal.request_id)
+                    {
+                        return Err(Error::unavailable("invalid workflow signal origin"));
+                    }
                 }
                 Ok(())
             }
@@ -1123,6 +1133,7 @@ impl WorkflowApi {
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
         let mut signal_ids = std::collections::HashSet::new();
+        let mut external_ids = std::collections::HashSet::new();
         let mut signal_count = 0;
         for event in batches.iter().flatten() {
             if event.event_type() != EventType::WorkflowExecutionSignaled {
@@ -1136,14 +1147,17 @@ impl WorkflowApi {
             if !signal.request_id.is_empty() && !signal_ids.insert(signal.request_id.as_str()) {
                 return Err(Error::invalid_argument("duplicate snapshot signal"));
             }
+            if signal.external_workflow_execution.is_some() {
+                external_ids.insert(signal.request_id.as_str());
+            }
         }
         if signaled
             && (signal_count != info.signal_count
-                || signal_ids.len() != snapshot.signal_requested_ids.len()
                 || snapshot
                     .signal_requested_ids
                     .iter()
-                    .any(|id| !signal_ids.remove(id.as_str())))
+                    .any(|id| !signal_ids.remove(id.as_str()))
+                || !signal_ids.is_subset(&external_ids))
         {
             return Err(Error::invalid_argument("snapshot signal request mismatch"));
         }
@@ -1983,7 +1997,7 @@ mod tests {
     }
 
     #[test]
-    fn client_signal_requires_a_name_and_no_external_sender() {
+    fn signal_requires_a_name_and_valid_origin() {
         let check = |name: &str, sender, status| {
             let signal = event(
                 3,
