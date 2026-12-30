@@ -11,8 +11,11 @@ on:
         description: Rust services, out of go, sender, receiver, history, matching and both, or first_second to choose for each cluster
         default: '["go","matching_go","go_matching","matching_history","history_matching","both_go","go_both","both_history","history_both"]'
       stamps:
-        description: Whether a retry increments the stamp of the activity
+        description: Whether a retry increments the stamp, out of default, increment, and active or standby for only that cluster
         default: '["default","increment"]'
+  push:
+    branches: [t3/claude-history-activity-retries]
+    paths: ['rust/**', 'evals/**', '.github/workflows/history-activity-failover-start.yml']
 permissions:
   contents: read
 concurrency:
@@ -67,8 +70,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.modes) }}
-        stamp: ${{ fromJSON(inputs.stamps) }}
+        peers: ${{ fromJSON(inputs.modes || '["go","both_go","go_both","matching_history","history_matching"]') }}
+        stamp: ${{ fromJSON(inputs.stamps || '["active","standby"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -91,7 +94,7 @@ jobs:
       ACTIVITY_FAILOVER: 'true'
       ACTIVITY_INACTIVE_START: ${{ inputs.probe == 'history' }}
       ACTIVITY_MATCHING_START: ${{ inputs.probe != 'history' }}
-      ACTIVITY_RETRY_STAMP: ${{ matrix.stamp == 'increment' }}
+      ACTIVITY_RETRY_STAMP: ${{ matrix.stamp }}
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
       RESULTS: ${{ github.workspace }}/results
     steps:
@@ -113,9 +116,14 @@ jobs:
           if [[ "$ACTIVITY_MATCHING_START" == true ]]; then
             printf 'matching.numTaskqueueWritePartitions:\n  - value: 1\nmatching.numTaskqueueReadPartitions:\n  - value: 1\n' >> "$DYNAMIC_CONFIG"
           fi
-          if [[ "$ACTIVITY_RETRY_STAMP" == true ]]; then
-            printf 'system.enableActivityRetryStampIncrement:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
-          fi
+          stamp='system.enableActivityRetryStampIncrement:\n  - value: true\n'
+          case "$ACTIVITY_RETRY_STAMP" in
+            increment) printf "$stamp" >> "$DYNAMIC_CONFIG" ;;
+            active|standby)
+              own="$RESULTS/dynamic-$ACTIVITY_RETRY_STAMP.yaml"
+              { cat "$DYNAMIC_CONFIG"; printf "$stamp"; } > "$own"
+              export "DYNAMIC_CONFIG_${ACTIVITY_RETRY_STAMP^^}=$own" ;;
+          esac
           for cluster in active standby; do
             scripts/setup-postgres.sh "global_$cluster" "visibility_$cluster" > "$RESULTS/setup-$cluster.log" 2>&1
           done
