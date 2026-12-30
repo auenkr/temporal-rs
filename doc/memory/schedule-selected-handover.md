@@ -137,3 +137,10 @@ Only the instrumented chain permits this transition. The action budget,
 spec, policies and target cannot change. A resumed schedule must have zero
 remaining limited actions. This does not add active automatic overlap,
 PatchSchedule pause commands, or general unpaused migration support.
+
+[Actions 52804013345](https://github.com/auenkr/temporal-rs/actions/runs/52804013345)
+passed on `0b49b8369` (PostgreSQL, one iteration). All four comparisons
+passed against pinned Go. The resumed case kept waiter index 1 with zero
+skips and exactly two ordered runs with matching payloads for Go-to-Rust,
+Rust-to-Go and Rust-to-Rust. This supersedes build failure 52800368018:
+read scheduler data after the mutable component lookup to avoid E0502.
