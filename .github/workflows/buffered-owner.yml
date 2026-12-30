@@ -21,7 +21,7 @@ jobs:
   # A pair shares only immutable build products from this run. Singles build
   # in the fixture job as before, without an artifact transfer or extra runner.
   build:
-    if: github.event_name == 'push' || startsWith(inputs.promoted, 'pair-')
+    if: startsWith(inputs.promoted, 'pair-')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -35,7 +35,7 @@ jobs:
       - name: Select mapped scenarios and union of focused tests
         id: plan
         env:
-          PAIR: ${{ inputs.promoted || 'pair-loss-retry' }}
+          PAIR: ${{ inputs.promoted }}
         run: |
           case "$PAIR" in
             pair-loss-retry) scenarios='["mapped-loss","mapped-retry"]' ;;
@@ -120,7 +120,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        promoted: ${{ fromJSON(needs.build.outputs.scenarios || format('[{0}]', toJSON(inputs.promoted))) }}
+        promoted: ${{ fromJSON(needs.build.outputs.scenarios || format('[{0}]', toJSON(inputs.promoted || 'mapped-delta'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ (matrix.promoted == 'mapped-repeat') && 50 || (matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust') && 45 || 35 }}
     services:
