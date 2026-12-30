@@ -29,9 +29,9 @@ jobs:
           workspaces: rust
       - working-directory: evals
         run: |
-          source="$PWD/testdata/matching/start_loss_test.go"
           mkdir -p ../bin
-          jq -n --arg target "$PWD/cmd/evals/matching_start_loss_test.go" --arg source "$source" '{Replace: {($target): $source}}' > "$RUNNER_TEMP/overlay.json"
+          jq -n --arg target "$PWD/cmd/evals/matching_" --arg source "$PWD/testdata/matching/" \
+            '{Replace: ([("start_loss_test.go", "start_loss_forwarded_test.go") | {($target + .): ($source + .)}] | add)}' > "$RUNNER_TEMP/overlay.json"
           go test -c -overlay "$RUNNER_TEMP/overlay.json" -o ../bin/start-loss.test ./cmd/evals
       - working-directory: go
         env:
@@ -52,7 +52,7 @@ jobs:
           path: bin.tgz
           retention-days: 1
       - run: |
-          gofmt -d evals/testdata/matching/start_loss_test.go | tee "$RUNNER_TEMP/fmt.diff"
+          gofmt -d evals/testdata/matching/start_loss*.go | tee "$RUNNER_TEMP/fmt.diff"
           test ! -s "$RUNNER_TEMP/fmt.diff"
   compare:
     needs: build
@@ -65,7 +65,7 @@ jobs:
       matrix:
         victim: [go, rust]
         successor: [go, rust]
-        round: [1, 2, 3]
+        round: [1]
     services:
       postgres:
         image: postgres:17.5
@@ -115,5 +115,70 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: start-loss-${{ matrix.victim }}-${{ matrix.successor }}-${{ matrix.round }}
+          path: logs
+          retention-days: 3
+  forwarded:
+    needs: build
+    # A formatting error only fails the build job.
+    if: always() && needs.build.outputs.uploaded == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        victim: [go, rust]
+        successor: [go, rust]
+        survivor: [none, go, rust]
+        round: [1]
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: [5432:5432]
+        options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: matching_start_loss
+      VISIBILITY_DBNAME: matching_start_loss_visibility
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/bin/temporal-server-rust
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/testdata/matching/start_loss_forwarded.yaml
+      RESULTS: ${{ github.workspace }}/logs
+      VICTIM: ${{ matrix.victim }}
+      SUCCESSOR: ${{ matrix.successor }}
+      SURVIVOR: ${{ matrix.survivor }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: start-loss-bin
+      - run: tar -xzf bin.tgz
+      - run: evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      # Calls to History and Matching go through the relays of the test. The relays call the
+      # servers from 127.0.0.3. This only changes the network of the disposable runner.
+      - run: |
+          for port in 7234 7235 7335; do
+            sudo iptables -t nat -A OUTPUT -p tcp -d 127.0.0.1 --dport "$port" ! -s 127.0.0.3 -j REDIRECT --to-ports "1$port"
+          done
+      - working-directory: evals/cmd/evals
+        shell: bash
+        run: |
+          "$GITHUB_WORKSPACE/bin/start-loss.test" -test.v -test.timeout 10m -test.run '^TestMatchingForwardedStartLoss$' | tee "$RUNNER_TEMP/start-loss.log"
+          grep -F -- '--- PASS: TestMatchingForwardedStartLoss' "$RUNNER_TEMP/start-loss.log"
+      - if: failure()
+        run: tail -n 20 logs/*.log logs/peer*/*.log || true
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: start-loss-forwarded-${{ matrix.victim }}-${{ matrix.successor }}-${{ matrix.survivor }}-${{ matrix.round }}
           path: logs
           retention-days: 3

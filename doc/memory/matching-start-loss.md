@@ -1,7 +1,8 @@
 # Matching lost between a recorded start and the poll response
 
-Branch `t3/claude-matching-start-loss`, on top of `t3/claude-matching-crash-delivery`.
-It adds a check only. Rust recovers like Go, and no Rust change was needed.
+Branch `t3/claude-matching-start-loss` covers one partition and needed no Rust change.
+Branch `t3/claude-matching-start-loss-forwarded`, from main, contains the same check and
+adds polls that a child partition forwards. That found one Rust difference, now fixed.
 
 History has recorded that an attempt runs, but Matching is killed (SIGKILL) before the
 worker gets the task. Nothing gives that attempt to a worker again. The task comes back
@@ -59,10 +60,66 @@ Until the timeout the new Matching may offer the task again. History answers
 - Exactly 10 of those `AddActivityTask` calls fail in every run. Go History submits a
   failed task 10 times without a delay (`resubmitMaxAttempts`), then backs off.
 
+## Forwarded polls
+
+`start_loss_forwarded_test.go`: partition 1 is polled and forwards to the root, and the
+lost timeout is 40s. A third reply can be lost, `forward`: the root's answer to the child.
+With one host, both partitions die. With two, either the root's host or the child's dies,
+and the other one (the survivor) keeps running.
+
+Run 52642225120, commit `0e8df594e`: Go and Rust as victim, successor and survivor, one job
+for each of the 12 combinations. All passed, with 312 case results. The answers of History
+and the `Add*Task` results of each case were the same in all combinations. Attempt 2, or
+the timeout, arrived 40.0 to 41.1s after the lost start, and no attempt came twice. The 4
+single partition jobs passed again too. Matching unit tests, clippy, reference values and
+the backlog interop on three databases passed in run 52642224124.
+
+What the root does with the lost start before the timeout:
+
+| Task | Root lost (alone or with the child) | Only the child lost |
+| --- | --- | --- |
+| Stored | offered again, refused | the same if the `history` reply was lost, else nothing |
+| Sync workflow task, `history` | `Add` fails with Unavailable, no new offer | `Add` fails with Canceled, no new offer |
+| Sync activity, `history` | 10 times Unavailable, then sent again, refused | Canceled, then sent again, refused |
+| Sync, other replies | nothing | nothing |
+
+"Refused" is `AlreadyExists` from History. No worker sees it.
+
+### Fixed in Rust: a canceled poll is not an internal error
+
+When the child dies during the root's call to History, the root's poll is canceled. Go
+finishes the task with that error, so History's `Add*Task` gets `Canceled`. In Rust the
+handler of the poll is dropped, and `MatchedTask::drop` reported an internal error. The
+handler retry of the `Add*Task` request repeats internal errors. By then no poll waited, so
+Rust stored the task and answered OK. History then refused it as `AlreadyExists`.
+
+No worker saw a difference, but Rust stored and offered a workflow task that Go does not.
+`MatchedTask::drop` now reports `Canceled`. Tasks from a backlog are offered again after
+either error. The retry was found by reading the code; the extra store and its end after
+the fix were seen in the runs.
+
+### Same in both: a child forwards a poll only once
+
+Matching forwards with the raw client, without retries (`matchingRawClient` in
+`matching_engine.go`). After any error except ResourceExhausted, `forwardPolls` puts the
+poll back with forwarding disabled. If the host of the root dies, polls that wait at a
+surviving child stay there until they expire, and tasks at the new root do not reach them.
+
+Run 52622791443 showed the cost. The original poll was the only worker, and it returned
+empty 99 to 119s after the crash. The task came with the next poll, about 60 to 80s after its
+timeout, with every combination read (7 of 8, Go only included). The long poll limit was
+2 minutes. A worker that polls after the new root serves gets the task on time, which is
+what the check does now. It also requires that the first poll gets nothing. That run failed
+because the check expected the first poll to reconnect.
+
 ## Limits
 
-- Frontend, History and Worker are Go. One Matching host, PostgreSQL, one partition, so
-  no poll was forwarded.
+
+- Frontend, History and Worker are Go, and the database is PostgreSQL.
+- Forwarded polls went to Matching directly, to choose the partition. There were two
+  partitions, so one level of forwarding. Tasks were added to the root only, so no task was
+  forwarded. Heartbeat timeouts ran with one partition only.
+- The final forwarded check ran once for each combination.
 - Unversioned workers only. Pinned tasks, sticky queues, queries, Nexus and standalone
   activities were not run. Queries and Nexus tasks have no start in History.
 - In the `poll` case the reply had left Matching. A crash inside Matching between the

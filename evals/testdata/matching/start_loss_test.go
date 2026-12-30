@@ -37,7 +37,8 @@ const (
 	// Long enough that the replacement serves before the lost attempt times out.
 	lostTimeout  = 30 * time.Second
 	historyReply = "history" // The reply of History to Matching is lost.
-	pollReply    = "poll"    // The reply of Matching to the Frontend is lost.
+	forwardReply = "forward" // The reply of the root partition to the child that forwarded the poll is lost.
+	pollReply    = "poll"    // The reply of Matching to the caller of the poll is lost.
 )
 
 // lostStart is a task whose start History has recorded, but whose worker never gets it.
@@ -67,6 +68,7 @@ type relays struct {
 	points   map[string]string        // by task queue
 	held     map[string]chan struct{} // by task queue, closed when its reply is held
 	calls    map[string][]string      // by task queue
+	arrived  map[string]int           // forwarded polls that have reached the root, by task queue
 	crashing bool
 	problems []string
 	crashed  chan struct{}
@@ -83,7 +85,7 @@ func (rawCodec) Unmarshal(data []byte, value any) error {
 	return nil
 }
 
-func (r *relays) serve(service, listen, target string) (func(), error) {
+func (r *relays) serve(listen, target string) (func(), error) {
 	dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.3")}}
 	conn, err := grpc.NewClient("passthrough:///"+target, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDisableRetry(), grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
@@ -110,10 +112,12 @@ func (r *relays) serve(service, listen, target string) (func(), error) {
 			if err := stream.RecvMsg(&request); err != nil {
 				return err
 			}
+			name := method[strings.LastIndex(method, "/")+1:]
+			r.arrive(name, request)
 			incoming, _ := metadata.FromIncomingContext(ctx)
 			var header, trailer metadata.MD
 			err := conn.Invoke(metadata.NewOutgoingContext(ctx, incoming.Copy()), method, &request, &reply, grpc.Header(&header), grpc.Trailer(&trailer))
-			if err := r.observe(ctx, method[strings.LastIndex(method, "/")+1:], request, reply, err); err != nil {
+			if err := r.observe(ctx, target, name, request, reply, err); err != nil {
 				return err
 			}
 			_ = stream.SetHeader(header)
@@ -133,8 +137,41 @@ func (r *relays) problem(format string, args ...any) {
 	r.problems = append(r.problems, fmt.Sprintf(format, args...))
 }
 
+// baseQueue returns the task queue of a partition.
+func baseQueue(name string) string {
+	if rest, ok := strings.CutPrefix(name, "/_sys/"); ok {
+		return rest[:strings.LastIndex(rest, "/")]
+	}
+	return name
+}
+
+// arrive notes a poll that a child partition has forwarded.
+func (r *relays) arrive(method string, request []byte) {
+	name := ""
+	switch method {
+	case "PollWorkflowTaskQueue":
+		var message matching.PollWorkflowTaskQueueRequest
+		if proto.Unmarshal(request, &message) == nil && message.ForwardedSource != "" {
+			name = message.GetPollRequest().GetTaskQueue().GetName()
+		}
+	case "PollActivityTaskQueue":
+		var message matching.PollActivityTaskQueueRequest
+		if proto.Unmarshal(request, &message) == nil && message.ForwardedSource != "" {
+			name = message.GetPollRequest().GetTaskQueue().GetName()
+		}
+	}
+	if name != "" {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		if r.arrived == nil {
+			r.arrived = map[string]int{}
+		}
+		r.arrived[name]++
+	}
+}
+
 // observe returns an error if the reply was lost.
-func (r *relays) observe(ctx context.Context, method string, request, reply []byte, err error) error {
+func (r *relays) observe(ctx context.Context, target, method string, request, reply []byte, err error) error {
 	var queue *queuepb.TaskQueue
 	parse := func(data []byte, message proto.Message) {
 		if err := proto.Unmarshal(data, message); err != nil {
@@ -155,6 +192,9 @@ func (r *relays) observe(ctx context.Context, method string, request, reply []by
 		var message matching.PollWorkflowTaskQueueRequest
 		parse(request, &message)
 		queue, point = message.GetPollRequest().GetTaskQueue(), pollReply
+		if message.ForwardedSource != "" {
+			point = forwardReply
+		}
 		var response matching.PollWorkflowTaskQueueResponse
 		parse(reply, &response)
 		delivers = delivers && len(response.TaskToken) > 0
@@ -162,6 +202,9 @@ func (r *relays) observe(ctx context.Context, method string, request, reply []by
 		var message matching.PollActivityTaskQueueRequest
 		parse(request, &message)
 		queue, point = message.GetPollRequest().GetTaskQueue(), pollReply
+		if message.ForwardedSource != "" {
+			point = forwardReply
+		}
 		var response matching.PollActivityTaskQueueResponse
 		parse(reply, &response)
 		delivers = delivers && len(response.TaskToken) > 0
@@ -176,19 +219,22 @@ func (r *relays) observe(ctx context.Context, method string, request, reply []by
 	default:
 		return nil
 	}
-	name := queue.GetName()
+	name := baseQueue(queue.GetName())
 	r.lock.Lock()
 	want, ok := r.points[name]
 	if !ok {
 		r.lock.Unlock()
 		return nil
 	}
-	if point != pollReply || delivers {
+	if point != pollReply && point != forwardReply || delivers {
 		phase := "before"
 		if r.crashing {
 			phase = "after"
 		}
-		r.calls[name] = append(r.calls[name], fmt.Sprintf("%s %s %s", phase, method, status.Code(err)))
+		if point == forwardReply {
+			method = "Forwarded" + method
+		}
+		r.calls[name] = append(r.calls[name], fmt.Sprintf("%s %s %s %s", phase, method, status.Code(err), target[strings.LastIndex(target, ":")+1:]))
 	}
 	held := r.held[name]
 	if point != want || !delivers || r.crashing || held == nil {
@@ -208,6 +254,14 @@ func (r *relays) observe(ctx context.Context, method string, request, reply []by
 	select {
 	case <-ctx.Done():
 	case <-r.crashed:
+		if point == historyReply {
+			// History still runs. If the caller does too, only the end of the poll may end its call.
+			select {
+			case <-ctx.Done():
+			case <-time.After(5 * time.Second):
+				r.problem("%s: the call to History goes on after the crash", name)
+			}
+		}
 	}
 	r.lock.Lock()
 	early := !r.crashing
@@ -232,6 +286,9 @@ func (r *relays) waitHeld(ctx context.Context, cases []*lostStart) error {
 type lossTest struct {
 	frontend  wf.WorkflowServiceClient
 	namespace string
+	timeout   time.Duration // of the lost attempts
+	// polls has the calls that poll the task queues of the cases. The others go through the Frontend.
+	polls map[string]func(context.Context) (*polled, error)
 }
 
 func normalQueue(name string) *queuepb.TaskQueue {
@@ -246,6 +303,9 @@ type polled struct {
 
 // poll returns nil without a task.
 func (l *lossTest) poll(ctx context.Context, queue string, activity bool) (*polled, error) {
+	if poll := l.polls[queue]; poll != nil {
+		return poll(ctx)
+	}
 	var got polled
 	if activity {
 		response, err := l.frontend.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: l.namespace, TaskQueue: normalQueue(queue), Identity: "start-loss"})
@@ -307,7 +367,7 @@ func (l *lossTest) complete(ctx context.Context, token []byte) error {
 }
 
 func (l *lossTest) start(ctx context.Context, c *lostStart) error {
-	queue, timeout := c.queue, lostTimeout
+	queue, timeout := c.queue, l.timeout
 	if c.kind != "workflow" {
 		queue, timeout = c.driver, 100*time.Second
 	}
@@ -323,14 +383,14 @@ func (l *lossTest) start(ctx context.Context, c *lostStart) error {
 func (l *lossTest) schedule(ctx context.Context, c *lostStart) error {
 	attributes := &commandpb.ScheduleActivityTaskCommandAttributes{
 		ActivityId: "lost", ActivityType: &commonpb.ActivityType{Name: "start-loss"}, TaskQueue: normalQueue(c.queue),
-		StartToCloseTimeout: durationpb.New(lostTimeout), RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second)},
+		StartToCloseTimeout: durationpb.New(l.timeout), RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second)},
 	}
 	switch c.kind {
 	case "once":
 		attributes.RetryPolicy.MaximumAttempts = 1
 	case "beat":
 		attributes.StartToCloseTimeout = durationpb.New(10 * time.Minute)
-		attributes.HeartbeatTimeout = durationpb.New(lostTimeout)
+		attributes.HeartbeatTimeout = durationpb.New(l.timeout)
 	}
 	return l.respond(ctx, c.token, &commandpb.Command{
 		CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
@@ -535,8 +595,8 @@ func TestMatchingStartLoss(t *testing.T) {
 		}
 	}
 	relay := &relays{points: map[string]string{}, held: map[string]chan struct{}{}, calls: map[string][]string{}, crashed: make(chan struct{})}
-	for service, port := range map[string]string{"history": "7234", "matching": "7235"} {
-		stop, err := relay.serve(service, "127.0.0.1:1"+port, "127.0.0.1:"+port)
+	for _, port := range []string{"7234", "7235"} {
+		stop, err := relay.serve("127.0.0.1:1"+port, "127.0.0.1:"+port)
 		check(err)
 		defer stop()
 	}
@@ -553,7 +613,7 @@ func TestMatchingStartLoss(t *testing.T) {
 	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	check(err)
 	defer conn.Close()
-	l := &lossTest{frontend: wf.NewWorkflowServiceClient(conn), namespace: "start-loss-" + uuid.NewString()}
+	l := &lossTest{frontend: wf.NewWorkflowServiceClient(conn), namespace: "start-loss-" + uuid.NewString(), timeout: lostTimeout}
 	_, err = l.frontend.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: l.namespace, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
 	check(err)
 

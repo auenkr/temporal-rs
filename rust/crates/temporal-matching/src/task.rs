@@ -20,7 +20,7 @@ use temporal_proto::temporal::server::api::taskqueue::v1::{
 };
 use tokio::sync::oneshot;
 
-use crate::call::CallContext;
+use crate::call::{CallContext, canceled};
 use crate::error::{Error, Result};
 use crate::fair_level::FairLevel;
 use crate::fc::Tx;
@@ -437,8 +437,8 @@ fn original_create_time(forward_info: Option<&TaskForwardInfo>) -> Option<Timest
     forward_info?.create_time
 }
 
-/// A task that a poller got, which has to be finished. Dropping it reports an internal error, so
-/// that the task is not lost.
+/// A task that a poller got, which has to be finished. Dropping it reports that the poll was
+/// canceled, so that the task is not lost.
 pub struct MatchedTask {
     task: Arc<Task>,
     tx: Option<Tx>,
@@ -530,8 +530,9 @@ impl MatchedTask {
 impl Drop for MatchedTask {
     fn drop(&mut self) {
         if !self.is_finished {
-            let error = Error::internal("matched task was not finished");
-            self.end(TaskOutcome::Started(Err(error)), true);
+            // The handler of a poll is dropped when its caller goes away, maybe during the call to
+            // history. An internal error would make the request that added the task run again here.
+            self.end(TaskOutcome::Started(Err(canceled())), true);
         }
     }
 }
@@ -646,7 +647,7 @@ mod tests {
         let (task, reply) = new();
         let (task, token) = matched(task);
         drop(task);
-        assert!(matches!(outcome(reply), TaskOutcome::Started(Err(_))));
+        assert_eq!(outcome(reply).error(), Some(canceled()));
         assert!(token.is_available());
     }
 
