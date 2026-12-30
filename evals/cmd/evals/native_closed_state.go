@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	api "go.temporal.io/api/enums/v1"
+	events "go.temporal.io/api/history/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	admin "go.temporal.io/server/api/adminservice/v1"
 	enums "go.temporal.io/server/api/enums/v1"
@@ -71,20 +72,42 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 			return err
 		}
 	}
-	started, err := active.workflow.StartWorkflowExecution(local, req)
-	if err != nil {
-		return err
+	var run *common.WorkflowExecution
+	var want *events.History
+	var err error
+	expectedStatus := api.WORKFLOW_EXECUTION_STATUS_TERMINATED
+	switch outcome := os.Getenv("TIERED_ROOT_OUTCOME"); outcome {
+	case "completed", "failed":
+		if count != 4 || backfill || os.Getenv("TIERED_EXISTING_SNAPSHOT") != "true" {
+			return fmt.Errorf("closed root reuse requires existing equal-shard snapshot mode")
+		}
+		expectedStatus = api.WORKFLOW_EXECUTION_STATUS_COMPLETED
+		if outcome == "failed" {
+			expectedStatus = api.WORKFLOW_EXECUTION_STATUS_FAILED
+		}
+		run, want, err = closedSnapshotRoot(local, active, name, ns, 1, outcome == "failed")
+		if err != nil {
+			return err
+		}
+	case "", "terminated":
+		started, err := active.workflow.StartWorkflowExecution(local, req)
+		if err != nil {
+			return err
+		}
+		run = &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+		if _, err := active.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{
+			Namespace: name, WorkflowExecution: run, Reason: "forced LOW snapshot",
+		}); err != nil {
+			return err
+		}
+		want, err = fullLocalHistory(local, active.workflow, name, run)
+		if err != nil || len(want.GetEvents()) != 3 || want.Events[2].GetWorkflowExecutionTerminatedEventAttributes() == nil {
+			return fmt.Errorf("unexpected source history: %v %v", want, err)
+		}
+	default:
+		return fmt.Errorf("unsupported root outcome %q", outcome)
 	}
-	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
-	if _, err := active.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{
-		Namespace: name, WorkflowExecution: run, Reason: "forced LOW snapshot",
-	}); err != nil {
-		return err
-	}
-	want, err := fullLocalHistory(local, active.workflow, name, run)
-	if err != nil || len(want.GetEvents()) != 3 || want.Events[2].GetWorkflowExecutionTerminatedEventAttributes() == nil {
-		return fmt.Errorf("unexpected source history: %v %v", want, err)
-	}
+	lastEvent := int64(len(want.Events))
 	checkHistory := func(call context.Context) error {
 		got, err := fullLocalHistory(call, standby.workflow, name, run)
 		if err != nil || !proto.Equal(want, got) {
@@ -93,7 +116,7 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		return nil
 	}
 	if !backfill {
-		if err := awaitRestore(local, "standby applied termination", checkHistory); err != nil {
+		if err := awaitRestore(local, "standby applied close", checkHistory); err != nil {
 			return err
 		}
 		if err := stop(); err != nil {
@@ -111,7 +134,7 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 	generated, err := admin.NewAdminServiceClient(active.conn).GenerateLastHistoryReplicationTasks(ctx, &admin.GenerateLastHistoryReplicationTasksRequest{
 		Namespace: name, Execution: run, TargetClusters: []string{standby.name},
 	})
-	if err != nil || generated.GetHistoryLength() != 3 {
+	if err != nil || generated.GetHistoryLength() != lastEvent {
 		return fmt.Errorf("generate closed migration task: %v %v", generated, err)
 	}
 	conn, err := grpc.NewClient("passthrough:///127.0.0.1:7234", grpc.WithDisableRetry(), grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -157,8 +180,8 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 					raw.NamespaceId != ns || raw.WorkflowId != run.WorkflowId || raw.RunId != run.RunId || raw.Version != 1 ||
 					len(raw.TargetClusters) != 1 || raw.TargetClusters[0] != standby.name || !proto.Equal(raw.VisibilityTime, task.VisibilityTime) ||
 					info.GetNamespaceId() != ns || info.GetWorkflowId() != run.WorkflowId || execution.GetRunId() != run.RunId ||
-					execution.GetState() != enums.WORKFLOW_EXECUTION_STATE_COMPLETED || execution.GetStatus() != api.WORKFLOW_EXECUTION_STATUS_TERMINATED ||
-					state.GetNextEventId() != 4 || info.GetCloseTransferTaskId() != 0 || info.GetLastFirstEventTxnId() != 0 {
+					execution.GetState() != enums.WORKFLOW_EXECUTION_STATE_COMPLETED || execution.GetStatus() != expectedStatus ||
+					state.GetNextEventId() != lastEvent+1 || info.GetCloseTransferTaskId() != 0 || info.GetLastFirstEventTxnId() != 0 {
 					return fmt.Errorf("invalid LOW workflow state task %v", task)
 				}
 				id = task.SourceTaskId
@@ -166,7 +189,7 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 					NamespaceId: ns, WorkflowState: state, RemoteCluster: active.name,
 					IsForceReplication: sync.IsForceReplication, IsCloseTransferTaskAcked: sync.IsCloseTransferTaskAcked,
 				}
-				fmt.Printf("LOW snapshot id=%d force=true closeTransferAck=%t next=4\n", id, sync.IsCloseTransferTaskAcked)
+				fmt.Printf("LOW snapshot id=%d force=true closeTransferAck=%t next=%d status=%s\n", id, sync.IsCloseTransferTaskAcked, lastEvent+1, expectedStatus)
 			}
 		default:
 			return fmt.Errorf("unlabelled tiered frame")
@@ -238,7 +261,7 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 			}
 			fmt.Printf("LOW restored only on shard=%d next=4\n", target)
 		}
-		fmt.Printf("LOW native ACK epoch=%d before=%v after=%v events=3\n", owner, before, after)
+		fmt.Printf("LOW native ACK epoch=%d before=%v after=%v events=%d\n", owner, before, after, lastEvent)
 		return nil
 	}); err != nil {
 		return err

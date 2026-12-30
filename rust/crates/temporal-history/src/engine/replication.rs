@@ -792,7 +792,8 @@ impl WorkflowApi {
                     && batches[0].len() == 2
                     && last.event_type() == EventType::WorkflowTaskScheduled
                 {
-                    backfill::terminated_root(shard.as_ref(), &key, version, last.task_id).await?
+                    backfill::reusable_closed_root(shard.as_ref(), &key, version, last.task_id)
+                        .await?
                 } else {
                     None
                 };

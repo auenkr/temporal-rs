@@ -52,12 +52,13 @@ func existingSnapshot(ctx context.Context, active, standby *restoreCluster, name
 	stale := proto.Clone(captured).(*history.ReplicateWorkflowStateRequest)
 	info := stale.WorkflowState.ExecutionInfo
 	versions := info.GetVersionHistories().GetHistories()
-	if len(info.TransitionHistory) != 0 || len(versions) != 1 || len(versions[0].Items) != 1 || versions[0].Items[0].EventId != 3 || versions[0].Items[0].Version != 1 {
+	tip := captured.WorkflowState.NextEventId - 1
+	if len(info.TransitionHistory) != 0 || len(versions) != 1 || len(versions[0].Items) != 1 || versions[0].Items[0].EventId != tip || versions[0].Items[0].Version != 1 {
 		return fmt.Errorf("unexpected captured legacy history %v", versions)
 	}
-	versions[0].Items[0].EventId = 2
-	stale.WorkflowState.NextEventId = 3
-	expected := &details.RetryReplicationFailure{NamespaceId: captured.NamespaceId, WorkflowId: old.WorkflowId, RunId: old.RunId, StartEventId: 3, StartEventVersion: 1}
+	versions[0].Items[0].EventId = tip - 1
+	stale.WorkflowState.NextEventId = tip
+	expected := &details.RetryReplicationFailure{NamespaceId: captured.NamespaceId, WorkflowId: old.WorkflowId, RunId: old.RunId, StartEventId: tip, StartEventVersion: 1}
 	from, to := "go", "rust"
 	if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
 		from, to = "rust", "go"
@@ -105,7 +106,7 @@ func existingSnapshot(ctx context.Context, active, standby *restoreCluster, name
 				return fmt.Errorf("%s replay %d changed rows %q to %q: %v", impl, index, before, after, err)
 			}
 		}
-		fmt.Printf("existing snapshot verified receiver=%s duplicate=OK stale=Aborted retry=3/1 duplicate=OK owner=%s unchanged\n", impl, current.RunId)
+		fmt.Printf("existing snapshot verified receiver=%s duplicate=OK stale=Aborted retry=%d/1 duplicate=OK owner=%s unchanged\n", impl, tip, current.RunId)
 	}
 	return nil
 }

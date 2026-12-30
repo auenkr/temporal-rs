@@ -2,6 +2,11 @@ name: History tiered replication acknowledgement
 on:
   workflow_dispatch:
     inputs:
+      reuse_outcomes:
+        description: Closed root outcomes to compare when existing_snapshot is enabled
+        type: choice
+        options: [terminated, completed, failed, completed_and_failed]
+        default: terminated
       existing_snapshot:
         description: Replay duplicate and stale snapshots across standby History replacement
         type: boolean
@@ -44,6 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        outcome: ${{ fromJSON(inputs.existing_snapshot && inputs.reuse_outcomes == 'completed_and_failed' && '["completed","failed"]' || inputs.existing_snapshot && inputs.reuse_outcomes == 'completed' && '["completed"]' || inputs.existing_snapshot && inputs.reuse_outcomes == 'failed' && '["failed"]' || '["terminated"]') }}
         standby_shards: ${{ fromJSON(inputs.mapped_closed_state && !inputs.existing_snapshot && '[2,8]' || '[4]') }}
         peers: ${{ fromJSON((inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go"]' || '["go","sender"]') }}
     services:
@@ -70,6 +76,7 @@ jobs:
       TIERED_ACK: 'true'
       TIERED_CLOSED_STATE: ${{ inputs.closed_state || inputs.mapped_closed_state || inputs.snapshot_backfill || inputs.existing_snapshot }}
       TIERED_EXISTING_SNAPSHOT: ${{ inputs.existing_snapshot }}
+      TIERED_ROOT_OUTCOME: ${{ matrix.outcome }}
       TIERED_SNAPSHOT_BACKFILL: ${{ inputs.snapshot_backfill }}
       TIERED_STANDBY_SHARDS: ${{ matrix.standby_shards }}
       TIERED_PAUSE_LOW: 'true'
@@ -166,5 +173,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: tiered-${{ matrix.peers }}-${{ matrix.standby_shards }}
+          name: tiered-${{ matrix.peers }}-${{ matrix.standby_shards }}-${{ matrix.outcome }}
           path: results

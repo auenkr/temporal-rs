@@ -140,7 +140,7 @@ pub(super) enum Late {
     Reset,
 }
 
-pub(super) async fn terminated_root(
+pub(super) async fn reusable_closed_root(
     shard: &dyn ShardContext,
     key: &WorkflowKey,
     version: i64,
@@ -163,11 +163,17 @@ pub(super) async fn terminated_root(
     let info = &record.state.execution_info;
     let run = &record.state.execution_state;
     if run.state() != State::Completed
-        || run.status() != WorkflowExecutionStatus::Terminated
+        || !matches!(
+            run.status(),
+            WorkflowExecutionStatus::Terminated
+                | WorkflowExecutionStatus::Completed
+                | WorkflowExecutionStatus::Failed
+        )
         || run.run_id != request.run_id
         || info.first_execution_run_id != request.run_id
         || info.original_execution_run_id != request.run_id
         || !info.new_execution_run_id.is_empty()
+        || !info.successor_run_id.is_empty()
         || !info.parent_workflow_id.is_empty()
         || !info.transition_history.is_empty()
         || info.base_execution_info.is_some()
