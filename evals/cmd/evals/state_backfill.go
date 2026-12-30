@@ -182,7 +182,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	combined := unlimited || cronTypes || tail == "cron-policy-success" || tail == "cron-policy-failure" || tail == "cron-policy-timeout"
 	cron := combined || tail == "cron" || tail == "cron-failure" || tail == "cron-mixed" || tail == "cron-timeout" || tail == "cron-result-timeout"
 	threeRuns := tail == "timeout-retry" || tail == "cron-mixed" || tail == "cron-result-timeout" || (combined && !cronListed && tail != "cron-policy-success")
-	parentClose := tail == "parent-canceled-tail"
+	parentClose := tail == "parent-canceled-tail" || tail == "nested-parent-canceled-tail"
 	cancellation := parentClose || tail == "external-canceled-tail" || tail == "requested-canceled-tail" || tail == "canceled-tail"
 	includeRoot := cancellation || tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
 	focusedTail := cron || expiry || includeRoot || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
@@ -393,10 +393,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
 					first := chain[0].events.Events[0].GetWorkflowExecutionStartedEventAttributes()
 					parent := first.GetParentWorkflowExecution()
-					if !proto.Equal(start.GetParentWorkflowExecution(), parent) || !proto.Equal(start.GetRootWorkflowExecution(), parent) ||
+					root := first.GetRootWorkflowExecution()
+					if !proto.Equal(start.GetParentWorkflowExecution(), parent) || !proto.Equal(start.GetRootWorkflowExecution(), root) ||
 						info.ParentNamespaceId != ns || info.ParentWorkflowId != parent.GetWorkflowId() || info.ParentRunId != parent.GetRunId() ||
 						info.ParentInitiatedId != 5 || info.ParentInitiatedVersion != first.GetParentInitiatedEventVersion() ||
-						info.RootWorkflowId != parent.GetWorkflowId() || info.RootRunId != parent.GetRunId() {
+						info.RootWorkflowId != root.GetWorkflowId() || info.RootRunId != root.GetRunId() {
 						return fmt.Errorf("parent ancestry changed for %s", item.run.RunId)
 					}
 				}
@@ -868,6 +869,10 @@ func startSnapshotChild(ctx context.Context, active *restoreCluster, ns string, 
 		return nil, nil, err
 	}
 	parent := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+	return spawnSnapshotChild(ctx, active, req, parent, child)
+}
+
+func spawnSnapshotChild(ctx context.Context, active *restoreCluster, req *wf.StartWorkflowExecutionRequest, parent *common.WorkflowExecution, child *wf.StartWorkflowExecutionRequest) (*common.WorkflowExecution, *common.WorkflowExecution, error) {
 	task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: req.Namespace, TaskQueue: req.TaskQueue, Identity: req.Identity})
 	if err != nil || !proto.Equal(task.GetWorkflowExecution(), parent) || task.GetStartedEventId() != 3 {
 		return nil, nil, fmt.Errorf("parent poll %v: %v", parent, err)
@@ -1010,11 +1015,23 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 	} else if startedTask && expiry {
 		req.WorkflowTaskTimeout = req.WorkflowExecutionTimeout
 	}
-	var parent *common.WorkflowExecution
+	var parent, root *common.WorkflowExecution
 	var err error
 	old := &snapshotRun{}
-	if kind == "continue-parent-canceled" {
+	if kind == "continue-nested-parent-canceled" {
+		middle := smokeStartRequest(name)
+		middle.WorkflowId = shardOnePrefixed(ns, "snapshot-middle-")
+		root, parent, err = startSnapshotChild(ctx, active, ns, middle)
+		if err != nil {
+			return nil, err
+		}
+		_, old.run, err = spawnSnapshotChild(ctx, active, middle, parent, req)
+		if err != nil {
+			return nil, err
+		}
+	} else if kind == "continue-parent-canceled" {
 		parent, old.run, err = startSnapshotChild(ctx, active, ns, req)
+		root = parent
 		if err != nil {
 			return nil, err
 		}
@@ -1304,7 +1321,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			if parent != nil {
 				identity, cause = "history-service", ""
 				start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
-				if !proto.Equal(start.GetParentWorkflowExecution(), parent) || !proto.Equal(start.GetRootWorkflowExecution(), parent) || start.GetParentInitiatedEventId() != 5 {
+				if !proto.Equal(start.GetParentWorkflowExecution(), parent) || !proto.Equal(start.GetRootWorkflowExecution(), root) || start.GetParentInitiatedEventId() != 5 {
 					return nil, fmt.Errorf("unexpected child ancestry: %v", start)
 				}
 			}
@@ -1349,6 +1366,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			}
 		} else if !proto.Equal(closeEvent.GetWorkflowExecutionCompletedEventAttributes().GetResult(), successorInput()) {
 			return nil, fmt.Errorf("invalid %s result", kind)
+		}
+	}
+	if root != nil && !proto.Equal(root, parent) {
+		if _, err := active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: root, Reason: "cleanup nested root"}); err != nil {
+			return nil, err
 		}
 	}
 	for index := 1; index < size; index++ {

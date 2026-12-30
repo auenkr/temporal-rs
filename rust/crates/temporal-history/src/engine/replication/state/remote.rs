@@ -369,20 +369,27 @@ fn valid_child_parent(
     let Some(sender) = start.parent_workflow_execution.as_ref() else {
         return false;
     };
-    !sender.workflow_id.is_empty()
-        && sender.workflow_id != start.workflow_id
-        && uuid::Uuid::parse_str(&sender.run_id).is_ok_and(|id| !id.is_nil())
-        && sender.run_id != start.original_execution_run_id
-        && sender.run_id != start.continued_execution_run_id
-        && sender.run_id != start.first_execution_run_id
-        && sender.run_id != info.new_execution_run_id
-        && start.root_workflow_execution.as_ref() == Some(sender)
+    let Some(root) = start.root_workflow_execution.as_ref() else {
+        return false;
+    };
+    let valid_ancestor = |ancestor: &WorkflowExecution| {
+        !ancestor.workflow_id.is_empty()
+            && ancestor.workflow_id != start.workflow_id
+            && uuid::Uuid::parse_str(&ancestor.run_id).is_ok_and(|id| !id.is_nil())
+            && ancestor.run_id != start.original_execution_run_id
+            && ancestor.run_id != start.continued_execution_run_id
+            && ancestor.run_id != start.first_execution_run_id
+            && ancestor.run_id != info.new_execution_run_id
+    };
+    valid_ancestor(sender)
+        && valid_ancestor(root)
+        && (root.workflow_id == sender.workflow_id) == (root.run_id == sender.run_id)
         && start.parent_workflow_namespace_id == info.namespace_id
         && info.parent_namespace_id == info.namespace_id
         && info.parent_workflow_id == sender.workflow_id
         && info.parent_run_id == sender.run_id
-        && info.root_workflow_id == sender.workflow_id
-        && info.root_run_id == sender.run_id
+        && info.root_workflow_id == root.workflow_id
+        && info.root_run_id == root.run_id
         && info.parent_initiated_id >= 5
         && info.parent_initiated_id == start.parent_initiated_event_id
         && info.parent_initiated_version == start.parent_initiated_event_version
@@ -1759,6 +1766,24 @@ mod tests {
         info.parent_initiated_id = 5;
         info.root_run_id.clear();
         assert!(!valid_cancel_parent(&info, &start, &request));
+        let mut nested = start;
+        let root = WorkflowExecution {
+            workflow_id: "grandparent".into(),
+            run_id: "f0000000-0000-4000-8000-000000000002".into(),
+        };
+        nested.root_workflow_execution = Some(root.clone());
+        info.root_run_id = root.run_id.clone();
+        assert!(!valid_child_parent(&info, &nested));
+        info.root_workflow_id = root.workflow_id.clone();
+        assert!(valid_cancel_parent(&info, &nested, &request));
+        request.external_workflow_execution = Some(root.clone());
+        assert!(!valid_cancel_parent(&info, &nested, &request));
+        nested.first_execution_run_id = root.run_id;
+        assert!(!valid_child_parent(&info, &nested));
+        nested.first_execution_run_id.clear();
+        info.root_run_id = info.parent_run_id.clone();
+        nested.root_workflow_execution.as_mut().unwrap().run_id = info.root_run_id.clone();
+        assert!(!valid_child_parent(&info, &nested));
     }
 
     #[test]
