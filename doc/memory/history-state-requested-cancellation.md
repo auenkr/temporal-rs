@@ -40,7 +40,7 @@ The final history contains completion 4, one client request at 5 and
 schedule 6 in the same batch. The worker starts at 7 and completes at
 8 with the cancel command. Close 9 must reference completion 8.
 Rust validates the flushed batch and both task links. Snapshots with
-unflushed events, external workflow requests or retry ancestry remain
+unflushed events or retry ancestry remain
 outside this path. Use the existing `cancellation` dispatch input as
 this workflow has reached GitHub's 25-input limit.
 
@@ -50,3 +50,30 @@ jobs. Each receiver checked 27 orders and 69 run histories. Duplicate
 requests yielded one event. Duplicate snapshots preserved branches
 and the request flag without refetching. Every stale replay returned
 Aborted without changing storage or current ownership.
+
+## External workflow requests
+
+The same `cancellation=true` input includes `external-canceled-tail`
+and `started-external-canceled-tail`. Use a separate Go workflow in
+the same namespace to issue RequestCancelExternalWorkflowExecution
+against the exact target run. Wait for the sender's acknowledgement
+before completing a held target task. Check that initiation 5 and the
+acknowledgement name the same target. Only the target chain is sent
+through snapshot recovery.
+
+At the same pin, `service/history/transfer_queue_active_task_executor.go`
+passes the sender workflow and run, initiating event ID, reason and
+`history-service` identity to History. The cancellation request records
+this origin at event 3 or 5 depending on whether the task has started.
+The sender is independent of the target's first run and predecessor.
+The receiver checks origin fields against the target identifiers without
+requiring the sender to be replicated first. It does not verify the
+sender's history remotely. Parent-close requests without an initiation
+ID and snapshots containing unflushed events remain excluded.
+
+[Actions run 52839527393](https://github.com/auenkr/temporal-rs/actions/runs/52839527393)
+on `d3bad11e8` passed formatting, 21 Rust tests and ten paired jobs.
+Each receiver checked 45 delivery orders and 115 run histories, including
+18 orders and 46 histories with external requests. Duplicate delivery
+preserved the cancellation flag, full history and branch without another
+fetch. Stale replay returned Aborted with storage and ownership intact.
