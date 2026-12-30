@@ -106,7 +106,7 @@ poll back with forwarding disabled. If the host of the root dies, polls that wai
 surviving child stay there until they expire, and tasks at the new root do not reach them.
 
 Run 52622791443 showed the cost. The original poll was the only worker, and it returned
-empty 99 to 119s after the crash. The task came with the next poll, 60s or more after its
+empty 99 to 119s after the crash. The task came with the next poll, about 60 to 80s after its
 timeout, with every combination read (7 of 8, Go only included). The long poll limit was
 2 minutes. A worker that polls after the new root serves gets the task on time, which is
 what the check does now. It also requires that the first poll gets nothing. That run failed
