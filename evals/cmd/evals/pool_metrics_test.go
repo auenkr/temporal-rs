@@ -27,9 +27,9 @@ import (
 // Both servers report a pool one minute after they opened it, and then every minute.
 const poolReportInterval = time.Minute
 
-// The Worker is always Go: the Rust server has none in its default build.
 var poolEndpoints = map[string]string{
 	"frontend": "127.0.0.1:9097", "history": "127.0.0.1:9098", "matching": "127.0.0.1:9099",
+	"worker": "127.0.0.1:9100",
 }
 
 type metricSample struct {
@@ -53,6 +53,9 @@ type poolRun struct {
 	services map[string]poolReading
 	// Refreshes of the Frontend before and after the database was read-only.
 	before, after []metricSample
+	// What happened when connections were lost, in order, and the pools after all of it.
+	losses    []connectionLoss
+	recovered map[string]poolReading
 }
 
 // TestPoolMetrics compares what Go and Rust servers report about their SQL connection pools, and
@@ -81,10 +84,14 @@ func TestPoolMetrics(t *testing.T) {
 			if len(goPools.samples) == 0 {
 				t.Fatal("Go has no pool metrics")
 			}
-			checkPools(t, "Go", service, goPools)
-			checkPools(t, "Rust", service, rustPools)
+			checkPools(t, "Go", service, goPools, false)
+			checkPools(t, "Rust", service, rustPools, false)
 			// The other values depend on what the server does at that time.
-			if want, got := fixedPools(goPools.samples), fixedPools(rustPools.samples); !slices.Equal(want, got) {
+			want, got := fixedPools(goPools.samples), fixedPools(rustPools.samples)
+			if service == "worker" && !rustWorkerReadsVisibility(plugin) {
+				want = withoutVisibility(t, want)
+			}
+			if !slices.Equal(want, got) {
 				t.Errorf("metrics differ\nGo:   %q\nRust: %q", want, got)
 			}
 		})
@@ -92,6 +99,7 @@ func TestPoolMetrics(t *testing.T) {
 	if plugin == "sqlite" {
 		return
 	}
+	t.Run("lost connections", func(t *testing.T) { compareLosses(t, plugin, goRun, rustRun) })
 	t.Run("read-only database", func(t *testing.T) {
 		for impl, run := range map[string]poolRun{"Go": goRun, "Rust": rustRun} {
 			t.Logf("%s before: %v", impl, run.before)
@@ -116,8 +124,9 @@ func logPools(t *testing.T, impl string, pools poolReading) {
 	t.Logf("%s: %d to %d connections", impl, pools.min, pools.max)
 }
 
-// checkPools checks the gauges against each other, the configuration and the open sockets.
-func checkPools(t *testing.T, impl, service string, pools poolReading) {
+// checkPools checks the gauges against each other, the configuration and the open sockets. Once
+// connections were lost, pools also count dead ones, until they want to use them.
+func checkPools(t *testing.T, impl, service string, pools poolReading, lost bool) {
 	t.Helper()
 	open := 0.0
 	for _, kind := range []string{"main", "visibility"} {
@@ -141,14 +150,18 @@ func checkPools(t *testing.T, impl, service string, pools poolReading) {
 		open += gauge["open_conn"]
 	}
 	// Pools count a connection while it opens, and the two do not report at the same time.
-	if open < float64(pools.min-1) || open > float64(pools.max+1) {
+	if open < float64(pools.min-1) || !lost && open > float64(pools.max+1) {
 		t.Errorf("%s reports %v connections, but has %d to %d", impl, open, pools.min, pools.max)
 	}
 }
 
 // poolEnvironment changes some limits, so that the values are not just the defaults.
-func poolEnvironment(plugin, service string) []string {
+func poolEnvironment(t *testing.T, plugin, service string) []string {
+	t.Helper()
 	env := []string{"PROMETHEUS_ENDPOINT=" + poolEndpoints[service]}
+	if service == "worker" {
+		env = append(env, rustWorkerParts(t, plugin)...)
+	}
 	if plugin == "sqlite" {
 		return env
 	}
@@ -157,6 +170,8 @@ func poolEnvironment(plugin, service string) []string {
 		env = append(env, "SQL_MAX_CONNS=7", "SQL_MAX_IDLE_CONNS=3")
 	case "matching":
 		env = append(env, "SQL_VIS_MAX_CONNS=0") // unlimited
+	case "worker":
+		env = append(env, "SQL_MAX_CONNS=9", "SQL_MAX_IDLE_CONNS=4")
 	}
 	return env
 }
@@ -165,6 +180,8 @@ func poolLimits(service, kind string) (maxOpen, maxIdle float64) {
 	switch {
 	case service == "frontend" && kind == "main":
 		return 7, 3
+	case service == "worker" && kind == "main":
+		return 9, 4
 	case service == "matching" && kind == "visibility":
 		return 0, 10
 	case kind == "main":
@@ -198,11 +215,11 @@ func frontendAttempts(samples []metricSample) float64 {
 
 func readPools(t *testing.T, plugin, impl string) poolRun {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()
-	impls, serviceEnv := map[string]string{"worker": cluster.Go}, map[string][]string{}
+	impls, serviceEnv := map[string]string{}, map[string][]string{}
 	for service := range poolEndpoints {
-		impls[service], serviceEnv[service] = impl, poolEnvironment(plugin, service)
+		impls[service], serviceEnv[service] = impl, poolEnvironment(t, plugin, service)
 	}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Binaries:   map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")},
@@ -219,7 +236,6 @@ func readPools(t *testing.T, plugin, impl string) poolRun {
 			t.Errorf("%s: %v", impl, err)
 		}
 	}()
-	ready := time.Now()
 	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
@@ -228,31 +244,7 @@ func readPools(t *testing.T, plugin, impl string) poolRun {
 	frontend := workflowservice.NewWorkflowServiceClient(conn)
 	loadPools(ctx, frontend)
 
-	// All services opened their pools before they were ready.
-	run := poolRun{services: map[string]poolReading{}}
-	pids := c.PIDs()
-	delete(pids, "worker")
-	for time.Since(ready) < poolReportInterval+5*time.Second {
-		for service, pid := range pids {
-			count, err := databaseConnections(pid, os.Getenv("SQL_PORT"))
-			if err != nil {
-				t.Fatalf("%s %s: %v", impl, service, err)
-			}
-			seen, ok := run.services[service]
-			if !ok {
-				seen.min = count
-			}
-			seen.min, seen.max = min(seen.min, count), max(seen.max, count)
-			run.services[service] = seen
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	for service, reading := range run.services {
-		if reading.samples, err = poolMetrics(ctx, service); err != nil {
-			t.Fatalf("%s %s: %v", impl, service, err)
-		}
-		run.services[service] = reading
-	}
+	run := poolRun{services: observePools(t, ctx, impl, c.PIDs())}
 	if plugin == "sqlite" {
 		return run
 	}
@@ -295,7 +287,39 @@ func readPools(t *testing.T, plugin, impl string) poolRun {
 			break
 		}
 	}
+	run.losses = loseConnections(t, ctx, plugin, impl, c.PIDs(), register)
+	run.recovered = observePools(t, ctx, impl, c.PIDs())
+	logSessions(t, plugin, impl)
 	return run
+}
+
+// observePools counts the connections of the services until each of their pools has reported, and
+// returns that report. The pools must be open already.
+func observePools(t *testing.T, ctx context.Context, impl string, pids map[string]int) map[string]poolReading {
+	t.Helper()
+	services := map[string]poolReading{}
+	for start := time.Now(); time.Since(start) < poolReportInterval+5*time.Second; time.Sleep(100 * time.Millisecond) {
+		for service, pid := range pids {
+			count, err := databaseConnections(pid, os.Getenv("SQL_PORT"))
+			if err != nil {
+				t.Fatalf("%s %s: %v", impl, service, err)
+			}
+			seen, ok := services[service]
+			if !ok {
+				seen.min = count
+			}
+			seen.min, seen.max = min(seen.min, count), max(seen.max, count)
+			services[service] = seen
+		}
+	}
+	for service, reading := range services {
+		var err error
+		if reading.samples, err = poolMetrics(ctx, service); err != nil {
+			t.Fatalf("%s %s: %v", impl, service, err)
+		}
+		services[service] = reading
+	}
+	return services
 }
 
 // loadPools reads from both databases at once, so that the pools have to grow.
@@ -415,7 +439,7 @@ func logSessions(t *testing.T, plugin, impl string) {
 	}
 	t.Logf("%s sessions:\n%s", impl, inStoreContainer(t, "psql", "-U", os.Getenv("SQL_USER"), "-d", "postgres", "-At", "-c",
 		"SELECT backend_start::time(3), state_change::time(3), datname, state, left(regexp_replace(query, '\\s+', ' ', 'g'), 90)"+
-			" FROM pg_stat_activity WHERE datname LIKE 'store_names%' ORDER BY backend_start"))
+			" FROM pg_stat_activity WHERE datname IN ("+storeDatabases()+") ORDER BY backend_start"))
 }
 
 // setReadOnly makes the database refuse writes, as after a failover to a replica.
@@ -433,10 +457,6 @@ func setReadOnly(t *testing.T, plugin string, on bool) {
 	mysql := []string{"mysql", "-u" + os.Getenv("SQL_USER"), "-N", "-B", "--force", "-e"}
 	run(append(mysql, "SET GLOBAL transaction_read_only = "+value)...)
 	if on {
-		// Only new sessions are read-only. Those that end by themselves cannot be killed.
-		ids := strings.Fields(run(append(mysql, "SELECT id FROM information_schema.processlist WHERE db LIKE 'store_names%'")...))
-		for _, id := range ids {
-			_ = exec.Command("docker", "exec", "-e", "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"), os.Getenv("STORE_CONTAINER"), "mysql", "-u"+os.Getenv("SQL_USER"), "-e", "KILL "+id).Run()
-		}
+		endSessions(t, plugin) // Only new sessions are read-only.
 	}
 }

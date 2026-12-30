@@ -261,3 +261,19 @@ Go build metadata. An invalid entry rebuilds both binaries. Caches are
 immutable, so rotate the recipe for a damaged shared entry. Setup-go cache
 writes in the converted jobs are limited to main. Workflow artifacts remain
 separate from the cross-run cache.
+
+### Cache and selector controls
+
+On disposable branch wip/dec30-go-tools-proof-9e0b096bc, run 52664580875
+built both binaries on a miss and saved a branch-scoped test entry. Run
+52666236239 required an exact hit on a fresh runner. Both runs executed
+both help commands and reported identical server and SQL tool hashes
+(0253af1b846e and 9e54a2dbe3e7 prefixes). The temporary workflow was
+removed. This verifies cross-run reuse on one branch. The production
+main-to-branch path still requires a main seed.
+
+Limited probe 52663590533 used the real selector for a workflow-only
+change and asserted empty packages, no proto and skipped evals. Full
+run 52663569306 skipped the selector. Job 162977596298 logged
+PACKAGES=--workspace and CHECK_PROTO=true, and the Go harness, namespace
+cleanup and encoding comparison passed.
