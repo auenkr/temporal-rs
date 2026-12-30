@@ -19,7 +19,7 @@ enum RootBatch {
     TaskCompletion,
     Termination,
     RunTimeout,
-    Expired,
+    DeadlineTimeout,
     Exhausted,
     Closed,
 }
@@ -86,7 +86,7 @@ impl RootBatch {
                     && expected_successor.is_empty()
                     && attrs.new_execution_run_id.is_empty()
                 {
-                    return Ok(Self::Expired);
+                    return Ok(Self::DeadlineTimeout);
                 }
                 if attrs.retry_state() == RetryState::MaximumAttemptsReached
                     && expected_successor.is_empty()
@@ -259,6 +259,40 @@ fn execution_expired(info: &WorkflowExecutionInfo) -> bool {
         && (close.seconds, close.nanos) >= (deadline.seconds, deadline.nanos)
 }
 
+fn early_retry_cutoff(
+    info: &WorkflowExecutionInfo,
+    start: &WorkflowExecutionStartedEventAttributes,
+) -> bool {
+    use crate::time::{Duration, EPOCH, add, time_value};
+
+    let Some(policy) = &start.retry_policy else {
+        return false;
+    };
+    let run = time_value(info.workflow_run_expiration_time.as_ref());
+    let close = time_value(info.close_time.as_ref());
+    let deadline = time_value(info.workflow_execution_expiration_time.as_ref());
+    if !info.has_retry_policy
+        || info.attempt < 1
+        || start.attempt != info.attempt
+        || start.workflow_execution_expiration_time != info.workflow_execution_expiration_time
+        || policy.maximum_attempts != info.retry_maximum_attempts
+        || policy.initial_interval != info.retry_initial_interval
+        || policy.maximum_interval != info.retry_maximum_interval
+        || policy.backoff_coefficient != info.retry_backoff_coefficient
+        || !policy.non_retryable_error_types.is_empty()
+        || !info.retry_non_retryable_error_types.is_empty()
+        || run <= EPOCH
+        || close < run
+        || close >= deadline
+    {
+        return false;
+    }
+    // Compute the capped interval without a deadline first. A bare TIMEOUT
+    // can also mean an unusable interval, which is not a deadline cutoff.
+    crate::workflow::retry::next_backoff(close, info.attempt, policy, None, None)
+        .is_ok_and(|delay| delay > Duration::ZERO && add(close, delay) > deadline)
+}
+
 fn missing_timeout_retry(
     incoming: &WorkflowExecutionInfo,
     owner: &WorkflowExecutionInfo,
@@ -269,7 +303,9 @@ fn missing_timeout_retry(
         && incoming.last_running_clock > 0
         && incoming.last_running_clock < owner.last_running_clock
         && incoming.retry_maximum_attempts == owner.retry_maximum_attempts
-        && (owner.attempt == owner.retry_maximum_attempts || execution_expired(owner))
+        && (owner.attempt == owner.retry_maximum_attempts
+            || execution_expired(owner)
+            || early_retry_cutoff(owner, start))
         && owner.has_retry_policy
         && owner.new_execution_run_id.is_empty()
         && start.attempt == owner.attempt
@@ -358,20 +394,23 @@ impl WorkflowApi {
         let timed_out = status == WorkflowExecutionStatus::TimedOut;
         let expired = timed_out && !linked && execution_expired(info);
         let timed_attempt = status == WorkflowExecutionStatus::TimedOut && info.has_retry_policy;
+        let attempts_left =
+            info.retry_maximum_attempts == 0 || info.retry_maximum_attempts > info.attempt;
+        let cutoff = timed_attempt && !linked && !expired && attempts_left;
+        let deadline_timeout = expired || cutoff;
         let exhausted = timed_attempt
             && !linked
             && info.attempt >= 2
             && info.attempt == info.retry_maximum_attempts;
-        let timeout_retry = timed_attempt
-            && linked
-            && (info.retry_maximum_attempts == 0 || info.retry_maximum_attempts > info.attempt);
+        let timeout_retry = timed_attempt && linked && attempts_left;
         let linked_status = timeout_retry
             || matches!(
                 status,
                 WorkflowExecutionStatus::Failed | WorkflowExecutionStatus::ContinuedAsNew
             );
         let chain = linked || successor || status == WorkflowExecutionStatus::ContinuedAsNew;
-        let standalone_timeout = timeout_root && !linked && (!info.has_retry_policy || expired);
+        let standalone_timeout =
+            timeout_root && !linked && (!info.has_retry_policy || deadline_timeout);
         let workflow_tail = successor
             && !linked
             && matches!(
@@ -399,7 +438,7 @@ impl WorkflowApi {
             return Err(Error::NotPorted("unsupported snapshot successor chain"));
         }
         let timeout_close = timeout_retry
-            || expired
+            || deadline_timeout
             || exhausted
             || standalone_timeout
             || (workflow_tail && !info.has_retry_policy);
@@ -538,8 +577,8 @@ impl WorkflowApi {
                 break;
             }
         }
-        let expected_close = if expired {
-            RootBatch::Expired
+        let expected_close = if deadline_timeout {
+            RootBatch::DeadlineTimeout
         } else if exhausted {
             RootBatch::Exhausted
         } else {
@@ -550,11 +589,12 @@ impl WorkflowApi {
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
         let workflow_initiated = start.initiator() == ContinueAsNewInitiator::Workflow;
-        let retry_tail = exhausted || (expired && timed_attempt);
-        if expired {
+        let retry_tail = exhausted || (deadline_timeout && timed_attempt);
+        if deadline_timeout {
             let close = batches.last().and_then(|batch| batch.last());
             if start.workflow_execution_expiration_time != info.workflow_execution_expiration_time
                 || close.and_then(|event| event.event_time) != info.close_time
+                || (cutoff && !early_retry_cutoff(info, start))
                 || !start.cron_schedule.is_empty()
             {
                 return Err(Error::invalid_argument("snapshot expiration mismatch"));
@@ -715,6 +755,45 @@ mod tests {
             attributes: Some(attributes.into_attributes()),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn retry_cutoff_uses_strict_deadline_and_capped_backoff() {
+        let stamp = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let interval = |seconds| Some(prost_types::Duration { seconds, nanos: 0 });
+        let mut info = WorkflowExecutionInfo {
+            attempt: 3,
+            has_retry_policy: true,
+            retry_initial_interval: interval(4),
+            retry_maximum_interval: interval(10),
+            retry_backoff_coefficient: 2.0,
+            retry_maximum_attempts: 4,
+            workflow_run_expiration_time: stamp(100),
+            workflow_execution_expiration_time: stamp(110),
+            close_time: stamp(100),
+            ..Default::default()
+        };
+        let mut start = WorkflowExecutionStartedEventAttributes {
+            attempt: 3,
+            workflow_execution_expiration_time: stamp(110),
+            retry_policy: Some(temporal_proto::temporal::api::common::v1::RetryPolicy {
+                initial_interval: interval(4),
+                maximum_interval: interval(10),
+                backoff_coefficient: 2.0,
+                maximum_attempts: 4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!early_retry_cutoff(&info, &start));
+        info.close_time.as_mut().unwrap().nanos = 1;
+        assert!(early_retry_cutoff(&info, &start));
+        info.close_time = stamp(110);
+        assert!(!early_retry_cutoff(&info, &start));
+        info.close_time = stamp(101);
+        info.retry_maximum_attempts = 3;
+        start.retry_policy.as_mut().unwrap().maximum_attempts = 3;
+        assert!(!early_retry_cutoff(&info, &start));
     }
 
     #[test]
@@ -885,7 +964,7 @@ mod tests {
         assert!(check(no_policy, "next", "next").is_err());
         assert!(check(RetryState::InProgress, "", "").is_err());
         let timeout = RetryState::Timeout;
-        assert_eq!(check(timeout, "", "").unwrap(), RootBatch::Expired);
+        assert_eq!(check(timeout, "", "").unwrap(), RootBatch::DeadlineTimeout);
         assert!(check(timeout, "next", "").is_err());
         assert!(check(timeout, "", "next").is_err());
         assert!(check(no_policy, "next", "").is_err());
