@@ -1,0 +1,9 @@
+# Paired V1 Matching replacement builds
+
+`worker-restore-live.yml` adds the manual `matching-replace-paired` choice. Use it instead of dispatching both standalone predecessor choices when all four combinations are needed at one revision. Existing single-predecessor choices retain their two arms, result layout and 50-minute budget.
+
+One disposable job builds the lag-instrumented Go server, SQL tool and lag-instrumented dev Rust `worker-batch` server once. It compiles two test executables, restoring the original `global_restore.go` before each rewrite. Both get the standby hold. Only `lifecycle-go.test` gets the separate `matching-original` launch. The Rust variant rejects that marker. Each predecessor retains its own `lag-launch.patch`. The job checks the revision and scenario, rejects identical launchers and checks all five product hashes before every arm. No executable is published, imported from another run or substituted into clean checks. The hashes detect changes after the build, not independent provenance or reproducibility.
+
+The sequential order is Go→Go, Go→Rust, Rust→Go, Rust→Rust for Matching. The scoped restore Worker takeover remains Go→Rust throughout. The paired job allows 80 minutes including four 10-minute test limits. Each arm uses its own test process and `restore-live/<predecessor>/<successor>/` evidence. The runner recreates active and standby persistence and visibility databases between arms. The existing PID, executable, lag, checkpoint, durable effects, ack, stale poll, fresh traffic and cleanup checks still run. A failed test or missing PASS line fails the aggregate even if later arms pass.
+
+This is same-job reuse only. No dispatch requested or performed. The earlier standalone runs in `matching-restore-build-audit.md` do not validate the paired workflow. Timing savings, the larger job budget and all four arms together remain unverified.
