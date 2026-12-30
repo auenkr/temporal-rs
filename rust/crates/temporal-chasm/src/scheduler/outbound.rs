@@ -16,7 +16,7 @@ use temporal_proto::temporal::{
     },
     server::{
         api::schedule::v1::BufferedStart,
-        chasm::lib::scheduler::proto::v1::{InvokerExecuteTask, SchedulerMigrationState},
+        chasm::lib::scheduler::proto::v1::{InvokerExecuteTask, InvokerState, SchedulerMigrationState},
     },
 };
 use uuid::Uuid;
@@ -67,6 +67,43 @@ pub(super) fn supported(s: &SchedulerState, period: i64) -> bool {
             })
 }
 
+pub(super) fn due(s: &SchedulerState, inv: &InvokerState) -> bool {
+    if !s.schedule_id.starts_with("chain-due-concurrent-")
+        || !supported(s, 3600)
+        || !inv.cancel_workflows.is_empty()
+        || !inv.terminate_workflows.is_empty()
+    {
+        return false;
+    }
+    let Some(state) = s.schedule.as_ref().and_then(|v| v.state.as_ref()) else {
+        return false;
+    };
+    if state.paused || !state.limited_actions {
+        return false;
+    }
+    match inv.buffered_starts.as_slice() {
+        [] => state.remaining_actions == 1,
+        [start] if state.remaining_actions == 0 => {
+            let fire = from_proto_timestamp(start.actual_time.as_ref());
+            start.actual_time.is_some()
+                && !start.manual
+                && start.attempt == 1
+                && start.backoff_time.is_none()
+                && start.overlap_policy == ScheduleOverlapPolicy::Skip as i32
+                && start.nominal_time == start.actual_time
+                && fire.timestamp() % 3600 == 0
+                && fire.timestamp_subsec_nanos() == 0
+                && s.conflict_token.checked_sub(1).is_some_and(|token| {
+                    active::start(s, token, fire).is_ok_and(|expected| {
+                        expected.request_id == start.request_id
+                            && expected.workflow_id == start.workflow_id
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
 pub fn can_start(input: &SchedulerMigrationState) -> bool {
     let mut paused = input.clone();
     let Some(s) = paused.scheduler_state.as_mut() else {
@@ -88,6 +125,11 @@ pub fn can_start(input: &SchedulerMigrationState) -> bool {
         }
         i.buffered_starts.clear();
         return can_migrate(&paused);
+    }
+    if s.schedule_id.starts_with("chain-due-concurrent-")
+        && !input.invoker_state.as_ref().is_some_and(|inv| due(s, inv))
+    {
+        return false;
     }
     if !supported(s, 3600)
         || !s.info.as_ref().is_some_and(|i| i.action_count == 0)
@@ -137,28 +179,9 @@ pub(super) fn generate(
     if fire > now || now.timestamp() - fire.timestamp() >= 3600 {
         return Err(invalid());
     }
-    let ms = fire.timestamp_millis();
-    let key = format!(
-        "{}-{}-{}-{ms}-{ms}",
-        strconv::quote(&s.namespace_id),
-        strconv::quote(&s.schedule_id),
-        s.conflict_token
-    );
+    let mut start = active::start(s, s.conflict_token, fire)?;
+    start.overlap_policy = ScheduleOverlapPolicy::Skip as i32;
     let at = Some(to_proto_timestamp(fire));
-    let start = BufferedStart {
-        nominal_time: at,
-        actual_time: at,
-        desired_time: at,
-        request_id: format!("sched-auto-{}", Uuid::new_v5(&Uuid::nil(), key.as_bytes())),
-        workflow_id: format!(
-            "{}-target-{}",
-            s.schedule_id,
-            fire.format("%Y-%m-%dT%H:%M:%SZ")
-        ),
-        overlap_policy: ScheduleOverlapPolicy::Skip as i32,
-        attempt: 1,
-        ..Default::default()
-    };
     let state = ctx
         .data_mut(root)?
         .schedule
@@ -185,7 +208,7 @@ pub fn request(
     let s = ctx.data(root)?;
     let inv = ctx.component(root, INVOKER)?.ok_or_else(invalid)?;
     let i = ctx.data(inv)?;
-    if transfer && buffer::supported(s, i) {
+    if transfer && (buffer::supported(s, i) || due(s, i)) {
         let mut ready = i
             .buffered_starts
             .iter()
@@ -204,8 +227,10 @@ pub fn request(
         let reference = ComponentRef::root(ctx.execution_key().clone(), archetype());
         let mut request = start_request(s, b, reference.serialize())
             .map_err(|e| ServiceError::internal(e.to_string()))?;
-        request.workflow_id_reuse_policy =
-            temporal_proto::temporal::api::enums::v1::WorkflowIdReusePolicy::AllowDuplicate as i32;
+        if b.manual {
+            request.workflow_id_reuse_policy =
+                temporal_proto::temporal::api::enums::v1::WorkflowIdReusePolicy::AllowDuplicate as i32;
+        }
         if let Some(last) = ctx.data_field(root, completion::LAST)? {
             request.last_completion_result = last
                 .success

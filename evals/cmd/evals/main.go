@@ -675,6 +675,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_patch" {
 		selected = scenarios.SchedulerPatch(impl["history"])
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_pending_due" {
+		selected = []scenarios.Scenario{scenarios.SchedulerPendingDue(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_pending_budget" {
 		selected = []scenarios.Scenario{scenarios.SchedulerPendingBudget(impl["history"])}
 	}

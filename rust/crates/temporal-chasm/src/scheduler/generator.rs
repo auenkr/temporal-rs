@@ -67,7 +67,11 @@ impl PureTaskHandler for Generate {
         }
         let manual_only = state.paused;
         #[cfg(feature = "eval-scheduler-chain")]
-        let manual_only = manual_only || buffer::supported(s, ctx.data(invoker)?);
+        let due = outbound::due(s, ctx.data(invoker)?);
+        #[cfg(not(feature = "eval-scheduler-chain"))]
+        let due = false;
+        #[cfg(feature = "eval-scheduler-chain")]
+        let manual_only = manual_only || buffer::supported(s, ctx.data(invoker)?) || due;
         #[cfg(feature = "eval-scheduler-chain")]
         if !manual_only {
             return super::outbound::generate(ctx, root, h, invoker);
@@ -76,7 +80,7 @@ impl PureTaskHandler for Generate {
             || s.sentinel
             || s.closed
             || s.workflow_migration.is_some()
-            || !settled(ctx.data(invoker)?)
+            || (!due && !settled(ctx.data(invoker)?))
         {
             return Err(ServiceError::failed_precondition(
                 "unsupported scheduler execution",
@@ -123,6 +127,26 @@ impl PureTaskHandler for Generate {
                 break;
             };
             if fire <= end {
+                #[cfg(feature = "eval-scheduler-chain")]
+                if due && end - fire < chrono::Duration::hours(1) {
+                    let mut action = active::start(s, s.conflict_token, fire)?;
+                    action.overlap_policy = temporal_proto::temporal::api::enums::v1::ScheduleOverlapPolicy::Skip as i32;
+                    let scheduler = ctx.data_mut(root)?;
+                    scheduler.conflict_token = scheduler.conflict_token.checked_add(1)
+                        .ok_or_else(|| ServiceError::internal("schedule token overflow"))?;
+                    scheduler.schedule.as_mut().and_then(|v| v.state.as_mut())
+                        .ok_or_else(|| ServiceError::internal("missing schedule state"))?
+                        .remaining_actions = 0;
+                    let generator = ctx.data_mut(h)?;
+                    generator.last_processed_time = Some(to_proto_timestamp(fire));
+                    generator.last_processed_task_time = Some(to_proto_timestamp(mark));
+                    generator.future_action_times.clear();
+                    let pending = ctx.data_mut(invoker)?;
+                    pending.last_processed_time = Some(to_proto_timestamp(now));
+                    pending.buffered_starts.push(action);
+                    retry::add_tasks(ctx, invoker)?;
+                    return ctx.add_task::<Generate>(h, TaskAttributes::at(fire + chrono::Duration::hours(1)), GeneratorTask::default());
+                }
                 return Err(ServiceError::failed_precondition(
                     "automatic action due during manual scheduler handover",
                 ));

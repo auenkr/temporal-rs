@@ -53,13 +53,32 @@ func SchedulerDelivery(original string) Scenario {
 	return schedulerScenario(original, "scheduler_delivery")
 }
 
-// Both paths pause after one authorized action.
+func SchedulerPendingDue(original string) Scenario {
+	return schedulerScenario(original, "scheduler_pending_due")
+}
+
 // Rust recovers the pending invocation from History on each restart.
 func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, describe *schedulerpb.DescribeScheduleRequest, recovery string) error {
 	chain := recovery != ""
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
 	reverse := strings.HasPrefix(id, "chain-reverse-")
+	due := strings.HasPrefix(id, "chain-due-concurrent-")
+	fire := time.Now().UTC().Truncate(time.Hour)
+	checkDue := func(b *schedulespb.BufferedStart) error {
+		_, root, err := schedulerRoot(ctx, ns, id, true)
+		if err != nil {
+			return err
+		}
+		state := root.GetSchedule().GetState()
+		key := fmt.Appendf(nil, "%q-%q-%d-%d-%d", ns, id, s.ConflictToken, fire.UnixMilli(), fire.UnixMilli())
+		if b.RequestId != "sched-auto-"+uuid.NewSHA1(uuid.Nil, key).String() || b.WorkflowId != id+"-target-"+fire.Format(time.RFC3339) ||
+			!b.NominalTime.AsTime().Equal(fire) || !b.ActualTime.AsTime().Equal(fire) || state.GetPaused() || !state.GetLimitedActions() ||
+			state.GetRemainingActions() != 0 || root.GetConflictToken() != s.ConflictToken+1 {
+			return fmt.Errorf("unexpected hourly action %v state=%v token=%d", b, state, root.GetConflictToken())
+		}
+		return nil
+	}
 	early := strings.HasPrefix(id, "chain-reverse-early-") || strings.HasPrefix(id, "chain-early-")
 	fence := strings.Contains(id, "-fence-")
 	concurrent := strings.Contains(id, "-concurrent-")
@@ -96,7 +115,9 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	}
 	if chain {
 		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
-		if !reverse {
+		if due {
+			seed.State.GeneratorState.LastProcessedTime = timestamppb.New(fire.Add(-time.Second))
+		} else if !reverse {
 			seed.State.GeneratorState.LastProcessedTime = timestamppb.New(time.Now().UTC().Truncate(time.Hour).Add(-time.Hour))
 		}
 		var pending *schedulespb.BufferedStart
@@ -208,7 +229,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					}
 					fmt.Printf("scheduler early callback owner=%s recovery=%s request=%s run=%s close=%v before acknowledgment\n", owner, recovery, pending.RequestId, rid, pending.Completed.CloseTime)
 				}
-				if err := pendingSchedulerTask(ctx, ns, id, reverse); err != nil {
+				if due {
+					if err := checkDue(pending); err != nil {
+						return err
+					}
+				}
+				if err := pendingSchedulerTask(ctx, ns, id, reverse || due); err != nil {
 					return err
 				}
 				if concurrent {
@@ -390,12 +416,17 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				return err
 			}
 			if phase == 2 {
+				if due {
+					if err := checkDue(finished); err != nil {
+						return err
+					}
+				}
 				d, err := c.DescribeSchedule(ctx, describe)
 				if err != nil {
 					return err
 				}
 				info := d.GetFrontendResponse().GetInfo()
-				if !d.GetFrontendResponse().GetSchedule().GetState().GetPaused() || info.GetActionCount() != 1 || len(info.GetRunningWorkflows()) != 0 || len(info.GetRecentActions()) != 1 || info.RecentActions[0].GetStartWorkflowResult().GetRunId() != start.RunId || info.RecentActions[0].GetStartWorkflowStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+				if d.GetFrontendResponse().GetSchedule().GetState().GetPaused() == due || info.GetActionCount() != 1 || len(info.GetRunningWorkflows()) != 0 || len(info.GetRecentActions()) != 1 || info.RecentActions[0].GetStartWorkflowResult().GetRunId() != start.RunId || info.RecentActions[0].GetStartWorkflowStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
 					return fmt.Errorf("Go takeover: %v", d)
 				}
 			}

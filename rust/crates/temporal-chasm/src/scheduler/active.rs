@@ -204,7 +204,7 @@ pub(super) fn upcoming(
         .collect())
 }
 
-fn start(
+pub(super) fn start(
     s: &SchedulerState,
     start_token: i64,
     fire: chrono::DateTime<chrono::Utc>,

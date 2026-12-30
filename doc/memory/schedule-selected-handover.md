@@ -177,3 +177,15 @@ passed on `acb31d44e` (PostgreSQL, one iteration). Go-to-Go, Go-to-Rust,
 Rust-to-Go and Rust-to-Rust each retained both future actions, skipped zero
 starts and completed the two manual runs in order with matching payloads.
 This run did not retry or resolve the separate stale-write timeout.
+
+## One automatic hourly boundary
+
+`scheduler_pending_due` starts the migration cursor one second before the
+current UTC hour. Pinned Go `6f1263af4` generates the request from the
+pre-selection token and both fire timestamps. `useScheduledAction(true)`
+charges the selected start once, increments the token and does not pause.
+For `chain-due-concurrent-` only, the instrumented Rust generator commits
+the singleton SKIP start, transfer, cursor and exhausted budget together.
+The held-reply owner swap checks a single target and unchanged run through
+completion, duplicate callback and final Go read. This is not a mixed manual
+backlog, multi-tick catchup or production admission change.

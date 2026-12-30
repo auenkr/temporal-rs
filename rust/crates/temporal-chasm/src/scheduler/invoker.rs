@@ -63,7 +63,8 @@ pub fn record_successes(
         .is_some();
     let supported = active;
     #[cfg(feature = "eval-scheduler-chain")]
-    let supported = supported || buffer::supported(scheduler, ctx.data(handle)?);
+    let supported = supported || buffer::supported(scheduler, ctx.data(handle)?)
+        || outbound::due(scheduler, ctx.data(handle)?);
     if scheduler.closed
         || scheduler.sentinel
         || scheduler.workflow_migration.is_some()
