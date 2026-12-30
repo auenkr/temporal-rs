@@ -9,13 +9,18 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	"go.temporal.io/api/serviceerror"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 type queryBarrier struct {
@@ -25,11 +30,21 @@ type queryBarrier struct {
 }
 
 type lateQueryResult struct {
-	answer string
-	err    error
+	answer  string
+	err     error
+	request *wf.RespondQueryTaskCompletedRequest
 }
 
-func stalledGatewayQuery(ctx context.Context, options client.Options, frontend string) error {
+func expiredQueryTask(err error) bool {
+	const message = "query task not found, or already expired"
+	var missing *serviceerror.NotFound
+	if errors.As(err, &missing) {
+		return missing.Error() == message
+	}
+	return status.Code(err) == codes.NotFound && status.Convert(err).Message() == message
+}
+
+func stalledGatewayQuery(ctx context.Context, peer client.Client, options client.Options, frontend string) error {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	late := make(chan lateQueryResult, 4)
@@ -39,7 +54,7 @@ func stalledGatewayQuery(ctx context.Context, options client.Options, frontend s
 			var answer string
 			if converter.GetDefaultDataConverter().FromPayloads(q.QueryResult, &answer) == nil && answer != "ready" {
 				select {
-				case late <- lateQueryResult{answer, err}:
+				case late <- lateQueryResult{answer, err, proto.Clone(q).(*wf.RespondQueryTaskCompletedRequest)}:
 				case <-ctx.Done():
 				}
 			}
@@ -55,7 +70,8 @@ func stalledGatewayQuery(ctx context.Context, options client.Options, frontend s
 	id := uuid.NewString()
 	queue := "stall-" + id
 	gates := make(chan queryBarrier, 1)
-	w := worker.New(sdk, queue, worker.Options{})
+	const stickyTimeout = 2 * time.Second
+	w := worker.New(sdk, queue, worker.Options{StickyScheduleToStartTimeout: stickyTimeout})
 	// Only the read-only query handler interacts with the test barrier.
 	w.RegisterWorkflowWithOptions(func(wctx workflow.Context) (string, error) {
 		if err := workflow.SetQueryHandler(wctx, "state", func() (string, error) {
@@ -101,15 +117,31 @@ func stalledGatewayQuery(ctx context.Context, options client.Options, frontend s
 		return err
 	}
 	var mismatch error
-	for _, ms := range []int{250, 750} {
-		header := fmt.Sprintf("%dm", ms)
-		gate := queryBarrier{make(chan time.Time, 1), make(chan struct{}), "late-" + header}
+	for _, test := range []struct {
+		mode string
+		ms   int
+	}{
+		{"sticky", 250}, {"sticky", 750}, {"expired", 250}, {"normal", 750},
+	} {
+		if test.mode == "normal" {
+			_, err := peer.WorkflowService().ResetStickyTaskQueue(ctx, &wf.ResetStickyTaskQueueRequest{
+				Namespace: options.Namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: run.GetRunID()},
+			})
+			if err != nil {
+				return err
+			}
+		}
+		header := fmt.Sprintf("%dm", test.ms)
+		gate := queryBarrier{make(chan time.Time, 1), make(chan struct{}), test.mode + "-" + header}
 		gates <- gate
 		start := time.Now()
 		code, body, err := queryThroughGateway(ctx, id, run.GetRunID(), header)
 		elapsed := time.Since(start)
-		// Submit after HTTP expiry but inside the SDK's sticky timeout.
+		if test.mode == "expired" {
+			time.Sleep(stickyTimeout)
+		}
 		time.Sleep(250 * time.Millisecond)
+		released := time.Since(start)
 		close(gate.release)
 		if err != nil {
 			return err
@@ -132,11 +164,17 @@ func stalledGatewayQuery(ctx context.Context, options client.Options, frontend s
 			return err
 		}
 		fmt.Printf("gateway-stall frontend=%s timeout=%s entered-ms=%d HTTP=%d elapsed-ms=%d body=%s answer=%s rpc=%v\n", frontend, header, entered.Milliseconds(), code, elapsed.Milliseconds(), compact.String(), result.answer, result.err)
-		timeout := time.Duration(ms) * time.Millisecond
+		_, duplicate := peer.WorkflowService().RespondQueryTaskCompleted(ctx, result.request)
+		fmt.Printf("gateway-stall mode=%s released-ms=%d duplicate=%v\n", test.mode, released.Milliseconds(), duplicate)
+		timeout := time.Duration(test.ms) * time.Millisecond
+		valid := expiredQueryTask(result.err)
+		if test.mode == "sticky" {
+			valid = released < stickyTimeout && result.err == nil
+		}
 		if entered < 0 || entered >= timeout || entered >= elapsed || elapsed < timeout-100*time.Millisecond || elapsed > timeout+time.Second || code != 504 ||
 			compact.String() != `{"code":4,"message":"query timed out before a worker could process it"}` || result.answer != gate.answer ||
-			result.err != nil {
-			mismatch = errors.Join(mismatch, fmt.Errorf("unexpected stalled query outcome at %s", header))
+			!valid || !expiredQueryTask(duplicate) {
+			mismatch = errors.Join(mismatch, fmt.Errorf("unexpected %s query outcome at %s", test.mode, header))
 		}
 		if err := ready(); err != nil {
 			return err
