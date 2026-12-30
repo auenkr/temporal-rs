@@ -27,6 +27,8 @@ runs:
       with:
         path: .go-server-tools
         key: ${{ steps.recipe.outputs.key }}
+    - uses: ./.github/actions/go-compile-restore
+      if: github.ref != 'refs/heads/main' && steps.recipe.outputs.key != '' && steps.restore.outputs.cache-hit != 'true'
     - id: tools
       shell: bash
       env:
