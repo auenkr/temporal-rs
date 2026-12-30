@@ -75,10 +75,14 @@ impl RootBatch {
                             status,
                             WorkflowExecutionStatus::Failed
                                 | WorkflowExecutionStatus::Canceled
+                                | WorkflowExecutionStatus::Terminated
                                 | WorkflowExecutionStatus::TimedOut
                         ) && attrs.initiator() == ContinueAsNewInitiator::Workflow))
                 {
                     return Err(invalid());
+                }
+                if status == WorkflowExecutionStatus::Terminated && last == 2 {
+                    return Ok(Self::Termination);
                 }
                 Ok(Self::DelayedSchedule)
             }
@@ -701,7 +705,7 @@ impl WorkflowApi {
                     && !scheduled
                     && !info.has_retry_policy
                     && info.attempt == 1
-                    && matches!(last.event_id, 3 | 5) => {}
+                    && (matches!(last.event_id, 3 | 5) || (successor && last.event_id == 2)) => {}
             WorkflowExecutionStatus::TimedOut if last.event_id == 3 && timeout_close => {}
             WorkflowExecutionStatus::TimedOut
                 if last.event_id == 5 && timeout_close && (cron_timeout || !scheduled) => {}
