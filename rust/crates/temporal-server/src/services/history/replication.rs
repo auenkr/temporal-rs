@@ -16,13 +16,18 @@ use temporal_proto::temporal::server::api::{
         stream_workflow_replication_messages_request::Attributes::SyncReplicationState as Sync,
         stream_workflow_replication_messages_response::Attributes::Messages,
     },
-    enums::v1::{ReplicationFlowControlCommand, TaskPriority, TaskType},
+    enums::v1::{
+        ReplicationFlowControlCommand, ReplicationTaskType, TaskPriority, TaskType,
+        WorkflowExecutionState,
+    },
+    historyservice::v1::ReplicateWorkflowStateRequest,
     persistence::v1::{ReplicationTaskInfo, VersionedTransition},
     replication::v1::{
         ReplicationState, SyncReplicationState, WorkflowReplicationMessages,
         replication_task::Attributes::{
             HistoryTaskAttributes, SyncActivityTaskAttributes,
-            SyncVersionedTransitionTaskAttributes, VerifyVersionedTransitionTaskAttributes,
+            SyncVersionedTransitionTaskAttributes, SyncWorkflowStateTaskAttributes,
+            VerifyVersionedTransitionTaskAttributes,
         },
     },
 };
@@ -219,6 +224,12 @@ impl Receiver {
                     let (namespace, workflow) = match &task.attributes {
                         Some(HistoryTaskAttributes(h)) => (&h.namespace_id, &h.workflow_id),
                         Some(SyncActivityTaskAttributes(a)) => (&a.namespace_id, &a.workflow_id),
+                        Some(SyncWorkflowStateTaskAttributes(_)) => {
+                            let raw = task.raw_task_info.as_ref().ok_or_else(|| {
+                                Error::invalid_argument("missing workflow snapshot source task")
+                            })?;
+                            (&raw.namespace_id, &raw.workflow_id)
+                        }
                         // The apply and verify paths below require the eventless
                         // standalone activity archetype before touching state.
                         Some(SyncVersionedTransitionTaskAttributes(s)) => {
@@ -232,6 +243,47 @@ impl Receiver {
                     if workflow_shard(namespace, workflow, source_count) != server.shard_id {
                         return Err(Error::invalid_argument("wrong replication source shard"));
                     }
+                }
+                if let Some(SyncWorkflowStateTaskAttributes(snapshot)) = task.attributes {
+                    let raw = task.raw_task_info.as_ref().ok_or_else(|| {
+                        Error::invalid_argument("missing workflow snapshot source task")
+                    })?;
+                    let state = snapshot.workflow_state.as_ref().ok_or_else(|| {
+                        Error::invalid_argument("missing replicated workflow snapshot")
+                    })?;
+                    let local_name = self.clusters.current_cluster_name();
+                    if task.task_type != ReplicationTaskType::SyncWorkflowStateTask as i32
+                        || task.priority != TaskPriority::Low as i32
+                        || batch.priority != task.priority
+                        || !snapshot.is_force_replication
+                    {
+                        return Err(Error::NotPorted("non-forced or non-LOW workflow snapshot"));
+                    }
+                    validate_snapshot_source(raw, state, task.source_task_id, local_name)?;
+                    if workflow_shard(&raw.namespace_id, &raw.workflow_id, self.shards) != local {
+                        return Err(Error::invalid_argument("snapshot belongs to another shard"));
+                    }
+                    let ns = shard.services().namespaces.by_id(&raw.namespace_id).await?;
+                    if !ns.is_global()
+                        || !ns.is_on_cluster(local_name)
+                        || !ns.is_on_cluster(remote)
+                        || ns.active_cluster_name() != remote
+                    {
+                        return Err(Error::NotPorted("unsupported snapshot namespace ownership"));
+                    }
+                    Box::pin(api.replicate_workflow_state(ReplicateWorkflowStateRequest {
+                        namespace_id: raw.namespace_id.clone(),
+                        workflow_state: snapshot.workflow_state,
+                        remote_cluster: remote.to_owned(),
+                        is_force_replication: snapshot.is_force_replication,
+                        is_close_transfer_task_acked: snapshot.is_close_transfer_task_acked,
+                    }))
+                    .await?;
+                    tracing::info!(
+                        task_id = task.source_task_id,
+                        "applied LOW workflow snapshot"
+                    );
+                    continue;
                 }
                 if let Some(VerifyVersionedTransitionTaskAttributes(verify)) = task.attributes {
                     if workflow_shard(&verify.namespace_id, &verify.workflow_id, self.shards)
@@ -372,6 +424,47 @@ impl Receiver {
     }
 }
 
+fn validate_snapshot_source(
+    raw: &ReplicationTaskInfo,
+    state: &temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState,
+    id: i64,
+    local: &str,
+) -> Result<()> {
+    let (Some(info), Some(run)) = (&state.execution_info, &state.execution_state) else {
+        return Err(Error::invalid_argument("incomplete workflow snapshot"));
+    };
+    if id <= 0
+        || raw.task_id != id
+        || raw.task_type != TaskType::ReplicationSyncWorkflowState as i32
+        || !raw.is_force_replication
+        || raw.priority != TaskPriority::Low as i32
+        || raw.namespace_id.is_empty()
+        || raw.workflow_id.is_empty()
+        || raw.run_id.is_empty()
+        || raw.namespace_id != info.namespace_id
+        || raw.workflow_id != info.workflow_id
+        || raw.run_id != run.run_id
+        || run.state() != WorkflowExecutionState::Completed
+        || (!raw.target_clusters.is_empty()
+            && !raw.target_clusters.iter().any(|name| name == local))
+    {
+        return Err(Error::invalid_argument("invalid workflow snapshot source"));
+    }
+    let histories = info
+        .version_histories
+        .as_ref()
+        .ok_or_else(|| Error::invalid_argument("missing snapshot version histories"))?;
+    let tip = histories
+        .histories
+        .get(histories.current_version_history_index as usize)
+        .and_then(|history| history.items.last())
+        .ok_or_else(|| Error::invalid_argument("missing snapshot version tip"))?;
+    if tip.version != raw.version || tip.event_id.checked_add(1) != Some(state.next_event_id) {
+        return Err(Error::invalid_argument("inconsistent snapshot version tip"));
+    }
+    Ok(())
+}
+
 fn validate_verify_source(
     raw: &ReplicationTaskInfo,
     verify: &temporal_proto::temporal::server::api::replication::v1::VerifyVersionedTransitionTaskAttributes,
@@ -477,6 +570,52 @@ impl Progress {
 mod tests {
     use super::*;
     use temporal_proto::temporal::server::api::replication::v1::ReplicationTask;
+
+    #[test]
+    fn snapshot_source_must_match_closed_run_and_tip() {
+        use temporal_persistence::version_history::{item, new_histories, new_history};
+        use temporal_proto::temporal::server::api::persistence::v1 as pb;
+
+        let mut raw = ReplicationTaskInfo {
+            task_id: 12,
+            task_type: TaskType::ReplicationSyncWorkflowState as i32,
+            namespace_id: "ns".into(),
+            workflow_id: "workflow".into(),
+            run_id: "run".into(),
+            version: 1,
+            priority: TaskPriority::Low as i32,
+            is_force_replication: true,
+            target_clusters: vec!["standby".into()],
+            ..Default::default()
+        };
+        let history = new_history(Vec::new(), vec![item(3, 1)]);
+        let mut state = pb::WorkflowMutableState {
+            execution_info: Some(pb::WorkflowExecutionInfo {
+                namespace_id: raw.namespace_id.clone(),
+                workflow_id: raw.workflow_id.clone(),
+                version_histories: Some(new_histories(history)),
+                ..Default::default()
+            }),
+            execution_state: Some(pb::WorkflowExecutionState {
+                run_id: raw.run_id.clone(),
+                state: WorkflowExecutionState::Completed as i32,
+                ..Default::default()
+            }),
+            next_event_id: 4,
+            ..Default::default()
+        };
+        validate_snapshot_source(&raw, &state, 12, "standby").unwrap();
+        assert!(validate_snapshot_source(&raw, &state, 11, "standby").is_err());
+        assert!(validate_snapshot_source(&raw, &state, 12, "other").is_err());
+        state.next_event_id = 5;
+        assert!(validate_snapshot_source(&raw, &state, 12, "standby").is_err());
+        state.next_event_id = 4;
+        raw.version = 2;
+        assert!(validate_snapshot_source(&raw, &state, 12, "standby").is_err());
+        raw.version = 1;
+        raw.run_id = "other".into();
+        assert!(validate_snapshot_source(&raw, &state, 12, "standby").is_err());
+    }
 
     #[test]
     fn mapped_verify_retry_defaults_and_source_identity() {
