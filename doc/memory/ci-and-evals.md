@@ -236,3 +236,23 @@ Go build metadata. An invalid entry rebuilds both binaries. Caches are
 immutable, so rotate the recipe for a damaged shared entry. Setup-go cache
 writes in the converted jobs are limited to main. Workflow artifacts remain
 separate from the cross-run cache.
+
+### Compiler cache on a binary miss
+
+On non-main refs the shared binary action consults the compiler cache only
+after a clean binary miss. Call it before building the harness or relay.
+On main setup-go already manages that cache. A binary hit bypasses this
+helper. A corrupt exact binary entry falls back to a fresh build.
+
+The helper follows actions/setup-go at d8cbb8045 (cache-restore.ts,
+package-managers.ts and main.ts). Use runner OS, Node architecture, ImageOS,
+installed Go version without the go prefix and the hash of go/go.sum plus
+evals/go.sum. Cache path order is GOMODCACHE then GOCACHE. In job
+162977596679 these were /home/runner/go/pkg/mod and
+/home/runner/.cache/go-build. The observed key was
+`setup-go-Linux-x64-ubuntu24-go-1.27.4-7ebcad0fb9108cc40b6db766b642d549b8f122994457856bdc4d49e345045f92`.
+
+A metadata lookup must match exactly before download. There are no
+restore keys or save steps. Missing entries and unavailable cache service
+leave the normal Go build in place. Updating the binary action metadata
+changes its recipe digest, so the first main run seeds a new binary key.
