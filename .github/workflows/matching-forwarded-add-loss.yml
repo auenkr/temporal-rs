@@ -1,0 +1,100 @@
+name: Matching forwarded add loss
+on:
+  push:
+    paths:
+      - .github/workflows/matching-forwarded-add-loss.yml
+      - evals/testdata/matching/forwarded_add_loss*
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  # Each job builds the servers itself, so it waits only once for a runner.
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        survivor: [go, rust]
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: [5432:5432]
+        options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/bin/temporal-server-rust
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/testdata/matching/forwarded_add_loss.yaml
+      SURVIVOR: ${{ matrix.survivor }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - working-directory: evals
+        run: |
+          mkdir -p ../bin
+          jq -n --arg target "$PWD/cmd/evals/matching_" --arg source "$PWD/testdata/matching/" \
+            '{Replace: ([("start_loss_test.go", "start_loss_forwarded_test.go", "forwarded_add_loss_test.go") | {($target + .): ($source + .)}] | add)}' > "$RUNNER_TEMP/overlay.json"
+          go test -c -overlay "$RUNNER_TEMP/overlay.json" -o ../bin/add-loss.test ./cmd/evals
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o ../bin/temporal-server-go ./cmd/server
+          go build -o ../bin/temporal-sql-tool ./cmd/tools/sql
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server
+          strip -S -o ../bin/temporal-server-rust target/debug/temporal-server
+      # Calls to History and Matching go through the relays of the test. The relays call the
+      # servers from 127.0.0.3. This only changes the network of the disposable runner.
+      - run: |
+          for port in 7234 7235 7335; do
+            sudo iptables -t nat -A OUTPUT -p tcp -d 127.0.0.1 --dport "$port" ! -s 127.0.0.3 -j REDIRECT --to-ports "1$port"
+          done
+      - working-directory: evals/cmd/evals
+        shell: bash
+        run: |
+          failed=0
+          for victim in go rust; do
+            for successor in go rust; do
+              export VICTIM=$victim SUCCESSOR=$successor
+              export DBNAME="matching_add_loss_${victim}_${successor}" RESULTS="$GITHUB_WORKSPACE/logs/$victim-$successor"
+              export VISIBILITY_DBNAME="${DBNAME}_visibility"
+              mkdir -p "$RESULTS"
+              echo "::group::$victim to $successor, survivor $SURVIVOR"
+              "$GITHUB_WORKSPACE/evals/scripts/setup-postgres.sh" "$DBNAME" "$VISIBILITY_DBNAME" > "$RESULTS/setup.txt" 2>&1 || { tail -n 20 "$RESULTS/setup.txt"; failed=1; }
+              "$GITHUB_WORKSPACE/bin/add-loss.test" -test.v -test.timeout 8m -test.run '^TestMatchingForwardedAddLoss$' 2>&1 | tee "$RESULTS/test.txt"
+              grep -qF -- '--- PASS: TestMatchingForwardedAddLoss' "$RESULTS/test.txt" || { failed=1; echo "FAILED $victim $successor"; }
+              echo "::endgroup::"
+            done
+          done
+          exit "$failed"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: forwarded-add-loss-${{ matrix.survivor }}
+          path: logs
+          retention-days: 3
+      - run: |
+          gofmt -d evals/testdata/matching/forwarded_add_loss*.go | tee "$RUNNER_TEMP/fmt.diff"
+          test ! -s "$RUNNER_TEMP/fmt.diff"

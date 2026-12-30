@@ -1,0 +1,137 @@
+# Tasks go to partition 1, which forwards them to the root. The other queues have one partition.
+matching.numTaskqueueWritePartitions:
+  - value: 2
+  - value: 1
+    constraints:
+      taskQueueName: driver-0
+  - value: 1
+    constraints:
+      taskQueueName: driver-1
+  - value: 1
+    constraints:
+      taskQueueName: driver-2
+  - value: 1
+    constraints:
+      taskQueueName: driver-3
+  - value: 1
+    constraints:
+      taskQueueName: driver-4
+  - value: 1
+    constraints:
+      taskQueueName: driver-5
+  - value: 1
+    constraints:
+      taskQueueName: driver-6
+  - value: 1
+    constraints:
+      taskQueueName: driver-7
+  - value: 1
+    constraints:
+      taskQueueName: driver-8
+  - value: 1
+    constraints:
+      taskQueueName: driver-9
+  - value: 1
+    constraints:
+      taskQueueName: driver-10
+  - value: 1
+    constraints:
+      taskQueueName: driver-11
+  - value: 1
+    constraints:
+      taskQueueName: driver-12
+  - value: 1
+    constraints:
+      taskQueueName: driver-13
+  - value: 1
+    constraints:
+      taskQueueName: driver-14
+  - value: 1
+    constraints:
+      taskQueueName: driver-15
+  - value: 1
+    constraints:
+      taskQueueName: driver-16
+  - value: 1
+    constraints:
+      taskQueueName: driver-17
+  - value: 1
+    constraints:
+      taskQueueName: driver-18
+  - value: 1
+    constraints:
+      taskQueueName: driver-19
+  - value: 1
+    constraints:
+      taskQueueName: driver-20
+  - value: 1
+    constraints:
+      taskQueueName: driver-21
+matching.numTaskqueueReadPartitions:
+  - value: 2
+  - value: 1
+    constraints:
+      taskQueueName: driver-0
+  - value: 1
+    constraints:
+      taskQueueName: driver-1
+  - value: 1
+    constraints:
+      taskQueueName: driver-2
+  - value: 1
+    constraints:
+      taskQueueName: driver-3
+  - value: 1
+    constraints:
+      taskQueueName: driver-4
+  - value: 1
+    constraints:
+      taskQueueName: driver-5
+  - value: 1
+    constraints:
+      taskQueueName: driver-6
+  - value: 1
+    constraints:
+      taskQueueName: driver-7
+  - value: 1
+    constraints:
+      taskQueueName: driver-8
+  - value: 1
+    constraints:
+      taskQueueName: driver-9
+  - value: 1
+    constraints:
+      taskQueueName: driver-10
+  - value: 1
+    constraints:
+      taskQueueName: driver-11
+  - value: 1
+    constraints:
+      taskQueueName: driver-12
+  - value: 1
+    constraints:
+      taskQueueName: driver-13
+  - value: 1
+    constraints:
+      taskQueueName: driver-14
+  - value: 1
+    constraints:
+      taskQueueName: driver-15
+  - value: 1
+    constraints:
+      taskQueueName: driver-16
+  - value: 1
+    constraints:
+      taskQueueName: driver-17
+  - value: 1
+    constraints:
+      taskQueueName: driver-18
+  - value: 1
+    constraints:
+      taskQueueName: driver-19
+  - value: 1
+    constraints:
+      taskQueueName: driver-20
+  - value: 1
+    constraints:
+      taskQueueName: driver-21
