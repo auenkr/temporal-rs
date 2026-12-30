@@ -67,6 +67,8 @@ then Rust Frontend, History and Matching. The Worker stays Go.
 - At c06b4bdbc, which has the same Rust code: Task queue scanner 52630530764, Shard compatibility 52630530986,
   Frontend namespace and workflow interoperability 52630530961, History CHASM handoff 52630531055, CHASM interop
   52630531010, Matching describe parity 52630530960 and History readiness lifecycle 52630530990 passed.
+- Actions 52655536197 at 2a14d70eb, with main 1ef33faae merged: all four plugins passed. The other suites did not run
+  again on the merged code.
 - Not tested: a lost connection, and a server with Elasticsearch or Cassandra.
 
 ## Found on the way, not changed
