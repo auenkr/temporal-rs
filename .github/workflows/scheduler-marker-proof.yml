@@ -1,0 +1,30 @@
+name: Scheduler marker proof
+on:
+  push:
+    branches: [wip/dec30-marker-proof-ba4bbf1d5]
+permissions:
+  contents: read
+jobs:
+  marker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ba4bbf1d5bd33144bf23234c7f0c324281ca98ed
+          submodules: true
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: 'false'
+      - shell: bash
+        run: |
+          cargo test --locked -p temporal-history --lib --features eval-scheduler-chain stale_rejection_is_one_log_record | tee "$RUNNER_TEMP/proof"
+          grep 'test result: ok. 1 passed;' "$RUNNER_TEMP/proof"
+      - if: success() || failure()
+        run: cargo fmt --all --check
