@@ -34,8 +34,10 @@ impl RootBatch {
                 if attrs.continued_execution_run_id.is_empty()
                     || crate::time::from_proto_duration(attrs.first_workflow_task_backoff.as_ref())
                         <= crate::time::Duration::ZERO
-                    || (status != WorkflowExecutionStatus::Completed
-                        && expected_successor.is_empty())
+                    || (expected_successor.is_empty()
+                        && status != WorkflowExecutionStatus::Completed
+                        && !(status == WorkflowExecutionStatus::Failed
+                            && attrs.initiator() == ContinueAsNewInitiator::Workflow))
                 {
                     return Err(invalid());
                 }
@@ -539,6 +541,30 @@ mod tests {
         assert!(valid_successor(&start, &info, run));
         start.initiator = ContinueAsNewInitiator::Retry as i32;
         assert!(!valid_successor(&start, &info, run));
+    }
+
+    #[test]
+    fn delayed_failed_tail_requires_workflow_initiator() {
+        let check = |initiator: ContinueAsNewInitiator| {
+            let start = event(
+                1,
+                WorkflowExecutionStartedEventAttributes {
+                    continued_execution_run_id: "previous".into(),
+                    initiator: initiator as i32,
+                    first_workflow_task_backoff: Some(prost_types::Duration {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                    ..Default::default()
+                },
+            );
+            RootBatch::Start.validate(&[start], WorkflowExecutionStatus::Failed, 5, "")
+        };
+        assert_eq!(
+            check(ContinueAsNewInitiator::Workflow).unwrap(),
+            RootBatch::DelayedSchedule
+        );
+        assert!(check(ContinueAsNewInitiator::Retry).is_err());
     }
 
     #[test]
