@@ -44,7 +44,7 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 		fired, armed, signals = 0, 0, 0
 		calls = nil
 		var completed int
-        var pullID int64
+		var pullID int64
 		for _, ev := range s.history(run).Events {
 			require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
 			require.Nil(t, ev.GetActivityTaskFailedEventAttributes())
@@ -57,7 +57,9 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 			}
 			if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
 				calls = append(calls, a.ActivityType.Name)
-                if a.ActivityType.Name=="PullStats"{pullID=ev.EventId}
+				if a.ActivityType.Name == "PullStats" {
+					pullID = ev.EventId
+				}
 				if resizeMode() && a.ActivityType.Name == "UpdateWorkerSetSize" || actionMode() && a.ActivityType.Name == "InvokeWorker" {
 					require.EqualValues(t, 2, a.RetryPolicy.GetMaximumAttempts())
 					require.Equal(t, 2*time.Minute, a.StartToCloseTimeout.AsDuration())
@@ -68,9 +70,11 @@ func (s *controllerSwitch) verifyTimers(run string, prior wci.WorkerControllerIn
 				}
 			}
 			if a := ev.GetActivityTaskCompletedEventAttributes(); a != nil {
-				expected:=s.identity
-                if a.ScheduledEventId==pullID{expected=resizeOrigin(expected)}
-                require.Equal(t, expected, a.Identity)
+				expected := s.identity
+				if a.ScheduledEventId == pullID {
+					expected = resizeOrigin(expected)
+				}
+				require.Equal(t, expected, a.Identity)
 				completed++
 			}
 			if a := ev.GetSignalExternalWorkflowExecutionInitiatedEventAttributes(); a != nil {

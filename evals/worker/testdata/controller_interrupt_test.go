@@ -27,7 +27,7 @@ func TestControllerProcess(t *testing.T) {
 	identity := os.Getenv("SWITCH_WORKER")
 	ns := os.Getenv("PROVISION_NAMESPACE")
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
-	require.True(t, os.Getenv("CONTROLLER_INTERRUPT")=="1" || lostResize() && resizeMode())
+	require.True(t, os.Getenv("CONTROLLER_INTERRUPT") == "1" || lostResize() && resizeMode())
 	require.Equal(t, "temporal_provision_eval", os.Getenv("DBNAME"))
 	require.Equal(t, "127.0.0.1", os.Getenv("SQL_HOST"))
 	require.True(t, strings.HasPrefix(identity, "go-switch-"))

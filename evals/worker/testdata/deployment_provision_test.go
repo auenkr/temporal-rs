@@ -39,9 +39,11 @@ func TestProvisionLive(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	require.Equal(t, "127.0.0.1", os.Getenv("SQL_HOST"))
 	require.Equal(t, "temporal_provision_eval", os.Getenv("DBNAME"))
-	timeout:=6*time.Minute
-    if lostResize(){timeout=9*time.Minute}
-    ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	timeout := 6 * time.Minute
+	if lostResize() {
+		timeout = 9 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	ns := "evals-deployment-" + uuid.NewString()
 	config := fmt.Sprintf(`workercontroller.enabled:
