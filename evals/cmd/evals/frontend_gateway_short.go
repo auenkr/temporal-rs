@@ -98,6 +98,8 @@ func gatewayQueryExpiry(ctx context.Context, sdk client.Client, frontend string)
 		return err
 	}
 	// The task queue has no poller until all HTTP calls have expired.
+	const expectedBody = `{"code":4,"message":"query timed out before a worker could process it"}`
+	var mismatch error
 	for attempt := 0; attempt < 8; attempt++ {
 		timeout := []time.Duration{250 * time.Millisecond, 750 * time.Millisecond}[attempt%2]
 		header := fmt.Sprintf("%dm", timeout.Milliseconds())
@@ -119,6 +121,9 @@ func gatewayQueryExpiry(ctx context.Context, sdk client.Client, frontend string)
 			return err
 		}
 		fmt.Printf("gateway-query frontend=%s timeout=%s attempt=%d HTTP=%d code=%d body=%s elapsed-ms=%d\n", frontend, header, attempt/2+1, code, result.Code, compact.String(), elapsed.Milliseconds())
+		if compact.String() != expectedBody && mismatch == nil {
+			mismatch = fmt.Errorf("query %s returned %s, want %s", header, compact.String(), expectedBody)
+		}
 		if code != 504 || result.Code != 4 || result.Message == "" || elapsed < timeout-100*time.Millisecond || elapsed > timeout+time.Second {
 			return fmt.Errorf("unexpected query timeout HTTP %d: %s", code, body)
 		}
@@ -159,5 +164,5 @@ func gatewayQueryExpiry(ctx context.Context, sdk client.Client, frontend string)
 		return fmt.Errorf("query target result %q: %v", result, err)
 	}
 	fmt.Printf("gateway-query recovery frontend=%s run=%s SDK=ready HTTP=ready,ready result=done\n", frontend, run.GetRunID())
-	return nil
+	return mismatch
 }
