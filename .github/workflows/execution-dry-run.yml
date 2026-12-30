@@ -1,8 +1,5 @@
 name: Executions scanner dry run
 on:
-  push:
-    branches: [wip/dec30-execution-registry]
-    paths: [rust/crates/temporal-server/src/services/worker/executions_scan.rs]
   workflow_call:
 permissions:
   contents: read

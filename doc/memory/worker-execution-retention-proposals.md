@@ -35,3 +35,25 @@ all three error paths. Only Internal propagated. The SQL comparison exercised
 successful resolution through the real Rust registry. It did not inject a
 mid-scan registry outage, measure cache invalidation, run a retrying poller
 or execute deletion. The temporary branch trigger was removed after the run.
+
+## Registry failure and recovery
+
+[Actions 52663475782](https://github.com/auenkr/temporal-rs/actions/runs/52663475782/job/162977273651)
+passed at `5e443f48d` on `wip/dec30-execution-registry`.
+[Artifact 18204393248](https://github.com/auenkr/temporal-rs/actions/runs/52663475782/artifacts/18204393248)
+retains the reports and formatted sources. After Rust reported the first row,
+an empty list response evicted the cached namespace. The next ID lookup
+received NamespaceNotFound or Unavailable at the metadata boundary. Both
+passes retained all 12 ordered results including the expired tag and emitted
+zero proposals. Only Unavailable returned a retryable ScannerRead after the
+last row. Explicit refresh from SQL and a second invocation restored exactly
+one proposal for the same expired run in each case. All 17 snapshotted rows
+(12 executions, four history nodes and the namespace) remained identical.
+
+Go used the real cold registry with mock persistence for the handler after
+validation in both modes. Its getNamespaceByIDPersistence maps even Unavailable
+to NamespaceNotFound. Both failures therefore completed without Admin or a
+retry error. RefreshNamespaceById restored one exact mocked request. Rust
+keeps transient errors observable. The test injects metadata responses,
+leaves PostgreSQL running and invokes the activity directly. It does not
+measure automatic retry scheduling or cache expiry. No production changes.

@@ -55,13 +55,13 @@ mod tests {
         sql::SqlFactory,
     };
 
-    use temporal_dynamicconfig::{Collection, MemoryClient};
-    use temporal_persistence::{PersistenceError, types::PageRequest};
-    use temporal_workflow::{ActivityContext, ActivityInfo};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use temporal_common::error::ServiceError;
+    use temporal_dynamicconfig::{Collection, MemoryClient};
     use temporal_namespace::{Lookup, NamespacePage, NamespacePersistence, NamespaceRecord};
     use temporal_namespace_store::Namespaces;
+    use temporal_persistence::{PersistenceError, types::PageRequest};
+    use temporal_workflow::{ActivityContext, ActivityInfo};
 
     const ID: &str = "11111111-1111-4111-8111-111111111111";
 
@@ -87,17 +87,18 @@ mod tests {
             self.sql.get_namespace(lookup).await
         }
 
-        async fn list_namespaces(
-            &self,
-            _: i32,
-            _: Vec<u8>,
-        ) -> Result<NamespacePage, ServiceError> {
+        async fn list_namespaces(&self, _: i32, _: Vec<u8>) -> Result<NamespacePage, ServiceError> {
             // Simulate eviction on full refresh without changing the SQL namespace.
             Ok(NamespacePage::default())
         }
     }
 
-    async fn recovery(scan: &Scan, store: Arc<MetadataFault>, mut ctx: ActivityContext, oracle: &str) {
+    async fn recovery(
+        scan: &Scan,
+        store: Arc<MetadataFault>,
+        mut ctx: ActivityContext,
+        oracle: &str,
+    ) {
         let first = tokio::sync::Notify::new();
         for recovered in [false, true] {
             if recovered {
@@ -148,14 +149,20 @@ mod tests {
             } else {
                 outcome.unwrap();
             }
-            assert_eq!(store.reads.load(Ordering::SeqCst), if recovered { 2 } else { 1 });
+            assert_eq!(
+                store.reads.load(Ordering::SeqCst),
+                if recovered { 2 } else { 1 }
+            );
             let rows = rows.into_inner().unwrap();
             if recovered {
                 assert_eq!(rows, oracle);
             } else {
                 assert_eq!(rows, oracle.replace(" true ", " false "));
             }
-            println!("transient={} recovered={recovered} rows=12", store.transient);
+            println!(
+                "transient={} recovered={recovered} rows=12",
+                store.transient
+            );
         }
     }
     #[tokio::test]
@@ -341,7 +348,8 @@ mod tests {
                                 store.clone(),
                                 "active",
                                 keys::NAMESPACE_CACHE_REFRESH_INTERVAL.get(&scan.config),
-                                keys::FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ.get(&scan.config),
+                                keys::FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ
+                                    .get(&scan.config),
                                 &scan.metrics,
                             ),
                             config: scan.config.clone(),
