@@ -112,3 +112,9 @@ request ID with the old token and require FailedPrecondition. Replay the
 original ID before and after replacing History. Check the same schedule run,
 one token increment, unchanged update time on replay, retained start IDs and
 ordered completion of both workflows with the original payloads.
+
+[Actions 52786975608](https://github.com/auenkr/temporal-rs/actions/runs/52786975608)
+passed on `84f9e51b5` (PostgreSQL, one iteration). All three scenarios
+passed against pinned Go. The update case reported no skips, the original
+waiter at index 1 and two ordered completions with matching payloads for
+Go-to-Rust, Rust-to-Go and Rust-to-Rust.
