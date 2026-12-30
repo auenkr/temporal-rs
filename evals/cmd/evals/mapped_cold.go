@@ -58,7 +58,7 @@ func (p *mappedColdProbe) fail(reason string) error {
 	return fmt.Errorf("mapped cold: %s", reason)
 }
 
-func (p *mappedColdProbe) hold(ack int64) bool {
+func (p *mappedColdProbe) hold(ctx context.Context, ack int64) bool {
 	if ack > 0 && ack == p.tasks[3].Load() && p.pendingWatermark.CompareAndSwap(false, true) {
 		fmt.Printf("repair inclusive pending watermark=%d\n", ack)
 	}
@@ -68,6 +68,12 @@ func (p *mappedColdProbe) hold(ack int64) bool {
 				// A NACK may advance past the task only after durable DLQ.
 				if step != 3 || p.exhausted.Load() == nil {
 					p.unsafe.Store(true)
+				} else {
+					first := p.initial.Load()
+					ok, err := p.deadLetter(ctx, &common.WorkflowExecution{WorkflowId: first.WorkflowId, RunId: first.RunId})
+					if err != nil || !ok {
+						p.unsafe.Store(true)
+					}
 				}
 			}
 			p.held[step].Store(ack)
@@ -331,6 +337,11 @@ func deliverMappedDelta() bool {
 }
 
 func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name, ns string) error {
+	if os.Getenv("MAPPED_DLQ_FAULT") == "true" {
+		if err := p.blockDLQ(ctx); err != nil {
+			return err
+		}
+	}
 	ctx = metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	r := smokeStartRequest(name)
 	id := "cold-" + uuid.NewString()

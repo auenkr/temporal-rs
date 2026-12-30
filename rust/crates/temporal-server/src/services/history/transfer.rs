@@ -252,6 +252,7 @@ impl Executor for Transfer {
 /// Creates the queues of each shard. The caller starts and stops the schedulers.
 pub fn build(
     shared: &Shared,
+    host: Host,
     visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
 ) -> Result<(Arc<Schedulers>, Arc<dyn EngineFactory>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
@@ -263,7 +264,6 @@ pub fn build(
     let history = shared.clients.history();
     let frontend = shared.clients.frontend();
     let config = shared.dynamic_config.clone();
-    let host = Host::new(shared)?;
     let schedulers = host.schedulers.clone();
     let factory = QueueEngineFactory(move |shard: &Arc<dyn ShardContext>| {
         let transfer = Arc::new(Transfer {

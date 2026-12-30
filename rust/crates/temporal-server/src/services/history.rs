@@ -146,7 +146,9 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         translator,
         shared.metrics.clone(),
     ));
-    let (schedulers, engines) = transfer::build(shared, visibility.clone())?;
+    let host = queues::Host::new(shared)?;
+    let writer = host.writer.clone();
+    let (schedulers, engines) = transfer::build(shared, host, visibility.clone())?;
     let chasm = keys::ENABLE_CHASM.get(dynamic);
     let callbacks = keys::ENABLE_CHASM_CALLBACKS.get(dynamic);
     let update_callbacks = keys::ENABLE_WORKFLOW_UPDATE_CALLBACKS.get(dynamic);
@@ -358,6 +360,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         );
     Ok(Box::new(History {
         replication: replication::Receiver {
+            writer,
             clients: shared.clients.clone(),
             clusters: shared.cluster.clone(),
             config: shared.dynamic_config.clone(),

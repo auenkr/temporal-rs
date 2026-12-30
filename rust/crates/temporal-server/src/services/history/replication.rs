@@ -4,16 +4,20 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use temporal_client::history::{ClusterShardId, encode_cluster_shards};
+use temporal_common::backoff::{Exponential, RetryPolicy};
 use temporal_common::shard::{compatible, map_shard, workflow_shard};
 use temporal_dynamicconfig::keys;
 use temporal_history::error::{Error, Result};
+use temporal_history::queues::DlqWriter;
+use temporal_history::tasks::serialization::from_replication;
 use temporal_proto::temporal::server::api::{
     adminservice::v1::{
         StreamWorkflowReplicationMessagesRequest,
         stream_workflow_replication_messages_request::Attributes::SyncReplicationState as Sync,
         stream_workflow_replication_messages_response::Attributes::Messages,
     },
-    enums::v1::{ReplicationFlowControlCommand, TaskPriority},
+    enums::v1::{ReplicationFlowControlCommand, TaskPriority, TaskType},
+    persistence::v1::{ReplicationTaskInfo, VersionedTransition},
     replication::v1::{
         ReplicationState, SyncReplicationState, WorkflowReplicationMessages,
         replication_task::Attributes::{
@@ -27,6 +31,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 #[derive(Clone)]
 pub(super) struct Receiver {
+    pub writer: Arc<DlqWriter>,
     pub clients: Arc<dyn temporal_client::Bean>,
     pub clusters: Arc<temporal_namespace::Metadata>,
     pub config: Arc<temporal_dynamicconfig::Collection>,
@@ -34,6 +39,50 @@ pub(super) struct Receiver {
 }
 
 impl Receiver {
+    fn verify_policy(config: &Arc<temporal_dynamicconfig::Collection>) -> Exponential {
+        let attempts = keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_MAX_ATTEMPTS
+            .get(config)
+            .get();
+        Exponential::new(keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_WAIT.get(config).get())
+            .coefficient(keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_BACKOFF_COEFFICIENT.get(config).get())
+            .maximum(keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_MAX_INTERVAL.get(config).get())
+            .expiration(keys::REPLICATION_EXECUTABLE_TASK_ERROR_RETRY_EXPIRATION.get(config).get())
+            .max_attempts(u32::try_from(attempts).unwrap_or(0))
+    }
+
+    // Keep retrying the DLQ write itself. Restarting repair at this point
+    // would lose the NACK decision after a transient persistence failure.
+    async fn persist_failed_verify(
+        &self,
+        shard: &dyn ShardContext,
+        remote: &str,
+        source_shard: i32,
+        raw: ReplicationTaskInfo,
+    ) -> Result<()> {
+        if !keys::ENABLE_HISTORY_REPLICATION_DLQV2.get(&self.config).get() {
+            return Err(Error::NotPorted("mapped Verify legacy DLQ"));
+        }
+        let task = from_replication(raw)?;
+        let mut attempts = 0_i64;
+        loop {
+            if !shard.is_valid() {
+                return Err(Error::unavailable("replication shard closed"));
+            }
+            attempts += 1;
+            match self.writer.write(remote, self.clusters.current_cluster_name(), source_shard, &task, false).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::warn!(task_id = task.task_id, attempts, ?error, "mapped Verify DLQ write failed");
+                    let limit = keys::REPLICATION_DLQ_MAX_RETRY_ATTEMPTS.get(&self.config).get();
+                    if limit > 0 && attempts >= limit {
+                        return Err(Error::unavailable("mapped Verify DLQ write limit"));
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
     pub async fn run(self, controller: Arc<ShardController>) {
         if !self.clusters.is_global_namespace_enabled() {
             return;
@@ -124,6 +173,7 @@ impl Receiver {
                 return Err(Error::unavailable("replication shard closed"));
             }
             let ack = progress.advance(&batch)?;
+            let first_pending = batch.replication_tasks.iter().map(|t| t.source_task_id).min();
             for task in batch.replication_tasks {
                 if source_count != self.shards {
                     let (namespace, workflow) = match &task.attributes {
@@ -154,14 +204,56 @@ impl Receiver {
                     let transition = task
                         .versioned_transition
                         .ok_or_else(|| Error::invalid_argument("missing verified transition"))?;
-                    Box::pin(api.verify_standalone_transition(
-                        remote,
-                        admin.as_ref(),
-                        client.cluster_id,
-                        verify,
-                        transition,
-                    ))
-                    .await?;
+                    let mapped = source_count != self.shards
+                        && batch.priority == TaskPriority::Unspecified as i32;
+                    let apply = async {
+                        let started = tokio::time::Instant::now();
+                        let mut attempts = 0_u32;
+                        let mut policy = None;
+                        loop {
+                            if !shard.is_valid() {
+                                return Err(Error::unavailable("replication shard closed"));
+                            }
+                            attempts = attempts.saturating_add(1);
+                            let Some(status) = Box::pin(api.verify_standalone_transition(
+                                remote, admin.as_ref(), client.cluster_id, verify.clone(), transition,
+                            )).await? else {
+                                return Ok(());
+                            };
+                            if !mapped || status.code() != tonic::Code::Unavailable {
+                                return Err(Error::unavailable(status.to_string()));
+                            }
+                            let retry = policy.get_or_insert_with(|| Self::verify_policy(&self.config));
+                            if let Some(delay) = retry.next_delay(started.elapsed().into(), attempts, &status) {
+                                tokio::time::sleep(delay.to_std()).await;
+                                continue;
+                            }
+                            let raw = task.raw_task_info.ok_or_else(|| Error::invalid_argument("missing Verify source task"))?;
+                            validate_verify_source(&raw, &verify, transition, task.source_task_id)?;
+                            tracing::warn!(task_id = task.source_task_id, attempts, "mapped Verify repair exhausted");
+                            return self.persist_failed_verify(shard.as_ref(), remote, server.shard_id, raw).await;
+                        }
+                    };
+                    tokio::pin!(apply);
+                    loop {
+                        tokio::select! {
+                            result = &mut apply => {
+                                result?;
+                                break;
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(1)), if mapped => {
+                                // Never skip another pending task in the same batch.
+                                let pending = SyncReplicationState {
+                                    inclusive_low_watermark: first_pending.unwrap_or(task.source_task_id),
+                                    inclusive_low_watermark_time: task.visibility_time,
+                                    ..Default::default()
+                                };
+                                call.requests.send(StreamWorkflowReplicationMessagesRequest {
+                                    attributes: Some(Sync(pending)),
+                                }).await.map_err(|_| Error::unavailable("replication stream closed"))?;
+                            }
+                        }
+                    }
                     continue;
                 }
                 if let Some(SyncVersionedTransitionTaskAttributes(sync)) = task.attributes {
@@ -206,6 +298,9 @@ impl Receiver {
                 tracing::debug!(task_id = task.source_task_id, "applied stream history");
             }
             // Do not advertise a watermark until every write in its batch has committed.
+            if !shard.is_valid() {
+                return Err(Error::unavailable("replication shard closed"));
+            }
             if let Some(state) = ack {
                 let request = StreamWorkflowReplicationMessagesRequest {
                     attributes: Some(Sync(state)),
@@ -218,6 +313,25 @@ impl Receiver {
         }
         Ok(())
     }
+}
+
+fn validate_verify_source(
+    raw: &ReplicationTaskInfo,
+    verify: &temporal_proto::temporal::server::api::replication::v1::VerifyVersionedTransitionTaskAttributes,
+    transition: VersionedTransition,
+    id: i64,
+) -> Result<()> {
+    if id <= 0 || raw.task_id != id || raw.task_type != TaskType::ReplicationSyncVersionedTransition as i32
+        || raw.namespace_id != verify.namespace_id || raw.workflow_id != verify.workflow_id
+        || raw.run_id != verify.run_id || raw.archetype_id != verify.archetype_id
+        || raw.versioned_transition != Some(transition) || raw.first_event_id != 0
+        || raw.next_event_id != 0 || !raw.new_run_id.is_empty() || raw.is_force_replication
+        || raw.last_version_history_item.is_some()
+        || raw.current_version_history.as_ref().is_some_and(|h| !h.items.is_empty())
+    {
+        return Err(Error::invalid_argument("mismatched mapped Verify source task"));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -294,6 +408,42 @@ impl Progress {
 mod tests {
     use super::*;
     use temporal_proto::temporal::server::api::replication::v1::ReplicationTask;
+
+    #[test]
+    fn mapped_verify_retry_defaults_and_source_identity() {
+        let policy = Receiver::verify_policy(&temporal_dynamicconfig::Collection::noop());
+        assert!(policy.base_delay(Duration::ZERO.into(), 79).is_some());
+        assert!(policy.base_delay(Duration::ZERO.into(), 80).is_none());
+        assert!(policy.base_delay(Duration::from_secs(601).into(), 1).is_none());
+        let reference = VersionedTransition {
+            namespace_failover_version: 1,
+            transition_count: 3,
+        };
+        let verify = temporal_proto::temporal::server::api::replication::v1::VerifyVersionedTransitionTaskAttributes {
+            namespace_id: "ns".into(),
+            workflow_id: "activity".into(),
+            run_id: "run".into(),
+            archetype_id: 7,
+            ..Default::default()
+        };
+        let mut raw = ReplicationTaskInfo {
+            namespace_id: verify.namespace_id.clone(),
+            workflow_id: verify.workflow_id.clone(),
+            run_id: verify.run_id.clone(),
+            archetype_id: 7,
+            task_id: 42,
+            task_type: TaskType::ReplicationSyncVersionedTransition as i32,
+            versioned_transition: Some(reference),
+            ..Default::default()
+        };
+        assert!(validate_verify_source(&raw, &verify, reference, 42).is_ok());
+        assert!(validate_verify_source(&raw, &verify, reference, 43).is_err());
+        raw.first_event_id = 1;
+        assert!(validate_verify_source(&raw, &verify, reference, 42).is_err());
+        raw.first_event_id = 0;
+        raw.run_id = "other".into();
+        assert!(validate_verify_source(&raw, &verify, reference, 42).is_err());
+    }
 
     fn batch(priority: TaskPriority, end: i64) -> WorkflowReplicationMessages {
         WorkflowReplicationMessages {
