@@ -281,6 +281,7 @@ impl Sender {
         for (i, lane) in self.lanes.iter_mut().enumerate() {
             lane.acked = positions[i + 1];
             lane.paused = update.paused[i];
+            lane.blocked &= lane.paused;
         }
         Ok(())
     }
@@ -291,7 +292,7 @@ impl Sender {
             .map(|i| (self.turn + i) % self.lanes.len())
             .find(|&i| {
                 let lane = &self.lanes[i];
-                !lane.paused
+                !lane.blocked
                     && (lane.cursor != high
                         || lane
                             .last
@@ -318,6 +319,10 @@ impl Sender {
             if let Some(task) = TaskIterator::new(range).next(&source).await? {
                 let next = task.task_id + 1;
                 if lane.accepts(&task.kind) {
+                    if lane.paused {
+                        self.lanes[index].blocked = true;
+                        return Ok(None);
+                    }
                     tasks.extend(self.convert(task).await?);
                     if priority != TaskPriority::Unspecified {
                         for task in &mut tasks {
@@ -535,12 +540,21 @@ impl Sender {
         if !history.target_clusters.is_empty() && !history.target_clusters.contains(&self.remote) {
             return Ok(None);
         }
-        HistoryReader {
+        let next_event_id = history.next_event_id;
+        let mut payload = HistoryReader {
             shard: &*self.shard,
         }
         .read(key, history, task.task_id, task.visibility_time)
-        .await
-        .map(Some)
+        .await?;
+        if self.lanes.len() == 2
+            && let Some(Attributes::HistoryTaskAttributes(attrs)) = &mut payload.attributes
+            && attrs.base_execution_info.is_none()
+            && attrs.new_run_id.is_empty()
+            && let [item] = attrs.version_history_items.as_mut_slice()
+        {
+            item.event_id = next_event_id - 1;
+        }
+        Ok(Some(payload))
     }
 }
 

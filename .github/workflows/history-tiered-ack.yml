@@ -33,6 +33,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
+      TIERED_PAUSE_LOW: 'true'
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
       DYNAMIC_CONFIG: config/global-restore.yaml
     steps:
@@ -65,7 +66,8 @@ jobs:
           printf '\nhistory.enableTransitionHistory:\n  - value: false\nhistory.EnableReplicationTaskTieredProcessing:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
           cp "$DYNAMIC_CONFIG" "$RESULTS/"
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/tiered.log"
-          test "$(grep -c '^tiered SQL epoch=' "$RESULTS/tiered.log")" = 2
+          test "$(grep -c '^tiered SQL epoch=' "$RESULTS/tiered.log")" = 3
+          grep -F 'paused LOW advanced' "$RESULTS/tiered.log"
           grep -F 'direct History replay' "$RESULTS/tiered.log"
           grep -F 'native ack epoch=' "$RESULTS/tiered.log"
       - name: Check replication sender guards

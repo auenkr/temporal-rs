@@ -1,0 +1,33 @@
+# Selected manual starts across History handover
+
+Go calls Invoker.addTasks on migration without running workflows. A pair
+already selected as attempts 1 and -1 has no fresh start to process. Schedule
+Execute directly; reselecting would change the persisted processing mark.
+
+The eval-scheduler-chain fixture accepts one manual SKIP or BUFFER_ONE leader
+followed by a deferred BUFFER_ONE, with distinct request and workflow IDs,
+no backoff, no runs and no callbacks. The SKIP default does not override the
+deferred trigger's explicit policy. This is not support for automatic starts
+or for retrying a tracked RPC after a persisted backoff.
+
+Run evals.yml with scheduler_mixed, only History set to Rust, one iteration.
+The two selected cases compare the untouched pair and watermark while the
+first reply is held, then check recovery, callback ordering and both run IDs.
+The two fresh cases remain controls. Go-to-Go is the baseline for Go-to-Rust,
+Rust-to-Go and Rust-to-Rust.
+
+Go also re-enables a deferred start when no pending or running start remains.
+The unblocked case imports a deferred BUFFER_ONE followed by fresh SKIP,
+BUFFER_ONE and BUFFER_ONE. The former waiter must lead, the first new
+BUFFER_ONE must wait and the other two must count as skipped. Only a single
+leading deferred BUFFER_ONE followed by fresh starts is accepted on this path.
+
+## Verification
+
+[Actions 52735075286](https://github.com/auenkr/temporal-rs/actions/runs/52735075286)
+passed on `87bb1b0ed` with PostgreSQL and one iteration. Both columns passed
+for `scheduler_mixed_skip`, `scheduler_mixed_buffer`, `scheduler_selected_skip`,
+`scheduler_selected_buffer` and `scheduler_unblocked_buffer`. The unblocked
+case reported two skips and deferred index 2 across all three candidate
+owner pairs. Candidate timings cover three pairs versus one for the baseline;
+they are not per-handover latency comparisons.

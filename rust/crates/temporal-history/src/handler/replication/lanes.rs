@@ -11,6 +11,7 @@ pub(super) struct Lane {
     pub cursor: i64,
     pub last: Option<tokio::time::Instant>,
     pub paused: bool,
+    pub blocked: bool,
     pub acked: i64,
 }
 
@@ -22,6 +23,7 @@ impl Lane {
             acked: cursor,
             last: None,
             paused: false,
+            blocked: false,
         }
     }
 
