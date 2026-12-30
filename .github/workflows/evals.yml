@@ -286,6 +286,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod
+          cache: ${{ github.ref == 'refs/heads/main' }}
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
@@ -301,7 +302,8 @@ jobs:
           interval=5s
           if [[ "$SCHEDULER_BACKOFF_HANDBACK" == true ]]; then interval=25s; fi
           printf '\ncallback.retryPolicy.initialInterval:\n  - value: %s\n' "$interval" >> evals/config/matrix.yaml
-      - name: Build the Go server and schema tool
+      - name: Select standard or instrumented Go server
+        id: go_recipe
         working-directory: go
         env:
           CGO_ENABLED: "0"
@@ -338,8 +340,14 @@ jobs:
             python3 ../evals/scripts/blocker-transport.py "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/blocker.json")
           fi
-          go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
-          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          if (( ${#overlay[@]} )); then
+            go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
+            go build -o "$SQL_TOOL" ./cmd/tools/sql
+          else
+            echo 'standard=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: ./.github/actions/go-server-tools
+        if: steps.go_recipe.outputs.standard == 'true'
       - name: Check exact Matching descriptor comparison
         if: inputs.matching_trace && inputs.scenario == 'matching_force'
         working-directory: evals
@@ -449,7 +457,8 @@ jobs:
           test "$EVALS_SCENARIO" = scheduler_to_workflow_drain
           test "$SCHEDULER_LONG_OUTAGE" = true
           python3 evals/scripts/scheduler-matching-peer.py
-      - name: Build the Rust server
+      - name: Build instrumented Rust servers or select production
+        id: rust_recipe
         working-directory: rust
         run: |
           if [[ "$EVALS_SCENARIO" == scheduler_restart || "$EVALS_SCENARIO" == scheduler_create || "$EVALS_SCENARIO" == scheduler_public_trace || "$EVALS_SCENARIO" == scheduler_chain || "$EVALS_SCENARIO" == scheduler_reverse || "$EVALS_SCENARIO" == scheduler_predispatch || "$EVALS_SCENARIO" == scheduler_early || "$EVALS_SCENARIO" == scheduler_ownership || "$EVALS_SCENARIO" == scheduler_concurrent || "$EVALS_SCENARIO" == scheduler_buffer_one || "$EVALS_SCENARIO" == scheduler_mixed || "$EVALS_SCENARIO" == scheduler_patch || "$EVALS_SCENARIO" == scheduler_public ]]; then
@@ -461,8 +470,13 @@ jobs:
           elif [[ "$EVALS_SCENARIO" == scheduler_active ]]; then
             cargo build --release -p temporal-server --locked --features temporal-history/eval-scheduler-start
           else
-            cargo build --release -p temporal-server --locked
+            echo "production=true" >> "$GITHUB_OUTPUT"
           fi
+      - uses: ./.github/actions/rust-release
+        if: steps.rust_recipe.outputs.production == 'true'
+      - name: Select the production executable independently of Cargo target updates
+        if: steps.rust_recipe.outputs.production == 'true'
+        run: echo "RUST_SERVER=$GITHUB_WORKSPACE/bin/temporal-server" >> "$GITHUB_ENV"
       - name: Verify Frontend retries
         if: inputs.scenario == 'frontend_start'
         working-directory: rust
@@ -538,7 +552,12 @@ jobs:
         id: registry
         if: ${{ !cancelled() && (success() || (inputs.scheduler_long_outage && steps.go_control.outcome == 'failure')) && inputs.scenario != 'scheduler_timing' && inputs.scenario != 'scheduler_durable' && inputs.scenario != 'scheduler_cleanup_observe' && inputs.scenario != 'scheduler_delete_loss' }}
         working-directory: rust
-        run: cargo run --quiet --release --locked -p temporal-server --example implemented_services > "$RESULTS/registered.txt"
+        run: |
+          if [[ "${{ steps.rust_recipe.outputs.production }}" == true ]]; then
+            cp ../bin/registered.txt "$RESULTS/registered.txt"
+          else
+            cargo run --quiet --release --locked -p temporal-server --example implemented_services > "$RESULTS/registered.txt"
+          fi
       - name: Compare individual and combined Rust swaps with the Go baseline
         if: ${{ !cancelled() && steps.registry.outcome == 'success' && (success() || (inputs.scheduler_long_outage && steps.go_control.outcome == 'failure')) }}
         id: selection
@@ -601,17 +620,20 @@ jobs:
           VISIBILITY_DBNAME: temporal_visibility_negative
           UNPORTED: ${{ steps.selection.outputs.unported }}
         run: ../bin/evals negative -services "$UNPORTED" -out-dir "$RESULTS/negative"
+      - uses: ./.github/actions/rust-release
+        if: ${{ success() && (inputs.scenario == 'application_worker' || (!inputs.matching_trace && !inputs.history_trace && (inputs.scenario == 'all' || !inputs.scenario))) }}
+        with:
+          variant: worker-batch
+          destination: bin/temporal-server-worker-batch
       - name: Compare official Rust SDK client and poller across all 16 service combinations
         if: success() && inputs.scenario == 'application_worker'
         working-directory: evals
         run: |
-          (cd ../rust && cargo build --release --locked -p temporal-server --features worker-batch)
+          export RUST_SERVER="$GITHUB_WORKSPACE/bin/temporal-server-worker-batch"
           bash scripts/production-matrix.sh application-worker
-      - name: Build the isolated namespace Worker after checking production guards
-        if: ${{ success() && !inputs.matching_trace && !inputs.history_trace && (inputs.scenario == 'all' || !inputs.scenario) }}
-        working-directory: rust
-        run: cargo build --release --locked -p temporal-server --features worker-batch
       - name: Compare isolated Rust Worker against all eight Go Worker controls
+        env:
+          RUST_SERVER: ${{ github.workspace }}/bin/temporal-server-worker-batch
         if: ${{ success() && !inputs.matching_trace && !inputs.history_trace && (inputs.scenario == 'all' || !inputs.scenario) }}
         working-directory: evals
         shell: bash

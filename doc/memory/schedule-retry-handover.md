@@ -3,6 +3,21 @@
 How CHASM retries a scheduled start, at Go pin 6f1263af4
 (`chasm/lib/scheduler/invoker_tasks.go`), and what Rust takes over.
 
+## Binary reuse for the live comparison
+
+The `scheduler_update_handoff` scenario in `.github/workflows/evals.yml`
+uses the shared `go-server-tools` and production `rust-release` actions from
+`d833eb10e`. The retry and ready cases take Frontend down in the harness;
+they do not require the long-outage transport overlay or watcher timers.
+An exact verified hit skips the corresponding build. Changed Rust sources
+can cause a cold build even when the pinned Go tools hit. The harness is
+always built from this checkout.
+
+Keep the Go overlay and Rust feature selectors independent. In particular,
+long-outage runs still build the blocker overlay and `eval-watcher-timers`;
+production binaries must not replace either. The earlier live results below
+predate the action import. No new run was dispatched for this change.
+
 ## Go's rules
 
 The buffered start stores all retry state: `Attempt` and `BackoffTime`.
