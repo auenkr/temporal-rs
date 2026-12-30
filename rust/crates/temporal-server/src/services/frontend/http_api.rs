@@ -538,7 +538,9 @@ fn gateway_timeout(value: &str) -> Result<Option<Duration>, Status> {
         return Ok(None);
     }
     let invalid = || Status::invalid_argument(format!("invalid grpc-timeout: {value}"));
-    let (digits, unit) = value.split_at_checked(value.len() - 1).ok_or_else(invalid)?;
+    let (digits, unit) = value
+        .split_at_checked(value.len() - 1)
+        .ok_or_else(invalid)?;
     let scale = match unit {
         "H" => 3_600_000_000_000,
         "M" => 60_000_000_000,
