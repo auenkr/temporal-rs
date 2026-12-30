@@ -1,0 +1,125 @@
+name: Strict repeated blocking query deadlines
+on:
+  workflow_dispatch:
+  push:
+    branches: [wip/dec30-acb703-short-timeout]
+permissions:
+  contents: read
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      EVALS_UNMODIFIED_GO: '1'
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      EVALS_SCENARIO: frontend_gateway
+      GATEWAY_HISTORY_SWAP: "true"
+      GATEWAY_HISTORY_POLL: "true"
+      GATEWAY_HISTORY_FRESH_CLOSE: "true"
+      GATEWAY_HISTORY_DEADLINES: "true"
+      GATEWAY_HISTORY_SHORT: "true"
+      HISTORY_IMPL: go
+      MATCHING_IMPL: go
+      WORKER_IMPL: go
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      DYNAMIC_CONFIG: config/history-mutable-poll.yaml
+      RESULTS: ${{ github.workspace }}/results/frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build pinned Go and paired client
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p bin "$RESULTS"
+          cd go
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          cd ../evals
+          go build -o ../bin/evals ./cmd/evals
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build Rust Frontend and History
+        working-directory: rust
+        run: cargo build --locked -p temporal-server
+      - name: Verify history cursor handoffs and SDK controls
+        working-directory: evals
+        shell: bash
+        run: |
+          source scripts/frontend-databases.sh
+          failed=0
+          root="$RESULTS"
+          for history in go rust; do
+            export HISTORY_IMPL="$history" RESULTS="$root/$history"
+            mkdir -p "$RESULTS"
+            for arm in go rust; do
+              export FRONTEND_IMPL="$arm"
+              frontend_databases "gateway_poll_$history" "$arm"
+              bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+              if ! ../bin/evals run -label "$arm" -iterations 1 -out "$RESULTS/$arm.json" -logs "$RUNNER_TEMP/log-$history-$arm" 2>&1 | tee "$RESULTS/$arm.trace"; then
+                failed=1
+                continue
+              fi
+              jq -e '[.scenarios[].name]==["frontend_gateway"]' "$RESULTS/$arm.json"
+              grep -F "fixed-history=$history " "$RESULTS/$arm.trace"
+              grep -F 'SDK-before-after=true close-only=1 signals=7' "$RESULTS/$arm.trace"
+              grep -F 'SDK-equal=10 poll-terminal=1 close-only=1 replay=8,1' "$RESULTS/$arm.trace"
+              grep -F "omitted=1 false=1 terminal=true" "$RESULTS/$arm.trace"
+              test "$(grep -c "^gateway-deadline replay=" "$RESULTS/$arm.trace")" = 8
+              test "$(grep -c "^gateway-interrupt " "$RESULTS/$arm.trace")" = 9
+              test "$(grep -c "^gateway-short timeout=" "$RESULTS/$arm.trace")" = 8
+              grep -F "SDK=ready HTTP=ready,ready result=done" "$RESULTS/$arm.trace"
+              sed -n -E "s/^gateway-query frontend=[a-z]+ (timeout=.*) elapsed-ms=[0-9]+$/\1/p" "$RESULTS/$arm.trace" > "$RESULTS/$arm.query"
+              test "$(wc -l < "$RESULTS/$arm.query")" = 8
+              grep -F "malformed=6 valid=8 host-denied=1" "$RESULTS/$arm.trace"
+            done
+          done
+          test "$failed" = 0
+          for history in go rust; do
+            ../bin/evals compare "$root/$history/go.json" "$root/$history/rust.json"
+          done
+          diff -u "$root/go/gateway-go.json" "$root/rust/gateway-go.json"
+          for history in go rust; do
+            for arm in go rust; do
+              diff -u "$root/go/rust.query" "$root/$history/$arm.query"
+            done
+          done
+      - name: Check formatting
+        if: always()
+        working-directory: evals
+        run: |
+          gofmt -d cmd/evals/frontend_gateway*.go internal/cluster/cluster.go | tee "$RUNNER_TEMP/gateway.diff"
+          test ! -s "$RUNNER_TEMP/gateway.diff"
+          cd ../rust
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-server/src/services/frontend/http_api.rs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: gateway-repeat-query
+          path: results/frontend
