@@ -1165,7 +1165,9 @@ impl WorkflowApi {
                 .iter()
                 .any(|id| external_ids.contains(id.as_str()))
         {
-            return Err(Error::NotPorted("pending workflow signal in snapshot chain"));
+            return Err(Error::NotPorted(
+                "pending workflow signal in snapshot chain",
+            ));
         }
         if signaled
             && (signal_count != info.signal_count
