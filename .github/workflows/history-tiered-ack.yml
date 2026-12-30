@@ -71,7 +71,7 @@ jobs:
       - name: Check replication sender guards
         if: always() && matrix.peers == 'sender'
         working-directory: rust
-        run: cargo test --locked -p temporal-history --lib handler::replication::
+        run: cargo test --locked -p temporal-history --lib handler::replication
       - name: Check probe and sender formatting
         if: always()
         run: |
