@@ -90,3 +90,9 @@ held and check its unchanged mark and request before issuing any patches.
 Send SKIP, BUFFER_ONE, SKIP and BUFFER_ONE twice each with stable request IDs.
 Only the first BUFFER_ONE may wait. The original run must survive the patches
 and History replacement; replay after replacement must not add more starts.
+
+[Actions 52776280209](https://github.com/auenkr/temporal-rs/actions/runs/52776280209)
+passed on `18c0d315b` (PostgreSQL, one iteration). Both patch cases passed
+against pinned Go. Go-to-Rust, Rust-to-Go and Rust-to-Rust retained index 2
+and reported five skips: three before replacement and two new triggers
+afterward. Each completed exactly two ordered runs with matching payloads.
