@@ -24,6 +24,10 @@ on:
       - rust/crates/temporal-workflow/**
   workflow_dispatch:
     inputs:
+      pgx_only:
+        description: Compare pgx scans, isolated Worker startup and recovery on PostgreSQL
+        type: boolean
+        default: false
       history_transient_only:
         description: History crash handoffs with one transient inspection and durable heartbeat checks
         type: boolean
@@ -97,6 +101,7 @@ jobs:
           set -o pipefail
           cargo test -p temporal-server --locked --features worker-batch --lib history_inventory_tests | tee "$RUNNER_TEMP/inventory.log"
           grep -F 'rejects_target_overrides_before_opening_inventory ... ok' "$RUNNER_TEMP/inventory.log"
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-server/src/services/worker.rs crates/temporal-server/src/services/worker/scanner_target.rs
 
   compare:
     name: ${{ matrix.store }} / ${{ matrix.scenario }}
@@ -105,11 +110,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        store: ${{ fromJSON(inputs.history_transient_only && (inputs.history_transient_store == 'mysql8' && '["mysql8"]' || '["postgres12"]') || '["postgres12","mysql8"]') }}
-        scenario: ${{ fromJSON(inputs.history_transient_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.execution_only && '["execution-read"]' || inputs.history_server_only && '["history-disabled","history-server","history-shutdown"]' || inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["execution-read","history-disabled","history-server","history-shutdown","history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
+        store: ${{ fromJSON(inputs.pgx_only && '["postgres12_pgx"]' || inputs.history_transient_only && (inputs.history_transient_store == 'mysql8' && '["mysql8"]' || '["postgres12"]') || '["postgres12","mysql8"]') }}
+        scenario: ${{ fromJSON(inputs.pgx_only && '["scan","history-store","history-disabled","server","history-server","history-shutdown"]' || inputs.history_transient_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.execution_only && '["execution-read"]' || inputs.history_server_only && '["history-disabled","history-server","history-shutdown"]' || inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["execution-read","history-disabled","history-server","history-shutdown","history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
     services:
       postgres:
-        image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
+        image: ${{ (matrix.store == 'postgres12' || matrix.store == 'postgres12_pgx') && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
@@ -132,7 +137,7 @@ jobs:
           --health-retries 40
     env:
       SQL_PLUGIN: ${{ matrix.store }}
-      SCANNER_TRANSIENT: ${{ inputs.history_transient_only && '1' || '0' }}
+      SCANNER_TRANSIENT: ${{ !inputs.pgx_only && inputs.history_transient_only && '1' || '0' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: ${{ matrix.store == 'mysql8' && '33306' || '5432' }}
       SQL_USER: ${{ matrix.store == 'mysql8' && 'root' || 'temporal' }}
@@ -217,6 +222,10 @@ jobs:
             "$scanner/taskqueue/eval_scavenger.go" "$PWD/worker/testdata/scanner_taskqueue.go" > "$RUNNER_TEMP/scanner.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/scanner.json" -v -count=1 -timeout 30m -run "^TestTaskQueueScanner\$/^$SCENARIO\$" ./cmd/evals | tee "$RUNNER_TEMP/scanner.log"
           grep -F -- "--- PASS: TestTaskQueueScanner/$SCENARIO (" "$RUNNER_TEMP/scanner.log"
+          if [[ "$SQL_PLUGIN" == postgres12_pgx ]]; then
+            test "$(grep -c 'verified pgx role=' "$RUNNER_TEMP/scanner.log")" = 4
+            gofmt -d worker/testdata/scanner_test.go
+          fi
           if [[ "$SCANNER_TRANSIENT" == 1 ]]; then
             test "$(grep -c 'durable .* heartbeat page=' "$RUNNER_TEMP/scanner.log")" = 2
             grep -F 'early and later reads by attempt' "$RUNNER_TEMP/scanner.log"

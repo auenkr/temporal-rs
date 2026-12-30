@@ -624,20 +624,9 @@ fn history_inventory_enabled(
     Ok(active)
 }
 
-// The PostgreSQL connector applies trimmed host and port attributes after
-// parsing connect_addr. This fixture needs no connection overrides.
 #[cfg(feature = "worker-batch")]
 fn isolated_history_sql(sql: &temporal_config::Sql) -> bool {
-    use std::net::{Ipv4Addr, SocketAddrV4};
-
-    sql.database_name == "temporal_scanner_eval"
-        && sql.connect_protocol == "tcp"
-        && sql.connect_attributes.is_empty()
-        && matches!(sql.plugin_name.as_str(), "postgres12" | "mysql8")
-        && sql
-            .connect_addr
-            .parse::<SocketAddrV4>()
-            .is_ok_and(|address| address.ip() == &Ipv4Addr::LOCALHOST && address.port() != 0)
+    sql.database_name == "temporal_scanner_eval" && scanner_target::isolated_endpoint(sql)
 }
 
 #[cfg(all(test, feature = "worker-batch"))]
@@ -677,6 +666,16 @@ mod history_inventory_tests {
             assert!(!isolated_history_sql(&sql));
             sql.connect_attributes.clear();
         }
+        sql.plugin_name = "postgres12_pgx".into();
+        assert!(isolated_history_sql(&sql));
+        sql.connect_addr = "192.0.2.1:5432".into();
+        assert!(!isolated_history_sql(&sql));
+        sql.connect_addr = "127.0.0.1:5432".into();
+        sql.database_name = "temporal_global_scanner_eval".into();
+        assert!(!isolated_history_sql(&sql));
+        sql.database_name = "temporal_scanner_eval".into();
+        sql.plugin_name = "postgres12_pgx_extra".into();
+        assert!(!isolated_history_sql(&sql));
         sql.plugin_name = "mysql8".into();
         assert!(isolated_history_sql(&sql));
         sql.connect_protocol = "unix".into();

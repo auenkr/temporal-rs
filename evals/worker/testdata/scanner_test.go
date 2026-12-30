@@ -288,10 +288,18 @@ func TestTaskQueueScanner(t *testing.T) {
 		}
 	}
 	serverEnv, err := serverEnvironment()
+	must(t, err)
+	pgx := os.Getenv("SQL_PLUGIN") == "postgres12_pgx"
+	if pgx {
+		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" ||
+			os.Getenv("DBNAME") != "temporal_scanner_eval" || os.Getenv("VISIBILITY_DBNAME") != "temporal_scanner_eval_visibility" {
+			t.Fatal("pgx scanner requires disposable Actions PostgreSQL")
+		}
+		serverEnv = append(serverEnv, "DB=postgres12_pgx")
+	}
 	if os.Getenv("SQL_PLUGIN") == "mysql8" {
 		serverEnv = append(serverEnv, "DB=mysql8", "MYSQL_SEEDS="+os.Getenv("SQL_HOST"), "MYSQL_USER="+os.Getenv("SQL_USER"), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
 	}
-	must(t, err)
 	impl := map[string]string{}
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go
@@ -326,6 +334,17 @@ func TestTaskQueueScanner(t *testing.T) {
 	})
 	must(t, err)
 	defer c.Kill()
+	if pgx {
+		for _, role := range cluster.Services {
+			pid := c.PIDs()[role]
+			environ, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+			must(t, err)
+			if !bytes.Contains(environ, []byte("DB=postgres12_pgx\x00")) || bytes.Contains(environ, []byte("DB=postgres12\x00")) {
+				t.Fatalf("unexpected PostgreSQL plugin for %s pid=%d", role, pid)
+			}
+			t.Logf("verified pgx role=%s impl=%s pid=%d", role, impl[role], pid)
+		}
+	}
 
 	address := net.JoinHostPort(os.Getenv("SQL_HOST"), os.Getenv("SQL_PORT"))
 
