@@ -216,3 +216,23 @@ Full Evals runs keep the all-Go baseline, seven production swaps and the negativ
 Only the explicit -isolated-worker flag passes TEMPORAL_WORKER_BATCH_NAMESPACE to the cluster. It requires WORKER_IMPL=rust and the full scenario set. The harness checks executable paths and PIDs, requires a new Rust PID after restart_worker and checks every started batch workflow task and activity against its exact namespace-qualified identity. The SDK worker on the application queue remains separate. Missing or mixed ownership fails the comparison.
 
 This covers the dedicated namespace runtime only. Unrestricted shared production polling, arbitrary namespaces, global system queues, scanners and namespace replication are outside this mode. Those opt-ins are not inherited. Focused scenarios keep their existing selectors. Selecting a general Rust Worker without the isolated mode remains unsupported.
+
+### Reusing the pinned Go executables
+
+After checkout with submodules and setup-go using go/go.mod, call
+`./.github/actions/go-server-tools`. The defaults are bin/temporal-server-go
+and bin/temporal-sql-tool. Optional server and sql inputs set destinations.
+Build the eval harness independently. Instrumented server builds keep their
+own overlays and bypass this action.
+
+Only a push or manual dispatch on main can publish the shared entry. The
+Go job in evals-matrix seeds it on a main run. A cold branch builds locally
+on its runner. The exact key covers the Go submodule commit and tree
+(including local replacements), module pins, Go version, target, CPU settings,
+experiments, CGO and both recipe files. Clean builds disable VCS stamping and
+trim paths. Dirty trees, custom GOFLAGS or a workspace bypass reuse.
+Restores require an exact hit, executable files, matching SHA-256 sums and
+Go build metadata. An invalid entry rebuilds both binaries. Caches are
+immutable, so rotate the recipe for a damaged shared entry. Setup-go cache
+writes in the converted jobs are limited to main. Workflow artifacts remain
+separate from the cross-run cache.

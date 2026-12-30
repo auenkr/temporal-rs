@@ -21,6 +21,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
+          cache: ${{ github.ref == 'refs/heads/main' }}
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
@@ -33,12 +34,7 @@ jobs:
           mkdir -p ../bin
           jq -n --arg target "$PWD/cmd/evals/matching_start_loss_test.go" --arg source "$source" '{Replace: {($target): $source}}' > "$RUNNER_TEMP/overlay.json"
           go test -c -overlay "$RUNNER_TEMP/overlay.json" -o ../bin/start-loss.test ./cmd/evals
-      - working-directory: go
-        env:
-          CGO_ENABLED: "0"
-        run: |
-          go build -o ../bin/temporal-server-go ./cmd/server
-          go build -o ../bin/temporal-sql-tool ./cmd/tools/sql
+      - uses: ./.github/actions/go-server-tools
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
