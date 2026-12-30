@@ -70,8 +70,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.modes || '["both_history"]') }}
-        stamp: ${{ fromJSON(inputs.stamps || '["default"]') }}
+        peers: ${{ fromJSON(inputs.modes || '["go_matching"]') }}
+        stamp: ${{ fromJSON(inputs.stamps || '["increment"]') }}
     services:
       postgres:
         image: postgres:17.5
