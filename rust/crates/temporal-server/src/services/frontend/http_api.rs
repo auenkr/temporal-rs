@@ -681,7 +681,17 @@ async fn invoke(
     }
     let mut grpc = Grpc::new(gateway.routes.clone());
     grpc.ready().await.expect("in-process Routes is infallible");
-    let expired = || Status::deadline_exceeded("context deadline exceeded");
+    // The local timer can fire before the workflow handler maps a query timeout.
+    // Only synthesize this status for local expiry. Keep upstream errors intact.
+    let expired = || {
+        let message = match binding.path.as_str() {
+            "/temporal.api.workflowservice.v1.WorkflowService/QueryWorkflow" => {
+                "query timed out before a worker could process it"
+            }
+            _ => "context deadline exceeded",
+        };
+        Status::deadline_exceeded(message)
+    };
     if let Some(deadline) = deadline {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
