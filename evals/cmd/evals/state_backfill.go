@@ -862,11 +862,6 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			req.WorkflowExecutionTimeout = durationpb.New(5 * time.Second)
 		}
 	}
-	if startedTimeout && (cronTimeout || rootTimeout) {
-		req.WorkflowTaskTimeout = req.WorkflowRunTimeout
-	} else if startedTimeout && expiry {
-		req.WorkflowTaskTimeout = req.WorkflowExecutionTimeout
-	}
 	types := []string{"TemporalTimeout:Heartbeat", "TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE", "Transient"}
 	var listedPolicy *common.RetryPolicy
 	if listed {
@@ -896,6 +891,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			req.WorkflowRunTimeout = durationpb.New(2 * time.Second)
 			req.RetryPolicy = cutoffPolicy
 		}
+	}
+	if startedTimeout && (cronTimeout || rootTimeout || (listed && size == 1)) {
+		req.WorkflowTaskTimeout = req.WorkflowRunTimeout
+	} else if startedTimeout && expiry {
+		req.WorkflowTaskTimeout = req.WorkflowExecutionTimeout
 	}
 	resp, err := active.workflow.StartWorkflowExecution(ctx, req)
 	if err != nil {
