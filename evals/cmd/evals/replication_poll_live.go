@@ -38,7 +38,11 @@ func pollCheckpoint(ctx context.Context) (int64, int64, error) {
 }
 
 func replicationReaderScopes(ctx context.Context) (int64, []*persistence.QueueSliceScope, error) {
-	cmd := exec.CommandContext(ctx, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "5432", "-U", os.Getenv("SQL_USER"), "-d", "global_active", "-c", `SELECT encode(data,'hex') FROM shards WHERE shard_id=1`)
+	return mappedReaderScopes(ctx, 1, 1)
+}
+
+func mappedReaderScopes(ctx context.Context, source, target int64) (int64, []*persistence.QueueSliceScope, error) {
+	cmd := exec.CommandContext(ctx, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "5432", "-U", os.Getenv("SQL_USER"), "-d", "global_active", "-c", fmt.Sprintf("SELECT encode(data,'hex') FROM shards WHERE shard_id=%d", source))
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	out, err := cmd.Output()
 	if err != nil {
@@ -49,7 +53,7 @@ func replicationReaderScopes(ctx context.Context) (int64, []*persistence.QueueSl
 	if err != nil || proto.Unmarshal(data, &shard) != nil {
 		return 0, nil, fmt.Errorf("invalid active shard row")
 	}
-	scopes := shard.QueueStates[3].GetReaderStates()[2<<32|1].GetScopes()
+	scopes := shard.QueueStates[3].GetReaderStates()[2<<32|target].GetScopes()
 	return shard.RangeId, scopes, nil
 }
 

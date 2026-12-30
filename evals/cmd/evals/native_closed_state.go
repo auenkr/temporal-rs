@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
+	"github.com/dgryski/go-farm"
 	common "go.temporal.io/api/common/v1"
 	api "go.temporal.io/api/enums/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
@@ -19,8 +21,29 @@ import (
 
 func tieredClosedState(ctx context.Context, active, standby *restoreCluster, name, ns string) error {
 	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+	source, target, count := int64(1), int64(1), int64(4)
+	switch os.Getenv("TIERED_STANDBY_SHARDS") {
+	case "2":
+		source, count = 3, 2
+	case "8":
+		target, count = 5, 8
+	}
+	for cell, expected := range map[*restoreCluster]int64{active: 4, standby: count} {
+		cluster, err := admin.NewAdminServiceClient(cell.conn).DescribeCluster(ctx, &admin.DescribeClusterRequest{})
+		if err != nil || int64(cluster.GetHistoryShardCount()) != expected {
+			return fmt.Errorf("%s expected %d shards, got %d: %v", cell.name, expected, cluster.GetHistoryShardCount(), err)
+		}
+	}
 	req := smokeStartRequest(name)
-	req.WorkflowId = shardOnePrefixed(ns, "native-closed-")
+	for {
+		req.WorkflowId = "native-closed-" + req.WorkflowId
+		hash := int64(farm.Fingerprint32([]byte(ns + "_" + req.WorkflowId)))
+		if hash%4+1 == source && hash%count+1 == target {
+			break
+		}
+		req = smokeStartRequest(name)
+	}
+	fmt.Printf("LOW route source=%d/4 target=%d/%d\n", source, target, count)
 	started, err := active.workflow.StartWorkflowExecution(local, req)
 	if err != nil {
 		return err
@@ -49,7 +72,7 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		return err
 	}
 	*standby = restoreCluster{name: "standby"}
-	epoch, scopes, err := replicationReaderScopes(ctx)
+	epoch, scopes, err := mappedReaderScopes(ctx, source, target)
 	if err != nil {
 		return err
 	}
@@ -70,7 +93,7 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 	defer conn.Close()
 	call, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	call = metadata.AppendToOutgoingContext(call, "temporal-client-cluster-id", "2", "temporal-client-shard-id", "1", "temporal-server-cluster-id", "1", "temporal-server-shard-id", "1")
+	call = tieredShardContext(call, source, target)
 	stream, err := history.NewHistoryServiceClient(conn).StreamWorkflowReplicationMessages(call)
 	if err != nil {
 		return err
@@ -115,14 +138,24 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		}
 	}
 	cancel()
-	if err := checkTieredAck(ctx, before); err != nil {
+	if count == 8 {
+		if err := checkEmptySibling(ctx, conn, source, id); err != nil {
+			return err
+		}
+	}
+	owner, scopes, err := mappedReaderScopes(ctx, source, target)
+	if err != nil {
 		return err
+	}
+	held, err := tieredPositions(scopes)
+	if err != nil || owner != epoch || held != before {
+		return fmt.Errorf("unacknowledged LOW checkpoint changed %v to %v: %v", before, held, err)
 	}
 	if err := standby.start(ctx, 1000); err != nil {
 		return err
 	}
 	return awaitRestore(local, "LOW closed state delivered", func(call context.Context) error {
-		owner, scopes, err := replicationReaderScopes(call)
+		owner, scopes, err := mappedReaderScopes(call, source, target)
 		if err != nil {
 			return err
 		}
@@ -130,10 +163,63 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		if err != nil || owner != epoch || after[0] <= id {
 			return fmt.Errorf("epoch %d->%d positions %v behind LOW %d: %v", epoch, owner, after, id, err)
 		}
+		if count == 8 {
+			otherEpoch, otherScopes, err := mappedReaderScopes(call, source, 1)
+			if err != nil {
+				return err
+			}
+			other, err := tieredPositions(otherScopes)
+			if err != nil || otherEpoch != epoch || other[0] <= id {
+				return fmt.Errorf("sibling positions %v behind LOW %d: %v", other, id, err)
+			}
+			fmt.Printf("LOW sibling ACK positions=%v\n", other)
+		}
 		if err := checkHistory(call); err != nil {
 			return err
 		}
 		fmt.Printf("LOW native ACK epoch=%d before=%v after=%v events=3\n", owner, before, after)
 		return nil
 	})
+}
+
+func tieredShardContext(ctx context.Context, source, target int64) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, "temporal-client-cluster-id", "2", "temporal-client-shard-id", fmt.Sprint(target), "temporal-server-cluster-id", "1", "temporal-server-shard-id", fmt.Sprint(source))
+}
+
+func checkEmptySibling(ctx context.Context, conn *grpc.ClientConn, source, id int64) error {
+	_, scopes, err := mappedReaderScopes(ctx, source, 1)
+	if err != nil {
+		return err
+	}
+	before, err := tieredPositions(scopes)
+	if err != nil || before[2] > id {
+		return fmt.Errorf("sibling did not start before LOW %d: %v %v", id, before, err)
+	}
+	call, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	stream, err := history.NewHistoryServiceClient(conn).StreamWorkflowReplicationMessages(tieredShardContext(call, source, 1))
+	if err != nil {
+		return err
+	}
+	var high, low int64
+	for high <= id || low <= id {
+		frame, err := stream.Recv()
+		if err != nil {
+			return fmt.Errorf("sibling scan: %w", err)
+		}
+		batch := frame.GetMessages()
+		if len(batch.GetReplicationTasks()) != 0 {
+			return fmt.Errorf("payload leaked to sibling reader: %d", batch.ReplicationTasks[0].SourceTaskId)
+		}
+		switch batch.GetPriority() {
+		case enums.TASK_PRIORITY_HIGH:
+			high = batch.ExclusiveHighWatermark
+		case enums.TASK_PRIORITY_LOW:
+			low = batch.ExclusiveHighWatermark
+		default:
+			return fmt.Errorf("unlabelled sibling frame")
+		}
+	}
+	fmt.Printf("LOW sibling target=1 scanned past %d without payload high=%d low=%d\n", id, high, low)
+	return nil
 }

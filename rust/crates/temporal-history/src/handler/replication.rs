@@ -518,7 +518,6 @@ impl Sender {
             is_force_replication: true,
         } = &task.kind
             && self.lanes.len() == 2
-            && self.target_count == services.config.shard_count
             && *priority == TaskPriority::Low
         {
             if !target_clusters.is_empty() && !target_clusters.contains(&self.remote) {

@@ -197,6 +197,15 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 		count := map[string]string{"active": "4", "standby": "8", "replica": "2"}[c.name]
 		c.env = append(c.env, "NUM_HISTORY_SHARDS="+count)
 	}
+	if c.name == "standby" && os.Getenv("TIERED_CLOSED_STATE") == "true" {
+		switch count := os.Getenv("TIERED_STANDBY_SHARDS"); count {
+		case "2", "8":
+			c.env = append(c.env, "NUM_HISTORY_SHARDS="+count)
+		case "", "4":
+		default:
+			return fmt.Errorf("unsupported tiered standby shard count %q", count)
+		}
+	}
 	// DYNAMIC_CONFIG_ACTIVE and DYNAMIC_CONFIG_STANDBY replace DYNAMIC_CONFIG in one cluster.
 	if path := os.Getenv("DYNAMIC_CONFIG_" + strings.ToUpper(c.name)); path != "" {
 		if path, err = filepath.Abs(path); err != nil {
