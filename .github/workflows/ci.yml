@@ -32,19 +32,33 @@ defaults:
 jobs:
   # Apart from the checks, so that the evals do not wait for them.
   affected:
-    if: github.ref != 'refs/heads/main' && !inputs.full
+    if: (github.ref != 'refs/heads/main' && !inputs.full) || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
+      reuse: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.dispatch.outcome == 'success' && steps.dispatch.outputs.reuse == 'true' }}
       packages: ${{ steps.affected.outputs.packages }}
       proto: ${{ steps.affected.outputs.proto }}
       evals: ${{ steps.affected.outputs.evals }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
         with:
           persist-credentials: false
+      - name: Look for complete dispatch evidence
+        id: dispatch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        working-directory: .
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/reuse_ci.py
       - name: Find out what the branch affects
         id: affected
+        if: github.ref != 'refs/heads/main'
         working-directory: .
         run: |
           set -o pipefail
@@ -59,6 +73,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
+      REUSE: ${{ needs.affected.result == 'success' && needs.affected.outputs.reuse == 'true' }}
       PACKAGES: ${{ (github.ref == 'refs/heads/main' || inputs.full) && '--workspace' || needs.affected.outputs.packages }}
       CHECK_PROTO: ${{ github.ref == 'refs/heads/main' || inputs.full || needs.affected.outputs.proto == 'true' }}
       PROTODIFF_DIR: ${{ github.workspace }}/protodiff
@@ -83,7 +98,7 @@ jobs:
         run: rustup toolchain install --no-self-update
       # From here on, a failure does not hide the results of the steps after it.
       - name: Formatting
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.REUSE != 'true' }}
         run: cargo fmt --all --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !cancelled() }}
@@ -92,14 +107,14 @@ jobs:
           # Other branches can read only main's caches. Saving one per branch evicts those.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
-        if: ${{ !cancelled() && env.PACKAGES != '' }}
+        if: ${{ !cancelled() && env.REUSE != 'true' && env.PACKAGES != '' }}
         run: cargo clippy $PACKAGES --all-targets --locked -- -D warnings
       - name: Build
         id: build
         if: ${{ !cancelled() && env.PACKAGES != '' }}
         run: cargo build $PACKAGES --all-targets --locked
       - name: Test
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && env.REUSE != 'true' && steps.build.outcome == 'success' }}
         run: cargo test $PACKAGES --locked
         # A hanging test must not hold up the queue on main.
         timeout-minutes: 10
@@ -109,7 +124,7 @@ jobs:
           go-version-file: evals/go.mod
           cache-dependency-path: evals/go.sum
       - name: Check and test the Go harness
-        if: ${{ !cancelled() && env.CHECK_PROTO == 'true' }}
+        if: ${{ !cancelled() && env.REUSE != 'true' && env.CHECK_PROTO == 'true' }}
         working-directory: evals
         run: |
           if ! test -z "$(gofmt -l . | tee /dev/stderr)"; then
@@ -132,7 +147,7 @@ jobs:
           test "$(wc -l < "$RUNNER_TEMP/expected")" = 5
           diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/actual"
       - name: Compare protobuf encodings with Go
-        if: ${{ !cancelled() && env.CHECK_PROTO == 'true' }}
+        if: ${{ !cancelled() && env.REUSE != 'true' && env.CHECK_PROTO == 'true' }}
         run: |
           (cd ../evals && go run ./cmd/protodiff generate -dir "$PROTODIFF_DIR")
           cargo test -p temporal-proto --test go_compat --locked -- --ignored --nocapture
@@ -146,3 +161,5 @@ jobs:
     needs: affected
     if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || inputs.full || (needs.affected.result == 'success' && needs.affected.outputs.evals == 'true')) }}
     uses: ./.github/workflows/evals-matrix.yml
+    with:
+      cache_only: ${{ needs.affected.result == 'success' && needs.affected.outputs.reuse == 'true' }}

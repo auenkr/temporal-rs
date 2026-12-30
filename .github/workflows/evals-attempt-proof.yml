@@ -2,11 +2,32 @@
 name: Evals attempt proof
 on:
   workflow_dispatch:
+    inputs:
+      reuse_sha:
+        description: Test CI reuse against a known full dispatch SHA instead of running the attempt proof
+        type: string
+        default: ""
 permissions:
   contents: read
   actions: read
 jobs:
+  reuse:
+    if: inputs.reuse_sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check workflow syntax and expressions
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9 -shellcheck= .github/workflows/{ci,evals-matrix,evals-attempt-proof}.yml
+      - name: Require full dispatch evidence and reject negative controls
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROOF_SHA: ${{ inputs.reuse_sha }}
+        run: python3 .github/scripts/test_reuse_ci.py
   lane:
+    if: inputs.reuse_sha == ''
     name: ${{ matrix.control }}
     runs-on: ubuntu-24.04
     strategy:
@@ -51,7 +72,7 @@ jobs:
       contents: read
     name: All combinations passed
     needs: lane
-    if: always()
+    if: always() && inputs.reuse_sha == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
