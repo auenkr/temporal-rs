@@ -5,14 +5,14 @@ on:
       promoted:
         description: History promotion, duplicate delivery, sender recovery or replication cleanup scenario
         type: choice
-        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered, mapped-cold, mapped-delta, mapped-loss, mapped-retry, mapped-outage, mapped-exhaust, mapped-dlq, mapped-rollover]
+        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered, mapped-cold, mapped-delta, mapped-loss, mapped-retry, mapped-outage, mapped-exhaust, mapped-dlq, mapped-rollover, mapped-repeat]
         default: rust
 permissions:
   contents: read
 jobs:
   conflict:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust') && 45 || 35 }}
+    timeout-minutes: ${{ (inputs.promoted == 'mapped-repeat') && 50 || (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust') && 45 || 35 }}
     services:
       postgres:
         image: postgres:17.5
@@ -49,16 +49,17 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      UNEQUAL_CLEANUP: ${{ (inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      LIVE_MAPPED: ${{ (inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_STANDALONE: ${{ (inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_COLD: ${{ (inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold') && 'true' || 'false' }}
-      MAPPED_LOSS: ${{ (inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss') && 'true' || 'false' }}
-      MAPPED_RETRY: ${{ (inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry') && 'true' || 'false' }}
-      MAPPED_OUTAGE: ${{ (inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage') && 'true' || 'false' }}
-      MAPPED_EXHAUST: ${{ (inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust') && 'true' || 'false' }}
-      MAPPED_ROLLOVER: ${{ (inputs.promoted == 'mapped-rollover') && 'true' || 'false' }}
+      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      UNEQUAL_CLEANUP: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      LIVE_MAPPED: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_STANDALONE: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_COLD: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold') && 'true' || 'false' }}
+      MAPPED_LOSS: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss') && 'true' || 'false' }}
+      MAPPED_RETRY: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry') && 'true' || 'false' }}
+      MAPPED_OUTAGE: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage') && 'true' || 'false' }}
+      MAPPED_EXHAUST: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust') && 'true' || 'false' }}
+      MAPPED_ROLLOVER: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover') && 'true' || 'false' }}
+      MAPPED_REPEAT: ${{ (inputs.promoted == 'mapped-repeat') && 'true' || 'false' }}
       MAPPED_DLQ_FAULT: ${{ (inputs.promoted == 'mapped-dlq') && 'true' || 'false' }}
       MAPPED_DELTA: ${{ (inputs.promoted == 'mapped-delta') && 'true' || 'false' }}
       MAPPED_REPAIR: ${{ (inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
@@ -155,6 +156,13 @@ jobs:
             if [[ "$MAPPED_COLD" == true ]]; then
               grep -F 'cold intermediate requestBase=1' "$RESULTS/control.log" || failed=1
               if [[ "$MAPPED_EXHAUST" == true ]]; then
+                if [[ "$MAPPED_REPEAT" == true ]]; then
+                  grep -F 'released after two stock rollovers' "$RESULTS/control.log" || failed=1
+                  grep -F 'rollover reset=2 ' "$RESULTS/control.log" || failed=1
+                  grep -F 'rollover disposition dlq=false' "$RESULTS/control.log" || failed=1
+                  grep -F 'cold cleanup verified' "$RESULTS/control.log" || failed=1
+                  continue
+                fi
                 grep -F 'exhaust released after 80 errors' "$RESULTS/control.log" || failed=1
                 if [[ "$MAPPED_ROLLOVER" == true ]]; then
                   grep -F 'rollover disposition' "$RESULTS/control.log" || failed=1

@@ -23,14 +23,19 @@ func mappedRollover() bool {
 	return exhaustMapped() && os.Getenv("MAPPED_ROLLOVER") == "true"
 }
 
+func repeatedRollover() bool {
+	return mappedRollover() && os.Getenv("MAPPED_REPEAT") == "true"
+}
+
 func (p *mappedColdProbe) streamEnded(stream int32, err error) {
 	n := p.failures.Load()
 	if !mappedRollover() || stream != p.verifyStream.Load() || n == 0 {
 		return
 	}
 	fmt.Printf("rollover upstream ended stream=%d failures=%d err=%v\n", stream, n, err)
-	if n >= 55 && n < 80 && strings.Contains(err.Error(), "max_age") {
-		p.agedStream.CompareAndSwap(0, stream)
+	delivery := n - p.rollFailures.Load()
+	if delivery >= 55 && delivery < 80 && strings.Contains(err.Error(), "max_age") {
+		p.agedStream.Store(stream)
 	}
 }
 
@@ -79,9 +84,11 @@ func (p *mappedColdProbe) deadLetter(ctx context.Context, run *common.WorkflowEx
 }
 
 func (p *mappedColdProbe) observeExhaustion(ctx context.Context, db *workerCluster, run *common.WorkflowExecution) (bool, error) {
-	// 79 waits capped at five seconds plus RPC and SQL time. Keep the
-	// existing outer ten-minute deadline and eight-minute activity timeout.
-	if err := awaitRestoreFor(ctx, 7*time.Minute, "exhaust released after 80 errors", func(context.Context) error {
+	wait, label := 7*time.Minute, "exhaust released after 80 errors"
+	if repeatedRollover() {
+		wait, label = 13*time.Minute, "released after two stock rollovers"
+	}
+	if err := awaitRestoreFor(ctx, wait, label, func(context.Context) error {
 		if p.exhausted.Load() == nil {
 			return fmt.Errorf("repair failures=%d unsafe=%t", p.failures.Load(), p.unsafe.Load())
 		}
