@@ -224,6 +224,13 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 	if err := r.openHTTPControl(ctx, successor, prefix); err != nil {
 		return err
 	}
+	var deadlineTokens []deadlineCursor
+	if os.Getenv("GATEWAY_HISTORY_DEADLINES") == "true" {
+		deadlineTokens, err = r.deadlineChecks(ctx, options, successor, prefix, fullToken, closeToken)
+		if err != nil {
+			return err
+		}
+	}
 	full, err := r.beginPoll(ctx, fullToken, false, "true")
 	if err != nil {
 		return err
@@ -339,6 +346,11 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 		}
 		if len(replay.NextPageToken) != 0 || !proto.Equal(replay.History, &historypb.History{Events: want}) {
 			return fmt.Errorf("prior cursor replay after closure failed close=%t", closeOnly)
+		}
+	}
+	for _, saved := range deadlineTokens {
+		if err := r.verifyDeadlineCursor(ctx, saved, len(prefix)); err != nil {
+			return err
 		}
 	}
 	fmt.Printf("gateway-poll %s-to-%s run=%s SDK-equal=%d poll-terminal=1 close-only=1 replay=%d,1\n", original, successor, r.run, len(r.events), len(r.events)-len(prefix))
