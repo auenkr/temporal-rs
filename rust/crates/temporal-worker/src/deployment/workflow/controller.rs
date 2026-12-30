@@ -35,7 +35,7 @@ enum Mode {
 }
 
 // Admit only the three serialized JSON fixtures.
-fn test_bounds(scaling:&Value)->Option<(i64,i64)>{
+fn test_bounds(scaling: &Value) -> Option<(i64, i64)> {
     [(3,4),(1,2),(1,4)].into_iter().find(|&(low,high)|{
         let config=json!({"initial_count":low,"max_count":high,"min_count":low});
         *scaling==json!({"scaling_algorithm":"rate-based","config":{"metadata":{"encoding":STANDARD.encode("json/plain")},"data":STANDARD.encode(config.to_string())}})
@@ -46,7 +46,8 @@ fn local(spec: &Value, resize: bool) -> Result<(), Error> {
     let provider = &spec["compute"];
     if resize {
         if *provider != json!({"provider_type":"test-worker-set"})
-            || (spec["scaling"] != json!({"scaling_algorithm":"rate-based"}) && test_bounds(&spec["scaling"]).is_none())
+            || (spec["scaling"] != json!({"scaling_algorithm":"rate-based"})
+                && test_bounds(&spec["scaling"]).is_none())
             || !spec["region_ids"].is_null()
             || spec["task_types"] != json!([1])
         {
@@ -106,8 +107,13 @@ fn updated(mut groups: Groups, args: &Update, resize: bool) -> Result<Groups, Er
             || mask.as_array().is_some_and(Vec::is_empty)
         {
             groups.entry(name.clone()).or_insert_with(|| spec.clone());
-        } else if resize && mask==&json!(["scaler.details"]) && test_bounds(&spec["scaling"]).is_some(){
-            groups.get_mut(name).ok_or_else(||invalid("missing group"))?["scaling"]=spec["scaling"].clone();
+        } else if resize
+            && mask == &json!(["scaler.details"])
+            && test_bounds(&spec["scaling"]).is_some()
+        {
+            groups
+                .get_mut(name)
+                .ok_or_else(|| invalid("missing group"))?["scaling"] = spec["scaling"].clone();
         } else if mask
             .as_array()
             .is_some_and(|paths| paths.len() == 1 && paths[0] == "provider.details")
@@ -215,10 +221,15 @@ fn rate_poll(
     Ok((status, (planned != current).then_some(planned)))
 }
 
-type RegistrationWrite=fn(&str,i64)->Result<(), Error>;
+type RegistrationWrite = fn(&str, i64) -> Result<(), Error>;
 
-pub fn register_test_controller_bounds(registry:&mut Registry,namespace:String,ns_id:String,write:RegistrationWrite)->Result<(),String>{
-    register(registry,namespace,ns_id,Mode::Resize,Some(write))
+pub fn register_test_controller_bounds(
+    registry: &mut Registry,
+    namespace: String,
+    ns_id: String,
+    write: RegistrationWrite,
+) -> Result<(), String> {
+    register(registry, namespace, ns_id, Mode::Resize, Some(write))
 }
 
 fn register(
@@ -226,7 +237,7 @@ fn register(
     namespace: String,
     ns_id: String,
     mode: Mode,
-    write:Option<RegistrationWrite>,
+    write: Option<RegistrationWrite>,
 ) -> Result<(), String> {
     let timers = mode != Mode::Basic;
     let actions = mode == Mode::Invoke;

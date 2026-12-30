@@ -44,8 +44,12 @@ func assignments(spec wci.WorkerControllerInstanceSpec) (map[string][]e.TaskQueu
 			if name != "primary" || g.Compute.ProviderType != "test-worker-set" || g.Compute.NexusEndpoint != "" || g.Compute.Config != nil || g.Scaling == nil || g.Scaling.ScalingAlgorithm != "rate-based" || len(g.RegionIds) > 0 || len(g.TaskTypes) != 1 || g.TaskTypes[0] != e.TASK_QUEUE_TYPE_WORKFLOW {
 				return nil, os.ErrPermission
 			}
-		    if g.Scaling.Config!=nil{if _,err:=boundConfig(g.Scaling.Config);err!=nil{return nil,err}}
-        } else if g.Compute.ProviderType != "test-invoke" || g.Compute.NexusEndpoint != "" || g.Scaling == nil || g.Scaling.ScalingAlgorithm != "no-sync" || len(g.RegionIds) > 0 {
+			if g.Scaling.Config != nil {
+				if _, err := boundConfig(g.Scaling.Config); err != nil {
+					return nil, err
+				}
+			}
+		} else if g.Compute.ProviderType != "test-invoke" || g.Compute.NexusEndpoint != "" || g.Scaling == nil || g.Scaling.ScalingAlgorithm != "no-sync" || len(g.RegionIds) > 0 {
 			return nil, os.ErrPermission
 		}
 		result[name] = g.TaskTypes
@@ -93,7 +97,9 @@ func (s *controllerSwitch) runGo(identity string) {
 	}, activity.RegisterOptions{Name: "ValidateSpec"})
 	w.RegisterActivityWithOptions(func(ctx context.Context, r *instance.InvokeWorkersToRegisterTaskQueuesRequest) (any, error) {
 		receipt, err := assignments(r.WorkerControllerInstanceSpec)
-        if err!=nil{return nil,err}
+		if err != nil {
+			return nil, err
+		}
 		if g, ok := r.WorkerControllerInstanceSpec.ScalingGroupSpecs["secondary"]; ok && err == nil && os.Getenv("CONTROLLER_INTERRUPT") == "1" {
 			err = callProvider(identity, activity.GetInfo(ctx).WorkflowExecution.RunID, g.Compute.Config.GetData())
 		}
@@ -107,12 +113,12 @@ func (s *controllerSwitch) runGo(identity string) {
 			if resizeMode() && scaling["primary"] == nil {
 				scaling["primary"] = wci.ScalingAlgorithmStatus{"worker_count": 1, "polls": 0}
 			}
-			if boundsMode(){
-                if p:=r.WorkerControllerInstanceSpec.ScalingGroupSpecs["primary"].Scaling.Config;p!=nil{
-                    scaling["primary"],err=registerBound(ctx,p,scaling["primary"])
-                }
-            }
-            return map[string]any{"assignments": receipt, "scaling_status": scaling}, err
+			if boundsMode() {
+				if p := r.WorkerControllerInstanceSpec.ScalingGroupSpecs["primary"].Scaling.Config; p != nil {
+					scaling["primary"], err = registerBound(ctx, p, scaling["primary"])
+				}
+			}
+			return map[string]any{"assignments": receipt, "scaling_status": scaling}, err
 		}
 		return receipt, err
 	}, activity.RegisterOptions{Name: "InvokeWorkersToRegisterTaskQueues"})
