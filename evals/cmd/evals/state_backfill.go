@@ -287,9 +287,6 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		}
 		scenarios = orders
 	}
-	if parentClose {
-		scenarios = nil
-	}
 	if includeRoot {
 		scenarios = append(scenarios, delivery{"continue", []int{0}})
 	}
@@ -394,9 +391,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				if parentClose {
 					info := got.ExecutionInfo
 					start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
-					parent := start.GetParentWorkflowExecution()
-					if info.ParentNamespaceId != ns || info.ParentWorkflowId != parent.GetWorkflowId() || info.ParentRunId != parent.GetRunId() ||
-						info.ParentInitiatedId != 5 || info.ParentInitiatedVersion != start.GetParentInitiatedEventVersion() ||
+					first := chain[0].events.Events[0].GetWorkflowExecutionStartedEventAttributes()
+					parent := first.GetParentWorkflowExecution()
+					if !proto.Equal(start.GetParentWorkflowExecution(), parent) || !proto.Equal(start.GetRootWorkflowExecution(), parent) ||
+						info.ParentNamespaceId != ns || info.ParentWorkflowId != parent.GetWorkflowId() || info.ParentRunId != parent.GetRunId() ||
+						info.ParentInitiatedId != 5 || info.ParentInitiatedVersion != first.GetParentInitiatedEventVersion() ||
 						info.RootWorkflowId != parent.GetWorkflowId() || info.RootRunId != parent.GetRunId() {
 						return fmt.Errorf("parent ancestry changed for %s", item.run.RunId)
 					}
@@ -452,9 +451,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	const chainReads = 2 * (2*2 + 6*3)
 	if focusedTail {
 		wantReads := int32(chainReads / 2)
-		if parentClose {
-			wantReads = 1
-		} else if cancelRetry {
+		if cancelRetry {
 			wantReads = 2*2 + 6*3 + 4
 		} else if finite {
 			wantReads = 2*2 + 4*5 + 4*7

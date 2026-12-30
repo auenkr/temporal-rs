@@ -355,13 +355,27 @@ fn valid_cancel_parent(
     start: &WorkflowExecutionStartedEventAttributes,
     request: &WorkflowExecutionCancelRequestedEventAttributes,
 ) -> bool {
-    let Some(sender) = request.external_workflow_execution.as_ref() else {
-        return false;
-    };
     request.external_initiated_event_id == 0
         && request.identity == "history-service"
         && request.cause.is_empty()
-        && start.parent_workflow_execution.as_ref() == Some(sender)
+        && request.external_workflow_execution == start.parent_workflow_execution
+        && valid_child_parent(info, start)
+}
+
+fn valid_child_parent(
+    info: &WorkflowExecutionInfo,
+    start: &WorkflowExecutionStartedEventAttributes,
+) -> bool {
+    let Some(sender) = start.parent_workflow_execution.as_ref() else {
+        return false;
+    };
+    !sender.workflow_id.is_empty()
+        && sender.workflow_id != start.workflow_id
+        && uuid::Uuid::parse_str(&sender.run_id).is_ok_and(|id| !id.is_nil())
+        && sender.run_id != start.original_execution_run_id
+        && sender.run_id != start.continued_execution_run_id
+        && sender.run_id != start.first_execution_run_id
+        && sender.run_id != info.new_execution_run_id
         && start.root_workflow_execution.as_ref() == Some(sender)
         && start.parent_workflow_namespace_id == info.namespace_id
         && info.parent_namespace_id == info.namespace_id
@@ -832,10 +846,17 @@ impl WorkflowApi {
                 "snapshot namespace version not yet observed",
             ));
         }
-        let parent_close = cancellation
-            && info.cancel_requested
-            && !successor
-            && !info.parent_workflow_id.is_empty();
+        let child = !info.parent_workflow_id.is_empty();
+        let parent_close = child && cancellation && info.cancel_requested;
+        let continued_child = child
+            && status == WorkflowExecutionStatus::ContinuedAsNew
+            && linked
+            && !info.cancel_requested
+            && !scheduled
+            && !info.has_retry_policy
+            && info.attempt == 1
+            && last.event_id == 5
+            && last.version == namespace.failover_version();
         if !namespace.is_global()
             || namespace.active_cluster_name() != source
             || services.clusters.current_cluster_name() == source
@@ -851,7 +872,7 @@ impl WorkflowApi {
                 != source
             || branch.tree_id != execution.run_id
             || !branch.ancestors.is_empty()
-            || (!info.parent_workflow_id.is_empty() && !parent_close)
+            || (child && !parent_close && !continued_child)
             || info.base_execution_info.is_some()
             || info.time_skipping_info.is_some()
             || !info.sub_state_machines_by_type.is_empty()
@@ -913,7 +934,7 @@ impl WorkflowApi {
         };
         let mut batches = Vec::new();
         let mut expected = 1;
-        let mut phase = if parent_close {
+        let mut phase = if child && !successor {
             RootBatch::ChildStart
         } else {
             RootBatch::Start
@@ -957,6 +978,12 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
+        if child != start.parent_workflow_execution.is_some()
+            || (continued_child && !valid_child_parent(info, start))
+            || (child && successor && start.initiator() != ContinueAsNewInitiator::Workflow)
+        {
+            return Err(Error::invalid_argument("invalid child ancestry"));
+        }
         if cancellation && info.cancel_requested {
             let request = batches
                 .iter()
@@ -1020,7 +1047,7 @@ impl WorkflowApi {
         let workflow_initiated = start.initiator() == ContinueAsNewInitiator::Workflow;
         let termination =
             status == WorkflowExecutionStatus::Terminated && (successor || last.event_id == 5);
-        if (termination || cancellation)
+        if (termination || cancellation || continued_child)
             && (start.attempt != 1
                 || execution.first_execution_run_id != info.first_execution_run_id
                 || !info.transition_history.is_empty()
@@ -1110,7 +1137,28 @@ impl WorkflowApi {
                     return Err(Error::NotPorted("stale snapshot without newer owner"));
                 }
             }
-            if linked && (successor || (timeout_root && !cron_timeout)) {
+            if continued_child {
+                let next = WorkflowKeyRequest {
+                    shard_id: shard.shard_id(),
+                    namespace_id: info.namespace_id.clone(),
+                    workflow_id: info.workflow_id.clone(),
+                    run_id: info.new_execution_run_id.clone(),
+                    archetype_id: workflow_archetype_id(),
+                };
+                match shard.get_workflow_execution(next).await {
+                    Ok(record) => {
+                        let next = &record.state.execution_info;
+                        if next.first_execution_run_id != info.first_execution_run_id
+                            || !valid_child_parent(next, start)
+                        {
+                            return Err(Error::invalid_argument("child successor mismatch"));
+                        }
+                    }
+                    Err(error) if is_not_found(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if linked && (continued_child || successor || (timeout_root && !cron_timeout)) {
                 let key =
                     WorkflowKey::new(&info.namespace_id, &info.workflow_id, &execution.run_id);
                 if let Some(late) = backfill::checked_current_successor(
@@ -1120,7 +1168,10 @@ impl WorkflowApi {
                     last.version,
                     None,
                     |child| {
-                        if cron_timeout {
+                        if continued_child {
+                            child.initiator() == ContinueAsNewInitiator::Workflow
+                                && valid_child_parent(info, child)
+                        } else if cron_timeout {
                             follows_cron_timeout(start, child)
                         } else if failed_cron {
                             follows_cron_failure(start, child)
@@ -1135,7 +1186,14 @@ impl WorkflowApi {
                         }
                     },
                     |current, status, owner, tail| {
-                        if combined && (failed_cron || cron_timeout) {
+                        if continued_child {
+                            current
+                                && !successor
+                                && status == WorkflowExecutionStatus::Canceled
+                                && owner.cancel_requested
+                                && tail.initiator() == ContinueAsNewInitiator::Workflow
+                                && valid_child_parent(info, tail)
+                        } else if combined && (failed_cron || cron_timeout) {
                             let valid = if current {
                                 status == WorkflowExecutionStatus::Canceled
                             } else {
@@ -1219,6 +1277,11 @@ impl WorkflowApi {
                     }
                     WorkflowExecutionStatus::ContinuedAsNew => {
                         start.initiator() == ContinueAsNewInitiator::Workflow
+                            && if child {
+                                valid_child_parent(previous, start)
+                            } else {
+                                previous.parent_workflow_id.is_empty()
+                            }
                     }
                     _ => false,
                 };
@@ -1680,6 +1743,14 @@ mod tests {
             ..Default::default()
         };
         assert!(valid_cancel_parent(&info, &start, &request));
+        let mut continued = start.clone();
+        continued.continued_execution_run_id = "child-first".into();
+        assert!(valid_child_parent(&info, &continued));
+        continued.parent_initiated_event_version += 1;
+        assert!(!valid_child_parent(&info, &continued));
+        continued.parent_initiated_event_version -= 1;
+        continued.continued_execution_run_id = info.parent_run_id.clone();
+        assert!(!valid_child_parent(&info, &continued));
         request.external_initiated_event_id = 5;
         assert!(!valid_cancel_parent(&info, &start, &request));
         request.external_initiated_event_id = 0;
