@@ -16,10 +16,12 @@ import (
 	failure "go.temporal.io/api/failure/v1"
 	history "go.temporal.io/api/history/v1"
 	replication "go.temporal.io/api/replication/v1"
+	"go.temporal.io/api/serviceerror"
 	wf "go.temporal.io/api/workflowservice/v1"
 	versions "go.temporal.io/server/api/history/v1"
 	hs "go.temporal.io/server/api/historyservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
+	server "go.temporal.io/server/common"
 	serverfailure "go.temporal.io/server/common/failure"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -161,6 +163,75 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
+	if tail == "buffered" {
+		var pending *pb.WorkflowMutableState
+		reject := func(run *common.WorkflowExecution) error {
+			before, err := snapshotStorage(ctx, ns, run)
+			if err != nil {
+				return err
+			}
+			reads := relay.stateReads.Load()
+			for _, force := range []bool{false, true} {
+				_, err := target.ReplicateWorkflowState(ctx, &hs.ReplicateWorkflowStateRequest{NamespaceId: ns, WorkflowState: pending, RemoteCluster: active.name, IsForceReplication: force})
+				if status.Code(err) != codes.Internal || status.Convert(err).Message() != "Replicate non completed workflow state is not supported." {
+					return fmt.Errorf("buffered snapshot force=%t: %v", force, err)
+				}
+			}
+			after, err := snapshotStorage(ctx, ns, run)
+			if err != nil || before != after || relay.stateReads.Load() != reads {
+				return fmt.Errorf("buffered snapshot changed storage or fetched history: %v", err)
+			}
+			return nil
+		}
+		probe := func(run *common.WorkflowExecution) error {
+			state, err := read(ctx, source, run)
+			if err != nil || state.GetNextEventId() != 4 || len(state.GetBufferedEvents()) != 1 || !state.GetExecutionInfo().GetCancelRequested() {
+				return fmt.Errorf("expected one persisted cancellation before flush, next=%d buffered=%d: %v", state.GetNextEventId(), len(state.GetBufferedEvents()), err)
+			}
+			buffer := state.BufferedEvents[0]
+			if buffer.EventId != server.BufferedEventID || buffer.GetWorkflowExecutionCancelRequestedEventAttributes().GetCause() != run.RunId {
+				return fmt.Errorf("unexpected buffered cancellation: %v", buffer)
+			}
+			artifact, err := source.SyncWorkflowState(ctx, &hs.SyncWorkflowStateRequest{NamespaceId: ns, Execution: run, TargetClusterId: 2})
+			if _, ok := serviceerror.FromStatus(status.Convert(err)).(*serviceerror.WorkflowNotReady); !ok || artifact != nil || status.Convert(err).Message() != "workflow has buffered events" {
+				return fmt.Errorf("expected WorkflowNotReady before flush: %v", err)
+			}
+			pending = state
+			if err := reject(run); err != nil {
+				return err
+			}
+			if rows, err := snapshotStorage(ctx, ns, run); err != nil || rows != "" {
+				return fmt.Errorf("buffered run published rows %q: %v", rows, err)
+			}
+			return nil
+		}
+		chain, err := snapshotSuccessor(local, active, source, name, ns, "continue-requested-canceled", 1, probe)
+		if err != nil {
+			return err
+		}
+		item := chain[0]
+		closed, err := read(ctx, source, item.run)
+		if err != nil || pending == nil || len(closed.GetBufferedEvents()) != 0 || !proto.Equal(pending.BufferedEvents[0].GetWorkflowExecutionCancelRequestedEventAttributes(), item.events.Events[4].GetWorkflowExecutionCancelRequestedEventAttributes()) {
+			return fmt.Errorf("cancellation did not flush to event 5: %v", err)
+		}
+		reads := relay.stateReads.Load()
+		for range 2 {
+			if err := send(closed); err != nil {
+				return err
+			}
+			if err := reject(item.run); err != nil {
+				return err
+			}
+			if err := verify(item.run, item.events, 1); err != nil {
+				return err
+			}
+		}
+		if relay.stateReads.Load() != reads+1 {
+			return fmt.Errorf("expected one history fetch after flush")
+		}
+		fmt.Println("buffered cancellation rejected before flush and after replay; recovered event 5 once")
+		return nil
+	}
 	unlimited := strings.HasPrefix(tail, "cron-unlimited-")
 	cancelRetry := tail == "cron-unlimited-failure" || tail == "cron-unlimited-timeout"
 	cronListed := tail == "cron-listed-failure" || tail == "cron-listed-timeout"
@@ -313,7 +384,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			}
 		}
 		fmt.Printf("delivering %s order=%v\n", kind, scenario.order)
-		chain, err := snapshotSuccessor(local, active, source, name, ns, kind, len(scenario.order))
+		chain, err := snapshotSuccessor(local, active, source, name, ns, kind, len(scenario.order), nil)
 		if err != nil {
 			return err
 		}
@@ -486,7 +557,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		var chain []*snapshotRun
 		var root, owner *snapshotRun
 		prepare := func() error {
-			runs, err := snapshotSuccessor(local, active, source, name, ns, "continue", 3)
+			runs, err := snapshotSuccessor(local, active, source, name, ns, "continue", 3, nil)
 			if err != nil {
 				return err
 			}
@@ -912,7 +983,7 @@ func spawnSnapshotChild(ctx context.Context, active *restoreCluster, req *wf.Sta
 	return parent, run, err
 }
 
-func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns, kind string, size int) ([]*snapshotRun, error) {
+func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns, kind string, size int, beforeFlush func(*common.WorkflowExecution) error) ([]*snapshotRun, error) {
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
 	cronChild := kind == "cron-parent-canceled-tail" || kind == "cron-failed-parent-canceled-tail" || strings.HasPrefix(kind, "child-cron-")
@@ -1155,6 +1226,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 				}
 			}
 			if held != nil {
+				if beforeFlush != nil {
+					if err := beforeFlush(item.run); err != nil {
+						return nil, err
+					}
+				}
 				if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: held.TaskToken}); err != nil {
 					return nil, err
 				}
