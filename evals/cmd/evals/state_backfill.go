@@ -161,14 +161,19 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := os.Getenv("SNAPSHOT_TOKEN_CASE")
+	cronThree := tail == "cron-three-failure" || tail == "cron-three-timeout"
+	if cronThree {
+		tail = strings.Replace(tail, "cron-three-", "cron-policy-", 1)
+	}
 	typeList := tail == "listed-timeout" || tail == "unlisted-timeout"
 	expiry := typeList || tail == "expire-retry" || tail == "expire-continue" || tail == "cutoff-retry" || tail == "cutoff-continue"
 	remainingOrders := tail == "timeout-orders"
 	if remainingOrders {
 		tail = "timeout-exhausted"
 	}
-	cron := tail == "cron" || tail == "cron-failure" || tail == "cron-mixed" || tail == "cron-timeout" || tail == "cron-result-timeout"
-	threeRuns := tail == "timeout-retry" || tail == "cron-mixed" || tail == "cron-result-timeout"
+	combined := tail == "cron-policy-success" || tail == "cron-policy-failure" || tail == "cron-policy-timeout"
+	cron := combined || tail == "cron" || tail == "cron-failure" || tail == "cron-mixed" || tail == "cron-timeout" || tail == "cron-result-timeout"
+	threeRuns := tail == "timeout-retry" || tail == "cron-mixed" || tail == "cron-result-timeout" || (combined && tail != "cron-policy-success")
 	focusedTail := cron || expiry || tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted" || tail == "timeout-root"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
@@ -233,7 +238,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		{"retry", []int{2, 0, 1}}, {"continue", []int{2, 0, 1}},
 		{"retry", []int{2, 1, 0}}, {"continue", []int{2, 1, 0}},
 	}
-	if remainingOrders {
+	if remainingOrders || cronThree {
 		var orders []delivery
 		for _, base := range scenarios {
 			if base.kind != "continue" || len(base.order) != 3 {
@@ -241,7 +246,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			}
 			for pos := 0; pos <= len(base.order); pos++ {
 				order := slices.Insert(slices.Clone(base.order), pos, 3)
-				if slices.Equal(order, []int{0, 1, 2, 3}) || slices.Equal(order, []int{3, 2, 1, 0}) {
+				if remainingOrders && (slices.Equal(order, []int{0, 1, 2, 3}) || slices.Equal(order, []int{3, 2, 1, 0})) {
 					continue
 				}
 				orders = append(orders, delivery{"continue", order})
@@ -255,7 +260,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	for _, scenario := range scenarios {
 		kind := scenario.kind
 		if focusedTail {
-			if kind != "continue" || (threeRuns && len(scenario.order) != 3) {
+			if kind != "continue" || (!cronThree && threeRuns && len(scenario.order) != 3) {
 				continue
 			}
 			kind = "continue-" + strings.TrimSuffix(tail, "-tail")
@@ -347,6 +352,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				if cron && got.ExecutionInfo.CronSchedule != item.state.ExecutionInfo.CronSchedule {
 					return fmt.Errorf("cron schedule changed for %s", item.run.RunId)
 				}
+				if combined && (!got.ExecutionInfo.HasRetryPolicy || got.ExecutionInfo.RetryMaximumAttempts != item.state.ExecutionInfo.RetryMaximumAttempts ||
+					!proto.Equal(got.ExecutionInfo.RetryInitialInterval, item.state.ExecutionInfo.RetryInitialInterval)) {
+					return fmt.Errorf("cron retry policy changed for %s", item.run.RunId)
+				}
 				if expiry {
 					if typeList && !slices.Equal(got.ExecutionInfo.RetryNonRetryableErrorTypes, item.state.ExecutionInfo.RetryNonRetryableErrorTypes) {
 						return fmt.Errorf("%s changed non-retryable types for %s", kind, item.run.RunId)
@@ -394,7 +403,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	const chainReads = 2 * (2*2 + 6*3)
 	if focusedTail {
 		wantReads := int32(chainReads / 2)
-		if remainingOrders {
+		if cronThree {
+			wantReads = 24 * 4
+		} else if remainingOrders {
 			wantReads = 22 * 4
 		} else if tail == "timeout-root" || (expiry && tail != "cutoff-continue") {
 			wantReads = 1 + 2*2 + 6*3
@@ -754,10 +765,14 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
 	configureSuccessor(req, kind)
-	cronTimeout := kind == "cron-timeout" || kind == "cron-result-timeout"
-	cron := kind == "cron" || kind == "cron-failure" || kind == "cron-mixed" || cronTimeout
-	if kind == "cron-mixed" || cronTimeout {
+	combined := kind == "cron-policy-success" || kind == "cron-policy-failure" || kind == "cron-policy-timeout"
+	cronTimeout := kind == "cron-timeout" || kind == "cron-result-timeout" || kind == "cron-policy-timeout"
+	cron := combined || kind == "cron" || kind == "cron-failure" || kind == "cron-mixed" || cronTimeout
+	if combined || kind == "cron-mixed" || cronTimeout {
 		configureSuccessor(req, "cron")
+	}
+	if combined {
+		req.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: int32(max(2, size-1))}
 	}
 	if cronTimeout {
 		req.WorkflowRunTimeout = durationpb.New(2 * time.Second)
@@ -836,7 +851,14 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 	exhaust := kind == "continue-timeout-exhausted" || (rootTimeout && size > 1)
 	retryTimeout := kind == "continue-timeout-retry" || exhaust || cutoff
 	for index, item := range chain {
-		cronTimer := cronTimeout && index < size-1 && (index > 0 || kind == "cron-timeout")
+		cronTimer := cronTimeout && index < size-1 && (index > 0 || kind != "cron-result-timeout")
+		cronState := enums.RETRY_STATE_RETRY_POLICY_NOT_SET
+		if combined {
+			cronState = enums.RETRY_STATE_IN_PROGRESS
+			if index+1 == int(req.RetryPolicy.MaximumAttempts) {
+				cronState = enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED
+			}
+		}
 		if cronTimer || rootTimeout || (index == size-1 && (kind == "continue-timeout" || expiry || listed)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
 			// Leave the scheduled task unpolled until the Go run timer fires.
 			err := awaitRestore(ctx, "source run timeout", func(call context.Context) error {
@@ -864,7 +886,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				next := close.GetNewExecutionRunId()
 				want := enums.RETRY_STATE_IN_PROGRESS
 				if cronTimer {
-					want = enums.RETRY_STATE_RETRY_POLICY_NOT_SET
+					want = cronState
 				}
 				if close.GetRetryState() != want || next == "" || next == item.run.RunId || next == old.run.RunId {
 					return nil, fmt.Errorf("unexpected timeout successor link: %v", close)
@@ -908,7 +930,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION, Attributes: &command.Command_CancelWorkflowExecutionCommandAttributes{
 				CancelWorkflowExecutionCommandAttributes: &command.CancelWorkflowExecutionCommandAttributes{Details: successorInput()},
 			}}
-		case kind == "cron" || ((kind == "cron-mixed" || kind == "cron-result-timeout") && index == 0) || (index == size-1 && kind != "continue-failed"):
+		case kind == "cron" || kind == "cron-policy-success" || ((kind == "cron-mixed" || kind == "cron-result-timeout") && index == 0) || (index == size-1 && kind != "continue-failed"):
 			result := successorInput()
 			if cron {
 				result.Payloads[0].Data = []byte(fmt.Sprintf("%q", item.run.RunId))
@@ -973,7 +995,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				ended := closeEvent.GetWorkflowExecutionFailedEventAttributes()
 				want := enums.RETRY_STATE_IN_PROGRESS
 				if cron {
-					want = enums.RETRY_STATE_RETRY_POLICY_NOT_SET
+					want = cronState
 				}
 				if ended.GetWorkflowTaskCompletedEventId() != 4 || ended.GetRetryState() != want || !proto.Equal(ended.GetFailure(), reason) {
 					return nil, fmt.Errorf("invalid %s failure: %v", kind, ended)
@@ -1019,7 +1041,19 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			if failed != nil {
 				result = previous[0].GetWorkflowExecutionStartedEventAttributes().GetLastCompletionResult()
 			}
-			if start.Attempt != 1 || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || start.CronSchedule != req.CronSchedule ||
+			attempt, initiator := int32(1), enums.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE
+			if combined {
+				if !proto.Equal(start.RetryPolicy, chain[0].events.Events[0].GetWorkflowExecutionStartedEventAttributes().RetryPolicy) {
+					return nil, fmt.Errorf("cron retry policy not inherited")
+				}
+				if index < size-1 && kind != "cron-policy-success" {
+					attempt, initiator = int32(index+1), enums.CONTINUE_AS_NEW_INITIATOR_RETRY
+					if start.GetFirstWorkflowTaskBackoff().AsDuration() != time.Second<<(index-1) {
+						return nil, fmt.Errorf("unexpected cron retry backoff")
+					}
+				}
+			}
+			if start.Attempt != attempt || start.Initiator != initiator || start.CronSchedule != req.CronSchedule ||
 				start.GetFirstWorkflowTaskBackoff().AsDuration() <= 0 || !proto.Equal(start.ContinuedFailure, failed) || !proto.Equal(start.LastCompletionResult, result) {
 				return nil, fmt.Errorf("invalid cron successor %v", start)
 			}
