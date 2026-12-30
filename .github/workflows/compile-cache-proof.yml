@@ -1,0 +1,52 @@
+name: Disposable compiler and binary cache proof
+on:
+  push:
+    branches: [wip/dec30-compile-proof-bcd6c640a]
+    paths: [.github/workflows/compile-cache-proof.yml]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - run: date +%s%3N > "$RUNNER_TEMP/start"
+      - uses: ./.github/actions/go-server-tools
+        id: cold
+      - name: Record build timing and checksums
+        env:
+          HIT: ${{ steps.cold.outputs.hit }}
+        run: |
+          echo "cold-ms=$(( $(date +%s%3N) - $(cat "$RUNNER_TEMP/start") ))"
+          test "$HIT" = false
+          sha256sum bin/temporal-server-go bin/temporal-sql-tool | tee "$RUNNER_TEMP/pair"
+          test -n "$(find "$(go env GOMODCACHE)" -name go.mod -print -quit)"
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          key: ${{ steps.cold.outputs.key }}
+          path: .go-server-tools
+      - name: Remove installed and staged binaries
+        run: |
+          rm bin/temporal-server-go bin/temporal-sql-tool
+          rm -rf .go-server-tools
+          test ! -e .go-server-tools
+          date +%s%3N > "$RUNNER_TEMP/start"
+      - uses: ./.github/actions/go-server-tools
+        id: warm
+      - name: Require binary restore and compare both binaries
+        env:
+          HIT: ${{ steps.warm.outputs.hit }}
+        run: |
+          echo "warm-ms=$(( $(date +%s%3N) - $(cat "$RUNNER_TEMP/start") ))"
+          test "$HIT" = true
+          sha256sum -c "$RUNNER_TEMP/pair"
+          bin/temporal-server-go --help >/dev/null
+          bin/temporal-sql-tool --help >/dev/null
