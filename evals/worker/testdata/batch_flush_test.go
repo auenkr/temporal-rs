@@ -170,18 +170,19 @@ func (f *batchFixture) workerLogged(t *testing.T, text string) bool {
 
 const fetchFailed = "failed to fetch next page"
 
-// loseFrontend crashes the Frontend during a page fetch. It comes back at once, or after the fetch
-// failed. The Worker can crash in between. Returns how long the Worker tried, if it gave up.
-func (f *batchFixture) loseFrontend(t *testing.T, untilFailure, crashWorker bool) time.Duration {
+// loseFrontend crashes the Frontend during the call that it holds. It comes back at once, or after
+// the Worker logged that the call failed. The Worker can crash in between. Returns how long the
+// Worker tried, if it gave up.
+func (f *batchFixture) loseFrontend(t *testing.T, held, failure string, crashWorker bool) time.Duration {
 	t.Helper()
-	f.wait(t, "held page fetch", func() bool { return f.exists("list-held") })
+	f.wait(t, held, func() bool { return f.exists(held) })
 	if err := f.c.CrashService("frontend"); err != nil {
 		t.Fatal(err)
 	}
 	crashed := time.Now()
 	var tried time.Duration
-	if untilFailure {
-		f.wait(t, "failed page fetch", func() bool { return f.workerLogged(t, fetchFailed) })
+	if failure != "" {
+		f.wait(t, failure, func() bool { return f.workerLogged(t, failure) })
 		tried = time.Since(crashed)
 	}
 	if crashWorker {
@@ -192,7 +193,7 @@ func (f *batchFixture) loseFrontend(t *testing.T, untilFailure, crashWorker bool
 	if err := f.c.StartService(f.ctx, "frontend"); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("frontend away for %s, the page fetch failed after %s", time.Since(crashed).Round(time.Millisecond), tried.Round(time.Millisecond))
+	t.Logf("frontend away for %s, the call failed after %s", time.Since(crashed).Round(time.Millisecond), tried.Round(time.Millisecond))
 	// The client of this test connects again.
 	f.wait(t, "frontend", func() bool {
 		_, err := f.svc.DescribeWorkflowExecution(f.ctx, &workflowservice.DescribeWorkflowExecutionRequest{
@@ -371,7 +372,7 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 			t.Fatal(err)
 		}
 	case "loss", "losscrash":
-		tried = f.loseFrontend(t, true, mode == "losscrash")
+		tried = f.loseFrontend(t, "list-held", fetchFailed, mode == "losscrash")
 	}
 	// Go closes its connection right after it cancels the activity.
 	unreported := impl == cluster.Go && (mode == "stop" || mode == "grace")
@@ -548,7 +549,7 @@ func TestBatchRunningWorker(t *testing.T) {
 func repeatPageFetch(t *testing.T, impl string) {
 	f := startBatchFixture(t, "refetch", impl, 1, "BATCH_HEARTBEAT_TIMEOUT=60s")
 	worker, pid := f.identity(t)
-	f.loseFrontend(t, false, false)
+	f.loseFrontend(t, "list-held", "", false)
 	f.verifyResult(t)
 	if _, now := f.identity(t); now != pid {
 		t.Fatal("the Worker was replaced")
@@ -649,6 +650,133 @@ func repeatBatchAttempt(t *testing.T, mode, impl string) {
 		t.Fatalf("the first attempt listed %d pages and the second one %d after page %d", before, len(tokens)-before, saved.CurrentPage)
 	}
 	t.Logf("batch running worker %s %s report=timeout attempt=2 saved=%d pages=%d+%d total=%d errors=0", mode, impl, saved.SuccessCount, before, len(tokens)-before, batchTargets)
+}
+
+// TestBatchCount crashes the Frontend during the count at the start of a batch, before there is any
+// checkpoint. It is back before the count has to end (recount), or after it failed. The Worker then
+// reports the attempt (countloss), or crashed as well (countcrash). Its replacement starts over.
+func TestBatchCount(t *testing.T) {
+	if os.Getenv("BATCH_FLUSH_TEST") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" {
+		t.Skip("requires disposable Actions batch fixture")
+	}
+	for _, impl := range []string{cluster.Go, cluster.Rust} {
+		t.Run("recount-"+impl, func(t *testing.T) { repeatBatchCount(t, impl) })
+		for _, mode := range []string{"countloss", "countcrash"} {
+			for _, replacement := range []string{cluster.Go, cluster.Rust} {
+				t.Run(mode+"-"+impl+"-to-"+replacement, func(t *testing.T) { loseBatchCount(t, mode, impl, replacement) })
+			}
+		}
+	}
+}
+
+// verifyOneRun requires that the batch counted, listed each page and cancelled each target once,
+// beyond the count that was held.
+func (f *batchFixture) verifyOneRun(t *testing.T) {
+	t.Helper()
+	logs, err := filepath.Glob(filepath.Join(f.dir, "*-frontend-go.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := 0
+	for _, name := range logs {
+		output, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts += strings.Count(string(output), "batch-count "+f.namespace)
+	}
+	tokens := f.lists(t)
+	if counts != 1 || len(tokens) != (batchTargets+1)/2 || tokens[0] != "" {
+		t.Fatalf("%d counts, pages %q", counts, tokens)
+	}
+	slices.Sort(tokens)
+	if len(slices.Compact(tokens)) != (batchTargets+1)/2 {
+		t.Fatalf("pages listed again: %q", f.lists(t))
+	}
+	if repeated := f.verifyRepeats(t, nil, 0); repeated != 0 {
+		t.Fatalf("%d cancellations repeated", repeated)
+	}
+}
+
+func repeatBatchCount(t *testing.T, impl string) {
+	f := startBatchFixture(t, "recount", impl, 2, "BATCH_HEARTBEAT_TIMEOUT=60s")
+	worker, pid := f.identity(t)
+	f.loseFrontend(t, "count-held", "", false)
+	f.verifyResult(t)
+	if _, now := f.identity(t); now != pid {
+		t.Fatal("the Worker was replaced")
+	}
+	f.verifyStart(t, worker, 1, impl)
+	f.verifyOneRun(t)
+	t.Logf("batch recount %s attempt=1 counts=1 repeated=0 total=%d errors=0", impl, batchTargets)
+}
+
+func loseBatchCount(t *testing.T, mode, impl, replacement string) {
+	var env []string
+	if mode == "countloss" {
+		// By default the attempt times out when the count fails, before the Worker can report it.
+		env = []string{"BATCH_HEARTBEAT_TIMEOUT=60s"}
+	}
+	f := startBatchFixture(t, mode, impl, 2, env...)
+	first, pid := f.identity(t)
+	failed := map[string]string{
+		cluster.Go: "Failed to get estimate execution count", cluster.Rust: "Failed to complete batch operation",
+	}[impl]
+	tried := f.loseFrontend(t, "count-held", failed, mode == "countcrash")
+	want, report := "failed", ""
+	if mode == "countcrash" {
+		want = "timeout"
+	}
+	f.wait(t, "failed first attempt", func() bool {
+		resp, err := f.svc.DescribeWorkflowExecution(f.ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: f.namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: batchJob},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.PendingActivities) != 1 || resp.PendingActivities[0].Attempt < 2 {
+			return false
+		}
+		pending := resp.PendingActivities[0]
+		if pending.Attempt != 2 || pending.State != enumspb.PENDING_ACTIVITY_STATE_SCHEDULED || pending.LastWorkerIdentity != first {
+			t.Fatalf("retry started before the replacement: %v", pending)
+		}
+		if len(pending.GetHeartbeatDetails().GetPayloads()) != 0 {
+			t.Fatalf("checkpoint before the count: %v", pending.HeartbeatDetails)
+		}
+		failure := pending.GetLastFailure()
+		report = "failed"
+		if failure.GetTimeoutFailureInfo().GetTimeoutType() == enumspb.TIMEOUT_TYPE_HEARTBEAT {
+			report = "timeout"
+		}
+		info := failure.GetApplicationFailureInfo()
+		t.Logf("%s %s first attempt: report=%s type=%q non-retryable=%t %q", impl, mode, report, info.GetType(), info.GetNonRetryable(), failure.GetMessage())
+		return true
+	})
+	if report != want {
+		t.Fatalf("attempt %s instead of %s", report, want)
+	}
+	if mode == "countloss" {
+		if err := f.c.CrashService("worker"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if early := f.cancels(t); len(early) != 0 || len(f.lists(t)) != 0 {
+		t.Fatalf("the batch went on without a count: %v %q", early, f.lists(t))
+	}
+	f.services["worker"] = replacement
+	if err := f.c.StartService(f.ctx, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	last, second := f.identity(t)
+	if second == pid {
+		t.Fatal("expected a replacement process")
+	}
+	f.verifyResult(t)
+	f.verifyStart(t, last, 2, impl)
+	f.verifyOneRun(t)
+	t.Logf("batch count loss %s %s->%s tried=%ds report=%s checkpoint=none attempt=2 counts=1 repeated=0 total=%d errors=0",
+		mode, impl, replacement, int(tried.Round(time.Second).Seconds()), report, batchTargets)
 }
 
 // TestBatchDrain stops a Worker whose stop timeout is long enough for its batch. It has to send

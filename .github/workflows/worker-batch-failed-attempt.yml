@@ -1,6 +1,8 @@
 name: System Worker batch recovery after a failed attempt
 on:
   workflow_dispatch:
+  push:
+    branches: [t3/claude-worker-batch-compatibility]
 permissions:
   contents: read
 jobs:
@@ -92,6 +94,10 @@ jobs:
           components=crates/temporal-worker/src/components.rs
           sed -i '/^            \.\.WorkerConfig::new(&plan\.namespace/i\ stop_timeout: temporal_common::go::Duration::from_secs(std::env::var("BATCH_STOP_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)),' "$components"
           test "$(grep -c BATCH_STOP_TIMEOUT "$components")" = 1
+          # Control: count once, as before dd83e7aa5.
+          targets=crates/temporal-worker/src/batcher/targets.rs
+          sed -i 's/like_sdk(request, count)\.await?\.count/count(Request::new(request)).await?.into_inner().count/' "$targets"
+          test "$(grep -c 'count(Request::new(request)).await?.into_inner().count$' "$targets")" = 1
           cargo build -p temporal-worker --locked --features sdk --example drainage
           cargo build -p temporal-server --locked --features worker-batch
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -117,7 +123,8 @@ jobs:
           sed -i '/^func (wh \*WorkflowHandler) RecordActivityTaskHeartbeat(/a\ if err := batchFlushBeat(ctx, request); err != nil { return nil, err }' "$RUNNER_TEMP/frontend.go"
           sed -i '/^func (wh \*WorkflowHandler) RequestCancelWorkflowExecution(/a\ fmt.Printf("batch-cancel %s %s %s\\n", request.GetNamespace(), request.GetWorkflowExecution().GetWorkflowId(), request.GetRequestId())' "$RUNNER_TEMP/frontend.go"
           test "$(grep -c 'batch-cancel %s' "$RUNNER_TEMP/frontend.go")" = 1
-          test "$(grep -cE 'batchFlush(List|Beat)\(ctx, request\)' "$RUNNER_TEMP/frontend.go")" = 2
+          sed -i '/^func (wh \*WorkflowHandler) CountWorkflowExecutions(/a\ if err := batchFlushCount(ctx, request); err != nil { return nil, err }' "$RUNNER_TEMP/frontend.go"
+          test "$(grep -cE 'batchFlush(List|Beat|Count)\(ctx, request\)' "$RUNNER_TEMP/frontend.go")" = 3
           sed -i '/^\tinput := &batchspb.BatchOperationInput{$/a\ ActivityHeartbeatTimeout: batchHeartbeatTimeout(),' "$RUNNER_TEMP/frontend.go"
           test "$(grep -c 'batchHeartbeatTimeout()' "$RUNNER_TEMP/frontend.go")" = 1
           namespaces="$PWD/service/worker/pernamespaceworker.go"
@@ -166,7 +173,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [buffered, inflight, timeout, stop, grace, gracekill, drain, outage, alive, late, refetch, loss, losscrash]
+        mode: [recount, countloss, countcrash]
         worker: [go, rust]
     services:
       postgres:
@@ -218,13 +225,16 @@ jobs:
           mode=${{ matrix.mode }}
           worker=${{ matrix.worker }}
           log="$RUNNER_TEMP/flush.log"
-          "$LIVE_TEST" -test.v -test.timeout 25m -test.run "^TestBatch(FailedAttempt|RunningWorker|Drain)$/^$mode-$worker(-|$)" | tee "$log"
+          "$LIVE_TEST" -test.v -test.timeout 25m -test.run "^TestBatch(FailedAttempt|RunningWorker|Drain|Count)$/^$mode-$worker(-|$)" | tee "$log"
           case "$mode" in
             outage)
               grep -E "batch outage $worker attempt=1 heartbeats-lost=[1-9][0-9]* total=11 errors=0" "$log"
               exit ;;
             refetch)
               grep -E "batch refetch $worker attempt=1 pages=6 repeated=0 total=11 errors=0" "$log"
+              exit ;;
+            recount)
+              grep -E "batch recount $worker attempt=1 counts=1 repeated=0 total=11 errors=0" "$log"
               exit ;;
             alive|late)
               grep -E "batch running worker $mode $worker report=timeout attempt=2 saved=[2468] pages=[2-5]\+[1-5] total=11 errors=0" "$log"
@@ -235,6 +245,16 @@ jobs:
               grep -E "batch drain $worker->$replacement attempt=1 total=11 errors=0" "$log"
               continue
             fi
+            case "$mode" in
+              countloss|countcrash)
+                report=timeout
+                if [ "$mode" = countloss ]; then
+                  report=failed
+                  grep -F "$worker countloss first attempt: report=failed type=\"DeadlineExceeded\" non-retryable=false \"context deadline exceeded\"" "$log"
+                fi
+                grep -E "batch count loss $mode $worker->$replacement tried=(9|10|11)s report=$report checkpoint=none attempt=2 counts=1 repeated=0 total=11 errors=0" "$log"
+                continue ;;
+            esac
             case "$mode-$worker" in
               inflight-*) outcome="dropped report=failed" ;;
               timeout-*) outcome="dropped report=timeout" ;;

@@ -4,13 +4,15 @@
 // attempt because the next heartbeat gets no answer (timeout, alive). With a stop timeout the Worker
 // stops (grace) or crashes (gracekill) during that fetch, or gets the page once the checkpoint
 // arrived (drain). Or only the second heartbeat reaches History too late (late). Or holds a page
-// fetch once until the Frontend crashes (refetch, loss, losscrash).
+// fetch once until the Frontend crashes (refetch, loss, losscrash). Or does that with the count at
+// the start of the batch (recount, countloss, countcrash).
 package frontend
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,6 +52,32 @@ func batchHeartbeatTimeout() *durationpb.Duration {
 	return durationpb.New(timeout)
 }
 
+func holdsCount(mode string) bool {
+	return mode == "recount" || mode == "countloss" || mode == "countcrash"
+}
+
+// batchFlushCount holds the first count of the batch until this Frontend crashes, and reports the
+// others.
+func batchFlushCount(ctx context.Context, request *workflowservice.CountWorkflowExecutionsRequest) error {
+	dir := flushDir(request.GetNamespace())
+	if dir == "" || !holdsCount(os.Getenv("BATCH_FLUSH_MODE")) || !strings.Contains(request.GetQuery(), ") AND (ExecutionStatus='Running'") {
+		return nil
+	}
+	held, err := os.OpenFile(filepath.Join(dir, "count-held"), os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		fmt.Printf("batch-count %s\n", request.GetNamespace())
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := held.Close(); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 // batchFlushList holds a continuation of the batch until a heartbeat is held, then refuses it.
 func batchFlushList(ctx context.Context, request *workflowservice.ListWorkflowExecutionsRequest) error {
 	dir := flushDir(request.GetNamespace())
@@ -57,7 +85,7 @@ func batchFlushList(ctx context.Context, request *workflowservice.ListWorkflowEx
 		return nil
 	}
 	mode := os.Getenv("BATCH_FLUSH_MODE")
-	if mode == "late" || mode == "outage" {
+	if mode == "late" || mode == "outage" || holdsCount(mode) {
 		return nil
 	}
 	crash := mode == "refetch" || mode == "loss" || mode == "losscrash"
