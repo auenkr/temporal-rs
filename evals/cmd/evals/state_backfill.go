@@ -153,8 +153,13 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	if mode := os.Getenv("SNAPSHOT_TOKEN_CASE"); mode == "restart" || mode == "promote" {
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
+	failedTail := os.Getenv("SNAPSHOT_TOKEN_CASE") == "failed-tail"
 	var takeover []func() error
-	for _, tasks := range []int{1, 2, 3, 7, 17} {
+	rootSizes := []int{1, 2, 3, 7, 17}
+	if failedTail {
+		rootSizes = nil
+	}
+	for _, tasks := range rootSizes {
 		for _, failed := range []bool{false, true} {
 			run, events, err := closedSnapshotRoot(local, active, name, ns, tasks, failed)
 			if err != nil {
@@ -212,6 +217,12 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		{"retry", []int{2, 1, 0}}, {"continue", []int{2, 1, 0}},
 	} {
 		kind := scenario.kind
+		if failedTail {
+			if kind != "continue" {
+				continue
+			}
+			kind = "continue-failed"
+		}
 		fmt.Printf("delivering %s order=%v\n", kind, scenario.order)
 		chain, err := snapshotSuccessor(local, active, name, ns, kind, len(scenario.order))
 		if err != nil {
@@ -295,9 +306,37 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		if err := check(); err != nil {
 			return err
 		}
+		if failedTail {
+			previous := chain[len(chain)-2]
+			stale := proto.Clone(previous.state).(*pb.WorkflowMutableState)
+			stale.ExecutionInfo.VersionHistories.Histories[0].Items[0].EventId--
+			stale.NextEventId--
+			before, err := snapshotStorage(ctx, ns, previous.run)
+			if err != nil {
+				return err
+			}
+			reads := relay.stateReads.Load()
+			if err := send(stale); status.Code(err) != codes.Aborted {
+				return fmt.Errorf("expected stale predecessor rejection: %v", err)
+			}
+			after, err := snapshotStorage(ctx, ns, previous.run)
+			if err != nil || before == "" || after != before || reads != relay.stateReads.Load() {
+				return fmt.Errorf("stale predecessor changed storage or refetched: %v", err)
+			}
+			if err := check(); err != nil {
+				return err
+			}
+			fmt.Printf("failed tail retained current after stale predecessor order=%v\n", scenario.order)
+		}
 		takeover = append(takeover, check)
 	}
 	const chainReads = 2 * (2*2 + 6*3)
+	if failedTail {
+		if relay.stateReads.Load() != baseReads+chainReads/2 {
+			return fmt.Errorf("unexpected failed tail history reads %d", relay.stateReads.Load()-baseReads)
+		}
+		return nil
+	}
 	if relay.stateReads.Load() != baseReads+chainReads {
 		return fmt.Errorf("expected %d successor-chain reads", chainReads)
 	}
@@ -657,6 +696,10 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		chain = append(chain, &snapshotRun{run: &common.WorkflowExecution{WorkflowId: req.WorkflowId}})
 	}
 	reason := &failure.Failure{Message: "backfill retry", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}
+	if kind == "continue-failed" {
+		reason.Message = "terminal failure after continue-as-new"
+		reason.GetApplicationFailureInfo().NonRetryable = true
+	}
 	for index, item := range chain {
 		task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
 		if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) || len(task.GetTaskToken()) == 0 {
@@ -664,11 +707,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		}
 		var outcome *command.Command
 		switch {
-		case index == size-1:
+		case index == size-1 && kind != "continue-failed":
 			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
 				CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: successorInput()},
 			}}
-		case kind == "retry":
+		case kind == "retry" || index == size-1:
 			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, Attributes: &command.Command_FailWorkflowExecutionCommandAttributes{
 				FailWorkflowExecutionCommandAttributes: &command.FailWorkflowExecutionCommandAttributes{Failure: reason},
 			}}
@@ -697,6 +740,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			}
 			if next.run.RunId == "" || next.run.RunId == item.run.RunId || next.run.RunId == old.run.RunId {
 				return nil, fmt.Errorf("invalid %s link", kind)
+			}
+		} else if kind == "continue-failed" {
+			closed := closeEvent.GetWorkflowExecutionFailedEventAttributes()
+			if !proto.Equal(closed.GetFailure(), reason) || closed.GetNewExecutionRunId() != "" || closed.GetRetryState() == enums.RETRY_STATE_IN_PROGRESS {
+				return nil, fmt.Errorf("unexpected failed terminal event %v", closeEvent)
 			}
 		} else if !proto.Equal(closeEvent.GetWorkflowExecutionCompletedEventAttributes().GetResult(), successorInput()) {
 			return nil, fmt.Errorf("invalid %s result", kind)

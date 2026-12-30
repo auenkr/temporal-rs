@@ -209,11 +209,12 @@ impl WorkflowApi {
         if !info.successor_run_id.is_empty() && info.successor_run_id != info.new_execution_run_id {
             return Err(Error::NotPorted("unsupported snapshot successor identity"));
         }
-        let chain =
-            linked || successor || execution.status() == WorkflowExecutionStatus::ContinuedAsNew;
+        let status = execution.status();
+        let chain = linked || successor || status == WorkflowExecutionStatus::ContinuedAsNew;
+        let failed_tail = successor && !linked && status == WorkflowExecutionStatus::Failed;
         if chain
             && (fork
-                || (!linked && execution.status() != WorkflowExecutionStatus::Completed)
+                || (!linked && !failed_tail && status != WorkflowExecutionStatus::Completed)
                 || !info.transition_history.is_empty()
                 || execution.first_execution_run_id != info.first_execution_run_id
                 || info.original_execution_run_id != execution.run_id
@@ -370,6 +371,7 @@ impl WorkflowApi {
             || start.original_execution_run_id != execution.run_id
             || start.first_execution_run_id != info.first_execution_run_id
             || (successor && !valid_successor(start, info, &execution.run_id))
+            || (failed_tail && start.initiator() != ContinueAsNewInitiator::Workflow)
             || (!successor && !start.continued_execution_run_id.is_empty())
         {
             return Err(Error::invalid_argument("snapshot start identity mismatch"));
@@ -573,6 +575,10 @@ mod tests {
         assert!(check("next", RetryState::InProgress, "other").is_err());
         assert!(check("", RetryState::InProgress, "").is_err());
         assert!(check("next", RetryState::Unspecified, "next").is_err());
+        assert_eq!(
+            check("", RetryState::NonRetryableFailure, "").unwrap(),
+            RootBatch::Closed
+        );
         let orphan = event(
             5,
             WorkflowExecutionContinuedAsNewEventAttributes {
