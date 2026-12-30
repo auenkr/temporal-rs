@@ -1,0 +1,23 @@
+name: Stream inventory proof
+on:
+  push:
+    branches: [wip/dec30-stream-inventory-a16b5b637]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - run: |
+          python3 evals/scripts/frontend-inventory.py > actual
+          grep -Fx $'AdminService\tStreamWorkflowReplicationMessages\thandler' actual
+          test "$(grep -c $'\thandler$' actual)" = 190
+          sed -i 's/async fn stream_workflow_replication_messages/pub fn omitted/' rust/crates/temporal-frontend/src/admin_handler.rs
+          python3 evals/scripts/frontend-inventory.py > control
+          grep -Fx $'AdminService\tStreamWorkflowReplicationMessages\ttonic-default' control
+          test "$(grep -c $'\thandler$' control)" = 189
