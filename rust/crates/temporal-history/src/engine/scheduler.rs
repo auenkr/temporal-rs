@@ -473,7 +473,8 @@ impl WorkflowApi {
         if std::env::var("EVALS_BLOCK_SCHEDULER_DISPATCH").as_deref() == Ok("1") {
             scheduler_marker!(
                 "scheduler blocked dispatch {} {}",
-                request.request_id, request.workflow_id
+                request.request_id,
+                request.workflow_id
             );
             return Err(Error::unavailable("injected scheduler dispatch barrier"));
         }
@@ -486,7 +487,9 @@ impl WorkflowApi {
         if let Some(path) = std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY") {
             scheduler_marker!(
                 "scheduler held reply {} {} {}",
-                result.request_id, result.workflow_id, result.run_id
+                result.request_id,
+                result.workflow_id,
+                result.run_id
             );
             scheduler_marker!(
                 "scheduler held range {} {}",
@@ -505,7 +508,9 @@ impl WorkflowApi {
         if std::env::var("EVALS_DROP_SCHEDULER_REPLY").as_deref() == Ok("1") {
             scheduler_marker!(
                 "scheduler dropped reply {} {} {}",
-                result.request_id, result.workflow_id, result.run_id
+                result.request_id,
+                result.workflow_id,
+                result.run_id
             );
             return Err(Error::unavailable("injected lost scheduler reply"));
         }
@@ -678,5 +683,8 @@ fn stale_rejection_is_one_log_record() {
         &mut log,
         format_args!("scheduler stale rejection {request} {reason}"),
     );
-    assert_eq!(log.0, format!("{expected}Shard engine stopped\n").as_bytes());
+    assert_eq!(
+        log.0,
+        format!("{expected}Shard engine stopped\n").as_bytes()
+    );
 }
