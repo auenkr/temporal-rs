@@ -99,8 +99,8 @@ The request sender must match the immediate parent in the start and
 snapshot. For direct children this is also the root. The child-start
 initiation ID and version must match across both records. The
 cancellation itself has zero initiation ID, empty cause and
-history-service identity. Apart from the finite failure retries below,
-other retries and cron chains,
+history-service identity. Apart from the application and run-timeout
+retries below, other retries and cron chains,
 requests from the system policy workflow and unflushed buffers remain
 outside this case. The receiver does not fetch the parent history.
 
@@ -186,8 +186,8 @@ Failed attempts are bypass-current writes. Both neighbor arrival orders
 check the retry failure, policy, attempt increment and ancestry. A canceled
 tail may bridge one missing attempt when the first run names that exact
 intermediate. Attempt two must point to the first run, whereas later
-attempts must not. Only retryable application failures qualify. Unlimited
-policies, cron and timeout retries are outside this child path.
+attempts must not. This original comparison covers finite policies with
+retryable application failures.
 
 [Initial comparison](https://github.com/auenkr/temporal-rs/actions/runs/52847945853)
 found a fixture accounting error on both receivers. A retry needs at
@@ -197,3 +197,30 @@ exactly `2*2 + 6*3 = 22` reads, including no extra reads for replays.
 on `8738c7db9` passed 22 Rust tests and all four paired jobs. Each
 receiver verified 16 delivery orders and 44 run histories, retaining
 the canceled child across duplicate and stale snapshots.
+
+## Unlimited and timed-out child attempts
+
+At the same Go pin, `go/service/history/workflow/retry.go:96` applies
+the attempt ceiling only when positive. Zero means unlimited attempts,
+not unlimited time. `go/service/history/timer_queue_active_task_executor.go:699`
+checks execution expiration and retry backoff before creating a retry
+with a StartToClose failure through `SetupNewWorkflowForRetryOrCron`.
+`go/common/retrypolicy/retry_policy.go:27` honors the exact exclusion
+`TemporalTimeout:StartToClose`.
+
+Use `cancellation=retry-extended` to batch unlimited application failures,
+finite run timeouts and unlimited run timeouts. Each fixture stops after
+one or two retries by terminating the parent when the final task is
+scheduled or held. For held timeout attempts the source must record a
+force-closed task. The parent-close request must still come from the
+immediate parent, not the retry timer. A linked timeout requires an
+in-progress close and a StartToClose retry in its direct successor.
+The receiver checks both directions against stored neighbors. Negative
+limits, exhausted links, listed timeout types, cron children, unrelated
+ancestors and unflushed buffers remain unsupported.
+
+[Focused run 52850564710](https://github.com/auenkr/temporal-rs/actions/runs/52850564710)
+on `46c93123d` passed 23 Rust tests and all 12 comparison jobs. Go and
+Rust each covered 48 delivery orders and 132 run histories. Every case
+retained the canceled child after stale and duplicate deliveries without
+an extra history fetch, including tail-first `[2 0 1]`.
