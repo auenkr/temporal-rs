@@ -1,7 +1,5 @@
 name: Buffered signals from former History owner
 on:
-  push:
-    branches: [wip/dec29-8fbc44-mapped-raw]
   workflow_dispatch:
     inputs:
       promoted:
@@ -14,7 +12,7 @@ permissions:
 jobs:
   conflict:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-exhaust') && 45 || 35 }}
+    timeout-minutes: ${{ (inputs.promoted == 'mapped-exhaust') && 45 || 35 }}
     services:
       postgres:
         image: postgres:17.5
@@ -31,7 +29,7 @@ jobs:
         ports: ['5433:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
       baseline:
-        image: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-exhaust') && 'postgres:17.5' || '' }}
+        image: ${{ (inputs.promoted == 'mapped-exhaust') && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
@@ -51,15 +49,15 @@ jobs:
       GAP_ORDER: prefix
       FORMER_PREFIX: buffered
       EVALS_SCENARIO: buffered_owner
-      MULTI_PEER_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      UNEQUAL_CLEANUP: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      LIVE_MAPPED: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_STANDALONE: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_COLD: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold') && 'true' || 'false' }}
-      MAPPED_LOSS: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss') && 'true' || 'false' }}
-      MAPPED_RETRY: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry') && 'true' || 'false' }}
-      MAPPED_OUTAGE: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage') && 'true' || 'false' }}
-      MAPPED_EXHAUST: ${{ (github.event_name == 'push' || inputs.promoted == 'mapped-exhaust') && 'true' || 'false' }}
+      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      UNEQUAL_CLEANUP: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      LIVE_MAPPED: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_STANDALONE: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_COLD: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold') && 'true' || 'false' }}
+      MAPPED_LOSS: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss') && 'true' || 'false' }}
+      MAPPED_RETRY: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry') && 'true' || 'false' }}
+      MAPPED_OUTAGE: ${{ (inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage') && 'true' || 'false' }}
+      MAPPED_EXHAUST: ${{ (inputs.promoted == 'mapped-exhaust') && 'true' || 'false' }}
       MAPPED_DELTA: ${{ (inputs.promoted == 'mapped-delta') && 'true' || 'false' }}
       MAPPED_REPAIR: ${{ (inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
       RUST_VERIFY: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
@@ -123,7 +121,6 @@ jobs:
           owners=(receiver sender-rust)
           if [[ "$LIVE_MAPPED" == true ]]; then owners=(receiver sender); fi
           if [[ "$MAPPED_EXHAUST" == true ]]; then owners=(receiver sender go); fi
-          if [[ "${{ github.event_name }}" == push ]]; then owners=(sender normal); fi
           if [[ "$MAPPED_REPAIR" == true ]]; then owners=(go receiver); fi
           if [[ "$RUST_VERIFY" == true ]]; then owners=(sender sender-rust); fi
           if [[ "$PROMOTED" == go ]]; then owners=(go sender); fi
@@ -132,9 +129,6 @@ jobs:
           for owner in "${owners[@]}"; do
             export RESTORE_RUST_PEERS="$owner" RESULTS="$GITHUB_WORKSPACE/results/$owner"
             if [[ "$owner" == "${owners[1]}" ]]; then export SQL_PORT=5433; fi
-            if [[ "$owner" == normal ]]; then
-              export RESTORE_RUST_PEERS=sender MAPPED_EXHAUST=false MAPPED_OUTAGE=false MAPPED_RETRY=false MAPPED_LOSS=false MAPPED_DELTA=true
-            fi
             if [[ "$MAPPED_EXHAUST" == true && "$owner" == go ]]; then export SQL_PORT=5434; fi
             mkdir -p "$RESULTS"
             scripts/setup-postgres.sh global_active visibility_active
