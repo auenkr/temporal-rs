@@ -414,6 +414,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	for {
 		resp, err := up.Recv()
 		if err != nil {
+			if r.cleanup != nil && r.cleanup.cold != nil && stream != 0 {
+				r.cleanup.cold.streamEnded(stream, err)
+			}
 			return err
 		}
 		if r.forkActivity != nil {
