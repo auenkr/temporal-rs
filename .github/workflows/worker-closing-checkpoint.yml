@@ -1,8 +1,6 @@
 name: Worker closing checkpoint
 on:
-  push:
-    branches: [t3/codex-batch-closing-targets]
-    paths: [.github/workflows/worker-closing-checkpoint.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -22,21 +20,25 @@ jobs:
         with:
           workspaces: rust
           key: test --locked -p temporal-worker --lib
-      - working-directory: rust
+      - name: Check Rust page accounting and cancellation replay
+        working-directory: rust
         shell: bash
         run: |
           rustup toolchain install --no-self-update
-          cargo test --locked -p temporal-worker --lib closing_target_replay -- --nocapture | tee "$RUNNER_TEMP/rust.log"
-          grep 'test result: ok. 1 passed;' "$RUNNER_TEMP/rust.log"
-      - working-directory: go
+          cargo test --locked -p temporal-worker --lib closing_target_ -- --nocapture | tee "$RUNNER_TEMP/rust.log"
+          grep 'test result: ok. 2 passed;' "$RUNNER_TEMP/rust.log"
+      - name: Check Go page accounting and cancellation replay
+        working-directory: go
         if: success() || failure()
         shell: bash
         run: |
           gofmt -d ../evals/worker/testdata/closing/closing_target_test.go
           test -z "$(gofmt -l ../evals/worker/testdata/closing/closing_target_test.go)"
-          go test -v -overlay=../evals/worker/testdata/closing/overlay.json ./service/worker/batcher -run '^TestClosingTargetReplay$' -count=1 | tee "$RUNNER_TEMP/go.log"
+          go test -v -overlay=../evals/worker/testdata/closing/overlay.json ./service/worker/batcher -run '^TestClosingTarget(Checkpoint|Replay)$' -count=1 | tee "$RUNNER_TEMP/go.log"
+          grep '^--- PASS: TestClosingTargetCheckpoint ' "$RUNNER_TEMP/go.log"
           grep '^--- PASS: TestClosingTargetReplay ' "$RUNNER_TEMP/go.log"
-      - shell: bash
+      - name: Compare both Workers with the expected workflow, run and request IDs
+        shell: bash
         run: |
           cd "$RUNNER_TEMP"
           for lang in go rust; do
@@ -53,4 +55,4 @@ jobs:
           diff -u expected go.calls
       - working-directory: rust
         if: success() || failure()
-        run: rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/tests.rs
+        run: rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/{pages,tests}.rs

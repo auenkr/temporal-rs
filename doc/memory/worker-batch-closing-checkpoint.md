@@ -42,9 +42,24 @@ The token numbers and target labels are synthetic, not live SQL cursors.
 | unsaved query | 0 | empty token, w0 through w7 | 8 |
 | explicit list | 0 | empty token, w0 through w10, last three return NotFound | 11 |
 
+[52735182310](https://github.com/auenkr/temporal-rs/actions/runs/52735182310)
+passed the initial two-arm replay at `f9328724f`.
+[52735636525](https://github.com/auenkr/temporal-rs/actions/runs/52735636525)
+passed all three arms at `3f99efb59`: each Worker reported the counts
+above with zero errors. All 27 calls per Worker matched each other and
+the independent Python UUIDv5 oracle over the nil namespace and
+`job:cancel:<workflow>:<run>`. The comparison sorts but does not deduplicate.
+The final manual-only `worker-closing-checkpoint.yml` combines the separately
+verified checkpoint and replay filters for reuse after merge; that combined
+dispatch was not run.
+
 The last two arms hold the estimate (11), saved counts and cursor fixed.
 Only the list retains the three closed runs. Both Workers treat NotFound
 as a successful task, not evidence that the batch caused the closure.
+NotFound is an injected missing-run response, not the normal response
+for retained closed runs. Go `service/history/api/requestcancelworkflow`
+and Rust `temporal-history/src/engine/signal.rs` return success without
+writing another event for loaded finished runs or prior requests.
 The [earlier live explicit handoff](https://github.com/auenkr/temporal-rs/actions/runs/52508412346/job/162447676148)
 also checked histories and SQL in both mixed directions. Unlike this
 fixture it did not have a zero-saved query control.
@@ -63,8 +78,8 @@ produce the same remaining list, estimate, and progress. Even if the run
 is known, the public cancel-requested event has cause and identity but no
 request ID. Another client can supply the same values. Go History stores
 `CancelRequestId` on active mutable state, not the event
-(`go/service/history/workflow/mutable_state_impl.go`); an already requested
-cancel is a successful no-op (`service/history/api/requestcancelworkflow`).
+(`go/service/history/workflow/mutable_state_impl.go`); Rust does the same
+in `temporal-history/src/workflow/mutable_state/close.rs`.
 Matching identity, reason, final state or a repeated successful RPC is
 therefore not proof. Smaller pages still leave a crash window after the RPC.
 
