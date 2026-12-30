@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -101,7 +104,62 @@ func (r *gatewayHistoryRun) interruptHTTP(ctx context.Context, c deadlineCursor,
 	return nil
 }
 
+func checkGatewayTimeoutHeader(ctx context.Context, raw, host string, want int) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:7243/api/v1/namespaces/temporal-system", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Grpc-Timeout", raw)
+	if host != "" {
+		req.Host = host
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Code          int
+		Message       string
+		NamespaceInfo struct{ Name string }
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&body); err != nil {
+		return err
+	}
+	if resp.StatusCode != want || (want == 400 && (body.Code != 3 || body.Message != "invalid grpc-timeout: "+raw)) ||
+		(want == 200 && body.NamespaceInfo.Name != "temporal-system") || (want == 403 && body.Code != 7) {
+		return fmt.Errorf("Grpc-Timeout %q host %q: HTTP %d body %+v", raw, host, resp.StatusCode, body)
+	}
+	return nil
+}
+
 func (r *gatewayHistoryRun) deadlineChecks(ctx context.Context, options client.Options, frontend string, prefix []*historypb.HistoryEvent, full, closeToken []byte) ([]deadlineCursor, error) {
+	for _, value := range []string{"1", "m", "1s", "2ms", "1.5S", "9223372036854775808n"} {
+		if err := checkGatewayTimeoutHeader(ctx, value, "", 400); err != nil {
+			return nil, err
+		}
+	}
+	for _, value := range []string{"", "0S", "1H", "1M", "+3S", "2500m", "2500000u", "2500000000n"} {
+		if err := checkGatewayTimeoutHeader(ctx, value, "", 200); err != nil {
+			return nil, err
+		}
+	}
+	if err := checkGatewayTimeoutHeader(ctx, "bad", "outside.test", 403); err != nil {
+		return nil, err
+	}
+	for _, header := range []string{"", "0S"} {
+		start := time.Now()
+		page, err := r.fetchTimed(ctx, nil, true, "", header)
+		if err != nil {
+			return nil, err
+		}
+		elapsed := time.Since(start)
+		if len(page.GetHistory().GetEvents()) != 0 || len(page.NextPageToken) != 0 || elapsed < 3*time.Second || elapsed > 7*time.Second {
+			return nil, fmt.Errorf("unexpected close-only timeout for header %q after %v", header, elapsed)
+		}
+		fmt.Printf("gateway-timeout frontend=%s header=%q elapsed-ms=%d empty=true token=false\n", frontend, header, elapsed.Milliseconds())
+	}
+	fmt.Printf("gateway-timeout frontend=%s malformed=6 valid=8 host-denied=1\n", frontend)
 	options.ConnectionOptions.DialOptions = []grpc.DialOption{grpc.WithStatsHandler(deadlineWatch{})}
 	sdk, err := client.DialContext(ctx, options)
 	if err != nil {
@@ -164,8 +222,8 @@ func (r *gatewayHistoryRun) deadlineChecks(ctx context.Context, options client.O
 				return nil, fmt.Errorf("%s %s unexpected continuation", transport, c.label)
 			}
 			if blocking {
-				if len(got) != 0 || elapsed < time.Second {
-					return nil, fmt.Errorf("%s %s unexpected early response", transport, c.label)
+				if len(got) != 0 || elapsed < time.Second || elapsed >= 2250*time.Millisecond {
+					return nil, fmt.Errorf("%s %s expected buffered timeout around 1500ms, got %v", transport, c.label, elapsed)
 				}
 			} else if elapsed >= 2500*time.Millisecond || !proto.Equal(page.History, &historypb.History{Events: prefix}) {
 				return nil, fmt.Errorf("%s fresh full history differs from SDK prefix", transport)
