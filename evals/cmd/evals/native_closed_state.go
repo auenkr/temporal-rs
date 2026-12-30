@@ -54,8 +54,18 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		return nil
 	}
 	if backfill {
-		if count != 4 {
-			return fmt.Errorf("snapshot backfill requires equal shard counts")
+		if err := awaitRestore(ctx, "mapped snapshot reader ready", func(call context.Context) error {
+			_, scopes, err := mappedReaderScopes(call, source, target)
+			if err != nil {
+				return err
+			}
+			positions, err := tieredPositions(scopes)
+			if err != nil || positions[0] <= 0 {
+				return fmt.Errorf("missing mapped reader %d->%d: %v %v", source, target, positions, err)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		if err := stop(); err != nil {
 			return err
@@ -162,7 +172,10 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 			return fmt.Errorf("expected start and termination before LOW %d, got %v", id, historyIDs)
 		}
 		before = [3]int64{id, high, id}
-		if err := sendTieredAck(call, stream, tieredAck(before, enums.REPLICATION_FLOW_CONTROL_COMMAND_RESUME)); err != nil {
+		if err := stream.Send(tieredAck(before, enums.REPLICATION_FLOW_CONTROL_COMMAND_RESUME)); err != nil {
+			return err
+		}
+		if err := checkMappedTieredAck(call, source, target, before); err != nil {
 			return err
 		}
 		runID := uuid.MustParse(run.RunId)
@@ -211,6 +224,14 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		}
 		if err := checkHistory(call); err != nil {
 			return err
+		}
+		if backfill {
+			runID := uuid.MustParse(run.RunId)
+			row, err := (&workerCluster{restoreCluster: standby}).sql(call, fmt.Sprintf("SELECT shard_id,next_event_id FROM executions WHERE run_id=decode('%x','hex')", runID[:]))
+			if err != nil || row != fmt.Sprintf("%d|4", target) {
+				return fmt.Errorf("expected one restored run on shard %d, got %q: %v", target, row, err)
+			}
+			fmt.Printf("LOW restored only on shard=%d next=4\n", target)
 		}
 		fmt.Printf("LOW native ACK epoch=%d before=%v after=%v events=3\n", owner, before, after)
 		return nil

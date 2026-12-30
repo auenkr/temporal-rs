@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        standby_shards: ${{ fromJSON(inputs.mapped_closed_state && !inputs.snapshot_backfill && '[2,8]' || '[4]') }}
+        standby_shards: ${{ fromJSON(inputs.mapped_closed_state && '[2,8]' || '[4]') }}
         peers: ${{ fromJSON(inputs.snapshot_backfill && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go"]' || '["go","sender"]') }}
     services:
       postgres:
@@ -108,6 +108,11 @@ jobs:
           if [[ "$TIERED_CLOSED_STATE" == true ]]; then
             if [[ "$TIERED_SNAPSHOT_BACKFILL" == true ]]; then
               grep -F 'LOW missing standby run' "$RESULTS/tiered.log"
+              grep -F 'LOW restored only on shard=' "$RESULTS/tiered.log"
+              if [[ "$TIERED_STANDBY_SHARDS" == 8 ]]; then
+                grep -F 'LOW sibling target=1 scanned past' "$RESULTS/tiered.log"
+                grep -F 'LOW sibling ACK positions=' "$RESULTS/tiered.log"
+              fi
               if [[ "$RESTORE_RUST_PEERS" == receiver ]]; then
                 grep -F 'standby Rust history pid=' "$RESULTS/tiered.log"
               fi

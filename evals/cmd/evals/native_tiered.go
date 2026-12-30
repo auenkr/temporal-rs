@@ -31,8 +31,12 @@ func tieredPositions(scopes []*persistence.QueueSliceScope) ([3]int64, error) {
 }
 
 func checkTieredAck(ctx context.Context, want [3]int64) error {
+	return checkMappedTieredAck(ctx, 1, 1, want)
+}
+
+func checkMappedTieredAck(ctx context.Context, source, target int64, want [3]int64) error {
 	return awaitRestore(ctx, "tiered split durable", func(ctx context.Context) error {
-		epoch, scopes, err := replicationReaderScopes(ctx)
+		epoch, scopes, err := mappedReaderScopes(ctx, source, target)
 		if err != nil {
 			return err
 		}

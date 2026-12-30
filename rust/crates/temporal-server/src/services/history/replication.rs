@@ -224,6 +224,12 @@ impl Receiver {
                     let (namespace, workflow) = match &task.attributes {
                         Some(HistoryTaskAttributes(h)) => (&h.namespace_id, &h.workflow_id),
                         Some(SyncActivityTaskAttributes(a)) => (&a.namespace_id, &a.workflow_id),
+                        Some(SyncWorkflowStateTaskAttributes(_)) => {
+                            let raw = task.raw_task_info.as_ref().ok_or_else(|| {
+                                Error::invalid_argument("missing workflow snapshot source task")
+                            })?;
+                            (&raw.namespace_id, &raw.workflow_id)
+                        }
                         // The apply and verify paths below require the eventless
                         // standalone activity archetype before touching state.
                         Some(SyncVersionedTransitionTaskAttributes(s)) => {
