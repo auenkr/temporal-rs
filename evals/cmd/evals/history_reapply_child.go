@@ -157,6 +157,15 @@ func resetChildRedirect(suite context.Context, active *restoreCluster, db *worke
 		}
 		notify.ParentInitiatedVersion--
 	}
+	var relay *childRelay
+	if os.Getenv("REAPPLY_CHILD_NETWORK") == "true" {
+		var stop func()
+		relay, stop, err = startChildRelay(base, execution)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
 	result := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("after-two-resets")}}}
 	if err := task(child, execution, 3, &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
 		Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: result}}}); err != nil {
@@ -166,12 +175,12 @@ func resetChildRedirect(suite context.Context, active *restoreCluster, db *worke
 	if err != nil || len(closed.GetEvents()) != 5 || !proto.Equal(closed.Events[0].GetWorkflowExecutionStartedEventAttributes().GetParentWorkflowExecution(), base) {
 		return fmt.Errorf("child history %v: %v", closed, err)
 	}
-	if hold != "" {
+	if hold != "" || relay != nil {
 		if !proto.Equal(closed.Events[4].GetWorkflowExecutionCompletedEventAttributes().GetResult(), result) {
 			return fmt.Errorf("wrong committed child result")
 		}
-		if os.Getenv("REAPPLY_CHILD_ACK") == "true" {
-			if err := loseChildAck(suite, ctx, active, db, parent, current, execution, target, deleted, hold, result); err != nil {
+		if os.Getenv("REAPPLY_CHILD_ACK") == "true" || relay != nil {
+			if err := loseChildAck(suite, ctx, active, db, parent, current, execution, target, deleted, hold, result, relay); err != nil {
 				return err
 			}
 		} else {
@@ -182,7 +191,7 @@ func resetChildRedirect(suite context.Context, active *restoreCluster, db *worke
 		if recovered, err := fullLocalHistory(ctx, c, name, execution); err != nil || !proto.Equal(closed, recovered) {
 			return fmt.Errorf("committed child history changed: %v", err)
 		}
-		if os.Getenv("REAPPLY_CHILD_ACK") != "true" {
+		if hold != "" && os.Getenv("REAPPLY_CHILD_ACK") != "true" {
 			if err := os.Remove(hold); err != nil {
 				return err
 			}
@@ -403,7 +412,7 @@ WHERE e.run_id=decode('%x','hex') AND t.task_id=%d`, key[:], id))
 
 // The source stops either before the receiver replies or after the sender
 // sees success. The new owner must retry from the same durable task.
-func loseChildAck(suite, ctx context.Context, active *restoreCluster, db *workerCluster, parent *wf.StartWorkflowExecutionRequest, current, child *common.WorkflowExecution, target string, deleted bool, hold string, result *common.Payloads) error {
+func loseChildAck(suite, ctx context.Context, active *restoreCluster, db *workerCluster, parent *wf.StartWorkflowExecutionRequest, current, child *common.WorkflowExecution, target string, deleted bool, hold string, result *common.Payloads, relay *childRelay) error {
 	responseLost := os.Getenv("REAPPLY_CHILD_RESPONSE") == "true"
 	sourcePID := active.peers[0].Process.Pid
 	noReply := func() error {
@@ -448,7 +457,13 @@ func loseChildAck(suite, ctx context.Context, active *restoreCluster, db *worker
 		fmt.Printf("child reply pid=%d task=%d status=%s child=%s\n", pid, id, raw, child.RunId)
 		return id, nil
 	}
-	taskID, err := reply(0, "ok")
+	var taskID int64
+	var err error
+	if relay != nil {
+		taskID, err = relay.pendingTask(ctx, db)
+	} else {
+		taskID, err = reply(0, "ok")
+	}
 	if err != nil {
 		return err
 	}
@@ -486,25 +501,35 @@ AND NOT EXISTS (SELECT 1 FROM child_execution_info_maps m WHERE m.run_id=e.run_i
 		}
 		return nil
 	}
-	fmt.Printf("committed parent before kill run=%s event=11 version=%d task=%d\n", current.RunId, version, taskID)
-	swap := resetSwap{target: target, nextID: 12, crash: true}
-	if err := swap.replace(suite, active, db, parent, current.RunId, version); err != nil {
-		return err
-	}
-	if responseLost {
-		if err := noReply(); err != nil {
+	if relay != nil {
+		fmt.Printf("parent before TCP cut pid=%d run=%s event=11 version=%d task=%d deleted=%t\n", sourcePID, current.RunId, version, taskID, deleted)
+		close(relay.cut)
+		if err := relay.wait(ctx, relay.retried); err != nil {
 			return err
 		}
-		fmt.Printf("child response lost pid=%d task=%d child=%s\n", sourcePID, taskID, child.RunId)
-	}
-	if _, err := reply(taskID, "not-found"); err != nil {
-		return err
+	} else {
+		fmt.Printf("committed parent before kill run=%s event=11 version=%d task=%d\n", current.RunId, version, taskID)
+		swap := resetSwap{target: target, nextID: 12, crash: true}
+		if err := swap.replace(suite, active, db, parent, current.RunId, version); err != nil {
+			return err
+		}
+		if responseLost {
+			if err := noReply(); err != nil {
+				return err
+			}
+			fmt.Printf("child response lost pid=%d task=%d child=%s\n", sourcePID, taskID, child.RunId)
+		}
+		if _, err := reply(taskID, "not-found"); err != nil {
+			return err
+		}
 	}
 	if err := check(); err != nil {
 		return err
 	}
-	if err := os.Remove(hold); err != nil {
-		return err
+	if relay == nil {
+		if err := os.Remove(hold); err != nil {
+			return err
+		}
 	}
 	if err := awaitRestoreFor(ctx, 90*time.Second, "child close transfer removed", func(ctx context.Context) error {
 		count, err := db.sql(ctx, fmt.Sprintf(`SELECT count(*) FROM transfer_tasks t JOIN executions e USING (shard_id)
@@ -518,6 +543,12 @@ WHERE e.run_id=decode('%x','hex') AND (t.task_id=%d OR position(convert_to('%s',
 	}
 	if err := check(); err != nil {
 		return err
+	}
+	if relay != nil {
+		if active.peers[0].Process.Pid != sourcePID {
+			return fmt.Errorf("History changed during response loss")
+		}
+		return relay.verify(sourcePID, taskID)
 	}
 	fmt.Printf("child acknowledgement recovered target=%s deleted=%t task=%d parent=%s\n", target, deleted, taskID, current.RunId)
 	return nil

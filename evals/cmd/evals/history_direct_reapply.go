@@ -172,6 +172,13 @@ func directHistoryReapply(ctx context.Context, active *restoreCluster, name stri
 			}
 			return nil
 		}
+		if os.Getenv("REAPPLY_CHILD_NETWORK") == "true" {
+			for _, deleted := range []bool{false, true} {
+				if err := resetChildRedirect(ctx, active, db, name, ns, "", deleted); err != nil {
+					return fmt.Errorf("network phase=%d deleted=%t: %w", phase, deleted, err)
+				}
+			}
+		}
 		if os.Getenv("REAPPLY_CHILD_REDIRECT") == "true" {
 			if err := resetChildRedirect(ctx, active, db, name, ns, "", os.Getenv("REAPPLY_CHILD_RETENTION") == "true"); err != nil {
 				return fmt.Errorf("phase %d child redirect: %w", phase, err)

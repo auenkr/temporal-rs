@@ -2,9 +2,13 @@ name: History direct ReapplyEvents
 on:
   workflow_call:
   push:
-    branches: [t3/history-direct-reapply, wip/m2-history-thirteen]
+    branches: [t3/history-direct-reapply, wip/m2-history-thirteen, wip/dec30-6d9c48-child-network]
   workflow_dispatch:
     inputs:
+      child_network:
+        type: boolean
+        description: Drop the successful response on loopback with History alive
+        default: false
       child_response:
         type: boolean
         description: Kill History after the parent commits but before its RPC response
@@ -79,7 +83,7 @@ jobs:
       fail-fast: false
       matrix:
         reset_id: ${{ fromJSON((inputs.current_reset || inputs.reset_ids || inputs.public_reset) && '["default","rollback"]' || '[""]') }}
-        history: ${{ fromJSON((inputs.child_response || inputs.child_ack || inputs.child_crash || inputs.child_swap || inputs.child_retention || inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
+        history: ${{ fromJSON(((inputs.child_network || github.ref_name == 'wip/dec30-6d9c48-child-network') || inputs.child_response || inputs.child_ack || inputs.child_crash || inputs.child_swap || inputs.child_retention || inputs.child_redirect || inputs.current_reset || inputs.public_reset || inputs.reset_ids || inputs.remote_callbacks || inputs.remote_options || inputs.remote_close || inputs.remote_updates || inputs.reset_delivery || inputs.sdk_swap || inputs.accepted_crash) && '["rust"]' || '["go","rust"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -108,6 +112,7 @@ jobs:
       REAPPLY_RESET_ID: ${{ matrix.reset_id }}
       REAPPLY_PUBLIC_RESET: ${{ inputs.public_reset && 'true' || 'false' }}
       REAPPLY_CURRENT_RESET: ${{ inputs.current_reset && 'true' || 'false' }}
+      REAPPLY_CHILD_NETWORK: ${{ (inputs.child_network || github.ref_name == 'wip/dec30-6d9c48-child-network') && 'true' || 'false' }}
       REAPPLY_CHILD_RESPONSE: ${{ inputs.child_response && 'true' || 'false' }}
       REAPPLY_CHILD_ACK: ${{ (inputs.child_response || inputs.child_ack) && 'true' || 'false' }}
       REAPPLY_CHILD_CRASH: ${{ (inputs.child_response || inputs.child_ack || inputs.child_crash) && 'true' || 'false' }}
@@ -135,6 +140,11 @@ jobs:
           mkdir -p bin results
           go -C evals build -o ../bin/evals ./cmd/evals
           flags=()
+          if [[ "$REAPPLY_CHILD_NETWORK" == true ]]; then
+            [[ "$REAPPLY_CHILD_SWAP" == false && "$REAPPLY_CHILD_REDIRECT" == false ]] || exit 1
+            python3 evals/scripts/child-network.py
+            flags+=("-overlay=$RESULTS/child-overlay.json")
+          fi
           if [[ "$REAPPLY_CHILD_CRASH" == true ]]; then
             python3 evals/scripts/child-notification-gate.py
             flags+=("-overlay=$RESULTS/child-overlay.json")
@@ -150,6 +160,9 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server --bin temporal-server
+          if [[ "$REAPPLY_CHILD_NETWORK" == true ]]; then
+            git restore crates/temporal-server/src/services/history/transfer.rs crates/temporal-client/src/history.rs
+          fi
           if [[ "$REAPPLY_CHILD_CRASH" == true ]]; then
             git restore crates/temporal-server/src/services/history/transfer.rs
             if [[ "$REAPPLY_CHILD_RESPONSE" == true ]]; then
@@ -187,6 +200,14 @@ jobs:
           fi
           children=0
           removed=0
+          if [[ "$REAPPLY_CHILD_NETWORK" == true ]]; then
+            children=4
+            removed=2
+            test "$(grep -c "^child response TCP cut " "$RESULTS/reapply.trace")" = 4
+            test "$(grep -c "^child relay .* attempt=1 .* upstream=OK$" "$RESULTS/reapply.trace")" = 4
+            test "$(grep -c "^child relay .* attempt=2 .* upstream=NotFound$" "$RESULTS/reapply.trace")" = 4
+            test "$(grep -c "^child network verified " "$RESULTS/reapply.trace")" = 4
+          fi
           if [[ "$REAPPLY_CHILD_REDIRECT" == true ]]; then children=2; fi
           if [[ "$REAPPLY_CHILD_RETENTION" == true ]]; then removed=2; fi
           if [[ "$REAPPLY_CHILD_SWAP" == true ]]; then
@@ -262,10 +283,10 @@ jobs:
           fi
           test "$(grep -c '^ReapplyEvents peer=127.0.0.1:7234 ' "$RESULTS/reapply.trace")" -eq "$expected"
       - name: Check formatting of direct reapplication
-        if: env.REAPPLY_CHILD_SWAP == 'true' || env.REAPPLY_CHILD_REDIRECT == 'true' || env.REAPPLY_CURRENT_RESET == 'true' || env.REAPPLY_PUBLIC_RESET == 'true' || env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
+        if: env.REAPPLY_CHILD_NETWORK == 'true' || env.REAPPLY_CHILD_SWAP == 'true' || env.REAPPLY_CHILD_REDIRECT == 'true' || env.REAPPLY_CURRENT_RESET == 'true' || env.REAPPLY_PUBLIC_RESET == 'true' || env.REAPPLY_REMOTE_OPTIONS == 'true' || env.REAPPLY_REMOTE_CLOSE == 'true' || env.REAPPLY_REMOTE_UPDATES == 'true'
         run: |
           set -eo pipefail
-          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_child,reapply_close,reapply_options,reapply_callbacks,reapply_updates,reapply_delivery,reapply_public,reapply_sdk}.go evals/cmd/evals/replication_reapply.go | tee results/format.patch
+          gofmt -d evals/cmd/evals/history_{direct_reapply,reapply_child,reapply_network,reapply_close,reapply_options,reapply_callbacks,reapply_updates,reapply_delivery,reapply_public,reapply_sdk}.go evals/cmd/evals/replication_reapply.go | tee results/format.patch
           (cd rust && rustfmt --edition 2024 --check crates/temporal-history/src/{engine/child,engine/reset/reapply,workflow/mutable_state/{callbacks/mutation,chasm,options,reset}}.rs)
           test ! -s results/format.patch
       - if: always()
@@ -276,5 +297,6 @@ jobs:
             results/reapply.trace
             results/reapply-target.json
             results/child-gate/*
+            results/child-net/*
             results/namespace-logs/active-reset-sdk-GO_SERVER.log
           retention-days: 7
