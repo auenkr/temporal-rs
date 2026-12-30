@@ -71,7 +71,10 @@ Two traps:
 * `recordRetries` in `evals/chasm/scheduler_invoker_test.go.txt` runs Go's
   `Execute` and `ProcessBuffer` under two retry policies, with unlimited, one
   and three actions, before and after an update: whole chains up to the drop,
-  ten outcomes at attempts 1, 2 and 10, and two starts at once. The test in
+  ten outcomes at attempts 1, 2 and 10. With several starts it runs up to 330
+  seconds of failures against a window of 12 seconds and the default, no limit, 4
+  and 40 actions, mixed outcomes, a generator that comes 123 seconds late, and
+  1004 due actions for a buffer of 1000. The test in
   `retry.rs` loads each state of Go and must reach the same state, request,
   tasks and next action. Only the jitter is compared as a range. chasm.yml
   runs both.
@@ -81,6 +84,10 @@ Two traps:
   it is due. Then it runs once and the next action follows on time, or, with
   Frontend down again, it is dropped at attempt 11 and the action is not given
   back.
+* `scheduler_retry_due_*` in `evals/internal/scenarios/scheduler_retry_due.go`,
+  in the same run, keeps Frontend down for four boundaries of 10 seconds with
+  a window of 20 seconds, then replaces History. Two starts are then older
+  than the window. All six actions must run once and none may be missed.
 
 Four things that broke the live test, none in the retry code:
 
@@ -106,6 +113,14 @@ Four things that broke the live test, none in the retry code:
 | 5356e1e02 | [52604761985](https://github.com/auenkr/temporal-rs/actions/runs/52604761985) | `scheduler_once` still passes, with its late start |
 | 5356e1e02 | [52605492402](https://github.com/auenkr/temporal-rs/actions/runs/52605492402) | `scheduler_catchup` still passes, traced |
 | 5356e1e02 | [52604783828](https://github.com/auenkr/temporal-rs/actions/runs/52604783828) | `scheduler_unlimited`: passed with Rust History; the run failed twice, both times with Go History, on the reconnect race in [chasm.md](chasm.md) |
+| f4a7e842d | [52641586607](https://github.com/auenkr/temporal-rs/actions/runs/52641586607) | Several starts: Rust reaches the state of Go in each of about 9500 rows, with up to 29 waiting starts, 5 sent together and a full buffer |
+| f6a9575a2 | [52647629970](https://github.com/auenkr/temporal-rs/actions/runs/52647629970) | `scheduler_update_handoff` with the four retry and two due scenarios: all passed with Go alone and in both directions. This is cf8d81f25 plus the namespace lookup of 94622d833 |
+| a6fcb0eac | [52642204230](https://github.com/auenkr/temporal-rs/actions/runs/52642204230) | The same with Go alone, red: `scheduler_retry_limit_takeover` hit the backing off client that 94622d833 corrects. Rust did not run |
+| a6fcb0eac | [52642233652](https://github.com/auenkr/temporal-rs/actions/runs/52642233652) | `scheduler_once` still passes |
+| a6fcb0eac | [52642237945](https://github.com/auenkr/temporal-rs/actions/runs/52642237945) | `scheduler_recurring` still passes |
+| a6fcb0eac | [52642243511](https://github.com/auenkr/temporal-rs/actions/runs/52642243511) | `scheduler_catchup` still passes, traced |
+| cf8d81f25 | [52647634015](https://github.com/auenkr/temporal-rs/actions/runs/52647634015) | `scheduler_unlimited` still passes |
+| 5f7d496a4 | [52638267518](https://github.com/auenkr/temporal-rs/actions/runs/52638267518) | CI: all evals combinations passed. `check` is red on formatting, since corrected, and on `nexus_cancel.rs`, which this work does not touch |
 
 Each live run had one iteration for each direction, on PostgreSQL, with a
 maximum of 20 seconds from `config/scheduler-update.yaml`.
@@ -115,6 +130,10 @@ maximum of 20 seconds from `config/scheduler-update.yaml`.
 * When a limited schedule uses its last action, Go moves the generator mark to
   now and Rust leaves it at the last boundary. Nothing reads it afterwards
   unless the schedule is updated, which has its own mark.
+* More than five ready starts, a full buffer and waits beyond 32 seconds with
+  several starts were compared in the replay only, not between live servers.
+* Rust refuses a start of a limited schedule whose token is more than 2000
+  behind the current one.
 * A call cancelled by a stopping server is not recorded. The transfer task
   repeats it with the same attempt and request ID.
 * Rust neither arms nor keeps Go's idle task, as before.
