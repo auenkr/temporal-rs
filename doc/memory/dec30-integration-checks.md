@@ -49,3 +49,28 @@ inherits the schedule setup failure in 52636926644. The corrected handoff
 * Run 52645290783 used 06f6d2f1e plus a temporary workflow. The HTTP deadline
   parser test passed with 32 SDK and HTTP measurements and 16 terminal replays.
   Short QueryWorkflow error bodies require separate coverage.
+
+## Later integrated checks
+
+* 2190d4b84 passed all 13 jobs in 52653152118 including aggregate
+  162965705003 with eight nonempty evaluation artifacts.
+* 52654994281 checked three mapped Verify payloads before release of
+  acknowledgment 1048584. Each entry remained after cleanup. The separate
+  recovery control in 52654997843 recovered after 12 failures. Run
+  52658792524 saw redelivery after 68 and 75 failures, with both arms
+  cleaning up after 80 failures and no dead-letter entry.
+* The standalone repair line wrap failed formatting in 52655001816 and
+  52655598579. Commit 780771816 applies the runner diff.
+* 52655595344 passed the unit job and six pgx scanner cases. In 52659678816
+  the mixed handoffs retained 203 rows per table and Go-only retained 204.
+* 52658691428 passed seven cases on both arms, including both due cases.
+  Resize drift 52658694197 replayed three histories on both SDKs per arm.
+* At df024db8e, 52660036644 passed both store name and pool metric tests
+  on all four drivers. 52660039729 passed Clippy after the redundant
+  DescribeScheduleRequest update was removed and checked failover, merge
+  and purge on PostgreSQL and MySQL. 52660042973 passed Worker compatibility.
+  In 52660180817 MySQL CreateWorkflow contention split 46 Go and 4 Rust.
+* 52642395287 failed loss-rust-to-rust after a 9.938 second failed fetch.
+  A checkpoint existed but the held heartbeat marker did not. Rust-to-Go
+  resumed at six and repeated two operations with unchanged request IDs.
+  The outage covers listing. Count retries have unit coverage only.

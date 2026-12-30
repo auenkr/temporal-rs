@@ -552,7 +552,12 @@ func TestRestoreTransport(t *testing.T) {
 	defer a.close()
 	defer b.close()
 	streamEpoch := time.Now()
-	must(a.startWithPeers(ctx, 0, "go"))
+	mode := "go"
+	if os.Getenv("RESTORE_RUST_MATCHING_FIRST") == "true" {
+		require.Contains(t, []string{"go", "rust"}, os.Getenv("RESTORE_MATCHING_NEXT"))
+		mode = "matching"
+	}
+	must(a.startWithPeers(ctx, 0, mode))
 	must(b.startWithPeers(ctx, 1000, "go"))
 	discover := os.Getenv("RESTORE_DISCOVER_PEERS") == "true"
 	var owner *exec.Cmd
@@ -1309,6 +1314,7 @@ type taskCohort struct {
 	ids     []int64
 	present map[int64]bool
 	cut     map[int64]matchingCut
+	lastAck map[string]int64
 }
 
 func captureCohort(t *testing.T, ctx context.Context, db *pgx.Conn, id string, runs map[string]string) *taskCohort {
@@ -1451,6 +1457,9 @@ FROM restore_audit a LEFT JOIN task_queues q ON q.range_hash=(a.row_key->>'range
 WHERE a.source IN ('tasks','tasks_v2') AND a.seq=ANY($1) ORDER BY a.seq`, c.ids)
 	require.NoError(t, err)
 	defer rows.Close()
+	if c.lastAck == nil {
+		c.lastAck = make(map[string]int64)
+	}
 	var total, live, covered, ackedLive int
 	for rows.Next() {
 		var seq, task, generation, traffic int64
@@ -1464,6 +1473,10 @@ WHERE a.source IN ('tasks','tasks_v2') AND a.seq=ANY($1) ORDER BY a.seq`, c.ids)
 		if len(q.Subqueues) > 0 {
 			require.Equal(t, q.Subqueues[0].AckLevel, q.AckLevel)
 		}
+		if previous, ok := c.lastAck[q.Name]; ok {
+			require.GreaterOrEqual(t, q.AckLevel, previous, "ack regression on %s at %s", q.Name, label)
+		}
+		c.lastAck[q.Name] = q.AckLevel
 		if label == "cut" && present && task <= q.AckLevel {
 			c.cut[seq] = matchingCut{generation, q.AckLevel}
 		}
@@ -1587,7 +1600,11 @@ func (c *taskCohort) replaceMatching(t *testing.T, ctx context.Context, a *resto
 	require.NotEmpty(t, c.cut, "replacement requires acknowledged residual rows")
 	old := a.peers[0]
 	require.Equal(t, []string{"--service", "matching"}, old.Args[len(old.Args)-2:])
-	_, err := verifiedExecutable(old.Process.Pid, "go")
+	predecessor := "go"
+	if os.Getenv("RESTORE_RUST_MATCHING_FIRST") == "true" {
+		predecessor = "rust"
+	}
+	_, err := verifiedExecutable(old.Process.Pid, predecessor)
 	must(err)
 	must(old.Process.Kill())
 	require.Error(t, old.Wait())
@@ -1601,7 +1618,7 @@ func (c *taskCohort) replaceMatching(t *testing.T, ctx context.Context, a *resto
 	require.NotEqual(t, old.Process.Pid, next.Process.Pid)
 	_, err = verifiedExecutable(next.Process.Pid, side)
 	must(err)
-	t.Logf("Matching Go pid=%d replaced by %s pid=%d acknowledged residuals=%v", old.Process.Pid, side, next.Process.Pid, c.cut)
+	t.Logf("Matching %s pid=%d replaced by %s pid=%d acknowledged residuals=%v", predecessor, old.Process.Pid, side, next.Process.Pid, c.cut)
 	must(awaitRestore(ctx, "successor Matching ready", func(ctx context.Context) error {
 		_, err := a.workflow.DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{Namespace: "evals-restore-target", TaskQueue: &tq.TaskQueue{Name: "unpolled"}, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
 		return err
