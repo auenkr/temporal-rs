@@ -401,15 +401,46 @@ WHERE e.run_id=decode('%x','hex') AND t.task_id=%d`, key[:], id))
 	return id, nil
 }
 
-// Lose the transfer acknowledgement after a successful parent RPC. The new
-// owner must issue the same RPC from the original task before we release it.
+// The source stops either before the receiver replies or after the sender
+// sees success. The new owner must retry from the same durable task.
 func loseChildAck(suite, ctx context.Context, active *restoreCluster, db *workerCluster, parent *wf.StartWorkflowExecutionRequest, current, child *common.WorkflowExecution, target string, deleted bool, hold string, result *common.Payloads) error {
+	responseLost := os.Getenv("REAPPLY_CHILD_RESPONSE") == "true"
+	sourcePID := active.peers[0].Process.Pid
+	noReply := func() error {
+		replies, err := filepath.Glob(fmt.Sprintf("%s.reply.%d.*", hold, sourcePID))
+		if err != nil || len(replies) != 0 {
+			return fmt.Errorf("unexpected source replies %v: %v", replies, err)
+		}
+		return nil
+	}
 	reply := func(expected int64, want string) (int64, error) {
+		if responseLost && expected == 0 {
+			marker := fmt.Sprintf("%s.committed.%d", hold, sourcePID)
+			if err := awaitRestoreFor(ctx, 15*time.Second, "parent committed with response held", func(ctx context.Context) error {
+				raw, err := os.ReadFile(marker)
+				if err != nil || string(raw) != "committed" {
+					return fmt.Errorf("receiver marker %q: %v", raw, err)
+				}
+				return nil
+			}); err != nil {
+				return 0, err
+			}
+			if err := noReply(); err != nil {
+				return 0, err
+			}
+			return heldNotification(ctx, active, db, child, hold+".send", 0)
+		}
 		id, err := heldNotification(ctx, active, db, child, hold, expected)
 		if err != nil {
 			return 0, err
 		}
 		pid := active.peers[0].Process.Pid
+		if responseLost {
+			sent, err := os.ReadFile(fmt.Sprintf("%s.send.%d.%d", hold, pid, id))
+			if err != nil || string(sent) != strconv.FormatInt(id, 10) {
+				return 0, fmt.Errorf("replacement send marker %q: %v", sent, err)
+			}
+		}
 		raw, err := os.ReadFile(fmt.Sprintf("%s.reply.%d.%d", hold, pid, id))
 		if err != nil || string(raw) != want || (expected != 0 && id != expected) {
 			return 0, fmt.Errorf("child reply pid=%d task=%d got=%q expected=%s: %v", pid, id, raw, want, err)
@@ -459,6 +490,12 @@ AND NOT EXISTS (SELECT 1 FROM child_execution_info_maps m WHERE m.run_id=e.run_i
 	swap := resetSwap{target: target, nextID: 12, crash: true}
 	if err := swap.replace(suite, active, db, parent, current.RunId, version); err != nil {
 		return err
+	}
+	if responseLost {
+		if err := noReply(); err != nil {
+			return err
+		}
+		fmt.Printf("child response lost pid=%d task=%d child=%s\n", sourcePID, taskID, child.RunId)
 	}
 	if _, err := reply(taskID, "not-found"); err != nil {
 		return err
