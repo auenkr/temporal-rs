@@ -96,16 +96,17 @@ jobs:
               evidence="$RESULTS/$variant"
               mkdir "$evidence"
             fi
-            if [[ "$RESTORE_MATCHING_REPLACE" == true && "$RESTORE_RUST_MATCHING_FIRST" != true ]]; then
-              sed -i '/for _, service := range .*"matching", "history"} {/a\        if offset == 0 \&\& service == "matching" { m, err := c.launchRetainedMatching(ctx, "matching-original"); if err != nil { return err }; c.peers = append(c.peers, m); continue }' cmd/evals/global_restore.go
-              grep -F matching-original cmd/evals/global_restore.go
+            if [[ "$RESTORE_MATCHING_REPLACE" == true ]]; then
+              predecessor=go
+              if [[ "$RESTORE_RUST_MATCHING_FIRST" == true ]]; then predecessor=rust; fi
+              sed -i '/for _, service := range .*"matching", "history"} {/a\        if offset == 0 \&\& service == "matching" { m, err := c.launchRetainedMatching(ctx, "'"$predecessor"'"); if err != nil { return err }; c.peers = append(c.peers, m); continue }' cmd/evals/global_restore.go
+              grep -F "c.launchRetainedMatching(ctx, \"$predecessor\")" cmd/evals/global_restore.go
             fi
             if [[ "$RESTORE_LAG" == true ]]; then
               sed -i '/cmd.Env, cmd.Stdout, cmd.Stderr = c.env, log, log/a\    if c.name == "standby" \&\& label == "peers" { cmd.Env = append(cmd.Env, "RESTORE_HOLD_CACHE="+filepath.Join(os.Getenv("RESULTS"), "hold-cache")) }' cmd/evals/global_restore.go
               grep -F RESTORE_HOLD_CACHE cmd/evals/global_restore.go
               git diff -- cmd/evals/global_restore.go > "$evidence/lag-launch.patch"
             fi
-            if [[ "$variant" == rust ]] && grep -Fq matching-original cmd/evals/global_restore.go; then exit 1; fi
             go test -mod=mod -c -o "$output" ./cmd/evals
           done
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0

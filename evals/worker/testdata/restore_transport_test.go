@@ -1489,6 +1489,7 @@ WHERE a.source IN ('tasks','tasks_v2') AND a.seq=ANY($1) ORDER BY a.seq`, c.ids)
 			if label == "traffic-75" {
 				require.Greater(t, generation, cut.generation)
 				require.Positive(t, traffic)
+				require.False(t, present, "successor retained acknowledged row %d after fresh traffic", seq)
 			}
 		}
 		total++
@@ -1596,9 +1597,15 @@ func probeClosedQueue(t *testing.T, ctx context.Context, a *restoreCluster) {
 	t.Log("12 bounded polls yielded no stale task")
 }
 
-func (c *restoreCluster) launchRetainedMatching(ctx context.Context, label string) (*exec.Cmd, error) {
-	if c.name != "active" || os.Getenv("RESTORE_MATCHING_NEXT") == "" || os.Getenv("RESTORE_RUST_MATCHING_FIRST") == "true" {
-		return nil, fmt.Errorf("expected active Go Matching predecessor")
+func (c *restoreCluster) launchRetainedMatching(ctx context.Context, predecessor string) (*exec.Cmd, error) {
+	label := "matching-original"
+	expected := "go"
+	if os.Getenv("RESTORE_RUST_MATCHING_FIRST") == "true" {
+		label = "matching-rust"
+		expected = "rust"
+	}
+	if c.name != "active" || os.Getenv("RESTORE_MATCHING_NEXT") == "" || predecessor != expected {
+		return nil, fmt.Errorf("expected active %s Matching predecessor", expected)
 	}
 	base, err := filepath.Abs(os.Getenv("DYNAMIC_CONFIG"))
 	if err != nil {
@@ -1626,7 +1633,7 @@ matching.taskDeleteInterval:
 		return nil, fmt.Errorf("missing original Matching config %s", base)
 	}
 	service.env[index] = "DYNAMIC_CONFIG_FILE_PATH=" + path
-	return service.launch(ctx, os.Getenv("GO_SERVER"), label, "matching")
+	return service.launch(ctx, os.Getenv(strings.ToUpper(predecessor)+"_SERVER"), label, "matching")
 }
 
 func (c *taskCohort) replaceMatching(t *testing.T, ctx context.Context, a *restoreCluster, id, side string) {
@@ -1649,14 +1656,12 @@ func (c *taskCohort) replaceMatching(t *testing.T, ctx context.Context, a *resto
 	// Launch with the original service environment, excluding scoped Worker options.
 	service := *a
 	service.env = slices.Clone(old.Env)
-	if predecessor == "go" {
-		index := slices.Index(service.env, "DYNAMIC_CONFIG_FILE_PATH="+filepath.Join(os.Getenv("RESULTS"), "matching-predecessor.yaml"))
-		require.NotEqual(t, -1, index)
-		base, err := filepath.Abs(os.Getenv("DYNAMIC_CONFIG"))
-		must(err)
-		service.env[index] = "DYNAMIC_CONFIG_FILE_PATH=" + base
-		t.Logf("Go predecessor retained unpolled rows with 15m delete interval, successor uses %s", base)
-	}
+	index := slices.Index(service.env, "DYNAMIC_CONFIG_FILE_PATH="+filepath.Join(os.Getenv("RESULTS"), "matching-predecessor.yaml"))
+	require.NotEqual(t, -1, index)
+	base, err := filepath.Abs(os.Getenv("DYNAMIC_CONFIG"))
+	must(err)
+	service.env[index] = "DYNAMIC_CONFIG_FILE_PATH=" + base
+	t.Logf("%s predecessor retained unpolled rows with 15m delete interval, successor uses %s", predecessor, base)
 	next, err := service.launch(ctx, os.Getenv(strings.ToUpper(side)+"_SERVER"), "matching-next", "matching")
 	must(err)
 	a.peers[0] = next
