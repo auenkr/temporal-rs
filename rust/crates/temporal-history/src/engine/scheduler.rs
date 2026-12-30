@@ -18,6 +18,21 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     CreateSentinelRequest, DescribeScheduleResponse, SchedulerMigrationState,
 };
 
+// History stdout and stderr share a file. Format the entire marker, including
+// its newline, before writing so a shard log cannot split its arguments.
+#[cfg(feature = "eval-scheduler-chain")]
+fn write_marker(mut output: impl std::io::Write, args: std::fmt::Arguments<'_>) {
+    let line = format!("{args}\n");
+    output.write_all(line.as_bytes()).expect("scheduler marker");
+}
+
+#[cfg(feature = "eval-scheduler-chain")]
+macro_rules! scheduler_marker {
+    ($($arg:tt)*) => {
+        write_marker(std::io::stderr(), format_args!($($arg)*))
+    };
+}
+
 pub(crate) enum Operation<'a> {
     Reserve(&'a CreateSentinelRequest),
     Migrate(&'a SchedulerMigrationState),
@@ -456,7 +471,7 @@ impl WorkflowApi {
     ) -> Result<()> {
         use temporal_chasm::scheduler::{dispatch, outbound::DESTINATION};
         if std::env::var("EVALS_BLOCK_SCHEDULER_DISPATCH").as_deref() == Ok("1") {
-            eprintln!(
+            scheduler_marker!(
                 "scheduler blocked dispatch {} {}",
                 request.request_id, request.workflow_id
             );
@@ -469,11 +484,11 @@ impl WorkflowApi {
             .await
             .map_err(|err| Error::unavailable(err.to_string()))?;
         if let Some(path) = std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY") {
-            eprintln!(
+            scheduler_marker!(
                 "scheduler held reply {} {} {}",
                 result.request_id, result.workflow_id, result.run_id
             );
-            eprintln!(
+            scheduler_marker!(
                 "scheduler held range {} {}",
                 request.request_id,
                 shard.range_id()
@@ -488,7 +503,7 @@ impl WorkflowApi {
             .map_err(|_| Error::unavailable("scheduler acknowledgment barrier timed out"))?;
         }
         if std::env::var("EVALS_DROP_SCHEDULER_REPLY").as_deref() == Ok("1") {
-            eprintln!(
+            scheduler_marker!(
                 "scheduler dropped reply {} {} {}",
                 result.request_id, result.workflow_id, result.run_id
             );
@@ -496,7 +511,7 @@ impl WorkflowApi {
         }
         if let Err(err) = shard.assert_ownership().await {
             if std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY").is_some() {
-                eprintln!("scheduler stale rejection {} {}", request.request_id, err);
+                scheduler_marker!("scheduler stale rejection {} {}", request.request_id, err);
             }
             return Err(err);
         }
@@ -629,4 +644,39 @@ impl WorkflowApi {
             .await?
             .release()
     }
+}
+
+#[cfg(all(test, feature = "eval-scheduler-chain"))]
+#[test]
+fn stale_rejection_is_one_log_record() {
+    use std::io::Write as _;
+
+    // Model a competing stdout log after every stderr write to the same file.
+    #[derive(Default)]
+    struct SharedLog(Vec<u8>);
+    impl std::io::Write for SharedLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(bytes);
+            self.0.extend_from_slice(b"Shard engine stopped\n");
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let request = String::from("sched-buffer-0eff6e74-77c6-4ed2-a12b-fd29a3a88376");
+    let reason = String::from("Failed to lock shard. Previous range ID: 27; new range ID: 28");
+    let expected = format!("scheduler stale rejection {request} {reason}\n");
+    let mut old = SharedLog::default();
+    write!(old, "scheduler stale rejection {request}").unwrap();
+    writeln!(old, " {reason}").unwrap();
+    assert!(!old.0.starts_with(expected.as_bytes()));
+    let mut log = SharedLog::default();
+    write_marker(
+        &mut log,
+        format_args!("scheduler stale rejection {request} {reason}"),
+    );
+    assert_eq!(log.0, format!("{expected}Shard engine stopped\n").as_bytes());
 }
