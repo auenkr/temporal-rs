@@ -651,13 +651,19 @@ func TestRestoreTransport(t *testing.T) {
 	defer dest.Close()
 	sys := dial("temporal-system")
 	defer sys.Close()
-	var audit *pgx.Conn
+	var audit, standbyAudit *pgx.Conn
 	if effects {
 		var err error
 		audit, err = pgx.Connect(ctx, "host=127.0.0.1 port=5432 user=temporal password=temporal sslmode=disable dbname=global_active")
 		must(err)
 		defer audit.Close(ctx)
 		installTaskAudit(t, ctx, audit)
+		if os.Getenv("RESTORE_DRAIN") == "true" {
+			standbyAudit, err = pgx.Connect(ctx, "host=127.0.0.1 port=5432 user=temporal password=temporal sslmode=disable dbname=global_standby")
+			must(err)
+			defer standbyAudit.Close(ctx)
+			installTaskAudit(t, ctx, standbyAudit)
+		}
 	}
 	runs := map[string]string{}
 	for i := range 3 {
@@ -697,6 +703,10 @@ func TestRestoreTransport(t *testing.T) {
 	lagTakeover := os.Getenv("RESTORE_LAG_TAKEOVER") == "true"
 	if effects {
 		_, err = audit.Exec(ctx, "UPDATE restore_phase SET phase='original'")
+		must(err)
+	}
+	if standbyAudit != nil {
+		_, err = standbyAudit.Exec(ctx, "UPDATE restore_phase SET phase='original'")
 		must(err)
 	}
 	lag := os.Getenv("RESTORE_LAG") == "true"
@@ -894,6 +904,10 @@ func TestRestoreTransport(t *testing.T) {
 				if effects {
 					_, err := audit.Exec(ctx, "UPDATE restore_phase SET phase='successor'")
 					must(err)
+					if standbyAudit != nil {
+						_, err = standbyAudit.Exec(ctx, "UPDATE restore_phase SET phase='successor'")
+						must(err)
+					}
 				}
 				schedule = sid
 				var nextDir string
@@ -1128,7 +1142,20 @@ func TestRestoreTransport(t *testing.T) {
 		t.Logf("sample=%d closed run=%s history=%d SQL activity rows=0 elapsed=%s", sample, run.GetRunID(), length, time.Since(rejoin))
 	}
 	if effects {
+		var cohorts []*taskCohort
+		if standbyAudit != nil {
+			for _, conn := range []*pgx.Conn{audit, standbyAudit} {
+				cohort := captureCohort(t, ctx, conn, id, runs)
+				cohorts = append(cohorts, cohort)
+				cohort.sample(t, ctx, "before-poll")
+				_, err := conn.Exec(ctx, "UPDATE restore_phase SET phase='closing'")
+				must(err)
+			}
+		}
 		checkTaskEffects(t, ctx, audit, a, dest, id, runs)
+		if standbyAudit != nil {
+			observeDrain(t, ctx, cohorts, a, id, runs)
+		}
 	}
 }
 
@@ -1138,11 +1165,11 @@ func installTaskAudit(t *testing.T, ctx context.Context, db *pgx.Conn) {
 	_, err := db.Exec(ctx, `
 CREATE TABLE restore_phase(phase text);
 INSERT INTO restore_phase VALUES ('seed');
-CREATE TABLE restore_audit(seq bigserial, phase text, source text, task_id bigint, data bytea);
+CREATE TABLE restore_audit(seq bigserial, phase text, source text, task_id bigint, data bytea, row_key jsonb);
 CREATE FUNCTION observe_restore() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  INSERT INTO restore_audit(phase,source,task_id,data)
-    SELECT phase,TG_TABLE_NAME,NEW.task_id,NEW.data FROM restore_phase;
+  INSERT INTO restore_audit(phase,source,task_id,data,row_key)
+    SELECT phase,TG_TABLE_NAME,NEW.task_id,NEW.data,to_jsonb(NEW)-'data'-'data_encoding' FROM restore_phase;
   RETURN NEW;
 END $$;`)
 	require.NoError(t, err)
@@ -1268,6 +1295,122 @@ WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2 AND run_id=uuid_
 				return err == nil && n == 1
 			}, 30*time.Second, 250*time.Millisecond, cluster, wid)
 			t.Logf("durable cluster=%s workflow=%s run=%s history=5 current=completed visibility=closed", cluster, wid, rid)
+		}
+	}
+}
+
+// Freeze the pre-poll population. Later close and cleanup tasks are separate.
+type taskCohort struct {
+	db      *pgx.Conn
+	ids     []int64
+	present map[int64]bool
+}
+
+func captureCohort(t *testing.T, ctx context.Context, db *pgx.Conn, id string, runs map[string]string) *taskCohort {
+	t.Helper()
+	c := &taskCohort{db: db, present: map[int64]bool{}}
+	rows, err := db.Query(ctx, "SELECT seq,source,phase,row_key::text,data FROM restore_audit ORDER BY seq")
+	require.NoError(t, err)
+	defer rows.Close()
+	for rows.Next() {
+		var seq, event int64
+		var source, phase, key, ns, rid, wid, kind string
+		var data []byte
+		require.NoError(t, rows.Scan(&seq, &source, &phase, &key, &data))
+		switch source {
+		case "transfer_tasks":
+			var task persistence.TransferTaskInfo
+			require.NoError(t, proto.Unmarshal(data, &task))
+			if task.TaskType != serverenums.TASK_TYPE_TRANSFER_WORKFLOW_TASK {
+				continue
+			}
+			ns, rid, wid, event, kind = task.NamespaceId, task.RunId, task.WorkflowId, task.ScheduledEventId, task.TaskType.String()
+		case "visibility_tasks":
+			var task persistence.VisibilityTaskInfo
+			require.NoError(t, proto.Unmarshal(data, &task))
+			ns, rid, wid, kind = task.NamespaceId, task.RunId, task.WorkflowId, task.TaskType.String()
+		default:
+			var task persistence.AllocatedTaskInfo
+			require.NoError(t, proto.Unmarshal(data, &task))
+			ns, rid, wid, event, kind = task.Data.NamespaceId, task.Data.RunId, task.Data.WorkflowId, task.Data.ScheduledEventId, "Matching"
+		}
+		if ns != id {
+			continue
+		}
+		require.Contains(t, runs, rid)
+		require.Equal(t, runs[rid], wid)
+		if source != "visibility_tasks" {
+			require.Equal(t, int64(2), event)
+		}
+		c.ids = append(c.ids, seq)
+		c.present[seq] = true
+		t.Logf("insert db=%s seq=%d phase=%s run=%s workflow=%s kind=%s key=%s", db.Config().Database, seq, phase, rid, wid, kind, key)
+	}
+	require.NoError(t, rows.Err())
+	require.NotEmpty(t, c.ids)
+	return c
+}
+
+func (c *taskCohort) sample(t *testing.T, ctx context.Context, label string) {
+	t.Helper()
+	var parts []string
+	for _, table := range []string{"transfer_tasks", "visibility_tasks", "tasks", "tasks_v2"} {
+		parts = append(parts, fmt.Sprintf(`SELECT a.seq,a.source,EXISTS (
+SELECT 1 FROM %s q WHERE q.task_id=a.task_id AND to_jsonb(q)-'data'-'data_encoding'=a.row_key AND q.data=a.data)
+FROM restore_audit a WHERE a.source='%s' AND a.seq=ANY($1)`, table, table))
+	}
+	rows, err := c.db.Query(ctx, strings.Join(parts, " UNION ALL "), c.ids)
+	require.NoError(t, err)
+	defer rows.Close()
+	var inserted, retained [3]int
+	var remaining []int64
+	for rows.Next() {
+		var seq int64
+		var source string
+		var live bool
+		require.NoError(t, rows.Scan(&seq, &source, &live))
+		slot := map[string]int{"transfer_tasks": 0, "visibility_tasks": 1, "tasks": 2, "tasks_v2": 2}[source]
+		inserted[slot]++
+		if live {
+			require.True(t, c.present[seq], "row reappeared: %d", seq)
+			retained[slot]++
+			remaining = append(remaining, seq)
+		}
+		c.present[seq] = live
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, len(c.ids), inserted[0]+inserted[1]+inserted[2])
+	t.Logf("drain db=%s sample=%s transfer/visibility/matching inserted=%v retained=%v seq=%v", c.db.Config().Database, label, inserted, retained, remaining)
+}
+
+func observeDrain(t *testing.T, ctx context.Context, cohorts []*taskCohort, a *restoreCluster, id string, runs map[string]string) {
+	t.Helper()
+	start := time.Now()
+	for _, seconds := range []int{0, 15, 30, 60, 90} {
+		time.Sleep(time.Until(start.Add(time.Duration(seconds) * time.Second)))
+		for _, c := range cohorts {
+			c.sample(t, ctx, fmt.Sprintf("%ds", seconds))
+		}
+		if seconds == 0 || seconds == 30 || seconds == 60 {
+			poll, cancel := context.WithTimeout(ctx, 10*time.Second)
+			task, err := a.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: "evals-restore-target", TaskQueue: &tq.TaskQueue{Name: "unpolled"}, Identity: "restore-drain"})
+			if err != nil {
+				require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+			} else {
+				require.Empty(t, task.TaskToken)
+				require.Nil(t, task.WorkflowExecution)
+			}
+			cancel()
+			t.Logf("post-close poll at %ds returned no workflow task", seconds)
+		}
+	}
+	for _, c := range cohorts {
+		for rid, wid := range runs {
+			var count int
+			err := c.db.QueryRow(ctx, `SELECT count(*) FROM executions e JOIN current_executions c USING(shard_id,namespace_id,workflow_id,run_id)
+WHERE namespace_id=uuid_send($1::text::uuid) AND workflow_id=$2 AND run_id=uuid_send($3::text::uuid) AND next_event_id=6 AND c.status=$4`, id, wid, rid, int32(enums.WORKFLOW_EXECUTION_STATUS_COMPLETED)).Scan(&count)
+			require.NoError(t, err)
+			require.Equal(t, 1, count)
 		}
 	}
 }
