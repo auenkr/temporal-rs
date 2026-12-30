@@ -37,6 +37,7 @@ func (frontend closingFrontend) RequestCancelWorkflowExecution(_ context.Context
 		if _, err := fmt.Fscanln(os.Stdin, &reply); err != nil || reply != "ok" {
 			panic("missing ledger reply")
 		}
+		return &workflowservice.RequestCancelWorkflowExecutionResponse{}, nil
 	}
 	fmt.Printf("closing %s %s %s %s\n", frontend.mode, target.WorkflowId, target.RunId, request.RequestId)
 	if frontend.mode == "explicit" && (target.WorkflowId == "w8" || target.WorkflowId == "w9" || target.WorkflowId == "w10") {

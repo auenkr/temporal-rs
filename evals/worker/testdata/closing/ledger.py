@@ -49,7 +49,7 @@ def attempt(path, owner, window):
 
         seen = []
         for line in worker.stdout:
-            if 'ledger w' not in line:
+            if not line.startswith('ledger w'):
                 continue
             call = tuple(line.split('ledger ', 1)[1].split())
             if call != pending[len(seen)]:
@@ -99,7 +99,9 @@ def check(path, first, second, window):
     # A closed run no longer matches visibility. Recovery uses only the saved manifest.
     if window in ('lost-reply', 'unrelated', 'unknown'):
         assert db.execute('SELECT count(*) FROM history').fetchone()[0] == 3
-        assert saved + 8 == 10
+        eligible = db.execute('SELECT count(*) FROM manifest LEFT JOIN history USING(workflow,run) '
+                              'WHERE history.workflow IS NULL').fetchone()[0]
+        assert eligible == 8 and saved + eligible == 10
     attempt(path, second, 'finish')
     negative = window in ('unrelated', 'unknown')
     done = db.execute('SELECT sum(done) FROM manifest').fetchone()[0]
