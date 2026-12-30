@@ -41,7 +41,7 @@ pub(super) fn bind(shared: &Shared, mut global: Global) -> Result<Global, String
     });
     global.bind_scanner(Scanner::Executions,move |ctx,_|{
         let scan=scan.clone();
-        async move{scan.run(ctx,|f|tracing::info!(workflow=%f.key.workflow_id,run=%f.key.run_id,findings=?f.tags,would_delete=f.would_delete,"execution scanner dry run")).await}
+        async move{scan.run(ctx,|f|tracing::info!(workflow=%f.key.workflow_id,run=%f.key.run_id,findings=?f.tags,would_delete=f.proposal.is_some(),"execution scanner dry run")).await}
     })?;
     Ok(global)
 }
@@ -192,12 +192,19 @@ mod tests {
                 let outcome = scan
                     .run(ctx, |f| {
                         let k = f.key;
+                        if let Some(request) = &f.proposal {
+                            assert_eq!(request.namespace, NAMESPACE);
+                            assert_eq!(request.archetype, "workflow.workflow");
+                            let target = request.execution.as_ref().unwrap();
+                            assert_eq!(target.workflow_id, k.workflow_id);
+                            assert_eq!(target.run_id, k.run_id);
+                        }
                         report.lock().unwrap().push_str(&format!(
                             "{} {} {} {} {}\n",
                             k.shard_id,
                             k.workflow_id,
                             k.run_id,
-                            f.would_delete,
+                            f.proposal.is_some(),
                             f.tags.join(",")
                         ));
                     })

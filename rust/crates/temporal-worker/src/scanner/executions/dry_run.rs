@@ -2,17 +2,21 @@
 use chrono::{TimeDelta, Utc};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use temporal_common::{
+    error::{ErrorKind, ServiceError},
     metrics::{CounterDef, Handler, Tag, Unit},
     quotas::{DynamicRateLimiter, RateLimiter},
 };
 use temporal_dynamicconfig::{Collection, keys};
-use temporal_namespace::Registry;
+use temporal_namespace::{Namespace, Registry};
 use temporal_persistence::{
     PersistenceError,
     manager::{ExecutionManager, history::ReadHistoryBranchRequest},
     types::{WorkflowKeyRequest, workflow_archetype_id},
 };
-use temporal_proto::temporal::api::enums::v1::NamespaceState;
+use temporal_proto::temporal::{
+    api::{common::v1::WorkflowExecution, enums::v1::NamespaceState},
+    server::api::adminservice::v1::DeleteWorkflowExecutionRequest,
+};
 use temporal_workflow::{ActivityContext, Error};
 use uuid::Uuid;
 
@@ -54,7 +58,43 @@ pub struct Scan {
 pub struct Finding<'a> {
     pub key: &'a WorkflowKeyRequest,
     pub tags: Vec<&'static str>,
-    pub would_delete: bool,
+    pub proposal: Option<DeleteWorkflowExecutionRequest>,
+}
+
+/// Project the retention handler's second registry lookup into data only.
+/// A renamed or inactive namespace is outside the explicit fixture scope.
+fn retention_proposal(
+    key: &WorkflowKeyRequest,
+    expected: &str,
+    resolved: Result<Arc<Namespace>, ServiceError>,
+) -> Result<Option<DeleteWorkflowExecutionRequest>, ServiceError> {
+    let ns = match resolved {
+        Ok(ns) => ns,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::NotFound(_) | ErrorKind::NamespaceNotFound(_)
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if ns.id() != key.namespace_id
+        || ns.name() != expected
+        || ns.state() != NamespaceState::Registered
+    {
+        return Ok(None);
+    }
+    Ok(Some(DeleteWorkflowExecutionRequest {
+        namespace: ns.name().into(),
+        execution: Some(WorkflowExecution {
+            workflow_id: key.workflow_id.clone(),
+            run_id: key.run_id.clone(),
+        }),
+        archetype: "workflow.workflow".into(),
+        ..Default::default()
+    }))
 }
 
 fn read_error(e: impl ToString) -> Error {
@@ -107,6 +147,7 @@ impl Scan {
             if ns.state() != NamespaceState::Registered {
                 return Err(read_error("inactive fixture namespace"));
             }
+            let mut deferred = None;
             for (shard, wf, run) in &self.inventory.0 {
                 limiter.wait_n(1, None).await.map_err(read_error)?;
                 let key = WorkflowKeyRequest {
@@ -170,14 +211,28 @@ impl Scan {
                         .with(&metrics)
                         .record_with(1, &[Tag::new("failure", *tag)]);
                 }
-                let would_delete = tags.contains(&"mutable_state_validator_retention");
+                let proposal = if tags.contains(&"mutable_state_validator_retention") {
+                    retention_proposal(
+                        &key,
+                        &self.namespace,
+                        self.namespaces.by_id(&key.namespace_id).await,
+                    )
+                    .unwrap_or_else(|error| {
+                        SKIPS.with(&metrics).record(1);
+                        tracing::warn!(%wf, %error, "execution retention lookup deferred");
+                        deferred = Some(read_error(error));
+                        None
+                    })
+                } else {
+                    None
+                };
                 report(Finding {
                     key: &key,
                     tags,
-                    would_delete,
+                    proposal,
                 });
             }
-            Ok(())
+            deferred.map_or(Ok(()), Err)
         };
         tokio::select! {
             biased;
@@ -213,5 +268,32 @@ pub async fn missing_first_batch(
             }
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_lookup_errors() {
+        let key = WorkflowKeyRequest {
+            shard_id: 1,
+            namespace_id: "fixture".into(),
+            workflow_id: "execution-read-expired".into(),
+            run_id: "22222222-2222-4222-8222-000000000008".into(),
+            archetype_id: workflow_archetype_id(),
+        };
+        for error in [
+            ServiceError::not_found("gone"),
+            ServiceError::namespace_not_found("gone"),
+        ] {
+            assert!(
+                retention_proposal(&key, "fixture", Err(error))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(retention_proposal(&key, "fixture", Err(ServiceError::internal("retry"))).is_err());
     }
 }
