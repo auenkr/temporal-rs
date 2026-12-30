@@ -160,12 +160,13 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := os.Getenv("SNAPSHOT_TOKEN_CASE")
-	expiry := tail == "expire-retry" || tail == "expire-continue" || tail == "cutoff-retry" || tail == "cutoff-continue"
+	typeList := tail == "listed-timeout" || tail == "unlisted-timeout"
+	expiry := typeList || tail == "expire-retry" || tail == "expire-continue" || tail == "cutoff-retry" || tail == "cutoff-continue"
 	remainingOrders := tail == "timeout-orders"
 	if remainingOrders {
 		tail = "timeout-exhausted"
 	}
-	focusedTail := expiry || tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted" || tail == "timeout-root"
+	focusedTail := tail == "cron" || expiry || tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted" || tail == "timeout-root"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
 	if focusedTail {
@@ -255,7 +256,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				continue
 			}
 			kind = "continue-" + strings.TrimSuffix(tail, "-tail")
-			if tail == "timeout-root" || expiry {
+			if tail == "cron" || tail == "timeout-root" || expiry {
 				kind = tail
 			}
 			if tail == "timeout-exhausted" && len(scenario.order) == 2 {
@@ -340,7 +341,13 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				if !proto.Equal(item.branches, got.ExecutionInfo.VersionHistories) || got.ExecutionInfo.Attempt != item.state.ExecutionInfo.Attempt {
 					return fmt.Errorf("%s branch or attempt changed for %s", kind, item.run.RunId)
 				}
+				if kind == "cron" && got.ExecutionInfo.CronSchedule != item.state.ExecutionInfo.CronSchedule {
+					return fmt.Errorf("cron schedule changed for %s", item.run.RunId)
+				}
 				if expiry {
+					if typeList && !slices.Equal(got.ExecutionInfo.RetryNonRetryableErrorTypes, item.state.ExecutionInfo.RetryNonRetryableErrorTypes) {
+						return fmt.Errorf("%s changed non-retryable types for %s", kind, item.run.RunId)
+					}
 					deadline := chain[0].state.ExecutionInfo.WorkflowExecutionExpirationTime
 					if deadline == nil || !proto.Equal(got.ExecutionInfo.WorkflowExecutionExpirationTime, deadline) ||
 						!proto.Equal(got.ExecutionInfo.CloseTime, item.state.ExecutionInfo.CloseTime) {
@@ -745,8 +752,10 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
 	configureSuccessor(req, kind)
 	expiry := kind == "expire-retry" || kind == "expire-continue"
-	cutoff := kind == "cutoff-retry" || kind == "cutoff-continue"
-	rootTimeout := kind == "timeout-root" || kind == "expire-retry" || kind == "cutoff-retry"
+	listed := kind == "listed-timeout"
+	unlisted := kind == "unlisted-timeout"
+	cutoff := kind == "cutoff-retry" || kind == "cutoff-continue" || unlisted
+	rootTimeout := kind == "timeout-root" || kind == "expire-retry" || kind == "cutoff-retry" || unlisted
 	if rootTimeout {
 		req.Input = successorInput()
 		req.WorkflowRunTimeout = durationpb.New(4 * time.Second)
@@ -768,6 +777,19 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			req.WorkflowExecutionTimeout = durationpb.New(5 * time.Second)
 		}
 	}
+	types := []string{"TemporalTimeout:Heartbeat", "TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE", "Transient"}
+	var listedPolicy *common.RetryPolicy
+	if listed {
+		types = append(types, "TemporalTimeout:StartToClose")
+		listedPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2, NonRetryableErrorTypes: types}
+		req.WorkflowTaskTimeout = durationpb.New(time.Second)
+		if size == 1 {
+			// The type match takes precedence even when no attempts remain.
+			listedPolicy.MaximumAttempts = 1
+			req.WorkflowRunTimeout = durationpb.New(2 * time.Second)
+			req.RetryPolicy = listedPolicy
+		}
+	}
 	var cutoffPolicy *common.RetryPolicy
 	if cutoff {
 		attempts := size
@@ -775,6 +797,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			attempts--
 		}
 		cutoffPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(4 * time.Second), BackoffCoefficient: 2, MaximumInterval: durationpb.New(10 * time.Second), MaximumAttempts: int32(attempts + 1)}
+		if unlisted {
+			cutoffPolicy.NonRetryableErrorTypes = types
+		}
 		req.WorkflowTaskTimeout = durationpb.New(time.Second)
 		req.WorkflowExecutionTimeout = durationpb.New([]time.Duration{0, 5, 13, 24}[attempts] * time.Second)
 		if rootTimeout {
@@ -799,7 +824,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 	exhaust := kind == "continue-timeout-exhausted" || (rootTimeout && size > 1)
 	retryTimeout := kind == "continue-timeout-retry" || exhaust || cutoff
 	for index, item := range chain {
-		if rootTimeout || (index == size-1 && (kind == "continue-timeout" || expiry)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
+		if rootTimeout || (index == size-1 && (kind == "continue-timeout" || expiry || listed)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
 			// Leave the scheduled task unpolled until the Go run timer fires.
 			err := awaitRestore(ctx, "source run timeout", func(call context.Context) error {
 				events, err := fullLocalHistory(call, active.workflow, name, item.run)
@@ -816,6 +841,12 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				return nil, err
 			}
 			close := item.events.Events[2].GetWorkflowExecutionTimedOutEventAttributes()
+			if listed || unlisted {
+				policy := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes().GetRetryPolicy()
+				if !slices.Equal(policy.GetNonRetryableErrorTypes(), types) {
+					return nil, fmt.Errorf("unexpected source retry policy: %v", policy)
+				}
+			}
 			if index < size-1 {
 				next := close.GetNewExecutionRunId()
 				if close.GetRetryState() != enums.RETRY_STATE_IN_PROGRESS || next == "" || next == item.run.RunId || next == old.run.RunId {
@@ -825,7 +856,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				continue
 			}
 			want := enums.RETRY_STATE_RETRY_POLICY_NOT_SET
-			if cutoff {
+			if listed {
+				want = enums.RETRY_STATE_NON_RETRYABLE_FAILURE
+			} else if cutoff {
 				want = enums.RETRY_STATE_TIMEOUT
 				start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
 				deadline := start.GetWorkflowExecutionExpirationTime().AsTime()
@@ -854,13 +887,17 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		}
 		var outcome *command.Command
 		switch {
-		case index == size-1 && kind == "continue-canceled":
+		case index == size-1 && (kind == "continue-canceled" || kind == "cron"):
 			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION, Attributes: &command.Command_CancelWorkflowExecutionCommandAttributes{
 				CancelWorkflowExecutionCommandAttributes: &command.CancelWorkflowExecutionCommandAttributes{Details: successorInput()},
 			}}
-		case index == size-1 && kind != "continue-failed":
+		case kind == "cron" || (index == size-1 && kind != "continue-failed"):
+			result := successorInput()
+			if kind == "cron" {
+				result.Payloads[0].Data = []byte(fmt.Sprintf("%q", item.run.RunId))
+			}
 			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
-				CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: successorInput()},
+				CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: result},
 			}}
 		case kind == "retry" || index == size-1:
 			outcome = &command.Command{CommandType: enums.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, Attributes: &command.Command_FailWorkflowExecutionCommandAttributes{
@@ -875,7 +912,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				next.WorkflowRunTimeout = durationpb.New(2 * time.Second)
 				next.WorkflowTaskTimeout = durationpb.New(time.Second)
 			}
-			if cutoff {
+			if listed && index == size-2 {
+				next := outcome.GetContinueAsNewWorkflowExecutionCommandAttributes()
+				next.WorkflowRunTimeout = durationpb.New(2 * time.Second)
+				next.RetryPolicy = listedPolicy
+			} else if cutoff {
 				next := outcome.GetContinueAsNewWorkflowExecutionCommandAttributes()
 				next.WorkflowRunTimeout = durationpb.New(2 * time.Second)
 				next.RetryPolicy = cutoffPolicy
@@ -897,6 +938,13 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		if index < size-1 {
 			next := chain[index+1]
 			next.run.RunId = closeEvent.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+			if kind == "cron" {
+				ended := closeEvent.GetWorkflowExecutionCompletedEventAttributes()
+				if ended.GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(ended.GetResult(), outcome.GetCompleteWorkflowExecutionCommandAttributes().GetResult()) {
+					return nil, fmt.Errorf("invalid cron completion %v", closeEvent)
+				}
+				next.run.RunId = ended.NewExecutionRunId
+			}
 			if kind == "retry" {
 				ended := closeEvent.GetWorkflowExecutionFailedEventAttributes()
 				if ended.GetRetryState() != enums.RETRY_STATE_IN_PROGRESS || !proto.Equal(ended.GetFailure(), reason) {
@@ -907,7 +955,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			if next.run.RunId == "" || next.run.RunId == item.run.RunId || next.run.RunId == old.run.RunId {
 				return nil, fmt.Errorf("invalid %s link", kind)
 			}
-		} else if kind == "continue-canceled" {
+		} else if kind == "continue-canceled" || kind == "cron" {
 			closed := closeEvent.GetWorkflowExecutionCanceledEventAttributes()
 			if closed.GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(closed.GetDetails(), successorInput()) {
 				return nil, fmt.Errorf("unexpected canceled terminal event %v", closeEvent)
@@ -931,6 +979,12 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		if kind == "retry" {
 			if start.Attempt != int32(index+1) || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_RETRY || !proto.Equal(start.ContinuedFailure, reason) || start.GetFirstWorkflowTaskBackoff().AsDuration() != time.Second<<index {
 				return nil, fmt.Errorf("unexpected retry metadata")
+			}
+		} else if kind == "cron" {
+			result := chain[index-1].events.Events[4].GetWorkflowExecutionCompletedEventAttributes().GetResult()
+			if start.Attempt != 1 || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || start.CronSchedule != req.CronSchedule ||
+				start.GetFirstWorkflowTaskBackoff().AsDuration() <= 0 || start.ContinuedFailure != nil || !proto.Equal(start.LastCompletionResult, result) {
+				return nil, fmt.Errorf("invalid cron successor %v", start)
 			}
 		} else if rootTimeout || (retryTimeout && index >= 2) {
 			attempt, limit := index, size-1

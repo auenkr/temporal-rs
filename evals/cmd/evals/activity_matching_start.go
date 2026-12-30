@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -35,6 +37,7 @@ type retriedActivity struct {
 	together    int // activities of the workflow
 	queue       *tq.TaskQueue
 	first, last *wf.PollActivityTaskQueueResponse
+	lastVersion int64
 	beat        *commonpb.Payloads
 	stamp       int32
 	renewed     bool // whether the latest retry incremented the stamp
@@ -121,13 +124,22 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		return nil, nil
 	}
 	// The tasks after mark that Matching of a cluster has stored for an activity.
-	rows := func(cell int, a *retriedActivity, mark int64) (tasks []*pb.AllocatedTaskInfo, err error) {
-		out, err := (&workerCluster{restoreCluster: cells[cell]}).sql(ctx, fmt.Sprintf("SELECT encode(data, 'hex') FROM tasks WHERE position(convert_to('%s', 'UTF8') IN task_queue_id) > 0 AND task_id > %d ORDER BY task_id", a.queue.Name, mark))
+	type marks map[string]int64
+	type queuedTask struct {
+		*pb.AllocatedTaskInfo
+		partition string
+	}
+	rows := func(cell int, a *retriedActivity, mark marks) (tasks []queuedTask, err error) {
+		out, err := (&workerCluster{restoreCluster: cells[cell]}).sql(ctx, fmt.Sprintf("SELECT encode(task_queue_id, 'hex') || ':' || encode(data, 'hex') FROM tasks WHERE position(convert_to('%s', 'UTF8') IN task_queue_id) > 0 ORDER BY task_id", a.queue.Name))
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range strings.Fields(out) {
-			data, err := hex.DecodeString(row)
+			partition, payload, ok := strings.Cut(row, ":")
+			if !ok {
+				return nil, fmt.Errorf("missing partition for %s", a.id)
+			}
+			data, err := hex.DecodeString(payload)
 			if err != nil {
 				return nil, err
 			}
@@ -138,24 +150,31 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 			if task.GetData().GetScheduledEventId() != a.event {
 				return nil, fmt.Errorf("unexpected task of %s: %v", a.id, task)
 			}
-			tasks = append(tasks, task)
+			if task.TaskId > mark[partition] {
+				tasks = append(tasks, queuedTask{task, partition})
+			}
 		}
+		sort.SliceStable(tasks, func(left, right int) bool {
+			return tasks[left].GetData().GetCreateTime().AsTime().Before(tasks[right].GetData().GetCreateTime().AsTime())
+		})
 		return tasks, nil
 	}
-	// The newest one. Matching of an inactive cluster answers polls only with queries: it
-	// neither starts nor stores a task.
-	stored := func(cell int, a *retriedActivity) (int64, error) {
-		tasks, err := rows(cell, a, 0)
-		if err != nil || len(tasks) == 0 {
-			return 0, err
+	latest := func(tasks []queuedTask) marks {
+		result := marks{}
+		for _, task := range tasks {
+			result[task.partition] = max(result[task.partition], task.TaskId)
 		}
-		return tasks[len(tasks)-1].TaskId, nil
+		return result
 	}
-	newer := func(cell int, a *retriedActivity, mark int64) (tasks []*pb.AllocatedTaskInfo, err error) {
+	stored := func(cell int, a *retriedActivity) (marks, error) {
+		tasks, err := rows(cell, a, nil)
+		return latest(tasks), err
+	}
+	newer := func(cell int, a *retriedActivity, mark marks) (tasks []queuedTask, err error) {
 		err = awaitRestoreFor(ctx, 3*time.Minute, fmt.Sprintf("Matching of %s stored %s", cells[cell].name, a.id), func(context.Context) error {
 			tasks, err = rows(cell, a, mark)
 			if err == nil && len(tasks) == 0 {
-				err = fmt.Errorf("no task after %d", mark)
+				err = fmt.Errorf("no task after %v", mark)
 			}
 			return err
 		})
@@ -213,6 +232,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 			a.first = got
 		}
 		a.last = got
+		a.lastVersion = version
 		return nil
 	}
 	// Records a heartbeat and fails the attempt.
@@ -287,8 +307,8 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		if err != nil {
 			return err
 		}
-		if attempt == 2 && mark != 0 {
-			return fmt.Errorf("the inactive cluster dispatched task %d", mark)
+		if attempt == 2 && len(mark) != 0 {
+			return fmt.Errorf("the inactive cluster dispatched tasks %v", mark)
 		}
 		if err := move(owner, version); err != nil {
 			return err
@@ -309,7 +329,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	// end of the backoff, comes from the first attempt: its transfer task waited in the inactive
 	// cluster. If the retry incremented the stamp, that task is obsolete and only the timer is left.
 	dispatches := func(cell int, a *retriedActivity, due time.Time) error {
-		tasks, err := newer(cell, a, 0)
+		tasks, err := newer(cell, a, nil)
 		if err != nil {
 			return err
 		}
@@ -335,7 +355,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		return nil
 	}
 	// Polls the cluster that lost the namespace while its Matching still has an unstarted attempt.
-	keeps := func(cell int, a *retriedActivity, attempt int32, version int64, mark int64) error {
+	keeps := func(cell int, a *retriedActivity, attempt int32, version int64, mark marks) error {
 		before, err := settled(cell, a, attempt, false, version)
 		if err != nil {
 			return err
@@ -347,8 +367,8 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%s kept %s attempt=%d, newest task %d after %d\n", cells[cell].name, a.id, attempt, after, mark)
-		if after != mark {
+		fmt.Printf("%s kept %s attempt=%d, newest tasks %v after %v\n", cells[cell].name, a.id, attempt, after, mark)
+		if !maps.Equal(after, mark) {
 			return fmt.Errorf("Matching of %s stored %s again while inactive", cells[cell].name, a.id)
 		}
 		for i := range cells {
@@ -378,9 +398,11 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%s left %s attempt=%d alone, newest task %d after %d\n", cells[cell].name, a.id, attempt, after, before)
-		if after > before {
-			return fmt.Errorf("Matching of %s kept a task that %s does not need", cells[cell].name, a.id)
+		fmt.Printf("%s left %s attempt=%d alone, newest tasks %v after %v\n", cells[cell].name, a.id, attempt, after, before)
+		for partition, id := range after {
+			if id > before[partition] {
+				return fmt.Errorf("Matching of %s kept a task that %s does not need", cells[cell].name, a.id)
+			}
 		}
 		return nil
 	}
@@ -423,7 +445,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	if err != nil {
 		return err
 	}
-	mark = tasks[len(tasks)-1].TaskId
+	maps.Copy(mark, latest(tasks))
 	due := map[*retriedActivity]time.Time{}
 	for _, a := range both {
 		var source *pb.ActivityInfo
@@ -502,7 +524,8 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 	if ahead := time.Until(due[returning]); ahead <= 0 {
 		return fmt.Errorf("the backoff ended %v before the failback", -ahead)
 	}
-	if err := keeps(1, moved, 3, 2, tasks[len(tasks)-1].TaskId); err != nil {
+	maps.Copy(mark, latest(tasks))
+	if err := keeps(1, moved, 3, 2, mark); err != nil {
 		return err
 	}
 	if err := take(0, moved, 3, 11); err != nil {
@@ -525,15 +548,37 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		_, err := active.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: token, Identity: a.id, Result: a.beat})
 		return err
 	}
-	for _, token := range [][]byte{moved.first.TaskToken, second.TaskToken, waiting.first.TaskToken} {
-		if err := complete(token, moved); status.Code(err) != codes.NotFound {
-			return fmt.Errorf("completed a superseded attempt: %w", err)
+	for _, stale := range []*wf.PollActivityTaskQueueResponse{moved.first, second, waiting.first, returning.first} {
+		details := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("superseded")}}}
+		_, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{
+			Namespace: name, TaskToken: stale.TaskToken, Identity: "stale-worker", Details: details,
+		})
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("stale heartbeat %s attempt %d: %v", stale.ActivityId, stale.Attempt, err)
+		}
+		_, err = active.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{
+			Namespace: name, TaskToken: stale.TaskToken, Identity: "stale-worker", LastHeartbeatDetails: details,
+			Failure: &failure.Failure{Message: "superseded", FailureInfo: &failure.Failure_ApplicationFailureInfo{
+				ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "temporary"},
+			}},
+		})
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("stale failure %s attempt %d: %v", stale.ActivityId, stale.Attempt, err)
+		}
+		if _, err := active.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
+			Namespace: name, TaskToken: stale.TaskToken, Identity: "stale-worker", Result: details,
+		}); status.Code(err) != codes.NotFound {
+			return fmt.Errorf("stale completion %s attempt %d: %v", stale.ActivityId, stale.Attempt, err)
 		}
 	}
-	if err := complete(returning.first.TaskToken, returning); status.Code(err) != codes.NotFound {
-		return fmt.Errorf("completed a superseded attempt: %w", err)
-	}
 	all := []*retriedActivity{moved, waiting, returning}
+	for _, a := range all {
+		for cell := range cells {
+			if _, err := settled(cell, a, a.last.Attempt, true, a.lastVersion); err != nil {
+				return err
+			}
+		}
+	}
 	for _, a := range all {
 		if err := complete(a.last.TaskToken, a); err != nil {
 			return fmt.Errorf("complete %s: %w", a.id, err)

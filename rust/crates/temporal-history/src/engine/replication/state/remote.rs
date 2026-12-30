@@ -1,4 +1,5 @@
 use super::*;
+use crate::workflow::retry::retry_start_to_close;
 use temporal_proto::temporal::api::enums::v1::{
     ContinueAsNewInitiator, RetryState, TimeoutType, WorkflowExecutionStatus,
 };
@@ -20,6 +21,7 @@ enum RootBatch {
     Termination,
     RunTimeout,
     DeadlineTimeout,
+    NonRetryable,
     Exhausted,
     Closed,
 }
@@ -46,12 +48,17 @@ impl RootBatch {
                 let attrs = WorkflowExecutionStartedEventAttributes::of(start)?;
                 let retry_tail =
                     status == WorkflowExecutionStatus::TimedOut && timeout_retry_start(attrs);
-                if attrs.continued_execution_run_id.is_empty()
+                let cron_root = status == WorkflowExecutionStatus::Completed
+                    && !expected_successor.is_empty()
+                    && cron_start(attrs);
+                let cron_tail = status == WorkflowExecutionStatus::Canceled && cron_start(attrs);
+                if (attrs.continued_execution_run_id.is_empty() && !cron_root)
                     || crate::time::from_proto_duration(attrs.first_workflow_task_backoff.as_ref())
                         <= crate::time::Duration::ZERO
                     || (expected_successor.is_empty()
                         && status != WorkflowExecutionStatus::Completed
                         && !retry_tail
+                        && !cron_tail
                         && !(matches!(
                             status,
                             WorkflowExecutionStatus::Failed
@@ -82,6 +89,12 @@ impl RootBatch {
                     && close.event_type() == EventType::WorkflowExecutionTimedOut =>
             {
                 let attrs = WorkflowExecutionTimedOutEventAttributes::of(close)?;
+                if attrs.retry_state() == RetryState::NonRetryableFailure
+                    && expected_successor.is_empty()
+                    && attrs.new_execution_run_id.is_empty()
+                {
+                    return Ok(Self::NonRetryable);
+                }
                 if attrs.retry_state() == RetryState::Timeout
                     && expected_successor.is_empty()
                     && attrs.new_execution_run_id.is_empty()
@@ -147,9 +160,7 @@ impl RootBatch {
                     return Ok(Self::Closed);
                 }
                 let (completion, successor) = match (status, next.event_type()) {
-                    (WorkflowExecutionStatus::Completed, EventType::WorkflowExecutionCompleted)
-                        if expected_successor.is_empty() =>
-                    {
+                    (WorkflowExecutionStatus::Completed, EventType::WorkflowExecutionCompleted) => {
                         let close = WorkflowExecutionCompletedEventAttributes::of(next)?;
                         (
                             close.workflow_task_completed_event_id,
@@ -193,7 +204,10 @@ impl RootBatch {
 fn timeout_retry_start(start: &WorkflowExecutionStartedEventAttributes) -> bool {
     start.initiator() == ContinueAsNewInitiator::Retry
         && start.attempt >= 2
-        && start.retry_policy.is_some()
+        && start
+            .retry_policy
+            .as_ref()
+            .is_some_and(|policy| retry_start_to_close(&policy.non_retryable_error_types))
         && matches!(
             start.continued_failure.as_ref().and_then(|f| f.failure_info.as_ref()),
             Some(FailureInfo::TimeoutFailureInfo(info)) if info.timeout_type() == TimeoutType::StartToClose
@@ -236,15 +250,25 @@ fn retry_after_timeout(
     previous: &WorkflowExecutionInfo,
     start: &WorkflowExecutionStartedEventAttributes,
 ) -> bool {
+    let Some(policy) = &start.retry_policy else {
+        return false;
+    };
     previous.has_retry_policy
         && previous.attempt.checked_add(1) == Some(start.attempt)
         && (previous.first_execution_run_id != start.continued_execution_run_id
             || previous.attempt == 1)
         && timeout_retry_start(start)
-        && start
-            .retry_policy
-            .as_ref()
-            .is_some_and(|policy| policy.maximum_attempts == previous.retry_maximum_attempts)
+        && policy.maximum_attempts == previous.retry_maximum_attempts
+        && policy.non_retryable_error_types == previous.retry_non_retryable_error_types
+}
+
+fn before_execution_deadline(info: &WorkflowExecutionInfo) -> bool {
+    use crate::time::{EPOCH, is_zero, time_value};
+
+    let run = time_value(info.workflow_run_expiration_time.as_ref());
+    let close = time_value(info.close_time.as_ref());
+    let deadline = time_value(info.workflow_execution_expiration_time.as_ref());
+    run > EPOCH && close >= run && (is_zero(deadline) || close < deadline)
 }
 
 fn execution_expired(info: &WorkflowExecutionInfo) -> bool {
@@ -279,8 +303,8 @@ fn early_retry_cutoff(
         || policy.initial_interval != info.retry_initial_interval
         || policy.maximum_interval != info.retry_maximum_interval
         || policy.backoff_coefficient != info.retry_backoff_coefficient
-        || !policy.non_retryable_error_types.is_empty()
-        || !info.retry_non_retryable_error_types.is_empty()
+        || policy.non_retryable_error_types != info.retry_non_retryable_error_types
+        || !retry_start_to_close(&policy.non_retryable_error_types)
         || run <= EPOCH
         || close < run
         || close >= deadline
@@ -313,6 +337,16 @@ fn missing_timeout_retry(
         && valid_timeout_attempt(start, owner)
 }
 
+fn cron_start(start: &WorkflowExecutionStartedEventAttributes) -> bool {
+    start.initiator() == ContinueAsNewInitiator::CronSchedule
+        && start.attempt == 1
+        && !start.cron_schedule.is_empty()
+        && start.continued_failure.is_none()
+        && start.retry_policy.is_none()
+        && crate::time::from_proto_duration(start.first_workflow_task_backoff.as_ref())
+            > crate::time::Duration::ZERO
+}
+
 fn valid_successor(
     start: &WorkflowExecutionStartedEventAttributes,
     info: &WorkflowExecutionInfo,
@@ -329,6 +363,7 @@ fn valid_successor(
     match start.initiator() {
         ContinueAsNewInitiator::Retry => start.attempt >= 2 && start.continued_failure.is_some(),
         ContinueAsNewInitiator::Workflow => start.attempt == 1,
+        ContinueAsNewInitiator::CronSchedule => cron_start(start),
         _ => false,
     }
 }
@@ -394,23 +429,36 @@ impl WorkflowApi {
         let timed_out = status == WorkflowExecutionStatus::TimedOut;
         let expired = timed_out && !linked && execution_expired(info);
         let timed_attempt = status == WorkflowExecutionStatus::TimedOut && info.has_retry_policy;
+        let listed = timed_attempt && !retry_start_to_close(&info.retry_non_retryable_error_types);
+        if listed && (linked || info.attempt != 1) {
+            return Err(Error::invalid_argument("invalid listed timeout retry"));
+        }
+        let non_retryable = listed && !expired;
         let attempts_left =
             info.retry_maximum_attempts == 0 || info.retry_maximum_attempts > info.attempt;
-        let cutoff = timed_attempt && !linked && !expired && attempts_left;
+        let cutoff = timed_attempt && !linked && !expired && !listed && attempts_left;
         let deadline_timeout = expired || cutoff;
         let exhausted = timed_attempt
             && !linked
             && info.attempt >= 2
             && info.attempt == info.retry_maximum_attempts;
         let timeout_retry = timed_attempt && linked && attempts_left;
-        let linked_status = timeout_retry
+        let cron = !info.cron_schedule.is_empty()
+            && !info.has_retry_policy
+            && info.attempt == 1
+            && last.event_id == 5
+            && ((linked && status == WorkflowExecutionStatus::Completed)
+                || (!linked && successor && status == WorkflowExecutionStatus::Canceled));
+        let linked_status = cron
+            || timeout_retry
             || matches!(
                 status,
                 WorkflowExecutionStatus::Failed | WorkflowExecutionStatus::ContinuedAsNew
             );
         let chain = linked || successor || status == WorkflowExecutionStatus::ContinuedAsNew;
-        let standalone_timeout =
-            timeout_root && !linked && (!info.has_retry_policy || deadline_timeout);
+        let standalone_timeout = timeout_root
+            && !linked
+            && (!info.has_retry_policy || deadline_timeout || non_retryable);
         let workflow_tail = successor
             && !linked
             && matches!(
@@ -438,6 +486,7 @@ impl WorkflowApi {
             return Err(Error::NotPorted("unsupported snapshot successor chain"));
         }
         let timeout_close = timeout_retry
+            || non_retryable
             || deadline_timeout
             || exhausted
             || standalone_timeout
@@ -577,7 +626,9 @@ impl WorkflowApi {
                 break;
             }
         }
-        let expected_close = if deadline_timeout {
+        let expected_close = if non_retryable {
+            RootBatch::NonRetryable
+        } else if deadline_timeout {
             RootBatch::DeadlineTimeout
         } else if exhausted {
             RootBatch::Exhausted
@@ -589,12 +640,29 @@ impl WorkflowApi {
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
         let workflow_initiated = start.initiator() == ContinueAsNewInitiator::Workflow;
+        if cron {
+            if !cron_start(start) || start.cron_schedule != info.cron_schedule {
+                return Err(Error::invalid_argument("invalid cron snapshot start"));
+            }
+        } else if start.initiator() == ContinueAsNewInitiator::CronSchedule {
+            return Err(Error::NotPorted("unsupported cron snapshot close"));
+        }
         let retry_tail = exhausted || (deadline_timeout && timed_attempt);
-        if deadline_timeout {
+        if timed_attempt {
+            let types = start
+                .retry_policy
+                .as_ref()
+                .map(|p| &p.non_retryable_error_types);
+            if types != Some(&info.retry_non_retryable_error_types) {
+                return Err(Error::invalid_argument("snapshot retry types mismatch"));
+            }
+        }
+        if deadline_timeout || non_retryable {
             let close = batches.last().and_then(|batch| batch.last());
             if start.workflow_execution_expiration_time != info.workflow_execution_expiration_time
                 || close.and_then(|event| event.event_time) != info.close_time
                 || (cutoff && !early_retry_cutoff(info, start))
+                || (non_retryable && !before_execution_deadline(info))
                 || !start.cron_schedule.is_empty()
             {
                 return Err(Error::invalid_argument("snapshot expiration mismatch"));
@@ -604,7 +672,7 @@ impl WorkflowApi {
             || start.original_execution_run_id != execution.run_id
             || start.first_execution_run_id != info.first_execution_run_id
             || (successor && !valid_successor(start, info, &execution.run_id))
-            || (workflow_tail && !retry_tail && !workflow_initiated)
+            || (workflow_tail && !retry_tail && !workflow_initiated && !cron)
             || (timeout_root && !valid_timeout_root(start, info))
             || (timed_attempt && successor && !valid_timeout_attempt(start, info))
             || (!successor && !start.continued_execution_run_id.is_empty())
@@ -647,7 +715,13 @@ impl WorkflowApi {
                     &info.first_execution_run_id,
                     last.version,
                     None,
-                    |child| !timeout_retry || retry_after_timeout(info, child),
+                    |child| {
+                        if cron {
+                            cron_start(child) && child.cron_schedule == info.cron_schedule
+                        } else {
+                            !timeout_retry || retry_after_timeout(info, child)
+                        }
+                    },
                     |owner, tail| timeout_retry && missing_timeout_retry(info, owner, tail),
                 )
                 .await?
@@ -683,6 +757,9 @@ impl WorkflowApi {
                 let previous = predecessor.execution_info();
                 let version = predecessor.last_write_version()?;
                 let valid_start = match predecessor.execution_state().status() {
+                    WorkflowExecutionStatus::Completed => {
+                        cron && previous.cron_schedule == start.cron_schedule
+                    }
                     WorkflowExecutionStatus::TimedOut => retry_after_timeout(previous, start),
                     WorkflowExecutionStatus::Failed => {
                         !timed_attempt
@@ -788,6 +865,18 @@ mod tests {
         assert!(!early_retry_cutoff(&info, &start));
         info.close_time.as_mut().unwrap().nanos = 1;
         assert!(early_retry_cutoff(&info, &start));
+        let policy = start.retry_policy.as_mut().unwrap();
+        policy.non_retryable_error_types = vec!["TemporalTimeout:Heartbeat".into()];
+        info.retry_non_retryable_error_types = policy.non_retryable_error_types.clone();
+        assert!(early_retry_cutoff(&info, &start));
+        info.retry_non_retryable_error_types = vec!["TemporalTimeout:StartToClose".into()];
+        assert!(!early_retry_cutoff(&info, &start));
+        let policy = start.retry_policy.as_mut().unwrap();
+        policy.non_retryable_error_types = info.retry_non_retryable_error_types.clone();
+        assert!(!early_retry_cutoff(&info, &start));
+        info.retry_non_retryable_error_types.clear();
+        let policy = start.retry_policy.as_mut().unwrap();
+        policy.non_retryable_error_types.clear();
         info.close_time = stamp(110);
         assert!(!early_retry_cutoff(&info, &start));
         info.close_time = stamp(101);
@@ -963,6 +1052,10 @@ mod tests {
         assert!(check(no_policy, "next", "next").is_err());
         assert!(check(RetryState::InProgress, "", "").is_err());
         let timeout = RetryState::Timeout;
+        let listed = RetryState::NonRetryableFailure;
+        assert_eq!(check(listed, "", "").unwrap(), RootBatch::NonRetryable);
+        assert!(check(listed, "next", "next").is_err());
+        assert!(check(listed, "next", "").is_err());
         assert_eq!(check(timeout, "", "").unwrap(), RootBatch::DeadlineTimeout);
         assert!(check(timeout, "next", "").is_err());
         assert!(check(timeout, "", "next").is_err());
@@ -998,6 +1091,34 @@ mod tests {
         assert_eq!(check(4, "").unwrap(), RootBatch::Closed);
         assert!(check(3, "").is_err());
         assert!(check(4, "next").is_err());
+    }
+
+    #[test]
+    fn delayed_cron_root_requires_schedule_and_successor() {
+        let mut attrs = WorkflowExecutionStartedEventAttributes {
+            initiator: ContinueAsNewInitiator::CronSchedule as i32,
+            cron_schedule: "@every 3s".into(),
+            attempt: 1,
+            first_workflow_task_backoff: Some(prost_types::Duration {
+                seconds: 2,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        let check = |attrs, next: &str| {
+            let status = WorkflowExecutionStatus::Completed;
+            RootBatch::Start.validate(&[event(1, attrs)], status, 5, next)
+        };
+        assert_eq!(
+            check(attrs.clone(), "next").unwrap(),
+            RootBatch::DelayedSchedule
+        );
+        assert!(check(attrs.clone(), "").is_err());
+        attrs.attempt = 2;
+        assert!(check(attrs.clone(), "next").is_err());
+        attrs.attempt = 1;
+        attrs.cron_schedule.clear();
+        assert!(check(attrs, "next").is_err());
     }
 
     #[test]

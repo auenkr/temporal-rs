@@ -52,13 +52,17 @@ pub fn requested_delay(failure: Option<&Failure>) -> Option<Duration> {
     }
 }
 
+pub(crate) fn retry_start_to_close(types: &[String]) -> bool {
+    !types.iter().any(|t| t == "TemporalTimeout:StartToClose")
+}
+
 /// `retrypolicy.IsRetryableFailure`.
 pub fn is_retryable(failure: Option<&Failure>, non_retryable_types: &[String]) -> bool {
     let is_listed = |name: &str| non_retryable_types.iter().any(|listed| listed == name);
     match failure.and_then(|failure| failure.failure_info.as_ref()) {
         Some(FailureInfo::TerminatedFailureInfo(_) | FailureInfo::CanceledFailureInfo(_)) => false,
         Some(FailureInfo::TimeoutFailureInfo(info)) => match info.timeout_type() {
-            TimeoutType::StartToClose => !is_listed("TemporalTimeout:StartToClose"),
+            TimeoutType::StartToClose => retry_start_to_close(non_retryable_types),
             TimeoutType::Heartbeat => !is_listed("TemporalTimeout:Heartbeat"),
             _ => false,
         },

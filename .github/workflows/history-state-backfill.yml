@@ -6,6 +6,14 @@ on:
     paths: ['rust/**', 'evals/**', '.github/workflows/history-state-backfill.yml']
   workflow_dispatch:
     inputs:
+      cron_completion:
+        description: Only successful cron continuations ending in worker cancellation
+        type: boolean
+        default: false
+      timeout_types:
+        description: Only matching and unrelated non-retryable timeout type lists
+        type: boolean
+        default: false
       retry_cutoff:
         description: Only run timeouts whose next retry would exceed the execution deadline
         type: boolean
@@ -104,7 +112,7 @@ jobs:
       fail-fast: false
       matrix:
         peers: [go, receiver]
-        token_case: ${{ fromJSON(inputs.retry_cutoff && '["cutoff-retry","cutoff-continue"]' || inputs.execution_expiry && '["expire-retry","expire-continue"]' || inputs.timeout_roots && '["timeout-root","timeout-exhausted","timeout-orders"]' || inputs.timeout_orders && '["timeout-orders"]' || inputs.timeout_exhausted && '["timeout-exhausted"]' || inputs.timeout_retry && '["timeout-retry"]' || inputs.timeout_tail && '["timeout-tail"]' || inputs.canceled_tail && '["canceled-tail"]' || inputs.failed_tail && '["failed-tail"]' || '["baseline","restart","promote"]') }}
+        token_case: ${{ fromJSON(inputs.cron_completion && '["cron"]' || inputs.timeout_types && '["listed-timeout","unlisted-timeout"]' || inputs.retry_cutoff && '["cutoff-retry","cutoff-continue"]' || inputs.execution_expiry && '["expire-retry","expire-continue"]' || inputs.timeout_roots && '["timeout-root","timeout-exhausted","timeout-orders"]' || inputs.timeout_orders && '["timeout-orders"]' || inputs.timeout_exhausted && '["timeout-exhausted"]' || inputs.timeout_retry && '["timeout-retry"]' || inputs.timeout_tail && '["timeout-tail"]' || inputs.canceled_tail && '["canceled-tail"]' || inputs.failed_tail && '["failed-tail"]' || '["baseline","restart","promote"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
