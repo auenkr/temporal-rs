@@ -1,7 +1,21 @@
 //! Scanner polling is namespaced, but its task manager can delete across the whole store.
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use temporal_config::Persistence;
+use temporal_config::{Persistence, Sql};
+
+// PostgreSQL trims attribute keys and can replace the host and port, even
+// with a socket path. Neither scanner needs connection overrides.
+pub(super) fn isolated_endpoint(sql: &Sql) -> bool {
+    matches!(
+        sql.plugin_name.as_str(),
+        "postgres12" | "postgres12_pgx" | "mysql8"
+    ) && sql.connect_protocol == "tcp"
+        && sql.connect_attributes.is_empty()
+        && sql
+            .connect_addr
+            .parse::<SocketAddrV4>()
+            .is_ok_and(|addr| addr.ip() == &Ipv4Addr::LOCALHOST && addr.port() != 0)
+}
 
 pub(super) fn enabled(
     stores: &Persistence,
@@ -16,19 +30,11 @@ pub(super) fn enabled(
         .get(&stores.default_store)
         .and_then(|store| store.sql.as_ref())
         .ok_or("task queue scanner requires a disposable SQL default store")?;
-    // PostgreSQL trims attribute keys and can replace the host and port, even with a
-    // socket path. Neither fixture needs connection attributes. Reject them wholesale.
-    if !matches!(sql.plugin_name.as_str(), "postgres12" | "mysql8")
+    if !isolated_endpoint(sql)
         || !matches!(
             sql.database_name.as_str(),
             "temporal_scanner_eval" | "temporal_global_scanner_eval"
         )
-        || sql.connect_protocol != "tcp"
-        || !sql.connect_attributes.is_empty()
-        || !sql
-            .connect_addr
-            .parse::<SocketAddrV4>()
-            .is_ok_and(|addr| addr.ip() == &Ipv4Addr::LOCALHOST && addr.port() != 0)
     {
         return Err(
             "task queue scanner requires a disposable temporal_scanner_eval or temporal_global_scanner_eval database on 127.0.0.1 over TCP without connection attributes".into(),
@@ -40,7 +46,7 @@ pub(super) fn enabled(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use temporal_config::{DataStore, Sql};
+    use temporal_config::DataStore;
 
     fn fixture() -> Sql {
         Sql {
@@ -74,11 +80,8 @@ mod tests {
 
     #[test]
     fn accepts_disposable_fixtures_only() {
-        let mut pgx = fixture();
-        pgx.plugin_name = "postgres12_pgx".into();
-        assert!(enabled(&stores(pgx), true, true).is_err());
         assert_eq!(enabled(&stores(fixture()), true, true), Ok(true));
-        for plugin in ["postgres12", "mysql8"] {
+        for plugin in ["postgres12", "postgres12_pgx", "mysql8"] {
             let sql = Sql {
                 plugin_name: plugin.into(),
                 database_name: "temporal_scanner_eval".into(),
@@ -86,6 +89,11 @@ mod tests {
             };
             assert_eq!(enabled(&stores(sql), true, true), Ok(true));
         }
+        let mut pgx = fixture();
+        pgx.plugin_name = "postgres12_pgx".into();
+        assert_eq!(enabled(&stores(pgx.clone()), true, true), Ok(true));
+        pgx.database_name = "temporal".into();
+        assert!(enabled(&stores(pgx), true, true).is_err());
         let mut config = stores(fixture());
         config.data_stores.insert(
             "other".into(),
@@ -141,6 +149,8 @@ mod tests {
         ] {
             let mut sql = fixture();
             sql.connect_attributes.insert(key.into(), value.into());
+            assert!(enabled(&stores(sql.clone()), true, true).is_err());
+            sql.plugin_name = "postgres12_pgx".into();
             assert!(enabled(&stores(sql), true, true).is_err());
         }
     }
