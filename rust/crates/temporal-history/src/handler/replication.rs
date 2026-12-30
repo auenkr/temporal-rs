@@ -2,22 +2,22 @@
 //! task still needed, while GetReplicationStatus reports the last one applied.
 mod lanes;
 use super::*;
-use lanes::Lane;
-use temporal_dynamicconfig::keys::ENABLE_REPLICATION_TASK_TIERED_PROCESSING;
-use temporal_proto::temporal::server::api::enums::v1::TaskPriority;
 use crate::queues::{Iterator as TaskIterator, Range, ShardTaskSource};
 use crate::shard::{replication_reader_id, to_persistence_task_key};
 use crate::tasks::{Category, Key, Task, TaskKind};
 use crate::time::{time_value, to_proto_timestamp};
+use lanes::Lane;
 use std::time::Duration;
 use stream_workflow_replication_messages_request::Attributes::SyncReplicationState;
 use stream_workflow_replication_messages_response::Attributes::Messages;
 use temporal_client::history::decode_cluster_shards;
 use temporal_common::cache::{Lru, Options};
 use temporal_common::shard::{compatible, verify_shard_mapping, workflow_shard};
+use temporal_dynamicconfig::keys::ENABLE_REPLICATION_TASK_TIERED_PROCESSING;
 use temporal_persistence::manager::history::ReadHistoryBranchRequest;
 use temporal_persistence::types::{WorkflowKeyRequest, workflow_archetype_id};
 use temporal_persistence::version_history;
+use temporal_proto::temporal::server::api::enums::v1::TaskPriority;
 use temporal_proto::temporal::server::api::{
     enums::v1::{PredicateType, ReplicationTaskType, TaskType},
     persistence::v1 as pb,
@@ -293,7 +293,9 @@ impl Sender {
                 let lane = &self.lanes[i];
                 !lane.paused
                     && (lane.cursor != high
-                        || lane.last.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)))
+                        || lane
+                            .last
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3)))
             })
         else {
             return Ok(None);

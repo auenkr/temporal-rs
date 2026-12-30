@@ -32,7 +32,9 @@ impl Lane {
         let priority = match kind {
             TaskKind::HistoryReplication(task) => task.priority,
             TaskKind::SyncVersionedTransition(task) => task.priority,
-            TaskKind::SyncActivity { priority, .. } | TaskKind::SyncHsm { priority, .. } => *priority,
+            TaskKind::SyncActivity { priority, .. } | TaskKind::SyncHsm { priority, .. } => {
+                *priority
+            }
             TaskKind::SyncWorkflowState { priority, .. } => {
                 if *priority == TaskPriority::Unspecified {
                     return self.priority == TaskPriority::Low;
@@ -102,7 +104,11 @@ pub(super) fn validate(
             validate_ack(floor, lane.cursor, id)?;
         }
         ([_, _], Some(high), Some(low)) => {
-            if id != high.inclusive_low_watermark.min(low.inclusive_low_watermark) {
+            if id
+                != high
+                    .inclusive_low_watermark
+                    .min(low.inclusive_low_watermark)
+            {
                 return Err(Error::invalid_argument("inconsistent tiered watermark"));
             }
             for (i, state) in [high, low].into_iter().enumerate() {
@@ -110,11 +116,14 @@ pub(super) fn validate(
                 let floor = prior.map_or(lane.acked, |p| p[i + 1].max(lane.acked));
                 let next = state.inclusive_low_watermark;
                 validate_ack(floor, lane.cursor, next)?;
-                update.paused[i] = match ReplicationFlowControlCommand::try_from(state.flow_control_command) {
-                    Ok(ReplicationFlowControlCommand::Pause) => true,
-                    Ok(_) => false,
-                    Err(_) => return Err(Error::invalid_argument("unknown flow control command")),
-                };
+                update.paused[i] =
+                    match ReplicationFlowControlCommand::try_from(state.flow_control_command) {
+                        Ok(ReplicationFlowControlCommand::Pause) => true,
+                        Ok(_) => false,
+                        Err(_) => {
+                            return Err(Error::invalid_argument("unknown flow control command"));
+                        }
+                    };
                 update.state.scopes.push(checkpoint_scope(next));
             }
             update.remote = high.inclusive_low_watermark;
@@ -135,7 +144,10 @@ mod tests {
             inclusive_low_watermark: high.min(low),
             high_priority_state: Some(ReplicationState {
                 inclusive_low_watermark: high,
-                inclusive_low_watermark_time: Some(prost_types::Timestamp { seconds: 99, nanos: 0 }),
+                inclusive_low_watermark_time: Some(prost_types::Timestamp {
+                    seconds: 99,
+                    nanos: 0,
+                }),
                 ..Default::default()
             }),
             low_priority_state: Some(ReplicationState {
@@ -150,7 +162,10 @@ mod tests {
 
     #[test]
     fn slower_lane_limits_cleanup_but_high_controls_failover() {
-        let mut lanes = [Lane::new(TaskPriority::High, 5), Lane::new(TaskPriority::Low, 5)];
+        let mut lanes = [
+            Lane::new(TaskPriority::High, 5),
+            Lane::new(TaskPriority::Low, 5),
+        ];
         lanes[0].cursor = 14;
         lanes[1].cursor = 12;
         let prior = positions(&checkpoint(5)).unwrap();
@@ -170,19 +185,26 @@ mod tests {
 
     #[test]
     fn reject_mode_mismatch_isolation_and_inconsistent_scopes() {
-        let lanes = [Lane::new(TaskPriority::High, 5), Lane::new(TaskPriority::Low, 5)];
+        let lanes = [
+            Lane::new(TaskPriority::High, 5),
+            Lane::new(TaskPriority::Low, 5),
+        ];
         let mut request = ack(5, 5);
         assert!(validate(&lanes[..1], None, &request).is_err());
         request.inclusive_low_watermark = 4;
         assert!(validate(&lanes, None, &request).is_err());
         request.inclusive_low_watermark = 5;
-        request.isolated_lane_states.insert("ns".into(), ReplicationState::default());
+        request
+            .isolated_lane_states
+            .insert("ns".into(), ReplicationState::default());
         assert!(validate(&lanes, None, &request).is_err());
         request.isolated_lane_states.clear();
         request.low_priority_state = None;
         assert!(validate(&lanes, None, &request).is_err());
         let mut state = checkpoint(4);
-        state.scopes.extend([checkpoint_scope(5), checkpoint_scope(5)]);
+        state
+            .scopes
+            .extend([checkpoint_scope(5), checkpoint_scope(5)]);
         assert!(positions(&state).is_err());
         state.scopes.push(checkpoint_scope(4));
         assert!(positions(&state).is_err());
