@@ -7,7 +7,7 @@ on:
       promoted:
         description: History promotion, duplicate delivery, sender recovery or replication cleanup scenario
         type: choice
-        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered, mapped-cold, mapped-delta, mapped-loss, mapped-retry, mapped-outage, mapped-exhaust, mapped-dlq, mapped-rollover, mapped-repeat, pair-loss-retry, pair-exhaust-dlq, pair-exhaust-delta, pair-rollovers]
+        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered, mapped-cold, mapped-delta, mapped-loss, mapped-retry, mapped-outage, mapped-exhaust, mapped-dlq, mapped-rollover, mapped-repeat, pair-verify, pair-loss-retry, pair-exhaust-dlq, pair-exhaust-delta, pair-rollovers]
         default: rust
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
   # A pair shares only immutable build products from this run. Singles build
   # in the fixture job as before, without an artifact transfer or extra runner.
   build:
-    if: startsWith(inputs.promoted, 'pair-')
+    if: github.event_name == 'push' || startsWith(inputs.promoted, 'pair-')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -35,9 +35,10 @@ jobs:
       - name: Select mapped scenarios and union of focused tests
         id: plan
         env:
-          PAIR: ${{ inputs.promoted }}
+          PAIR: ${{ inputs.promoted || 'pair-verify' }}
         run: |
           case "$PAIR" in
+            pair-verify) scenarios='["mapped-repair","sender-verify"]' ;;
             pair-loss-retry) scenarios='["mapped-loss","mapped-retry"]' ;;
             pair-exhaust-dlq) scenarios='["mapped-exhaust","mapped-dlq"]' ;;
             pair-exhaust-delta) scenarios='["mapped-exhaust","mapped-delta"]' ;;
@@ -46,7 +47,9 @@ jobs:
           esac
           echo "scenarios=$scenarios" >> "$GITHUB_OUTPUT"
           echo "bundle=buffered-bin-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          if [[ "$PAIR" != pair-loss-retry ]]; then echo MAPPED_EXHAUST=true >> "$GITHUB_ENV"; fi
+          case "$PAIR" in
+            pair-exhaust-*|pair-rollovers) echo MAPPED_EXHAUST=true >> "$GITHUB_ENV" ;;
+          esac
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -57,11 +60,12 @@ jobs:
         if: env.BUILD_HERE == 'true'
         with:
           go-version-file: go/go.mod
+          cache: ${{ github.ref == 'refs/heads/main' }}
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
       - &build-go
-        name: Build pinned servers and relay
+        name: Check Go pin and build relay
         if: env.BUILD_HERE == 'true'
         env:
           CGO_ENABLED: '0'
@@ -70,8 +74,9 @@ jobs:
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           gofmt -d evals/cmd/evals/{global_restore,buffered_owner,buffered_duplicate,replication_backfill,multi_peer_cleanup,mapped_activity,mapped_standalone,mapped_repair,mapped_cold,mapped_exhaust,activity_failover}.go | tee results/format.patch
           go -C evals build -o ../bin/evals ./cmd/evals
-          go -C go build -o "$GO_SERVER" ./cmd/server
-          go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - &go-tools
+        uses: ./.github/actions/go-server-tools
+        if: env.BUILD_HERE == 'true'
       - &toolchain
         working-directory: rust
         if: env.BUILD_HERE == 'true'
@@ -120,7 +125,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        promoted: ${{ fromJSON(needs.build.outputs.scenarios || format('[{0}]', toJSON(inputs.promoted || 'mapped-delta'))) }}
+        promoted: ${{ fromJSON(needs.build.outputs.scenarios || format('[{0}]', toJSON(inputs.promoted))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ (matrix.promoted == 'mapped-repeat') && 50 || (matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust') && 45 || 35 }}
     services:
@@ -182,6 +187,7 @@ jobs:
       - *checkout
       - *setup-go
       - *build-go
+      - *go-tools
       - *toolchain
       - *rust-cache
       - *build-rust
