@@ -137,6 +137,7 @@ Four things that broke the live test, none in the retry code:
 | 5f7d496a4 | [52638267518](https://github.com/auenkr/temporal-rs/actions/runs/52638267518) | CI: all evals combinations passed. `check` is red on formatting, since corrected, and on `nexus_cancel.rs`, which this work does not touch |
 | cf8d81f25 | [52654980032](https://github.com/auenkr/temporal-rs/actions/runs/52654980032) | CI `check`: build and tests pass; formatting and Clippy are red only in `nexus_cancel.rs`. Clippy stops there, so `temporal-server` is not fully linted |
 | 7b8e97f29 | [52657546248](https://github.com/auenkr/temporal-rs/actions/runs/52657546248) | `scheduler_ready_*`: eight ready starts with Go alone, Rust to Go, Go to Rust, Go to Rust to Go and Rust to Go to Rust, all passed. This is 3f2289cc3 without the retry scenarios |
+| 3f2289cc3 | [52657550301](https://github.com/auenkr/temporal-rs/actions/runs/52657550301) | The whole `scheduler_update_handoff`: the four ready, two due and four retry scenarios passed with Go alone and with the handovers |
 
 Each live run had one iteration for each direction, on PostgreSQL, with a
 maximum of 20 seconds from `config/scheduler-update.yaml`.
