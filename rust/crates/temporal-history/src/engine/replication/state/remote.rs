@@ -22,7 +22,7 @@ enum RootBatch {
     TaskCompletion,
     Termination,
     RunTimeout,
-    StartedRunTimeout,
+    ForceClose,
     DeadlineTimeout,
     NonRetryable,
     Exhausted,
@@ -96,7 +96,7 @@ impl RootBatch {
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
                 Ok(Self::after_schedule(status))
             }
-            (Self::RunTimeout, [start])
+            (Self::RunTimeout | Self::Termination, [start])
                 if last == 5
                     && start.event_id == 3
                     && start.event_type() == EventType::WorkflowTaskStarted =>
@@ -104,9 +104,9 @@ impl RootBatch {
                 if WorkflowTaskStartedEventAttributes::of(start)?.scheduled_event_id != 2 {
                     return Err(invalid());
                 }
-                Ok(Self::StartedRunTimeout)
+                Ok(Self::ForceClose)
             }
-            (Self::StartedRunTimeout, [failed, close])
+            (Self::ForceClose, [failed, close])
                 if failed.event_type() == EventType::WorkflowTaskFailed =>
             {
                 let task = WorkflowTaskFailedEventAttributes::of(failed)?;
@@ -116,7 +116,7 @@ impl RootBatch {
                 {
                     return Err(invalid());
                 }
-                Self::RunTimeout.validate(
+                Self::after_schedule(status).validate(
                     std::slice::from_ref(close),
                     status,
                     last,
@@ -177,6 +177,7 @@ impl RootBatch {
             }
             (Self::Termination, [close])
                 if close.event_id == last
+                    && expected_successor.is_empty()
                     && close.event_type() == EventType::WorkflowExecutionTerminated =>
             {
                 WorkflowExecutionTerminatedEventAttributes::of(close)?;
@@ -665,6 +666,7 @@ impl WorkflowApi {
                 status,
                 WorkflowExecutionStatus::Failed
                     | WorkflowExecutionStatus::Canceled
+                    | WorkflowExecutionStatus::Terminated
                     | WorkflowExecutionStatus::TimedOut
             );
         if (chain || standalone_timeout)
@@ -693,7 +695,13 @@ impl WorkflowApi {
             || standalone_timeout
             || (workflow_tail && !info.has_retry_policy);
         match execution.status() {
-            WorkflowExecutionStatus::Terminated if last.event_id == 3 => {}
+            WorkflowExecutionStatus::Terminated if !successor && last.event_id == 3 => {}
+            WorkflowExecutionStatus::Terminated
+                if !fork
+                    && !scheduled
+                    && !info.has_retry_policy
+                    && info.attempt == 1
+                    && matches!(last.event_id, 3 | 5) => {}
             WorkflowExecutionStatus::TimedOut if last.event_id == 3 && timeout_close => {}
             WorkflowExecutionStatus::TimedOut
                 if last.event_id == 5 && timeout_close && (cron_timeout || !scheduled) => {}
@@ -871,6 +879,18 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let workflow_initiated = start.initiator() == ContinueAsNewInitiator::Workflow;
+        if status == WorkflowExecutionStatus::Terminated
+            && (successor || last.event_id == 5)
+            && (start.attempt != 1
+                || execution.first_execution_run_id != info.first_execution_run_id
+                || !info.transition_history.is_empty()
+                || start.retry_policy.is_some()
+                || !start.cron_schedule.is_empty()
+                || start.continued_failure.is_some()
+                || (!successor && start.initiator() != ContinueAsNewInitiator::Unspecified))
+        {
+            return Err(Error::invalid_argument("invalid termination ancestry"));
+        }
         if cron {
             if !cron_run(start)
                 || start.cron_schedule != info.cron_schedule
@@ -1317,6 +1337,27 @@ mod tests {
             );
             assert!(check(ContinueAsNewInitiator::Retry, status, last).is_err());
         }
+    }
+
+    #[test]
+    fn forced_termination_requires_terminal_link_and_matching_status() {
+        let check = |status, next: &str| {
+            let failed = event(
+                4,
+                WorkflowTaskFailedEventAttributes {
+                    scheduled_event_id: 2,
+                    started_event_id: 3,
+                    cause: WorkflowTaskFailedCause::ForceCloseCommand as i32,
+                    ..Default::default()
+                },
+            );
+            let close = event(5, WorkflowExecutionTerminatedEventAttributes::default());
+            RootBatch::ForceClose.validate(&[failed, close], status, 5, next)
+        };
+        let terminated = WorkflowExecutionStatus::Terminated;
+        assert_eq!(check(terminated, "").unwrap(), RootBatch::Closed);
+        assert!(check(terminated, "next").is_err());
+        assert!(check(WorkflowExecutionStatus::TimedOut, "").is_err());
     }
 
     #[test]

@@ -124,7 +124,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW:
 			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
-			if len(want.Events) != 3 {
+			if len(want.Events) != 3 && len(want.Events) != 5 {
 				return fmt.Errorf("unexpected termination length %d", len(want.Events))
 			}
 		default:
@@ -182,7 +182,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	combined := unlimited || cronTypes || tail == "cron-policy-success" || tail == "cron-policy-failure" || tail == "cron-policy-timeout"
 	cron := combined || tail == "cron" || tail == "cron-failure" || tail == "cron-mixed" || tail == "cron-timeout" || tail == "cron-result-timeout"
 	threeRuns := tail == "timeout-retry" || tail == "cron-mixed" || tail == "cron-result-timeout" || (combined && !cronListed && tail != "cron-policy-success")
-	focusedTail := cron || expiry || tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted" || tail == "timeout-root"
+	includeRoot := tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
+	focusedTail := cron || expiry || includeRoot || tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
 	if focusedTail {
@@ -284,7 +285,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		}
 		scenarios = orders
 	}
-	if tail == "timeout-root" || (expiry && tail != "cutoff-continue") {
+	if includeRoot {
 		scenarios = append(scenarios, delivery{"continue", []int{0}})
 	}
 	for _, scenario := range scenarios {
@@ -441,7 +442,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			wantReads = 24 * 4
 		} else if remainingOrders {
 			wantReads = 22 * 4
-		} else if tail == "timeout-root" || (expiry && tail != "cutoff-continue") {
+		} else if includeRoot {
 			wantReads = 1 + 2*2 + 6*3
 		} else if threeRuns {
 			wantReads = 6 * 3
@@ -831,7 +832,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			req.RetryPolicy.MaximumInterval = durationpb.New(2 * time.Second)
 		}
 	}
-	startedTimeout := strings.HasPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
+	startedTask := strings.HasPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
 	if cronTimeout {
 		req.WorkflowRunTimeout = durationpb.New(2 * time.Second)
 		req.WorkflowTaskTimeout = durationpb.New(time.Second)
@@ -897,9 +898,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			req.RetryPolicy = cutoffPolicy
 		}
 	}
-	if startedTimeout && (cronTimeout || rootTimeout || (listed && size == 1)) {
+	if startedTask && (cronTimeout || rootTimeout || (listed && size == 1)) {
 		req.WorkflowTaskTimeout = req.WorkflowRunTimeout
-	} else if startedTimeout && expiry {
+	} else if startedTask && expiry {
 		req.WorkflowTaskTimeout = req.WorkflowExecutionTimeout
 	}
 	resp, err := active.workflow.StartWorkflowExecution(ctx, req)
@@ -930,23 +931,32 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				cronState = enums.RETRY_STATE_NON_RETRYABLE_FAILURE
 			}
 		}
-		if cronTimer || rootTimeout || (index == size-1 && (kind == "continue-timeout" || expiry || listed)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
+		terminate := kind == "continue-terminated" && index == size-1
+		if terminate || cronTimer || rootTimeout || (index == size-1 && (kind == "continue-timeout" || expiry || listed)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
 			count := 3
-			if startedTimeout {
-				// Hold the task open so the run timer must force-close it.
+			if startedTask {
 				task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
 				if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) || len(task.GetTaskToken()) == 0 {
-					return nil, fmt.Errorf("%s timeout poll %v: %v", kind, item.run, err)
+					return nil, fmt.Errorf("%s poll %v: %v", kind, item.run, err)
 				}
 				count = 5
 			}
-			err := awaitRestore(ctx, "source run timeout", func(call context.Context) error {
+			if terminate {
+				_, err := active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{
+					Namespace: name, WorkflowExecution: item.run, Identity: req.Identity,
+					Reason: item.run.RunId, Details: successorInput(),
+				})
+				if err != nil {
+					return nil, err
+				}
+			}
+			err := awaitRestore(ctx, "source run close", func(call context.Context) error {
 				events, err := fullLocalHistory(call, active.workflow, name, item.run)
 				if err != nil {
 					return err
 				}
 				if len(events.Events) != count || events.Events[1].GetWorkflowTaskScheduledEventAttributes() == nil {
-					return fmt.Errorf("waiting for timeout: %v", events)
+					return fmt.Errorf("waiting for close: %v", events)
 				}
 				item.events = events
 				return nil
@@ -954,12 +964,19 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			if err != nil {
 				return nil, err
 			}
-			if startedTimeout {
+			if startedTask {
 				started := item.events.Events[2].GetWorkflowTaskStartedEventAttributes()
 				failed := item.events.Events[3].GetWorkflowTaskFailedEventAttributes()
 				if started.GetScheduledEventId() != 2 || failed.GetScheduledEventId() != 2 || failed.GetStartedEventId() != 3 || failed.GetCause() != enums.WORKFLOW_TASK_FAILED_CAUSE_FORCE_CLOSE_COMMAND {
-					return nil, fmt.Errorf("unexpected timeout task history: %v", item.events)
+					return nil, fmt.Errorf("unexpected force-close history: %v", item.events)
 				}
+			}
+			if terminate {
+				ended := item.events.Events[count-1].GetWorkflowExecutionTerminatedEventAttributes()
+				if ended.GetReason() != item.run.RunId || ended.GetIdentity() != req.Identity || !proto.Equal(ended.GetDetails(), successorInput()) {
+					return nil, fmt.Errorf("unexpected termination: %v", item.events)
+				}
+				break
 			}
 			timeoutEvent := item.events.Events[count-1]
 			close := timeoutEvent.GetWorkflowExecutionTimedOutEventAttributes()
@@ -1062,7 +1079,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				next.WorkflowTaskTimeout = durationpb.New(2 * time.Second)
 				next.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: int32(size - 1)}
 			}
-			if next := outcome.GetContinueAsNewWorkflowExecutionCommandAttributes(); startedTimeout && next.WorkflowRunTimeout != nil {
+			if next := outcome.GetContinueAsNewWorkflowExecutionCommandAttributes(); startedTask && next.WorkflowRunTimeout != nil {
 				next.WorkflowTaskTimeout = next.WorkflowRunTimeout
 			}
 		}
