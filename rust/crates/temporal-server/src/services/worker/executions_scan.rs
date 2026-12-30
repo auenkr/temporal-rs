@@ -88,10 +88,20 @@ mod tests {
                 if !self.recovered.load(Ordering::SeqCst) {
                     return match self.change {
                         PolicyChange::Missing => Err(ServiceError::namespace_not_found(id)),
-                        PolicyChange::Transient => Err(ServiceError::unavailable("metadata outage")),
+                        PolicyChange::Transient => {
+                            Err(ServiceError::unavailable("metadata outage"))
+                        }
                         PolicyChange::Extended => {
                             let mut record = self.sql.get_namespace(lookup).await?;
-                            record.namespace.config.as_mut().unwrap().retention.as_mut().unwrap().seconds = 20 * 86400;
+                            record
+                                .namespace
+                                .config
+                                .as_mut()
+                                .unwrap()
+                                .retention
+                                .as_mut()
+                                .unwrap()
+                                .seconds = 20 * 86400;
                             record.notification_version += 1;
                             Ok(record)
                         }
@@ -356,8 +366,13 @@ mod tests {
                 assert_eq!(report, std::fs::read_to_string(expected).unwrap());
                 println!("deep={deep}\n{report}");
                 if deep {
-                    for change in [PolicyChange::Missing, PolicyChange::Transient, PolicyChange::Extended] {
-                        let changed = std::fs::read_to_string(format!("{path}.{change:?}")).unwrap();
+                    for change in [
+                        PolicyChange::Missing,
+                        PolicyChange::Transient,
+                        PolicyChange::Extended,
+                    ] {
+                        let changed =
+                            std::fs::read_to_string(format!("{path}.{change:?}")).unwrap();
                         assert_eq!(changed.lines().count(), 12);
                         assert!(!changed.contains(" true "));
                         let store = Arc::new(MetadataFault {

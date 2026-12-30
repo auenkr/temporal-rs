@@ -1,6 +1,10 @@
 //! SQL has no ListConcreteExecutions. Read only the fixture keys supplied at startup.
 use chrono::{TimeDelta, Utc};
-use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use temporal_common::{
     error::{ErrorKind, ServiceError},
     metrics::{CounterDef, Handler, Tag, Unit},
@@ -15,7 +19,9 @@ use temporal_persistence::{
 };
 use temporal_proto::temporal::{
     api::{common::v1::WorkflowExecution, enums::v1::NamespaceState},
-    server::api::{adminservice::v1::DeleteWorkflowExecutionRequest, enums::v1::WorkflowExecutionState},
+    server::api::{
+        adminservice::v1::DeleteWorkflowExecutionRequest, enums::v1::WorkflowExecutionState,
+    },
 };
 use temporal_workflow::{ActivityContext, Error};
 use uuid::Uuid;
@@ -189,7 +195,10 @@ impl Scan {
                         true,
                     ));
                 }
-                let version = state.execution_info.version_histories.as_ref()
+                let version = state
+                    .execution_info
+                    .version_histories
+                    .as_ref()
                     .and_then(|v| v.histories.get(v.current_version_history_index as usize))
                     .filter(|v| !v.items.is_empty());
                 // Keep the manifest's namespace ID pinned, but resolve policy at validation time.
@@ -198,11 +207,19 @@ impl Scan {
                     && state.execution_info.last_update_time.is_some()
                 {
                     match self.namespaces.by_id(&key.namespace_id).await {
-                        Ok(current) if current.id() == key.namespace_id && current.name() == self.namespace
-                            && current.state() == NamespaceState::Registered => Some(current),
+                        Ok(current)
+                            if current.id() == key.namespace_id
+                                && current.name() == self.namespace
+                                && current.state() == NamespaceState::Registered =>
+                        {
+                            Some(current)
+                        }
                         Ok(_) => None,
                         Err(error) => {
-                            if !matches!(error.kind(), ErrorKind::NotFound(_) | ErrorKind::NamespaceNotFound(_)) {
+                            if !matches!(
+                                error.kind(),
+                                ErrorKind::NotFound(_) | ErrorKind::NamespaceNotFound(_)
+                            ) {
                                 SKIPS.with(&metrics).record(1);
                                 deferred = Some(read_error(error));
                             }
@@ -215,12 +232,14 @@ impl Scan {
                 let mut tags = super::validate(&state, Utc::now(), |_| {
                     let current = policy.as_ref().ok_or("namespace policy unavailable")?;
                     let buffer = keys::EXECUTION_DATA_DURATION_BUFFER.get(&self.config).get();
-                    Ok(TimeDelta::nanoseconds(current.retention().0.saturating_add(buffer.0)))
+                    Ok(TimeDelta::nanoseconds(
+                        current.retention().0.saturating_add(buffer.0),
+                    ))
                 })
-                    .unwrap_or_else(|reason| {
-                        tracing::warn!(%wf,reason,"execution validation unavailable");
-                        Vec::new()
-                    });
+                .unwrap_or_else(|reason| {
+                    tracing::warn!(%wf,reason,"execution validation unavailable");
+                    Vec::new()
+                });
                 if tags.is_empty()
                     && keys::EXECUTION_SCANNER_HISTORY_EVENT_ID_VALIDATOR
                         .get(&self.config)
@@ -314,7 +333,11 @@ mod tests {
         let config = Collection::new(client.clone());
         let _host = client.override_setting(&keys::EXECUTION_SCANNER_PER_HOST_QPS, 2);
         let _shard = client.override_setting(&keys::EXECUTION_SCANNER_PER_SHARD_QPS, 1);
-        let inventory = Inventory((1..=3).map(|id| (id, String::new(), String::new())).collect());
+        let inventory = Inventory(
+            (1..=3)
+                .map(|id| (id, String::new(), String::new()))
+                .collect(),
+        );
         let limits = inventory.limiters(&config);
         let now = Utc::now();
         let decisions = [1, 1, 2, 3].map(|id| limits[&id].allow_n(now, 1));
