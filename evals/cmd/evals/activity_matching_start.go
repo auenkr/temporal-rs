@@ -37,6 +37,7 @@ type retriedActivity struct {
 	together    int // activities of the workflow
 	queue       *tq.TaskQueue
 	first, last *wf.PollActivityTaskQueueResponse
+	lastVersion int64
 	beat        *commonpb.Payloads
 	stamp       int32
 	renewed     bool // whether the latest retry incremented the stamp
@@ -231,6 +232,7 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 			a.first = got
 		}
 		a.last = got
+		a.lastVersion = version
 		return nil
 	}
 	// Records a heartbeat and fails the attempt.
@@ -546,15 +548,37 @@ func activityMatchingStart(ctx context.Context, active, standby *restoreCluster,
 		_, err := active.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: name, TaskToken: token, Identity: a.id, Result: a.beat})
 		return err
 	}
-	for _, token := range [][]byte{moved.first.TaskToken, second.TaskToken, waiting.first.TaskToken} {
-		if err := complete(token, moved); status.Code(err) != codes.NotFound {
-			return fmt.Errorf("completed a superseded attempt: %w", err)
+	for _, stale := range []*wf.PollActivityTaskQueueResponse{moved.first, second, waiting.first, returning.first} {
+		details := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("superseded")}}}
+		_, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{
+			Namespace: name, TaskToken: stale.TaskToken, Identity: "stale-worker", Details: details,
+		})
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("stale heartbeat %s attempt %d: %v", stale.ActivityId, stale.Attempt, err)
+		}
+		_, err = active.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{
+			Namespace: name, TaskToken: stale.TaskToken, Identity: "stale-worker", LastHeartbeatDetails: details,
+			Failure: &failure.Failure{Message: "superseded", FailureInfo: &failure.Failure_ApplicationFailureInfo{
+				ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "temporary"},
+			}},
+		})
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("stale failure %s attempt %d: %v", stale.ActivityId, stale.Attempt, err)
+		}
+		if _, err := active.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
+			Namespace: name, TaskToken: stale.TaskToken, Identity: "stale-worker", Result: details,
+		}); status.Code(err) != codes.NotFound {
+			return fmt.Errorf("stale completion %s attempt %d: %v", stale.ActivityId, stale.Attempt, err)
 		}
 	}
-	if err := complete(returning.first.TaskToken, returning); status.Code(err) != codes.NotFound {
-		return fmt.Errorf("completed a superseded attempt: %w", err)
-	}
 	all := []*retriedActivity{moved, waiting, returning}
+	for _, a := range all {
+		for cell := range cells {
+			if _, err := settled(cell, a, a.last.Attempt, true, a.lastVersion); err != nil {
+				return err
+			}
+		}
+	}
 	for _, a := range all {
 		if err := complete(a.last.TaskToken, a); err != nil {
 			return fmt.Errorf("complete %s: %w", a.id, err)
