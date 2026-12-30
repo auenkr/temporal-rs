@@ -29,11 +29,24 @@ The Go predecessor config scoped 15m to `evals-restore-target` / `unpolled`. Bot
 
 All 20 SHA-256 checks passed. Artifact `lag-products.sha256` prefixes are `dac3ac48f607` Go server, `0b283f57c049` SQL tool, `fe0abc4d27e4` Rust server, `074f21247c3b` Go launcher and `a8ef02d2bd0a` Rust launcher. One build set served all arms. Job time 31m18s (03:42:24–04:13:42 UTC), test step 25m03s. No full-run speedup claim because one arm stopped early.
 
-## Rust predecessor follow-up (not dispatched)
+## Rust predecessor follow-up
 
 Rust FIFO `fifo_reader.rs` initializes `last_deletion` at reader creation. `maybe_delete` checks the ack gap and `task_delete_interval()` (default 15s). The replacement fixture now gives the active Rust Matching predecessor the same isolated 15m queue override as Go. Only the cloned launch environment changes. Standby, Worker, other services and the original dynamic config remain untouched. The successor receives the original config regardless of language. The final `traffic-75` check now also fails if a cut row remains after fresh work. No forced deletion, synthetic row or runtime change.
 
-For focused validation, select `rust-matching-replace` once. Check both arm configs, nonempty cut, identical offline keys and payloads, original successor config, range advance, monotonic ack, no stale delivery, 32 fresh completions per arm and zero cut rows at 75s. Use `matching-replace-paired` instead if all four arms are needed. The Rust override and new final assertion are unverified until a new run.
+## Verified paired result
+
+[Run 52677818644](https://github.com/auenkr/temporal-rs/actions/runs/52677818644/job/163024350081) passed all four arms. Artifact `restore-live` 18212705474 records revision `4054f46a25f3b75ac6d886a6fc5a841eb41aac4a` and Go `6f1263af4e13f70502187053004d4680d582e043`. Each arm has its own `<predecessor>/<successor>/lifecycle.log`. Counts are original physical rows at or below persisted ack.
+
+| Matching | Cut | Offline | Successor | After traffic (0/15/30/75s) | Test time |
+| --- | ---: | ---: | ---: | --- | ---: |
+| Go → Go | 7 | 7 | 7 | 0/0/0/0 | 404.32s |
+| Go → Rust | 7 | 7 | 7 | 0/0/0/0 | 391.98s |
+| Rust → Go | 7 | 7 | 7 | 0/0/0/0 | 402.73s |
+| Rust → Rust | 7 | 7 | 7 | 0/0/0/0 | 403.13s |
+
+Every arm logged the original `evals/config/global-restore.yaml` successor path after the scoped 15m predecessor setting. All seven original keys and payloads survived SIGKILL in each arm. The mandatory 75s checks passed for row absence, increased ownership range and positive fresh traffic on each cut partition. No sampled ack regressed. In total 96 bounded pre/post polls yielded no stale task and 128 distinct fresh tasks completed with no extra delivery. This verifies V1 takeover with controlled predecessor retention, not default predecessor cleanup timing.
+
+All 20 checksum comparisons passed against `lag-products.sha256`. SHA-256 prefixes for Go server `dac3ac48f607`, SQL tool `0b283f57c049` and Rust server `fe0abc4d27e4` match the prior run. The distinct updated launchers were Go `6f2988846435` and Rust `2a10f767bb0a`. One build set served the four arms. The job took 32m50s (04:18:17–04:51:07 UTC), including 26m51s for the test step. That is 4m59s less runner time than the two earlier standalone jobs combined (37m49s), an observation across different revisions and runner conditions, not a controlled benchmark.
 
 ## Original focused test proposal
 
