@@ -340,3 +340,28 @@ tests. Both implementations returned OK, Aborted with RetryReplicationFailure
 from 3/1 to 0/0, then OK. After every call both local histories matched,
 the running successor retained ownership and the execution, current, old
 history tree and node row identities were unchanged within each phase.
+
+## Reuse after completion and failure
+
+Pinned Go's NDC new-workflow transaction checks whether the current run is
+running, not whether its status is Terminated. Rust's root replacement path
+previously excluded Completed and Failed. It now admits those two statuses
+under the existing same-version, strictly newer clock and conditional
+UpdateCurrent checks. A recorded successor ID also blocks this independent
+root path. No running, continued-as-new, canceled, timed-out, reset or
+cross-version replacement behavior was added.
+
+Dispatch `existing_snapshot=true` and `reuse_outcomes=completed_and_failed`
+or select either outcome individually. Termination remains the default.
+The workflow task returns the run ID as its result or as details of a
+non-retryable application failure. The probe verifies the exact old history,
+including that payload, and the newer running owner before and after
+replacing standby History. The stale RPC uses a synthetic 4/1 tip against
+the real 5/1 tip; the retry detail must identify the stored tip.
+
+[Run 52775863467](https://github.com/auenkr/temporal-rs/actions/runs/52775863467)
+on 179bce411 passed both statuses in both replacement directions, formatting
+and four receiver tests in each Rust-first job. All three positions advanced
+from 1048596 to 1048597 with five events. Each receiver returned OK, Aborted
+with retry from 5/1 to 0/0, then OK without changing the checked SQL rows
+or displacing the new run. The earlier termination case was not rerun.
