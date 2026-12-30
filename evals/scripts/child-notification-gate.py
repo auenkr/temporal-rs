@@ -1,4 +1,4 @@
-"""Instrument only disposable Actions builds, immediately before parent delivery."""
+"""Pause disposable Actions builds before parent delivery or after its reply."""
 import json
 import os
 from pathlib import Path
@@ -43,6 +43,43 @@ rust_gate = r'''
                     }
                 }
 '''
+if os.getenv("REAPPLY_CHILD_ACK") == "true":
+    # Preserve the RPC result and the normal transfer executor's handling of it.
+    split = g.index("switch err.(type)", g.index(go_site))
+    status = r'''
+            reply := "unexpected"
+            if err == nil { reply = "ok" }
+            if _, missing := err.(*serviceerror.NotFound); missing { reply = "not-found" }
+            if writeErr := os.WriteFile(fmt.Sprintf("%s.reply.%d.%d", hold, os.Getpid(), task.GetTaskID()), []byte(reply), 0600); writeErr != nil {
+                return writeErr
+            }
+'''
+    gate_code = go_gate.replace("path :=", status + "path :=")
+    g = g[:split] + gate_code.replace("@DIR@", str(gate)) + g[split:]
+    go_gate = ""
+    start = r.index("CloseTransfer::Notify(req) => self", r.index(rust_site))
+    end = r.index("CloseTransfer::Terminate(req)", start)
+    call = r[start:end].split("=> ", 1)[1].strip().removesuffix(",")
+    status = r'''
+                        let reply = match &answer {
+                            Ok(()) => "ok",
+                            Err(e) if e.code() == tonic::Code::NotFound => "not-found",
+                            _ => "unexpected",
+                        };
+                        let path = format!("{hold}.reply.{}.{}", std::process::id(), task.task_id);
+                        std::fs::write(path, reply).unwrap();
+'''
+    pause = rust_gate[rust_gate.index("let hold ="):rust_gate.rindex("}")]
+    pause = pause.replace("let marker =", status + "let marker =")
+    r = r[:start] + """
+                    CloseTransfer::Notify(req) => {
+                        let run = req.child_execution.as_ref().unwrap().run_id.clone();
+                        let answer = """ + call + ";\n" + pause.replace("@DIR@", str(gate)) + """
+                        answer
+                    },
+""" + r[end:]
+    rust_gate = ""
+
 overlay = root / "child-transfer.go"
 g = g.replace('import (', 'import (\n"os"\n"time"', 1)
 overlay.write_text(g.replace(go_site, go_gate.replace("@DIR@", str(gate)) + go_site))
