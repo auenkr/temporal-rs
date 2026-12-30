@@ -209,3 +209,11 @@ its desired time to the leader's close time and releases it for selection.
 The scoped `chain-hourly-` path checks consecutive times and deterministic
 identities even when completion sorting moves the waiting entry first.
 This exercises a two-tick catchup, not two hours of wall-clock timer delivery.
+
+[Focused Actions run 52844401849](https://github.com/auenkr/temporal-rs/actions/runs/52844401849)
+passed on `8d6e2b103` (PostgreSQL, one iteration). Go→Go, Go→Rust,
+Rust→Go and Rust→Rust all reported `skipped=0`, `executions=2`,
+`ordered=true` and `payloads=true`. One action remained before and after
+the swap and after first acknowledgment. Both completions left zero actions,
+two token increments, no pause and no future actions on final Go Describe.
+The second workflow history carried the first workflow's completion result.
