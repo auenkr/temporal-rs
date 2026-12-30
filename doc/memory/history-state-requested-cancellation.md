@@ -100,7 +100,7 @@ snapshot. For direct children this is also the root. The child-start
 initiation ID and version must match across both records. The
 cancellation itself has zero initiation ID, empty cause and
 history-service identity. Apart from the application and run-timeout
-retries below, other retries and cron chains,
+retries and recurring children below, other retry and cron chains,
 requests from the system policy workflow and unflushed buffers remain
 outside this case. The receiver does not fetch the parent history.
 
@@ -216,7 +216,7 @@ force-closed task. The parent-close request must still come from the
 immediate parent, not the retry timer. A linked timeout requires an
 in-progress close and a StartToClose retry in its direct successor.
 The receiver checks both directions against stored neighbors. Negative
-limits, exhausted links, listed timeout types, cron children, unrelated
+limits, exhausted links, listed timeout types, combined cron retries, unrelated
 ancestors and unflushed buffers remain unsupported.
 
 [Focused run 52850564710](https://github.com/auenkr/temporal-rs/actions/runs/52850564710)
@@ -224,3 +224,29 @@ on `46c93123d` passed 23 Rust tests and all 12 comparison jobs. Go and
 Rust each covered 48 delivery orders and 132 run histories. Every case
 retained the canceled child after stale and duplicate deliveries without
 an extra history fetch, including tail-first `[2 0 1]`.
+
+## Recurring cron children
+
+At the same Go pin, the transfer executor copies the cron schedule
+from the child command (`go/service/history/transfer_queue_active_task_executor.go:1985`).
+`go/common/util.go:581` and `:598` set a positive initial backoff and
+cron initiator even for the first run. The child does not use the
+ordinary zero-backoff child start. `go/service/history/workflow/retry.go`
+preserves ancestry, schedule, previous result and continued failure when
+creating subsequent runs. The parent-close sender is still the immediate
+parent and the first child run identifies the whole chain.
+
+Use `cancellation=cron-child` to cover successful recurrences, a failure
+on the first run, and a failure after a successful run. The source closes
+the parent before or during the final scheduled task. Only the canceled
+child can establish ownership. Direct neighbors must agree on ancestry,
+schedule and the link. Success carries the exact completion result;
+failure carries the failure and preserves the prior result. A canceled
+tail can attest to one missing intermediate, not an unrelated chain.
+Cron child timeouts and combined retry policies remain outside this case.
+
+[Focused run 52852386572](https://github.com/auenkr/temporal-rs/actions/runs/52852386572)
+on `bc2a763c8` passed 23 Rust tests and all eight paired jobs. Each
+receiver verified 32 delivery orders and 88 histories, including both
+two-run orders and every three-run permutation. Duplicate and stale
+replays preserved current ownership and stored histories without refetch.
