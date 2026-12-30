@@ -36,12 +36,20 @@ enum RootBatch {
 }
 
 impl RootBatch {
-    fn client_cancel(request: &HistoryEvent) -> Result<()> {
+    fn cancel_request(request: &HistoryEvent) -> Result<()> {
         let attrs = WorkflowExecutionCancelRequestedEventAttributes::of(request)?;
-        if attrs.external_initiated_event_id != 0 || attrs.external_workflow_execution.is_some() {
-            return Err(Error::unavailable("unexpected external cancellation"));
+        match &attrs.external_workflow_execution {
+            None if attrs.external_initiated_event_id == 0 => Ok(()),
+            Some(sender)
+                if attrs.external_initiated_event_id >= 5
+                    && attrs.identity == "history-service"
+                    && !sender.workflow_id.is_empty()
+                    && uuid::Uuid::parse_str(&sender.run_id).is_ok_and(|id| !id.is_nil()) =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::unavailable("invalid cancellation origin")),
         }
-        Ok(())
     }
 
     fn after_schedule(status: WorkflowExecutionStatus) -> Self {
@@ -203,7 +211,7 @@ impl RootBatch {
                     && request.event_id == 3
                     && request.event_type() == EventType::WorkflowExecutionCancelRequested =>
             {
-                Self::client_cancel(request)?;
+                Self::cancel_request(request)?;
                 Ok(Self::CancelRequested)
             }
             (Self::CancelRequested, [start])
@@ -234,7 +242,7 @@ impl RootBatch {
                 if task.scheduled_event_id != 2 || task.started_event_id != 3 {
                     return Err(invalid());
                 }
-                Self::client_cancel(request)?;
+                Self::cancel_request(request)?;
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
                 Ok(Self::TaskStart)
             }
@@ -902,6 +910,22 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
+        if cancellation && info.cancel_requested {
+            let request = batches
+                .iter()
+                .flatten()
+                .find(|event| event.event_type() == EventType::WorkflowExecutionCancelRequested)
+                .ok_or_else(|| Error::unavailable("missing cancellation request"))?;
+            let attrs = WorkflowExecutionCancelRequestedEventAttributes::of(request)?;
+            if let Some(sender) = &attrs.external_workflow_execution
+                && (sender.workflow_id == info.workflow_id
+                    || sender.run_id == execution.run_id
+                    || sender.run_id == info.first_execution_run_id
+                    || sender.run_id == start.continued_execution_run_id)
+            {
+                return Err(Error::invalid_argument("self-referential cancellation"));
+            }
+        }
         let failed_cron = cron && status == WorkflowExecutionStatus::Failed;
         let failure = if failed_cron {
             let batch = batches.last().expect("validated history");
@@ -1546,7 +1570,33 @@ mod tests {
     }
 
     #[test]
-    fn client_cancel_rejects_external_requests_and_wrong_schedule() {
+    fn external_cancel_requires_complete_sender_and_initiation() {
+        let check = |workflow: &str, run: &str, initiated, identity: &str| {
+            let request = event(
+                3,
+                WorkflowExecutionCancelRequestedEventAttributes {
+                    external_workflow_execution: Some(WorkflowExecution {
+                        workflow_id: workflow.into(),
+                        run_id: run.into(),
+                    }),
+                    external_initiated_event_id: initiated,
+                    identity: identity.into(),
+                    ..Default::default()
+                },
+            );
+            RootBatch::cancel_request(&request)
+        };
+        let run = "f0000000-0000-4000-8000-000000000001";
+        let service = "history-service";
+        assert!(check("sender", run, 5, service).is_ok());
+        assert!(check("sender", run, 0, service).is_err());
+        assert!(check("sender", "invalid", 5, service).is_err());
+        assert!(check("", run, 5, service).is_err());
+        assert!(check("sender", run, 5, "client").is_err());
+    }
+
+    #[test]
+    fn client_cancel_rejects_partial_requests_and_wrong_schedule() {
         let status = WorkflowExecutionStatus::Canceled;
         let check = |external, scheduled| {
             let request = event(

@@ -182,7 +182,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	combined := unlimited || cronTypes || tail == "cron-policy-success" || tail == "cron-policy-failure" || tail == "cron-policy-timeout"
 	cron := combined || tail == "cron" || tail == "cron-failure" || tail == "cron-mixed" || tail == "cron-timeout" || tail == "cron-result-timeout"
 	threeRuns := tail == "timeout-retry" || tail == "cron-mixed" || tail == "cron-result-timeout" || (combined && !cronListed && tail != "cron-policy-success")
-	cancellation := tail == "requested-canceled-tail" || tail == "canceled-tail"
+	cancellation := tail == "external-canceled-tail" || tail == "requested-canceled-tail" || tail == "canceled-tail"
 	includeRoot := cancellation || tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
 	focusedTail := cron || expiry || includeRoot || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
 	var takeover []func() error
@@ -800,6 +800,53 @@ type snapshotRun struct {
 	branches *versions.VersionHistories
 }
 
+func requestSnapshotCancellation(ctx context.Context, active *restoreCluster, name, ns string, target *common.WorkflowExecution) (*common.WorkflowExecution, error) {
+	req := smokeStartRequest(name)
+	req.WorkflowId = shardOnePrefixed(ns, "snapshot-requester-")
+	started, err := active.workflow.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	sender := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+	task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+	if err != nil || !proto.Equal(task.GetWorkflowExecution(), sender) || len(task.GetTaskToken()) == 0 {
+		return nil, fmt.Errorf("requester poll %v: %v", sender, err)
+	}
+	cancel := &command.Command{
+		CommandType: enums.COMMAND_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION,
+		Attributes: &command.Command_RequestCancelExternalWorkflowExecutionCommandAttributes{
+			RequestCancelExternalWorkflowExecutionCommandAttributes: &command.RequestCancelExternalWorkflowExecutionCommandAttributes{
+				WorkflowId: target.WorkflowId, RunId: target.RunId, Reason: target.RunId,
+			},
+		},
+	}
+	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+		Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken, Commands: []*command.Command{cancel},
+	}); err != nil {
+		return nil, err
+	}
+	if err := awaitRestore(ctx, "external cancel acknowledgement", func(call context.Context) error {
+		events, err := fullLocalHistory(call, active.workflow, name, sender)
+		if err != nil {
+			return err
+		}
+		if len(events.Events) < 6 {
+			return fmt.Errorf("waiting for acknowledgement: %v", events)
+		}
+		init := events.Events[4].GetRequestCancelExternalWorkflowExecutionInitiatedEventAttributes()
+		ack := events.Events[5].GetExternalWorkflowExecutionCancelRequestedEventAttributes()
+		if init.GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(init.GetWorkflowExecution(), target) ||
+			ack.GetInitiatedEventId() != 5 || !proto.Equal(ack.GetWorkflowExecution(), target) {
+			return fmt.Errorf("unexpected external cancellation: %v", events)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	_, err = active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: sender, Reason: "request acknowledged"})
+	return sender, err
+}
+
 func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, kind string, size int) ([]*snapshotRun, error) {
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
@@ -937,7 +984,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		}
 		delayed := kind == "continue-delayed-terminated"
 		terminate := (kind == "continue-terminated" || delayed) && index == size-1
-		requested := kind == "continue-requested-canceled" && index == size-1
+		external := kind == "continue-external-canceled"
+		requested := (external || kind == "continue-requested-canceled") && index == size-1
+		var sender *common.WorkflowExecution
 		if requested || (terminate && !delayed && !startedTask) {
 			if err := awaitRestore(ctx, "source task scheduled", func(call context.Context) error {
 				events, err := fullLocalHistory(call, active.workflow, name, item.run)
@@ -960,13 +1009,20 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 					return nil, fmt.Errorf("%s initial poll %v: %v", kind, item.run, err)
 				}
 			}
-			for range 2 {
-				_, err := active.workflow.RequestCancelWorkflowExecution(ctx, &wf.RequestCancelWorkflowExecutionRequest{
-					Namespace: name, WorkflowExecution: item.run, Identity: req.Identity,
-					FirstExecutionRunId: old.run.RunId, RequestId: item.run.RunId, Reason: item.run.RunId,
-				})
+			if external {
+				sender, err = requestSnapshotCancellation(ctx, active, name, ns, item.run)
 				if err != nil {
 					return nil, err
+				}
+			} else {
+				for range 2 {
+					_, err := active.workflow.RequestCancelWorkflowExecution(ctx, &wf.RequestCancelWorkflowExecutionRequest{
+						Namespace: name, WorkflowExecution: item.run, Identity: req.Identity,
+						FirstExecutionRunId: old.run.RunId, RequestId: item.run.RunId, Reason: item.run.RunId,
+					})
+					if err != nil {
+						return nil, err
+					}
 				}
 			}
 			if held != nil {
@@ -1157,7 +1213,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				}
 			}
 			cancel := item.events.Events[requestIndex].GetWorkflowExecutionCancelRequestedEventAttributes()
-			if cancel.GetCause() != item.run.RunId || cancel.GetIdentity() != req.Identity {
+			identity, initiated := req.Identity, int64(0)
+			if external {
+				identity, initiated = "history-service", 5
+			}
+			if cancel.GetCause() != item.run.RunId || cancel.GetIdentity() != identity || cancel.GetExternalInitiatedEventId() != initiated || !proto.Equal(cancel.GetExternalWorkflowExecution(), sender) {
 				return nil, fmt.Errorf("unexpected cancellation request: %v", item.events)
 			}
 		}
