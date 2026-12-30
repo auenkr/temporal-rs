@@ -173,6 +173,9 @@ func resetChildRedirect(suite context.Context, active *restoreCluster, db *worke
 		if err := swapPendingChild(suite, ctx, active, db, parent, base, current, execution, target, deleted, hold); err != nil {
 			return err
 		}
+		if recovered, err := fullLocalHistory(ctx, c, name, execution); err != nil || !proto.Equal(closed, recovered) {
+			return fmt.Errorf("committed child history changed: %v", err)
+		}
 		if err := os.Remove(hold); err != nil {
 			return err
 		}
@@ -316,8 +319,40 @@ WHERE e.run_id=decode('%x','hex') AND pc.status=1 AND kc.status=%d AND e.next_ev
 			return fmt.Errorf("recovered task=%d expected=%d: %v", id, taskID, err)
 		}
 	}
-	if after, _, err := snapshot(); err != nil || before != after {
-		return fmt.Errorf("pending child linkage changed during replacement: %v", err)
+	after, _, err := snapshot()
+	if err != nil {
+		return err
+	}
+	if before != after {
+		// Go can redrive the parent's StartChild task and refresh the closed
+		// child's task generation. Require evidence of that specific refresh.
+		if hold == "" || target != "GO_SERVER" {
+			return fmt.Errorf("pending child linkage changed during replacement")
+		}
+		old, fresh := strings.Split(before, "|"), strings.Split(after, "|")
+		if len(old) != 4 || len(fresh) != 4 || old[0] != fresh[0] || old[1] != fresh[1] || old[3] != fresh[3] {
+			return fmt.Errorf("parent or pending entry changed during refresh")
+		}
+		var a, b persistence.WorkflowExecutionInfo
+		prev, _ := hex.DecodeString(old[2])
+		next, _ := hex.DecodeString(fresh[2])
+		if proto.Unmarshal(prev, &a) != nil || proto.Unmarshal(next, &b) != nil || !proto.Equal(a.ParentClock, b.ParentClock) || a.ParentNamespaceId != b.ParentNamespaceId || b.TaskGenerationShardClockTimestamp <= a.TaskGenerationShardClockTimestamp {
+			return fmt.Errorf("unexpected child change generation=%d -> %d", a.TaskGenerationShardClockTimestamp, b.TaskGenerationShardClockTimestamp)
+		}
+		log, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", "active-reset-sdk-GO_SERVER.log"))
+		found := false
+		for _, line := range strings.Split(string(log), "\n") {
+			if strings.Contains(line, "Refreshing terminal child workflow to recover completion notification") && strings.Contains(line, child.RunId) && strings.Contains(line, current.RunId) {
+				found = true
+				if err := os.WriteFile(hold+".refresh", []byte(line), 0600); err != nil {
+					return err
+				}
+			}
+		}
+		if err != nil || !found {
+			return fmt.Errorf("no matching Go refresh log: %v", err)
+		}
+		fmt.Printf("verified terminal refresh child=%s generation=%d->%d\n", child.RunId, a.TaskGenerationShardClockTimestamp, b.TaskGenerationShardClockTimestamp)
 	}
 	fmt.Printf("child linkage preserved target=%s deleted=%t original=%s current=%s child=%s version=%d\n", target, deleted, base.RunId, current.RunId, child.RunId, version)
 	return nil
