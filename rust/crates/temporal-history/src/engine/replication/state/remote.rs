@@ -22,6 +22,14 @@ enum RootBatch {
 }
 
 impl RootBatch {
+    fn after_schedule(status: WorkflowExecutionStatus) -> Self {
+        match status {
+            WorkflowExecutionStatus::Terminated => Self::Termination,
+            WorkflowExecutionStatus::TimedOut => Self::RunTimeout,
+            _ => Self::TaskStart,
+        }
+    }
+
     fn validate(
         self,
         batch: &[Stored<HistoryEvent>],
@@ -40,7 +48,9 @@ impl RootBatch {
                         && status != WorkflowExecutionStatus::Completed
                         && !(matches!(
                             status,
-                            WorkflowExecutionStatus::Failed | WorkflowExecutionStatus::Canceled
+                            WorkflowExecutionStatus::Failed
+                                | WorkflowExecutionStatus::Canceled
+                                | WorkflowExecutionStatus::TimedOut
                         ) && attrs.initiator() == ContinueAsNewInitiator::Workflow))
                 {
                     return Err(invalid());
@@ -51,7 +61,7 @@ impl RootBatch {
                 if schedule.event_type() == EventType::WorkflowTaskScheduled =>
             {
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
-                Ok(Self::TaskStart)
+                Ok(Self::after_schedule(status))
             }
             (Self::Start, [start, schedule])
                 if start.event_type() == EventType::WorkflowExecutionStarted
@@ -59,11 +69,7 @@ impl RootBatch {
             {
                 WorkflowExecutionStartedEventAttributes::of(start)?;
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
-                Ok(match status {
-                    WorkflowExecutionStatus::Terminated => Self::Termination,
-                    WorkflowExecutionStatus::TimedOut => Self::RunTimeout,
-                    _ => Self::TaskStart,
-                })
+                Ok(Self::after_schedule(status))
             }
             (Self::RunTimeout, [close])
                 if close.event_id == last
@@ -583,8 +589,8 @@ mod tests {
     }
 
     #[test]
-    fn delayed_failed_tail_requires_workflow_initiator() {
-        let check = |initiator: ContinueAsNewInitiator| {
+    fn delayed_terminal_tail_requires_workflow_initiator() {
+        let check = |initiator: ContinueAsNewInitiator, status, last| {
             let start = event(
                 1,
                 WorkflowExecutionStartedEventAttributes {
@@ -597,13 +603,18 @@ mod tests {
                     ..Default::default()
                 },
             );
-            RootBatch::Start.validate(&[start], WorkflowExecutionStatus::Failed, 5, "")
+            RootBatch::Start.validate(&[start], status, last, "")
         };
-        assert_eq!(
-            check(ContinueAsNewInitiator::Workflow).unwrap(),
-            RootBatch::DelayedSchedule
-        );
-        assert!(check(ContinueAsNewInitiator::Retry).is_err());
+        for (status, last) in [
+            (WorkflowExecutionStatus::Failed, 5),
+            (WorkflowExecutionStatus::TimedOut, 3),
+        ] {
+            assert_eq!(
+                check(ContinueAsNewInitiator::Workflow, status, last).unwrap(),
+                RootBatch::DelayedSchedule
+            );
+            assert!(check(ContinueAsNewInitiator::Retry, status, last).is_err());
+        }
     }
 
     #[test]
