@@ -1969,7 +1969,10 @@ mod tests {
             RootBatch::TaskStart.validate(&[signal], status, 6, "")
         };
         let status = WorkflowExecutionStatus::Completed;
-        assert_eq!(check("input", None, status).unwrap(), RootBatch::InputReceived);
+        assert_eq!(
+            check("input", None, status).unwrap(),
+            RootBatch::InputReceived
+        );
         assert!(check("", None, status).is_err());
         assert!(check("input", Some(WorkflowExecution::default()), status).is_err());
         assert!(check("input", None, WorkflowExecutionStatus::Canceled).is_err());
