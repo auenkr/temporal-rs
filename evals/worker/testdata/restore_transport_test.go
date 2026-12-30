@@ -163,6 +163,20 @@ func replaceRejoinedWorker(t *testing.T, ctx context.Context, a *restoreCluster,
 	require.Equal(t, token, hb.PageToken)
 	require.False(t, hb.ListingDone)
 	require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 2, RefreshStartTime: hb.RefreshStartTime}, hb.RefreshStats)
+	nextID, nextDir := replaceScopedOwner(t, ctx, a, owner, targetID)
+	require.Eventually(t, func() bool {
+		got, err := os.ReadFile(filepath.Join(nextDir, "evals-restore-target.token"))
+		return err == nil && string(got) == string(token)
+	}, 110*time.Second, 250*time.Millisecond)
+	t.Logf("replaced %s successor=%s resumed schedule=%d exact token=%d bytes", identity, nextID, schedule, len(token))
+	must(os.WriteFile(filepath.Join(nextDir, "evals-restore-target.release"), nil, 0600))
+	return nextID, schedule
+}
+
+func replaceScopedOwner(t *testing.T, ctx context.Context, a *restoreCluster, owner *exec.Cmd, targetID string) (string, string) {
+	t.Helper()
+	must := func(err error) { t.Helper(); require.NoError(t, err) }
+	dir := os.Getenv("RESULTS")
 	must(owner.Process.Kill())
 	require.Error(t, owner.Wait())
 	nextDir := filepath.Join(dir, "successor")
@@ -187,13 +201,8 @@ func replaceRejoinedWorker(t *testing.T, ctx context.Context, a *restoreCluster,
 		must(err)
 		nextID = "temporal-system@" + host
 	}
-	require.Eventually(t, func() bool {
-		got, err := os.ReadFile(filepath.Join(nextDir, "evals-restore-target.token"))
-		return err == nil && string(got) == string(token)
-	}, 110*time.Second, 250*time.Millisecond)
-	t.Logf("killed %s pid=%d successor=%s pid=%d resumed schedule=%d exact token=%d bytes", identity, owner.Process.Pid, nextID, next.Process.Pid, schedule, len(token))
-	must(os.WriteFile(filepath.Join(nextDir, "evals-restore-target.release"), nil, 0600))
-	return nextID, schedule
+	t.Logf("killed pid=%d successor=%s pid=%d", owner.Process.Pid, nextID, next.Process.Pid)
+	return nextID, nextDir
 }
 
 // Retire all HTTP/2 connections along with the old address, including cached clients.
@@ -251,7 +260,7 @@ func cycleReplica(t *testing.T, ctx context.Context, a, b *restoreCluster, job r
 }
 
 // Stop only the standby Frontend. Keep the same Worker, History stores and activity attempt.
-func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side, owner, runID string, job restore.RestoreJobInput, runs map[string]string, retire context.CancelFunc, held string) time.Time {
+func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side, owner, runID string, job restore.RestoreJobInput, runs map[string]string, retire context.CancelFunc, held string, replace func(int64) (string, string)) time.Time {
 	t.Helper()
 	must := func(err error) { t.Helper(); require.NoError(t, err) }
 	dir := os.Getenv("RESULTS")
@@ -274,6 +283,9 @@ func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side
 		hb = restore.RefreshHeartbeat{}
 		return proto.Unmarshal(raw, &info) == nil && info.LastHeartbeatUpdateTime != nil && converter.GetDefaultDataConverter().FromPayloads(info.LastHeartbeatDetails, &hb) == nil
 	}
+	barrierDir := dir
+	attempt := int32(1)
+	activeReceipts := 1
 	var lagStart time.Time
 	var lagSchedule int64
 	if held != "" {
@@ -318,27 +330,49 @@ func outageRestore(t *testing.T, ctx context.Context, a, b *restoreCluster, side
 		require.NotContains(t, logs("standby-go"), "RESTORE_RECEIVED ")
 		require.GreaterOrEqual(t, strings.Count(logs("standby-go"), "RESTORE_REJECT "+rid+" "), 2)
 		t.Logf("held standby v0 schedule=%d checkpoint=0/3 retries=%d run=%s", schedule, len(retries), rid)
+		if replace != nil {
+			owner, barrierDir = replace(schedule)
+			attempt = 2
+			activeReceipts = 2
+			retry := "RESTORE_RETRY standby " + job.NamespaceID + " " + rid
+			require.Eventually(t, func() bool {
+				return strings.Count(logs("active-scoped-next"), retry) >= 2
+			}, 120*time.Second, 250*time.Millisecond)
+			afterRetry := time.Now()
+			require.Eventually(t, func() bool {
+				return read() && info.Attempt == attempt && info.StartedIdentity == owner && info.LastHeartbeatUpdateTime.AsTime().After(afterRetry)
+			}, 75*time.Second, 250*time.Millisecond)
+			require.Equal(t, lagSchedule, schedule)
+			require.Empty(t, hb.PageToken)
+			require.False(t, hb.ListingDone)
+			require.Equal(t, restore.RefreshStats{TotalEstimate: 3, RefreshStartTime: lagStart}, hb.RefreshStats)
+			must(os.WriteFile(filepath.Join(dir, "lag-successor.pb"), raw, 0600))
+			receipt := "RESTORE_RECEIVED " + job.NamespaceID + " " + runs[rid] + " " + rid + " 1"
+			require.Equal(t, 2, strings.Count(logs("active-go"), receipt))
+			require.Equal(t, 2, strings.Count(logs("active-go"), "RESTORE_RECEIVED "))
+			require.NotContains(t, logs("standby-go"), "RESTORE_RECEIVED ")
+			t.Logf("successor=%s schedule=%d attempt=2 checkpoint=0/3 active replay=%s", owner, schedule, receipt)
+		}
 		must(os.Remove(held))
 	}
 	require.Eventually(t, func() bool {
-		token, err := os.ReadFile(filepath.Join(dir, "evals-restore-target.token"))
+		token, err := os.ReadFile(filepath.Join(barrierDir, "evals-restore-target.token"))
 		return err == nil && len(token) > 0 && read() && string(token) == string(hb.PageToken)
 	}, 90*time.Second, 250*time.Millisecond)
 	require.Equal(t, owner, info.StartedIdentity)
-	require.Equal(t, int32(1), info.Attempt)
+	require.Equal(t, attempt, info.Attempt)
 	require.False(t, hb.ListingDone)
 	require.False(t, hb.RefreshStartTime.IsZero())
 	require.Equal(t, restore.RefreshStats{TotalEstimate: 3, ProcessedCount: 1, RefreshStartTime: hb.RefreshStartTime}, hb.RefreshStats)
 	saved, sid := hb, schedule
 	must(os.WriteFile(filepath.Join(dir, "before-outage.pb"), raw, 0600))
-	for _, name := range []string{"active-go", "standby-go"} {
-		require.Equal(t, 1, strings.Count(logs(name), "RESTORE_RECEIVED "))
-	}
+	require.Equal(t, activeReceipts, strings.Count(logs("active-go"), "RESTORE_RECEIVED "))
+	require.Equal(t, 1, strings.Count(logs("standby-go"), "RESTORE_RECEIVED "))
 	if held != "" {
 		require.Equal(t, lagStart, saved.RefreshStartTime)
 		require.Equal(t, lagSchedule, sid)
 		t.Logf("standby caught up schedule=%d checkpoint=1/3 token=%d bytes", sid, len(hb.PageToken))
-		must(os.WriteFile(filepath.Join(dir, "evals-restore-target.release"), nil, 0600))
+		must(os.WriteFile(filepath.Join(barrierDir, "evals-restore-target.release"), nil, 0600))
 		return lagStart
 	}
 	if os.Getenv("RESTORE_EXCLUDE") == "true" {
@@ -645,6 +679,7 @@ func TestRestoreTransport(t *testing.T) {
 		count, err := dest.CountWorkflow(ctx, &wf.CountWorkflowExecutionsRequest{Namespace: target})
 		return err == nil && count.Count == 3
 	}, 30*time.Second, 200*time.Millisecond)
+	lagTakeover := os.Getenv("RESTORE_LAG_TAKEOVER") == "true"
 	lag := os.Getenv("RESTORE_LAG") == "true"
 	var held string
 	if lag {
@@ -833,7 +868,17 @@ func TestRestoreTransport(t *testing.T) {
 	if transfer {
 		identity, schedule, start = transferRestore(t, ctx, a, owner, selected, successor, controlID, first, run.GetRunID())
 	} else if outage {
-		start = outageRestore(t, ctx, a, b, side, identity, run.GetRunID(), job, runs, retire, held)
+		var replace func(int64) (string, string)
+		if lagTakeover {
+			require.True(t, lag)
+			replace = func(sid int64) (string, string) {
+				schedule = sid
+				var nextDir string
+				identity, nextDir = replaceScopedOwner(t, ctx, a, owner, id)
+				return identity, nextDir
+			}
+		}
+		start = outageRestore(t, ctx, a, b, side, identity, run.GetRunID(), job, runs, retire, held, replace)
 		if takeover {
 			require.True(t, midjoin && exclude)
 			identity, schedule = replaceRejoinedWorker(t, ctx, a, owner, first, run.GetRunID(), id)
@@ -862,7 +907,7 @@ func TestRestoreTransport(t *testing.T) {
 		}
 		if x := e.GetActivityTaskStartedEventAttributes(); x != nil {
 			require.Equal(t, identity, x.Identity)
-			if (transfer || takeover) && started == 0 {
+			if (transfer || takeover || lagTakeover) && started == 0 {
 				require.Equal(t, schedule, x.ScheduledEventId)
 				require.Equal(t, int32(2), x.Attempt)
 				require.Equal(t, enums.TIMEOUT_TYPE_HEARTBEAT, x.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())
@@ -902,27 +947,35 @@ func TestRestoreTransport(t *testing.T) {
 			want = append(want, fmt.Sprintf("RESTORE_RECEIVED %s %s %s %d", id, wid, rid, job.RestoreVersion))
 		}
 		if lag {
-			if c == b {
-				rid, err := os.ReadFile(filepath.Join(dir, "lag-run"))
-				must(err)
-				rejected := 0
-				for _, line := range strings.Split(string(data), "\n") {
-					if strings.HasPrefix(line, "RESTORE_REJECT ") {
-						require.Contains(t, line, "RESTORE_REJECT "+string(rid)+" ")
-						require.Contains(t, line, "is at config version 0 on this host, below the required 1")
-						rejected++
-					}
+			rid, err := os.ReadFile(filepath.Join(dir, "lag-run"))
+			must(err)
+			require.Contains(t, runs, string(rid))
+			first := fmt.Sprintf("RESTORE_RECEIVED %s %s %s 1", id, runs[string(rid)], rid)
+			rejected := 0
+			for _, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(line, "RESTORE_REJECT ") {
+					require.Contains(t, line, "RESTORE_REJECT "+string(rid)+" ")
+					require.Contains(t, line, "is at config version 0 on this host, below the required 1")
+					rejected++
 				}
-				require.GreaterOrEqual(t, rejected, 2)
-				expected := append([]string{}, want...)
-				for range rejected {
-					expected = append(expected, fmt.Sprintf("RESTORE_RECEIVED %s %s %s 1", id, runs[string(rid)], rid))
-				}
-				require.ElementsMatch(t, expected, requests)
-				t.Logf("standby ingress=%d version rejections=%d successful=%d", len(requests), rejected, len(got))
-			} else {
-				require.ElementsMatch(t, want, requests)
 			}
+			if c == b {
+				require.GreaterOrEqual(t, rejected, 2)
+			} else if lagTakeover {
+				// Only the uncheckpointed first execution may succeed twice.
+				want = append(want, first)
+				if rejected > 0 {
+					require.Less(t, strings.LastIndex(string(data), "RESTORE_REJECT "), strings.Index(string(data), first))
+				}
+			} else {
+				require.Zero(t, rejected)
+			}
+			expected := append([]string{}, want...)
+			for range rejected {
+				expected = append(expected, first)
+			}
+			require.ElementsMatch(t, expected, requests)
+			t.Logf("%s ingress=%d version rejections=%d successful=%d", c.name, len(requests), rejected, len(got))
 		}
 		if exclude {
 			if c == b {
