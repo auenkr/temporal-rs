@@ -1,0 +1,28 @@
+name: Checkpoint Clippy proof
+on:
+  push:
+    branches: [wip/dec30-checkpoint-proof-738d4e2d5]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 738d4e2d572851728600b1ca4648acc7d6a3d506
+          submodules: true
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: 'false'
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --locked -p temporal-history --lib engine::replication::state::remote::tests
+      - run: cargo test --locked -p temporal-worker --lib closing_target_
