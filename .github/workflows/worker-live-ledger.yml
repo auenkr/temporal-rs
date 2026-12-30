@@ -52,5 +52,6 @@ jobs:
           fixture=worker/testdata/live_ledger_test.go
           gofmt -d "$fixture"
           cp "$fixture" cmd/evals/
-          CGO_ENABLED=0 go test -mod=mod -v -count=1 -timeout=12m -run '^TestLiveLedger$' ./cmd/evals | tee "$RUNNER_TEMP/ledger.log"
+          CGO_ENABLED=0 go test -mod=mod -c -o ../bin/ledger.test ./cmd/evals
+          ../bin/ledger.test -test.v -test.timeout=12m -test.run='^TestLiveLedger$' | tee "$RUNNER_TEMP/ledger.log"
           grep -F -- '--- PASS: TestLiveLedger (' "$RUNNER_TEMP/ledger.log"
