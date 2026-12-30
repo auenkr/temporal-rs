@@ -38,6 +38,8 @@ jobs:
           key: ${{ steps.batch.outputs.key }}
       - run: |
           echo "production=${{ steps.prod.outputs.hit }} worker-batch=${{ steps.batch.outputs.hit }}"
+          test "${{ steps.prod.outputs.hit }}" = true
+          test "${{ steps.batch.outputs.hit }}" = true
           test -n "${{ steps.prod.outputs.key }}"
           test -n "${{ steps.batch.outputs.key }}"
           ! cmp -s bin/temporal-server bin/temporal-server-worker-batch
