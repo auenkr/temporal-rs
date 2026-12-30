@@ -82,10 +82,10 @@ func schedulerScenario(original, name string) Scenario {
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
-		if name == "scheduler_pending_timers" {
+		if name == "scheduler_pending_timers" || name == "scheduler_timer_restart" {
 			interval = timerInterval
-			pairs := [][2]string{{cluster.Go, cluster.Go}}
-			if original == cluster.Rust {
+			pairs := [][2]string{{original, original}}
+			if name == "scheduler_pending_timers" && original == cluster.Rust {
 				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}}
 			}
 			for _, pair := range pairs {

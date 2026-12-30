@@ -237,3 +237,8 @@ cross-owner cases the first owner handled tick one and its replacement
 handled ticks two and three. Remaining actions were 1, 0, 0. The final
 tick advanced both persisted watermarks with the same two completed run
 IDs, no extra token increment, zero skips and no further target execution.
+
+`scheduler_timer_restart` isolates the remaining Rust→Rust case against
+Go→Go. `SwapHistory` stops and starts History even for identical owner
+types. Reuse the same timer and persisted-state assertions without adding
+a third pair to the cross-owner scenario's three-minute timeout.

@@ -20,6 +20,10 @@ func SchedulerPendingTimers(original string) Scenario {
 	return schedulerScenario(original, "scheduler_pending_timers")
 }
 
+func SchedulerTimerRestart(original string) Scenario {
+	return schedulerScenario(original, "scheduler_timer_restart")
+}
+
 func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, owners [2]string) error {
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
