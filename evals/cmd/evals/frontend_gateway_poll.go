@@ -231,6 +231,16 @@ func (r *gatewayHistoryRun) pollAcrossSwap(ctx context.Context, sdk client.Clien
 			return err
 		}
 	}
+	if os.Getenv("GATEWAY_HISTORY_SHORT") == "true" {
+		saved, err := r.shortHistory(ctx, prefix, fullToken, closeToken)
+		if err != nil {
+			return err
+		}
+		deadlineTokens = append(deadlineTokens, saved...)
+		if err := gatewayQueryExpiry(ctx, peer, successor); err != nil {
+			return err
+		}
+	}
 	full, err := r.beginPoll(ctx, fullToken, false, "true")
 	if err != nil {
 		return err
