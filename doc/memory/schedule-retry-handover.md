@@ -121,6 +121,7 @@ Four things that broke the live test, none in the retry code:
 | a6fcb0eac | [52642243511](https://github.com/auenkr/temporal-rs/actions/runs/52642243511) | `scheduler_catchup` still passes, traced |
 | cf8d81f25 | [52647634015](https://github.com/auenkr/temporal-rs/actions/runs/52647634015) | `scheduler_unlimited` still passes |
 | 5f7d496a4 | [52638267518](https://github.com/auenkr/temporal-rs/actions/runs/52638267518) | CI: all evals combinations passed. `check` is red on formatting, since corrected, and on `nexus_cancel.rs`, which this work does not touch |
+| cf8d81f25 | [52654980032](https://github.com/auenkr/temporal-rs/actions/runs/52654980032) | CI `check`: build and tests pass; formatting and Clippy are red only in `nexus_cancel.rs`. Clippy stops there, so `temporal-server` is not fully linted |
 
 Each live run had one iteration for each direction, on PostgreSQL, with a
 maximum of 20 seconds from `config/scheduler-update.yaml`.
