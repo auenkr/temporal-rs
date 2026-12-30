@@ -6,10 +6,10 @@ use temporal_proto::temporal::api::enums::v1::{
 };
 use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::{
-    WorkflowExecutionCanceledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
-    WorkflowExecutionTimedOutEventAttributes, WorkflowTaskCompletedEventAttributes,
-    WorkflowTaskFailedEventAttributes, WorkflowTaskScheduledEventAttributes,
-    WorkflowTaskStartedEventAttributes,
+    WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionCanceledEventAttributes,
+    WorkflowExecutionTerminatedEventAttributes, WorkflowExecutionTimedOutEventAttributes,
+    WorkflowTaskCompletedEventAttributes, WorkflowTaskFailedEventAttributes,
+    WorkflowTaskScheduledEventAttributes, WorkflowTaskStartedEventAttributes,
 };
 use temporal_proto::temporal::server::api::adminservice::v1::GetWorkflowExecutionRawHistoryV2Request;
 use temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState;
@@ -19,6 +19,8 @@ enum RootBatch {
     Start,
     DelayedSchedule,
     TaskStart,
+    CancelRequested,
+    CancelCompletion,
     TaskCompletion,
     Termination,
     RunTimeout,
@@ -187,6 +189,28 @@ impl RootBatch {
                 WorkflowExecutionTerminatedEventAttributes::of(close)?;
                 Ok(Self::Closed)
             }
+            (Self::TaskStart, [request])
+                if status == WorkflowExecutionStatus::Canceled
+                    && last == 6
+                    && request.event_id == 3
+                    && request.event_type() == EventType::WorkflowExecutionCancelRequested =>
+            {
+                let attrs = WorkflowExecutionCancelRequestedEventAttributes::of(request)?;
+                if attrs.external_initiated_event_id != 0
+                    || attrs.external_workflow_execution.is_some()
+                {
+                    return Err(invalid());
+                }
+                Ok(Self::CancelRequested)
+            }
+            (Self::CancelRequested, [start])
+                if start.event_type() == EventType::WorkflowTaskStarted =>
+            {
+                if WorkflowTaskStartedEventAttributes::of(start)?.scheduled_event_id != 2 {
+                    return Err(invalid());
+                }
+                Ok(Self::CancelCompletion)
+            }
             (Self::TaskStart, [start]) if start.event_type() == EventType::WorkflowTaskStarted => {
                 let task = WorkflowTaskStartedEventAttributes::of(start)?;
                 if task.scheduled_event_id != start.event_id - 1 {
@@ -194,13 +218,17 @@ impl RootBatch {
                 }
                 Ok(Self::TaskCompletion)
             }
-            (Self::TaskCompletion, [done, next])
+            (Self::TaskCompletion | Self::CancelCompletion, [done, next])
                 if done.event_type() == EventType::WorkflowTaskCompleted =>
             {
                 let task = WorkflowTaskCompletedEventAttributes::of(done)?;
-                if task.scheduled_event_id != done.event_id - 2
-                    || task.started_event_id != done.event_id - 1
-                {
+                let schedule = if self == Self::CancelCompletion {
+                    2
+                } else {
+                    done.event_id - 2
+                };
+                let started = done.event_id - 1;
+                if task.scheduled_event_id != schedule || task.started_event_id != started {
                     return Err(invalid());
                 }
                 if next.event_id < last && next.event_type() == EventType::WorkflowTaskScheduled {
@@ -698,6 +726,14 @@ impl WorkflowApi {
             || exhausted
             || standalone_timeout
             || (workflow_tail && !info.has_retry_policy);
+        let cancellation = status == WorkflowExecutionStatus::Canceled
+            && !fork
+            && !linked
+            && !scheduled
+            && !info.has_retry_policy
+            && info.attempt == 1
+            && matches!(last.event_id, 5 | 6)
+            && info.cancel_requested == (last.event_id == 6);
         match execution.status() {
             WorkflowExecutionStatus::Terminated if !successor && last.event_id == 3 => {}
             WorkflowExecutionStatus::Terminated
@@ -709,6 +745,7 @@ impl WorkflowApi {
             WorkflowExecutionStatus::TimedOut if last.event_id == 3 && timeout_close => {}
             WorkflowExecutionStatus::TimedOut
                 if last.event_id == 5 && timeout_close && (cron_timeout || !scheduled) => {}
+            WorkflowExecutionStatus::Canceled if cancellation => {}
             WorkflowExecutionStatus::Canceled
                 if workflow_tail && last.event_id >= 5 && last.event_id % 3 == 2 => {}
             WorkflowExecutionStatus::Completed
@@ -883,8 +920,9 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let workflow_initiated = start.initiator() == ContinueAsNewInitiator::Workflow;
-        if status == WorkflowExecutionStatus::Terminated
-            && (successor || last.event_id == 5)
+        let termination =
+            status == WorkflowExecutionStatus::Terminated && (successor || last.event_id == 5);
+        if (termination || cancellation)
             && (start.attempt != 1
                 || execution.first_execution_run_id != info.first_execution_run_id
                 || !info.transition_history.is_empty()
@@ -893,7 +931,7 @@ impl WorkflowApi {
                 || start.continued_failure.is_some()
                 || (!successor && start.initiator() != ContinueAsNewInitiator::Unspecified))
         {
-            return Err(Error::invalid_argument("invalid termination ancestry"));
+            return Err(Error::invalid_argument("invalid terminal run ancestry"));
         }
         if cron {
             if !cron_run(start)
@@ -1453,6 +1491,32 @@ mod tests {
         assert!(check(timeout, "", "next").is_err());
         assert!(check(no_policy, "next", "").is_err());
         assert!(check(no_policy, "", "next").is_err());
+    }
+
+    #[test]
+    fn client_cancel_rejects_external_requests_and_wrong_schedule() {
+        let status = WorkflowExecutionStatus::Canceled;
+        let check = |external, scheduled| {
+            let request = event(
+                3,
+                WorkflowExecutionCancelRequestedEventAttributes {
+                    external_initiated_event_id: external,
+                    ..Default::default()
+                },
+            );
+            let phase = RootBatch::TaskStart.validate(&[request], status, 6, "")?;
+            let start = event(
+                4,
+                WorkflowTaskStartedEventAttributes {
+                    scheduled_event_id: scheduled,
+                    ..Default::default()
+                },
+            );
+            phase.validate(&[start], status, 6, "")
+        };
+        assert_eq!(check(0, 2).unwrap(), RootBatch::CancelCompletion);
+        assert!(check(1, 2).is_err());
+        assert!(check(0, 3).is_err());
     }
 
     #[test]
