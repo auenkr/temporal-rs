@@ -171,3 +171,9 @@ The grouped run failed in the separate `scheduler_pending_patch` Rust-to-Rust
 control waiting 90 seconds for stale write rejection. Keep the original patch
 group intact and run the budget case alone with the same transport overlay,
 instrumented Rust build and History-only comparison.
+
+[Focused Actions 52833429099](https://github.com/auenkr/temporal-rs/actions/runs/52833429099)
+passed on `acb31d44e` (PostgreSQL, one iteration). Go-to-Go, Go-to-Rust,
+Rust-to-Go and Rust-to-Rust each retained both future actions, skipped zero
+starts and completed the two manual runs in order with matching payloads.
+This run did not retry or resolve the separate stale-write timeout.
