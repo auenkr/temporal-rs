@@ -220,6 +220,24 @@ fn retry_after_timeout(
             .is_some_and(|policy| policy.maximum_attempts == previous.retry_maximum_attempts)
 }
 
+fn missing_timeout_retry(
+    incoming: &WorkflowExecutionInfo,
+    owner: &WorkflowExecutionInfo,
+    start: &WorkflowExecutionStartedEventAttributes,
+) -> bool {
+    incoming.new_execution_run_id == start.continued_execution_run_id
+        && incoming.attempt.checked_add(2) == Some(owner.attempt)
+        && incoming.last_running_clock > 0
+        && incoming.last_running_clock < owner.last_running_clock
+        && incoming.retry_maximum_attempts == owner.retry_maximum_attempts
+        && owner.attempt == owner.retry_maximum_attempts
+        && owner.has_retry_policy
+        && owner.new_execution_run_id.is_empty()
+        && start.attempt == owner.attempt
+        && timeout_retry_start(start)
+        && valid_timeout_attempt(start, owner)
+}
+
 fn valid_successor(
     start: &WorkflowExecutionStartedEventAttributes,
     info: &WorkflowExecutionInfo,
@@ -527,6 +545,7 @@ impl WorkflowApi {
                     last.version,
                     None,
                     |child| !timeout_retry || retry_after_timeout(info, child),
+                    |owner, tail| timeout_retry && missing_timeout_retry(info, owner, tail),
                 )
                 .await?
                     && !matches!(late, backfill::Late::Continuation(child) if child == info.new_execution_run_id)
@@ -633,6 +652,53 @@ mod tests {
             attributes: Some(attributes.into_attributes()),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn missing_retry_requires_matching_link_attempts_and_newer_owner() {
+        use temporal_proto::temporal::api::common::v1::RetryPolicy;
+        use temporal_proto::temporal::api::failure::v1::{Failure, TimeoutFailureInfo};
+
+        let mut incoming = WorkflowExecutionInfo {
+            attempt: 1,
+            last_running_clock: 10,
+            new_execution_run_id: "missing".into(),
+            retry_maximum_attempts: 3,
+            ..Default::default()
+        };
+        let owner = WorkflowExecutionInfo {
+            attempt: 3,
+            last_running_clock: 30,
+            has_retry_policy: true,
+            retry_maximum_attempts: 3,
+            ..Default::default()
+        };
+        let mut start = WorkflowExecutionStartedEventAttributes {
+            attempt: 3,
+            continued_execution_run_id: "missing".into(),
+            initiator: ContinueAsNewInitiator::Retry as i32,
+            retry_policy: Some(RetryPolicy {
+                maximum_attempts: 3,
+                ..Default::default()
+            }),
+            continued_failure: Some(Failure {
+                failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                    timeout_type: TimeoutType::StartToClose as i32,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(missing_timeout_retry(&incoming, &owner, &start));
+        incoming.last_running_clock = 30;
+        assert!(!missing_timeout_retry(&incoming, &owner, &start));
+        incoming.last_running_clock = 10;
+        incoming.attempt = 2;
+        assert!(!missing_timeout_retry(&incoming, &owner, &start));
+        incoming.attempt = 1;
+        start.continued_execution_run_id = "other".into();
+        assert!(!missing_timeout_retry(&incoming, &owner, &start));
     }
 
     #[test]

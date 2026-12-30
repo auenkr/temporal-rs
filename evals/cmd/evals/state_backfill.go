@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -159,6 +160,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := os.Getenv("SNAPSHOT_TOKEN_CASE")
+	remainingOrders := tail == "timeout-orders"
+	if remainingOrders {
+		tail = "timeout-exhausted"
+	}
 	focusedTail := tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
@@ -209,10 +214,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	if baseReads != 1+int32(len(takeover)) {
 		return fmt.Errorf("expected one successful fetch per closed root, got %d", baseReads)
 	}
-	for _, scenario := range []struct {
+	type delivery struct {
 		kind  string
 		order []int
-	}{
+	}
+	scenarios := []delivery{
 		{"retry", []int{0, 1}}, {"continue", []int{0, 1}},
 		{"retry", []int{1, 0}}, {"continue", []int{1, 0}},
 		{"retry", []int{0, 1, 2}}, {"continue", []int{0, 1, 2}},
@@ -221,7 +227,24 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		{"retry", []int{1, 2, 0}}, {"continue", []int{1, 2, 0}},
 		{"retry", []int{2, 0, 1}}, {"continue", []int{2, 0, 1}},
 		{"retry", []int{2, 1, 0}}, {"continue", []int{2, 1, 0}},
-	} {
+	}
+	if remainingOrders {
+		var orders []delivery
+		for _, base := range scenarios {
+			if base.kind != "continue" || len(base.order) != 3 {
+				continue
+			}
+			for pos := 0; pos <= len(base.order); pos++ {
+				order := slices.Insert(slices.Clone(base.order), pos, 3)
+				if slices.Equal(order, []int{0, 1, 2, 3}) || slices.Equal(order, []int{3, 2, 1, 0}) {
+					continue
+				}
+				orders = append(orders, delivery{"continue", order})
+			}
+		}
+		scenarios = orders
+	}
+	for _, scenario := range scenarios {
 		kind := scenario.kind
 		if focusedTail {
 			if kind != "continue" || (tail == "timeout-retry" && len(scenario.order) != 3) {
@@ -347,7 +370,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	const chainReads = 2 * (2*2 + 6*3)
 	if focusedTail {
 		wantReads := int32(chainReads / 2)
-		if tail == "timeout-retry" {
+		if remainingOrders {
+			wantReads = 22 * 4
+		} else if tail == "timeout-retry" {
 			wantReads = 6 * 3
 		} else if tail == "timeout-exhausted" {
 			wantReads = 6*3 + 2*4
