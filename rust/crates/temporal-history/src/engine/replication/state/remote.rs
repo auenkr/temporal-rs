@@ -375,16 +375,25 @@ fn missing_cron_retry(
     owner: &WorkflowExecutionInfo,
     tail: &WorkflowExecutionStartedEventAttributes,
 ) -> bool {
-    incoming.attempt == 2
-        && incoming.retry_maximum_attempts == 3
+    let limit = incoming.retry_maximum_attempts;
+    let Some(missing) = incoming.attempt.checked_add(1) else {
+        return false;
+    };
+    if missing > limit {
+        return false;
+    }
+    let reset = missing == limit;
+    let expected = if reset { 1 } else { missing + 1 };
+    incoming.attempt > 1
         && incoming.new_execution_run_id == tail.continued_execution_run_id
         && incoming.last_running_clock > 0
         && incoming.last_running_clock < owner.last_running_clock
-        && owner.attempt == 1
+        && owner.attempt == expected
+        && tail.attempt == expected
         && owner.has_retry_policy
-        && owner.retry_maximum_attempts == 3
-        && owner.new_execution_run_id.is_empty()
-        && cron_start(tail)
+        && owner.retry_maximum_attempts == limit
+        && owner.new_execution_run_id.is_empty() == reset
+        && cron_run(tail)
         && tail.continued_failure.is_some()
         && tail.retry_policy == start.retry_policy
         && tail.cron_schedule == start.cron_schedule
@@ -402,7 +411,7 @@ fn cron_retry_state(start: &WorkflowExecutionStartedEventAttributes) -> RetrySta
 fn cron_run(start: &WorkflowExecutionStartedEventAttributes) -> bool {
     cron_start(start)
         || (start.initiator() == ContinueAsNewInitiator::Retry
-            && (2..=3).contains(&start.attempt)
+            && start.attempt > 1
             && start.continued_failure.is_some()
             && !start.continued_execution_run_id.is_empty()
             && !start.cron_schedule.is_empty()
@@ -557,11 +566,11 @@ impl WorkflowApi {
         let cron_timer = timed_out && linked && last.event_id == 3;
         let scheduled = !info.cron_schedule.is_empty();
         let combined = scheduled && info.has_retry_policy;
-        let retry_attempt = combined && successor && (2..=3).contains(&info.attempt);
+        let retry_attempt = combined && successor && info.attempt > 1;
         let cron = scheduled && (info.attempt == 1 || retry_attempt) && (cron_task || cron_timer);
         if combined
             && (!cron
-                || !(2..=3).contains(&info.retry_maximum_attempts)
+                || info.retry_maximum_attempts <= 0
                 || info.attempt > info.retry_maximum_attempts
                 || !info.retry_non_retryable_error_types.is_empty())
         {
@@ -882,16 +891,20 @@ impl WorkflowApi {
                             !timeout_retry || retry_after_timeout(info, child)
                         }
                     },
-                    |status, owner, tail| match status {
-                        WorkflowExecutionStatus::TimedOut => {
-                            timeout_retry && missing_timeout_retry(info, owner, tail)
+                    |current, status, owner, tail| {
+                        if combined && (failed_cron || cron_timeout) {
+                            let valid = if current {
+                                status == WorkflowExecutionStatus::Canceled
+                            } else {
+                                status == execution.status()
+                            };
+                            valid && missing_cron_retry(info, start, owner, tail)
+                        } else {
+                            current
+                                && status == WorkflowExecutionStatus::TimedOut
+                                && timeout_retry
+                                && missing_timeout_retry(info, owner, tail)
                         }
-                        WorkflowExecutionStatus::Canceled => {
-                            combined
-                                && (failed_cron || cron_timeout)
-                                && missing_cron_retry(info, start, owner, tail)
-                        }
-                        _ => false,
                     },
                 )
                 .await?
@@ -1293,6 +1306,37 @@ mod tests {
         assert_eq!(check(4, "").unwrap(), RootBatch::Closed);
         assert!(check(3, "").is_err());
         assert!(check(4, "next").is_err());
+    }
+
+    #[test]
+    fn cron_retry_boundary_uses_the_policy_limit() {
+        let mut run = WorkflowExecutionStartedEventAttributes {
+            initiator: ContinueAsNewInitiator::Retry as i32,
+            cron_schedule: "@every 3s".into(),
+            continued_execution_run_id: "previous".into(),
+            continued_failure: Some(Default::default()),
+            first_workflow_task_backoff: Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        for limit in [4, 7, 100, i32::MAX] {
+            run.retry_policy = Some(temporal_proto::temporal::api::common::v1::RetryPolicy {
+                maximum_attempts: limit,
+                ..Default::default()
+            });
+            run.attempt = limit - 1;
+            assert!(cron_run(&run));
+            assert_eq!(cron_retry_state(&run), RetryState::InProgress);
+            run.attempt = limit;
+            assert!(cron_run(&run));
+            assert_eq!(cron_retry_state(&run), RetryState::MaximumAttemptsReached);
+            run.retry_policy.as_mut().unwrap().maximum_attempts = limit - 1;
+            assert!(!cron_run(&run));
+        }
+        run.retry_policy.as_mut().unwrap().maximum_attempts = 0;
+        assert!(!cron_run(&run));
     }
 
     #[test]

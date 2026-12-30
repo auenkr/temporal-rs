@@ -215,7 +215,7 @@ pub(super) async fn current_successor(
         version,
         incoming_previous,
         |_| true,
-        |_, _, _| false,
+        |_, _, _, _| false,
     )
     .await
 }
@@ -228,6 +228,7 @@ pub(super) async fn checked_current_successor(
     incoming_previous: Option<&str>,
     valid_child: impl FnOnce(&WorkflowExecutionStartedEventAttributes) -> bool,
     allow_gap: impl Fn(
+        bool,
         WorkflowExecutionStatus,
         &WorkflowExecutionInfo,
         &WorkflowExecutionStartedEventAttributes,
@@ -341,11 +342,15 @@ pub(super) async fn checked_current_successor(
         if req.run_id == chain || uuid::Uuid::parse_str(previous).is_err() {
             return Err(Error::NotPorted("unrelated continuation branch"));
         }
-        // Only the current run can attest to a single missing intermediate.
-        // If that intermediate exists, always walk and validate it normally.
-        missing_child_allowed = child.is_none()
-            && record.state.execution_state.state() == State::Completed
-            && allow_gap(record.state.execution_state.status(), info, start);
+        // A validated descendant may attest to a single missing intermediate.
+        // If the intermediate exists, always walk and validate it normally.
+        missing_child_allowed = record.state.execution_state.state() == State::Completed
+            && allow_gap(
+                child.is_none(),
+                record.state.execution_state.status(),
+                info,
+                start,
+            );
         child = Some(std::mem::replace(&mut req.run_id, previous.clone()));
     }
 }
