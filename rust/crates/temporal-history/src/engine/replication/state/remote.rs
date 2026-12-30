@@ -98,7 +98,6 @@ impl RootBatch {
             }
             (Self::RunTimeout, [start])
                 if last == 5
-                    && !expected_successor.is_empty()
                     && start.event_id == 3
                     && start.event_type() == EventType::WorkflowTaskStarted =>
             {
@@ -696,7 +695,10 @@ impl WorkflowApi {
         match execution.status() {
             WorkflowExecutionStatus::Terminated if last.event_id == 3 => {}
             WorkflowExecutionStatus::TimedOut if last.event_id == 3 && timeout_close => {}
-            WorkflowExecutionStatus::TimedOut if cron_timeout && last.event_id == 5 => {}
+            WorkflowExecutionStatus::TimedOut
+                if last.event_id == 5
+                    && timeout_close
+                    && (cron_timeout || (!scheduled && !cutoff && !listed)) => {}
             WorkflowExecutionStatus::Canceled
                 if workflow_tail && last.event_id >= 5 && last.event_id % 3 == 2 => {}
             WorkflowExecutionStatus::Completed
@@ -1320,9 +1322,9 @@ mod tests {
     }
 
     #[test]
-    fn started_cron_timeout_requires_matching_force_close() {
+    fn started_timeout_requires_matching_force_close() {
         let status = WorkflowExecutionStatus::TimedOut;
-        let check = |scheduled, started, cause: WorkflowTaskFailedCause, next: &str| {
+        let check = |scheduled, started, cause: WorkflowTaskFailedCause, next: &str, link: &str| {
             let start = event(
                 3,
                 WorkflowTaskStartedEventAttributes {
@@ -1344,18 +1346,23 @@ mod tests {
                 5,
                 WorkflowExecutionTimedOutEventAttributes {
                     retry_state: RetryState::RetryPolicyNotSet as i32,
-                    new_execution_run_id: "next".into(),
+                    new_execution_run_id: link.into(),
                 },
             );
             phase.validate(&[failed, close], status, 5, next)
         };
         let force = WorkflowTaskFailedCause::ForceCloseCommand;
-        assert_eq!(check(2, 3, force, "next").unwrap(), RootBatch::CronTimeout);
-        assert!(check(1, 3, force, "next").is_err());
-        assert!(check(2, 4, force, "next").is_err());
-        assert!(check(2, 3, WorkflowTaskFailedCause::Unspecified, "next").is_err());
-        assert!(check(2, 3, force, "other").is_err());
-        assert!(check(2, 3, force, "").is_err());
+        assert_eq!(
+            check(2, 3, force, "next", "next").unwrap(),
+            RootBatch::CronTimeout
+        );
+        assert_eq!(check(2, 3, force, "", "").unwrap(), RootBatch::Closed);
+        assert!(check(1, 3, force, "", "").is_err());
+        assert!(check(2, 4, force, "", "").is_err());
+        assert!(check(2, 3, WorkflowTaskFailedCause::Unspecified, "", "").is_err());
+        assert!(check(2, 3, force, "other", "next").is_err());
+        assert!(check(2, 3, force, "", "next").is_err());
+        assert!(check(2, 3, force, "next", "").is_err());
     }
 
     #[test]
