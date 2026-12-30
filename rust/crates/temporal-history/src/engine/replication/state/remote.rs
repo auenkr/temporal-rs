@@ -1156,11 +1156,16 @@ impl WorkflowApi {
                 return Err(Error::invalid_argument("duplicate snapshot signal"));
             }
             if signal.external_workflow_execution.is_some() {
-                if chain {
-                    return Err(Error::NotPorted("workflow signal in snapshot chain"));
-                }
                 external_ids.insert(signal.request_id.as_str());
             }
+        }
+        if chain
+            && snapshot
+                .signal_requested_ids
+                .iter()
+                .any(|id| external_ids.contains(id.as_str()))
+        {
+            return Err(Error::NotPorted("pending workflow signal in snapshot chain"));
         }
         if signaled
             && (signal_count != info.signal_count

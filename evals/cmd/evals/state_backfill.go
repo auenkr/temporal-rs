@@ -259,7 +259,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	parentClose := cronChild || retryChild || tail == "parent-canceled-tail" || tail == "nested-parent-canceled-tail"
 	cancellation := parentClose || tail == "external-canceled-tail" || tail == "requested-canceled-tail" || tail == "canceled-tail"
 	includeRoot := (cancellation && !retryChild && !cronChild) || tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
-	focusedTail := cron || expiry || includeRoot || retryChild || tail == "signal-tail" || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
+	signalChain := tail == "signal-tail" || tail == "signal-workflow-tail"
+	focusedTail := cron || expiry || includeRoot || retryChild || signalChain || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
 	signaled := tail == "signal"
@@ -419,11 +420,15 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		}
 		last := chain[len(chain)-1].run
 		checkSignals := func(item *snapshotRun, state *pb.WorkflowMutableState) error {
-			if kind != "continue-signal" {
+			if !signalChain {
 				return nil
 			}
+			count := int64(2)
+			if kind == "continue-signal-workflow" {
+				count++
+			}
 			ids := state.GetSignalRequestedIds()
-			if state.GetExecutionInfo().GetSignalCount() != 2 || len(state.GetBufferedEvents()) != 0 || len(ids) != 2 ||
+			if state.GetExecutionInfo().GetSignalCount() != count || len(state.GetBufferedEvents()) != 0 || len(ids) != 2 ||
 				!slices.Contains(ids, item.run.WorkflowId) || !slices.Contains(ids, item.run.RunId) {
 				return fmt.Errorf("unexpected signal state for %s: %v", item.run.RunId, ids)
 			}
@@ -1381,8 +1386,15 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			break
 		}
 		var signals []*wf.SignalWorkflowExecutionRequest
-		if kind == "continue-signal" {
+		if kind == "continue-signal" || kind == "continue-signal-workflow" {
 			for _, id := range []string{item.run.WorkflowId, item.run.RunId} {
+				if kind == "continue-signal-workflow" && len(signals) == 1 {
+					var err error
+					sender, err = snapshotWorkflowSignal(ctx, active, source, name, ns, item.run, 2, 1)
+					if err != nil {
+						return nil, err
+					}
+				}
 				signal := &wf.SignalWorkflowExecutionRequest{
 					Namespace: name, WorkflowExecution: item.run, RequestId: id, Identity: req.Identity,
 					SignalName: "chain-input", Input: &common.Payloads{Payloads: []*common.Payload{{Data: []byte(item.run.RunId + ":" + id)}}},
@@ -1462,6 +1474,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 		item.events, err = fullLocalHistory(ctx, active.workflow, name, item.run)
 		count := 5 + len(signals)
+		if kind == "continue-signal-workflow" {
+			count++
+		}
 		if requested {
 			count = 6
 			if startedTask {
@@ -1473,24 +1488,31 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 		if len(signals) != 0 {
 			var schedule int64
-			for _, event := range item.events.Events[1:4] {
+			for _, event := range item.events.Events[1 : count-3] {
 				if event.GetWorkflowTaskScheduledEventAttributes() != nil && schedule == 0 {
 					schedule = event.EventId
 					continue
 				}
 				attrs := event.GetWorkflowExecutionSignaledEventAttributes()
+				if sender != nil && len(signals) == 1 {
+					if !matchesWorkflowSignal(attrs, sender) {
+						return nil, fmt.Errorf("unexpected chain sender %v: %v", sender, attrs)
+					}
+					sender = nil
+					continue
+				}
 				if len(signals) == 0 || attrs == nil {
 					return nil, fmt.Errorf("unexpected signal chain event: %v", event)
 				}
 				signal := signals[0]
 				signals = signals[1:]
-				if attrs.RequestId != signal.RequestId || attrs.Identity != signal.Identity || attrs.SignalName != signal.SignalName || !proto.Equal(attrs.Input, signal.Input) {
+				if attrs.ExternalWorkflowExecution != nil || attrs.RequestId != signal.RequestId || attrs.Identity != signal.Identity || attrs.SignalName != signal.SignalName || !proto.Equal(attrs.Input, signal.Input) {
 					return nil, fmt.Errorf("unexpected signal for %s: %v", item.run.RunId, attrs)
 				}
 			}
-			started := item.events.Events[4].GetWorkflowTaskStartedEventAttributes()
-			done := item.events.Events[5].GetWorkflowTaskCompletedEventAttributes()
-			if schedule == 0 || started.GetScheduledEventId() != schedule || done.GetScheduledEventId() != schedule || done.GetStartedEventId() != 5 {
+			started := item.events.Events[count-3].GetWorkflowTaskStartedEventAttributes()
+			done := item.events.Events[count-2].GetWorkflowTaskCompletedEventAttributes()
+			if schedule == 0 || started.GetScheduledEventId() != schedule || done.GetScheduledEventId() != schedule || done.GetStartedEventId() != int64(count-2) {
 				return nil, fmt.Errorf("invalid signal chain task links: %v", item.events)
 			}
 			fmt.Printf("signal chain run=%d schedule=%d\n", index, schedule)
@@ -1643,6 +1665,13 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 	}
 	return chain, nil
+}
+
+func matchesWorkflowSignal(signal *history.WorkflowExecutionSignaledEventAttributes, sender *common.WorkflowExecution) bool {
+	payload := &common.Payload{Data: []byte(sender.RunId)}
+	return signal.GetIdentity() == "history-service" && signal.RequestId != "" && signal.SignalName == "workflow-input" &&
+		proto.Equal(signal.ExternalWorkflowExecution, sender) && proto.Equal(signal.Input, &common.Payloads{Payloads: []*common.Payload{payload}}) &&
+		proto.Equal(signal.Header, &common.Header{Fields: map[string]*common.Payload{"origin": payload}})
 }
 
 func snapshotWorkflowSignal(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns string, target *common.WorkflowExecution, count int64, clients int) (*common.WorkflowExecution, error) {
@@ -1800,11 +1829,7 @@ func closedSnapshotRoot(ctx context.Context, active *restoreCluster, name, ns st
 			positions = []int{5, 9}
 			for index, position := range []int{2, 13} {
 				signal := events.Events[position].GetWorkflowExecutionSignaledEventAttributes()
-				sender := senders[index]
-				payload := &common.Payload{Data: []byte(sender.RunId)}
-				if signal.GetIdentity() != "history-service" || signal.RequestId == "" || signal.SignalName != "workflow-input" ||
-					!proto.Equal(signal.ExternalWorkflowExecution, sender) || !proto.Equal(signal.Input, &common.Payloads{Payloads: []*common.Payload{payload}}) ||
-					!proto.Equal(signal.Header, &common.Header{Fields: map[string]*common.Payload{"origin": payload}}) {
+				if !matchesWorkflowSignal(signal, senders[index]) {
 					return nil, nil, fmt.Errorf("incorrect workflow signal %d: %v", index, signal)
 				}
 			}
