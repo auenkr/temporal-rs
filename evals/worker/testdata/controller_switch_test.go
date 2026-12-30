@@ -234,7 +234,16 @@ func (s *controllerSwitch) advance(next string) {
 	}
 	require.Equal(t, s.identity, last)
 	require.Equal(t, 1, updates)
-	if recovering {
+	if pollingBounds() && strings.Contains(s.identity, "-poll-") {
+		want := []string{"PullStats"}
+		if strings.HasSuffix(s.identity, "-up") || strings.HasSuffix(s.identity, "-down") {
+			want = append(want, "UpdateWorkerSetSize")
+		}
+		want = append(want, "ValidateSpec", "InvokeWorkersToRegisterTaskQueues")
+		require.Equal(t, want, actions)
+		require.Equal(t, len(want), checks)
+		require.Equal(t, 3, timers)
+	} else if recovering {
 		require.Equal(t, 7, checks)
 		require.Equal(t, 6, timers)
 		require.Equal(t, []string{"PullStats", "ValidateSpec", "PullStats", "PullStats", "UpdateWorkerSetSize", "ValidateSpec", "InvokeWorkersToRegisterTaskQueues"}, actions)

@@ -202,8 +202,27 @@ fn valid_timeout_attempt(
     };
     policy.maximum_attempts == info.retry_maximum_attempts
         && (start.initiator() == ContinueAsNewInitiator::Workflow
-            || (start.continued_execution_run_id != info.first_execution_run_id
-                && timeout_retry_start(start)))
+            || (timeout_retry_start(start)
+                && (start.continued_execution_run_id != info.first_execution_run_id
+                    || start.attempt == 2)))
+}
+
+fn valid_timeout_root(
+    start: &WorkflowExecutionStartedEventAttributes,
+    info: &WorkflowExecutionInfo,
+) -> bool {
+    start.attempt == 1
+        && info.attempt == 1
+        && start.initiator() == ContinueAsNewInitiator::Unspecified
+        && start.continued_failure.is_none()
+        && start.continued_execution_run_id.is_empty()
+        && start.cron_schedule.is_empty()
+        && match &start.retry_policy {
+            Some(policy) => {
+                info.has_retry_policy && policy.maximum_attempts == info.retry_maximum_attempts
+            }
+            None => !info.has_retry_policy,
+        }
 }
 
 fn retry_after_timeout(
@@ -212,12 +231,31 @@ fn retry_after_timeout(
 ) -> bool {
     previous.has_retry_policy
         && previous.attempt.checked_add(1) == Some(start.attempt)
-        && previous.first_execution_run_id != start.continued_execution_run_id
+        && (previous.first_execution_run_id != start.continued_execution_run_id
+            || previous.attempt == 1)
         && timeout_retry_start(start)
         && start
             .retry_policy
             .as_ref()
             .is_some_and(|policy| policy.maximum_attempts == previous.retry_maximum_attempts)
+}
+
+fn missing_timeout_retry(
+    incoming: &WorkflowExecutionInfo,
+    owner: &WorkflowExecutionInfo,
+    start: &WorkflowExecutionStartedEventAttributes,
+) -> bool {
+    incoming.new_execution_run_id == start.continued_execution_run_id
+        && incoming.attempt.checked_add(2) == Some(owner.attempt)
+        && incoming.last_running_clock > 0
+        && incoming.last_running_clock < owner.last_running_clock
+        && incoming.retry_maximum_attempts == owner.retry_maximum_attempts
+        && owner.attempt == owner.retry_maximum_attempts
+        && owner.has_retry_policy
+        && owner.new_execution_run_id.is_empty()
+        && start.attempt == owner.attempt
+        && timeout_retry_start(start)
+        && valid_timeout_attempt(start, owner)
 }
 
 fn valid_successor(
@@ -297,8 +335,8 @@ impl WorkflowApi {
             return Err(Error::NotPorted("unsupported snapshot successor identity"));
         }
         let status = execution.status();
-        let timed_attempt =
-            status == WorkflowExecutionStatus::TimedOut && successor && info.has_retry_policy;
+        let timeout_root = status == WorkflowExecutionStatus::TimedOut && !successor;
+        let timed_attempt = status == WorkflowExecutionStatus::TimedOut && info.has_retry_policy;
         let exhausted = timed_attempt
             && !linked
             && info.attempt >= 2
@@ -312,6 +350,7 @@ impl WorkflowApi {
                 WorkflowExecutionStatus::Failed | WorkflowExecutionStatus::ContinuedAsNew
             );
         let chain = linked || successor || status == WorkflowExecutionStatus::ContinuedAsNew;
+        let standalone_timeout = timeout_root && !linked && !info.has_retry_policy;
         let workflow_tail = successor
             && !linked
             && matches!(
@@ -320,9 +359,12 @@ impl WorkflowApi {
                     | WorkflowExecutionStatus::Canceled
                     | WorkflowExecutionStatus::TimedOut
             );
-        if chain
+        if (chain || standalone_timeout)
             && (fork
-                || (!linked && !workflow_tail && status != WorkflowExecutionStatus::Completed)
+                || (!linked
+                    && !standalone_timeout
+                    && !workflow_tail
+                    && status != WorkflowExecutionStatus::Completed)
                 || !info.transition_history.is_empty()
                 || execution.first_execution_run_id != info.first_execution_run_id
                 || info.original_execution_run_id != execution.run_id
@@ -335,7 +377,10 @@ impl WorkflowApi {
         {
             return Err(Error::NotPorted("unsupported snapshot successor chain"));
         }
-        let timeout_close = timeout_retry || exhausted || (workflow_tail && !info.has_retry_policy);
+        let timeout_close = timeout_retry
+            || exhausted
+            || standalone_timeout
+            || (workflow_tail && !info.has_retry_policy);
         match execution.status() {
             WorkflowExecutionStatus::Terminated if last.event_id == 3 => {}
             WorkflowExecutionStatus::TimedOut if last.event_id == 3 && timeout_close => {}
@@ -486,7 +531,8 @@ impl WorkflowApi {
             || start.first_execution_run_id != info.first_execution_run_id
             || (successor && !valid_successor(start, info, &execution.run_id))
             || (workflow_tail && !exhausted && !workflow_initiated)
-            || (timed_attempt && !valid_timeout_attempt(start, info))
+            || (timeout_root && !valid_timeout_root(start, info))
+            || (timed_attempt && successor && !valid_timeout_attempt(start, info))
             || (!successor && !start.continued_execution_run_id.is_empty())
         {
             return Err(Error::invalid_argument("snapshot start identity mismatch"));
@@ -517,7 +563,8 @@ impl WorkflowApi {
                 if !older && last.version != namespace.failover_version() {
                     return Err(Error::NotPorted("stale snapshot without newer owner"));
                 }
-            } else if linked {
+            }
+            if linked && (successor || timeout_root) {
                 let key =
                     WorkflowKey::new(&info.namespace_id, &info.workflow_id, &execution.run_id);
                 if let Some(late) = backfill::checked_current_successor(
@@ -527,6 +574,7 @@ impl WorkflowApi {
                     last.version,
                     None,
                     |child| !timeout_retry || retry_after_timeout(info, child),
+                    |owner, tail| timeout_retry && missing_timeout_retry(info, owner, tail),
                 )
                 .await?
                     && !matches!(late, backfill::Late::Continuation(child) if child == info.new_execution_run_id)
@@ -633,6 +681,74 @@ mod tests {
             attributes: Some(attributes.into_attributes()),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn timeout_root_rejects_continuations_and_inconsistent_policy() {
+        let info = WorkflowExecutionInfo {
+            attempt: 1,
+            ..Default::default()
+        };
+        let mut start = WorkflowExecutionStartedEventAttributes {
+            attempt: 1,
+            ..Default::default()
+        };
+        assert!(valid_timeout_root(&start, &info));
+        start.retry_policy = Some(Default::default());
+        assert!(!valid_timeout_root(&start, &info));
+        start.retry_policy = None;
+        start.initiator = ContinueAsNewInitiator::Retry as i32;
+        assert!(!valid_timeout_root(&start, &info));
+        start.initiator = ContinueAsNewInitiator::Unspecified as i32;
+        start.continued_execution_run_id = "previous".into();
+        assert!(!valid_timeout_root(&start, &info));
+    }
+
+    #[test]
+    fn missing_retry_requires_matching_link_attempts_and_newer_owner() {
+        use temporal_proto::temporal::api::common::v1::RetryPolicy;
+        use temporal_proto::temporal::api::failure::v1::{Failure, TimeoutFailureInfo};
+
+        let mut incoming = WorkflowExecutionInfo {
+            attempt: 1,
+            last_running_clock: 10,
+            new_execution_run_id: "missing".into(),
+            retry_maximum_attempts: 3,
+            ..Default::default()
+        };
+        let owner = WorkflowExecutionInfo {
+            attempt: 3,
+            last_running_clock: 30,
+            has_retry_policy: true,
+            retry_maximum_attempts: 3,
+            ..Default::default()
+        };
+        let mut start = WorkflowExecutionStartedEventAttributes {
+            attempt: 3,
+            continued_execution_run_id: "missing".into(),
+            initiator: ContinueAsNewInitiator::Retry as i32,
+            retry_policy: Some(RetryPolicy {
+                maximum_attempts: 3,
+                ..Default::default()
+            }),
+            continued_failure: Some(Failure {
+                failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                    timeout_type: TimeoutType::StartToClose as i32,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(missing_timeout_retry(&incoming, &owner, &start));
+        incoming.last_running_clock = 30;
+        assert!(!missing_timeout_retry(&incoming, &owner, &start));
+        incoming.last_running_clock = 10;
+        incoming.attempt = 2;
+        assert!(!missing_timeout_retry(&incoming, &owner, &start));
+        incoming.attempt = 1;
+        start.continued_execution_run_id = "other".into();
+        assert!(!missing_timeout_retry(&incoming, &owner, &start));
     }
 
     #[test]

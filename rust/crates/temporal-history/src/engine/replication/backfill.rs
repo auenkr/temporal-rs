@@ -3,6 +3,7 @@ use super::*;
 use temporal_client::AdminClient;
 use temporal_common::error::ErrorKind;
 use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
+use temporal_proto::temporal::server::api::persistence::v1::WorkflowExecutionInfo;
 use temporal_proto::temporal::server::api::workflow::v1::BaseExecutionInfo;
 use temporal_proto::temporal::server::api::{
     adminservice::v1 as admin, errordetails::v1::RetryReplicationFailure,
@@ -207,7 +208,16 @@ pub(super) async fn current_successor(
     version: i64,
     incoming_previous: Option<&str>,
 ) -> Result<Option<Late>> {
-    checked_current_successor(shard, key, chain, version, incoming_previous, |_| true).await
+    checked_current_successor(
+        shard,
+        key,
+        chain,
+        version,
+        incoming_previous,
+        |_| true,
+        |_, _| false,
+    )
+    .await
 }
 
 pub(super) async fn checked_current_successor(
@@ -217,6 +227,7 @@ pub(super) async fn checked_current_successor(
     version: i64,
     incoming_previous: Option<&str>,
     valid_child: impl FnOnce(&WorkflowExecutionStartedEventAttributes) -> bool,
+    allow_gap: impl Fn(&WorkflowExecutionInfo, &WorkflowExecutionStartedEventAttributes) -> bool,
 ) -> Result<Option<Late>> {
     let mut req = WorkflowKeyRequest {
         shard_id: shard.shard_id(),
@@ -238,12 +249,19 @@ pub(super) async fn checked_current_successor(
     }
     let mut seen = std::collections::HashSet::new();
     let mut child = None;
+    let mut missing_child_allowed = false;
     req.run_id = current.run_id;
     loop {
         if !seen.insert(req.run_id.clone()) || incoming_previous == Some(req.run_id.as_str()) {
             return Err(Error::invalid_argument("cyclic continuation ancestry"));
         }
-        let record = shard.get_workflow_execution(req.clone()).await?;
+        let record = match shard.get_workflow_execution(req.clone()).await {
+            Ok(record) => record,
+            Err(error) if missing_child_allowed && is_not_found(&error) => {
+                return Ok(Some(Late::Continuation(req.run_id)));
+            }
+            Err(error) => return Err(error),
+        };
         let info = &record.state.execution_info;
         if info.first_execution_run_id != chain {
             return Err(Error::NotPorted("unrelated or reset continuation ancestry"));
@@ -319,6 +337,12 @@ pub(super) async fn checked_current_successor(
         if req.run_id == chain || uuid::Uuid::parse_str(previous).is_err() {
             return Err(Error::NotPorted("unrelated continuation branch"));
         }
+        // Only the current run can attest to a single missing intermediate.
+        // If that intermediate exists, always walk and validate it normally.
+        missing_child_allowed = child.is_none()
+            && record.state.execution_state.state() == State::Completed
+            && record.state.execution_state.status() == WorkflowExecutionStatus::TimedOut
+            && allow_gap(info, start);
         child = Some(std::mem::replace(&mut req.run_id, previous.clone()));
     }
 }
