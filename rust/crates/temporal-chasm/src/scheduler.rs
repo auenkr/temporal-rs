@@ -42,6 +42,10 @@ pub mod retry;
 pub struct Tweakables {
     pub default_catchup_window: Duration,
     pub min_catchup_window: Duration,
+    /// Unlimited unless positive.
+    pub max_buffer_size: i64,
+    /// The default unless positive.
+    pub max_actions_per_execution: i64,
 }
 
 impl Default for Tweakables {
@@ -49,6 +53,8 @@ impl Default for Tweakables {
         Self {
             default_catchup_window: Duration::from_hours(365 * 24),
             min_catchup_window: Duration::from_secs(10),
+            max_buffer_size: 1000,
+            max_actions_per_execution: 5,
         }
     }
 }

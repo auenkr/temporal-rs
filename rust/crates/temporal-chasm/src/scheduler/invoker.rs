@@ -45,7 +45,7 @@ pub struct Recorded {
 }
 
 /// Apply a complete batch of successful RPC responses under the scheduler lease.
-/// Reject partial batches requiring the unported retry or deferred-start path.
+/// Reject partial batches requiring the unported deferred-start path.
 /// Never increment action_count merely because a result was delivered again.
 pub fn record_successes(
     ctx: &mut MutableContext<'_>,
@@ -70,6 +70,9 @@ pub fn record_successes(
         return Err(ServiceError::failed_precondition(
             "unsupported scheduler execution",
         ));
+    }
+    if active {
+        active::pending(&ctx.as_context(), root)?;
     }
     let handle = ctx
         .component(root, INVOKER)?
@@ -126,7 +129,8 @@ pub fn record_successes(
     state
         .buffered_starts
         .retain(|b| !b.run_id.is_empty() || !seen.contains(&b.request_id));
-    if !settled(&state) {
+    // The others of an active schedule are waiting for an attempt.
+    if !active && !settled(&state) {
         return Err(ServiceError::failed_precondition("pending invoker work"));
     }
     let generator = ctx

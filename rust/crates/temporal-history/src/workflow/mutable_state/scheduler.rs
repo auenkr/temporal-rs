@@ -2,8 +2,12 @@
 use super::chasm_backend::Backend;
 use super::*;
 use temporal_chasm::{
-    component_ref::ComponentRef, context::Intent, live::Tree, registry::Registry, scheduler,
-    scheduler::retry::Attempt,
+    component_ref::ComponentRef,
+    context::Intent,
+    live::Tree,
+    registry::Registry,
+    scheduler,
+    scheduler::retry::{Attempt, Outcome},
 };
 use temporal_common::metrics::Handler;
 use temporal_proto::temporal::server::api::persistence::v1::chasm_node_metadata::Attributes;
@@ -372,19 +376,20 @@ impl MutableState {
 }
 
 impl MutableState {
-    pub(crate) fn scheduler_request(
+    /// The requests to send for the task, or none if there is nothing left to do.
+    pub(crate) fn scheduler_requests(
         &mut self,
         task: &crate::tasks::Chasm,
         metrics: &Handler,
     ) -> Result<
-        Option<temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest>,
+        Vec<temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest>,
     > {
         use temporal_chasm::{
             live::SideEffectTaskState,
             task::{TaskAttributes, TaskInvocation},
         };
         if !self.is_running() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let transfer = task.category == Category::TRANSFER && task.destination.is_empty();
         let reverse = transfer
@@ -419,14 +424,14 @@ impl MutableState {
         if tree.check_side_effect_task(&backend, &task.info, &invocation)?
             != SideEffectTaskState::Valid
         {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        Ok(Some(tree.read(
+        Ok(tree.read(
             &backend,
             &ComponentRef::default(),
             |ctx, root: temporal_chasm::component::Handle<scheduler::Scheduler>| {
                 if reverse {
-                    return scheduler::reverse::request(ctx, root);
+                    return Ok(vec![scheduler::reverse::request(ctx, root)?]);
                 }
                 #[cfg(feature = "eval-scheduler-chain")]
                 if ctx
@@ -436,37 +441,39 @@ impl MutableState {
                     .and_then(scheduler::active::period)
                     .is_none()
                 {
-                    return scheduler::outbound::request(ctx, root, transfer);
+                    return Ok(vec![scheduler::outbound::request(ctx, root, transfer)?]);
                 }
                 if !transfer {
                     return Err(temporal_common::error::ServiceError::failed_precondition(
                         "expected transfer task",
                     ));
                 }
-                scheduler::active::request(ctx, root)
+                scheduler::active::requests(ctx, root)
             },
-        )?))
+        )?)
     }
 
-    /// The attempt that `scheduler_request` is for.
-    pub(crate) fn scheduler_attempt(&self) -> Result<Attempt> {
+    /// The next attempt of a buffered start.
+    pub(crate) fn scheduler_attempt(&self, request_id: &str) -> Result<Attempt> {
         let invoker = self.scheduler_invoker_state()?;
-        let start = invoker.buffered_starts.first();
+        let mut starts = invoker.buffered_starts.iter();
+        let start = starts
+            .find(|start| start.request_id == request_id)
+            .ok_or_else(|| Error::internal("missing scheduler start"))?;
         Ok(Attempt {
-            number: start.map_or(0, |start| start.attempt),
+            number: start.attempt,
             time: self.now(),
             initial_interval: self.settings.schedule_retry_initial_interval,
             maximum_interval: self.settings.schedule_retry_maximum_interval,
         })
     }
 
-    pub(crate) fn fail_scheduler_start(
+    /// Returns whether there was anything new to record.
+    pub(crate) fn record_scheduler_outcomes(
         &mut self,
-        request_id: &str,
-        attempt: i64,
-        retry_at: Option<prost_types::Timestamp>,
+        outcomes: Vec<Outcome>,
         metrics: &Handler,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let nodes = self.chasm_nodes.clone();
         let mut backend = Backend {
             state: self,
@@ -474,15 +481,19 @@ impl MutableState {
             tasks: Vec::new(),
         };
         let mut tree = Tree::load(registry()?, &backend, nodes)?;
-        tree.update(
+        let changed = tree.update(
             &mut backend,
             &ComponentRef::default(),
             Intent::Progress,
-            |ctx, root| scheduler::retry::record_failure(ctx, root, request_id, attempt, retry_at),
+            |ctx, root| scheduler::retry::record(ctx, root, outcomes),
         )?;
-        Self::commit_tree(tree, &mut backend)
+        if changed {
+            Self::commit_tree(tree, &mut backend)?;
+        }
+        Ok(changed)
     }
 
+    #[cfg(feature = "eval-scheduler-chain")]
     pub(crate) fn acknowledge_scheduler_start(
         &mut self,
         result: temporal_proto::temporal::server::api::schedule::v1::BufferedStart,

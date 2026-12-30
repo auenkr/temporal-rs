@@ -28,7 +28,7 @@ const (
 )
 
 // SchedulerRetryHandoff moves a start that is waiting for its next attempt between Go and the given History.
-// The baseline runs the same four with Go on both sides.
+// The baseline runs the same scenarios with Go on both sides.
 func SchedulerRetryHandoff(owner string) []Scenario {
 	scenario := func(name, from, to string, limit bool) Scenario {
 		return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
@@ -39,6 +39,8 @@ func SchedulerRetryHandoff(owner string) []Scenario {
 	return []Scenario{
 		scenario("scheduler_retry_limit_return", owner, cluster.Go, true),
 		scenario("scheduler_retry_limit_takeover", cluster.Go, owner, true),
+		schedulerDueHandoff("scheduler_retry_due_return", owner, cluster.Go),
+		schedulerDueHandoff("scheduler_retry_due_takeover", cluster.Go, owner),
 		scenario("scheduler_retry_return", owner, cluster.Go, false),
 		scenario("scheduler_retry_takeover", cluster.Go, owner, false),
 	}

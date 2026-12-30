@@ -1,15 +1,18 @@
 //! Starts that failed and are tried again, as in the invoker of Go. The attempt and the end of the
 //! backoff are persisted, so that a Go or Rust owner continues where the previous one stopped.
 use super::active::{self, Execute};
-use super::generator::{Generate, Generator};
 use super::invoker::{INVOKER, Invoker};
 use super::*;
 use chrono::{DateTime, Utc};
+use std::collections::HashMap;
 use temporal_common::backoff::{Exponential, RetryPolicy};
-use temporal_proto::temporal::server::{
-    api::schedule::v1::BufferedStart,
-    chasm::lib::scheduler::proto::v1::{
-        GeneratorTask, InvokerExecuteTask, InvokerProcessBufferTask, InvokerState,
+use temporal_proto::temporal::{
+    api::workflowservice::v1::StartWorkflowExecutionRequest,
+    server::{
+        api::schedule::v1::BufferedStart,
+        chasm::lib::scheduler::proto::v1::{
+            InvokerExecuteTask, InvokerProcessBufferTask, InvokerState,
+        },
     },
 };
 
@@ -55,64 +58,99 @@ pub(super) fn eligible(i: &InvokerState, b: &BufferedStart) -> bool {
             <= from_proto_timestamp(i.last_processed_time.as_ref())
 }
 
-/// Records that the attempt failed. A start without a next attempt is dropped. As in Go it is not
-/// counted as an action or as missed, and a limited schedule does not get the action back.
-pub fn record_failure(
+/// What became of one attempt.
+#[derive(Clone, Debug)]
+pub struct Outcome {
+    pub request: StartWorkflowExecutionRequest,
+    pub attempt: i64,
+    /// The run and its start time, or the end of the backoff if the start is tried again.
+    pub result: Result<BufferedStart, Option<prost_types::Timestamp>>,
+}
+
+/// Records the outcomes of one task, and returns whether any of them was new. A start without a
+/// next attempt is dropped. As in Go it is not counted as an action or as missed, and a limited
+/// schedule does not get the action back.
+pub fn record(
     ctx: &mut MutableContext<'_>,
     root: Handle<Scheduler>,
-    request_id: &str,
-    attempt: i64,
-    retry_at: Option<prost_types::Timestamp>,
-) -> Result<(), ServiceError> {
-    if active::request(&ctx.as_context(), root)?.request_id != request_id {
-        return Err(ServiceError::unavailable("scheduler start changed"));
+    outcomes: Vec<Outcome>,
+) -> Result<bool, ServiceError> {
+    let starts = active::pending(&ctx.as_context(), root)?;
+    let mut failed = HashMap::new();
+    let mut succeeded = Vec::new();
+    for outcome in outcomes {
+        let id = &outcome.request.request_id;
+        // Another delivery of the task can have recorded the start or its failure already.
+        let Some(start) = starts.iter().find(|b| b.request_id == *id) else {
+            continue;
+        };
+        if active::request(ctx.data(root)?, start)? != outcome.request {
+            return Err(ServiceError::unavailable("scheduler request changed"));
+        }
+        match outcome.result {
+            Ok(result) => succeeded.push(result),
+            Err(retry_at) if start.attempt == outcome.attempt => {
+                failed.insert(id.clone(), retry_at);
+            }
+            Err(_) => {}
+        }
+    }
+    if failed.is_empty() && succeeded.is_empty() {
+        return Ok(false);
     }
     let inv = ctx
         .component(root, INVOKER)?
         .ok_or_else(|| ServiceError::internal("missing invoker"))?;
-    let starts = &mut ctx.data_mut(inv)?.buffered_starts;
-    if starts[0].attempt != attempt {
-        return Err(ServiceError::unavailable("scheduler attempt changed"));
-    }
-    if retry_at.is_some() {
-        starts[0].attempt += 1;
-        starts[0].backoff_time = retry_at;
-        return add_tasks(ctx, inv);
-    }
-    starts.clear();
-    // The next action may be due already.
-    let generator = ctx
-        .component(root, ComponentField::<Generator>::new("Generator"))?
-        .ok_or_else(|| ServiceError::internal("missing generator"))?;
-    ctx.add_task::<Generate>(
-        generator,
-        TaskAttributes::immediate(),
-        GeneratorTask::default(),
-    )
+    ctx.data_mut(inv)?
+        .buffered_starts
+        .retain_mut(|b| match failed.get(&b.request_id) {
+            Some(None) => false,
+            Some(retry_at) => {
+                b.attempt += 1;
+                b.backoff_time = *retry_at;
+                true
+            }
+            None => true,
+        });
+    // This also runs the generator. Go does not run it for a dropped start, but relies on its timer.
+    invoker::record_successes(ctx, root, &succeeded)?;
+    add_tasks(ctx, inv)?;
+    Ok(true)
 }
 
-/// `addTasks` for at most one start, which has been processed.
-fn add_tasks(ctx: &mut MutableContext<'_>, inv: Handle<Invoker>) -> Result<(), ServiceError> {
+/// `addTasks` for starts that `ProcessBuffer` has readied.
+pub(super) fn add_tasks(
+    ctx: &mut MutableContext<'_>,
+    inv: Handle<Invoker>,
+) -> Result<(), ServiceError> {
     let i = ctx.data(inv)?;
-    let Some(b) = i.buffered_starts.first() else {
-        return Ok(());
-    };
-    if eligible(i, b) {
-        return ctx.add_task::<Execute>(
+    let processed = from_proto_timestamp(i.last_processed_time.as_ref());
+    let backoff = i
+        .buffered_starts
+        .iter()
+        .filter(|b| b.attempt > 0 && b.run_id.is_empty() && b.completed.is_none())
+        .map(|b| from_proto_timestamp(b.backoff_time.as_ref()))
+        .filter(|at| *at > processed)
+        .min();
+    let ready = i.buffered_starts.iter().any(|b| eligible(i, b));
+    if let Some(at) = backoff {
+        ctx.add_task::<Process>(
+            inv,
+            TaskAttributes::at(at),
+            InvokerProcessBufferTask::default(),
+        )?;
+    }
+    if ready {
+        ctx.add_task::<Execute>(
             inv,
             TaskAttributes::immediate(),
             InvokerExecuteTask::default(),
-        );
+        )?;
     }
-    let at = from_proto_timestamp(b.backoff_time.as_ref());
-    ctx.add_task::<Process>(
-        inv,
-        TaskAttributes::at(at),
-        InvokerProcessBufferTask::default(),
-    )
+    Ok(())
 }
 
-/// Ends the backoff of a start. Selecting starts by their overlap policy is not ported.
+/// Ends the backoff of starts. Selecting starts by their overlap policy is not ported.
 pub(super) struct Process;
 impl TaskHandler for Process {
     type Component = Invoker;
@@ -162,7 +200,7 @@ impl PureTaskHandler for Process {
             let root = ctx
                 .parent::<Scheduler, _>(h)?
                 .ok_or_else(|| ServiceError::internal("invoker without scheduler"))?;
-            active::request(&ctx.as_context(), root)?;
+            active::pending(&ctx.as_context(), root)?;
         } else if !i.cancel_workflows.is_empty() || !i.terminate_workflows.is_empty() {
             return Err(ServiceError::failed_precondition("pending invoker work"));
         }
@@ -174,6 +212,7 @@ impl PureTaskHandler for Process {
 
 #[cfg(test)]
 mod tests {
+    use super::super::generator::Generator;
     use super::*;
     use crate::{
         component_ref::ComponentRef,
@@ -187,7 +226,7 @@ mod tests {
     use temporal_common::error::RpcStatus;
     use temporal_persistence::manager::execution::ChasmNode;
     use temporal_proto::temporal::{
-        api::{common::v1::WorkflowType, workflowservice::v1::StartWorkflowExecutionRequest},
+        api::{common::v1::WorkflowType, enums::v1::ScheduleOverlapPolicy},
         server::{
             api::persistence::v1::{ChasmComponentAttributes, chasm_node_metadata},
             chasm::lib::scheduler::proto::v1::SchedulerMigrationState,
@@ -200,19 +239,15 @@ mod tests {
         M::decode_length_delimited(data).unwrap()
     }
 
-    /// The types of the persisted side effects, and the types and times of the timers.
-    fn tasks(attributes: &ChasmComponentAttributes) -> (BTreeSet<u32>, Vec<(u32, DateTime<Utc>)>) {
+    /// The types of the side effects, and the first timer after a time.
+    fn tasks(
+        attributes: &ChasmComponentAttributes,
+        after: DateTime<Utc>,
+    ) -> (BTreeSet<u32>, Option<DateTime<Utc>>) {
+        let effects = attributes.side_effect_tasks.iter().map(|t| t.type_id);
         let timers = attributes.pure_tasks.iter();
-        (
-            attributes
-                .side_effect_tasks
-                .iter()
-                .map(|t| t.type_id)
-                .collect(),
-            timers
-                .map(|t| (t.type_id, from_proto_timestamp(t.scheduled_time.as_ref())))
-                .collect(),
-        )
+        let timers = timers.map(|t| from_proto_timestamp(t.scheduled_time.as_ref()));
+        (effects.collect(), timers.filter(|at| *at > after).min())
     }
 
     fn attributes(node: &ChasmNode) -> &ChasmComponentAttributes {
@@ -220,6 +255,28 @@ mod tests {
             Some(chasm_node_metadata::Attributes::ComponentAttributes(a)) => a,
             other => panic!("unexpected attributes {other:?}"),
         }
+    }
+
+    fn load(
+        registry: &Arc<Registry>,
+        backend: &mut Backend,
+        state: &SchedulerMigrationState,
+    ) -> Tree {
+        let root = state.scheduler_state.clone().unwrap();
+        let mut tree = Tree::create::<Scheduler>(registry.clone(), backend, root).unwrap();
+        tree.update::<Scheduler, _>(
+            backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            |ctx, root| {
+                ctx.set_component(root, GENERATOR, state.generator_state.clone().unwrap())?;
+                let state = state.invoker_state.clone().unwrap();
+                let inv = ctx.set_component(root, INVOKER, state)?;
+                add_tasks(ctx, inv)
+            },
+        )
+        .unwrap();
+        tree
     }
 
     fn state(tree: &Tree, backend: &Backend) -> (SchedulerMigrationState, bool) {
@@ -245,17 +302,83 @@ mod tests {
         &state.invoker_state.as_ref().unwrap().buffered_starts
     }
 
-    fn new_start(state: &SchedulerMigrationState, old: &str) -> Option<BufferedStart> {
-        assert!(starts(state).iter().all(|b| b.request_id != old));
-        starts(state).first().map(|b| BufferedStart {
-            desired_time: None,
-            ..b.clone()
-        })
+    fn fresh(state: &SchedulerMigrationState) -> bool {
+        let root = state.scheduler_state.as_ref().unwrap();
+        active::fresh(root.schedule.as_ref().unwrap())
     }
 
-    /// Starts that Go buffered, sent, and failed or finished: the state before and after each task,
-    /// the request, the persisted tasks, and the state after Go's generator ran. Rust continues from
-    /// each state of Go with the same outcome.
+    /// Without what Rust does not keep like Go: the idle deadline, the display of future actions
+    /// before the budget is updated, the mark of a schedule without actions, and the desired time.
+    fn comparable(mut state: SchedulerMigrationState) -> SchedulerMigrationState {
+        let fresh = fresh(&state);
+        let root = state.scheduler_state.as_mut().unwrap();
+        root.last_event_time = None;
+        root.idle_close_time = None;
+        root.info.as_mut().unwrap().future_action_times.clear();
+        let generator = state.generator_state.as_mut().unwrap();
+        generator.future_action_times.clear();
+        if !fresh {
+            generator.last_processed_time = None;
+        }
+        for b in &mut state.invoker_state.as_mut().unwrap().buffered_starts {
+            b.desired_time = None;
+        }
+        state
+    }
+
+    /// States that are not dispatched here. Nothing may be generated, sent or recorded in them.
+    fn refuse_others(registry: &Arc<Registry>, before: &SchedulerMigrationState, row: &str) {
+        let first = |change: fn(&mut BufferedStart)| {
+            let mut state = before.clone();
+            change(&mut state.invoker_state.as_mut().unwrap().buffered_starts[0]);
+            state
+        };
+        let mut states = vec![
+            first(|b| b.attempt = 0),
+            first(|b| b.attempt = -1),
+            first(|b| b.run_id = "run".into()),
+            first(|b| b.manual = true),
+            first(|b| b.has_callback = true),
+            first(|b| b.overlap_policy = ScheduleOverlapPolicy::BufferAll as i32),
+            first(|b| b.actual_time.as_mut().unwrap().seconds += 1),
+            first(|b| b.actual_time.as_mut().unwrap().seconds += 1_000_000),
+        ];
+        let mut cancel = before.clone();
+        let invoker = cancel.invoker_state.as_mut().unwrap();
+        invoker.cancel_workflows.push(Default::default());
+        states.push(cancel);
+        for state in states {
+            for step in 0..4 {
+                let mut backend = Backend::new(false);
+                let mut tree = load(registry, &mut backend, &state);
+                let result = tree.update::<Scheduler, _>(
+                    &mut backend,
+                    &ComponentRef::default(),
+                    Intent::Progress,
+                    |ctx, root| {
+                        let inv = ctx.component(root, INVOKER)?.unwrap();
+                        let generator = ctx.component(root, GENERATOR)?.unwrap();
+                        let now = TaskAttributes::immediate();
+                        match step {
+                            0 => active::generate(ctx, root, generator, inv),
+                            1 => Process.execute(ctx, inv, &now, &Default::default()),
+                            2 => active::requests(&ctx.as_context(), root).map(|_| ()),
+                            _ => record(ctx, root, Vec::new()).map(|_| ()),
+                        }
+                    },
+                );
+                assert!(result.is_err(), "step {step} of {state:?} in {row}");
+            }
+        }
+        // An ID that this schedule cannot have.
+        let state = first(|b| b.request_id = "other".into());
+        let root = state.scheduler_state.as_ref().unwrap();
+        assert!(active::request(root, &starts(&state)[0]).is_err(), "{row}");
+    }
+
+    /// What Go's generator, `ProcessBuffer` and `Execute` make of schedules whose starts fail, with
+    /// many of them waiting at once: the calls, and the state and persisted tasks around each task.
+    /// Rust continues from each state of Go to the same one.
     #[test]
     #[ignore = "requires Go scheduler retry fixtures"]
     fn go_starts_are_tried_again_and_dropped_as_in_go() {
@@ -266,192 +389,221 @@ mod tests {
         let registry = Arc::new(registry);
         let mut backend = Backend::new(false);
         let reference = ComponentRef::default();
-        let (mut rows, mut retried, mut dropped, mut refused, mut next_actions) = (0, 0, 0, 0, 0);
+        let id = |name| crate::type_id::generate_type_id(name);
+        let ready_effects = BTreeSet::from([id("scheduler.execute")]);
+        let (mut rows, mut retried, mut dropped, mut started) = (0, 0, 0, 0);
+        let (mut most_waiting, mut most_buffered, mut most_sent, mut expired) = (0, 0, 0, 0);
+        let mut overruns = 0;
         while !data.is_empty() {
             let mut interval =
                 || from_proto_duration(Some(&take::<prost_types::Duration>(&mut data)));
             let (initial_interval, maximum_interval) = (interval(), interval());
             let kind = take::<WorkflowType>(&mut data).name;
             let now = from_proto_timestamp(Some(&take(&mut data)));
-            let error = ServiceError::from_status(take::<RpcStatus>(&mut data));
-            let expected_request = take::<StartWorkflowExecutionRequest>(&mut data);
+            let count = take::<prost_types::Duration>(&mut data).seconds;
+            let mut calls: HashMap<_, _> = (0..count)
+                .map(|_| {
+                    let request = take::<StartWorkflowExecutionRequest>(&mut data);
+                    let error = ServiceError::from_status(take::<RpcStatus>(&mut data));
+                    (request.request_id.clone(), (request, error))
+                })
+                .collect();
             let before = take::<SchedulerMigrationState>(&mut data);
             let after = take::<SchedulerMigrationState>(&mut data);
-            let go_tasks = tasks(&take(&mut data));
-            let next = take::<SchedulerMigrationState>(&mut data);
-            let start = starts(&before)[0].clone();
-            let row = format!("row {rows}: {kind} at {now} with {error:?}: {start:?}");
+            let go_invoker = take::<ChasmComponentAttributes>(&mut data);
+            let go_generator = take::<ChasmComponentAttributes>(&mut data);
+            let waiting = starts(&before).len();
+            let row = format!("row {rows}: {kind} at {now} with {waiting} starts");
+            if rows % 50 == 0 && (1..100).contains(&waiting) && fresh(&before) {
+                refuse_others(&registry, &before, &row);
+            }
             rows += 1;
 
             backend.now = now;
-            let root = before.scheduler_state.clone().unwrap();
-            let mut tree = Tree::create::<Scheduler>(registry.clone(), &backend, root).unwrap();
-            tree.update::<Scheduler, _>(&mut backend, &reference, Intent::Progress, |ctx, root| {
-                ctx.set_component(root, GENERATOR, before.generator_state.clone().unwrap())?;
-                let state = before.invoker_state.clone().unwrap();
-                let inv = ctx.set_component(root, INVOKER, state)?;
-                if kind == "process" {
-                    add_tasks(ctx, inv)?;
-                }
-                Ok(())
-            })
-            .unwrap();
-            let mut nodes = tree.close(&mut backend, None).unwrap().updated;
+            let mut nodes = {
+                let mut tree = load(&registry, &mut backend, &before);
+                tree.close(&mut backend, None).unwrap().updated
+            };
             backend.commit();
             let mut tree = Tree::load(registry.clone(), &backend, nodes.clone()).unwrap();
-            let request = tree.read::<Scheduler, _>(&backend, &reference, active::request);
             let (loaded, valid) = state(&tree, &backend);
             assert_eq!(loaded, before, "{row}");
-
-            if kind == "refuse" {
-                assert!(starts(&before).len() > 1);
-                assert!(!valid && request.is_err(), "{row}");
-                for step in 0..3 {
-                    let mut tree = Tree::load(registry.clone(), &backend, nodes.clone()).unwrap();
-                    let result = tree.update::<Scheduler, _>(
+            assert!(valid || kind != "execute", "{row}");
+            let mut failed = HashMap::new();
+            match kind.as_str() {
+                "generate" => tree
+                    .update::<Scheduler, _>(
                         &mut backend,
                         &reference,
                         Intent::Progress,
                         |ctx, root| {
                             let inv = ctx.component(root, INVOKER)?.unwrap();
                             let generator = ctx.component(root, GENERATOR)?.unwrap();
-                            let now = TaskAttributes::immediate();
-                            match step {
-                                0 => active::generate(ctx, root, generator, inv),
-                                1 => Process.execute(ctx, inv, &now, &Default::default()),
-                                _ => record_failure(ctx, root, &start.request_id, 1, None),
-                            }
+                            active::generate(ctx, root, generator, inv)
                         },
-                    );
-                    assert!(result.is_err(), "{row}");
+                    )
+                    .expect(&row),
+                "process" => {
+                    let run = tree.run_due_pure_tasks(&mut backend, now).expect(&row);
+                    assert_eq!(run, 1, "{row}");
                 }
-                refused += 1;
-                continue;
-            }
-
-            // The request does not depend on the backoff.
-            let request = request.expect(&row);
-            assert_eq!(request.request_id, start.request_id, "{row}");
-            if kind == "process" {
-                assert!(!valid, "{row}");
-                assert_eq!(tree.run_due_pure_tasks(&mut backend, now).unwrap(), 1);
-                nodes.extend(tree.close(&mut backend, None).unwrap().updated);
-                backend.commit();
-                let tree = Tree::load(registry.clone(), &backend, nodes.clone()).unwrap();
-                assert_eq!(state(&tree, &backend), (after, true), "{row}");
-                assert_eq!(tasks(attributes(&nodes["Invoker"])), go_tasks, "{row}");
-                continue;
-            }
-
-            assert!(valid, "{row}");
-            let attempt = Attempt {
-                number: start.attempt,
-                time: now,
-                initial_interval,
-                maximum_interval,
-            };
-            let sent = expected_request != Default::default();
-            assert_eq!(attempt.exhausted(), !sent, "{row}");
-            if sent {
-                assert_eq!(request, expected_request, "{row}");
-            }
-            tree.update::<Scheduler, _>(&mut backend, &reference, Intent::Progress, |ctx, root| {
-                match &error {
-                    Some(error) => {
-                        let at = attempt.retry_at(error);
-                        record_failure(ctx, root, &start.request_id, attempt.number, at)
-                    }
-                    None => {
-                        let result = BufferedStart {
-                            request_id: request.request_id.clone(),
-                            workflow_id: request.workflow_id.clone(),
-                            run_id: "run".into(),
-                            start_time: Some(to_proto_timestamp(now)),
-                            ..Default::default()
+                "execute" => {
+                    let requests = tree
+                        .read::<Scheduler, _>(&backend, &reference, active::requests)
+                        .expect(&row);
+                    assert!(!requests.is_empty(), "{row}");
+                    most_sent = most_sent.max(requests.len());
+                    let mut outcomes = Vec::new();
+                    for request in requests {
+                        let start = starts(&before)
+                            .iter()
+                            .find(|b| b.request_id == request.request_id)
+                            .unwrap();
+                        let attempt = Attempt {
+                            number: start.attempt,
+                            time: now,
+                            initial_interval,
+                            maximum_interval,
                         };
-                        invoker::record_successes(ctx, root, &[result]).map(|_| ())
+                        let call = calls.remove(&request.request_id);
+                        assert_eq!(attempt.exhausted(), call.is_none(), "{row}: {start:?}");
+                        let result = match call {
+                            Some((expected, error)) => {
+                                assert_eq!(request, expected, "{row}");
+                                match error {
+                                    Some(error) => Err(attempt.retry_at(&error)),
+                                    None => Ok(BufferedStart {
+                                        request_id: request.request_id.clone(),
+                                        workflow_id: request.workflow_id.clone(),
+                                        run_id: "run".into(),
+                                        start_time: Some(to_proto_timestamp(now)),
+                                        ..Default::default()
+                                    }),
+                                }
+                            }
+                            None => Err(None),
+                        };
+                        match &result {
+                            Ok(_) => {
+                                started += 1;
+                                let root = before.scheduler_state.as_ref().unwrap();
+                                let policies = root.schedule.as_ref().unwrap().policies.as_ref();
+                                let window =
+                                    active::catchup_window(policies.unwrap(), Default::default());
+                                let fire = from_proto_timestamp(start.actual_time.as_ref());
+                                expired += usize::from(now > add(fire, window));
+                            }
+                            Err(None) => dropped += 1,
+                            Err(Some(_)) => {
+                                retried += 1;
+                                failed.insert(request.request_id.clone(), start.attempt);
+                            }
+                        }
+                        outcomes.push(Outcome {
+                            request,
+                            attempt: attempt.number,
+                            result,
+                        });
                     }
+                    assert!(calls.is_empty(), "{row}: Go sent {calls:?}");
+                    // A delivery that lost the race changes nothing.
+                    let stale = outcomes
+                        .iter()
+                        .filter(|o| o.result.is_err())
+                        .map(|o| Outcome {
+                            attempt: o.attempt - 1,
+                            ..o.clone()
+                        });
+                    let stale: Vec<_> = stale.collect();
+                    let mut record = |outcomes: Vec<Outcome>| {
+                        tree.update::<Scheduler, _>(
+                            &mut backend,
+                            &reference,
+                            Intent::Progress,
+                            |ctx, root| record(ctx, root, outcomes),
+                        )
+                        .expect(&row)
+                    };
+                    assert!(!record(stale), "{row}");
+                    assert!(record(outcomes.clone()), "{row}");
+                    assert!(!record(outcomes), "{row}");
                 }
-            })
-            .unwrap();
+                other => panic!("unexpected task {other}"),
+            }
             nodes.extend(tree.close(&mut backend, None).unwrap().updated);
             backend.commit();
-            let mut tree = Tree::load(registry.clone(), &backend, nodes.clone()).unwrap();
+            let tree = Tree::load(registry.clone(), &backend, nodes.clone()).unwrap();
             let (mut actual, valid) = state(&tree, &backend);
-            let rust_tasks = tasks(attributes(&nodes["Invoker"]));
 
-            // After a success Go buffers the next actions at once, so the first start can be another.
-            let go = starts(&after).first();
-            if let Some(go) = go.filter(|go| go.request_id == start.request_id) {
-                assert_eq!(go.attempt, start.attempt + 1, "{row}");
-                assert!(!valid, "{row}");
-                let doubled = initial_interval.as_nanos() << (start.attempt - 1);
-                let longest = doubled.min(maximum_interval.as_nanos());
-                let rust = starts(&actual)[0].clone();
-                for (b, tasks) in [(go, &go_tasks), (&rust, &rust_tasks)] {
-                    let end = from_proto_timestamp(b.backoff_time.as_ref());
-                    let delay = (end - now).num_nanoseconds().unwrap();
-                    assert!(delay >= longest / 10 * 8 - 1 && delay <= longest, "{row}");
-                    assert!(tasks.0.is_empty(), "{row}");
-                    assert_eq!(tasks.1[0].1, end, "{row}");
+            // Each side has its own timers and its own jitter.
+            let sides = [
+                (&after, &go_invoker, &go_generator, false),
+                (
+                    &actual,
+                    attributes(&nodes["Invoker"]),
+                    attributes(&nodes["Generator"]),
+                    true,
+                ),
+            ];
+            for (state, invoker, generator, rust) in sides {
+                let i = state.invoker_state.as_ref().unwrap();
+                let processed = from_proto_timestamp(i.last_processed_time.as_ref());
+                let ends = i.buffered_starts.iter();
+                let ends = ends.map(|b| from_proto_timestamp(b.backoff_time.as_ref()));
+                let end = ends.filter(|at| *at > processed).min();
+                let (effects, timer) = tasks(invoker, processed);
+                let ready = i.buffered_starts.iter().any(|b| eligible(i, b));
+                assert_eq!(
+                    effects == ready_effects,
+                    ready,
+                    "{row}, {rust}: {effects:?}"
+                );
+                assert_eq!(valid, ready, "{row}, {rust}");
+                // Go can miss a later timer while a start is ready. The result of that start arms it.
+                if rust || !ready {
+                    assert_eq!(timer, end, "{row}, {rust}");
                 }
-                let types = |tasks: &[(u32, _)]| tasks.iter().map(|t| t.0).collect::<Vec<_>>();
-                assert_eq!(types(&rust_tasks.1), types(&go_tasks.1), "{row}");
-                // Only the jitter differs.
-                let invoker = actual.invoker_state.as_mut().unwrap();
-                invoker.buffered_starts[0].backoff_time = go.backoff_time;
-                assert_eq!(actual, after, "{row}");
-                retried += 1;
-
-                // The generator leaves the start alone and comes back after the backoff.
-                tree.update::<Scheduler, _>(
-                    &mut backend,
-                    &reference,
-                    Intent::Progress,
-                    |ctx, root| {
-                        let inv = ctx.component(root, INVOKER)?.unwrap();
-                        let generator = ctx.component(root, GENERATOR)?.unwrap();
-                        active::generate(ctx, root, generator, inv)
-                    },
-                )
-                .unwrap();
-                let updated = tree.close(&mut backend, None).unwrap().updated;
-                backend.commit();
-                let (deferred, _) = state(&tree, &backend);
-                assert_eq!(starts(&deferred), std::slice::from_ref(&rust), "{row}");
-                let root = deferred.scheduler_state.as_ref().unwrap();
-                assert_eq!(root, after.scheduler_state.as_ref().unwrap(), "{row}");
-                if active::fresh(root.schedule.as_ref().unwrap()) {
-                    let backoff = from_proto_timestamp(rust.backoff_time.as_ref());
-                    let wake = backoff.max(now + chrono::Duration::seconds(1));
-                    let timers = tasks(attributes(&updated["Generator"])).1;
-                    assert_eq!(timers.last().unwrap().1, wake, "{row}");
+                if kind == "generate" && fresh(state) {
+                    let next = (now.timestamp().div_euclid(10) + 1) * 10;
+                    let next = DateTime::from_timestamp(next, 0);
+                    assert_eq!(tasks(generator, now).1, next, "{row}, {rust}");
                 }
-                continue;
+                for b in &i.buffered_starts {
+                    let Some(attempt) = failed.get(&b.request_id) else {
+                        continue;
+                    };
+                    assert_eq!(b.attempt, attempt + 1, "{row}, {rust}");
+                    let doubled = initial_interval.as_nanos() << (attempt - 1);
+                    let longest = doubled.min(maximum_interval.as_nanos());
+                    let delay = from_proto_timestamp(b.backoff_time.as_ref()) - now;
+                    let delay = delay.num_nanoseconds().unwrap();
+                    assert!(
+                        delay >= longest / 10 * 8 - 1 && delay <= longest,
+                        "{row}, {rust}"
+                    );
+                }
             }
-
-            // Go has the next actions when its generator runs. Rust buffers the first of them.
-            let new = new_start(&actual, &start.request_id);
-            assert_eq!(new, new_start(&next, &start.request_id), "{row}");
-            let remaining = |state: &SchedulerMigrationState| {
-                let root = state.scheduler_state.as_ref().unwrap();
-                let schedule = root.schedule.as_ref().unwrap();
-                schedule.state.as_ref().unwrap().remaining_actions
-            };
-            let limited = remaining(&before) > 0;
-            let taken = i64::from(limited && new.is_some());
-            assert_eq!(remaining(&actual), remaining(&before) - taken, "{row}");
-            let info = |state: &SchedulerMigrationState| {
-                let root = state.scheduler_state.as_ref().unwrap();
-                let mut info = root.info.clone().unwrap();
-                info.future_action_times.clear();
-                info
-            };
-            assert_eq!(info(&actual), info(&next), "{row}");
-            dropped += usize::from(error.is_some());
-            next_actions += usize::from(new.is_some());
+            assert_eq!(starts(&actual).len(), starts(&after).len(), "{row}");
+            let invoker = actual.invoker_state.as_mut().unwrap();
+            for (b, go) in invoker.buffered_starts.iter_mut().zip(starts(&after)) {
+                if failed.contains_key(&b.request_id) {
+                    b.backoff_time = go.backoff_time;
+                }
+            }
+            let root = after.scheduler_state.as_ref().unwrap();
+            overruns += usize::from(root.info.as_ref().unwrap().buffer_dropped > 0);
+            most_buffered = most_buffered.max(starts(&after).len());
+            if starts(&after).len() < 1000 {
+                most_waiting = most_waiting.max(starts(&after).len());
+            }
+            assert_eq!(comparable(actual), comparable(after), "{row}");
         }
-        assert_eq!(rows, 652);
-        assert!(retried > 0 && dropped > 0 && refused > 0 && next_actions > 0);
+        println!(
+            "{rows} rows, {started} started, {expired} after their window, {retried} retried, \
+             {dropped} dropped, {most_waiting} waiting, {most_sent} sent together"
+        );
+        assert!(rows > 2000 && started > 100 && retried > 1000 && dropped > 100);
+        assert!(expired > 20 && most_waiting >= 25 && most_sent == 5);
+        assert!(most_buffered == 1000 && overruns > 0);
     }
 }

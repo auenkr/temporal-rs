@@ -60,6 +60,8 @@ impl NodeBackend for Backend<'_> {
         Tweakables {
             default_catchup_window: self.state.settings.schedule_default_catchup_window,
             min_catchup_window: self.state.settings.schedule_min_catchup_window,
+            max_buffer_size: self.state.settings.schedule_max_buffer_size,
+            max_actions_per_execution: self.state.settings.schedule_max_actions_per_execution,
         }
     }
     fn update_state_status(&mut self, state: State, status: Status) -> Result<bool, ServiceError> {

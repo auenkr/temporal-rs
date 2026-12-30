@@ -1,12 +1,19 @@
 //! Scheduler ID reservations and conflicts at the V1 to CHASM migration boundary.
 use super::*;
 use crate::tasks::Task;
-use temporal_chasm::scheduler::archetype;
+use temporal_chasm::scheduler::{
+    archetype,
+    retry::{Attempt, Outcome},
+};
+use temporal_common::error::ErrorKind;
 use temporal_persistence::{
     PersistenceError,
     types::{CreateWorkflowMode, WorkflowKeyRequest},
 };
-use temporal_proto::temporal::api::workflowservice::v1 as public;
+use temporal_proto::temporal::api::workflowservice::v1::{
+    self as public, workflow_service_server::WorkflowService,
+};
+use temporal_proto::temporal::server::api::schedule::v1::BufferedStart;
 use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     CreateSentinelRequest, DescribeScheduleResponse, SchedulerMigrationState,
 };
@@ -318,12 +325,90 @@ impl WorkflowApi {
 }
 
 impl WorkflowApi {
-    /// Run the start RPC outside the scheduler lease. Both reads validate the
-    /// logical task and rebuild the request from the exact persisted run.
+    /// Runs the start RPCs outside the scheduler lease, at the same time as in Go, and records
+    /// all outcomes together. That rebuilds the requests from the exact persisted run.
+    async fn start_scheduled_workflows(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        task: &Task,
+        attempts: Vec<(Attempt, public::StartWorkflowExecutionRequest)>,
+        frontend: &dyn WorkflowService,
+    ) -> Result<()> {
+        shard.assert_ownership().await?;
+        let calls: Vec<_> = attempts
+            .into_iter()
+            .map(|(attempt, request)| {
+                Self::start_scheduled_workflow(shard, attempt, request, frontend)
+            })
+            .collect();
+        let mut abandoned = None;
+        let mut outcomes = Vec::new();
+        for outcome in futures_util::future::join_all(calls).await {
+            match outcome {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(err) => abandoned = Some(err),
+            }
+        }
+        shard.assert_ownership().await?;
+        let mut lease = self.any_run(shard, &task.workflow_key, archetype()).await?;
+        let state = lease.state().expect("loaded scheduler");
+        super::child::require_active(state, shard.as_ref())?;
+        if state.is_running()
+            && state.record_scheduler_outcomes(outcomes, &shard.services().metrics)?
+        {
+            lease
+                .persist(
+                    shard.as_ref(),
+                    Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                    TransactionPolicy::Active,
+                    None,
+                    WriteEffects::default(),
+                )
+                .await?
+                .release()?;
+        } else {
+            lease.release()?;
+        }
+        abandoned.map_or(Ok(()), |err| Err(err.into()))
+    }
+
+    async fn start_scheduled_workflow(
+        shard: &Arc<dyn ShardContext>,
+        attempt: Attempt,
+        request: public::StartWorkflowExecutionRequest,
+        frontend: &dyn WorkflowService,
+    ) -> Result<Outcome, ServiceError> {
+        let result = if attempt.exhausted() {
+            Err(None)
+        } else {
+            match frontend
+                .start_workflow_execution(tonic::Request::new(request.clone()))
+                .await
+                .map_err(ServiceError::from)
+            {
+                Ok(run) => Ok(BufferedStart {
+                    request_id: request.request_id.clone(),
+                    workflow_id: request.workflow_id.clone(),
+                    run_id: run.into_inner().run_id,
+                    start_time: Some(temporal_common::timestamp::to_proto_timestamp(shard.now())),
+                    ..Default::default()
+                }),
+                // The call was abandoned here, which says nothing about the start.
+                Err(err) if matches!(err.kind(), ErrorKind::Cancelled) => return Err(err),
+                Err(err) => Err(attempt.retry_at(&err)),
+            }
+        };
+        Ok(Outcome {
+            request,
+            attempt: attempt.number,
+            result,
+        })
+    }
+
     pub async fn process_scheduler_outbound(
         &self,
         task: &Task,
-        frontend: Option<&dyn temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowService>,
+        frontend: Option<&dyn WorkflowService>,
     ) -> Result<()> {
         let crate::tasks::TaskKind::Chasm(c) = &task.kind else {
             return Err(Error::NotPorted("scheduler task"));
@@ -337,125 +422,97 @@ impl WorkflowApi {
             .await?;
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
-        let pending = state.scheduler_request(c, &shard.services().metrics)?;
-        let attempt = state.scheduler_attempt()?;
-        lease.release()?;
-        let Some(request) = pending else {
-            return Ok(());
-        };
-        let result = if request.completion_callbacks.is_empty() {
-            use temporal_proto::temporal::server::api::schedule::v1::BufferedStart;
-            let frontend =
-                frontend.ok_or(Error::NotPorted("scheduler transfer requires Frontend"))?;
-            shard.assert_ownership().await?;
-            let run = if attempt.exhausted() {
-                Err(None)
-            } else {
-                match frontend
-                    .start_workflow_execution(tonic::Request::new(request.clone()))
-                    .await
-                    .map_err(ServiceError::from)
-                {
-                    Ok(run) => Ok(run.into_inner()),
-                    // The call was abandoned here, which says nothing about the start.
-                    Err(err)
-                        if matches!(err.kind(), temporal_common::error::ErrorKind::Cancelled) =>
-                    {
-                        return Err(err.into());
-                    }
-                    Err(err) => Err(attempt.retry_at(&err)),
-                }
-            };
-            shard.assert_ownership().await?;
-            run.map(|run| BufferedStart {
-                request_id: request.request_id.clone(),
-                workflow_id: request.workflow_id.clone(),
-                run_id: run.run_id,
-                start_time: Some(temporal_common::timestamp::to_proto_timestamp(shard.now())),
-                ..Default::default()
-            })
-        } else {
+        let mut pending = state.scheduler_requests(c, &shard.services().metrics)?;
+        if let Some(tracked) = pending.pop_if(|r| !r.completion_callbacks.is_empty()) {
+            lease.release()?;
             #[cfg(not(feature = "eval-scheduler-chain"))]
-            return Err(Error::NotPorted("tracked scheduler transfer"));
-            #[cfg(feature = "eval-scheduler-chain")]
             {
-                use temporal_chasm::scheduler::{dispatch, outbound::DESTINATION};
-                if std::env::var("EVALS_BLOCK_SCHEDULER_DISPATCH").as_deref() == Ok("1") {
-                    eprintln!(
-                        "scheduler blocked dispatch {} {}",
-                        request.request_id, request.workflow_id
-                    );
-                    return Err(Error::unavailable("injected scheduler dispatch barrier"));
-                }
-                // The lease is released across the RPC. Check the current owner on
-                // each side, retaining the range-conditional write as the final fence.
-                shard.assert_ownership().await?;
-                let result = dispatch(DESTINATION, &request)
-                    .await
-                    .map_err(|err| Error::unavailable(err.to_string()))?;
-                if let Some(path) = std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY") {
-                    eprintln!(
-                        "scheduler held reply {} {} {}",
-                        result.request_id, result.workflow_id, result.run_id
-                    );
-                    eprintln!(
-                        "scheduler held range {} {}",
-                        request.request_id,
-                        shard.range_id()
-                    );
-                    let path = std::path::Path::new(&path);
-                    tokio::time::timeout(std::time::Duration::from_secs(100), async {
-                        while !path.exists() {
-                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        }
-                    })
-                    .await
-                    .map_err(|_| {
-                        Error::unavailable("scheduler acknowledgment barrier timed out")
-                    })?;
-                }
-                if std::env::var("EVALS_DROP_SCHEDULER_REPLY").as_deref() == Ok("1") {
-                    eprintln!(
-                        "scheduler dropped reply {} {} {}",
-                        result.request_id, result.workflow_id, result.run_id
-                    );
-                    return Err(Error::unavailable("injected lost scheduler reply"));
-                }
-                if let Err(err) = shard.assert_ownership().await {
-                    if std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY").is_some() {
-                        eprintln!("scheduler stale rejection {} {}", request.request_id, err);
-                    }
-                    return Err(err);
-                }
-                Ok(result)
+                drop(tracked);
+                return Err(Error::NotPorted("tracked scheduler transfer"));
             }
-        };
-        let mut lease = self
-            .any_run(&shard, &task.workflow_key, archetype())
-            .await?;
+            #[cfg(feature = "eval-scheduler-chain")]
+            return self.dispatch_tracked_start(&shard, task, c, tracked).await;
+        }
+        let attempts = pending
+            .into_iter()
+            .map(|request| Ok((state.scheduler_attempt(&request.request_id)?, request)))
+            .collect::<Result<Vec<_>>>()?;
+        lease.release()?;
+        if attempts.is_empty() {
+            return Ok(());
+        }
+        let frontend = frontend.ok_or(Error::NotPorted("scheduler transfer requires Frontend"))?;
+        self.start_scheduled_workflows(&shard, task, attempts, frontend)
+            .await
+    }
+
+    #[cfg(feature = "eval-scheduler-chain")]
+    async fn dispatch_tracked_start(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        task: &Task,
+        c: &crate::tasks::Chasm,
+        request: public::StartWorkflowExecutionRequest,
+    ) -> Result<()> {
+        use temporal_chasm::scheduler::{dispatch, outbound::DESTINATION};
+        if std::env::var("EVALS_BLOCK_SCHEDULER_DISPATCH").as_deref() == Ok("1") {
+            eprintln!(
+                "scheduler blocked dispatch {} {}",
+                request.request_id, request.workflow_id
+            );
+            return Err(Error::unavailable("injected scheduler dispatch barrier"));
+        }
+        // The lease is released across the RPC. Check the current owner on
+        // each side, retaining the range-conditional write as the final fence.
+        shard.assert_ownership().await?;
+        let result = dispatch(DESTINATION, &request)
+            .await
+            .map_err(|err| Error::unavailable(err.to_string()))?;
+        if let Some(path) = std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY") {
+            eprintln!(
+                "scheduler held reply {} {} {}",
+                result.request_id, result.workflow_id, result.run_id
+            );
+            eprintln!(
+                "scheduler held range {} {}",
+                request.request_id,
+                shard.range_id()
+            );
+            let path = std::path::Path::new(&path);
+            tokio::time::timeout(std::time::Duration::from_secs(100), async {
+                while !path.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .map_err(|_| Error::unavailable("scheduler acknowledgment barrier timed out"))?;
+        }
+        if std::env::var("EVALS_DROP_SCHEDULER_REPLY").as_deref() == Ok("1") {
+            eprintln!(
+                "scheduler dropped reply {} {} {}",
+                result.request_id, result.workflow_id, result.run_id
+            );
+            return Err(Error::unavailable("injected lost scheduler reply"));
+        }
+        if let Err(err) = shard.assert_ownership().await {
+            if std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY").is_some() {
+                eprintln!("scheduler stale rejection {} {}", request.request_id, err);
+            }
+            return Err(err);
+        }
+        let mut lease = self.any_run(shard, &task.workflow_key, archetype()).await?;
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
-        let Some(current) = state.scheduler_request(c, &shard.services().metrics)? else {
+        let Some(current) = state
+            .scheduler_requests(c, &shard.services().metrics)?
+            .pop()
+        else {
             return lease.release();
         };
         if current != request {
             return Err(Error::unavailable("scheduler request changed"));
         }
-        match result {
-            Ok(start) => state.acknowledge_scheduler_start(start, &shard.services().metrics)?,
-            Err(retry_at) => {
-                // Another delivery of this task has recorded a failure already.
-                if state.scheduler_attempt()?.number != attempt.number {
-                    return lease.release();
-                }
-                state.fail_scheduler_start(
-                    &request.request_id,
-                    attempt.number,
-                    retry_at,
-                    &shard.services().metrics,
-                )?;
-            }
-        }
+        state.acknowledge_scheduler_start(result, &shard.services().metrics)?;
         lease
             .persist(
                 shard.as_ref(),
@@ -518,9 +575,9 @@ impl WorkflowApi {
         let mut lease = self.any_run(&shard, key, archetype()).await?;
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
-        let pending = state.scheduler_request(c, &shard.services().metrics)?;
+        let pending = state.scheduler_requests(c, &shard.services().metrics)?;
         lease.release()?;
-        let Some(request) = pending else {
+        let Some(request) = pending.into_iter().next() else {
             return Ok(());
         };
         // The same logical task may be redelivered after starting V1 but before
@@ -551,7 +608,10 @@ impl WorkflowApi {
         let mut lease = self.any_run(&shard, key, archetype()).await?;
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
-        let Some(current) = state.scheduler_request(c, &shard.services().metrics)? else {
+        let Some(current) = state
+            .scheduler_requests(c, &shard.services().metrics)?
+            .pop()
+        else {
             return lease.release();
         };
         if current != request {
