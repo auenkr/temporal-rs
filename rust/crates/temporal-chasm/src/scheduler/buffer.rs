@@ -1,4 +1,4 @@
-//! Manual SKIP and BUFFER_ONE batches without eligible automatic actions.
+//! Manual SKIP and BUFFER_ONE batches before the next automatic action.
 use super::{active::Execute, invoker::Invoker, *};
 use temporal_proto::temporal::{
     api::enums::v1::ScheduleOverlapPolicy,
@@ -26,7 +26,7 @@ pub(super) fn supported(s: &SchedulerState, i: &InvokerState) -> bool {
             .as_ref()
             .and_then(|schedule| schedule.state.as_ref())
             .is_some_and(|state| {
-                state.paused || (state.limited_actions && state.remaining_actions == 0)
+                state.paused || (state.limited_actions && state.remaining_actions >= 0)
             })
         && i.cancel_workflows.is_empty()
         && i.terminate_workflows.is_empty()

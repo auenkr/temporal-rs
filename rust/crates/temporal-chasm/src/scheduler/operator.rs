@@ -97,7 +97,7 @@ pub fn update(
                 .is_some_and(|(current, state)| {
                     let mut expected = current.clone();
                     let allowed =
-                        state.paused || (state.limited_actions && state.remaining_actions == 0);
+                        state.paused || (state.limited_actions && state.remaining_actions >= 0);
                     let change = expected.state.get_or_insert_default();
                     change.notes = state.notes.clone();
                     change.paused = state.paused;

@@ -144,3 +144,36 @@ passed against pinned Go. The resumed case kept waiter index 1 with zero
 skips and exactly two ordered runs with matching payloads for Go-to-Rust,
 Rust-to-Go and Rust-to-Rust. This supersedes build failure 52800368018:
 read scheduler data after the mutable component lookup to avoid E0502.
+
+## Resume before the next automatic action
+
+At Go pin `6f1263af4`, ProcessTimeRange keeps the action cursor at the
+last update on an empty active interval (EnableGeneratorJitterFix defaults
+to true). The task watermark advances independently. Manual starts neither
+consume the automatic budget nor suppress the next generator wake.
+
+The instrumented manual pair now permits a positive limited budget during
+UpdateSchedule pause/resume. It still rejects budget changes, unlimited
+resume and non-manual batches. If an automatic action is already due,
+the generator fails before advancing past it; dispatching that action is
+not covered here. Production admission is unchanged.
+
+The dedicated `scheduler_pending_budget` selector repeats the held-reply
+resume/pause/resume and stale-token checks with two automatic actions left.
+The hourly fixture uses a half-hour phase near the top of the hour to keep
+the comparison before the next tick. Inspect the persisted action cursor,
+task watermark, two future times and next wake while resumed and after
+both manual completions. Final Go Describe must also show two future times.
+
+[Actions 52819519422](https://github.com/auenkr/temporal-rs/actions/runs/52819519422)
+on `a44eaedcf` passed the budget case including all three handover directions.
+The grouped run failed in the separate `scheduler_pending_patch` Rust-to-Rust
+control waiting 90 seconds for stale write rejection. Keep the original patch
+group intact and run the budget case alone with the same transport overlay,
+instrumented Rust build and History-only comparison.
+
+[Focused Actions 52833429099](https://github.com/auenkr/temporal-rs/actions/runs/52833429099)
+passed on `acb31d44e` (PostgreSQL, one iteration). Go-to-Go, Go-to-Rust,
+Rust-to-Go and Rust-to-Rust each retained both future actions, skipped zero
+starts and completed the two manual runs in order with matching payloads.
+This run did not retry or resolve the separate stale-write timeout.

@@ -20,6 +20,10 @@ import (
 
 // Read the persisted generator, independent of the owner's in-memory cache.
 func generatorRow(ctx context.Context, ns, id string, interval time.Duration) (time.Time, error) {
+	return checkGeneratorRow(ctx, ns, id, interval, 0, 10, nil)
+}
+
+func checkGeneratorRow(ctx context.Context, ns, id string, interval, phase time.Duration, count int, updated *timestamppb.Timestamp) (time.Time, error) {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", " ", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+id)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex'),encode(metadata,'hex') FROM chasm_node_maps WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND chasm_path=convert_to('Generator','UTF8');`)
@@ -43,16 +47,32 @@ func generatorRow(ctx context.Context, ns, id string, interval time.Duration) (t
 		}
 	}
 	mark := g.GetLastProcessedTime().AsTime()
-	if !mark.Equal(g.GetLastProcessedTaskTime().AsTime()) || len(g.FutureActionTimes) != 10 {
+	taskMark := g.GetLastProcessedTaskTime().AsTime()
+	if updated != nil {
+		if !proto.Equal(g.LastProcessedTime, updated) || taskMark.Before(mark) {
+			return time.Time{}, fmt.Errorf("unexpected resumed generator %v after update %v", g, updated)
+		}
+	} else if !mark.Equal(taskMark) {
 		return time.Time{}, fmt.Errorf("unexpected paused generator %v", g)
 	}
-	next := mark.Truncate(interval).Add(interval)
+	if len(g.FutureActionTimes) != count {
+		return time.Time{}, fmt.Errorf("want %d future actions, got %v", count, g)
+	}
+	next := mark.Add(-phase).Truncate(interval).Add(interval + phase)
 	for i, fire := range g.FutureActionTimes {
 		if !fire.AsTime().Equal(next.Add(time.Duration(i) * interval)) {
 			return time.Time{}, fmt.Errorf("future actions %v after %v", g.FutureActionTimes, mark)
 		}
 	}
 	tasks := meta.GetComponentAttributes().GetPureTasks()
+	if updated != nil {
+		for _, task := range tasks {
+			if task.GetScheduledTime().AsTime().Equal(next) {
+				return mark, nil
+			}
+		}
+		return time.Time{}, fmt.Errorf("missing resumed wake at %v, got %v", next, tasks)
+	}
 	if len(tasks) != 1 || !tasks[0].GetScheduledTime().AsTime().Equal(next) {
 		return time.Time{}, fmt.Errorf("expected one wake at %v, got %v", next, tasks)
 	}
