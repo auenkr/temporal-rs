@@ -1345,7 +1345,6 @@ mod tests {
                 WorkflowExecutionTimedOutEventAttributes {
                     retry_state: RetryState::RetryPolicyNotSet as i32,
                     new_execution_run_id: "next".into(),
-                    ..Default::default()
                 },
             );
             phase.validate(&[failed, close], status, 5, next)
