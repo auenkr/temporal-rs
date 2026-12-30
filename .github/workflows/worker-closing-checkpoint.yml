@@ -26,7 +26,6 @@ jobs:
         shell: bash
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/tests.rs
           cargo test --locked -p temporal-worker --lib closing_target_replay -- --nocapture | tee "$RUNNER_TEMP/rust.log"
           grep 'test result: ok. 1 passed;' "$RUNNER_TEMP/rust.log"
       - working-directory: go
@@ -44,9 +43,14 @@ jobs:
             grep '^closing ' "$lang.log" | sort > "$lang.calls"
           done
           diff -u go.calls rust.calls
-          for number in {0..10}; do
-            echo "closing explicit w$number r$number"
-            if (( number >= 2 && number < 10 )); then echo "closing query w$number r$number"; fi
-          done | sort > expected
-          cut -d' ' -f1-4 go.calls | sort | diff -u expected -
-          test "$(awk '{print $5}' go.calls | sort -u | wc -l)" = 11
+          python3 - <<'PY' | sort > expected
+          import uuid
+          for mode, targets in [('explicit', range(11)), ('query', range(2, 10))]:
+              for number in targets:
+                  key = f'job:cancel:w{number}:r{number}'
+                  print(f'closing {mode} w{number} r{number}', uuid.uuid5(uuid.UUID(int=0), key))
+          PY
+          diff -u expected go.calls
+      - working-directory: rust
+        if: success() || failure()
+        run: rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/tests.rs
