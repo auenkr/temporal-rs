@@ -103,3 +103,28 @@ from 1048582 to 1048587 past HIGH signal 1048586. Overall and HIGH stayed at
 1048581 through epoch 1 to 2; the Go standby then acknowledged 2097152 with
 three matching events, the same final position and event count as the Go control.
 The workflow is manual again with both senders enabled.
+
+## Replacement of the active History sender
+
+Set `swap_sender=true` in the same workflow. The default still closes only the
+shard. Replacement isolates the active History process, verifies its executable,
+kills it after the split ACK is durable, then verifies the other binary owns
+port 7234. Active Frontend, Matching and Worker remain running. The Go standby
+stays down until both HIGH tasks replay and the three SQL positions match.
+
+Pinned Go's raw_task_converter.go attaches SerializeReplicationTask output.
+Rust now attaches the original persisted task information on tiered HistoryV2
+frames before applying the frame priority. The probe checks the raw identity,
+type and visibility time, then compares the full protobuf on replay. A cold Go
+replacement has no XDC cache: GetXDCCacheValue reads the current branch through
+the signal (event 3), not the original start batch tip (event 2). Only for that
+direction and the first task, the expected single version item ends at 3.
+The underlying raw range, event blobs, and entire signal task must still match.
+Go to Rust compares both tasks exactly. No isolated lane support was enabled.
+
+[Run 52752327944](https://github.com/auenkr/temporal-rs/actions/runs/52752327944)
+on c934b6935 passed both replacements, focused sender tests and formatting.
+From epoch 1 to 2, Go to Rust retained [1048582, 1048582, 1048587] and Rust
+to Go retained [1048581, 1048581, 1048587]. Both Go standbys converged on
+three events and acknowledged 2097152. The run used the branch-only push
+trigger with replacement enabled; the final manual selector was not rerun.
