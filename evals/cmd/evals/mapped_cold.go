@@ -36,6 +36,8 @@ type mappedColdProbe struct {
 	outageStart      atomic.Pointer[time.Time]
 	failures         atomic.Int32
 	verifyStream     atomic.Int32
+	agedStream       atomic.Int32
+	rollFailures     atomic.Int32
 	pendingWatermark atomic.Bool
 	lastCursor       atomic.Int64
 	exhausted        atomic.Pointer[time.Time]
@@ -168,7 +170,10 @@ func (p *mappedColdProbe) frame(ctx context.Context, task *rep.ReplicationTask, 
 				return p.fail("expected another stream after Verify loss")
 			}
 			if previous := p.verifyStream.Swap(stream); exhaustMapped() && previous != 0 && previous != stream && p.failures.Load() != 0 {
-				return p.fail("repair retry budget interrupted by a new Verify stream")
+				if !mappedRollover() || previous != p.agedStream.Load() || stream <= previous || !p.rollFailures.CompareAndSwap(0, p.failures.Load()) {
+					return p.fail("repair retry budget interrupted by an unexpected Verify stream")
+				}
+				fmt.Printf("rollover redelivery task=%d old=%d new=%d rejected=%d\n", task.SourceTaskId, previous, stream, p.rollFailures.Load())
 			}
 			if exhaustMapped() {
 				fmt.Printf("exhaust Verify stream=%d raw=%t rawID=%d\n", stream, task.RawTaskInfo != nil, task.GetRawTaskInfo().GetTaskId())
@@ -339,6 +344,15 @@ func deliverMappedDelta() bool {
 }
 
 func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name, ns string) error {
+	if mappedRollover() {
+		// Age the existing connection before starting the timed activity.
+		// Do not change Frontend keepalive, task retry or activity deadlines.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(55 * time.Second):
+		}
+	}
 	if os.Getenv("MAPPED_DLQ_FAULT") == "true" {
 		if err := p.blockDLQ(ctx); err != nil {
 			return err
@@ -375,6 +389,12 @@ func (p *mappedColdProbe) run(ctx context.Context, a, b, c *restoreCluster, name
 		}
 		if step == 3 && exhaustMapped() {
 			dead, err := p.observeExhaustion(ctx, db, run)
+			if err == nil && mappedRollover() {
+				if p.agedStream.Load() == 0 || (!dead && p.rollFailures.Load() == 0) {
+					return p.fail("no observed connection rollover during retry")
+				}
+				fmt.Printf("rollover disposition dlq=%t failures=%d beforeRedelivery=%d\n", dead, p.failures.Load(), p.rollFailures.Load())
+			}
 			if err != nil || dead {
 				return err
 			}

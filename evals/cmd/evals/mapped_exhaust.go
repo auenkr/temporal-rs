@@ -19,6 +19,21 @@ func exhaustMapped() bool {
 	return loseMappedDelta() && os.Getenv("MAPPED_OUTAGE") == "true" && os.Getenv("MAPPED_EXHAUST") == "true"
 }
 
+func mappedRollover() bool {
+	return exhaustMapped() && os.Getenv("MAPPED_ROLLOVER") == "true"
+}
+
+func (p *mappedColdProbe) streamEnded(stream int32, err error) {
+	n := p.failures.Load()
+	if !mappedRollover() || stream != p.verifyStream.Load() || n == 0 {
+		return
+	}
+	fmt.Printf("rollover upstream ended stream=%d failures=%d err=%v\n", stream, n, err)
+	if n >= 55 && n < 80 && strings.Contains(err.Error(), "max_age") {
+		p.agedStream.CompareAndSwap(0, stream)
+	}
+}
+
 // Sequence advances survive the failed insert transaction. No task or
 // queue rows are injected or removed by the fixture.
 func (p *mappedColdProbe) blockDLQ(ctx context.Context) error {
