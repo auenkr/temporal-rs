@@ -1,0 +1,58 @@
+name: Limited selector probe
+on:
+  push:
+    branches: [wip/dec30-selector-probe-787c41d15]
+permissions:
+  contents: read
+jobs:
+  affected:
+    if: github.ref != 'refs/heads/main' && !inputs.full
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      packages: ${{ steps.affected.outputs.packages }}
+      proto: ${{ steps.affected.outputs.proto }}
+      evals: ${{ steps.affected.outputs.evals }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find out what the branch affects
+        id: affected
+        working-directory: .
+        run: |
+          set -o pipefail
+          git fetch --quiet --unshallow --no-recurse-submodules origin \
+            "$(git rev-parse HEAD)" +refs/heads/main:refs/remotes/origin/main
+          .github/scripts/affected.py origin/main | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # One job, because each further one pays again for a runner, the checkout and the cache.
+  check:
+    needs: affected
+    if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || inputs.full || needs.affected.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PACKAGES: ${{ (github.ref == 'refs/heads/main' || inputs.full) && '--workspace' || needs.affected.outputs.packages }}
+      CHECK_PROTO: ${{ github.ref == 'refs/heads/main' || inputs.full || needs.affected.outputs.proto == 'true' }}
+      PROTODIFF_DIR: ${{ github.workspace }}/protodiff
+    steps:
+      - name: Verify limited branch with workflow-only change
+        env:
+          EVALS: ${{ needs.affected.outputs.evals }}
+        run: |
+          test -z "$PACKAGES"
+          test "$CHECK_PROTO" = false
+          test "$EVALS" = false
+      - name: Unexpected package selection
+        if: ${{ !cancelled() && env.PACKAGES != '' }}
+        run: exit 1
+      - name: Unexpected proto selection
+        if: ${{ !cancelled() && env.CHECK_PROTO == 'true' }}
+        run: exit 1
+  evals:
+    needs: affected
+    if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || inputs.full || (needs.affected.result == 'success' && needs.affected.outputs.evals == 'true')) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: exit 1
