@@ -197,3 +197,15 @@ before and after resuming the old owner. The pre-swap and final Go checks
 confirmed the deterministic hourly request and workflow IDs, zero remaining
 actions from a budget of one, a single token increment and no pause. Each
 target completed once and retained its original payload after callback replay.
+
+## Consecutive hourly BUFFER_ONE actions
+
+`scheduler_pending_hourly` migrates an empty invoker with two actions left
+and a cursor one second before the previous UTC hour. Both firings are due
+in one catchup range, so pinned Go generates both IDs with the **same**
+pre-selection token. Only the selected leader consumes budget; the second
+waits at attempt -1 across the held-reply ownership change. Completion sets
+its desired time to the leader's close time and releases it for selection.
+The scoped `chain-hourly-` path checks consecutive times and deterministic
+identities even when completion sorting moves the waiting entry first.
+This exercises a two-tick catchup, not two hours of wall-clock timer delivery.

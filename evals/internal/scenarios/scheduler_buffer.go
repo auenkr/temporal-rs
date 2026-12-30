@@ -20,6 +20,10 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func SchedulerPendingHourly(original string) Scenario {
+	return schedulerScenario(original, "scheduler_pending_hourly")
+}
+
 func SchedulerBufferOne(original string) []Scenario {
 	return []Scenario{
 		schedulerScenario(original, "scheduler_buffer_one"),
@@ -62,7 +66,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer, skip, buffer}
 	case "scheduler_selected_skip", "scheduler_pending_update", "scheduler_pending_resume", "scheduler_pending_budget":
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer}
-	case "scheduler_selected_buffer":
+	case "scheduler_selected_buffer", "scheduler_pending_hourly":
 		policies = []enumspb.ScheduleOverlapPolicy{buffer, buffer}
 	case "scheduler_unblocked_buffer":
 		policies = []enumspb.ScheduleOverlapPolicy{buffer, skip, buffer, buffer}
@@ -119,8 +123,22 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	var token int64
 	var batch []*schedulespb.BufferedStart
 	now := time.Now().UTC().Truncate(time.Second)
+	hourly := name == "scheduler_pending_hourly"
+	if hourly {
+		s.Schedule.State.Paused = false
+		s.Schedule.State.LimitedActions = true
+		s.Schedule.State.RemainingActions = 2
+		seed.State.GeneratorState.LastProcessedTime = timestamppb.New(now.Truncate(time.Hour).Add(-time.Hour - time.Second))
+	}
 	for n, policy := range policies {
 		t := now.Add(time.Duration(n-len(policies)) * time.Second)
+		if hourly {
+			t = now.Truncate(time.Hour).Add(time.Duration(n-1) * time.Hour)
+			key := fmt.Appendf(nil, "%q-%q-%d-%d-%d", ns, id, s.ConflictToken, t.UnixMilli(), t.UnixMilli())
+			at := timestamppb.New(t)
+			batch = append(batch, &schedulespb.BufferedStart{OverlapPolicy: policy, ActualTime: at, NominalTime: at, RequestId: "sched-auto-" + uuid.NewSHA1(uuid.Nil, key).String(), WorkflowId: target.WorkflowId + "-" + t.Format(time.RFC3339)})
+			continue
+		}
 		at := timestamppb.New(t)
 		batch = append(batch, &schedulespb.BufferedStart{Manual: true, OverlapPolicy: policy, ActualTime: at, NominalTime: at, DesiredTime: at, RequestId: "sched-buffer-" + uuid.NewString(), WorkflowId: target.WorkflowId + "-" + t.Format(time.RFC3339)})
 	}
@@ -153,7 +171,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		batch[0].Attempt = 1
 		seed.State.InvokerState.LastProcessedTime = timestamppb.New(now)
 		seed.State.InvokerState.BufferedStarts = batch[:1]
-	} else if !live {
+	} else if !live && !hourly {
 		seed.State.InvokerState.BufferedStarts = batch
 	}
 	starts := []*schedulespb.BufferedStart{batch[0], batch[deferredIndex]}
@@ -168,6 +186,13 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		}
 		if live && root.GetConflictToken() != token {
 			return fmt.Errorf("patch token %d want %d", root.GetConflictToken(), token)
+		}
+		if hourly {
+			charged := max(actions, 1)
+			state := root.GetSchedule().GetState()
+			if state.GetPaused() || !state.GetLimitedActions() || state.GetRemainingActions() != 2-charged || root.GetConflictToken() != s.ConflictToken+charged {
+				return fmt.Errorf("hourly actions=%d selected=%d state=%v token=%d", actions, charged, state, root.GetConflictToken())
+			}
 		}
 		if root.GetInfo().GetActionCount() != actions || root.GetInfo().GetOverlapSkipped() != skipped {
 			return fmt.Errorf("persisted counts want actions=%d skipped=%d got %v", actions, skipped, root.GetInfo())
@@ -308,6 +333,14 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 				return fmt.Errorf("want two retained: %v", i)
 			}
 			a, b := i.BufferedStarts[0], i.BufferedStarts[1]
+			if hourly {
+				for index, actual := range i.BufferedStarts {
+					expected := starts[index]
+					if actual.Manual || actual.WorkflowId != expected.WorkflowId || !proto.Equal(actual.NominalTime, expected.NominalTime) || !proto.Equal(actual.ActualTime, expected.ActualTime) {
+						return fmt.Errorf("hourly identity %v want %v", actual, expected)
+					}
+				}
+			}
 			if (selected || pendingPatch) && (!proto.Equal(a, starts[0]) || !proto.Equal(b, starts[1])) {
 				return fmt.Errorf("selected batch changed before acknowledgment: %v", i)
 			}
@@ -507,6 +540,9 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 					return err
 				}
 				info := d.GetFrontendResponse().GetInfo()
+				if hourly && len(info.GetFutureActionTimes()) != 0 {
+					return fmt.Errorf("exhausted hourly schedule has future actions: %v", info)
+				}
 				if budget && len(info.GetFutureActionTimes()) != 2 {
 					return fmt.Errorf("Go expected two future actions, got %v", info)
 				}
