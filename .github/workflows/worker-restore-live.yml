@@ -97,7 +97,7 @@ jobs:
               mkdir "$evidence"
             fi
             if [[ "$RESTORE_MATCHING_REPLACE" == true && "$RESTORE_RUST_MATCHING_FIRST" != true ]]; then
-              sed -i '/for _, service := range .*"matching", "history"} {/a\        if offset == 0 \&\& service == "matching" { m, err := c.launch(ctx, os.Getenv("GO_SERVER"), "matching-original", service); if err != nil { return err }; c.peers = append(c.peers, m); continue }' cmd/evals/global_restore.go
+              sed -i '/for _, service := range .*"matching", "history"} {/a\        if offset == 0 \&\& service == "matching" { m, err := c.launchRetainedMatching(ctx, "matching-original"); if err != nil { return err }; c.peers = append(c.peers, m); continue }' cmd/evals/global_restore.go
               grep -F matching-original cmd/evals/global_restore.go
             fi
             if [[ "$RESTORE_LAG" == true ]]; then
