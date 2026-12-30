@@ -1,7 +1,5 @@
 name: History tiered replication acknowledgement
 on:
-  push:
-    branches: [wip/dec30-acb703-tiered-ack]
   workflow_dispatch:
 permissions:
   contents: read
