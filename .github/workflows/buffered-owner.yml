@@ -5,100 +5,90 @@ on:
       promoted:
         description: History promotion, duplicate delivery, sender recovery or replication cleanup scenario
         type: choice
-        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered, mapped-cold, mapped-delta, mapped-loss, mapped-retry, mapped-outage, mapped-exhaust, mapped-dlq, mapped-rollover, mapped-repeat]
+        options: [rust, go, duplicate, duplicate-rust, sender-restart, sender-kill, cleanup, multi-cleanup, unequal-cleanup, mapped-live, mapped-activity, mapped-standalone, mapped-repair, sender-verify, sender-covered, mapped-cold, mapped-delta, mapped-loss, mapped-retry, mapped-outage, mapped-exhaust, mapped-dlq, mapped-rollover, mapped-repeat, pair-verify, pair-loss-retry, pair-exhaust-dlq, pair-exhaust-delta, pair-rollovers]
         default: rust
 permissions:
   contents: read
+env:
+  SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+  GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+  RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
 jobs:
-  conflict:
+  # A pair shares only immutable build products from this run. Singles build
+  # in the fixture job as before, without an artifact transfer or extra runner.
+  build:
+    if: startsWith(inputs.promoted, 'pair-')
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.promoted == 'mapped-repeat') && 50 || (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust') && 45 || 35 }}
-    services:
-      postgres:
-        image: postgres:17.5
-        env:
-          POSTGRES_USER: temporal
-          POSTGRES_PASSWORD: temporal
-        ports: ['5432:5432']
-        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
-      candidate:
-        image: postgres:17.5
-        env:
-          POSTGRES_USER: temporal
-          POSTGRES_PASSWORD: temporal
-        ports: ['5433:5432']
-        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
-      baseline:
-        image: ${{ (inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust') && 'postgres:17.5' || '' }}
-        env:
-          POSTGRES_USER: temporal
-          POSTGRES_PASSWORD: temporal
-        ports: ['5434:5432']
-        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    timeout-minutes: 30
+    outputs:
+      scenarios: ${{ steps.plan.outputs.scenarios }}
+      bundle: ${{ steps.plan.outputs.bundle }}
     env:
-      SQL_PLUGIN: postgres12
-      SQL_HOST: 127.0.0.1
-      SQL_PORT: '5432'
-      SQL_USER: temporal
-      SQL_PASSWORD: temporal
-      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
-      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
-      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      RESULTS: ${{ github.workspace }}/results
-      ACTIVE_REAPPLY_RESTART: 'true'
-      GAP_ORDER: prefix
-      FORMER_PREFIX: buffered
-      EVALS_SCENARIO: buffered_owner
-      MULTI_PEER_CLEANUP: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'multi-cleanup' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      UNEQUAL_CLEANUP: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'unequal-cleanup' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      LIVE_MAPPED: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-live' || inputs.promoted == 'mapped-activity' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_STANDALONE: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold' || inputs.promoted == 'sender-covered' || inputs.promoted == 'mapped-standalone' || inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_COLD: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss' || inputs.promoted == 'mapped-delta' || inputs.promoted == 'mapped-cold') && 'true' || 'false' }}
-      MAPPED_LOSS: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry' || inputs.promoted == 'mapped-loss') && 'true' || 'false' }}
-      MAPPED_RETRY: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage' || inputs.promoted == 'mapped-retry') && 'true' || 'false' }}
-      MAPPED_OUTAGE: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust' || inputs.promoted == 'mapped-outage') && 'true' || 'false' }}
-      MAPPED_EXHAUST: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover' || inputs.promoted == 'mapped-dlq' || inputs.promoted == 'mapped-exhaust') && 'true' || 'false' }}
-      MAPPED_ROLLOVER: ${{ (inputs.promoted == 'mapped-repeat' || inputs.promoted == 'mapped-rollover') && 'true' || 'false' }}
-      MAPPED_REPEAT: ${{ (inputs.promoted == 'mapped-repeat') && 'true' || 'false' }}
-      MAPPED_DLQ_FAULT: ${{ (inputs.promoted == 'mapped-dlq') && 'true' || 'false' }}
-      MAPPED_DELTA: ${{ (inputs.promoted == 'mapped-delta') && 'true' || 'false' }}
-      MAPPED_REPAIR: ${{ (inputs.promoted == 'mapped-repair' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      RUST_VERIFY: ${{ (inputs.promoted == 'sender-covered' || inputs.promoted == 'sender-verify') && 'true' || 'false' }}
-      MAPPED_ACTIVITY: ${{ (inputs.promoted == 'mapped-activity') && 'true' || 'false' }}
-      BUFFERED_DUPLICATE: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart' || inputs.promoted == 'duplicate' || inputs.promoted == 'duplicate-rust') && 'true' || 'false' }}
-      BUFFERED_SENDER_RESTART: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill' || inputs.promoted == 'sender-restart') && 'true' || 'false' }}
-      BUFFERED_SENDER_KILL: ${{ (inputs.promoted == 'cleanup' || inputs.promoted == 'sender-kill') && 'true' || 'false' }}
-      BUFFERED_CLEANUP: ${{ (inputs.promoted == 'cleanup') && 'true' || 'false' }}
-      DYNAMIC_CONFIG: config/global-restore.yaml
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
+      BUILD_HERE: 'true'
+      LIVE_MAPPED: 'true'
+      BUFFERED_CLEANUP: 'false'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Select mapped scenarios and union of focused tests
+        id: plan
+        env:
+          PAIR: ${{ inputs.promoted }}
+        run: |
+          case "$PAIR" in
+            pair-verify) scenarios='["mapped-repair","sender-verify"]' ;;
+            pair-loss-retry) scenarios='["mapped-loss","mapped-retry"]' ;;
+            pair-exhaust-dlq) scenarios='["mapped-exhaust","mapped-dlq"]' ;;
+            pair-exhaust-delta) scenarios='["mapped-exhaust","mapped-delta"]' ;;
+            pair-rollovers) scenarios='["mapped-rollover","mapped-repeat"]' ;;
+            *) exit 1 ;;
+          esac
+          echo "scenarios=$scenarios" >> "$GITHUB_OUTPUT"
+          echo "bundle=buffered-bin-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          case "$PAIR" in
+            pair-exhaust-*|pair-rollovers) echo MAPPED_EXHAUST=true >> "$GITHUB_ENV" ;;
+          esac
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: true
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+      - &pin-go
+        name: Verify pinned Go source
+        run: test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+      - &setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: env.BUILD_HERE == 'true'
         with:
           go-version-file: go/go.mod
+          cache: ${{ github.ref == 'refs/heads/main' }}
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
-      - name: Build pinned servers and relay
+      - &go-tools
+        uses: ./.github/actions/go-server-tools
+        if: env.BUILD_HERE == 'true'
+      - &build-go
+        name: Build relay
+        if: env.BUILD_HERE == 'true'
         env:
           CGO_ENABLED: '0'
         run: |
           mkdir -p bin results
-          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           gofmt -d evals/cmd/evals/{global_restore,buffered_owner,buffered_duplicate,replication_backfill,multi_peer_cleanup,mapped_activity,mapped_standalone,mapped_repair,mapped_cold,mapped_exhaust,activity_failover}.go | tee results/format.patch
           go -C evals build -o ../bin/evals ./cmd/evals
-          go -C go build -o "$GO_SERVER" ./cmd/server
-          go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
-      - working-directory: rust
+      - &toolchain
+        working-directory: rust
+        if: env.BUILD_HERE == 'true'
         run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - &rust-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: env.BUILD_HERE == 'true'
         with:
           workspaces: rust
-      - name: Build Rust History
+      - &build-rust
+        name: Build Rust History
+        if: env.BUILD_HERE == 'true'
         working-directory: rust
         run: |
           rustfmt --check --edition 2024 --config skip_children=true crates/temporal-history/src/{engine/replication.rs,engine/replication/buffered.rs}
@@ -116,9 +106,106 @@ jobs:
             rustfmt --edition 2024 --config skip_children=true crates/temporal-history/src/shard/{config,context,mod,replication_cleanup}.rs
             git diff -- crates/temporal-history/src/shard > ../results/rust-format.patch
           fi
+      - name: Package only executables and formatting evidence
+        run: |
+          git rev-parse HEAD > results/revision
+          files=(bin/evals bin/temporal-server-go bin/temporal-sql-tool rust/target/debug/temporal-server)
+          sha256sum "${files[@]}" > results/binaries.sha256
+          tar -cf "$RUNNER_TEMP/buffered.tar" "${files[@]}" results/{revision,binaries.sha256,format.patch,rust-format.patch}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ steps.plan.outputs.bundle }}
+          path: ${{ runner.temp }}/buffered.tar
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+  conflict:
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        promoted: ${{ fromJSON(needs.build.outputs.scenarios || format('[{0}]', toJSON(inputs.promoted))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ (matrix.promoted == 'mapped-repeat') && 50 || (matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust') && 45 || 35 }}
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+      candidate:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5433:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+      baseline:
+        image: ${{ (matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust') && 'postgres:17.5' || '' }}
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5434:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      BUILD_HERE: ${{ needs.build.result == 'skipped' && 'true' || 'false' }}
+      SQL_PLUGIN: postgres12
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      RESULTS: ${{ github.workspace }}/results
+      ACTIVE_REAPPLY_RESTART: 'true'
+      GAP_ORDER: prefix
+      FORMER_PREFIX: buffered
+      EVALS_SCENARIO: buffered_owner
+      MULTI_PEER_CLEANUP: ${{ (matrix.promoted == 'mapped-repeat' || matrix.promoted == 'mapped-rollover' || matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust' || matrix.promoted == 'mapped-outage' || matrix.promoted == 'mapped-retry' || matrix.promoted == 'mapped-loss' || matrix.promoted == 'mapped-delta' || matrix.promoted == 'mapped-cold' || matrix.promoted == 'sender-covered' || matrix.promoted == 'multi-cleanup' || matrix.promoted == 'unequal-cleanup' || matrix.promoted == 'mapped-live' || matrix.promoted == 'mapped-activity' || matrix.promoted == 'mapped-standalone' || matrix.promoted == 'mapped-repair' || matrix.promoted == 'sender-verify') && 'true' || 'false' }}
+      UNEQUAL_CLEANUP: ${{ (matrix.promoted == 'mapped-repeat' || matrix.promoted == 'mapped-rollover' || matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust' || matrix.promoted == 'mapped-outage' || matrix.promoted == 'mapped-retry' || matrix.promoted == 'mapped-loss' || matrix.promoted == 'mapped-delta' || matrix.promoted == 'mapped-cold' || matrix.promoted == 'sender-covered' || matrix.promoted == 'unequal-cleanup' || matrix.promoted == 'mapped-live' || matrix.promoted == 'mapped-activity' || matrix.promoted == 'mapped-standalone' || matrix.promoted == 'mapped-repair' || matrix.promoted == 'sender-verify') && 'true' || 'false' }}
+      LIVE_MAPPED: ${{ (matrix.promoted == 'mapped-repeat' || matrix.promoted == 'mapped-rollover' || matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust' || matrix.promoted == 'mapped-outage' || matrix.promoted == 'mapped-retry' || matrix.promoted == 'mapped-loss' || matrix.promoted == 'mapped-delta' || matrix.promoted == 'mapped-cold' || matrix.promoted == 'sender-covered' || matrix.promoted == 'mapped-live' || matrix.promoted == 'mapped-activity' || matrix.promoted == 'mapped-standalone' || matrix.promoted == 'mapped-repair' || matrix.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_STANDALONE: ${{ (matrix.promoted == 'mapped-repeat' || matrix.promoted == 'mapped-rollover' || matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust' || matrix.promoted == 'mapped-outage' || matrix.promoted == 'mapped-retry' || matrix.promoted == 'mapped-loss' || matrix.promoted == 'mapped-delta' || matrix.promoted == 'mapped-cold' || matrix.promoted == 'sender-covered' || matrix.promoted == 'mapped-standalone' || matrix.promoted == 'mapped-repair' || matrix.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_COLD: ${{ (matrix.promoted == 'mapped-repeat' || matrix.promoted == 'mapped-rollover' || matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust' || matrix.promoted == 'mapped-outage' || matrix.promoted == 'mapped-retry' || matrix.promoted == 'mapped-loss' || matrix.promoted == 'mapped-delta' || matrix.promoted == 'mapped-cold') && 'true' || 'false' }}
+      MAPPED_LOSS: ${{ (matrix.promoted == 'mapped-repeat' || matrix.promoted == 'mapped-rollover' || matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust' || matrix.promoted == 'mapped-outage' || matrix.promoted == 'mapped-retry' || matrix.promoted == 'mapped-loss') && 'true' || 'false' }}
+      MAPPED_RETRY: ${{ (matrix.promoted == 'mapped-repeat' || matrix.promoted == 'mapped-rollover' || matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust' || matrix.promoted == 'mapped-outage' || matrix.promoted == 'mapped-retry') && 'true' || 'false' }}
+      MAPPED_OUTAGE: ${{ (matrix.promoted == 'mapped-repeat' || matrix.promoted == 'mapped-rollover' || matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust' || matrix.promoted == 'mapped-outage') && 'true' || 'false' }}
+      MAPPED_EXHAUST: ${{ (matrix.promoted == 'mapped-repeat' || matrix.promoted == 'mapped-rollover' || matrix.promoted == 'mapped-dlq' || matrix.promoted == 'mapped-exhaust') && 'true' || 'false' }}
+      MAPPED_ROLLOVER: ${{ (matrix.promoted == 'mapped-repeat' || matrix.promoted == 'mapped-rollover') && 'true' || 'false' }}
+      MAPPED_REPEAT: ${{ (matrix.promoted == 'mapped-repeat') && 'true' || 'false' }}
+      MAPPED_DLQ_FAULT: ${{ (matrix.promoted == 'mapped-dlq') && 'true' || 'false' }}
+      MAPPED_DELTA: ${{ (matrix.promoted == 'mapped-delta') && 'true' || 'false' }}
+      MAPPED_REPAIR: ${{ (matrix.promoted == 'mapped-repair' || matrix.promoted == 'sender-verify') && 'true' || 'false' }}
+      RUST_VERIFY: ${{ (matrix.promoted == 'sender-covered' || matrix.promoted == 'sender-verify') && 'true' || 'false' }}
+      MAPPED_ACTIVITY: ${{ (matrix.promoted == 'mapped-activity') && 'true' || 'false' }}
+      BUFFERED_DUPLICATE: ${{ (matrix.promoted == 'cleanup' || matrix.promoted == 'sender-kill' || matrix.promoted == 'sender-restart' || matrix.promoted == 'duplicate' || matrix.promoted == 'duplicate-rust') && 'true' || 'false' }}
+      BUFFERED_SENDER_RESTART: ${{ (matrix.promoted == 'cleanup' || matrix.promoted == 'sender-kill' || matrix.promoted == 'sender-restart') && 'true' || 'false' }}
+      BUFFERED_SENDER_KILL: ${{ (matrix.promoted == 'cleanup' || matrix.promoted == 'sender-kill') && 'true' || 'false' }}
+      BUFFERED_CLEANUP: ${{ (matrix.promoted == 'cleanup') && 'true' || 'false' }}
+      DYNAMIC_CONFIG: config/global-restore.yaml
+    steps:
+      - *checkout
+      - *pin-go
+      - *setup-go
+      - *go-tools
+      - *build-go
+      - *toolchain
+      - *rust-cache
+      - *build-rust
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: needs.build.result == 'success'
+        with:
+          name: ${{ needs.build.outputs.bundle }}
+          path: ${{ runner.temp }}
+      - name: Verify same-run binaries before starting isolated fixtures
+        if: needs.build.result == 'success'
+        run: |
+          tar -xf "$RUNNER_TEMP/buffered.tar"
+          test "$(cat results/revision)" = "$GITHUB_SHA"
+          sha256sum --check results/binaries.sha256
       - name: Compare retained and reapplied signals after cold restart
         env:
-          PROMOTED: ${{ inputs.promoted }}
+          PROMOTED: ${{ matrix.promoted }}
         run: |
           set -eo pipefail
           cd evals
@@ -269,5 +356,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: buffered-owner
+          name: ${{ needs.build.result == 'success' && format('buffered-owner-{0}', matrix.promoted) || 'buffered-owner' }}
           path: results
