@@ -40,3 +40,11 @@ Steps 5, 7 and 8 totaled 375 and 338 seconds respectively. One copy is an upper 
 | [evals](../../.github/workflows/evals.yml#L315) | Go server overlays for tracing, scheduler, Frontend, Nexus and transport faults require distinct identities. Release Rust servers, scenario features and other SDK examples cannot replace the dev provisioning example. |
 
 The provisioning fault is compiled even when the selected scenario never takes the rollback branch. Moving that patch behind a selector or using a clean server for a subset changes the tested binary and needs separate validation. No workflow or activation changes are part of this audit.
+
+## Implementation on wip/dec30-provision-reuse
+
+The [manual provisioning workflow](../../.github/workflows/deployment-provision-live.yml) now uses the lifecycle job as the sole builder. For resize_bounds, resize_recovery or resize_drift it skips the producer database and publishes a two-day `provision-rollback-<run>-<attempt>` archive. Other selections retain the in-place build, schema setup, live test and provision-live upload without a binary transfer. The private Go fault remains after harness compilation and before server and SQL compilation. No stock workflow consumes these executables.
+
+The paired jobs download by the producer's exact artifact name from the same run. They check the archive against the producer job's SHA-256 output before extraction, then verify the four binaries, evidence, Go module files, Cargo lockfile, checkout and submodule revisions, platform, executable bits and fault marker. The archive preserves workspace-relative executable paths. The peer checkouts supply the schema and setup script. The fixture uses the runtime peer selector only for the live test. Both peers retain the same assertions, isolated PostgreSQL services and distinct provision-live and provision-go results. A failed paired build uploads available diagnostics as provision-build-failure. A missing or expired bundle requires rebuilding the producer.
+
+No dispatch was requested for this change. The earlier timings predate the split. On the first authorized paired run, compare the two provision.sha256 files and inspect independent live logs, histories and receipts. Check a single-peer selection separately for no binary transfer. Artifact overhead and elapsed savings are unmeasured.
