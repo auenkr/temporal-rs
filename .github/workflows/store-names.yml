@@ -2,6 +2,11 @@ name: Store names
 # Compares the store names, store metrics and connection pool metrics of Go and Rust with each SQL plugin.
 on:
   workflow_dispatch:
+    inputs:
+      reconnect_only:
+        description: Compare refresh counters across a database restart only
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        store: [postgres12, postgres12_pgx, mysql8, sqlite]
+        store: ${{ fromJSON(inputs.reconnect_only && '["postgres12","postgres12_pgx","mysql8"]' || '["postgres12","postgres12_pgx","mysql8","sqlite"]') }}
     services:
       postgres:
         image: ${{ startsWith(matrix.store, 'postgres12') && 'postgres:17.5' || '' }}
@@ -94,8 +99,15 @@ jobs:
         shell: bash
         env:
           STORE_CONTAINER: ${{ job.services.postgres.id || job.services.mysql.id }}
+          SQL_RECONNECT_ONLY: ${{ inputs.reconnect_only }}
         run: |
           set -o pipefail
+          if [[ "$SQL_RECONNECT_ONLY" == true ]]; then
+            go test -count=1 -timeout 35m -v -run '^TestPoolMetrics$' ./cmd/evals | tee "$RESULTS/compare.log"
+            grep -q '^--- PASS: TestPoolMetrics' "$RESULTS/compare.log"
+            grep -q 'PASS: TestPoolMetrics/reconnect' "$RESULTS/compare.log"
+            exit 0
+          fi
           go test -count=1 -timeout 35m -v -run '^(TestStoreNames|TestPoolMetrics)$' ./cmd/evals | tee "$RESULTS/compare.log"
           grep -q '^--- PASS: TestStoreNames' "$RESULTS/compare.log"
           grep -q '^--- PASS: TestPoolMetrics' "$RESULTS/compare.log"

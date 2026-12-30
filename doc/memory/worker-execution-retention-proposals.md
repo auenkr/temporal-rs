@@ -57,3 +57,50 @@ retry error. RefreshNamespaceById restored one exact mocked request. Rust
 keeps transient errors observable. The test injects metadata responses,
 leaves PostgreSQL running and invokes the activity directly. It does not
 measure automatic retry scheduling or cache expiry. No production changes.
+
+## Policy changes during a scan
+
+On `wip/dec30-execution-policy-refresh` the scoped reader keeps the initial
+namespace ID for all inventory keys. It now resolves retention by that ID
+when validating each completed workflow with a last update and nonempty
+current version history, as in Go's `validateRetention`. A registry refresh
+can therefore change the decision before the end of a scan. It still checks
+the namespace again for a proposal. A lookup failure during validation
+differs from a failure in the proposal handler described above. The former
+cannot establish expiry, so the optional first-batch check can run. The
+latter keeps the already established retention finding. Neither can issue a
+proposal on lookup failure. Rust continues the manifest and reports a
+retryable error for transient failures. Go masks an unavailable persistence
+read as a missing namespace.
+
+The fixture evicts the Rust registry entry after row one. It serves a
+20-day retention period instead of one day, or returns a missing namespace
+or metadata outage until recovery. The Go comparison uses a cold registry
+with the same responses. The first two rows are running workflows. A
+100-day-old completion falls inside the extended 110-day limit and exposes
+its invalid signal. With policy unavailable the two eligible closed rows
+instead expose missing first history batches. An explicit refresh restores
+the original SQL policy. The fixture changes metadata responses only.
+
+## Per-shard and shared quotas
+
+Go's `executions/scavenger.go` combines a distinct outgoing limiter for each
+shard with a common host limiter. The bounded Rust reader now does this per
+scan while retaining serial inventory order. A single minimum rate over all
+shards previously prevented one shard from using available host capacity
+after another consumed its own quota. With a host burst of two and a shard
+burst of one, requests for shards 1, 1, 2, 3 at one instant should yield
+allow, deny, allow, deny. Shard 3 should succeed one second later. This
+checks reservations only. No automatic scanner
+startup, SQL enumeration, parallel shard workers or deletion were added.
+
+[Actions 52735768874](https://github.com/auenkr/temporal-rs/actions/runs/52735768874/job/163216402141)
+passed at `18a146a5a` against Go `6f1263af4e13f70502187053004d4680d582e043`.
+[Artifact 18234752938](https://github.com/auenkr/temporal-rs/actions/runs/52735768874/artifacts/18234752938)
+retains the paired reports, quota test and runner-formatted Rust sources.
+All three changed-policy passes matched all 12 Go rows in order with zero
+proposals. Each recovery restored the one exact expired-run proposal.
+The missing, transient and extended cases respectively made one, two and
+one metadata ID reads before recovery. Both quota checks produced the
+expected decisions. All 17 PostgreSQL snapshot rows were unchanged. The
+branch-only trigger was removed after the run.

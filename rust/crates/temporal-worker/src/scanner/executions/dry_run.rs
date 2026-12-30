@@ -1,10 +1,14 @@
 //! SQL has no ListConcreteExecutions. Read only the fixture keys supplied at startup.
 use chrono::{TimeDelta, Utc};
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use temporal_common::{
     error::{ErrorKind, ServiceError},
     metrics::{CounterDef, Handler, Tag, Unit},
-    quotas::{DynamicRateLimiter, RateLimiter},
+    quotas::{DynamicRateLimiter, MultiRateLimiter, RateLimiter},
 };
 use temporal_dynamicconfig::{Collection, keys};
 use temporal_namespace::{Namespace, Registry};
@@ -15,7 +19,9 @@ use temporal_persistence::{
 };
 use temporal_proto::temporal::{
     api::{common::v1::WorkflowExecution, enums::v1::NamespaceState},
-    server::api::adminservice::v1::DeleteWorkflowExecutionRequest,
+    server::api::{
+        adminservice::v1::DeleteWorkflowExecutionRequest, enums::v1::WorkflowExecutionState,
+    },
 };
 use temporal_workflow::{ActivityContext, Error};
 use uuid::Uuid;
@@ -43,6 +49,22 @@ impl Inventory {
             }
         }
         Ok(Self(rows))
+    }
+
+    fn limiters(&self, config: &Arc<Collection>) -> HashMap<i32, MultiRateLimiter> {
+        let host = keys::EXECUTION_SCANNER_PER_HOST_QPS.get(config);
+        let shared = Arc::new(DynamicRateLimiter::outgoing(move || host.get() as f64));
+        let mut limits = HashMap::new();
+        for (id, _, _) in &self.0 {
+            limits.entry(*id).or_insert_with(|| {
+                let shard = keys::EXECUTION_SCANNER_PER_SHARD_QPS.get(config);
+                MultiRateLimiter::new(vec![
+                    Arc::new(DynamicRateLimiter::outgoing(move || shard.get() as f64)),
+                    shared.clone(),
+                ])
+            });
+        }
+        limits
     }
 }
 
@@ -125,10 +147,7 @@ impl Scan {
             ));
         }
         check_config(&self.config).map_err(read_error)?;
-        let host = keys::EXECUTION_SCANNER_PER_HOST_QPS.get(&self.config);
-        let shard = keys::EXECUTION_SCANNER_PER_SHARD_QPS.get(&self.config);
-        // One serial reader, conservatively sharing the per-shard budget.
-        let limiter = DynamicRateLimiter::outgoing(move || host.get().min(shard.get()) as f64);
+        let limits = self.inventory.limiters(&self.config);
         let metrics = self
             .metrics
             .with_tags(&[Tag::new("operation", "ExecutionsScavenger")]);
@@ -149,7 +168,7 @@ impl Scan {
             }
             let mut deferred = None;
             for (shard, wf, run) in &self.inventory.0 {
-                limiter.wait_n(1, None).await.map_err(read_error)?;
+                limits[shard].wait_n(1, None).await.map_err(read_error)?;
                 let key = WorkflowKeyRequest {
                     shard_id: *shard,
                     namespace_id: ns.id().into(),
@@ -176,23 +195,56 @@ impl Scan {
                         true,
                     ));
                 }
-                let buffer = keys::EXECUTION_DATA_DURATION_BUFFER.get(&self.config).get();
-                let retention = TimeDelta::nanoseconds(ns.retention().0.saturating_add(buffer.0));
-                let mut tags = super::validate(&state, Utc::now(), |_| Ok(retention))
-                    .unwrap_or_else(|reason| {
-                        tracing::warn!(%wf,reason,"execution validation unavailable");
-                        Vec::new()
-                    });
+                let version = state
+                    .execution_info
+                    .version_histories
+                    .as_ref()
+                    .and_then(|v| v.histories.get(v.current_version_history_index as usize))
+                    .filter(|v| !v.items.is_empty());
+                // Keep the manifest's namespace ID pinned, but resolve policy at validation time.
+                let policy = if version.is_some()
+                    && state.execution_state.state() == WorkflowExecutionState::Completed
+                    && state.execution_info.last_update_time.is_some()
+                {
+                    match self.namespaces.by_id(&key.namespace_id).await {
+                        Ok(current)
+                            if current.id() == key.namespace_id
+                                && current.name() == self.namespace
+                                && current.state() == NamespaceState::Registered =>
+                        {
+                            Some(current)
+                        }
+                        Ok(_) => None,
+                        Err(error) => {
+                            if !matches!(
+                                error.kind(),
+                                ErrorKind::NotFound(_) | ErrorKind::NamespaceNotFound(_)
+                            ) {
+                                SKIPS.with(&metrics).record(1);
+                                deferred = Some(read_error(error));
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut tags = super::validate(&state, Utc::now(), |_| {
+                    let current = policy.as_ref().ok_or("namespace policy unavailable")?;
+                    let buffer = keys::EXECUTION_DATA_DURATION_BUFFER.get(&self.config).get();
+                    Ok(TimeDelta::nanoseconds(
+                        current.retention().0.saturating_add(buffer.0),
+                    ))
+                })
+                .unwrap_or_else(|reason| {
+                    tracing::warn!(%wf,reason,"execution validation unavailable");
+                    Vec::new()
+                });
                 if tags.is_empty()
                     && keys::EXECUTION_SCANNER_HISTORY_EVENT_ID_VALIDATOR
                         .get(&self.config)
                         .get()
-                    && let Some(version) = state
-                        .execution_info
-                        .version_histories
-                        .as_ref()
-                        .and_then(|v| v.histories.get(v.current_version_history_index as usize))
-                        .filter(|v| !v.items.is_empty())
+                    && let Some(version) = version
                 {
                     match missing_first_batch(&self.executions, &key, &version.branch_token).await {
                         Ok(true) => tags.push("history_event_id_validator"),
@@ -274,6 +326,24 @@ pub async fn missing_first_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_shards_share_host_budget() {
+        let client = temporal_dynamicconfig::MemoryClient::new();
+        let config = Collection::new(client.clone());
+        let _host = client.override_setting(&keys::EXECUTION_SCANNER_PER_HOST_QPS, 2);
+        let _shard = client.override_setting(&keys::EXECUTION_SCANNER_PER_SHARD_QPS, 1);
+        let inventory = Inventory(
+            (1..=3)
+                .map(|id| (id, String::new(), String::new()))
+                .collect(),
+        );
+        let limits = inventory.limiters(&config);
+        let now = Utc::now();
+        let decisions = [1, 1, 2, 3].map(|id| limits[&id].allow_n(now, 1));
+        assert_eq!(decisions, [true, false, true, false]);
+        assert!(limits[&3].allow_n(now + TimeDelta::seconds(1), 1));
+    }
 
     #[test]
     fn retention_lookup_errors() {

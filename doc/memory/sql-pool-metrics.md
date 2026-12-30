@@ -74,6 +74,40 @@ Attempts of each service before and after the restart, with the failures of Go a
 Attempts and throttling before the restart come from the read-only step. To make Rust count the same, its pools would
 have to be replaced like Go's, which changes their behaviour.
 
+## Isolated restart comparison
+
+On Actions only, dispatch **Store names** with `reconnect_only=true` to run `TestPoolMetrics` on
+`postgres12`, `postgres12_pgx` and `mysql8`. The default remains the full four-plugin comparison.
+The isolated mode skips store names, read-only writes and session termination so earlier faults cannot
+inflate the baseline. It stops only the job's SQL container and defers its restart even on scrape failure.
+
+In the artifact's `compare.log`, `TestPoolMetrics/reconnect` reports each service's attempts, error and
+throttle counters without startup (`server`) series. `outage_delta` spans the pre-stop scrape to the
+scrape after 17 seconds stopped; `recovery_delta` spans that scrape to one heartbeat window after a
+successful namespace registration. The services are scraped sequentially, not atomically.
+Require nonzero initial attempts, monotonic counters and Go refresh errors during downtime. Keep the
+existing survival, write recovery, Go attempt growth, Rust zero refresh errors and pool checks. A flat
+Rust counter is not proof of a healthy connection: sqlx can reconnect without refreshing the pool.
+Exact counts and throttle growth are diagnostic, not parity requirements.
+
+Rust additionally exports `persistence_sqlx_connections_created` with `service_name` and `db_kind`.
+This increments on successful sqlx connection initialization (after the MySQL session setup), not
+on checkout, ping, failure or pool refresh. It includes initial opens and ordinary growth, so use
+the stopped-to-recovered delta in the isolated test, not the absolute value, to observe replacement.
+Every main pool must grow its counter after restart. Visibility may remain unused; report its delta
+without requiring traffic. This Rust-only series is outside the Go pool parity comparison.
+
+Focused Actions runs (all three plugins passed in each):
+
+- 52734242639 at 9525e008f: during the outage Go Frontend counted 34–38 attempts and 16–17
+  errors; Rust Frontend counted neither. Both resumed writes.
+- 52734547119 at 2d15e88aa: all twelve Rust service/plugin pairs opened new main connections
+  without adding handle refresh attempts. Before-to-after main connection increases, ordered
+  Frontend, History, Matching, Worker: postgres12 (4, 16, 3, 2), postgres12_pgx (4, 17, 3, 2),
+  mysql8 (3, 10, 3, 2). Frontend already had 223–633 opens before the stop under load.
+  The new counter shows recovery, not outage onset or failed connection attempts. Namespace
+  registration does not establish visibility recovery; that needs a dedicated read after restart.
+
 ## Comparison
 
 `TestPoolMetrics` in `evals/cmd/evals`, run by `.github/workflows/store-names.yml` for each SQL plugin, starts Go and
