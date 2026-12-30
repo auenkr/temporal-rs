@@ -23,27 +23,64 @@ PostgreSQL and MySQL plugins. Rust now does the same in `rust/crates/temporal-pe
 
 Pools behave as before, and only what really happens is counted.
 
-- Go also refreshes when a connection is lost. sqlx replaces the connection itself, so Rust has no refresh to
-  count.
+- Go also refreshes when the database cannot be reached. sqlx replaces broken connections within the pool and tries
+  again by itself, so Rust has no refresh to count. See "Lost connections".
 - After a throttled refresh Go has no pool until the next one succeeds, and each use counts another attempt. Rust
   keeps its pool, and counts one attempt per error that asks for a refresh.
 - A refresh within a second of the first connect is throttled in Go but not in Rust.
 - Rust opens connections on first use, so a refresh cannot fail with `error`. Only the first connect can.
 - sqlx closes connections that are idle for 10 minutes, Go does not.
 
-So alert on growth of the refresh counters, not on equal numbers.
+So alert on growth of the refresh counters, not on equal numbers. With Rust they do not show that the database is
+down, only that it refuses writes or has too many connections.
+
+## Worker
+
+- Go's Worker always opens two pools, `main` and `visibility` (for its scanners), and counts 2 attempts.
+- Rust's Worker opens `main`. It opens `visibility` only for the opt-in scanners of build IDs and schedules, and
+  then reports it like Go. Without them it has no `db_kind="visibility"` and 1 attempt, which is what happened.
+- Those scanners run only with `postgres12`, databases called `temporal_scanner_eval` and
+  `temporal_scanner_visibility_eval`, and no `tls` section. The embedded configuration always has that section, even
+  if TLS is disabled, so the comparison removes it for the Worker (Go and Rust).
+
+## Lost connections
+
+The comparison ends all sessions first, then stops the database for 17 seconds and starts it again.
+
+- All services survive, and the Frontend writes again within 2 seconds, in Go and Rust.
+- Ended sessions: the pools of both replace them. Rust counts nothing, Go nothing or a single attempt.
+- Restart: every Go service counts dozens of attempts, with `error` and `throttle`. Rust counts none.
+- Afterwards both count idle connections that are dead already, until they want to use them. So `open` and `idle`
+  can be higher than the real number, e.g. Go 11 for 1 and Rust 13 for 3 (Frontend, `mysql8`).
+
+Attempts of each service before and after the restart, with the failures of Go afterwards:
+
+| Plugin | Service | Go | `error` | `throttle` | Rust |
+| --- | --- | --- | --- | --- | --- |
+| `postgres12` | Frontend | 5 to 45 | 16 | 24 | 8 to 8 |
+| `postgres12` | History | 5 to 42 | 16 | 21 | 2 to 2 |
+| `postgres12` | Matching | 43 to 170 | 16 | 144 | 2 to 2 |
+| `postgres12` | Worker | 2 to 41 | 16 | 22 | 2 to 2 |
+| `mysql8` | Frontend | 13 to 60 | 17 | 38 | 11 to 11 |
+| `mysql8` | History | 2 to 39 | 17 | 19 | 2 to 2 |
+| `mysql8` | Matching | 2 to 152 | 18 | 131 | 2 to 2 |
+| `mysql8` | Worker | 2 to 39 | 17 | 19 | 1 to 1 |
+
+Attempts and throttling before the restart come from the read-only step. To make Rust count the same, its pools would
+have to be replaced like Go's, which changes their behaviour.
 
 ## Comparison
 
 `TestPoolMetrics` in `evals/cmd/evals`, run by `.github/workflows/store-names.yml` for each SQL plugin, starts Go and
-then Rust Frontend, History and Matching. The Worker stays Go.
+then Rust for all four services. The Rust server needs the feature `worker-batch` for that.
 
 - Names, labels, limits and attempts after the start must be equal. The limits are not all defaults: Frontend has
-  7 connections and 3 idle ones, visibility of Matching is unlimited.
+  7 connections and 3 idle ones, the Worker 9 and 4, visibility of Matching is unlimited.
 - Open must be idle plus in use, within the limits, and within one of the TCP connections that the process really
   has to the database (`/proc`).
 - Then the database refuses writes for a while. Both must count refreshes, with known failure labels only, and work
   again afterwards. The counts are logged, not compared.
+- Then connections are lost, see above. The pools must report again, with the same limits and labels.
 - lib/pq starts transactions with `READ WRITE`, so Go with `postgres12` still writes when only
   `default_transaction_read_only` is on; its single statements fail. pgx and Rust fail in both. This does not
   matter for a real replica, which refuses `READ WRITE`.
@@ -69,7 +106,13 @@ then Rust Frontend, History and Matching. The Worker stays Go.
   52630531010, Matching describe parity 52630530960 and History readiness lifecycle 52630530990 passed.
 - Actions 52655536197 at 2a14d70eb, with main 1ef33faae merged: all four plugins passed. The other suites did not run
   again on the merged code.
-- Not tested: a lost connection, and a server with Elasticsearch or Cassandra.
+- Those runs had a Go Worker and did not lose connections. The next ones do, with the same server code.
+- Actions 52660080207 at 1c62430aa: on `mysql8` the pools of all services passed. Only the check after the restart
+  failed, as it did not expect dead connections in the pools. The table has its values. On `postgres12` the Rust
+  Worker refused the `tls` section.
+- Actions 52662824873 at adc4729f9: `postgres12` passed, with both pools of the Worker. The others were still running.
+- Not tested: a network that drops packets without closing connections, a real failover, and a server with
+  Elasticsearch or Cassandra.
 
 ## Found on the way, not changed
 
@@ -77,8 +120,7 @@ then Rust Frontend, History and Matching. The Worker stays Go.
   whose last statement was `SELECT curr_version`. sqlx 0.8.6 `Pool::close` can miss a connection that comes back
   while it waits for the last permit, and `Server::_database` keeps that pool until the process ends. It is only
   needed for SQLite. Go closes its connection.
-- The Worker of the Rust server needs the feature `worker-batch`, so its pools were not compared. Its scanner
-  opens a pool of its own for evals, which reports nothing.
+- The history scanner of the Rust Worker opens a pool of its own for evals, which reports nothing.
 - `cargo clippy --features worker-batch` fails on main in
   `temporal-server/src/services/worker/schedule_invariants.rs:393` (`needless_update`). Therefore 52630530973
   stopped before its namespace replication tests.
