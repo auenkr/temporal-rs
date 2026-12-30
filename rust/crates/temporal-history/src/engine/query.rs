@@ -82,7 +82,7 @@ fn response(
 }
 
 async fn dispatch(
-    client: &dyn MatchingService,
+    client: &Arc<dyn MatchingService>,
     input: matching::QueryWorkflowRequest,
     timeout: Option<std::time::Duration>,
 ) -> std::result::Result<matching::QueryWorkflowResponse, ServiceError> {
@@ -90,9 +90,17 @@ async fn dispatch(
     temporal_common::headers::scope::propagate_current(rpc.metadata_mut());
     let reply = if let Some(timeout) = timeout {
         rpc.set_timeout(timeout);
-        tokio::time::timeout(timeout, client.query_workflow(rpc))
-            .await
-            .map_err(|_| ServiceError::deadline_exceeded("sticky query timed out"))?
+        // Go resets the non-session sticky dispatch context. Dropping the
+        // caller must not discard a worker reply inside this separate window.
+        let client = Arc::clone(client);
+        let headers = temporal_common::headers::scope::current();
+        let deadline = tokio::time::Instant::now() + timeout;
+        tokio::spawn(temporal_common::headers::scope::scope(headers, async move {
+            tokio::time::timeout_at(deadline, client.query_workflow(rpc)).await
+        }))
+        .await
+        .map_err(|e| ServiceError::internal(e.to_string()))?
+        .map_err(|_| ServiceError::deadline_exceeded("sticky query timed out"))?
     } else {
         client.query_workflow(rpc).await
     };
@@ -103,7 +111,7 @@ impl WorkflowApi {
     pub async fn query_workflow(
         &self,
         input: api::QueryWorkflowRequest,
-        client: &dyn MatchingService,
+        client: &Arc<dyn MatchingService>,
         config: &Arc<Collection>,
         deadline: Option<crate::time::Time>,
     ) -> Result<api::QueryWorkflowResponse> {
@@ -247,7 +255,8 @@ impl WorkflowApi {
             lease.release()?;
             // A bound run has no timeout. Its query waits for the worker as long as the caller does.
             if sticky && (session.is_some() || timeout.is_some()) {
-                match dispatch(client, dispatch_request.clone(), timeout).await {
+                let sticky_timeout = if session.is_some() { None } else { timeout };
+                match dispatch(client, dispatch_request.clone(), sticky_timeout).await {
                     Ok(result) => return Ok(response(namespace, &key, result)),
                     Err(e)
                         if session.is_some_and(|session| {

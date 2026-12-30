@@ -482,7 +482,7 @@ macro_rules! workflow_methods {
                     let execution=input.request.as_ref().and_then(|r|r.execution.as_ref()).ok_or_else(||Status::invalid_argument("WorkflowExecution not set on request."))?;
                     let engine=self.engine(&input.namespace_id,&execution.workflow_id).await.map_err(|e|self.status(e))?;
                     let api=engine.workflows().ok_or_else(||Status::unimplemented("workflow engine not configured"))?;
-                    api.query_workflow(input, self.matching.as_ref(), &self.dynamic_config, deadline).await.map(Response::new).map_err(|e|self.status(e))
+                    api.query_workflow(input, &self.matching, &self.dynamic_config, deadline).await.map(Response::new).map_err(|e|self.status(e))
                 }).await
             }
 
