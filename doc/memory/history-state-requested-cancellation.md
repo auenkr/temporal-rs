@@ -98,8 +98,9 @@ The exception requires a child in the same namespace as its parent.
 The request sender must match the immediate parent in the start and
 snapshot. For direct children this is also the root. The child-start
 initiation ID and version must match across both records. The
-cancellation itself has zero initiation ID, empty
-cause and history-service identity. Retry and cron chains,
+cancellation itself has zero initiation ID, empty cause and
+history-service identity. Apart from the finite failure retries below,
+other retries and cron chains,
 requests from the system policy workflow and unflushed buffers remain
 outside this case. The receiver does not fetch the parent history.
 
@@ -166,3 +167,33 @@ receiver checked 81 orders and 207 run histories. Nested cancellation
 accounted for 18 orders and 46 histories per receiver, before and during
 a started task. Both receivers retained the terminal leaf after duplicate
 and stale deliveries, including tail-first order `[2 0 1]`.
+
+## Parent close across child failure retries
+
+At the same pin, `go/service/history/workflow/retry.go:133` copies the
+immediate parent, initiation ID/version and root from the prior child.
+The new start carries the policy, failure, retry initiator, attempt and
+backoff (`retry.go:260` and `:290`). The transfer executor still uses
+the first child run ID, not the attempt current when the parent closes
+(`go/service/history/transfer_queue_active_task_executor.go:2270`).
+
+Dispatch `history-state-backfill.yml` with `cancellation=retry` for only
+the before-start and held-task cases on both receivers. `true` retains
+the existing cancellation controls. The source fails one or two child
+attempts, waits for the retry task to be scheduled, then terminates the
+parent. Only the final cancellation may establish current ownership.
+Failed attempts are bypass-current writes. Both neighbor arrival orders
+check the retry failure, policy, attempt increment and ancestry. A canceled
+tail may bridge one missing attempt when the first run names that exact
+intermediate. Attempt two must point to the first run, whereas later
+attempts must not. Only retryable application failures qualify. Unlimited
+policies, cron and timeout retries are outside this child path.
+
+[Initial comparison](https://github.com/auenkr/temporal-rs/actions/runs/52847945853)
+found a fixture accounting error on both receivers. A retry needs at
+least two runs, so there is no singleton read. Each task state requires
+exactly `2*2 + 6*3 = 22` reads, including no extra reads for replays.
+[Focused run 52849093682](https://github.com/auenkr/temporal-rs/actions/runs/52849093682)
+on `8738c7db9` passed 22 Rust tests and all four paired jobs. Each
+receiver verified 16 delivery orders and 44 run histories, retaining
+the canceled child across duplicate and stale snapshots.
