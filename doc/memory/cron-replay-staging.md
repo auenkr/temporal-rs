@@ -26,3 +26,27 @@ Both Actions runs succeeded on attempt one.
 These runs cover the source revisions. Combined verification is pending
 the separate CI deduplication changes. No workflow was dispatched for
 this staging commit.
+
+## Combined candidate and reuse proof
+
+The staging branch subsequently added the seven unchanged paths from
+`8e010e335..785eaaba2` for [main dispatch reuse](ci-main-dispatch-reuse.md).
+Keep the tested staging tip at `40ab681c580aa44dc4f712623b8de61e51b88593`.
+This evidence is on a separate branch because any new commit changes
+the SHA checked by the main selector.
+
+[Full CI 52814088172](https://github.com/auenkr/temporal-rs/actions/runs/52814088172)
+passed on attempt one in 21m12s after a single full dispatch. Twelve jobs
+passed and the affected selector was skipped. The workspace checks included
+cron_timeout_requires_start_to_close_and_retains_result. Both protobuf
+comparisons matched all 9,893 messages. The [verifier](https://github.com/auenkr/temporal-rs/actions/runs/52814088172/job/163495391995)
+reported 22 passing scenarios in each of 23 reports across 16 configurations.
+All eight attempt-one lane archives and both binary archives were unexpired
+and associated with the candidate.
+
+[Focused proof 52817955474](https://github.com/auenkr/temporal-rs/actions/runs/52817955474/job/163496119430)
+with reuse_sha set to the staging tip passed workflow lint and explicitly
+accepted dispatch 52814088172 using the live Actions records. All negative
+controls passed. The proof simulated the main event. No main push or
+trusted cache publication was exercised. A different SHA or a rerun
+invalidates this evidence for reuse.
