@@ -2,7 +2,11 @@
 use super::chasm_backend::Backend;
 use super::*;
 use temporal_chasm::{
-    component_ref::ComponentRef, context::Intent, live::Tree, registry::Registry, scheduler,
+    component_ref::ComponentRef,
+    context::Intent,
+    live::Tree,
+    registry::Registry,
+    scheduler,
     scheduler::retry::{Attempt, Outcome},
 };
 use temporal_common::metrics::Handler;
@@ -377,8 +381,9 @@ impl MutableState {
         &mut self,
         task: &crate::tasks::Chasm,
         metrics: &Handler,
-    ) -> Result<Vec<temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest>>
-    {
+    ) -> Result<
+        Vec<temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest>,
+    > {
         use temporal_chasm::{
             live::SideEffectTaskState,
             task::{TaskAttributes, TaskInvocation},

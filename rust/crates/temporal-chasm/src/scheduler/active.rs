@@ -404,11 +404,7 @@ pub(super) fn pending<'a>(
     root: Handle<Scheduler>,
 ) -> Result<&'a [BufferedStart], ServiceError> {
     let s = ctx.data(root)?;
-    let period = s
-        .schedule
-        .as_ref()
-        .and_then(period)
-        .ok_or_else(invalid)?;
+    let period = s.schedule.as_ref().and_then(period).ok_or_else(invalid)?;
     let (generator, i) = super::listing::components(ctx, root)?;
     let info = s.info.as_ref().ok_or_else(invalid)?;
     let supported = |b: &BufferedStart| {

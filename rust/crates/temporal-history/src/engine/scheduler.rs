@@ -350,9 +350,7 @@ impl WorkflowApi {
             }
         }
         shard.assert_ownership().await?;
-        let mut lease = self
-            .any_run(shard, &task.workflow_key, archetype())
-            .await?;
+        let mut lease = self.any_run(shard, &task.workflow_key, archetype()).await?;
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
         if state.is_running()
@@ -502,12 +500,13 @@ impl WorkflowApi {
             }
             return Err(err);
         }
-        let mut lease = self
-            .any_run(shard, &task.workflow_key, archetype())
-            .await?;
+        let mut lease = self.any_run(shard, &task.workflow_key, archetype()).await?;
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
-        let Some(current) = state.scheduler_requests(c, &shard.services().metrics)?.pop() else {
+        let Some(current) = state
+            .scheduler_requests(c, &shard.services().metrics)?
+            .pop()
+        else {
             return lease.release();
         };
         if current != request {
@@ -609,7 +608,10 @@ impl WorkflowApi {
         let mut lease = self.any_run(&shard, key, archetype()).await?;
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
-        let Some(current) = state.scheduler_requests(c, &shard.services().metrics)?.pop() else {
+        let Some(current) = state
+            .scheduler_requests(c, &shard.services().metrics)?
+            .pop()
+        else {
             return lease.release();
         };
         if current != request {
