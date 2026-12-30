@@ -390,7 +390,6 @@ impl Invariants {
                         .describe_schedule(tonic::Request::new(DescribeScheduleRequest {
                             namespace: NAMESPACE.into(),
                             schedule_id: schedule_id.clone(),
-                            ..Default::default()
                         }))
                         .await
                         .map(|r| r.into_inner())
