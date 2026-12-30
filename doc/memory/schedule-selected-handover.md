@@ -53,3 +53,19 @@ passed on `2af5ef232` with PostgreSQL and one iteration. Both the fresh
 control and selected-arrivals case passed against the Go baseline. Go-to-Rust,
 Rust-to-Go and Rust-to-Rust each retained the original waiter at index 1,
 reported two skips and completed two ordered executions with matching payloads.
+
+## Pending leader with an open waiting slot
+
+At pin `6f1263af4`, Go's `hasPendingOrRunningStart` counts a tracked
+attempt before its run ID is known. ProcessBuffer excludes the leader
+from selection but uses it as the overlap blocker. The instrumented manual
+import now also admits one attempt-1 leader followed only by fresh starts.
+It still rejects two leaders, backoff, or a deferred SKIP. No production
+admission or dispatch checks changed.
+
+`scheduler_pending_open_slot` in `scheduler_buffer_one` imports BUFFER_ONE,
+SKIP, BUFFER_ONE, BUFFER_ONE at attempts 1, 0, 0, 0. The held reply lets
+the comparison inspect the original leader and the trigger at index 2,
+whose only change should be attempt -1. The first SKIP and last BUFFER_ONE
+must be discarded, the mark must advance, and only the two retained IDs
+may complete across the History swap.

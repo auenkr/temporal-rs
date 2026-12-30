@@ -23,6 +23,7 @@ func SchedulerBufferOne(original string) []Scenario {
 	return []Scenario{
 		schedulerScenario(original, "scheduler_buffer_one"),
 		schedulerScenario(original, "scheduler_selected_arrivals"),
+		schedulerScenario(original, "scheduler_pending_open_slot"),
 	}
 }
 func SchedulerMixed(original string) []Scenario {
@@ -53,6 +54,9 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	policies := []enumspb.ScheduleOverlapPolicy{buffer, buffer, buffer}
 	deferredIndex := 1
 	switch name {
+	case "scheduler_pending_open_slot":
+		policies = []enumspb.ScheduleOverlapPolicy{buffer, skip, buffer, buffer}
+		deferredIndex = 2
 	case "scheduler_selected_arrivals":
 		policies = []enumspb.ScheduleOverlapPolicy{skip, buffer, skip, buffer}
 	case "scheduler_selected_skip":
@@ -118,10 +122,14 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		at := timestamppb.New(t)
 		batch = append(batch, &schedulespb.BufferedStart{Manual: true, OverlapPolicy: policy, ActualTime: at, NominalTime: at, DesiredTime: at, RequestId: "sched-buffer-" + uuid.NewString(), WorkflowId: target.WorkflowId + "-" + t.Format(time.RFC3339)})
 	}
-	arrivals := name == "scheduler_selected_arrivals"
+	openSlot := name == "scheduler_pending_open_slot"
+	arrivals := openSlot || name == "scheduler_selected_arrivals"
 	selected := arrivals || name == "scheduler_selected_skip" || name == "scheduler_selected_buffer"
 	if selected {
-		batch[0].Attempt, batch[1].Attempt = 1, -1
+		batch[0].Attempt = 1
+		if !openSlot {
+			batch[1].Attempt = -1
+		}
 		seed.State.InvokerState.LastProcessedTime = timestamppb.New(now)
 	}
 	if name == "scheduler_unblocked_buffer" {
@@ -131,6 +139,10 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		seed.State.InvokerState.BufferedStarts = batch
 	}
 	starts := []*schedulespb.BufferedStart{batch[0], batch[deferredIndex]}
+	if openSlot {
+		starts[1] = proto.Clone(starts[1]).(*schedulespb.BufferedStart)
+		starts[1].Attempt = -1
+	}
 	counts := func(actions int64) error {
 		_, root, err := schedulerRoot(ctx, ns, id, true)
 		if err != nil {
