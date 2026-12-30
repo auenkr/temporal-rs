@@ -3,7 +3,7 @@
 use std::sync::Weak;
 use std::time::Duration;
 
-use temporal_common::metrics::{Handler, defs, tags};
+use temporal_common::metrics::{Counter, CounterDef, Handler, Unit, defs, tags};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
@@ -11,12 +11,16 @@ use super::config::DbKind;
 use super::db::Db;
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+const CONNECTIONS_CREATED: CounterDef = CounterDef::new(
+    "persistence_sqlx_connections_created",
+    "Physical SQL connections successfully initialized, including initial pool growth.",
+    Unit::None,
+);
 
 #[derive(Debug)]
 pub(super) struct PoolMetrics {
     handler: Handler,
-    /// The gauges have the kind of database, the counters do not.
-    gauges: Handler,
+    pool: Handler,
     /// As configured: 0 is unlimited, whatever sqlx gets instead.
     max_open: u32,
 }
@@ -29,9 +33,13 @@ impl PoolMetrics {
         };
         Self {
             handler: handler.clone(),
-            gauges: handler.with_tags(&[tags::Tag::new(tags::PERSISTENCE_DB_KIND, kind)]),
+            pool: handler.with_tags(&[tags::Tag::new(tags::PERSISTENCE_DB_KIND, kind)]),
             max_open: u32::try_from(max_conns).unwrap_or(0),
         }
+    }
+
+    pub(super) fn connections_created(&self) -> Counter {
+        CONNECTIONS_CREATED.with(&self.pool)
     }
 
     /// The first connection counts too.
@@ -56,7 +64,7 @@ impl PoolMetrics {
             (defs::PERSISTENCE_SQL_IDLE_CONN, idle),
             (defs::PERSISTENCE_SQL_IN_USE, open - idle),
         ] {
-            gauge.with(&self.gauges).record(value.into());
+            gauge.with(&self.pool).record(value.into());
         }
     }
 }

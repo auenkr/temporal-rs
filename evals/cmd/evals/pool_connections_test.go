@@ -133,11 +133,18 @@ func loseConnections(t *testing.T, ctx context.Context, plugin, impl string, pid
 	read := func() map[string][]metricSample {
 		all := map[string][]metricSample{}
 		for service := range pids {
-			samples, err := poolMetrics(ctx, service)
+			samples, err := scrapeMetrics(ctx, poolEndpoints[service])
 			if err != nil {
 				t.Fatalf("%s %s: %v", impl, service, err)
 			}
 			all[service] = refreshes(samples)
+			if reconnectOnly() {
+				for _, sample := range samples {
+					if sample.name == "persistence_sqlx_connections_created" && sample.labels["service_name"] == service {
+						all[service] = append(all[service], sample)
+					}
+				}
+			}
 		}
 		return all
 	}
@@ -197,6 +204,18 @@ func compareReconnect(t *testing.T, goRun, rustRun poolRun) {
 			before := refreshCounts(service, loss.before[service])
 			down := refreshCounts(service, loss.during[service])
 			after := refreshCounts(service, loss.after[service])
+			if impl == "Rust" {
+				for _, kind := range []string{"main", "visibility"} {
+					key := "created-" + kind
+					t.Logf("Rust %s %s: baseline=%v stopped=%v recovered=%v", service, key, before[key], down[key], after[key])
+					if kind == "main" && (before[key] <= 0 || after[key] <= down[key]) {
+						t.Errorf("Rust %s: missing initial or replacement main connection", service)
+					}
+					if down[key] < before[key] || after[key] < down[key] {
+						t.Errorf("Rust %s: %s decreased", service, key)
+					}
+				}
+			}
 			if before["attempts"] <= 0 {
 				t.Errorf("%s %s: missing baseline attempts", impl, service)
 			}
@@ -221,7 +240,9 @@ func refreshCounts(service string, samples []metricSample) map[string]float64 {
 		if s.labels["service_name"] != service {
 			continue
 		}
-		if s.name == "persistence_session_refresh_attempts" {
+		if s.name == "persistence_sqlx_connections_created" {
+			counts["created-"+s.labels["db_kind"]] = s.value
+		} else if s.name == "persistence_session_refresh_attempts" {
 			counts["attempts"] = s.value
 		} else {
 			counts[s.labels["failure"]] = s.value

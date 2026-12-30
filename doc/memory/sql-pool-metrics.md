@@ -88,7 +88,14 @@ successful namespace registration. The services are scraped sequentially, not at
 Require nonzero initial attempts, monotonic counters and Go refresh errors during downtime. Keep the
 existing survival, write recovery, Go attempt growth, Rust zero refresh errors and pool checks. A flat
 Rust counter is not proof of a healthy connection: sqlx can reconnect without refreshing the pool.
-Exact counts and throttle growth are diagnostic, not parity requirements. No isolated run yet.
+Exact counts and throttle growth are diagnostic, not parity requirements.
+
+Rust additionally exports `persistence_sqlx_connections_created` with `service_name` and `db_kind`.
+This increments on successful sqlx connection initialization (after the MySQL session setup), not
+on checkout, ping, failure or pool refresh. It includes initial opens and ordinary growth, so use
+the stopped-to-recovered delta in the isolated test, not the absolute value, to observe replacement.
+Every main pool must grow its counter after restart. Visibility may remain unused; report its delta
+without requiring traffic. This Rust-only series is outside the Go pool parity comparison.
 
 ## Comparison
 

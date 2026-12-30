@@ -15,7 +15,7 @@ use sqlx::Executor as _;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use temporal_common::metrics::Handler;
+use temporal_common::metrics::{Counter, Handler};
 use temporal_config::{Sql, Tls};
 
 use super::db::{Connector, Db, Dialect, convert_sql_error};
@@ -74,11 +74,11 @@ async fn open(kind: DbKind, cfg: &Sql, metrics: Option<&Handler>) -> Result<Arc<
         }
     }
     let Some(metrics) = metrics else {
-        return connect_server(kind, cfg).await.map(Arc::new);
+        return connect_server(kind, cfg, None).await.map(Arc::new);
     };
     let metrics = PoolMetrics::new(metrics, kind, cfg.max_conns);
     metrics.refresh_attempt();
-    match connect_server(kind, cfg).await {
+    match connect_server(kind, cfg, Some(metrics.connections_created())).await {
         Ok(db) => Ok(db.reporting(metrics)),
         Err(e) => {
             metrics.refresh_failure("error");
@@ -88,7 +88,7 @@ async fn open(kind: DbKind, cfg: &Sql, metrics: Option<&Handler>) -> Result<Arc<
 }
 
 /// For PostgreSQL and MySQL.
-async fn connect_server(kind: DbKind, cfg: &Sql) -> Result<Db> {
+async fn connect_server(kind: DbKind, cfg: &Sql, created: Option<Counter>) -> Result<Db> {
     if cfg.plugin_name == "mysql8" {
         let (options, session) = mysql(kind, cfg)?;
         let pool = MySqlPoolOptions::new()
@@ -96,19 +96,33 @@ async fn connect_server(kind: DbKind, cfg: &Sql) -> Result<Db> {
             .max_lifetime(max_lifetime(cfg))
             .after_connect(move |conn, _| {
                 let session = session.clone();
-                Box::pin(async move { conn.execute(session.as_str()).await.map(|_| ()) })
+                let created = created.clone();
+                Box::pin(async move {
+                    conn.execute(session.as_str()).await?;
+                    if let Some(counter) = created {
+                        counter.record(1);
+                    }
+                    Ok(())
+                })
             });
         return checked(cfg, Connector::MySql(pool, options.into(), max_idle(cfg))).await;
     }
+    let mut pool = pg_pool(cfg)?;
+    if let Some(counter) = created {
+        pool = pool.after_connect(move |_, _| {
+            counter.record(1);
+            Box::pin(async { Ok(()) })
+        });
+    }
     if !cfg.database_name.is_empty() {
         let options = postgres(cfg, &cfg.database_name)?;
-        let connector = Connector::Postgres(pg_pool(cfg)?, options.into(), max_idle(cfg));
+        let connector = Connector::Postgres(pool, options.into(), max_idle(cfg));
         return checked(cfg, connector).await;
     }
     let mut errors = Vec::new();
     for name in DEFAULT_POSTGRES_DATABASES {
         let options = postgres(cfg, name)?;
-        let connector = Connector::Postgres(pg_pool(cfg)?, options.into(), max_idle(cfg));
+        let connector = Connector::Postgres(pool.clone(), options.into(), max_idle(cfg));
         match checked(cfg, connector).await {
             Ok(db) => return Ok(db),
             Err(e) => errors.push(e.to_string()),
