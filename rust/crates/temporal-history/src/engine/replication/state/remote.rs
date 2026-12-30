@@ -1,13 +1,14 @@
 use super::*;
 use crate::workflow::retry::{is_retryable, retry_start_to_close};
 use temporal_proto::temporal::api::enums::v1::{
-    ContinueAsNewInitiator, RetryState, TimeoutType, WorkflowExecutionStatus,
+    ContinueAsNewInitiator, RetryState, TimeoutType, WorkflowExecutionStatus, WorkflowTaskFailedCause,
 };
 use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::{
     WorkflowExecutionCanceledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
     WorkflowExecutionTimedOutEventAttributes, WorkflowTaskCompletedEventAttributes,
-    WorkflowTaskScheduledEventAttributes, WorkflowTaskStartedEventAttributes,
+    WorkflowTaskFailedEventAttributes, WorkflowTaskScheduledEventAttributes,
+    WorkflowTaskStartedEventAttributes,
 };
 use temporal_proto::temporal::server::api::adminservice::v1::GetWorkflowExecutionRawHistoryV2Request;
 use temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState;
@@ -20,6 +21,7 @@ enum RootBatch {
     TaskCompletion,
     Termination,
     RunTimeout,
+    StartedRunTimeout,
     DeadlineTimeout,
     NonRetryable,
     Exhausted,
@@ -92,6 +94,34 @@ impl RootBatch {
                 WorkflowExecutionStartedEventAttributes::of(start)?;
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
                 Ok(Self::after_schedule(status))
+            }
+            (Self::RunTimeout, [start])
+                if last == 5
+                    && !expected_successor.is_empty()
+                    && start.event_id == 3
+                    && start.event_type() == EventType::WorkflowTaskStarted =>
+            {
+                if WorkflowTaskStartedEventAttributes::of(start)?.scheduled_event_id != 2 {
+                    return Err(invalid());
+                }
+                Ok(Self::StartedRunTimeout)
+            }
+            (Self::StartedRunTimeout, [failed, close])
+                if failed.event_type() == EventType::WorkflowTaskFailed =>
+            {
+                let task = WorkflowTaskFailedEventAttributes::of(failed)?;
+                if task.scheduled_event_id != 2
+                    || task.started_event_id != 3
+                    || task.cause() != WorkflowTaskFailedCause::ForceCloseCommand
+                {
+                    return Err(invalid());
+                }
+                Self::RunTimeout.validate(
+                    std::slice::from_ref(close),
+                    status,
+                    last,
+                    expected_successor,
+                )
             }
             (Self::RunTimeout, [close])
                 if close.event_id == last
@@ -609,7 +639,7 @@ impl WorkflowApi {
         let cron_task = last.event_id == 5
             && ((linked && cron_close)
                 || (!linked && successor && status == WorkflowExecutionStatus::Canceled));
-        let cron_timer = timed_out && linked && last.event_id == 3;
+        let cron_timer = timed_out && linked && matches!(last.event_id, 3 | 5);
         let scheduled = !info.cron_schedule.is_empty();
         let combined = scheduled && info.has_retry_policy;
         let retry_attempt = combined && successor && info.attempt > 1;
@@ -665,6 +695,7 @@ impl WorkflowApi {
         match execution.status() {
             WorkflowExecutionStatus::Terminated if last.event_id == 3 => {}
             WorkflowExecutionStatus::TimedOut if last.event_id == 3 && timeout_close => {}
+            WorkflowExecutionStatus::TimedOut if cron_timeout && last.event_id == 5 => {}
             WorkflowExecutionStatus::Canceled
                 if workflow_tail && last.event_id >= 5 && last.event_id % 3 == 2 => {}
             WorkflowExecutionStatus::Completed
@@ -1285,6 +1316,46 @@ mod tests {
             );
             assert!(check(ContinueAsNewInitiator::Retry, status, last).is_err());
         }
+    }
+
+    #[test]
+    fn started_cron_timeout_requires_matching_force_close() {
+        let status = WorkflowExecutionStatus::TimedOut;
+        let check = |scheduled, started, cause: WorkflowTaskFailedCause, next: &str| {
+            let start = event(
+                3,
+                WorkflowTaskStartedEventAttributes {
+                    scheduled_event_id: 2,
+                    ..Default::default()
+                },
+            );
+            let phase = RootBatch::RunTimeout.validate(&[start], status, 5, next)?;
+            let failed = event(
+                4,
+                WorkflowTaskFailedEventAttributes {
+                    scheduled_event_id: scheduled,
+                    started_event_id: started,
+                    cause: cause as i32,
+                    ..Default::default()
+                },
+            );
+            let close = event(
+                5,
+                WorkflowExecutionTimedOutEventAttributes {
+                    retry_state: RetryState::RetryPolicyNotSet as i32,
+                    new_execution_run_id: "next".into(),
+                    ..Default::default()
+                },
+            );
+            phase.validate(&[failed, close], status, 5, next)
+        };
+        let force = WorkflowTaskFailedCause::ForceCloseCommand;
+        assert_eq!(check(2, 3, force, "next").unwrap(), RootBatch::CronTimeout);
+        assert!(check(1, 3, force, "next").is_err());
+        assert!(check(2, 4, force, "next").is_err());
+        assert!(check(2, 3, WorkflowTaskFailedCause::Unspecified, "next").is_err());
+        assert!(check(2, 3, force, "other").is_err());
+        assert!(check(2, 3, force, "").is_err());
     }
 
     #[test]

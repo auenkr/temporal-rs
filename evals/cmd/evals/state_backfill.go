@@ -160,7 +160,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	if mode := os.Getenv("SNAPSHOT_TOKEN_CASE"); mode == "restart" || mode == "promote" {
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
-	tail := os.Getenv("SNAPSHOT_TOKEN_CASE")
+	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
 	unlimited := strings.HasPrefix(tail, "cron-unlimited-")
 	cancelRetry := tail == "cron-unlimited-failure" || tail == "cron-unlimited-timeout"
 	cronListed := tail == "cron-listed-failure" || tail == "cron-listed-timeout"
@@ -831,9 +831,13 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			req.RetryPolicy.MaximumInterval = durationpb.New(2 * time.Second)
 		}
 	}
+	startedCron := cronTimeout && strings.HasPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
 	if cronTimeout {
 		req.WorkflowRunTimeout = durationpb.New(2 * time.Second)
 		req.WorkflowTaskTimeout = durationpb.New(time.Second)
+		if startedCron {
+			req.WorkflowTaskTimeout = req.WorkflowRunTimeout
+		}
 	}
 	expiry := kind == "expire-retry" || kind == "expire-continue"
 	listed := kind == "listed-timeout"
@@ -920,13 +924,21 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			}
 		}
 		if cronTimer || rootTimeout || (index == size-1 && (kind == "continue-timeout" || expiry || listed)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
-			// Leave the scheduled task unpolled until the Go run timer fires.
+			count := 3
+			if startedCron {
+				// Hold the task open so the run timer must force-close it.
+				task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+				if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) || len(task.GetTaskToken()) == 0 {
+					return nil, fmt.Errorf("%s timeout poll %v: %v", kind, item.run, err)
+				}
+				count = 5
+			}
 			err := awaitRestore(ctx, "source run timeout", func(call context.Context) error {
 				events, err := fullLocalHistory(call, active.workflow, name, item.run)
 				if err != nil {
 					return err
 				}
-				if len(events.Events) != 3 || events.Events[1].GetWorkflowTaskScheduledEventAttributes() == nil {
+				if len(events.Events) != count || events.Events[1].GetWorkflowTaskScheduledEventAttributes() == nil {
 					return fmt.Errorf("waiting for timeout: %v", events)
 				}
 				item.events = events
@@ -935,7 +947,14 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 			if err != nil {
 				return nil, err
 			}
-			close := item.events.Events[2].GetWorkflowExecutionTimedOutEventAttributes()
+			if startedCron {
+				started := item.events.Events[2].GetWorkflowTaskStartedEventAttributes()
+				failed := item.events.Events[3].GetWorkflowTaskFailedEventAttributes()
+				if started.GetScheduledEventId() != 2 || failed.GetScheduledEventId() != 2 || failed.GetStartedEventId() != 3 || failed.GetCause() != enums.WORKFLOW_TASK_FAILED_CAUSE_FORCE_CLOSE_COMMAND {
+					return nil, fmt.Errorf("unexpected timeout task history: %v", item.events)
+				}
+			}
+			close := item.events.Events[count-1].GetWorkflowExecutionTimedOutEventAttributes()
 			if listed || unlisted {
 				policy := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes().GetRetryPolicy()
 				if !slices.Equal(policy.GetNonRetryableErrorTypes(), types) {
