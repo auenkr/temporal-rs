@@ -207,6 +207,17 @@ pub(super) async fn current_successor(
     version: i64,
     incoming_previous: Option<&str>,
 ) -> Result<Option<Late>> {
+    checked_current_successor(shard, key, chain, version, incoming_previous, |_| true).await
+}
+
+pub(super) async fn checked_current_successor(
+    shard: &dyn ShardContext,
+    key: &WorkflowKey,
+    chain: &str,
+    version: i64,
+    incoming_previous: Option<&str>,
+    valid_child: impl FnOnce(&WorkflowExecutionStartedEventAttributes) -> bool,
+) -> Result<Option<Late>> {
     let mut req = WorkflowKeyRequest {
         shard_id: shard.shard_id(),
         namespace_id: key.namespace_id.clone(),
@@ -300,6 +311,9 @@ pub(super) async fn current_successor(
         }
         let previous = &start.continued_execution_run_id;
         if previous == &key.run_id {
+            if !valid_child(start) {
+                return Err(Error::invalid_argument("invalid continuation child start"));
+            }
             return Ok(Some(Late::Continuation(req.run_id)));
         }
         if req.run_id == chain || uuid::Uuid::parse_str(previous).is_err() {

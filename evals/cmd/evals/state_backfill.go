@@ -159,7 +159,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := os.Getenv("SNAPSHOT_TOKEN_CASE")
-	focusedTail := tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail"
+	focusedTail := tail == "failed-tail" || tail == "canceled-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
 	if focusedTail {
@@ -224,10 +224,18 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	} {
 		kind := scenario.kind
 		if focusedTail {
-			if kind != "continue" {
+			if kind != "continue" || (tail == "timeout-retry" && len(scenario.order) != 3) {
 				continue
 			}
 			kind = "continue-" + strings.TrimSuffix(tail, "-tail")
+			if tail == "timeout-exhausted" && len(scenario.order) == 2 {
+				// A retry needs at least three runs. Use these two slots for a second retry.
+				if scenario.order[0] == 0 {
+					scenario.order = []int{0, 1, 2, 3}
+				} else {
+					scenario.order = []int{3, 2, 1, 0}
+				}
+			}
 		}
 		fmt.Printf("delivering %s order=%v\n", kind, scenario.order)
 		chain, err := snapshotSuccessor(local, active, name, ns, kind, len(scenario.order))
@@ -338,7 +346,13 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	}
 	const chainReads = 2 * (2*2 + 6*3)
 	if focusedTail {
-		if relay.stateReads.Load() != baseReads+chainReads/2 {
+		wantReads := int32(chainReads / 2)
+		if tail == "timeout-retry" {
+			wantReads = 6 * 3
+		} else if tail == "timeout-exhausted" {
+			wantReads = 6*3 + 2*4
+		}
+		if relay.stateReads.Load() != baseReads+wantReads {
 			return fmt.Errorf("unexpected %s history reads %d", tail, relay.stateReads.Load()-baseReads)
 		}
 		return nil
@@ -706,8 +720,10 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		reason.Message = "terminal failure after continue-as-new"
 		reason.GetApplicationFailureInfo().NonRetryable = true
 	}
+	exhaust := kind == "continue-timeout-exhausted"
+	retryTimeout := kind == "continue-timeout-retry" || exhaust
 	for index, item := range chain {
-		if index == size-1 && kind == "continue-timeout" {
+		if (index == size-1 && kind == "continue-timeout") || (retryTimeout && index > 0 && (exhaust || index == 1)) {
 			// Leave the scheduled task unpolled until the Go run timer fires.
 			err := awaitRestore(ctx, "source run timeout", func(call context.Context) error {
 				events, err := fullLocalHistory(call, active.workflow, name, item.run)
@@ -724,7 +740,19 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				return nil, err
 			}
 			close := item.events.Events[2].GetWorkflowExecutionTimedOutEventAttributes()
-			if close.GetRetryState() != enums.RETRY_STATE_RETRY_POLICY_NOT_SET || close.GetNewExecutionRunId() != "" {
+			if index < size-1 {
+				next := close.GetNewExecutionRunId()
+				if close.GetRetryState() != enums.RETRY_STATE_IN_PROGRESS || next == "" || next == item.run.RunId || next == old.run.RunId {
+					return nil, fmt.Errorf("unexpected timeout retry link: %v", close)
+				}
+				chain[index+1].run.RunId = next
+				continue
+			}
+			want := enums.RETRY_STATE_RETRY_POLICY_NOT_SET
+			if exhaust {
+				want = enums.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED
+			}
+			if close.GetRetryState() != want || close.GetNewExecutionRunId() != "" {
 				return nil, fmt.Errorf("unexpected timeout tail: %v", item.events)
 			}
 			break
@@ -755,6 +783,12 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 				next := outcome.GetContinueAsNewWorkflowExecutionCommandAttributes()
 				next.WorkflowRunTimeout = durationpb.New(2 * time.Second)
 				next.WorkflowTaskTimeout = durationpb.New(time.Second)
+			}
+			if retryTimeout {
+				next := outcome.GetContinueAsNewWorkflowExecutionCommandAttributes()
+				next.WorkflowRunTimeout = durationpb.New(4 * time.Second)
+				next.WorkflowTaskTimeout = durationpb.New(2 * time.Second)
+				next.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: int32(size - 1)}
 			}
 		}
 		if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken, Commands: []*command.Command{outcome}}); err != nil {
@@ -802,6 +836,12 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, name, ns, ki
 		if kind == "retry" {
 			if start.Attempt != int32(index+1) || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_RETRY || !proto.Equal(start.ContinuedFailure, reason) || start.GetFirstWorkflowTaskBackoff().AsDuration() != time.Second<<index {
 				return nil, fmt.Errorf("unexpected retry metadata")
+			}
+		} else if retryTimeout && index >= 2 {
+			if start.Attempt != int32(index) || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_RETRY ||
+				start.ContinuedFailure.GetTimeoutFailureInfo().GetTimeoutType() != enums.TIMEOUT_TYPE_START_TO_CLOSE ||
+				start.GetFirstWorkflowTaskBackoff().AsDuration() != time.Second<<(index-2) || start.GetRetryPolicy().GetMaximumAttempts() != int32(size-1) {
+				return nil, fmt.Errorf("unexpected timeout retry metadata: %v", start)
 			}
 		} else if start.Attempt != 1 || start.Initiator != enums.CONTINUE_AS_NEW_INITIATOR_WORKFLOW {
 			return nil, fmt.Errorf("unexpected continue-as-new metadata")
