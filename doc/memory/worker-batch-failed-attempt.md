@@ -121,6 +121,21 @@ first page and repeats no cancellation: 11 of 11, no error, one request in each
 target. The cost of counting once was an attempt and its backoff, not a wrong
 result. `dd83e7aa5` had already made Rust repeat the count.
 
+With that, Rust passes `recount` and `countcrash` like Go, and its `countloss`
+attempt fails after 10 seconds with the type and text of Go.
+
+**Open: a Rust Worker lost the report of that failure once.** In `countloss`
+Rust to Rust the count failed after 10.04 s and the Frontend was started again
+0.26 s later, but the server never got the failure. The attempt ended 60 seconds
+after its start with a heartbeat timeout. Rust to Go passed in the same job, and
+so did both Go Workers, so it depends on timing. The report is sent while the
+Frontend is away and should be repeated for 10 seconds (`Client::call`). The
+cause is **not known**: the run kept no server logs. Print the Worker's log when
+the test fails, look for `Failed to report an activity`, and repeat `countloss`
+for Go too before changing anything. One guess to check is that a call to the
+starting Frontend fails with a code that is not repeated. The test stopped
+there, so the takeover after it was not seen.
+
 When an outage starts long before a fetch, a Go Worker can fail that fetch even
 though the Frontend is back, probably because its gRPC client still waits to
 connect again. That happened once with an earlier crash point of the `outage`
@@ -156,6 +171,7 @@ cancellation request in each target.
 | `38c9500c3` | page fetch asked once, Frontend lost during it | [52623233325](https://github.com/auenkr/temporal-rs/actions/runs/52623233325) | Go passes; Rust needs attempt 2 in `refetch` and gives up at once in `loss` and `losscrash` |
 | `dd83e7aa5` | page fetch repeated | [52623308430](https://github.com/auenkr/temporal-rs/actions/runs/52623308430) | all 44 live arms, 13 SDK scenarios and the unit tests pass |
 | `732b81d3a` | control: count asked once, Frontend lost during it | [52642474102](https://github.com/auenkr/temporal-rs/actions/runs/52642474102) | Go passes; Rust needs attempt 2 in `recount` and gives up at once in `countloss` and `countcrash` |
+| `91cca0c42` | count repeated, as since `dd83e7aa5` | [52642492910](https://github.com/auenkr/temporal-rs/actions/runs/52642492910) | **`countloss` Rust to Rust fails**, see above. At 03:16 UTC on 2026-12-30, 22 of 32 live jobs had passed, 1 had failed and 9 had not finished: `inflight`, `refetch` and `loss` for both, `drain` for Go, `grace` and `alive` for Rust. Unit tests, clippy and 13 SDK scenarios pass |
 
 On `fbf217363` the [crash takeover](https://github.com/auenkr/temporal-rs/actions/runs/52589770151) (15 targets, none
 repeated or skipped, both directions) and the [checkpoint
@@ -166,7 +182,7 @@ and the [comparison](https://github.com/auenkr/temporal-rs/actions/runs/52597856
 The control job ran with the earlier crash point only. Its Go arm failed too, by
 the page fetch described above, so only the reason for the Rust failure counts.
 
-The 44 live arms are 32 failed attempts (eight modes, four directions), 4 drains
+The 44 live arms of `dd83e7aa5` are 32 failed attempts (eight modes, four directions), 4 drains
 within the stop timeout and 8 with a Worker that goes on. Before `38c9500c3`
 there were 34, without the page fetch modes. Each of the 32 ends an attempt at a query cancellation of 11 targets, kills or
 stops the Worker before the retry and starts the other one. All four directions
