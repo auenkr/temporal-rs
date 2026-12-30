@@ -212,7 +212,7 @@ Different stamp settings: run `52659271215` on `62ec72a71`, with the increment i
 only the second cluster. All-Go, `both_go`, `go_both`, `matching_history` and `history_matching`
 passed with both.
 
-Multi-partition comparison (pending Actions): choose `probe=matching`, `partitions=4` in
+Multi-partition comparison: choose `probe=matching`, `partitions=4` in
 `history-activity-failover-start.yml`. For a focused comparison use modes
 `["go","matching_history","history_matching"]` and stamps `["default","increment","active","standby"]`.
 The default remains one partition with the existing modes and stamps. Separate concurrency groups
@@ -222,3 +222,13 @@ any cluster-specific stamp override. Artifacts include the shared and override c
 Matching task IDs are local to a physical queue. The probe tracks the highest ID per persisted
 queue key and orders dispatches by creation time across queues. Four configured partitions do not
 guarantee that a particular retry visits every partition.
+
+Actions run `52734245317` on `23df08648` passed all six four-partition jobs: all-Go,
+`matching_history` and `history_matching` with default and increment stamps.
+
+After failback, `739c33534` sends a heartbeat, failure with replacement heartbeat details,
+and completion for each superseded token. Each must return NotFound. Before completing the
+live attempts, the probe checks both clusters for their expected attempt, version, stamp,
+started state, heartbeat and last failure. Run `52734780721` passed all four one-partition
+jobs: all-Go and `history_matching` with active-only and standby-only increments. These
+stale-write assertions were not part of the earlier four-partition run.
