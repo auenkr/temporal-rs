@@ -250,3 +250,14 @@ on December 30, 2026. After restart it handled the persisted 23:00:00 wake
 and the exhausted 23:00:20 wake. Both run IDs remained unchanged on tick
 three, with no extra execution or token increment. Together with run
 52849144891 this covers all four owner pairs for separate timer deliveries.
+
+## Active leader at the next timer
+
+`scheduler_timer_overlap` keeps the workflow worker stopped across the
+History swap and second real wake. Pinned Go appends the new BUFFER_ONE
+action, defers it at attempt -1 and does not charge it until selection.
+The instrumented Rust generator now permits an acknowledged, callback-tracked
+leader exactly one interval earlier, reusing the existing buffer processor.
+The eval requires one execution and one remaining action before starting
+the worker, then checks the deferred action's desired time against the first
+close time and verifies the exhausted third wake.

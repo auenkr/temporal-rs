@@ -82,14 +82,14 @@ func schedulerScenario(original, name string) Scenario {
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
-		if name == "scheduler_pending_timers" || name == "scheduler_timer_restart" {
+		if name == "scheduler_pending_timers" || name == "scheduler_timer_restart" || name == "scheduler_timer_overlap" {
 			interval = timerInterval
 			pairs := [][2]string{{original, original}}
-			if name == "scheduler_pending_timers" && original == cluster.Rust {
+			if name != "scheduler_timer_restart" && original == cluster.Rust {
 				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}}
 			}
 			for _, pair := range pairs {
-				if err := checkSchedulerTimers(ctx, env, run, migrate("chain-timers-"+uuid.NewString()), pair); err != nil {
+				if err := checkSchedulerTimers(ctx, env, run, migrate("chain-timers-"+uuid.NewString()), pair, name == "scheduler_timer_overlap"); err != nil {
 					return fmt.Errorf("timers %s to %s: %w", pair[0], pair[1], err)
 				}
 			}

@@ -675,6 +675,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_patch" {
 		selected = scenarios.SchedulerPatch(impl["history"])
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_timer_overlap" {
+		selected = []scenarios.Scenario{scenarios.SchedulerTimerOverlap(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_timer_restart" {
 		selected = []scenarios.Scenario{scenarios.SchedulerTimerRestart(impl["history"])}
 	}
