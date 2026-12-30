@@ -1,0 +1,50 @@
+name: Restore Go modules and compiler cache
+description: Read an exact setup-go v7 cache on Linux without a post-job save.
+outputs:
+  hit:
+    description: Exact restore result
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - id: recipe
+      shell: bash
+      env:
+        SUMS: ${{ hashFiles('go/go.sum', 'evals/go.sum') }}
+      run: |
+        # Match actions/setup-go d8cbb8045: process.arch, ImageOS, installed Go.
+        [[ $RUNNER_OS == Linux && -n ${ImageOS:-} ]] || exit 0
+        case "$RUNNER_ARCH" in
+          X64) arch=x64 ;;
+          ARM64) arch=arm64 ;;
+          *) exit 0 ;;
+        esac
+        [[ -f go/go.sum && -f evals/go.sum && -n $SUMS ]] || exit 0
+        version=$(go env GOVERSION)
+        [[ $version =~ ^go[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
+        modules=$(go env GOMODCACHE)
+        objects=$(go env GOCACHE)
+        [[ $modules == /* && $objects == /* ]] || exit 0
+        echo "key=setup-go-Linux-$arch-$ImageOS-go-${version#go}-$SUMS" >> "$GITHUB_OUTPUT"
+        echo "modules=$modules" >> "$GITHUB_OUTPUT"
+        echo "objects=$objects" >> "$GITHUB_OUTPUT"
+    # A prefix match must not populate the Go directories.
+    - id: lookup
+      if: steps.recipe.outputs.key != ''
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+      continue-on-error: true
+      with:
+        key: ${{ steps.recipe.outputs.key }}
+        path: |
+          ${{ steps.recipe.outputs.modules }}
+          ${{ steps.recipe.outputs.objects }}
+        lookup-only: true
+    - id: restore
+      if: steps.lookup.outputs.cache-hit == 'true'
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+      continue-on-error: true
+      with:
+        key: ${{ steps.recipe.outputs.key }}
+        path: |
+          ${{ steps.recipe.outputs.modules }}
+          ${{ steps.recipe.outputs.objects }}

@@ -277,3 +277,34 @@ change and asserted empty packages, no proto and skipped evals. Full
 run 52663569306 skipped the selector. Job 162977596298 logged
 PACKAGES=--workspace and CHECK_PROTO=true, and the Go harness, namespace
 cleanup and encoding comparison passed.
+
+### Compiler cache on a binary miss
+
+On non-main refs the shared binary action consults the compiler cache only
+after a clean binary miss. Call it before building the harness or relay.
+On main setup-go already manages that cache. A binary hit bypasses this
+helper. A corrupt exact binary entry falls back to a fresh build.
+
+The helper follows actions/setup-go at d8cbb8045 (cache-restore.ts,
+package-managers.ts and main.ts). Use runner OS, Node architecture, ImageOS,
+installed Go version without the go prefix and the hash of go/go.sum plus
+evals/go.sum. Cache path order is GOMODCACHE then GOCACHE. In job
+162977596679 these were /home/runner/go/pkg/mod and
+/home/runner/.cache/go-build. The observed key was
+`setup-go-Linux-x64-ubuntu24-go-1.27.4-7ebcad0fb9108cc40b6db766b642d549b8f122994457856bdc4d49e345045f92`.
+
+A metadata lookup must match exactly before download. There are no
+restore keys or save steps. Missing entries and unavailable cache service
+leave the normal Go build in place. Updating the binary action metadata
+changes its recipe digest, so the first main run seeds a new binary key.
+
+Disposable proof 52668595811, job 162994071588, restored the exact
+setup-go entry above. The binary miss including that restore and build
+took 187.894 seconds. After removing both installed binaries and their
+staging directory, a binary hit took 1.811 seconds. It skipped the
+compiler restore, verified both checksums and ran both help commands.
+This measures a single runner and does not establish a cold build speedup.
+The temporary workflow was removed. SHA-256 values were
+
+* Server `0253af1b846effb885aea78443c30c054bdb8c4ad74372efd35faab9e2fe63f0`
+* SQL tool `9e54a2dbe3e75f8d04cf1744a9bda545b7cabc8c921fd63ed60e0617e2ba8cf0`
