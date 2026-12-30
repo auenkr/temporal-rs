@@ -82,6 +82,19 @@ func schedulerScenario(original, name string) Scenario {
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
+		if name == "scheduler_pending_timers" {
+			interval = timerInterval
+			pairs := [][2]string{{cluster.Go, cluster.Go}}
+			if original == cluster.Rust {
+				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}}
+			}
+			for _, pair := range pairs {
+				if err := checkSchedulerTimers(ctx, env, run, migrate("chain-timers-"+uuid.NewString()), pair); err != nil {
+					return fmt.Errorf("timers %s to %s: %w", pair[0], pair[1], err)
+				}
+			}
+			return nil
+		}
 		if name == "scheduler_to_workflow_active" {
 			if err := checkActiveExport(ctx, env, original, run, migrate(real), false, enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED); err != nil {
 				return err

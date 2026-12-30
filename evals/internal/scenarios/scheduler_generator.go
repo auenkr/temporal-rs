@@ -23,28 +23,36 @@ func generatorRow(ctx context.Context, ns, id string, interval time.Duration) (t
 	return checkGeneratorRow(ctx, ns, id, interval, 0, 10, nil)
 }
 
-func checkGeneratorRow(ctx context.Context, ns, id string, interval, phase time.Duration, count int, updated *timestamppb.Timestamp) (time.Time, error) {
+func readGenerator(ctx context.Context, ns, id string) (*schedulerpb.GeneratorState, *persistencepb.ChasmNodeMetadata, error) {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", " ", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+id)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex'),encode(metadata,'hex') FROM chasm_node_maps WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND chasm_path=convert_to('Generator','UTF8');`)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return time.Time{}, fmt.Errorf("read generator: %w %s", err, out)
+		return nil, nil, fmt.Errorf("read generator: %w %s", err, out)
 	}
 	fields := strings.Fields(string(out))
 	if len(fields) != 2 {
-		return time.Time{}, fmt.Errorf("unexpected generator row %q", out)
+		return nil, nil, fmt.Errorf("unexpected generator row %q", out)
 	}
 	g := &schedulerpb.GeneratorState{}
 	meta := &persistencepb.ChasmNodeMetadata{}
 	for i, m := range []proto.Message{g, meta} {
 		b, err := hex.DecodeString(fields[i])
 		if err != nil {
-			return time.Time{}, err
+			return nil, nil, err
 		}
 		if err := proto.Unmarshal(b, m); err != nil {
-			return time.Time{}, err
+			return nil, nil, err
 		}
+	}
+	return g, meta, nil
+}
+
+func checkGeneratorRow(ctx context.Context, ns, id string, interval, phase time.Duration, count int, updated *timestamppb.Timestamp) (time.Time, error) {
+	g, meta, err := readGenerator(ctx, ns, id)
+	if err != nil {
+		return time.Time{}, err
 	}
 	mark := g.GetLastProcessedTime().AsTime()
 	taskMark := g.GetLastProcessedTaskTime().AsTime()

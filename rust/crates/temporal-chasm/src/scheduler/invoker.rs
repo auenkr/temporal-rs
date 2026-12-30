@@ -135,7 +135,7 @@ pub fn record_successes(
         .retain(|b| !b.run_id.is_empty() || !seen.contains(&b.request_id));
     // The others of an active schedule are waiting for an attempt.
     #[cfg(feature = "eval-scheduler-chain")]
-    let active = active || buffer::hourly(scheduler, &state);
+    let active = active || buffer::automatic(scheduler, &state);
     if !active && !settled(&state) {
         return Err(ServiceError::failed_precondition("pending invoker work"));
     }

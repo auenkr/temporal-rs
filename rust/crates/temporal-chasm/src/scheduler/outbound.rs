@@ -52,7 +52,8 @@ pub(super) fn supported(s: &SchedulerState, period: i64) -> bool {
         && schedule.policies.as_ref().is_some_and(|p| {
             p.overlap_policy == ScheduleOverlapPolicy::Skip as i32
                 || ((s.schedule_id.starts_with("chain-buffer-")
-                    || s.schedule_id.starts_with("chain-hourly-"))
+                    || s.schedule_id.starts_with("chain-hourly-")
+                    || s.schedule_id.starts_with("chain-timers-"))
                     && p.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32)
         })
         && matches!(spec.interval.as_slice(), [interval]
@@ -69,8 +70,8 @@ pub(super) fn supported(s: &SchedulerState, period: i64) -> bool {
 }
 
 pub(super) fn due(s: &SchedulerState, inv: &InvokerState) -> bool {
-    if s.schedule_id.starts_with("chain-hourly-") {
-        return buffer::hourly(s, inv);
+    if s.schedule_id.starts_with("chain-hourly-") || s.schedule_id.starts_with("chain-timers-") {
+        return buffer::automatic(s, inv);
     }
     if !s.schedule_id.starts_with("chain-due-concurrent-")
         || !supported(s, 3600)
@@ -130,13 +131,14 @@ pub fn can_start(input: &SchedulerMigrationState) -> bool {
         i.buffered_starts.clear();
         return can_migrate(&paused);
     }
-    let hourly = s.schedule_id.starts_with("chain-hourly-");
-    if (hourly || s.schedule_id.starts_with("chain-due-concurrent-"))
+    let timers = s.schedule_id.starts_with("chain-timers-");
+    let pair = timers || s.schedule_id.starts_with("chain-hourly-");
+    if (pair || s.schedule_id.starts_with("chain-due-concurrent-"))
         && !input.invoker_state.as_ref().is_some_and(|inv| due(s, inv))
     {
         return false;
     }
-    if !supported(s, 3600)
+    if !supported(s, if timers { buffer::TIMER_SECONDS } else { 3600 })
         || !s.info.as_ref().is_some_and(|i| i.action_count == 0)
         || !input
             .invoker_state
@@ -152,7 +154,7 @@ pub fn can_start(input: &SchedulerMigrationState) -> bool {
     let Some(state) = s.schedule.as_mut().and_then(|s| s.state.as_mut()) else {
         return false;
     };
-    let budget = if hourly { 2 } else { 1 };
+    let budget = if pair { 2 } else { 1 };
     if state.paused || !state.limited_actions || state.remaining_actions != budget {
         return false;
     }

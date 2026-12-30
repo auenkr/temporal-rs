@@ -181,12 +181,12 @@ pub fn handle_completion(
         });
     }
     #[cfg(feature = "eval-scheduler-chain")]
-    let hourly = buffer::hourly(ctx.data(root)?, ctx.data(inv)?);
+    let automatic = buffer::automatic(ctx.data(root)?, ctx.data(inv)?);
     #[cfg(not(feature = "eval-scheduler-chain"))]
-    let hourly = false;
+    let automatic = false;
     #[cfg(feature = "eval-scheduler-chain")]
     if !closed
-        && (hourly || buffer::supported(ctx.data(root)?, ctx.data(inv)?))
+        && (automatic || buffer::supported(ctx.data(root)?, ctx.data(inv)?))
         && !ctx
             .data(inv)?
             .buffered_starts
@@ -216,7 +216,7 @@ pub fn handle_completion(
         if let Some(next) = i.buffered_starts.iter_mut().find(|b| b.attempt == 0) {
             next.desired_time = completion.close_time;
         }
-    } else if !hourly && !settled(i) {
+    } else if !automatic && !settled(i) {
         return Err(ServiceError::failed_precondition("pending invoker work"));
     }
     i.buffered_starts.sort_by_key(|b| {

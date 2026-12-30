@@ -19,9 +19,13 @@ pub(super) fn manual(b: &BufferedStart) -> bool {
         && b.actual_time == b.nominal_time
         && b.backoff_time.is_none()
 }
-pub(super) fn hourly(s: &SchedulerState, inv: &InvokerState) -> bool {
-    if !s.schedule_id.starts_with("chain-hourly-")
-        || !outbound::supported(s, 3600)
+pub(super) const TIMER_SECONDS: i64 = 20;
+
+pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
+    let timers = s.schedule_id.starts_with("chain-timers-");
+    let period = if timers { TIMER_SECONDS } else { 3600 };
+    if !(timers || s.schedule_id.starts_with("chain-hourly-"))
+        || !outbound::supported(s, period)
         || !inv.cancel_workflows.is_empty()
         || !inv.terminate_workflows.is_empty()
     {
@@ -45,27 +49,33 @@ pub(super) fn hourly(s: &SchedulerState, inv: &InvokerState) -> bool {
     if starts.is_empty() {
         return state.remaining_actions == 2;
     }
-    let [left, right] = starts.as_slice() else {
-        return false;
-    };
     let time = |start: &BufferedStart| from_proto_timestamp(start.actual_time.as_ref());
+    let first = match starts.as_slice() {
+        [only] if timers => time(only),
+        [left, right] if (time(left) - time(right)).abs() == chrono::Duration::seconds(period) => {
+            time(left).min(time(right))
+        }
+        _ => return false,
+    };
     let selected = starts.iter().filter(|start| start.attempt == 1).count() as i64;
     let Some(token) = s.conflict_token.checked_sub(selected) else {
         return false;
     };
     state.remaining_actions == 2 - selected
-        && (time(left) - time(right)).abs() == chrono::Duration::hours(1)
         && starts.iter().all(|start| {
             let fire = time(start);
+            let Some(generation) = token.checked_add(i64::from(timers && fire > first)) else {
+                return false;
+            };
             start.actual_time.is_some()
                 && start.actual_time == start.nominal_time
-                && fire.timestamp() % 3600 == 0
+                && fire.timestamp() % period == 0
                 && fire.timestamp_subsec_nanos() == 0
                 && !start.manual
                 && (-1..=1).contains(&start.attempt)
                 && start.backoff_time.is_none()
                 && start.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32
-                && active::start(s, token, fire).is_ok_and(|expected| {
+                && active::start(s, generation, fire).is_ok_and(|expected| {
                     expected.request_id == start.request_id && expected.workflow_id == start.workflow_id
                 })
         })
@@ -78,7 +88,7 @@ pub(super) fn tracked(ctx: &Context<'_>, inv: Handle<Invoker>) -> Result<bool, S
     }
     let root = ctx.parent::<Scheduler, _>(inv)?
         .ok_or_else(|| ServiceError::internal("missing scheduler"))?;
-    Ok(hourly(ctx.data(root)?, state))
+    Ok(automatic(ctx.data(root)?, state))
 }
 
 pub(super) fn supported(s: &SchedulerState, i: &InvokerState) -> bool {
@@ -156,8 +166,8 @@ impl PureTaskHandler for Process {
     ) -> Result<(), ServiceError> {
         let invalid = || ServiceError::failed_precondition("unsupported scheduler buffer");
         let root = ctx.parent::<Scheduler, _>(h)?.ok_or_else(invalid)?;
-        let automatic = hourly(ctx.data(root)?, ctx.data(h)?);
-        if !automatic && !supported(ctx.data(root)?, ctx.data(h)?) {
+        let charge = automatic(ctx.data(root)?, ctx.data(h)?);
+        if !charge && !supported(ctx.data(root)?, ctx.data(h)?) {
             return Err(invalid());
         }
         let now = to_proto_timestamp(ctx.now());
@@ -195,7 +205,7 @@ impl PureTaskHandler for Process {
             .checked_add(skipped)
             .ok_or_else(invalid)?;
         if dispatch {
-            if automatic {
+            if charge {
                 let scheduler = ctx.data_mut(root)?;
                 let state = scheduler.schedule.as_mut().and_then(|v| v.state.as_mut()).ok_or_else(invalid)?;
                 if state.remaining_actions <= 0 {

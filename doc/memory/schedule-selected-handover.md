@@ -217,3 +217,15 @@ Rust→Go and Rust→Rust all reported `skipped=0`, `executions=2`,
 the swap and after first acknowledgment. Both completions left zero actions,
 two token increments, no pause and no future actions on final Go Describe.
 The second workflow history carried the first workflow's completion result.
+
+## Separate generator timer deliveries
+
+`scheduler_pending_timers` uses a real 20-second interval on the Actions
+runner. The workflow time-skipping API does not provide a shared CHASM
+scheduler clock. Unlike hourly catchup, each timer generates one action
+with its own generation token. The first owner completes the first run and
+persists the next wake before replacement. The new owner must see that wake
+before its deadline. The third wake was armed before the second selection
+exhausted the budget. Its delivery must advance both generator watermarks
+without adding a third execution. Only `chain-timers-` in the instrumented
+build admits this interval and two-action BUFFER_ONE fixture.
