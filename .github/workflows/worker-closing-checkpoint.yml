@@ -45,7 +45,7 @@ jobs:
           diff -u go.calls rust.calls
           python3 - <<'PY' | sort > expected
           import uuid
-          for mode, targets in [('explicit', range(11)), ('query', range(2, 10))]:
+          for mode, targets in [('explicit', range(11)), ('query', range(2, 10)), ('unsaved', range(8))]:
               for number in targets:
                   key = f'job:cancel:w{number}:r{number}'
                   print(f'closing {mode} w{number} r{number}', uuid.uuid5(uuid.UUID(int=0), key))
