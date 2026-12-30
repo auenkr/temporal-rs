@@ -1,7 +1,7 @@
+# Manual regression proof. Attempt 1 deliberately fails baseline. Rerun failed jobs once.
 name: Evals attempt proof
 on:
-  push:
-    branches: [wip/dec30-evals-attempts-74d5beb0d]
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read

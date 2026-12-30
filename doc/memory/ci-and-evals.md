@@ -141,8 +141,10 @@ same time, one per combination of Go and Rust Frontend, History and Matching. Ea
 3. the same combination with the isolated Rust Worker, compared with both.
 
 The lane `baseline` has no step 2. It also compares the rendered configurations, lists the Frontend RPCs
-and runs the negative check. Each lane uploads `evals-<combination>`. The job `All combinations passed` reads
+and runs the negative check. Each lane uploads `evals-<combination>-attempt-<number>`. The job `All combinations passed` reads
 all 23 results and fails if one is missing, did not pass, ran other services than it should, or ran other scenarios.
+It checks the commit and the producing attempt recorded in each lane’s upload step. See
+[partial rerun verification](evals-attempt-selection.md) for the regression proof.
 
 First run: [52551572677](https://github.com/auenkr/temporal-rs/actions/runs/52551572677) on `308ed946c`, all 23 results
 passed with 22 scenarios each. It took 24 minutes from the first job's start, against 89 for the sequential
