@@ -52,15 +52,15 @@ pub fn record_successes(
     root: Handle<Scheduler>,
     results: &[BufferedStart],
 ) -> Result<Recorded, ServiceError> {
+    let handle = ctx
+        .component(root, INVOKER)?
+        .ok_or_else(|| ServiceError::internal("missing invoker"))?;
     let scheduler = ctx.data(root)?;
     let active = scheduler
         .schedule
         .as_ref()
         .and_then(active::period)
         .is_some();
-    let handle = ctx
-        .component(root, INVOKER)?
-        .ok_or_else(|| ServiceError::internal("missing invoker"))?;
     let supported = active;
     #[cfg(feature = "eval-scheduler-chain")]
     let supported = supported || buffer::supported(scheduler, ctx.data(handle)?);
