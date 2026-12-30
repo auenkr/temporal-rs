@@ -62,11 +62,10 @@ func schedulerRetry(ctx context.Context, env *Env, from, to string, limit bool) 
 		_ = env.Cluster.RecoverHistory(ctx, from)
 	}()
 	id := "retry-" + uuid.NewString()
-	n, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
+	ns, err := retryNamespaceID(ctx, env.Namespace)
 	if err != nil {
-		return err
+		return fmt.Errorf("retry %s to %s limit=%t: describe namespace %q during setup: %w", from, to, limit, env.Namespace, err)
 	}
-	ns := n.NamespaceInfo.Id
 	if err := retryWarm(ctx, env, ns); err != nil {
 		return err
 	}
@@ -228,6 +227,28 @@ func schedulerRetry(ctx context.Context, env *Env, from, to string, limit bool) 
 		return fmt.Errorf("wrong schedule after the retry %v", s)
 	}
 	return schedulerTargetCount(ctx, ns, id, int(actions))
+}
+
+// The previous case may have just restarted Frontend. Its SDK connection
+// can still be backing off. Bound readiness to this setup read alone.
+func retryNamespaceID(ctx context.Context, namespace string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	client := workflowservice.NewWorkflowServiceClient(conn)
+	resp, err := client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: namespace}, grpc.WaitForReady(true))
+	if err != nil {
+		return "", err
+	}
+	id := resp.GetNamespaceInfo().GetId()
+	if id == "" {
+		return "", fmt.Errorf("Frontend returned an empty namespace ID")
+	}
+	return id, nil
 }
 
 // retryWarm lets History start one workflow. Without a connection from before, a call of Go to a stopped
