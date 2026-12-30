@@ -2,6 +2,10 @@ name: History tiered replication acknowledgement
 on:
   workflow_dispatch:
     inputs:
+      existing_snapshot:
+        description: Replay duplicate and stale snapshots across standby History replacement
+        type: boolean
+        default: false
       snapshot_backfill:
         description: Restore a missing standby workflow from LOW only (Go sender, Go and Rust receivers)
         type: boolean
@@ -40,8 +44,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        standby_shards: ${{ fromJSON(inputs.mapped_closed_state && '[2,8]' || '[4]') }}
-        peers: ${{ fromJSON(inputs.snapshot_backfill && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go"]' || '["go","sender"]') }}
+        standby_shards: ${{ fromJSON(inputs.mapped_closed_state && !inputs.existing_snapshot && '[2,8]' || '[4]') }}
+        peers: ${{ fromJSON((inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go"]' || '["go","sender"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -64,7 +68,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
-      TIERED_CLOSED_STATE: ${{ inputs.closed_state || inputs.mapped_closed_state || inputs.snapshot_backfill }}
+      TIERED_CLOSED_STATE: ${{ inputs.closed_state || inputs.mapped_closed_state || inputs.snapshot_backfill || inputs.existing_snapshot }}
+      TIERED_EXISTING_SNAPSHOT: ${{ inputs.existing_snapshot }}
       TIERED_SNAPSHOT_BACKFILL: ${{ inputs.snapshot_backfill }}
       TIERED_STANDBY_SHARDS: ${{ matrix.standby_shards }}
       TIERED_PAUSE_LOW: 'true'
@@ -90,7 +95,7 @@ jobs:
           mkdir -p "$RESULTS"
           go build -o ../bin/evals ./cmd/evals
       - name: Build Rust History for either side of replacement
-        if: matrix.peers != 'go' || inputs.swap_sender || inputs.duplicate_ack
+        if: matrix.peers != 'go' || inputs.swap_sender || inputs.duplicate_ack || inputs.existing_snapshot
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
@@ -106,6 +111,10 @@ jobs:
           cp "$DYNAMIC_CONFIG" "$RESULTS/"
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/tiered.log"
           if [[ "$TIERED_CLOSED_STATE" == true ]]; then
+            if [[ "$TIERED_EXISTING_SNAPSHOT" == true ]]; then
+              test "$(grep -c '^existing snapshot verified' "$RESULTS/tiered.log")" = 2
+              grep -F 'delivery history ' "$RESULTS/tiered.log"
+            fi
             if [[ "$TIERED_SNAPSHOT_BACKFILL" == true ]]; then
               grep -F 'LOW missing standby run' "$RESULTS/tiered.log"
               grep -F 'LOW restored only on shard=' "$RESULTS/tiered.log"
@@ -146,7 +155,7 @@ jobs:
       - name: Check probe and sender formatting
         if: always()
         run: |
-          gofmt -d evals/cmd/evals/{native_stream,native_tiered,native_closed_state,replication_poll_live}.go > "$RUNNER_TEMP/go.diff"
+          gofmt -d evals/cmd/evals/{native_stream,native_tiered,native_closed_state,native_existing_snapshot,replication_poll_live}.go > "$RUNNER_TEMP/go.diff"
           cat "$RUNNER_TEMP/go.diff"
           cd rust
           rustfmt --edition 2024 --check crates/temporal-history/src/handler/replication.rs

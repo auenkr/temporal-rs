@@ -127,6 +127,7 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		return err
 	}
 	var id, high int64
+	var captured *history.ReplicateWorkflowStateRequest
 	var historyIDs []int64
 	for id == 0 || high <= id {
 		frame, err := stream.Recv()
@@ -161,6 +162,10 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 					return fmt.Errorf("invalid LOW workflow state task %v", task)
 				}
 				id = task.SourceTaskId
+				captured = &history.ReplicateWorkflowStateRequest{
+					NamespaceId: ns, WorkflowState: state, RemoteCluster: active.name,
+					IsForceReplication: sync.IsForceReplication, IsCloseTransferTaskAcked: sync.IsCloseTransferTaskAcked,
+				}
 				fmt.Printf("LOW snapshot id=%d force=true closeTransferAck=%t next=4\n", id, sync.IsCloseTransferTaskAcked)
 			}
 		default:
@@ -202,7 +207,7 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 	if err := standby.start(ctx, 1000); err != nil {
 		return err
 	}
-	return awaitRestore(local, "LOW closed state delivered", func(call context.Context) error {
+	if err := awaitRestore(local, "LOW closed state delivered", func(call context.Context) error {
 		owner, scopes, err := mappedReaderScopes(call, source, target)
 		if err != nil {
 			return err
@@ -235,7 +240,13 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		}
 		fmt.Printf("LOW native ACK epoch=%d before=%v after=%v events=3\n", owner, before, after)
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	if os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" {
+		return existingSnapshot(local, active, standby, name, run, captured, checkHistory)
+	}
+	return nil
 }
 
 func tieredShardContext(ctx context.Context, source, target int64) context.Context {
