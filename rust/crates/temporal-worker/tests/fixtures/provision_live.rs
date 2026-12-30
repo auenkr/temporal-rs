@@ -106,7 +106,12 @@ async fn main() -> anyhow::Result<()> {
             anyhow::ensure!(switching && env::var("CONTROLLER_INTERRUPT").as_deref() != Ok("1"));
             if env::var("CONTROLLER_RESIZE").as_deref() == Ok("1") {
                 anyhow::ensure!(env::var("CONTROLLER_ACTIONS").as_deref() != Ok("1"));
-                temporal_worker::deployment::workflow::register_test_controller_resize
+                if env::var("RESIZE_BOUNDS").as_deref() == Ok("1") {
+                    anyhow::ensure!(env::var("GITHUB_ACTIONS")? == "true");
+                    register_bounds
+                } else {
+                    temporal_worker::deployment::workflow::register_test_controller_resize
+                }
             } else if env::var("CONTROLLER_ACTIONS").as_deref() == Ok("1") {
                 temporal_worker::deployment::workflow::register_test_controller_actions
             } else {
@@ -375,4 +380,30 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+fn register_bounds(registry: &mut Registry, namespace: String, id: String) -> Result<(), String> {
+    temporal_worker::deployment::workflow::register_test_controller_bounds(
+        registry,
+        namespace,
+        id,
+        record_bounds,
+    )
+}
+fn record_bounds(run: &str, count: i64) -> Result<(), temporal_workflow::Error> {
+    use std::io::Write;
+    let invalid = || {
+        temporal_workflow::Error::application(
+            "invalid registration resize",
+            "ProviderFixture",
+            true,
+        )
+    };
+    let root = std::path::PathBuf::from(env::var_os("RESULTS").ok_or_else(invalid)?);
+    let run = uuid::Uuid::parse_str(run).map_err(|_| invalid())?;
+    let observed = std::fs::read_to_string(root.join("capacity")).map_err(|_| invalid())?;
+    let mut receipt =
+        std::fs::File::create_new(root.join(format!("{run}.bound"))).map_err(|_| invalid())?;
+    write!(receipt, "{observed}->{count}").map_err(|_| invalid())?;
+    std::fs::write(root.join("capacity"), count.to_string()).map_err(|_| invalid())
 }
