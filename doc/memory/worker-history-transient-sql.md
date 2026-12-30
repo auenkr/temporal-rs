@@ -1,7 +1,7 @@
 # Durable SQL scanner recovery after a transient inspection
 
 Select history_transient_only in scanner.yml. The history_transient_store
-choice defaults to postgres12 and also accepts mysql8. The choice affects
+choice defaults to postgres12 and also accepts postgres12_pgx and mysql8. The choice affects
 only this manual scenario. It uses the existing disposable SQL crash fixture
 and a scanner-only loopback proxy. The proxy returns
 Unavailable once for the live execution at inventory position 2 and forwards
@@ -78,3 +78,30 @@ Each mixed handoff recovered the blocked orphan and retained exactly 203
 tree and node IDs per table. The Go-only controls retained 204 including
 the skipped orphan. This measures Worker takeover on a live database.
 Database failover and the diagnostic's negative path remain untested.
+
+## PostgreSQL pgx comparison
+
+[Run 52655642812](https://github.com/auenkr/temporal-rs/actions/runs/52655642812)
+at 09e94e233 passed the guard job and three crash cases. Select
+history_transient_only=true and history_transient_store=postgres12_pgx.
+Leave pgx_only off because it selects the separate startup suite.
+Each job verified DB=postgres12_pgx in all four initial cluster processes.
+The standalone scanners take SQL_PLUGIN from the job. Go uses its pgx
+driver and Rust uses the PostgreSQL connector with the pgx configuration.
+The proxy remains restricted to the disposable PostgreSQL loopback port.
+
+The following comparisons use the retained postgres12 jobs on f2229d1e0.
+In every case the pre-kill and post-kill SQL heartbeat agreed with the API.
+Attempt two followed heartbeat timeout, finished page three and cleared
+the cursor. The inventory assertions compare exact branch IDs within each
+disposable fixture.
+
+| Handoff | Page-one checkpoint | Retry probes | Success / error / skip | Rows per table |
+| --- | --- | --- | --- | --- |
+| Go to Rust [pgx](https://github.com/auenkr/temporal-rs/actions/runs/52655642812/job/162951303052) [control](https://github.com/auenkr/temporal-rs/actions/runs/52631764276/job/162871652136) | zero counts | early and later | 5 / 2 / 197 | 203 |
+| Rust to Go [pgx](https://github.com/auenkr/temporal-rs/actions/runs/52655642812/job/162951303248) [control](https://github.com/auenkr/temporal-rs/actions/runs/52631764276/job/162871652028) | 99 skips, one error | later only | 4 / 3 / 197 | 203 |
+| Go to Go [pgx](https://github.com/auenkr/temporal-rs/actions/runs/52655642812/job/162951303148) [control](https://github.com/auenkr/temporal-rs/actions/runs/52631764276/job/162871652020) | zero counts | later only | 3 / 2 / 100 | 204 |
+
+Both mixed handoffs recovered the blocked orphan. The Go control passed
+by reproducing the known read-ahead skip. No scanner runtime or stock
+activation change was required.
