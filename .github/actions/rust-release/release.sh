@@ -27,7 +27,7 @@ if [[ $1 == key ]]; then
   {
     git rev-parse HEAD:rust HEAD:go HEAD:.github/actions/rust-release
     sha256sum rust/Cargo.lock rust/rust-toolchain.toml
-    echo "$RUNNER_OS $RUNNER_ARCH $ImageOS $ImageVersion $VARIANT release default-flags"
+    echo "$RUNNER_OS $RUNNER_ARCH $ImageOS $ImageVersion $VARIANT release default-flags ${CARGO_INCREMENTAL:-unset}"
     cd rust
     rustc -vV
     cargo -Vv
@@ -58,8 +58,13 @@ else
   mkdir -p "$cache"
   (
     cd rust
-    cargo build --release --locked -p temporal-server "${features[@]}"
-    cp target/release/temporal-server "$cache/server"
+    # Custom target directories and triples can leave an unrelated executable
+    # in target/release. Use only the artifact reported by this invocation.
+    server=$(cargo build --release --locked -p temporal-server "${features[@]}" \
+      --message-format=json-render-diagnostics | jq -er '
+        select(.reason == "compiler-artifact" and .target.name == "temporal-server"
+          and .target.kind == ["bin"] and .executable != null) | .executable')
+    cp "$server" "$cache/server"
     if [[ $VARIANT == production ]]; then
       cargo run --quiet --release --locked -p temporal-server --example implemented_services > "$cache/registered.txt"
     fi
