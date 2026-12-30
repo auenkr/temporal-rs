@@ -251,3 +251,37 @@ tests in both Rust jobs. All owners received forced LOW task 1048590 and
 advanced all three positions from 1048590 to 1048591 in epoch 1 with three
 unchanged events. Both 1/8 siblings emitted no payload and reached 1048591
 on both scans and all three native ACK positions.
+
+## Applying a forced LOW snapshot to a missing run
+
+Go pin 6f1263af4e13f70502187053004d4680d582e043:
+`executable_workflow_state_task.go` passes the namespace, snapshot, source
+cluster, force flag and close-transfer ACK to ReplicateWorkflowState. Rust's
+stream receiver previously rejected this payload even though the History
+engine already supported bounded remote backfill. It now invokes that engine
+for equal-shard, forced LOW completed workflow snapshots before sending the
+batch ACK. It checks the raw task identity, priority, destination, run,
+version tip, shard ownership and active global namespace. Failed validation
+or application exits without advertising that batch's progress. Mapped
+snapshots, isolated lanes and unsupported engine shapes remain guarded.
+
+Use `snapshot_backfill=true` for a pinned Go sender with Go and Rust receivers
+in separate disposable clusters. Unlike the existing closed-state comparison,
+the standby stops before workflow creation. The direct reader observes both
+HIGH history tasks and the LOW snapshot. A synthetic split ACK advances HIGH
+past the termination while leaving LOW exactly at the snapshot ID. The probe
+checks that no execution row exists on standby and verifies the split in SQL
+before starting the native receiver. This forces reconstruction without HIGH
+redelivery. Success requires a native minimum past the snapshot and exact
+three-event history equality with cross-cluster redirection disabled.
+
+Run [52765424627](https://github.com/auenkr/temporal-rs/actions/runs/52765424627)
+on f54a78a3a passed both applications and three receiver tests; only rustfmt
+failed. The follow-up applied the runner diff and added a source guard test.
+
+[Run 52766889723](https://github.com/auenkr/temporal-rs/actions/runs/52766889723)
+on f638b3001 passed both receivers, four focused Rust tests and formatting.
+In both jobs the missing run was restored with three events, and epoch 1
+positions moved from [1048590, 1048591, 1048590] to [1048591, 1048591,
+1048591]. This verifies a terminated root with transition history disabled,
+not general recovery of all workflow types or failure retry policies.
