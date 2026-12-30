@@ -97,8 +97,9 @@ func gatewayQueryExpiry(ctx context.Context, sdk client.Client, frontend string)
 	if err != nil {
 		return err
 	}
-	// The task queue has no poller until both HTTP calls have expired.
-	for _, timeout := range []time.Duration{250 * time.Millisecond, 750 * time.Millisecond} {
+	// The task queue has no poller until all HTTP calls have expired.
+	for attempt := 0; attempt < 8; attempt++ {
+		timeout := []time.Duration{250 * time.Millisecond, 750 * time.Millisecond}[attempt%2]
 		header := fmt.Sprintf("%dm", timeout.Milliseconds())
 		start := time.Now()
 		code, body, err := queryThroughGateway(ctx, id, run.GetRunID(), header)
@@ -113,7 +114,11 @@ func gatewayQueryExpiry(ctx context.Context, sdk client.Client, frontend string)
 		if err := json.Unmarshal(body, &result); err != nil {
 			return fmt.Errorf("query timeout HTTP %d: %w", code, err)
 		}
-		fmt.Printf("gateway-query frontend=%s timeout=%s HTTP=%d code=%d message=%q elapsed-ms=%d\n", frontend, header, code, result.Code, result.Message, elapsed.Milliseconds())
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, body); err != nil {
+			return err
+		}
+		fmt.Printf("gateway-query frontend=%s timeout=%s attempt=%d HTTP=%d code=%d body=%s elapsed-ms=%d\n", frontend, header, attempt/2+1, code, result.Code, compact.String(), elapsed.Milliseconds())
 		if code != 504 || result.Code != 4 || result.Message == "" || elapsed < timeout-100*time.Millisecond || elapsed > timeout+time.Second {
 			return fmt.Errorf("unexpected query timeout HTTP %d: %s", code, body)
 		}
