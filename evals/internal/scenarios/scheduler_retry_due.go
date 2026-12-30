@@ -140,12 +140,8 @@ func dueSchedule(ctx context.Context, env *Env, id string, period, window time.D
 	}
 	defer conn.Close()
 	c := workflowservice.NewWorkflowServiceClient(conn)
-	ns := ""
-	if err := eventually(ctx, 5*time.Second, func() error {
-		n, err := c.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
-		ns = n.GetNamespaceInfo().GetId()
-		return err
-	}); err != nil {
+	ns, err := retryNamespaceID(ctx, env.Namespace)
+	if err != nil {
 		return "", err
 	}
 	if err := retryWarm(ctx, env, ns); err != nil {

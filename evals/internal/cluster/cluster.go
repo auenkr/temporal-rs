@@ -585,6 +585,22 @@ func (c *Cluster) RecoverHistory(ctx context.Context, impl string) error {
 	return nil
 }
 
+// StartHistoryAlone starts History while Frontend is down, when nothing can be asked for the members.
+func (c *Cluster) StartHistoryAlone(ctx context.Context, impl string) error {
+	if c.processes["history"] != nil || (impl != Go && impl != Rust) {
+		return fmt.Errorf("cannot start History as %q", impl)
+	}
+	c.cfg.Impl["history"] = impl
+	if err := c.launch("history"); err != nil {
+		return err
+	}
+	if err := c.waitFor(ctx, func(ctx context.Context) error { return probeHealth(ctx, "history") }); err != nil {
+		return err
+	}
+	fmt.Printf("history without frontend impl=%s pid=%d\n", impl, c.PIDs()["history"])
+	return nil
+}
+
 // SchedulerReplyDropped checks the current History process only. Each restart
 // gets a new log, so an earlier process cannot satisfy the next fault barrier.
 func (c *Cluster) SchedulerReplyDropped(request, workflow, run string) bool {
