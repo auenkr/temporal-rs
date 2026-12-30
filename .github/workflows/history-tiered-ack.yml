@@ -1,7 +1,5 @@
 name: History tiered replication acknowledgement
 on:
-  push:
-    branches: [t3/codex-history-lane-ack]
   workflow_dispatch:
     inputs:
       swap_sender:
@@ -21,13 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - peers: go
-            swap: false
-          - peers: sender
-            swap: false
-          - peers: go
-            swap: true
+        peers: [go, sender]
     services:
       postgres:
         image: postgres:17.5
@@ -51,9 +43,9 @@ jobs:
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
       TIERED_PAUSE_LOW: 'true'
-      TIERED_SENDER_SWAP: ${{ matrix.swap }}
-      TIERED_SENDER_RESTART: 'true'
-      NATIVE_SOURCE_SWAP: ${{ matrix.peers }}
+      TIERED_SENDER_SWAP: ${{ inputs.swap_sender }}
+      TIERED_SENDER_RESTART: ${{ inputs.restart_sender }}
+      NATIVE_SOURCE_SWAP: ${{ (inputs.swap_sender || inputs.restart_sender) && matrix.peers || '' }}
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
       DYNAMIC_CONFIG: config/global-restore.yaml
     steps:
@@ -72,7 +64,7 @@ jobs:
           mkdir -p "$RESULTS"
           go build -o ../bin/evals ./cmd/evals
       - name: Build Rust History for either side of replacement
-        if: matrix.peers == 'sender' || matrix.swap
+        if: matrix.peers == 'sender' || inputs.swap_sender
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
@@ -113,5 +105,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: tiered-${{ matrix.peers }}-${{ matrix.swap }}
+          name: tiered-${{ matrix.peers }}
           path: results
