@@ -32,7 +32,7 @@ The lost timeout is 30s.
 ## Results
 
 Run 52658598511, commit `99604b567`: Go and Rust as victim, successor and survivor, so 8
-combinations. All passed, with 176 case results. In each case the answers of History, the
+combinations, two rounds each. All 16 passed, with 352 case results. In each case the answers of History, the
 attempt that the worker got and the rows left in the database were the same everywhere.
 
 | Lost host, reply | What the worker gets |
@@ -65,10 +65,12 @@ decides who runs it.
   activity.
 - The row of a finished task stays in the database at a surviving child for a while, in both.
 
-One combination (Rust to Go, survivor Go) had one more forwarded call in each case that repeats
-the forward to a lost root. The surviving host answered it with Canceled. It most likely owned
-the root for a moment, until the new host had joined, and had no poll there. The child then
-forwarded the task to the new root, with the same result. This was not looked into further.
+Two runs had one more forwarded call in each case that repeats the forward to a lost root. The
+surviving host answered it with Canceled. The log of one of them shows why: for 133ms the
+survivor saw no other Matching host, so it owned the root itself, without a poll. Then the new
+host joined, and the child forwarded the task there, with the same result. In the other runs of
+that round the survivor logged no such gap. Both runs were Rust to Go, with a Go and a Rust
+survivor (2 of 4 such runs, 0 of 12 others). Whether that is more than chance is not known.
 
 ## Limits
 
