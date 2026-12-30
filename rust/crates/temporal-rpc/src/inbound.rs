@@ -341,6 +341,10 @@ fn rate_request(method: &str, caller: String, metadata: &MetadataMap) -> quotas:
 /// When the caller stops waiting, from the header `grpc-timeout`.
 fn deadline(metadata: &MetadataMap) -> Option<DateTime<Utc>> {
     let value = headers::get(metadata, "grpc-timeout");
+    Some(clock::add(Utc::now(), parse_timeout(&value)?))
+}
+
+pub(crate) fn parse_timeout(value: &str) -> Option<Duration> {
     let (digits, unit) = value.split_at_checked(value.len().checked_sub(1)?)?;
     if digits.is_empty() || digits.len() > 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -355,8 +359,7 @@ fn deadline(metadata: &MetadataMap) -> Option<DateTime<Utc>> {
         "n" => Duration::NANOSECOND,
         _ => return None,
     };
-    let timeout = Duration::from_nanos(unit.as_nanos().saturating_mul(count));
-    Some(clock::add(Utc::now(), timeout))
+    Some(Duration::from_nanos(unit.as_nanos().saturating_mul(count)))
 }
 
 #[cfg(test)]

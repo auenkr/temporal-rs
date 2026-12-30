@@ -1,19 +1,23 @@
-//! Single-lane HistoryV2 replication. A reader position always denotes the first
+//! History replication. A reader position always denotes the first
 //! task still needed, while GetReplicationStatus reports the last one applied.
+mod lanes;
 use super::*;
 use crate::queues::{Iterator as TaskIterator, Range, ShardTaskSource};
 use crate::shard::{replication_reader_id, to_persistence_task_key};
 use crate::tasks::{Category, Key, Task, TaskKind};
 use crate::time::{time_value, to_proto_timestamp};
+use lanes::Lane;
 use std::time::Duration;
 use stream_workflow_replication_messages_request::Attributes::SyncReplicationState;
 use stream_workflow_replication_messages_response::Attributes::Messages;
 use temporal_client::history::decode_cluster_shards;
 use temporal_common::cache::{Lru, Options};
 use temporal_common::shard::{compatible, verify_shard_mapping, workflow_shard};
+use temporal_dynamicconfig::keys::ENABLE_REPLICATION_TASK_TIERED_PROCESSING;
 use temporal_persistence::manager::history::ReadHistoryBranchRequest;
 use temporal_persistence::types::{WorkflowKeyRequest, workflow_archetype_id};
 use temporal_persistence::version_history;
+use temporal_proto::temporal::server::api::enums::v1::TaskPriority;
 use temporal_proto::temporal::server::api::{
     enums::v1::{PredicateType, ReplicationTaskType, TaskType},
     persistence::v1 as pb,
@@ -148,9 +152,18 @@ impl HistoryHandler {
             .map_err(|e| self.status(e))?;
         shard.engine().await.map_err(|e| self.status(e))?;
         let reader = replication_reader_id(i64::from(client.cluster_id), client.shard_id);
-        let cursor = reader_position(shard.as_ref(), reader)
+        let tiered = ENABLE_REPLICATION_TASK_TIERED_PROCESSING.get(&self.dynamic_config);
+        let positions = reader_position(shard.as_ref(), reader)
             .map_err(|e| self.status(e))?
-            .unwrap_or_else(|| end(shard.as_ref()));
+            .unwrap_or_else(|| [end(shard.as_ref()); 3]);
+        let lanes = if tiered.get() {
+            vec![
+                Lane::new(TaskPriority::High, positions[1]),
+                Lane::new(TaskPriority::Low, positions[2]),
+            ]
+        } else {
+            vec![Lane::new(TaskPriority::Unspecified, positions[0])]
+        };
         let sender = Sender {
             progress: self.activity_progress.clone(),
             shard,
@@ -158,12 +171,12 @@ impl HistoryHandler {
             target_shard: client.shard_id,
             remote,
             reader,
-            cursor,
-            acked: cursor,
+            lanes,
+            tiered,
+            turn: 0,
             activity_bases: Default::default(),
             incoming: request.into_inner(),
             tick: tokio::time::interval(Duration::from_millis(250)),
-            last: None,
         };
         let output = futures_util::stream::try_unfold(sender, |mut sender| async move {
             match sender.next().await {
@@ -178,37 +191,33 @@ impl HistoryHandler {
     }
 }
 
-fn reader_position(shard: &dyn ShardContext, reader: i64) -> Result<Option<i64>> {
+fn reader_position(shard: &dyn ShardContext, reader: i64) -> Result<Option<[i64; 3]>> {
     let queue = shard.queue_state(Category::REPLICATION);
     let Some(state) = queue.as_ref().and_then(|q| q.reader_states.get(&reader)) else {
         return Ok(None);
     };
-    if state.scopes.len() != 1 || !state.predicate_groups.is_empty() {
-        return Err(Error::NotPorted("non-single replication reader"));
-    }
-    let key = state.scopes[0]
-        .range
-        .as_ref()
-        .and_then(|r| r.inclusive_min.as_ref())
-        .ok_or_else(|| Error::invalid_argument("missing replication reader range"))?;
-    Ok(Some(key.task_id))
+    lanes::positions(state).map(Some)
 }
 
 pub(super) fn checkpoint(id: i64) -> pb::QueueReaderState {
     pb::QueueReaderState {
-        scopes: vec![pb::QueueSliceScope {
-            range: Some(pb::QueueSliceRange {
-                inclusive_min: Some(to_persistence_task_key(Key::immediate(id))),
-                exclusive_max: Some(to_persistence_task_key(Key::immediate(i64::MAX))),
-            }),
-            predicate: Some(pb::Predicate {
-                predicate_type: PredicateType::Universal as i32,
-                attributes: Some(pb::predicate::Attributes::UniversalPredicateAttributes(
-                    pb::UniversalPredicateAttributes {},
-                )),
-            }),
-        }],
+        scopes: vec![checkpoint_scope(id)],
         ..Default::default()
+    }
+}
+
+fn checkpoint_scope(id: i64) -> pb::QueueSliceScope {
+    pb::QueueSliceScope {
+        range: Some(pb::QueueSliceRange {
+            inclusive_min: Some(to_persistence_task_key(Key::immediate(id))),
+            exclusive_max: Some(to_persistence_task_key(Key::immediate(i64::MAX))),
+        }),
+        predicate: Some(pb::Predicate {
+            predicate_type: PredicateType::Universal as i32,
+            attributes: Some(pb::predicate::Attributes::UniversalPredicateAttributes(
+                pb::UniversalPredicateAttributes {},
+            )),
+        }),
     }
 }
 
@@ -224,17 +233,17 @@ struct Sender {
     target_shard: i32,
     remote: String,
     reader: i64,
-    cursor: i64,
-    acked: i64,
+    lanes: Vec<Lane>,
+    tiered: temporal_dynamicconfig::Property<bool, temporal_dynamicconfig::Global>,
+    turn: usize,
     incoming: Streaming<StreamWorkflowReplicationMessagesRequest>,
     tick: tokio::time::Interval,
-    last: Option<tokio::time::Instant>,
 }
 
 impl Sender {
     async fn next(&mut self) -> Result<Option<StreamWorkflowReplicationMessagesResponse>> {
         loop {
-            if !self.shard.is_valid() {
+            if !self.shard.is_valid() || self.tiered.get() != (self.lanes.len() == 2) {
                 return Ok(None);
             }
             tokio::select! {
@@ -260,66 +269,77 @@ impl Sender {
         let Some(SyncReplicationState(ack)) = message.attributes else {
             return Err(Error::invalid_argument("missing reader state"));
         };
-        let id = ack.inclusive_low_watermark;
-        if ack.high_priority_state.is_some()
-            || ack.low_priority_state.is_some()
-            || !ack.isolated_lane_states.is_empty()
-        {
-            return Err(Error::NotPorted(
-                "tiered or isolated reader acknowledgement",
-            ));
-        }
         let prior = reader_position(self.shard.as_ref(), self.reader)?;
-        validate_ack(self.acked.max(prior.unwrap_or(self.acked)), self.cursor, id)?;
+        let update = lanes::validate(&self.lanes, prior, &ack)?;
+        let positions = lanes::positions(&update.state)?;
         // Repeated acknowledgements allow the shard to flush throttled updates.
         self.shard
-            .update_replication_queue_reader_state(self.reader, checkpoint(id))
+            .update_replication_queue_reader_state(self.reader, update.state)
             .await?;
-        self.shard.update_remote_reader_info(
-            self.reader,
-            id - 1,
-            time_value(ack.inclusive_low_watermark_time.as_ref()),
-        )?;
-        self.acked = id;
+        self.shard
+            .update_remote_reader_info(self.reader, update.remote - 1, update.time)?;
+        for (i, lane) in self.lanes.iter_mut().enumerate() {
+            lane.acked = positions[i + 1];
+            lane.paused = update.paused[i];
+        }
         Ok(())
     }
 
     async fn read_frame(&mut self) -> Result<Option<StreamWorkflowReplicationMessagesResponse>> {
         let high = end(self.shard.as_ref());
-        if high == self.cursor
-            && self
-                .last
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
-        {
+        let Some(index) = (0..self.lanes.len())
+            .map(|i| (self.turn + i) % self.lanes.len())
+            .find(|&i| {
+                let lane = &self.lanes[i];
+                !lane.paused
+                    && (lane.cursor != high
+                        || lane
+                            .last
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3)))
+            })
+        else {
             return Ok(None);
-        }
-        if high < self.cursor {
+        };
+        self.turn = (index + 1) % self.lanes.len();
+        let lane = &self.lanes[index];
+        let priority = lane.priority;
+        let mut cursor = lane.cursor;
+        if high < cursor {
             return Err(Error::unavailable("replication queue watermark regressed"));
         }
         let mut tasks = Vec::new();
-        if high > self.cursor {
+        if high > cursor {
             let source = ShardTaskSource {
                 shard: self.shard.clone(),
                 category: Category::REPLICATION,
                 batch_size: 1,
             };
-            let range = Range::new(Key::immediate(self.cursor), Key::immediate(high));
+            let range = Range::new(Key::immediate(cursor), Key::immediate(high));
             if let Some(task) = TaskIterator::new(range).next(&source).await? {
                 let next = task.task_id + 1;
-                tasks.extend(self.convert(task).await?);
-                self.cursor = next;
+                if lane.accepts(&task.kind) {
+                    tasks.extend(self.convert(task).await?);
+                    if priority != TaskPriority::Unspecified {
+                        for task in &mut tasks {
+                            task.priority = priority as i32;
+                        }
+                    }
+                }
+                cursor = next;
                 // Drain backlog without imposing the idle polling delay on each task.
                 if next < high {
                     self.tick.reset_immediately();
                 }
             } else {
-                self.cursor = high;
+                cursor = high;
             }
         }
-        self.last = Some(tokio::time::Instant::now());
+        self.lanes[index].cursor = cursor;
+        self.lanes[index].last = Some(tokio::time::Instant::now());
         let frame = WorkflowReplicationMessages {
             replication_tasks: tasks,
-            exclusive_high_watermark: self.cursor,
+            priority: priority as i32,
+            exclusive_high_watermark: cursor,
             exclusive_high_watermark_time: Some(to_proto_timestamp(
                 self.shard.services().time_source.now(),
             )),

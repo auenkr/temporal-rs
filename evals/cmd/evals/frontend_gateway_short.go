@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -99,7 +100,7 @@ func gatewayQueryExpiry(ctx context.Context, sdk client.Client, frontend string)
 	}
 	// The task queue has no poller until all HTTP calls have expired.
 	const expectedBody = `{"code":4,"message":"query timed out before a worker could process it"}`
-	var mismatch error
+	mismatch := gatewayWireDeadline(ctx, sdk, id, run.GetRunID())
 	for attempt := 0; attempt < 8; attempt++ {
 		timeout := []time.Duration{250 * time.Millisecond, 750 * time.Millisecond}[attempt%2]
 		header := fmt.Sprintf("%dm", timeout.Milliseconds())
@@ -125,7 +126,7 @@ func gatewayQueryExpiry(ctx context.Context, sdk client.Client, frontend string)
 			mismatch = fmt.Errorf("query %s returned %s, want %s", header, compact.String(), expectedBody)
 		}
 		if code != 504 || result.Code != 4 || result.Message == "" || elapsed < timeout-100*time.Millisecond || elapsed > timeout+time.Second {
-			return fmt.Errorf("unexpected query timeout HTTP %d: %s", code, body)
+			mismatch = errors.Join(mismatch, fmt.Errorf("unexpected query timeout HTTP %d: %s", code, body))
 		}
 	}
 	w := worker.New(sdk, options.TaskQueue, worker.Options{})

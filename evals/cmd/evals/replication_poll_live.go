@@ -23,22 +23,34 @@ import (
 )
 
 func pollCheckpoint(ctx context.Context) (int64, int64, error) {
+	epoch, scopes, err := replicationReaderScopes(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	if os.Getenv("NATIVE_STREAM") == "true" && os.Getenv("TIERED_ACK") == "true" {
+		ids, err := tieredPositions(scopes)
+		return epoch, ids[0], err
+	}
+	if len(scopes) != 1 {
+		return 0, 0, fmt.Errorf("standby reader has %d scopes", len(scopes))
+	}
+	return epoch, scopes[0].GetRange().GetInclusiveMin().GetTaskId(), nil
+}
+
+func replicationReaderScopes(ctx context.Context) (int64, []*persistence.QueueSliceScope, error) {
 	cmd := exec.CommandContext(ctx, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "5432", "-U", os.Getenv("SQL_USER"), "-d", "global_active", "-c", `SELECT encode(data,'hex') FROM shards WHERE shard_id=1`)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	out, err := cmd.Output()
 	if err != nil {
-		return 0, 0, err
+		return 0, nil, err
 	}
 	data, err := hex.DecodeString(strings.TrimSpace(string(out)))
 	var shard persistence.ShardInfo
 	if err != nil || proto.Unmarshal(data, &shard) != nil {
-		return 0, 0, fmt.Errorf("invalid active shard row")
+		return 0, nil, fmt.Errorf("invalid active shard row")
 	}
 	scopes := shard.QueueStates[3].GetReaderStates()[2<<32|1].GetScopes()
-	if len(scopes) != 1 {
-		return 0, 0, fmt.Errorf("standby reader has %d scopes", len(scopes))
-	}
-	return shard.RangeId, scopes[0].GetRange().GetInclusiveMin().GetTaskId(), nil
+	return shard.RangeId, scopes, nil
 }
 
 func liveReplicationPoll(ctx context.Context, active, standby *restoreCluster, name string, relay *gapRelay) error {

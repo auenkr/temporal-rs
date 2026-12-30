@@ -11,6 +11,7 @@ pub mod client;
 pub mod errors;
 pub mod factory;
 pub mod inbound;
+pub mod query_timeout;
 pub mod server;
 pub mod tls;
 pub mod trailers;

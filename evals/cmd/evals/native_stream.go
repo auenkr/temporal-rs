@@ -12,6 +12,7 @@ import (
 
 	common "go.temporal.io/api/common/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	enums "go.temporal.io/server/api/enums/v1"
 	history "go.temporal.io/server/api/historyservice/v1"
 	replication "go.temporal.io/server/api/replication/v1"
 	"google.golang.org/grpc"
@@ -76,6 +77,8 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 			return err
 		}
 	}
+	tiered := os.Getenv("TIERED_ACK") == "true"
+	var split [3]int64
 	read := func() (*replication.ReplicationTask, error) {
 		call, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -84,6 +87,8 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		if err != nil {
 			return nil, err
 		}
+		var held *replication.ReplicationTask
+		var low int64
 		for {
 			frame, err := stream.Recv()
 			if err != nil {
@@ -93,19 +98,52 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 			if !ok || remote.Addr == nil || remote.Addr.String() != address {
 				return nil, fmt.Errorf("unexpected direct stream peer %v", remote)
 			}
-			for _, task := range frame.GetMessages().GetReplicationTasks() {
+			batch := frame.GetMessages()
+			if tiered {
+				switch batch.GetPriority() {
+				case enums.TASK_PRIORITY_LOW:
+					if len(batch.ReplicationTasks) != 0 {
+						return nil, fmt.Errorf("unexpected LOW payload")
+					}
+					low = batch.ExclusiveHighWatermark
+				case enums.TASK_PRIORITY_HIGH:
+				default:
+					return nil, fmt.Errorf("missing priority on tiered frame")
+				}
+			}
+			for _, task := range batch.GetReplicationTasks() {
 				attrs := task.GetHistoryTaskAttributes()
 				if attrs.GetWorkflowId() != run.WorkflowId || attrs.GetRunId() != run.RunId || attrs.GetNamespaceId() != desc.NamespaceInfo.Id || task.SourceTaskId < next || task.SourceTaskId >= frame.GetMessages().ExclusiveHighWatermark {
 					return nil, fmt.Errorf("unexpected direct task %d at checkpoint %d", task.SourceTaskId, next)
 				}
 				bounds = append(bounds, frame.GetMessages().ExclusiveHighWatermark)
-				return task, nil
+				if !tiered {
+					return task, nil
+				}
+				if held != nil || task.Priority != enums.TASK_PRIORITY_HIGH {
+					return nil, fmt.Errorf("unexpected duplicate or wrong priority task")
+				}
+				held = task
+			}
+			if held != nil && low > held.SourceTaskId {
+				if split == [3]int64{} {
+					split = [3]int64{held.SourceTaskId, held.SourceTaskId, low}
+					if err := sendTieredAck(call, stream, split); err != nil {
+						return nil, err
+					}
+				} else if err := checkTieredAck(call, split); err != nil {
+					return nil, err
+				}
+				return held, nil
 			}
 		}
 	}
 	first, err := read()
 	if err != nil {
 		return fmt.Errorf("direct stream: %w", err)
+	}
+	if tiered {
+		next = split[0]
 	}
 	if _, err := source.CloseShard(ctx, &history.CloseShardRequest{ShardId: 1}); err != nil {
 		return err
