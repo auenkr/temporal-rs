@@ -117,8 +117,9 @@ because the check expected the first poll to reconnect.
 
 - Frontend, History and Worker are Go, and the database is PostgreSQL.
 - Forwarded polls went to Matching directly, to choose the partition. There were two
-  partitions, so one level of forwarding. Tasks were added to the root only, so no task was
-  forwarded. Heartbeat timeouts ran with one partition only.
+  partitions, so one level of forwarding. Tasks were added to the root only. Forwarded
+  tasks are in [matching-forwarded-add-loss.md](matching-forwarded-add-loss.md).
+  Heartbeat timeouts ran with one partition only.
 - The final forwarded check ran once for each combination.
 - Unversioned workers only. Pinned tasks, sticky queues, queries, Nexus and standalone
   activities were not run. Queries and Nexus tasks have no start in History.
