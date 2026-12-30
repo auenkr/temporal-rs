@@ -69,3 +69,9 @@ the comparison inspect the original leader and the trigger at index 2,
 whose only change should be attempt -1. The first SKIP and last BUFFER_ONE
 must be discarded, the mark must advance, and only the two retained IDs
 may complete across the History swap.
+
+[Actions 52763456656](https://github.com/auenkr/temporal-rs/actions/runs/52763456656)
+passed on `60b29304c` (PostgreSQL, one iteration). The open-slot case and
+both controls passed against pinned Go. Go-to-Rust, Rust-to-Go and Rust-to-Rust
+each reported deferred index 2, two skips, and two ordered executions with
+matching payloads.
