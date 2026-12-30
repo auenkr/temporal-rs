@@ -89,10 +89,10 @@ func registerBound(ctx context.Context, p *common.Payload, prior wci.ScalingAlgo
 	return result.Status, nil
 }
 
-func pollingBounds()bool{return os.Getenv("BOUNDS_POLL")=="1"}
-func recoveryMode() bool { return os.Getenv("RESIZE_RECOVERY") == "1" }
-func driftResize() bool  { return os.Getenv("RESIZE_DRIFT") == "1" }
-func goControl() bool    { return driftResize() && os.Getenv("RESIZE_PEERS") == "go" }
+func pollingBounds() bool { return os.Getenv("BOUNDS_POLL") == "1" }
+func recoveryMode() bool  { return os.Getenv("RESIZE_RECOVERY") == "1" }
+func driftResize() bool   { return os.Getenv("RESIZE_DRIFT") == "1" }
+func goControl() bool     { return driftResize() && os.Getenv("RESIZE_PEERS") == "go" }
 func downWorker() string {
 	if goControl() {
 		return "go-switch-patch"
@@ -158,7 +158,10 @@ func verifyResize(t *testing.T, ctx context.Context, cli client.Client, env []st
 		&wci.WorkerControllerInstanceWorkflowArgs{NamespaceName: ns, NamespaceId: nsID, DeploymentName: "eval-rust-created", BuildId: "created"})
 	require.NoError(t, err)
 	s.run = run.GetRunID()
-    if pollingBounds(){s.boundsCycles(run.GetRunID());return}
+	if pollingBounds() {
+		s.boundsCycles(run.GetRunID())
+		return
+	}
 	workers := []string{"go-switch-add", downWorker(), "go-switch-final"}
 	if recoveryMode() {
 		workers[2] = "rust-switch-recovery"
@@ -254,8 +257,12 @@ func rateDecision(ctx context.Context, prior wci.ScalingAlgorithmStatus, metrics
 		return nil, err
 	}
 	config := wci.ScalingAlgorithmConfig{"min_count": int64(1), "initial_count": int64(1), "max_count": int64(4), "max_scale_up_step": int64(2), "metrics_poll_interval_ms": int64(80000), "ewma_alpha": float64(1)}
-	for _,cfg:=range overrides{for k,v:=range cfg{config[k]=v}}
-    if err = a.ValidateConfig(ctx, config); err != nil {
+	for _, cfg := range overrides {
+		for k, v := range cfg {
+			config[k] = v
+		}
+	}
+	if err = a.ValidateConfig(ctx, config); err != nil {
 		return nil, err
 	}
 	return a.ProcessMetricsPoll(ctx, config, prior, algo.ScalingMetricsSnapshot{Workflow: &metrics})
@@ -272,19 +279,26 @@ func resizePoll(ctx context.Context, r *instance.PullStatsActivityRequest) (*ins
 		metrics = wci.QueueTypeScalingMetrics{LastArrivalRate: 100, LastProcessingRate: 2, LastBacklogCount: 1000}
 	}
 	var cfg wci.ScalingAlgorithmConfig
-    if pollingBounds(){
-        var err error
-        cfg,err=boundConfig(r.Spec.ScalingGroupSpecs["primary"].Scaling.Config)
-        if err!=nil{return nil,err}
-        metrics=wci.QueueTypeScalingMetrics{}
-        if polls==1 || polls==2{metrics=wci.QueueTypeScalingMetrics{LastArrivalRate:100,LastProcessingRate:4,LastBacklogCount:1000}}
-    }
-    resp, err := rateDecision(ctx, prior, metrics,cfg)
+	if pollingBounds() {
+		var err error
+		cfg, err = boundConfig(r.Spec.ScalingGroupSpecs["primary"].Scaling.Config)
+		if err != nil {
+			return nil, err
+		}
+		metrics = wci.QueueTypeScalingMetrics{}
+		if polls == 1 || polls == 2 {
+			metrics = wci.QueueTypeScalingMetrics{LastArrivalRate: 100, LastProcessingRate: 4, LastBacklogCount: 1000}
+		}
+	}
+	resp, err := rateDecision(ctx, prior, metrics, cfg)
 	if err != nil {
 		return nil, err
 	}
-	if pollingBounds(){interval:=30*time.Second;resp.NextPoll=&interval}
-    resp.Status["polls"] = polls + 1
+	if pollingBounds() {
+		interval := 30 * time.Second
+		resp.NextPoll = &interval
+	}
+	resp.Status["polls"] = polls + 1
 	for i := range resp.Actions {
 		resp.Actions[i].ScalingGroupKey = "primary"
 	}
@@ -493,59 +507,73 @@ func (s *controllerSwitch) observeRecovery() {
 	}
 }
 
-func(s *controllerSwitch)boundsCycles(first string){
-    t:=s.t
-    prefix:="rust-switch-"
-    if os.Getenv("RESIZE_PEERS")=="go"{prefix="go-switch-"}
-    for i,next:=range []string{prefix+"configure",prefix+"poll-floor",prefix+"poll-ceiling",prefix+"poll-up",prefix+"poll-down","go-switch-final"}{
-        scaling:=map[string]any{"scaling_algorithm":"rate-based"}
-        group:=map[string]any{"spec":map[string]any{"task_types":[]int{1},"compute":map[string]any{"provider_type":"test-worker-set"},"scaling":scaling}}
-        var payload *common.Payload
-        if i>0{
-            b:=[][2]int64{{3,4},{1,2},{1,4},{1,4},{1,4}}[i-1]
-            payload=boundPayload(b[0],b[1])
-            scaling["config"]=payload
-            group["update_mask"]=[]string{"scaler.details"}
-        }
-        old:=s.run
-        req:=map[string]any{"identity":"poll-fixture","upsert_scaling_groups":map[string]any{"primary":group}}
-        u,err:=s.cli.UpdateWorkflow(s.ctx,client.UpdateWorkflowOptions{WorkflowID:s.id,RunID:old,UpdateName:"update-worker-controller-instance",WaitForStage:client.WorkflowUpdateStageCompleted,Args:[]any{req}})
-        require.NoError(t,err)
-        require.NoError(t,u.Get(s.ctx,nil))
-        s.advance(next)
-        before:=s.dump()
-        require.Equal(t,"success",string(before.ValidationStatus.Status))
-        if i==0{continue}
-        require.Equal(t,payload.Data,before.Spec.ScalingGroupSpecs["primary"].Scaling.Config.GetData())
-        registration,err:=os.ReadFile(filepath.Join(os.Getenv("RESULTS"),old+".bound"))
-        require.NoError(t,err)
-        require.Equal(t,[]string{"1->3","3->2","2->2","4->4","3->3"}[i-1],string(registration))
-        prior:=[]int{3,2,2,4,3}[i-1]
-        require.EqualValues(t,prior,before.ScalingStatus["primary"]["worker_count"])
-        require.EqualValues(t,i-1,before.ScalingStatus["primary"]["polls"])
-        observed,err:=os.ReadFile(observedPath())
-        require.NoError(t,err)
-        require.Equal(t,fmt.Sprint(prior),string(observed))
-        if i==5{break}
-        want:=[]int{3,2,4,3}[i-1]
-        deadline:=time.Now().Add(50*time.Second)
-        for {
-            require.True(t,time.Now().Before(deadline),"waiting for configured poll %d",i)
-            state:=s.dump()
-            if state.ScalingStatus["primary"]["polls"]!=float64(i)|| !state.NextPollTime.AsTime().After(before.NextPollTime.AsTime()){time.Sleep(500*time.Millisecond);continue}
-            require.Equal(t,before.Spec,state.Spec)
-            require.Equal(t,before.ValidationStatus,state.ValidationStatus)
-            require.EqualValues(t,want,state.ScalingStatus["primary"]["worker_count"])
-            capacity,err:=os.ReadFile(observedPath())
-            require.NoError(t,err)
-            require.Equal(t,fmt.Sprint(want),string(capacity))
-            effect,err:=os.ReadFile(filepath.Join(os.Getenv("RESULTS"),s.run+".resize"))
-            if want==prior{require.True(t,os.IsNotExist(err))}else{require.NoError(t,err);require.Equal(t,fmt.Sprintf("%d->%d",prior,want),string(effect))}
-            t.Logf("verified configured poll=%d prior=%d desired=%d observed=%s write=%t validation=success",i,prior,want,capacity,want!=prior)
-            break
-        }
-    }
-    d,err:=s.cli.DescribeWorkflowExecution(s.ctx,s.id,"")
-    require.NoError(t,err)
-    require.Equal(t,first,d.WorkflowExecutionInfo.FirstRunId)
+func (s *controllerSwitch) boundsCycles(first string) {
+	t := s.t
+	prefix := "rust-switch-"
+	if os.Getenv("RESIZE_PEERS") == "go" {
+		prefix = "go-switch-"
+	}
+	for i, next := range []string{prefix + "configure", prefix + "poll-floor", prefix + "poll-ceiling", prefix + "poll-up", prefix + "poll-down", "go-switch-final"} {
+		scaling := map[string]any{"scaling_algorithm": "rate-based"}
+		group := map[string]any{"spec": map[string]any{"task_types": []int{1}, "compute": map[string]any{"provider_type": "test-worker-set"}, "scaling": scaling}}
+		var payload *common.Payload
+		if i > 0 {
+			b := [][2]int64{{3, 4}, {1, 2}, {1, 4}, {1, 4}, {1, 4}}[i-1]
+			payload = boundPayload(b[0], b[1])
+			scaling["config"] = payload
+			group["update_mask"] = []string{"scaler.details"}
+		}
+		old := s.run
+		req := map[string]any{"identity": "poll-fixture", "upsert_scaling_groups": map[string]any{"primary": group}}
+		u, err := s.cli.UpdateWorkflow(s.ctx, client.UpdateWorkflowOptions{WorkflowID: s.id, RunID: old, UpdateName: "update-worker-controller-instance", WaitForStage: client.WorkflowUpdateStageCompleted, Args: []any{req}})
+		require.NoError(t, err)
+		require.NoError(t, u.Get(s.ctx, nil))
+		s.advance(next)
+		before := s.dump()
+		require.Equal(t, "success", string(before.ValidationStatus.Status))
+		if i == 0 {
+			continue
+		}
+		require.Equal(t, payload.Data, before.Spec.ScalingGroupSpecs["primary"].Scaling.Config.GetData())
+		registration, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), old+".bound"))
+		require.NoError(t, err)
+		require.Equal(t, []string{"1->3", "3->2", "2->2", "4->4", "3->3"}[i-1], string(registration))
+		prior := []int{3, 2, 2, 4, 3}[i-1]
+		require.EqualValues(t, prior, before.ScalingStatus["primary"]["worker_count"])
+		require.EqualValues(t, i-1, before.ScalingStatus["primary"]["polls"])
+		observed, err := os.ReadFile(observedPath())
+		require.NoError(t, err)
+		require.Equal(t, fmt.Sprint(prior), string(observed))
+		if i == 5 {
+			break
+		}
+		want := []int{3, 2, 4, 3}[i-1]
+		deadline := time.Now().Add(50 * time.Second)
+		for {
+			require.True(t, time.Now().Before(deadline), "waiting for configured poll %d", i)
+			state := s.dump()
+			if state.ScalingStatus["primary"]["polls"] != float64(i) || !state.NextPollTime.AsTime().After(before.NextPollTime.AsTime()) {
+				time.Sleep(500 * time.Millisecond)
+				continue
+			}
+			require.Equal(t, before.Spec, state.Spec)
+			require.Equal(t, before.ValidationStatus, state.ValidationStatus)
+			require.EqualValues(t, want, state.ScalingStatus["primary"]["worker_count"])
+			capacity, err := os.ReadFile(observedPath())
+			require.NoError(t, err)
+			require.Equal(t, fmt.Sprint(want), string(capacity))
+			effect, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), s.run+".resize"))
+			if want == prior {
+				require.True(t, os.IsNotExist(err))
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, fmt.Sprintf("%d->%d", prior, want), string(effect))
+			}
+			t.Logf("verified configured poll=%d prior=%d desired=%d observed=%s write=%t validation=success", i, prior, want, capacity, want != prior)
+			break
+		}
+	}
+	d, err := s.cli.DescribeWorkflowExecution(s.ctx, s.id, "")
+	require.NoError(t, err)
+	require.Equal(t, first, d.WorkflowExecutionInfo.FirstRunId)
 }

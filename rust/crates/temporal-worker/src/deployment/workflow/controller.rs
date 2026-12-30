@@ -183,7 +183,7 @@ fn rate_poll(
     dispatch: f64,
     backlog: u64,
     now: i64,
-    (low,high):(i64,i64),
+    (low, high): (i64, i64),
 ) -> Result<(Value, Option<i64>), Error> {
     let current = prior["worker_count"]
         .as_i64()
@@ -250,7 +250,7 @@ fn register(
     {
         return Err("expected disposable deployment namespace".into());
     }
-    let polling = resize && write.is_some() && std::env::var("BOUNDS_POLL").as_deref()==Ok("1");
+    let polling = resize && write.is_some() && std::env::var("BOUNDS_POLL").as_deref() == Ok("1");
     let recovery = resize && std::env::var("RESIZE_RECOVERY").as_deref() == Ok("1");
     for action in [CHECK, REGISTER].into_iter().chain(timers.then_some(PULL)) {
         let scope = namespace.clone();
@@ -888,7 +888,7 @@ mod tests {
                 case["dispatch"].as_f64().unwrap(),
                 case["backlog"].as_u64().unwrap(),
                 now,
-                (1,4),
+                (1, 4),
             )
             .unwrap();
             assert_eq!(status["worker_count"], case["planned"], "{case}");
