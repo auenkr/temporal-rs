@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -23,11 +24,42 @@ type connectionLoss struct {
 }
 
 // rustWorkerParts turns on parts of the Rust Worker, which has none by default. Go ignores them.
-func rustWorkerParts(plugin string) []string {
+func rustWorkerParts(t *testing.T, plugin string) []string {
+	t.Helper()
 	if rustWorkerReadsVisibility(plugin) {
-		return []string{"TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE=evals-schedule-unknown", "TEMPORAL_WORKER_BUILD_ID_DRY_RUN=1"}
+		return []string{"TEMPORAL_SERVER_CONFIG_FILE_PATH=" + configWithoutTLS(t), "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE=evals-schedule-unknown", "TEMPORAL_WORKER_BUILD_ID_DRY_RUN=1"}
 	}
 	return []string{"TEMPORAL_WORKER_BATCH_NAMESPACE=pools-batch"}
+}
+
+// configWithoutTLS writes the default configuration without the TLS sections of the databases, which
+// are disabled. The scanners of the Rust Worker refuse to run if there are any.
+func configWithoutTLS(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile("../../../go/common/config/config_template_embedded.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const section = "                tls:"
+	var kept strings.Builder
+	removed, inside := 0, false
+	for line := range strings.Lines(string(data)) {
+		if strings.TrimRight(line, "\n") == section {
+			removed, inside = removed+1, true
+			continue
+		}
+		if inside = inside && strings.HasPrefix(line, "                    "); !inside {
+			kept.WriteString(line)
+		}
+	}
+	if removed == 0 {
+		t.Fatal("the default configuration has no TLS sections")
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(kept.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 // rustWorkerReadsVisibility tells whether the Rust Worker opens a visibility pool. Go's always does,

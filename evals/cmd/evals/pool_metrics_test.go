@@ -156,10 +156,11 @@ func checkPools(t *testing.T, impl, service string, pools poolReading, lost bool
 }
 
 // poolEnvironment changes some limits, so that the values are not just the defaults.
-func poolEnvironment(plugin, service string) []string {
+func poolEnvironment(t *testing.T, plugin, service string) []string {
+	t.Helper()
 	env := []string{"PROMETHEUS_ENDPOINT=" + poolEndpoints[service]}
 	if service == "worker" {
-		env = append(env, rustWorkerParts(plugin)...)
+		env = append(env, rustWorkerParts(t, plugin)...)
 	}
 	if plugin == "sqlite" {
 		return env
@@ -218,7 +219,7 @@ func readPools(t *testing.T, plugin, impl string) poolRun {
 	defer cancel()
 	impls, serviceEnv := map[string]string{}, map[string][]string{}
 	for service := range poolEndpoints {
-		impls[service], serviceEnv[service] = impl, poolEnvironment(plugin, service)
+		impls[service], serviceEnv[service] = impl, poolEnvironment(t, plugin, service)
 	}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Binaries:   map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")},
