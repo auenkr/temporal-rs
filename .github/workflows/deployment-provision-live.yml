@@ -2,6 +2,10 @@ name: Isolated controller provisioning
 on:
   workflow_dispatch:
     inputs:
+      bounds_poll:
+        description: Poll simulated capacity under changed minimum and maximum settings
+        type: boolean
+        default: false
       resize_bounds:
         description: Change simulated registration bounds before the next poll
         type: boolean
@@ -58,7 +62,7 @@ jobs:
     timeout-minutes: 50
     services:
       postgres:
-        image: ${{ !(inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && 'postgres:17.5' || '' }}
+        image: ${{ !(inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
@@ -74,17 +78,19 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
-      RESIZE_BOUNDS: ${{ inputs.resize_bounds && '1' || '0' }}
+      BOUNDS_POLL: ${{ inputs.bounds_poll && '1' || '0' }}
+      RESIZE_BOUNDS: ${{ (inputs.bounds_poll || inputs.resize_bounds) && '1' || '0' }}
       RESIZE_RECOVERY: ${{ inputs.resize_recovery && '1' || '0' }}
+      PAIRED: ${{ (inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && '1' || '0' }}
       RESIZE_DRIFT: ${{ (inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && '1' || '0' }}
       RESIZE_INTERRUPT: ${{ (inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt) && '1' || '0' }}
-      CONTROLLER_RESIZE: ${{ (inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize) && '1' || '0' }}
+      CONTROLLER_RESIZE: ${{ (inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize) && '1' || '0' }}
       CONTROLLER_ACTIONS: ${{ inputs.controller_actions && '1' || '0' }}
-      CONTROLLER_TIMERS: ${{ (inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
+      CONTROLLER_TIMERS: ${{ (inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
       CONTROLLER_INTERRUPT: ${{ inputs.controller_interrupt && '1' || '0' }}
-      CONTROLLER_SWITCH: ${{ (inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
-      PROVISION_SCALING: ${{ (inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
-      PROVISION_RUST_CONTROLLER: ${{ (inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
+      CONTROLLER_SWITCH: ${{ (inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
+      PROVISION_SCALING: ${{ (inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
+      PROVISION_RUST_CONTROLLER: ${{ (inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results
@@ -101,6 +107,7 @@ jobs:
             evals/go.sum
       - working-directory: evals
         run: |
+          if [[ "$BOUNDS_POLL" == 1 && "$RESIZE_INTERRUPT" == 1 ]]; then exit 1; fi
           if [[ "$RESIZE_BOUNDS" == 1 && "$RESIZE_RECOVERY" == 1 ]]; then exit 1; fi
           if [[ "$CONTROLLER_TIMERS" == 1 && "$CONTROLLER_INTERRUPT" == 1 ]]; then exit 1; fi
           if [[ "$CONTROLLER_RESIZE" == 1 && "$CONTROLLER_ACTIONS" == 1 ]]; then exit 1; fi
@@ -149,7 +156,7 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Package fixture-only executables and build evidence
         id: package
-        if: env.RESIZE_DRIFT == '1'
+        if: env.PAIRED == '1'
         shell: bash
         run: |
           test "$(cat results/revision)" = "$GITHUB_SHA"
@@ -173,14 +180,14 @@ jobs:
           echo "checksum=$(sha256sum provision.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "bundle=provision-rollback-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: env.RESIZE_DRIFT == '1'
+        if: env.PAIRED == '1'
         with:
           name: ${{ steps.package.outputs.bundle }}
           path: provision.tar
           if-no-files-found: error
           retention-days: 2
       - name: Run single-peer lifecycle
-        if: env.RESIZE_DRIFT != '1'
+        if: env.PAIRED != '1'
         env:
           RESIZE_PEERS: mixed
         working-directory: evals
@@ -189,6 +196,15 @@ jobs:
           scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           ../bin/provision.test -test.run '^TestProvisionLive$' -test.v -test.timeout=10m | tee "$RESULTS/live.log"
           if [[ "$CONTROLLER_RESIZE" == 1 ]]; then
+            if [[ "$BOUNDS_POLL" == 1 ]]; then
+              test "$(grep -c 'verified switch ' "$RESULTS/live.log")" = 6
+              test "$(grep -c 'verified dual replay ' "$RESULTS/live.log")" = 6
+              test "$(find "$RESULTS" -name '*.resize' | wc -l)" = 2
+              test "$(find "$RESULTS" -name '*.bound' | wc -l)" = 5
+              grep -o 'verified configured poll=.*' "$RESULTS/live.log" > "$RESULTS/polls"
+              test "$(wc -l < "$RESULTS/polls")" = 4
+              exit 0
+            fi
             if [[ "$RESIZE_DRIFT" == 1 ]]; then
               test "$(grep -c 'verified stale rejection ' "$RESULTS/live.log")" = 2
               test "$(find "$RESULTS" -name '*.resize.stale' | wc -l)" = 2
@@ -259,14 +275,14 @@ jobs:
             test "$(grep -c 'verified rollback actions=' "$RESULTS/live.log")" = 2
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always() && (env.RESIZE_DRIFT != '1' || failure())
+        if: always() && (env.PAIRED != '1' || failure())
         with:
-          name: ${{ env.RESIZE_DRIFT == '1' && 'provision-build-failure' || 'provision-live' }}
+          name: ${{ env.PAIRED == '1' && 'provision-build-failure' || 'provision-live' }}
           path: results
 
   peers:
     needs: lifecycle
-    if: inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift
+    if: inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift
     strategy:
       fail-fast: false
       matrix:

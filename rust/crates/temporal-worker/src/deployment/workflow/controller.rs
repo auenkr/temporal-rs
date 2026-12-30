@@ -175,7 +175,7 @@ fn invoke_for_backlog(backlog: i64, elapsed_ms: i64) -> bool {
     (backlog > 2 && elapsed_ms >= 5000) || (backlog > 0 && elapsed_ms >= 600_000)
 }
 
-// One workflow queue, alpha=1, min=1, max=4 and at most two more workers per poll.
+// One workflow queue, alpha=1, scoped bounds and at most two more workers per poll.
 // Time comes from the stats activity. Replay consumes the recorded response.
 fn rate_poll(
     prior: &Value,
@@ -183,6 +183,7 @@ fn rate_poll(
     dispatch: f64,
     backlog: u64,
     now: i64,
+    (low,high):(i64,i64),
 ) -> Result<(Value, Option<i64>), Error> {
     let current = prior["worker_count"]
         .as_i64()
@@ -203,7 +204,7 @@ fn rate_poll(
     let desired = (load / 0.8)
         .ceil()
         .max((load + 0.5 * load.sqrt()).ceil())
-        .clamp(1.0, 4.0) as i64;
+        .clamp(low as f64, high as f64) as i64;
     let elapsed = |key: &str| now.saturating_sub(prior[key].as_i64().unwrap_or_default());
     let planned = if desired > current && elapsed("last_scale_up_time_ms") >= 2000 {
         status["last_scale_up_time_ms"] = json!(now);
@@ -249,6 +250,7 @@ fn register(
     {
         return Err("expected disposable deployment namespace".into());
     }
+    let polling = resize && write.is_some() && std::env::var("BOUNDS_POLL").as_deref()==Ok("1");
     let recovery = resize && std::env::var("RESIZE_RECOVERY").as_deref() == Ok("1");
     for action in [CHECK, REGISTER].into_iter().chain(timers.then_some(PULL)) {
         let scope = namespace.clone();
@@ -279,8 +281,8 @@ fn register(
                 .map_err(invalid)?;
                 validate(&groups,resize)?;
                 let bounds=groups.get("primary").and_then(|g|test_bounds(&g["scaling"]));
-                if bounds.is_some() && (write.is_none() || action==PULL){
-                    return Err(invalid("bounds require the private registration-only fixture"));
+                if bounds.is_some() && (write.is_none() || action==PULL && !polling){
+                    return Err(invalid("bounds require the private bounds fixture"));
                 }
                 let mut scaling = Groups::new();
                 let mut decisions = Vec::new();
@@ -299,8 +301,8 @@ fn register(
                             let n = prior["polls"].as_u64().unwrap_or_default();
                             let mut status = json!({"polls":n.saturating_add(1)});
                             if resize {
-                                let (arrival,dispatch,backlog)=if n==0 || recovery && n>=4 {(100.,2.,1000)}else if recovery && n>=2 {(2.,2.,0)}else{(0.,0.,0)};
-                                let (mut rate,count)=rate_poll(prior,arrival,dispatch,backlog,chrono::Utc::now().timestamp_millis())?;
+                                let (arrival,dispatch,backlog)=if polling {match n {0|3=>(0.,0.,0),1|2=>(100.,4.,1000),_=>return Err(invalid("unexpected bounds poll"))}}else if n==0 || recovery && n>=4 {(100.,2.,1000)}else if recovery && n>=2 {(2.,2.,0)}else{(0.,0.,0)};
+                                let (mut rate,count)=rate_poll(prior,arrival,dispatch,backlog,chrono::Utc::now().timestamp_millis(),bounds.unwrap_or((1,4)))?;
                                 rate["polls"]=json!(n.saturating_add(1));
                                 status=rate;
                                 if let Some(size)=count{
@@ -333,6 +335,7 @@ fn register(
                 }
                 if action == PULL {
                     let mut reply = json!({"scaling_status":scaling,"next_poll_seconds":80});
+                    if polling {reply["next_poll_seconds"]=json!(30);}
                     if recovery {
                         reply["next_poll_seconds"]=json!(if request["scaling_status"]["primary"]["polls"].as_u64().unwrap_or_default() >= 2 {30}else{40});
                     }
@@ -885,6 +888,7 @@ mod tests {
                 case["dispatch"].as_f64().unwrap(),
                 case["backlog"].as_u64().unwrap(),
                 now,
+                (1,4),
             )
             .unwrap();
             assert_eq!(status["worker_count"], case["planned"], "{case}");
