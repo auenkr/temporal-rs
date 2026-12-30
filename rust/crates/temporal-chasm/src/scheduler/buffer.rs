@@ -36,6 +36,7 @@ pub(super) fn supported(s: &SchedulerState, i: &InvokerState) -> bool {
         })
 }
 pub(super) fn importable(i: &InvokerState) -> bool {
+    let lone = matches!(i.buffered_starts.as_slice(), [pending] if pending.attempt == 1);
     let selected = matches!(i.buffered_starts.as_slice(), [pending, next, rest @ ..]
         if pending.attempt == 1
             && (next.attempt == 0 || (next.attempt == -1
@@ -47,7 +48,7 @@ pub(super) fn importable(i: &InvokerState) -> bool {
     let mut requests = std::collections::HashSet::new();
     let mut workflows = std::collections::HashSet::new();
     i.buffered_starts.iter().all(|b| {
-        (selected || unblocked || b.attempt == 0)
+        (lone || selected || unblocked || b.attempt == 0)
             && b.run_id.is_empty()
             && b.start_time.is_none()
             && !b.has_callback

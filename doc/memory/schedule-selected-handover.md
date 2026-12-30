@@ -75,3 +75,18 @@ passed on `60b29304c` (PostgreSQL, one iteration). The open-slot case and
 both controls passed against pinned Go. Go-to-Rust, Rust-to-Go and Rust-to-Rust
 each reported deferred index 2, two skips, and two ordered executions with
 matching payloads.
+
+## Live competition after importing only the leader
+
+The full-slot import case above already covers a stored waiter plus competing
+arrivals. At Go pin `6f1263af4`, Invoker.addTasks also schedules Execute for a
+lone attempt-1 start without advancing the processing mark. The instrumented
+manual import admits this singleton under the existing no-run, no-backoff
+and no-callback restrictions. Production migration remains unchanged.
+
+The `scheduler_patch` selector now pairs the fresh control with
+`scheduler_pending_patch`. Wait for the imported SKIP leader's reply to be
+held and check its unchanged mark and request before issuing any patches.
+Send SKIP, BUFFER_ONE, SKIP and BUFFER_ONE twice each with stable request IDs.
+Only the first BUFFER_ONE may wait. The original run must survive the patches
+and History replacement; replay after replacement must not add more starts.

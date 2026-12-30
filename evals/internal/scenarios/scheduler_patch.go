@@ -15,7 +15,12 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func SchedulerPatch(original string) Scenario { return schedulerScenario(original, "scheduler_patch") }
+func SchedulerPatch(original string) []Scenario {
+	return []Scenario{
+		schedulerScenario(original, "scheduler_patch"),
+		schedulerScenario(original, "scheduler_pending_patch"),
+	}
+}
 func triggerRequest(env *Env, ns, id string, policy enumspb.ScheduleOverlapPolicy) *schedulerpb.PatchScheduleRequest {
 	return &schedulerpb.PatchScheduleRequest{NamespaceId: ns, FrontendRequest: &workflowservice.PatchScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: uuid.NewString(), Patch: &schedulepb.SchedulePatch{TriggerImmediately: &schedulepb.TriggerImmediatelyRequest{OverlapPolicy: policy}}}}
 }
