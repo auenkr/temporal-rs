@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      EXPECT_HIT: 'false'
+      EXPECT_HIT: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -34,9 +34,3 @@ jobs:
           cat .go-server-tools/SHA256SUMS
           bin/temporal-server-go --help >/dev/null
           bin/temporal-sql-tool --help >/dev/null
-      # Only this disposable ref can read this branch-scoped test entry.
-      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
-        if: env.EXPECT_HIT == 'false'
-        with:
-          key: ${{ steps.pair.outputs.key }}
-          path: .go-server-tools
