@@ -59,7 +59,8 @@ impl RootBatch {
                         | WorkflowExecutionStatus::TimedOut
                 ) && !expected_successor.is_empty()
                     && cron_start(attrs);
-                let cron_tail = status == WorkflowExecutionStatus::Canceled && cron_start(attrs);
+                let cron_tail = status == WorkflowExecutionStatus::Canceled
+                    && (cron_start(attrs) || unlimited_cron_retry(attrs));
                 if (attrs.continued_execution_run_id.is_empty() && !cron_root)
                     || crate::time::from_proto_duration(attrs.first_workflow_task_backoff.as_ref())
                         <= crate::time::Duration::ZERO
@@ -389,11 +390,17 @@ fn missing_cron_retry(
     let Some(missing) = incoming.attempt.checked_add(1) else {
         return false;
     };
-    if missing > limit {
+    if limit < 0 || (limit > 0 && missing > limit) {
         return false;
     }
     let reset = missing == limit;
-    let expected = if reset { 1 } else { missing + 1 };
+    let expected = if reset {
+        1
+    } else if let Some(next) = missing.checked_add(1) {
+        next
+    } else {
+        return false;
+    };
     incoming.attempt > 1
         && incoming.new_execution_run_id == tail.continued_execution_run_id
         && incoming.last_running_clock > 0
@@ -402,7 +409,7 @@ fn missing_cron_retry(
         && tail.attempt == expected
         && owner.has_retry_policy
         && owner.retry_maximum_attempts == limit
-        && owner.new_execution_run_id.is_empty() == reset
+        && (limit == 0 || owner.new_execution_run_id.is_empty() == reset)
         && cron_run(tail)
         && tail.continued_failure.is_some()
         && tail.retry_policy == start.retry_policy
@@ -425,11 +432,20 @@ fn cron_retry_state(
     };
     if !retryable {
         RetryState::NonRetryableFailure
-    } else if start.attempt < policy.maximum_attempts {
+    } else if policy.maximum_attempts == 0 || start.attempt < policy.maximum_attempts {
         RetryState::InProgress
     } else {
         RetryState::MaximumAttemptsReached
     }
+}
+
+fn unlimited_cron_retry(start: &WorkflowExecutionStartedEventAttributes) -> bool {
+    start.initiator() == ContinueAsNewInitiator::Retry
+        && start
+            .retry_policy
+            .as_ref()
+            .is_some_and(|policy| policy.maximum_attempts == 0)
+        && cron_run(start)
 }
 
 fn cron_run(start: &WorkflowExecutionStartedEventAttributes) -> bool {
@@ -440,7 +456,7 @@ fn cron_run(start: &WorkflowExecutionStartedEventAttributes) -> bool {
             && !start.continued_execution_run_id.is_empty()
             && !start.cron_schedule.is_empty()
             && start.retry_policy.as_ref().is_some_and(|policy| {
-                start.attempt <= policy.maximum_attempts
+                (policy.maximum_attempts == 0 || start.attempt <= policy.maximum_attempts)
                     && is_retryable(
                         start.continued_failure.as_ref(),
                         &policy.non_retryable_error_types,
@@ -599,7 +615,7 @@ impl WorkflowApi {
         let retry_attempt = combined && successor && info.attempt > 1;
         let cron = scheduled && (info.attempt == 1 || retry_attempt) && (cron_task || cron_timer);
         let limit = info.retry_maximum_attempts;
-        if combined && (!cron || limit <= 0 || info.attempt > limit) {
+        if combined && (!cron || limit < 0 || (limit > 0 && info.attempt > limit)) {
             return Err(Error::NotPorted("unsupported cron retry policy"));
         }
         let cron_timeout = cron && cron_timer;
@@ -1415,7 +1431,42 @@ mod tests {
             assert!(!cron_run(&run));
         }
         run.retry_policy.as_mut().unwrap().maximum_attempts = 0;
+        assert!(cron_run(&run));
+        assert_eq!(cron_retry_state(&run, None), RetryState::InProgress);
+        run.retry_policy.as_mut().unwrap().maximum_attempts = -1;
         assert!(!cron_run(&run));
+    }
+
+    #[test]
+    fn unlimited_cron_retry_cannot_reset_by_exhaustion() {
+        let prior = WorkflowExecutionStartedEventAttributes {
+            initiator: ContinueAsNewInitiator::Retry as i32,
+            attempt: 8,
+            cron_schedule: "@every 3s".into(),
+            continued_execution_run_id: "previous".into(),
+            continued_failure: Some(Default::default()),
+            first_workflow_task_backoff: Some(prost_types::Duration {
+                seconds: 2,
+                nanos: 0,
+            }),
+            retry_policy: Some(Default::default()),
+            ..Default::default()
+        };
+        let mut child = WorkflowExecutionStartedEventAttributes {
+            attempt: 9,
+            continued_execution_run_id: "prior".into(),
+            ..prior.clone()
+        };
+        assert!(unlimited_cron_retry(&child));
+        assert!(follows_cron_failure(&prior, &child));
+        child.attempt = 1;
+        child.initiator = ContinueAsNewInitiator::CronSchedule as i32;
+        assert!(!follows_cron_failure(&prior, &child));
+        let mut absent = prior;
+        absent.retry_policy = None;
+        assert!(!unlimited_cron_retry(&absent));
+        let state = cron_retry_state(&absent, None);
+        assert_eq!(state, RetryState::RetryPolicyNotSet);
     }
 
     #[test]
