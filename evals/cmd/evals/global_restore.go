@@ -304,6 +304,9 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if offset == 0 && os.Getenv("FAILBACK_REVERSE_RECEIVER") != "" {
 		isolateHistory = true
 	}
+	if offset == 1000 && os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" {
+		isolateHistory = true
+	}
 	if offset == 0 && os.Getenv("PICKUP_DELIVERY") != "" {
 		isolateHistory = true
 		c.env = append(c.env, "PICKUP_GATE="+os.Getenv("RESULTS"))
