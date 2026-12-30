@@ -625,7 +625,6 @@ mod tests {
                 WorkflowExecutionTimedOutEventAttributes {
                     retry_state: retry as i32,
                     new_execution_run_id: next.into(),
-                    ..Default::default()
                 },
             );
             RootBatch::RunTimeout.validate(&[close], WorkflowExecutionStatus::TimedOut, 3, expected)
