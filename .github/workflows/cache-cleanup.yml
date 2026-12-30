@@ -1,0 +1,110 @@
+name: Hourly Actions cache cleanup
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report eligible caches without deleting them
+        type: boolean
+        default: true
+
+permissions:
+  actions: write
+
+concurrency:
+  group: hourly-actions-cache-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Sweep caches unused for more than ten hours
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name != 'schedule' && toJSON(inputs.dry_run) != 'false' }}
+        shell: python
+        run: |
+          import json
+          import os
+          from datetime import datetime, timedelta, timezone
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+
+          def api(method, suffix):
+              url = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/actions/caches{suffix}"
+              req = Request(url, method=method, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              })
+              with urlopen(req, timeout=30) as response:
+                  if method == "GET":
+                      return json.load(response)
+                  if response.status != 204:
+                      raise RuntimeError(f"Unexpected cache deletion status {response.status}")
+
+          def pages(request, **filters):
+              page = 1
+              while True:
+                  query = urlencode(dict(filters, per_page=100, page=page, sort="created_at", direction="asc"))
+                  batch = request("GET", "?" + query)["actions_caches"]
+                  yield from batch
+                  if len(batch) < 100:
+                      return
+                  page += 1
+
+          def clean(request, now, dry):
+              cutoff = now - timedelta(hours=10)
+              def stale(entry):
+                  return datetime.fromisoformat(entry["last_accessed_at"].replace("Z", "+00:00")) < cutoff
+
+              # Finish reading every page before our own deletions can shift offsets.
+              snapshot = {entry["id"]: entry for entry in pages(request)}
+              totals = {name: [0, 0] for name in ("scanned", "eligible", "refreshed", "gone", "would delete", "deleted")}
+              def record(name, entry):
+                  totals[name][0] += 1
+                  totals[name][1] += entry["size_in_bytes"]
+
+              try:
+                  for cid, original in snapshot.items():
+                      record("scanned", original)
+                      if not stale(original):
+                          continue
+                      record("eligible", original)
+                      # Key filtering also matches prefixes. Never delete by key.
+                      if type(cid) is not int or cid <= 0:
+                          raise ValueError("Invalid cache ID")
+                      current = next((row for row in pages(request, key=original["key"], ref=original["ref"])
+                                      if row["id"] == cid), None)
+                      if current is None:
+                          record("gone", original)
+                          continue
+                      if any(current[k] != original[k] for k in ("key", "ref", "last_accessed_at")) or not stale(current):
+                          record("refreshed", original)
+                          continue
+                      if dry:
+                          record("would delete", current)
+                          continue
+                      try:
+                          request("DELETE", f"/{cid}")
+                      except HTTPError as exc:
+                          if exc.code != 404:
+                              raise
+                          record("gone", current)
+                      else:
+                          record("deleted", current)
+              finally:
+                  report = [f"### Actions caches · {'dry run' if dry else 'cleanup'}",
+                            f"Last access strictly before {cutoff.isoformat()}", "",
+                            "| Category | Entries | Bytes |", "| --- | ---: | ---: |"]
+                  report.extend(f"| {name} | {count} | {size} |" for name, (count, size) in totals.items())
+                  print("\n".join(report))
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+                      print("\n".join(report), file=out)
+              return totals
+
+          clean(api, datetime.now(timezone.utc), os.environ["DRY_RUN"] != "false")
