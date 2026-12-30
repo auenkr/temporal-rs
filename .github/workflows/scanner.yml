@@ -139,7 +139,7 @@ jobs:
         run: echo "scenarios=$SCENARIOS" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 3
+          fetch-depth: 5
           submodules: true
           persist-credentials: false
       - name: Verify scanner matrix equivalence against 75d8399a7
@@ -156,7 +156,8 @@ jobs:
           assert value(old, "scenario") == "fromJSON(" + scenarios + ")"
           assert value(new, "scenario") == "fromJSON(needs.rust-tools.outputs.scenarios)"
           assert old.split("  compare:")[0] == new.split("  go-tools:")[0]
-          assert old.split("      - name: Install separate history inventory schema")[1] == new.split("      - name: Install separate history inventory schema")[1].replace("            rustup toolchain install --no-self-update\n", "")
+          marker = "\n      - name: Install separate history inventory schema\n"
+          assert old.split(marker)[1] == new.split(marker)[1].replace("            rustup toolchain install --no-self-update\n", "")
           for group in re.findall(r"'(\[.*?\])'", scenarios):
               cases = json.loads(group)
               required = set(cases) & {"server", "history-server", "history-disabled", "history-shutdown"}
