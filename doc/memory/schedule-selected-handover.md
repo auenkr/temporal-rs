@@ -158,9 +158,16 @@ resume and non-manual batches. If an automatic action is already due,
 the generator fails before advancing past it; dispatching that action is
 not covered here. Production admission is unchanged.
 
-`scheduler_pending_budget` in `scheduler_patch` repeats the held-reply
+The dedicated `scheduler_pending_budget` selector repeats the held-reply
 resume/pause/resume and stale-token checks with two automatic actions left.
 The hourly fixture uses a half-hour phase near the top of the hour to keep
 the comparison before the next tick. Inspect the persisted action cursor,
 task watermark, two future times and next wake while resumed and after
 both manual completions. Final Go Describe must also show two future times.
+
+[Actions 52819519422](https://github.com/auenkr/temporal-rs/actions/runs/52819519422)
+on `a44eaedcf` passed the budget case including all three handover directions.
+The grouped run failed in the separate `scheduler_pending_patch` Rust-to-Rust
+control waiting 90 seconds for stale write rejection. Keep the original patch
+group intact and run the budget case alone with the same transport overlay,
+instrumented Rust build and History-only comparison.

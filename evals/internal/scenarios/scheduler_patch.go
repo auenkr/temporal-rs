@@ -21,8 +21,10 @@ func SchedulerPatch(original string) []Scenario {
 		schedulerScenario(original, "scheduler_pending_patch"),
 		schedulerScenario(original, "scheduler_pending_update"),
 		schedulerScenario(original, "scheduler_pending_resume"),
-		schedulerScenario(original, "scheduler_pending_budget"),
 	}
+}
+func SchedulerPendingBudget(original string) Scenario {
+	return schedulerScenario(original, "scheduler_pending_budget")
 }
 func triggerRequest(env *Env, ns, id string, policy enumspb.ScheduleOverlapPolicy) *schedulerpb.PatchScheduleRequest {
 	return &schedulerpb.PatchScheduleRequest{NamespaceId: ns, FrontendRequest: &workflowservice.PatchScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: uuid.NewString(), Patch: &schedulepb.SchedulePatch{TriggerImmediately: &schedulepb.TriggerImmediatelyRequest{OverlapPolicy: policy}}}}
