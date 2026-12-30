@@ -5,7 +5,7 @@ on:
       reuse_outcomes:
         description: Closed root outcomes to compare when existing_snapshot is enabled
         type: choice
-        options: [terminated, completed, failed, completed_and_failed]
+        options: [terminated, completed, failed, completed_and_failed, canceled, timed_out, canceled_and_timed_out]
         default: terminated
       existing_snapshot:
         description: Replay duplicate and stale snapshots across standby History replacement
@@ -49,7 +49,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        outcome: ${{ fromJSON(inputs.existing_snapshot && inputs.reuse_outcomes == 'completed_and_failed' && '["completed","failed"]' || inputs.existing_snapshot && inputs.reuse_outcomes == 'completed' && '["completed"]' || inputs.existing_snapshot && inputs.reuse_outcomes == 'failed' && '["failed"]' || '["terminated"]') }}
+        outcome: >-
+          ${{ fromJSON(!inputs.existing_snapshot && '["terminated"]'
+            || inputs.reuse_outcomes == 'completed_and_failed' && '["completed","failed"]'
+            || inputs.reuse_outcomes == 'canceled_and_timed_out' && '["canceled","timed_out"]'
+            || format('[{0}]', toJSON(inputs.reuse_outcomes))) }}
         standby_shards: ${{ fromJSON(inputs.mapped_closed_state && !inputs.existing_snapshot && '[2,8]' || '[4]') }}
         peers: ${{ fromJSON((inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go"]' || '["go","sender"]') }}
     services:

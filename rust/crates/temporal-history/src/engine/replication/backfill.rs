@@ -168,6 +168,8 @@ pub(super) async fn reusable_closed_root(
             WorkflowExecutionStatus::Terminated
                 | WorkflowExecutionStatus::Completed
                 | WorkflowExecutionStatus::Failed
+                | WorkflowExecutionStatus::Canceled
+                | WorkflowExecutionStatus::TimedOut
         )
         || run.run_id != request.run_id
         || info.first_execution_run_id != request.run_id

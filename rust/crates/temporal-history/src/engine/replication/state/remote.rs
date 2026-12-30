@@ -34,8 +34,10 @@ impl RootBatch {
                 if attrs.continued_execution_run_id.is_empty()
                     || crate::time::from_proto_duration(attrs.first_workflow_task_backoff.as_ref())
                         <= crate::time::Duration::ZERO
-                    || (status != WorkflowExecutionStatus::Completed
-                        && expected_successor.is_empty())
+                    || (expected_successor.is_empty()
+                        && status != WorkflowExecutionStatus::Completed
+                        && !(status == WorkflowExecutionStatus::Failed
+                            && attrs.initiator() == ContinueAsNewInitiator::Workflow))
                 {
                     return Err(invalid());
                 }
@@ -209,11 +211,12 @@ impl WorkflowApi {
         if !info.successor_run_id.is_empty() && info.successor_run_id != info.new_execution_run_id {
             return Err(Error::NotPorted("unsupported snapshot successor identity"));
         }
-        let chain =
-            linked || successor || execution.status() == WorkflowExecutionStatus::ContinuedAsNew;
+        let status = execution.status();
+        let chain = linked || successor || status == WorkflowExecutionStatus::ContinuedAsNew;
+        let failed_tail = successor && !linked && status == WorkflowExecutionStatus::Failed;
         if chain
             && (fork
-                || (!linked && execution.status() != WorkflowExecutionStatus::Completed)
+                || (!linked && !failed_tail && status != WorkflowExecutionStatus::Completed)
                 || !info.transition_history.is_empty()
                 || execution.first_execution_run_id != info.first_execution_run_id
                 || info.original_execution_run_id != execution.run_id
@@ -370,6 +373,7 @@ impl WorkflowApi {
             || start.original_execution_run_id != execution.run_id
             || start.first_execution_run_id != info.first_execution_run_id
             || (successor && !valid_successor(start, info, &execution.run_id))
+            || (failed_tail && start.initiator() != ContinueAsNewInitiator::Workflow)
             || (!successor && !start.continued_execution_run_id.is_empty())
         {
             return Err(Error::invalid_argument("snapshot start identity mismatch"));
@@ -540,6 +544,30 @@ mod tests {
     }
 
     #[test]
+    fn delayed_failed_tail_requires_workflow_initiator() {
+        let check = |initiator: ContinueAsNewInitiator| {
+            let start = event(
+                1,
+                WorkflowExecutionStartedEventAttributes {
+                    continued_execution_run_id: "previous".into(),
+                    initiator: initiator as i32,
+                    first_workflow_task_backoff: Some(prost_types::Duration {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                    ..Default::default()
+                },
+            );
+            RootBatch::Start.validate(&[start], WorkflowExecutionStatus::Failed, 5, "")
+        };
+        assert_eq!(
+            check(ContinueAsNewInitiator::Workflow).unwrap(),
+            RootBatch::DelayedSchedule
+        );
+        assert!(check(ContinueAsNewInitiator::Retry).is_err());
+    }
+
+    #[test]
     fn reject_inconsistent_snapshot_successors() {
         let done = event(
             4,
@@ -573,6 +601,10 @@ mod tests {
         assert!(check("next", RetryState::InProgress, "other").is_err());
         assert!(check("", RetryState::InProgress, "").is_err());
         assert!(check("next", RetryState::Unspecified, "next").is_err());
+        assert_eq!(
+            check("", RetryState::NonRetryableFailure, "").unwrap(),
+            RootBatch::Closed
+        );
         let orphan = event(
             5,
             WorkflowExecutionContinuedAsNewEventAttributes {

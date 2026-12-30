@@ -5,6 +5,11 @@ on:
     branches: [t3/history-state-backfill, t3/history-state-closed-roots, t3/history-state-task-chains, t3/history-state-successors, t3/history-state-multihop, t3/history-state-orders, wip/m2-history-receiver, wip/m2-receiver-verified, t3/history-state-safety, wip/m2-history-safety, t3/history-state-running, wip/m2-history-running, t3/history-state-commit, wip/m2-history-commit, t3/history-state-open, wip/m2-join-coverage, t3/history-state-inflight, wip/m2-delayed-guards, t3/history-state-tokens, wip/m2-token-guards]
     paths: ['rust/**', 'evals/**', '.github/workflows/history-state-backfill.yml']
   workflow_dispatch:
+    inputs:
+      failed_tail:
+        description: Only Continue-As-New chains ending in a terminal failure
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -25,7 +30,9 @@ jobs:
             evals/go.sum
       - uses: ./.github/actions/go-server-tools
       - working-directory: evals
-        run: go build -o ../bin/evals ./cmd/evals
+        run: |
+          test -z "$(gofmt -d cmd/evals/state_backfill.go | tee /dev/stderr)"
+          go build -o ../bin/evals ./cmd/evals
       - run: tar -czf backfill-go.tgz bin
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -65,7 +72,7 @@ jobs:
       fail-fast: false
       matrix:
         peers: [go, receiver]
-        token_case: [baseline, restart, promote]
+        token_case: ${{ fromJSON(inputs.failed_tail && '["failed-tail"]' || '["baseline","restart","promote"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
