@@ -1,9 +1,15 @@
 name: History tiered replication acknowledgement
 on:
+  push:
+    branches: [t3/codex-history-lane-ack]
   workflow_dispatch:
     inputs:
       swap_sender:
         description: Replace active History with the other implementation before replay
+        type: boolean
+        default: false
+      restart_sender:
+        description: Restart the same sender process after warm replay (swap takes precedence)
         type: boolean
         default: false
 permissions:
@@ -15,7 +21,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: [go, sender]
+        include:
+          - peers: go
+            swap: false
+          - peers: sender
+            swap: false
+          - peers: go
+            swap: true
     services:
       postgres:
         image: postgres:17.5
@@ -39,8 +51,9 @@ jobs:
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
       TIERED_PAUSE_LOW: 'true'
-      TIERED_SENDER_SWAP: ${{ inputs.swap_sender }}
-      NATIVE_SOURCE_SWAP: ${{ inputs.swap_sender && matrix.peers || '' }}
+      TIERED_SENDER_SWAP: ${{ matrix.swap }}
+      TIERED_SENDER_RESTART: 'true'
+      NATIVE_SOURCE_SWAP: ${{ matrix.peers }}
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
       DYNAMIC_CONFIG: config/global-restore.yaml
     steps:
@@ -59,7 +72,7 @@ jobs:
           mkdir -p "$RESULTS"
           go build -o ../bin/evals ./cmd/evals
       - name: Build Rust History for either side of replacement
-        if: matrix.peers == 'sender' || inputs.swap_sender
+        if: matrix.peers == 'sender' || matrix.swap
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
@@ -74,10 +87,13 @@ jobs:
           printf '\nhistory.enableTransitionHistory:\n  - value: false\nhistory.EnableReplicationTaskTieredProcessing:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
           cp "$DYNAMIC_CONFIG" "$RESULTS/"
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/tiered.log"
-          test "$(grep -c '^tiered SQL epoch=' "$RESULTS/tiered.log")" = 3
           grep -F 'paused LOW advanced' "$RESULTS/tiered.log"
-          if [[ "$TIERED_SENDER_SWAP" == true ]]; then
+          if [[ "$TIERED_SENDER_SWAP" == true || "$TIERED_SENDER_RESTART" == true ]]; then
+            test "$(grep -c '^tiered SQL epoch=' "$RESULTS/tiered.log")" = 4
             grep -F 'delivery history ' "$RESULTS/tiered.log"
+            grep -F 'tiered warm tip=2 cold tip=3' "$RESULTS/tiered.log"
+          else
+            test "$(grep -c '^tiered SQL epoch=' "$RESULTS/tiered.log")" = 3
           fi
           grep -F 'direct History replay' "$RESULTS/tiered.log"
           grep -F 'native ack epoch=' "$RESULTS/tiered.log"
@@ -92,9 +108,10 @@ jobs:
           cat "$RUNNER_TEMP/go.diff"
           cd rust
           rustfmt --edition 2024 --check crates/temporal-history/src/handler/replication.rs
+          rustfmt --edition 2024 --check crates/temporal-persistence/src/manager/execution.rs
           test ! -s "$RUNNER_TEMP/go.diff"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: tiered-${{ matrix.peers }}
+          name: tiered-${{ matrix.peers }}-${{ matrix.swap }}
           path: results

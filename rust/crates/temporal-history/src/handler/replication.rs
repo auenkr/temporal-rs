@@ -15,6 +15,7 @@ use temporal_common::cache::{Lru, Options};
 use temporal_common::shard::{compatible, verify_shard_mapping, workflow_shard};
 use temporal_dynamicconfig::keys::ENABLE_REPLICATION_TASK_TIERED_PROCESSING;
 use temporal_persistence::manager::history::ReadHistoryBranchRequest;
+use temporal_persistence::manager::xdc_cache::XdcCacheKey;
 use temporal_persistence::types::{WorkflowKeyRequest, workflow_archetype_id};
 use temporal_persistence::version_history;
 use temporal_proto::temporal::server::api::enums::v1::TaskPriority;
@@ -546,20 +547,36 @@ impl Sender {
             return Ok(None);
         }
         let key = task.workflow_key;
-        let next_event_id = history.next_event_id;
         let mut payload = HistoryReader {
             shard: &*self.shard,
         }
         .read(key, history, task.task_id, task.visibility_time)
         .await?;
         payload.raw_task_info = raw;
-        if self.lanes.len() == 2
+        if let Some(raw) = &payload.raw_task_info
             && let Some(Attributes::HistoryTaskAttributes(attrs)) = &mut payload.attributes
             && attrs.base_execution_info.is_none()
             && attrs.new_run_id.is_empty()
+            && let Some(events) = &attrs.events
             && let [item] = attrs.version_history_items.as_mut_slice()
+            && item.event_id >= raw.next_event_id
+            && let Some(batch) = services.execution_manager.cached_xdc_batch(&XdcCacheKey {
+                namespace_id: raw.namespace_id.clone(),
+                workflow_id: raw.workflow_id.clone(),
+                run_id: raw.run_id.clone(),
+                min_event_id: raw.first_event_id,
+                version: raw.version,
+            })
+            && batch.next_event_id == raw.next_event_id
+            && batch.base_workflow_info.is_none()
+            && let [blob] = batch.event_blobs.as_slice()
+            && blob.encoding_type as i32 == events.encoding_type
+            && blob.data[..] == events.data[..]
+            && let [cached] = batch.version_history_items.as_slice()
+            && cached.version == item.version
+            && cached.event_id == raw.next_event_id - 1
         {
-            item.event_id = next_event_id - 1;
+            item.event_id = cached.event_id;
         }
         Ok(Some(payload))
     }

@@ -523,6 +523,10 @@ impl WorkflowMutableState {
 }
 
 impl ExecutionManager {
+    pub fn cached_xdc_batch(&self, key: &XdcCacheKey) -> Option<XdcCacheValue> {
+        self.options.xdc_cache.as_ref()?.get(key)
+    }
+
     pub fn new(store: Arc<dyn ExecutionStore>, calls: Calls, options: ExecutionOptions) -> Self {
         Self {
             store,

@@ -33,6 +33,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	}
 	defaults := os.Getenv("NATIVE_STANDBY") == "true"
 	swapSender := os.Getenv("TIERED_SENDER_SWAP") == "true"
+	coldSender := swapSender || os.Getenv("TIERED_SENDER_RESTART") == "true"
 	limit := 90 * time.Second
 	if defaults {
 		limit = 7 * time.Minute
@@ -55,7 +56,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 		return err
 	}
 	req := smokeStartRequest(name)
-	if defaults || swapSender {
+	if defaults || coldSender {
 		req.WorkflowExecutionTimeout = durationpb.New(20 * time.Minute)
 	}
 	req.WorkflowId = shardOnePrefixed(desc.NamespaceInfo.Id, "native-")
@@ -127,7 +128,7 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 				if task.Priority != enums.TASK_PRIORITY_HIGH {
 					return nil, fmt.Errorf("unexpected task priority %v", task.Priority)
 				}
-				if swapSender {
+				if coldSender {
 					raw := task.RawTaskInfo
 					if raw == nil || raw.TaskId != task.SourceTaskId || raw.TaskType != enums.TASK_TYPE_REPLICATION_HISTORY ||
 						raw.NamespaceId != attrs.NamespaceId || raw.WorkflowId != attrs.WorkflowId || raw.RunId != attrs.RunId ||
@@ -189,13 +190,28 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if tiered {
 		next = split[0]
 	}
-	if swapSender {
+	if coldSender {
 		if !pauseLow || signal == nil || len(active.peers) != 2 || os.Getenv("NATIVE_SOURCE_SWAP") == "" {
 			return fmt.Errorf("tiered replacement requires isolated active History and split signal checkpoint")
 		}
+		if _, err := source.CloseShard(ctx, &history.CloseShardRequest{ShardId: 1}); err != nil {
+			return err
+		}
+		warm, err := read()
+		if err != nil || !proto.Equal(first, warm) {
+			return fmt.Errorf("warm replay changed before cold restart: %v", err)
+		}
+		warmEpoch, cursor, err := pollCheckpoint(ctx)
+		if err != nil || warmEpoch <= epoch || cursor != next {
+			return fmt.Errorf("warm epoch %d->%d checkpoint %d->%d: %v", epoch, warmEpoch, next, cursor, err)
+		}
+		epoch = warmEpoch
 		from, to := "go", "rust"
 		if os.Getenv("RESTORE_RUST_PEERS") == "sender" {
 			from, to = "rust", "go"
+		}
+		if !swapSender {
+			to = from
 		}
 		if err := replaceDeliveryPeer(ctx, active, from, to, "tiered-replacement", 0, "history", "7234"); err != nil {
 			return err
@@ -214,9 +230,10 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	if err != nil {
 		return fmt.Errorf("replay task %d: %w", first.SourceTaskId, err)
 	}
-	if swapSender && os.Getenv("RESTORE_RUST_PEERS") == "sender" {
+	if coldSender {
 		items := first.GetHistoryTaskAttributes().VersionHistoryItems
-		if len(items) != 1 || items[0].EventId != 2 || signal.RawTaskInfo.NextEventId != 4 {
+		if len(items) != 1 || items[0].EventId != 2 || first.RawTaskInfo.FirstEventId != 1 || first.RawTaskInfo.NextEventId != 3 ||
+			signal.RawTaskInfo.FirstEventId != 3 || signal.RawTaskInfo.NextEventId != 4 {
 			return fmt.Errorf("unexpected original version history %v", items)
 		}
 		first = proto.Clone(first).(*replication.ReplicationTask)
@@ -224,6 +241,9 @@ func nativeStream(ctx context.Context, active, standby *restoreCluster, name str
 	}
 	if !proto.Equal(first, replay) {
 		return fmt.Errorf("unacknowledged task changed: want %v got %v", first, replay)
+	}
+	if coldSender {
+		fmt.Printf("tiered warm tip=2 cold tip=3 unchanged raw range=[%d,%d) signal=%d\n", replay.RawTaskInfo.FirstEventId, replay.RawTaskInfo.NextEventId, signal.SourceTaskId)
 	}
 	current, cursor, err := pollCheckpoint(ctx)
 	if err != nil || current <= epoch || cursor != next {
