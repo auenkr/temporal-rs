@@ -545,3 +545,36 @@ Before and after takeover it found exactly one request-keyed standby entry
 with zero attempts. The same callback and registration timestamp survived
 through tick 4 with one successful attempt, no duplicate and no backoff.
 The mixed registrations were at 07:51:20.014422820 and 07:52:40.012857894 UTC.
+
+## Receiver provenance and registration replay
+
+There is no verified scheduler-origin field on the current start path.
+Pinned Go's invoker_tasks.go sends a public StartWorkflowExecution. Frontend
+validates the internal callback namespace and business ID, then forwards a
+historyservice.StartWorkflowExecutionRequest (request_response.proto:67).
+That message carries no scheduler dispatch attestation. Rust History's
+workflow_methods! in handler.rs passes the decoded body to the engine.
+The public identity, request ID and callback envelope are not proof that a
+specific pending scheduler action authorized a new target.
+
+Existing trusted cases cannot be reused for an initial registration:
+mutable_state/callbacks/mutation.rs validates a persisted options-update
+attachment or a prior run's standby callback on retry. Neither exists for
+a new run. engine/start.rs builds new_run before checking request_ids on
+the current-execution conflict. An idempotent response is evidence of an
+existing start, not authorization to create a new one. Keep registration
+gated until a server-only origin or owner-verified pending action binds the
+namespace, exact schedule run, request and target across shards, with a
+replay rule after the original action has been acknowledged.
+
+The negative control uses a fresh target under the counted prefix and a
+foreign namespace in the callback reference. Rejection here is by Go
+Frontend, not proof of same-namespace provenance enforcement by History.
+
+[Focused run 52927339532](https://github.com/auenkr/temporal-rs/actions/runs/52927339532)
+passed at `db22a9c86`. Go→Go, Go→Rust and Rust→Go each returned
+InvalidArgument for the foreign registration. Replaying the original target,
+request ID and callback returned the original run. The immediate post-replay
+read still found one target and one unchanged standby registration. Through
+tick 4 there was one successful leader delivery and exactly two scheduled
+executions with zero budget. No production defaults or guards changed.
