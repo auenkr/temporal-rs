@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/frontend-query-peer.yml
       - evals/cmd/evals/frontend_gateway_peer.go
+      - evals/cmd/evals/frontend_gateway_history.go
       - evals/cmd/evals/frontend_gateway_stall.go
 permissions:
   contents: read
@@ -71,27 +72,41 @@ jobs:
         run: |
           cargo build --locked -p temporal-server
           install -Dm755 target/debug/temporal-server "$RUST_SERVER"
-      - name: Compare live Frontends with fixed Go History and Matching
+      - name: Compare live Frontends across History and Matching combinations
         working-directory: evals
         shell: bash
         run: |
           source scripts/frontend-databases.sh
           failed=0
-          for arm in go rust; do
-            export FRONTEND_IMPL="$arm"
-            frontend_databases query_peer "$arm"
-            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-            if ! ../bin/evals run -label "$arm" -iterations 1 -out "$RESULTS/$arm.json" -logs "$RUNNER_TEMP/log-$arm" 2>&1 | tee "$RESULTS/$arm.trace"; then
+          root="$RESULTS"
+          for pair in go_go rust_go go_rust rust_rust; do
+            export HISTORY_IMPL="${pair%_*}" MATCHING_IMPL="${pair#*_}" RESULTS="$root/$pair"
+            mkdir -p "$RESULTS"
+            pair_failed=0
+            for arm in go rust; do
+              export FRONTEND_IMPL="$arm"
+              frontend_databases "query_peer_$pair" "$arm"
+              bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+              trace="$RESULTS/$arm.trace"
+              if ! ../bin/evals run -label "$arm" -iterations 1 -out "$RESULTS/$arm.json" -logs "$RUNNER_TEMP/log-$pair-$arm" 2>&1 | tee "$trace"; then
+                pair_failed=1
+                continue
+              fi
+              grep -E "^gateway-history fixed-history=$HISTORY_IMPL pid=[0-9]+ matching=$MATCHING_IMPL " "$trace"
+              test "$(grep -c "^gateway-cancel frontend=$arm " "$trace")" = 2
+              test "$(grep -c '^gateway-delivery ' "$trace")" = 6
+              if [[ "$pair" == go_go ]]; then
+                test "$(grep -c '^gateway-peer ' "$trace")" = 3
+              fi
+              test "$(grep -c '^gateway-stall recovery ' "$trace")" = 4
+              grep -F 'gateway-stall completed' "$trace"
+            done
+            if [[ "$pair_failed" == 1 ]] || ! ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"; then
+              echo "::error::Query comparison failed for History=$HISTORY_IMPL Matching=$MATCHING_IMPL"
               failed=1
-              continue
             fi
-            test "$(grep -c '^gateway-cancel ' "$RESULTS/$arm.trace")" = 2
-            test "$(grep -c '^gateway-peer ' "$RESULTS/$arm.trace")" = 3
-            test "$(grep -c '^gateway-stall recovery ' "$RESULTS/$arm.trace")" = 4
-            grep -F 'gateway-stall completed' "$RESULTS/$arm.trace"
           done
           test "$failed" = 0
-          ../bin/evals compare "$RESULTS/go.json" "$RESULTS/rust.json"
       - name: Check formatting
         if: always()
         run: |

@@ -54,10 +54,11 @@ func stalledGatewayQuery(ctx context.Context, peer client.Client, options client
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	routes := make(chan string, 16)
+	observePeer := os.Getenv("GATEWAY_QUERY_PEER") == "true"
 	late := make(chan lateQueryResult, 4)
 	observe := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		err := invoke(ctx, method, req, reply, cc, opts...)
-		if task, ok := reply.(*wf.PollWorkflowTaskQueueResponse); services != nil && ok && err == nil && task.Query != nil {
+		if task, ok := reply.(*wf.PollWorkflowTaskQueueResponse); (services != nil || observePeer) && ok && err == nil && task.Query != nil {
 			routes <- req.(*wf.PollWorkflowTaskQueueRequest).TaskQueue.Name
 		}
 		if q, ok := req.(*wf.RespondQueryTaskCompletedRequest); ok {
@@ -133,7 +134,7 @@ func stalledGatewayQuery(ctx context.Context, peer client.Client, options client
 	}{
 		{"cancel-sticky", 0}, {"sticky", 250}, {"sticky", 750}, {"expired", 250}, {"normal", 750}, {"cancel-normal", 0},
 	} {
-		if test.ms == 0 && os.Getenv("GATEWAY_QUERY_PEER") != "true" {
+		if test.ms == 0 && !observePeer {
 			continue
 		}
 		var binding stickyBinding
@@ -162,11 +163,31 @@ func stalledGatewayQuery(ctx context.Context, peer client.Client, options client
 		}
 		header := fmt.Sprintf("%dm", test.ms)
 		gate := queryBarrier{make(chan time.Time, 1), make(chan struct{}), test.mode + "-" + header}
+		if observePeer {
+			for len(routes) > 0 {
+				<-routes
+			}
+		}
+		checkRoute := func() {
+			if !observePeer {
+				return
+			}
+			select {
+			case got := <-routes:
+				normal := test.mode == "normal" || test.mode == "cancel-normal"
+				fmt.Printf("gateway-delivery answer=%s queue=%q normal=%t\n", gate.answer, got, got == queue)
+				if got == "" || (got == queue) != normal {
+					mismatch = errors.Join(mismatch, fmt.Errorf("unexpected delivery queue for %s", gate.answer))
+				}
+			default:
+				mismatch = errors.Join(mismatch, fmt.Errorf("missing delivery for %s", gate.answer))
+			}
+		}
 		gates <- gate
 		if test.ms == 0 {
-			if err := cancelWorkerQuery(ctx, peer, id, run.GetRunID(), gate, late, frontend); err != nil {
-				return err
-			}
+			err := cancelWorkerQuery(ctx, peer, id, run.GetRunID(), gate, late, frontend)
+			checkRoute()
+			mismatch = errors.Join(mismatch, err)
 			if err := ready(); err != nil {
 				return err
 			}
@@ -198,6 +219,7 @@ func stalledGatewayQuery(ctx context.Context, peer client.Client, options client
 			return fmt.Errorf("missing late submission %s: %w", header, ctx.Err())
 		}
 		var compact bytes.Buffer
+		checkRoute()
 		if err := json.Compact(&compact, body); err != nil {
 			return err
 		}
