@@ -28,6 +28,11 @@ import (
 
 func legacyHistory(t *testing.T, ctx context.Context, c client.Client, id, run string) (*h.History, int, string) {
 	t.Helper()
+	return readLegacyHistory(t, ctx, c, id, run, false)
+}
+
+func readLegacyHistory(t *testing.T, ctx context.Context, c client.Client, id, run string, collision bool) (*h.History, int, string) {
+	t.Helper()
 	history := &h.History{}
 	revision := -1
 	next := ""
@@ -36,7 +41,9 @@ func legacyHistory(t *testing.T, ctx context.Context, c client.Client, id, run s
 		ev, err := it.Next()
 		require.NoError(t, err)
 		history.Events = append(history.Events, ev)
-		require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes(), "%s %s %s", id, run, ev)
+		if !collision {
+			require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes(), "%s %s %s", id, run, ev)
+		}
 		require.Nil(t, ev.GetWorkflowTaskTimedOutEventAttributes())
 		require.Nil(t, ev.GetActivityTaskFailedEventAttributes())
 		require.Nil(t, ev.GetActivityTaskTimedOutEventAttributes())
@@ -256,7 +263,7 @@ func checkLegacyRouting(t *testing.T, ctx context.Context, c client.Client, serv
 		}
 	}
 	nextQueues := append([]string(nil), families...)
-	if role == "current" {
+	if role == "current" && os.Getenv("DEPLOYMENT_ACK_SCHEDULE") == "normal" {
 		// A larger incoming build exercises a second propagation batch and
 		// separates the two builds' summary and acknowledgement signals.
 		for i := 0; i < 24; i++ {
@@ -520,6 +527,10 @@ func checkLegacySwitch(t *testing.T, ctx context.Context, c client.Client, queue
 
 	var manifest, targets, acknowledgements []string
 	var requests []string
+	schedule := os.Getenv("DEPLOYMENT_ACK_SCHEDULE")
+	equal := schedule == "serial" || schedule == "collision"
+	var received []string
+	var failures, runs int
 	queueChecks := 0
 	for _, id := range ids {
 		require.Equal(t, first[id], stateFirstRun(t, ctx, c, id))
@@ -544,7 +555,59 @@ func checkLegacySwitch(t *testing.T, ctx context.Context, c client.Client, queue
 			return v.Status == state().Versions["provider."+v.Version.BuildId].GetStatus()
 		}, 30*time.Second, time.Second)
 		for cursor := from[id]; cursor != stop; {
-			history, rev, next := legacyHistory(t, ctx, c, id, cursor)
+			collision := schedule == "collision" && id == parent && cursor != from[id]
+			history, rev, next := readLegacyHistory(t, ctx, c, id, cursor, collision)
+			if equal && id == parent {
+				var events []int64
+				var rejected *h.HistoryEvent
+				for _, ev := range history.Events {
+					if a := ev.GetWorkflowExecutionSignaledEventAttributes(); a.GetSignalName() == "propagation-complete" {
+						var ack d.PropagationCompletionInfo
+						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &ack))
+						require.Equal(t, int64(3), ack.RevisionNumber)
+						received = append(received, ack.BuildId)
+						events = append(events, ev.EventId)
+					}
+					if a := ev.GetWorkflowTaskFailedEventAttributes(); a != nil {
+						require.True(t, collision)
+						require.Equal(t, e.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND, a.Cause)
+						require.Equal(t, identity, a.Identity)
+						require.Len(t, events, 1)
+						require.Nil(t, rejected)
+						rejected = ev
+						failures++
+					}
+				}
+				if len(events) > 0 {
+					runs++
+					require.Equal(t, 2, rev)
+					last := history.Events[len(history.Events)-1]
+					var args d.WorkerDeploymentWorkflowArgs
+					require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(last.GetWorkflowExecutionContinuedAsNewEventAttributes().GetInput(), &args))
+					require.True(t, proto.Equal(protected.RoutingConfig, args.State.RoutingConfig))
+					require.Len(t, args.State.PropagatingRevisions, 2-len(received))
+					if collision {
+						require.Len(t, events, 2)
+						require.NotNil(t, rejected)
+						require.Less(t, events[0], rejected.GetWorkflowTaskFailedEventAttributes().StartedEventId)
+						require.Equal(t, rejected.EventId+1, events[1])
+						recovered := 0
+						for _, ev := range history.Events {
+							if a := ev.GetWorkflowTaskCompletedEventAttributes(); a != nil && ev.EventId > events[1] {
+								require.Equal(t, identity, a.Identity)
+								recovered++
+							}
+						}
+						require.Equal(t, 1, recovered)
+						t.Logf("legacy collision first=%d rejection=%d second=%d close=%d", events[0], rejected.EventId, events[1], last.EventId)
+					} else {
+						require.Len(t, events, 1)
+						if runs == 1 {
+							require.NotNil(t, args.State.PropagatingRevisions[oldBuild])
+						}
+					}
+				}
+			}
 			require.NotEmpty(t, next)
 			require.Equal(t, cursor == from[id], rev == 1)
 			require.Contains(t, []int{1, 2}, rev)
@@ -632,6 +695,17 @@ func checkLegacySwitch(t *testing.T, ctx context.Context, c client.Client, queue
 			t.Logf("replay id=%s run=%s logic=%d activities=%v signals=%v", id, cursor, rev, activities, signals)
 			cursor = next
 		}
+	}
+	if equal {
+		require.Equal(t, []string{"next", oldBuild}, received)
+		if schedule == "collision" {
+			require.Equal(t, 1, failures)
+			require.Equal(t, 1, runs)
+		} else {
+			require.Zero(t, failures)
+			require.Equal(t, 2, runs)
+		}
+		t.Logf("verified legacy acknowledgements schedule=%s failures=%d runs=%d", schedule, failures, runs)
 	}
 	require.Equal(t, 1, queueChecks)
 	require.Equal(t, []string{"provider.next", "provider." + oldBuild}, targets)
