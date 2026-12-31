@@ -15,7 +15,9 @@ node=$(docker run -d --rm -p 127.0.0.1:19200:9200 \
   -e cluster.routing.allocation.disk.watermark.high=256mb \
   -e cluster.routing.allocation.disk.watermark.flood_stage=128mb "$image")
 cleanup_node() {
-  if [[ $? != 0 ]]; then docker logs --tail 80 "$node" || true; fi
+  local exit_status=$?
+  if [[ -n "${frontend_pid:-}" ]]; then touch results/frontend.stop; fi
+  if [[ $exit_status != 0 ]]; then docker logs --tail 80 "$node" || true; fi
   docker rm -f "$node" >/dev/null
 }
 trap cleanup_node EXIT
@@ -51,3 +53,32 @@ cp evals/visibility/history.go.inc "go/$pkg/history_eval_test.go"
 (cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
   -run '^TestESVisibilitySuite$/^TestHistoryNode$' "./$pkg" | tee ../results/history-go.log)
 grep -F 'History close matched version' results/history-go.log
+
+export RUST_LIST_EVAL="$PWD/rust/target/debug/examples/elasticsearch_list"
+curl -fsS -X PUT "$base/temporal_visibility_v1_eval_list" -H 'Content-Type: application/json' \
+  --data-binary '{"mappings":{"properties":{"CustomKeywordField":{"type":"keyword"},"CustomIntField":{"type":"long"},"CustomTextField":{"type":"text"}}}}' | jq -e '.acknowledged'
+cp evals/visibility/list.go.inc "go/$pkg/list_eval_test.go"
+(cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
+  -run '^TestESVisibilitySuite$/^TestListNode$' "./$pkg" | tee ../results/list-go.log)
+grep -F 'PASS: TestESVisibilitySuite/TestListNode' results/list-go.log
+
+cp evals/visibility/manager.go.inc go/common/persistence/visibility/es_manager_eval_test.go
+(cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
+  -run '^TestElasticsearchManagerParity$' ./common/persistence/visibility | tee ../results/manager-go.log)
+grep -F 'PASS: TestElasticsearchManagerParity' results/manager-go.log
+
+(cd rust && exec env RUST_MIN_STACK=16777216 timeout 300 cargo test --locked -p temporal-frontend --lib \
+  workflow_handler::tests::elasticsearch_frontend::serve_visibility -- --exact --nocapture) >results/frontend-rust.log 2>&1 &
+frontend_pid=$!
+for _ in {1..120}; do
+  if [[ -s results/frontend.addr ]]; then break; fi
+  if ! kill -0 "$frontend_pid"; then cat results/frontend-rust.log; exit 1; fi
+  sleep 1
+done
+test -s results/frontend.addr
+export RUST_FRONTEND="$(cat results/frontend.addr)"
+(cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
+  -run '^TestVisibilityFrontendParity$' ./service/frontend | tee ../results/frontend-go.log)
+touch results/frontend.stop
+wait "$frontend_pid"
+grep -F 'PASS: TestVisibilityFrontendParity' results/frontend-go.log
