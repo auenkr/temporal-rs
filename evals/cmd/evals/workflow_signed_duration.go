@@ -16,9 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-// Terminating before the first task's backoff expires gives a real negative
-// duration without changing the runner clock or rewriting workflow state.
-func closeBeforeExecution(ctx context.Context, api wf.WorkflowServiceClient, ns string) (*commonpb.WorkflowExecution, error) {
+func startDelayedRun(ctx context.Context, api wf.WorkflowServiceClient, ns string) (*commonpb.WorkflowExecution, error) {
 	exec := &commonpb.WorkflowExecution{WorkflowId: "delayed-" + uuid.NewString()}
 	start, err := api.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
 		Namespace: ns, WorkflowId: exec.WorkflowId, RequestId: uuid.NewString(),
@@ -37,14 +35,23 @@ func closeBeforeExecution(ctx context.Context, api wf.WorkflowServiceClient, ns 
 		info.GetExecutionTime().AsTime().Sub(info.GetStartTime().AsTime()) != 5*time.Minute {
 		return nil, fmt.Errorf("open delayed workflow: %v %v", info, err)
 	}
+	return exec, nil
+}
+
+// Termination during backoff gives a negative duration without changing the clock.
+func closeBeforeExecution(ctx context.Context, api wf.WorkflowServiceClient, ns string) (*commonpb.WorkflowExecution, error) {
+	exec, err := startDelayedRun(ctx, api, ns)
+	if err != nil {
+		return nil, err
+	}
 	_, err = api.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: exec, Reason: "before first task"})
 	return exec, err
 }
 
-func checkWorkflowDuration(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, exec *commonpb.WorkflowExecution) error {
+func checkWorkflowDuration(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, exec *commonpb.WorkflowExecution, expected enumspb.WorkflowExecutionStatus) error {
 	resp, err := api.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: exec})
 	info := resp.GetWorkflowExecutionInfo()
-	if err != nil || info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED || !proto.Equal(info.GetExecution(), exec) ||
+	if err != nil || info.GetStatus() != expected || !proto.Equal(info.GetExecution(), exec) ||
 		info.GetCloseTime() == nil || info.GetExecutionTime() == nil {
 		return fmt.Errorf("%s describe delayed close: %v %v", impl, info, err)
 	}

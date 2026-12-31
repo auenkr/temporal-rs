@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
@@ -253,13 +254,18 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 			return err
 		}
 	}
+	if os.Getenv("EVALS_DELAYED_REQUESTS") == "true" {
+		if err := delayedRequests(ctx, firstAPI, ns, first); err != nil {
+			return err
+		}
+	}
 	var delayed *commonpb.WorkflowExecution
 	if os.Getenv("EVALS_WORKFLOW_DURATION") == "true" {
 		delayed, err = closeBeforeExecution(ctx, firstAPI, ns)
 		if err != nil {
 			return err
 		}
-		if err := checkWorkflowDuration(ctx, firstAPI, ns, first, delayed); err != nil {
+		if err := checkWorkflowDuration(ctx, firstAPI, ns, first, delayed, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED); err != nil {
 			return err
 		}
 	}
@@ -272,8 +278,13 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	defer secondConn.Close()
 	after := c.PIDs()
 	secondAPI := wf.NewWorkflowServiceClient(secondConn)
+	if os.Getenv("EVALS_DELAYED_REQUESTS") == "true" {
+		if err := delayedRequests(ctx, secondAPI, ns, second); err != nil {
+			return err
+		}
+	}
 	if delayed != nil {
-		if err := checkWorkflowDuration(ctx, secondAPI, ns, second, delayed); err != nil {
+		if err := checkWorkflowDuration(ctx, secondAPI, ns, second, delayed, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED); err != nil {
 			return err
 		}
 	}
