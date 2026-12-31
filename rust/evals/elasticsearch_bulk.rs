@@ -64,31 +64,50 @@ fn main() {
     r.parent_run_id = Some(String::new());
     use IndexedValueType::*;
     let fields = [
-        ("CustomTextField", Text, Value::StringList(vec!["one".into(), "two".into()])),
+        (
+            "CustomTextField",
+            Text,
+            Value::StringList(vec!["one".into(), "two".into()]),
+        ),
         ("CustomIntField", Int, Value::Int(-12)),
-        ("CustomKeywordField", Keyword, Value::StringList(vec!["ok".into(), "猫".repeat(10923)])),
-        ("CustomDatetimeField", Datetime, Value::from(time::Time::from_timestamp(-1, 0).unwrap())),
+        (
+            "CustomKeywordField",
+            Keyword,
+            Value::StringList(vec!["ok".into(), "猫".repeat(10923)]),
+        ),
+        (
+            "CustomDatetimeField",
+            Datetime,
+            Value::from(time::Time::from_timestamp(-1, 0).unwrap()),
+        ),
         ("Empty", KeywordList, Value::StringList(vec![])),
         ("NewField", Keyword, Value::String("fallback".into())),
     ];
     r.search_attributes = Some(SearchAttributes {
-        indexed_fields: fields.into_iter().map(|(name, ty, value)| {
-            (name.into(), encode_value(Some(&value), ty).unwrap())
-        }).collect(),
+        indexed_fields: fields
+            .into_iter()
+            .map(|(name, ty, value)| (name.into(), encode_value(Some(&value), ty).unwrap()))
+            .collect(),
     });
     index(&r, None);
     r.status = 2;
-    index(&r, Some(Closed {
-        close_time: time::Time::from_timestamp(3, 0).unwrap(),
-        history_length: 21,
-        history_size_bytes: 222,
-        state_transition_count: 5,
-        execution_duration: Duration::from_nanos(-17),
-    }));
-    emit(BulkRequest::delete("test-index", &DeleteWorkflowExecutionRequest {
-        workflow_id: r.workflow_id,
-        run_id: r.run_id,
-        task_id: r.task_id,
-        ..Default::default()
-    }));
+    index(
+        &r,
+        Some(Closed {
+            close_time: time::Time::from_timestamp(3, 0).unwrap(),
+            history_length: 21,
+            history_size_bytes: 222,
+            state_transition_count: 5,
+            execution_duration: Duration::from_nanos(-17),
+        }),
+    );
+    emit(BulkRequest::delete(
+        "test-index",
+        &DeleteWorkflowExecutionRequest {
+            workflow_id: r.workflow_id,
+            run_id: r.run_id,
+            task_id: r.task_id,
+            ..Default::default()
+        },
+    ));
 }

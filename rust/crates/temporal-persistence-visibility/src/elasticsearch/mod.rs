@@ -60,8 +60,14 @@ impl BulkRequest {
         ] {
             doc.insert(name.into(), json!(value));
         }
-        doc.insert(field::START_TIME.into(), json!(to_rfc3339_nano(record.start_time)));
-        doc.insert(field::EXECUTION_TIME.into(), json!(to_rfc3339_nano(record.execution_time)));
+        doc.insert(
+            field::START_TIME.into(),
+            json!(to_rfc3339_nano(record.start_time)),
+        );
+        doc.insert(
+            field::EXECUTION_TIME.into(),
+            json!(to_rfc3339_nano(record.execution_time)),
+        );
         if let Some(id) = &record.parent_workflow_id {
             doc.insert(field::PARENT_WORKFLOW_ID.into(), json!(id));
         }
@@ -69,8 +75,14 @@ impl BulkRequest {
             doc.insert(field::PARENT_RUN_ID.into(), json!(id));
         }
         if !record.memo.data.is_empty() {
-            doc.insert(field::MEMO.into(), json!(STANDARD.encode(&record.memo.data)));
-            doc.insert(field::MEMO_ENCODING.into(), json!(record.memo.encoding_type.as_str()));
+            doc.insert(
+                field::MEMO.into(),
+                json!(STANDARD.encode(&record.memo.data)),
+            );
+            doc.insert(
+                field::MEMO_ENCODING.into(),
+                json!(record.memo.encoding_type.as_str()),
+            );
         }
         if let Some(attributes) = &record.search_attributes {
             let (values, error) = sa::decode(attributes, Some(types), true);
@@ -86,11 +98,23 @@ impl BulkRequest {
             }
         }
         if let Some(c) = closed {
-            doc.insert(field::CLOSE_TIME.into(), json!(to_rfc3339_nano(c.close_time)));
-            doc.insert(field::EXECUTION_DURATION.into(), json!(c.execution_duration.as_nanos()));
+            doc.insert(
+                field::CLOSE_TIME.into(),
+                json!(to_rfc3339_nano(c.close_time)),
+            );
+            doc.insert(
+                field::EXECUTION_DURATION.into(),
+                json!(c.execution_duration.as_nanos()),
+            );
             doc.insert(field::HISTORY_LENGTH.into(), json!(c.history_length));
-            doc.insert(field::HISTORY_SIZE_BYTES.into(), json!(c.history_size_bytes));
-            doc.insert(field::STATE_TRANSITION_COUNT.into(), json!(c.state_transition_count));
+            doc.insert(
+                field::HISTORY_SIZE_BYTES.into(),
+                json!(c.history_size_bytes),
+            );
+            doc.insert(
+                field::STATE_TRANSITION_COUNT.into(),
+                json!(c.state_transition_count),
+            );
         }
         Ok(Self {
             index: index.to_owned(),

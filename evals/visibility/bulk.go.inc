@@ -46,12 +46,12 @@ func (s *ESVisibilitySuite) TestBulkParity() {
 	s.NoError(v.RecordWorkflowExecutionStarted(ctx, start))
 	base.ParentRunID = &empty
 	base.SearchAttributes = &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{
-		"CustomTextField": sadefs.MustEncodeValue([]string{"one", "two"}, enumspb.INDEXED_VALUE_TYPE_TEXT),
-		"CustomIntField": sadefs.MustEncodeValue(int64(-12), enumspb.INDEXED_VALUE_TYPE_INT),
-		"CustomKeywordField": sadefs.MustEncodeValue([]string{"ok", strings.Repeat("猫", 10923)}, enumspb.INDEXED_VALUE_TYPE_KEYWORD),
+		"CustomTextField":     sadefs.MustEncodeValue([]string{"one", "two"}, enumspb.INDEXED_VALUE_TYPE_TEXT),
+		"CustomIntField":      sadefs.MustEncodeValue(int64(-12), enumspb.INDEXED_VALUE_TYPE_INT),
+		"CustomKeywordField":  sadefs.MustEncodeValue([]string{"ok", strings.Repeat("猫", 10923)}, enumspb.INDEXED_VALUE_TYPE_KEYWORD),
 		"CustomDatetimeField": sadefs.MustEncodeValue(time.Unix(-1, 0).UTC(), enumspb.INDEXED_VALUE_TYPE_DATETIME),
-		"Empty": sadefs.MustEncodeValue([]string{}, enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST),
-		"NewField": sadefs.MustEncodeValue("fallback", enumspb.INDEXED_VALUE_TYPE_KEYWORD),
+		"Empty":               sadefs.MustEncodeValue([]string{}, enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST),
+		"NewField":            sadefs.MustEncodeValue("fallback", enumspb.INDEXED_VALUE_TYPE_KEYWORD),
 	}}
 	s.NoError(v.UpsertWorkflowExecution(ctx, &store.InternalUpsertWorkflowExecutionRequest{InternalVisibilityRequestBase: base}))
 	base.Status = enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
