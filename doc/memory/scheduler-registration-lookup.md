@@ -170,3 +170,46 @@ NotFound. Check that mapped error together with the exact persisted
 Invoker and a successful read of its retired state. The Go overlay tracks
 which handler actually recorded a start. Rust injection is compiled only
 under `eval-scheduler-chain` and selected by the scheduler run ID.
+
+## Repeated lost start responses and Go handback
+
+The fault boundary determines which counter advances. In the previous
+queue test, `06-history-go.log` recorded a connection error before the
+dropped replies. Go's `InvokerExecuteTaskHandler.startWorkflows` classifies
+transient RPC errors and computes backoff. `recordExecuteResult` advances
+the Invoker attempt and persists the deadline. An injected failure after
+the handler has assembled successful starts but before the CHASM write
+instead retries the queue task. Physical task replacement alone cannot
+identify which fault occurred.
+
+`scheduler_transfer_retry` returns Unavailable inside the start client
+after a successful Frontend response on each of the first three owners.
+The real target exists throughout. On the eval-only paused, single-action
+`chain-reverse-retry-` path, Rust now captures the attempt under the lease,
+uses the configured start retry policy, rechecks ownership, logical task,
+request and attempt, and persists a processBuffer timer. Advancing the
+Invoker watermark at the deadline creates a replacement transfer.
+[Run 52970696892](https://github.com/auenkr/temporal-rs/actions/runs/52970696892)
+also exposed an earlier generator wake that rejected pending retry state.
+The scoped guard permits that wake with zero budget while leaving the
+Invoker deadline in control of eligibility.
+
+[Focused Evals 52974880362](https://github.com/auenkr/temporal-rs/actions/runs/52974880362)
+passed at `2d4d2721a` on PostgreSQL. Pinned Go and Go→Rust→Rust→Go each
+persisted attempts 2, 3 and 4, then committed on attempt 4. At every
+handover the exact pending protobuf and one timer survived, with no
+live execute task during backoff. The processing watermark reached each
+prior deadline before the next attempt. With an 18s initial interval
+and 27s cap, delays measured from the watermark were 16.30s, 24.05s and
+25.95s on Go and 15.95s, 26.54s and 22.54s in the mixed run.
+
+In the mixed run, transfer IDs advanced from `2097153` to `3145735`,
+`4194315` and `5242891`. Both Rust processes resolved the persisted
+request `sched-auto-69518a30-abf7-5582-b531-b2d58fb122d5`. Go recovered
+target `01a2cc73-f532-79d2-9657-6fc8e8f24131` with one action, zero budget
+and one target execution. Completion and late-result checks passed.
+[Scoped Clippy and formatting](https://github.com/auenkr/temporal-rs/actions/runs/52974970759)
+passed after formatting the generator condition on the runner. The same
+formatting was applied afterward. Production registration and dispatcher
+gates remain unchanged. This case does not cover terminal errors, retry
+exhaustion, multiple simultaneous pending actions or arbitrary schedules.
