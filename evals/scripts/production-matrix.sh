@@ -116,6 +116,24 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == matching_hosts && ${MATCHING_DISPATCH_RAW:-} == legacy ]]; then
+  for mode in legacy bytes; do
+    export MATCHING_DISPATCH_RAW="$mode" MATCHING_PEER=go
+    control=baseline
+    if [[ $mode == bytes ]]; then
+      control=go_go_bytes
+      run_candidate "$control"
+    fi
+    run_candidate "rust_go_$mode" matching
+    export MATCHING_PEER=rust
+    run_candidate "go_rust_$mode"
+    run_candidate "rust_rust_$mode" matching
+    for pair in rust_go go_rust rust_rust; do
+      ../bin/evals compare "$RESULTS/$control.json" "$RESULTS/${pair}_$mode.json" >> "$GITHUB_STEP_SUMMARY"
+    done
+  done
+  exit 0
+fi
 if [[ ${EVALS_SCENARIO:-} == matching_dispatch && ${MATCHING_DISPATCH_RAW:-} == legacy ]]; then
   failed=0
   bash "$0" lane rust_matching matching || failed=1

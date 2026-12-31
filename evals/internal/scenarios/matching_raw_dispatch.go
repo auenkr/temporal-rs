@@ -16,8 +16,12 @@ import (
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
 	matching "go.temporal.io/server/api/matchingservice/v1"
+	queuepb "go.temporal.io/server/api/taskqueue/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 var MatchingRawDispatch = Scenario{Name: "matching_raw_dispatch", Run: matchingRawDispatch}
@@ -26,10 +30,6 @@ var MatchingRawDispatch = Scenario{Name: "matching_raw_dispatch", Run: matchingR
 // whether the partition that started or forwarded the task processed it.
 func matchingRawDispatch(ctx context.Context, e *Env) error {
 	const alias = "DispatchKeyword"
-	mode := os.Getenv("MATCHING_DISPATCH_RAW")
-	if mode != "legacy" && mode != "bytes" {
-		return fmt.Errorf("unknown raw dispatch mode %q", mode)
-	}
 	svc := e.Client.WorkflowService()
 	_, err := e.Client.OperatorService().AddSearchAttributes(ctx, &op.AddSearchAttributesRequest{
 		Namespace: e.Namespace, SearchAttributes: map[string]enums.IndexedValueType{alias: enums.INDEXED_VALUE_TYPE_KEYWORD},
@@ -55,9 +55,36 @@ func matchingRawDispatch(ctx context.Context, e *Env) error {
 		return err
 	}
 	defer conn.Close()
+	host := matching.NewMatchingServiceClient(conn)
+	return dispatchRawTasks(ctx, e, ns.GetNamespaceInfo().GetId(), alias, physical, host, host, nil)
+}
+
+func dispatchRawTasks(ctx context.Context, e *Env, ns, alias, physical string, root, peer matching.MatchingServiceClient, route func(string, int, enums.TaskQueueType) (string, error)) error {
+	mode := os.Getenv("MATCHING_DISPATCH_RAW")
+	if mode != "legacy" && mode != "bytes" {
+		return fmt.Errorf("unknown raw dispatch mode %q", mode)
+	}
+	svc := e.Client.WorkflowService()
 	var differences []error
 	for _, child := range []bool{false, true} {
 		id := "dispatch-" + uuid.NewString()
+		if route != nil {
+			if err := eventually(ctx, 45*time.Second, func() error {
+				id = "dispatch-" + uuid.NewString()
+				for i, want := range []string{"127.0.0.1:7235", "127.0.0.1:7335"} {
+					got, err := route(id, i, enums.TASK_QUEUE_TYPE_WORKFLOW)
+					if err != nil {
+						return err
+					}
+					if got != want {
+						return fmt.Errorf("partition %d owner %s, want %s", i, got, want)
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 		payload, err := converter.GetDefaultDataConverter().ToPayload(id)
 		if err != nil {
 			return err
@@ -80,12 +107,19 @@ func matchingRawDispatch(ctx context.Context, e *Env) error {
 			return err
 		}
 		queue := id
+		host := root
 		if child {
 			queue = "/_sys/" + id + "/1"
+			host = peer
+		}
+		if route != nil {
+			if err := checkRawOwner(ctx, ns, id, 0, root, peer, 1); err != nil {
+				return err
+			}
 		}
 		limited, cancel := context.WithTimeout(ctx, 20*time.Second)
-		task, err := matching.NewMatchingServiceClient(conn).PollWorkflowTaskQueue(limited, &matching.PollWorkflowTaskQueueRequest{
-			NamespaceId: ns.GetNamespaceInfo().GetId(), PollerId: uuid.NewString(),
+		task, err := host.PollWorkflowTaskQueue(limited, &matching.PollWorkflowTaskQueueRequest{
+			NamespaceId: ns, PollerId: uuid.NewString(),
 			PollRequest: &wf.PollWorkflowTaskQueueRequest{Namespace: e.Namespace, Identity: "dispatch", TaskQueue: &tq.TaskQueue{Name: queue, Kind: enums.TASK_QUEUE_KIND_NORMAL}},
 		})
 		cancel()
@@ -94,6 +128,11 @@ func matchingRawDispatch(ctx context.Context, e *Env) error {
 		}
 		if task.GetWorkflowExecution().GetWorkflowId() != id || task.GetWorkflowExecution().GetRunId() != run.RunId || task.Attempt != 1 || task.StartedEventId != 3 || len(task.TaskToken) == 0 {
 			return fmt.Errorf("unexpected first dispatch %v", task)
+		}
+		if child && route != nil {
+			if err := checkRawOwner(ctx, ns, id, 1, peer, root, 0); err != nil {
+				return err
+			}
 		}
 		raw := mode == "bytes" && !child
 		history, field := task.History, alias
@@ -107,7 +146,7 @@ func matchingRawDispatch(ctx context.Context, e *Env) error {
 			fields := history.Events[0].GetWorkflowExecutionStartedEventAttributes().GetSearchAttributes().GetIndexedFields()
 			value := fields[field]
 			var decoded string
-			if len(fields) != 1 || value == nil || (!raw && string(value.Metadata["type"]) != "Keyword") || converter.GetDefaultDataConverter().FromPayload(value, &decoded) != nil || decoded != id {
+			if len(fields) != 1 || value == nil || (raw && !proto.Equal(value, payload)) || (!raw && string(value.Metadata["type"]) != "Keyword") || converter.GetDefaultDataConverter().FromPayload(value, &decoded) != nil || decoded != id {
 				differences = append(differences, fmt.Errorf("%s child=%t wrong search attributes %v", mode, child, fields))
 			}
 		}
@@ -126,4 +165,28 @@ func matchingRawDispatch(ctx context.Context, e *Env) error {
 		}
 	}
 	return errors.Join(differences...)
+}
+
+func checkRawOwner(ctx context.Context, ns, name string, part int32, owner, other matching.MatchingServiceClient, want int64) error {
+	req := &matching.DescribeTaskQueuePartitionRequest{
+		NamespaceId: ns, OnlyIfLoaded: true, ReportStats: true,
+		TaskQueuePartition: &queuepb.TaskQueuePartition{
+			TaskQueue: name, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW,
+			PartitionId: &queuepb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: part},
+		},
+		Versions: &tq.TaskQueueVersionSelection{Unversioned: true},
+	}
+	res, err := owner.DescribeTaskQueuePartition(ctx, req)
+	if err != nil {
+		return err
+	}
+	stats := res.VersionsInfoInternal[""].GetPhysicalTaskQueueInfo().GetTaskQueueStats()
+	if stats == nil || stats.ApproximateBacklogCount != want {
+		return fmt.Errorf("partition %d expected backlog %d, got %v", part, want, stats)
+	}
+	if _, err := other.DescribeTaskQueuePartition(ctx, req); status.Code(err) != codes.FailedPrecondition {
+		return fmt.Errorf("partition %d expected unloaded on non-owner, got %v", part, err)
+	}
+	fmt.Printf("verified split namespace=%s queue=%s partition=%d backlog=%d\n", ns, name, part, want)
+	return nil
 }

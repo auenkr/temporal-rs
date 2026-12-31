@@ -78,7 +78,7 @@ on:
         type: boolean
         default: false
       matching_dispatch_raw:
-        description: Compare persisted workflow dispatch with legacy and byte-batch raw history in matching_dispatch
+        description: Compare raw workflow dispatch on matching_dispatch or across two processes on matching_hosts
         type: boolean
         default: false
       matching_query_raw:
@@ -285,7 +285,7 @@ jobs:
       - name: Select raw workflow dispatch controls
         if: inputs.matching_dispatch_raw
         run: |
-          test "$EVALS_SCENARIO" = matching_dispatch
+          [[ "$EVALS_SCENARIO" == matching_dispatch || "$EVALS_SCENARIO" == matching_hosts ]]
           test "${{ inputs.matching_trace }}" != true
           echo MATCHING_DISPATCH_RAW=legacy >> "$GITHUB_ENV"
       - name: Enable raw internal history for the query comparison
