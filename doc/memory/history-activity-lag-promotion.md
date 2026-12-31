@@ -141,3 +141,27 @@ keyed effect. The worker allows up to two fully empty polls before retry
 eligibility. The first delivered task still has to satisfy every check.
 This exercises same-host shard reacquisition with a one-shot insert failure.
 It does not prove cancellation of an already executing successful insert.
+
+## Eviction without an injected insert failure
+
+The history-inflight selector runs both the delay-only trigger and the
+rollback control. In [run 52992614510](https://github.com/auenkr/temporal-rs/actions/runs/52992614510)
+Go passed the delay-only case. Rust left one retired node with no ACK.
+Go derives detached writes from the shard lifecycle context. Rust's SQL
+existing-branch append used autocommit, so checking only before retries
+could not prevent a sleeping insert from committing after CloseShard.
+
+Shard-guarded workflow updates now check ownership again after the SQL
+append and before committing its transaction. This lets an invalidated
+shard roll back the successful statement. The mutable-state range lock
+remains in place. Direct unguarded appends retain the existing path.
+
+[Run 52994093026](https://github.com/auenkr/temporal-rs/actions/runs/52994093026)
+at d27f13028 passed all four comparisons and 27 History tests. Without
+injected failure both receivers sent two non-covering statuses, drained
+with zero schedule nodes and reached range 2 with next event 4. Go replayed
+1048609 and acknowledged 1048610. Rust replayed 1048607 and acknowledged
+1048608. Each stored one schedule batch and converged on 11 events and one
+keyed effect. Rust waited for the statement to finish before rollback.
+Go drained sooner. This PostgreSQL same-host test evicts during the insert,
+outside the interval between the final ownership check and SQL COMMIT.
