@@ -54,3 +54,21 @@ exhausted Go's default namespace visibility quota of 10 requests per second.
 Retrying the entire sequence kept consuming the quota. The focused client
 now paces unary calls at five per second on both frontends. Server limits
 and feature guards remain unchanged.
+
+## Rust History producer with both frontends
+
+[Focused run 52951377106](https://github.com/auenkr/temporal-rs/actions/runs/52951377106)
+passed at c98854e44. Dispatch Persistence with only rust_history_business_ids
+enabled. This starts the production Rust binary as the sole History service
+on fresh PostgreSQL storage before creating the namespace. The Linux harness
+checks the History executable against the Rust server binary via /proc
+before creating records and after both read passes. History PID 6751 stayed
+in place across frontend replacement from Go PID 6752 to Rust PID 6997.
+Matching and Worker remained Go. No service feature or rate limits changed.
+
+Both frontends passed the same 26 list/count checks as the Go producer
+fixture. The three pairs of standalone executions matched by both spellings
+of their IDs. The ordinary workflow sharing target-0 had a third distinct
+run ID and was the sole workflow match. No producer gap was observed for
+these open records. This exercise does not cover terminal projections,
+other database engines, or a History handoff during a pending write.
