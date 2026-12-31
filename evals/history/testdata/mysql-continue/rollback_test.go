@@ -139,3 +139,45 @@ func conflictRollback(t *testing.T, db *sql.DB, store p.ExecutionStore,
 		t.Logf("late conflict step=%d Go and Rust matched %s with identical rows", step, want)
 	}
 }
+
+func updateBoundary(t *testing.T, db *sql.DB, store p.ExecutionStore,
+	seed func(int32, int64, int64) *p.InternalUpdateWorkflowExecutionRequest,
+) {
+	ctx := t.Context()
+	for _, shard := range []int32{110, 120, 130} {
+		// Ordinary update, ordinary continuation, guarded continuation.
+		var req *p.InternalUpdateWorkflowExecutionRequest
+		for _, id := range []int32{shard, shard + 1} {
+			_, err := db.ExecContext(ctx, storeQuery(db, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')"), id, []byte{0})
+			require.NoError(t, err)
+			req = seed(id, 10, 0)
+			_, err = db.ExecContext(ctx, storeQuery(db, "UPDATE executions SET db_record_version=? WHERE shard_id=?"), int64(math.MaxInt64-1), id)
+			require.NoError(t, err)
+		}
+		if shard == 110 {
+			req.NewWorkflowSnapshot, req.NewWorkflowNewEvents = nil, nil
+		}
+		before := readRows(t, db, "executions", shard)
+		pointer := readRows(t, db, "current_executions", shard)
+		for step, version := range []int64{math.MinInt64, math.MaxInt64} {
+			req.UpdateWorkflowMutation.DBRecordVersion = version
+			err := store.UpdateWorkflowExecution(ctx, req)
+			if step == 0 {
+				require.ErrorAs(t, err, new(*serviceerror.Unavailable))
+			} else {
+				require.NoError(t, err)
+			}
+			gate := shard + int32(step)
+			require.NoError(t, os.WriteFile(marker(gate, "start"), nil, 0600))
+			awaitFile(t, gate, "done")
+			compare(t, db, shard+1, shard, shard == 130 && step == 0)
+			if step == 0 {
+				require.Equal(t, before, readRows(t, db, "executions", shard))
+				require.Equal(t, pointer, readRows(t, db, "current_executions", shard))
+			} else {
+				require.NotEqual(t, before, readRows(t, db, "executions", shard))
+			}
+			t.Logf("update boundary shard=%d version=%d matched Go", shard, version)
+		}
+	}
+}

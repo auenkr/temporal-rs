@@ -891,4 +891,27 @@ async fn sql_conflict_rollback() {
         std::fs::write(gate.with_extension("json"), outcome.to_string()).unwrap();
         std::fs::write(gate.with_extension("done"), []).unwrap();
     }
+    for shard in [110, 120, 130] {
+        let (_, _, mut request) = continue_fixture(shard, 10, 0);
+        if shard == 110 {
+            request.new_workflow_snapshot = None;
+            request.new_workflow_new_events.clear();
+        }
+        for (step, version) in [i64::MIN, i64::MAX].into_iter().enumerate() {
+            let gate = dir.join((shard + step as i32).to_string());
+            wait_for_gate(&gate.with_extension("start")).await;
+            request.update_workflow_mutation.db_record_version = version;
+            let result = if shard == 130 {
+                store.update_workflow_execution_guarded(&request, &|| Ok(())).await
+            } else {
+                store.update_workflow_execution(&request).await
+            };
+            if step == 0 {
+                assert!(matches!(result, Err(PersistenceError::Unavailable(_))), "{result:?}");
+            } else {
+                result.unwrap();
+            }
+            std::fs::write(gate.with_extension("done"), []).unwrap();
+        }
+    }
 }

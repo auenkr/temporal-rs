@@ -42,3 +42,7 @@ done
 wait "$writer"
 grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/continue.log"
 grep -F -- "--- PASS: $go_test " "$RUNNER_TEMP/continue-go.log"
+if [[ ${SQL_ROLLBACK:-false} == true && $RESET_FENCE_STORE == postgres12 ]]; then
+  cargo test --locked -p temporal-history --lib sql_record_version_boundary | tee "$RUNNER_TEMP/version.log"
+  grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/version.log"
+fi

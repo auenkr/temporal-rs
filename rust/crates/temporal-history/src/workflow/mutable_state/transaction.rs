@@ -285,7 +285,8 @@ impl MutableState {
         closed.checksum = self.generate_checksum();
         // 0 means that the record is from before there were record versions.
         if self.db_record_version != 0 {
-            self.db_record_version += 1;
+            // Match Go signed overflow before the SQL conditional write.
+            self.db_record_version = self.db_record_version.wrapping_add(1);
         }
         Ok(closed)
     }
