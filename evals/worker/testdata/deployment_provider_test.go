@@ -303,6 +303,10 @@ func TestDeploymentProvider(t *testing.T) {
 		return w
 	}
 	currentPollers := map[string]worker.Worker{}
+	if os.Getenv("DEPLOYMENT_LEGACY_ROUTING") == "1" {
+		checkLegacyRouting(t, ctx, selected, servers, services, owner, target, nsID, queues, poll, check)
+		return
+	}
 	if legacy {
 		checkLegacyRegistration(t, ctx, selected, servers, services, owner, target, ids, poll, check)
 		return

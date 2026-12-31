@@ -1,4 +1,4 @@
-//! Version 2 asynchronous propagation. Capture the ordered queue list and revision before yielding.
+//! Asynchronous propagation. Capture the ordered queue list and revision before yielding.
 use super::*;
 use temporal_worker_versioning::{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX, version::to_external};
 
@@ -35,9 +35,16 @@ pub(super) fn activate(
     routing: RoutingConfig,
 ) -> Result<SyncVersionStateResponse, Error> {
     let mut version = state(handle);
+    let scoped_v1 = version.scoped_v1;
+    let revisioned = version.revisioned;
     let data = &mut version.data;
     validate(data, &args)?;
     let status = target(data, &routing)?;
+    if !revisioned
+        && !(scoped_v1 && data.status() == Status::Ramping && status == Status::Ramping)
+    {
+        return Err(unsupported("legacy async propagation"));
+    }
     if status == Status::Draining {
         drop(version);
         demote(ctx, handle, routing)?;
@@ -117,6 +124,7 @@ pub(super) fn propagate_status(ctx: &Context, handle: &Handle, routing: Option<R
         .collect::<Vec<_>>();
     let update = revision(ctx, data);
     let revision_number = routing.as_ref().map(|r| r.revision_number);
+    let scoped_v1 = version.scoped_v1;
     let requests = entries
         .chunks(write_limit)
         .map(|chunk| SyncDeploymentVersionUserDataRequest {
@@ -154,11 +162,19 @@ pub(super) fn propagate_status(ctx: &Context, handle: &Handle, routing: Option<R
         for check in checks {
             if let Err(e) = wait(&task, check, 0).await {
                 tracing::error!(?e, "async propagation check failed");
+                if scoped_v1 {
+                    state(&handle).pending -= 1;
+                    return;
+                }
                 break;
             }
         }
-        // Go signals completion even when a propagation activity returned a terminal error.
+        // Revision one publishes the summary after successful propagation
+        // checks. Revision two signals completion even on a terminal check error.
         if let Some(revision_number) = revision_number {
+            if scoped_v1 {
+                lifecycle::notify(&task, &handle).await;
+            }
             let deployment = format!(
                 "{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}",
                 id.deployment_name

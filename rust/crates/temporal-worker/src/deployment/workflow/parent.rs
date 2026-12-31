@@ -168,11 +168,17 @@ impl Route {
     }
     fn validate(&self, s: &State) -> Result<(), Error> {
         let batched = self.batched_ramp(s);
-        if !batched || s.deleted {
-            ready(s)?;
-        }
         let d = &s.data;
         let r = d.routing_config.as_ref().ok_or_else(unsupported)?;
+        let legacy_percentage = s.revision == 1
+            && s.scoped.as_ref().is_some_and(|settings| settings.eviction)
+            && self.percentage.is_some()
+            && self.key == r.ramping_version
+            && versions::external_from_string_v31(&self.key).is_some()
+            && d.versions.get(&self.key).is_some_and(|v| v.status == Status::Ramping as i32);
+        if (!batched && !legacy_percentage) || s.deleted {
+            ready(s)?;
+        }
         if self.unchanged(r) && self.identity == d.last_modifier_identity {
             return Err(Error::application(
                 if self.percentage.is_some() {
@@ -573,11 +579,19 @@ async fn sync(
     update: SyncVersionStateUpdateArgs,
     revision: i64,
 ) -> Result<WorkerDeploymentVersionSummary, Error> {
+    let request_id = if read(state).revision == 1 {
+        // Pinned Go used a side effect before revision-based request IDs.
+        let recorded =
+            ctx.side_effect(|| value::single(value::json(&uuid::Uuid::new_v4().to_string())));
+        value::from_json(value::first(Some(&recorded))).map_err(|_| unsupported())?
+    } else {
+        format!("SyncWorkerDeploymentVersion-{revision}")
+    };
     let request = SyncVersionStateActivityArgs {
         deployment_name: name.into(),
         version: key.into(),
         update_args: Some(update),
-        request_id: format!("SyncWorkerDeploymentVersion-{revision}"),
+        request_id,
     };
     read(state)
         .data
