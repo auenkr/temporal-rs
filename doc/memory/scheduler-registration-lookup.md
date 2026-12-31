@@ -246,3 +246,34 @@ failure, not callback delivery or eventual closure of that target. In
 both cases selection consumed the only budget slot and no successful
 start was acknowledged, so action count and remaining budget stayed zero.
 The tracked-start feature guard and production defaults are unchanged.
+
+## Closing a target after the Invoker has given up
+
+[Focused Evals 52985386184](https://github.com/auenkr/temporal-rs/actions/runs/52985386184)
+passed `scheduler_transfer_limit` at `698932013` on PostgreSQL, one
+iteration each for pinned Go and mixed History. The existing Rust behavior
+matched Go. Pinned Go's `Scheduler.HandleNexusCompletion` acknowledges an
+unrecognized request ID. Rust's `scheduler::handle_completion` returns
+`Ok(false)` in that case, so History releases the lease without updating
+the scheduler. A successful callback delivery therefore does not imply
+that the scheduler recorded the workflow's result.
+
+The eval first verified that attempt 11 had retired the transfer, Go had
+reloaded the empty Invoker and the original target callback remained on
+standby. A worker then completed the exact target and returned its expected
+payload. In the mixed run, Rust History delivered the callback for target
+`01a2ccb2-28b8-7a66-b651-8cf02e39b95d` and request
+`sched-auto-2bb48542-5c2b-5f12-aa42-abf33b553522` at
+`15:24:47.015478968 UTC`. The persisted callback retained its registration,
+succeeded on attempt one and had no pending timer or side-effect task.
+Its full state remained identical after a Rust restart and Go takeover.
+
+Each owner also accepted a conflicting completion replay using the
+original callback token. These direct receiver probes were separate from
+the single automatic delivery. PostgreSQL retained an empty Invoker and
+no last success or failure. The final Go description showed a paused
+schedule with zero actions, no running or recent workflow and zero
+remaining budget. Both Frontend artifacts counted ten start RPCs and
+the database contained exactly one target. No production change was needed.
+This covers successful target closure after exhaustion. Failure, timeout
+and cancellation outcomes were outside this probe.
