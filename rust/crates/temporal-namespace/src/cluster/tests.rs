@@ -390,3 +390,44 @@ async fn start_fails_if_the_database_does() {
     assert!(metadata.start().await.is_err());
     assert!(lock(&metadata.refresher).is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn startup_counts_survive_failed_refresh_but_not_replacement() {
+    let mut zero = record("first", 1, 2);
+    zero.metadata.history_shard_count = 0;
+    let mut replacement = zero.clone();
+    replacement.version += 1;
+    replacement.metadata.cluster_id = "replacement".into();
+    let (metadata, _) = metadata(vec![
+        page(vec![zero]),
+        Err(ServiceError::unavailable("down")),
+        page(vec![replacement]),
+    ]);
+    metadata.track_startup_shard_counts();
+    metadata.start().await.unwrap();
+    let count = || metadata.shard_count_with_startup_default("first", 4);
+    assert_eq!(count(), Some(4));
+    assert_eq!(metadata.all_cluster_info()["first"].shard_count, 0);
+    assert!(metadata.refresh().await.is_err());
+    assert_eq!(count(), Some(4));
+    metadata.refresh().await.unwrap();
+    assert_eq!(count(), Some(0));
+    metadata.stop();
+}
+
+#[tokio::test]
+async fn startup_counts_reject_partial_provider_results() {
+    let (metadata, persistence) = metadata(vec![
+        Ok(ClusterMetadataPage {
+            clusters: vec![record("west", 2, 1)],
+            next_page_token: vec![1],
+        }),
+        Err(ServiceError::unavailable("second page unavailable")),
+    ]);
+    metadata.track_startup_shard_counts();
+    let error = metadata.start().await.unwrap_err();
+    assert!(error.to_string().contains("second page unavailable"));
+    assert_eq!(*lock(&persistence.tokens), [vec![], vec![1]]);
+    assert_eq!(metadata.shard_count_with_startup_default("west", 4), None);
+    assert!(lock(&metadata.refresher).is_none());
+}

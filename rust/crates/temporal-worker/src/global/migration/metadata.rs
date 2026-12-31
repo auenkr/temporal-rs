@@ -86,7 +86,10 @@ impl Activities for Metadata {
 }
 
 /// The remote registration is read from the service cache. No remote client is needed.
-pub struct TargetCluster(pub Arc<temporal_namespace::Metadata>);
+pub struct TargetCluster {
+    pub clusters: Arc<temporal_namespace::Metadata>,
+    pub local_shards: Option<i32>,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
@@ -116,15 +119,17 @@ impl Activities for TargetCluster {
             .map_err(|err| Error::application(err.to_string(), "", false))?;
         let target = request.target_cluster_name;
         let quoted = temporal_common::go::strconv::quote(&target);
-        let clusters = self.0.all_cluster_info();
-        let info = clusters.get(&target).ok_or_else(|| {
+        let count = match self.local_shards {
+            Some(local) => self.clusters.shard_count_with_startup_default(&target, local),
+            None => self.clusters.all_cluster_info().get(&target).map(|info| info.shard_count),
+        }
+        .ok_or_else(|| {
             Error::application(
                 format!("target cluster {quoted} not registered in cluster metadata"),
                 "TargetClusterNotRegistered",
                 true,
             )
         })?;
-        let count = info.shard_count;
         if count <= 0 {
             return Err(Error::application(
                 format!(

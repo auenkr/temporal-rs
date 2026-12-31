@@ -29,3 +29,22 @@ contains matching 23-row traces and an empty formatting patch. Both routes
 returned 32 for west, TargetClusterNotRegistered for missing, and
 InvalidTargetShardCount for zero and -3. Both owners left activity, replication
 and replication DLQ tables empty. The temporary push trigger was removed.
+
+## Startup and Worker restart
+
+Follow-up from 6ac1129ce. Go temporal/cluster_metadata_loader.go substitutes
+the configured local history count only for a persisted zero at startup.
+Go common/cluster/metadata.go does not apply that substitution on refresh.
+Rust's static configuration omits counts. The scoped target binding now
+requests an in-memory view of the first complete storage read before the
+cache starts. Replacements and removals discard the corresponding startup
+entry under the cache lock. Failed refreshes retain the last valid view.
+The raw metadata, database, mock fixture semantics and production polling
+defaults remain unchanged.
+
+The comparison inserts targets with both workers running, checks live values,
+then restarts only each Worker against its existing database. The same zero
+must now return four on both routes. Positive, negative and absent cases
+retain their original results. Separate fake stores fail the second page
+of startup for the pinned Go loader and Rust cache. Rust also tests failed
+refresh followed by replacement. No live database outage is induced.

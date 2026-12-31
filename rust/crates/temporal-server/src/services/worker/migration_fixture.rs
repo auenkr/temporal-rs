@@ -43,7 +43,10 @@ pub(super) fn bind(global: Global, shared: &super::Shared) -> Result<Global, Str
         Arc::new(Probe(
             MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE,
             metadata,
-            Some(TargetCluster(shared.cluster.clone())),
+            Some(TargetCluster {
+                clusters: shared.cluster.clone(),
+                local_shards: None,
+            }),
             lag,
         )),
     )

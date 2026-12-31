@@ -154,6 +154,8 @@ func TestRegisteredGlobalLive(t *testing.T) {
 	require.Equal(t, "dlq-error-type-invalid-workflow-type", f.GetApplicationFailureInfo().GetType())
 	require.True(t, f.GetApplicationFailureInfo().GetNonRetryable())
 	rows := []string{"invalid DLQ workflow " + f.GetApplicationFailureInfo().GetType() + " " + owner}
+	phase := "live"
+	expectedCounts := targetCounts
 	probe := func(q, method, target string) {
 		t.Helper()
 		t.Logf("probe %s %s", q, method)
@@ -162,7 +164,7 @@ func TestRegisteredGlobalLive(t *testing.T) {
 		failure := ""
 		message := ""
 		if method == targetMethod {
-			if count, ok := targetCounts[target]; !ok {
+			if count, ok := expectedCounts[target]; !ok {
 				failure = "TargetClusterNotRegistered"
 				message = fmt.Sprintf("target cluster %q not registered in cluster metadata", target)
 			} else if count <= 0 {
@@ -214,7 +216,7 @@ func TestRegisteredGlobalLive(t *testing.T) {
 				body := a.Result.Payloads[0].Data
 				switch strings.TrimPrefix(method, "Sharded") {
 				case "DescribeTargetCluster":
-					require.JSONEq(t, fmt.Sprintf(`{"ShardCount":%d}`, targetCounts[target]), string(body))
+					require.JSONEq(t, fmt.Sprintf(`{"ShardCount":%d}`, expectedCounts[target]), string(body))
 				case "GetMetadata":
 					require.JSONEq(t, fmt.Sprintf(`{"NamespaceID":%q,"ShardCount":4}`, nsID), string(body))
 				case "CountWorkflow":
@@ -259,7 +261,7 @@ func TestRegisteredGlobalLive(t *testing.T) {
 		require.Greater(t, started, scheduled)
 		require.Greater(t, terminal, started)
 		if method == targetMethod {
-			rows = append(rows, fmt.Sprintf("%s|%s|%s|%q|%d|%s", q, method, owner, target, targetCounts[target], failure))
+			rows = append(rows, fmt.Sprintf("%s|%s|%s|%s|%q|%d|%s", phase, q, method, owner, target, expectedCounts[target], failure))
 		} else if target == ns {
 			rows = append(rows, strings.Join([]string{q, method, owner, failure}, "|"))
 		}
@@ -285,12 +287,28 @@ func TestRegisteredGlobalLive(t *testing.T) {
 	// Go startup backfills zero shard counts. Exercise the live cache on both owners.
 	seedTargetClusters(t, ctx, "temporal_glive_"+kind)
 	time.Sleep(3 * time.Second)
-	for _, queue := range []string{def, primitives.MigrationShardedActivityTQ} {
-		for _, name := range []string{"evals-migration-west", "evals-migration-missing", "evals-migration-zero", "evals-migration-negative"} {
-			probe(queue, targetMethod, name)
+	checkTargets := func() {
+		for _, queue := range []string{def, primitives.MigrationShardedActivityTQ} {
+			for _, name := range []string{"evals-migration-west", "evals-migration-missing", "evals-migration-zero", "evals-migration-negative"} {
+				probe(queue, targetMethod, name)
+			}
 		}
 	}
-	require.Len(t, rows, 23)
+	checkTargets()
+	require.NoError(t, c.StopService("worker"))
+	require.NoError(t, c.StartService(ctx, "worker"))
+	restarted := c.PIDs()
+	require.NotEqual(t, pids["worker"], restarted["worker"])
+	for _, peer := range []string{"frontend", "history", "matching"} {
+		require.Equal(t, pids[peer], restarted[peer])
+	}
+	path, err := verifiedExecutable(restarted["worker"], kind)
+	require.NoError(t, err)
+	t.Logf("restarted worker pid=%d exe=%s", restarted["worker"], path)
+	phase = "restart"
+	expectedCounts = map[string]int32{"evals-migration-west": 32, "evals-migration-zero": 4, "evals-migration-negative": -3}
+	checkTargets()
+	require.Len(t, rows, 31)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "trace"), []byte(strings.Join(rows, "\n")+"\n"), 0600))
 	require.NoError(t, c.StopService("worker"))
 }

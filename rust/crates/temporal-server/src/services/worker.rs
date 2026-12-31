@@ -357,9 +357,10 @@ async fn build_global(
         global
     };
     let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_TARGET").as_deref() == Ok("1") {
-        global.with_migration_target(temporal_worker::global::migration::TargetCluster(
-            shared.cluster.clone(),
-        ))?
+        global.with_migration_target(temporal_worker::global::migration::TargetCluster {
+            clusters: shared.cluster.clone(),
+            local_shards: Some(shared.config.persistence.num_history_shards),
+        })?
     } else {
         global
     };

@@ -192,6 +192,9 @@ impl Global {
             .as_mut()
             .filter(|b| b.metadata.is_some() && b.target.is_none())
             .ok_or("migration target requires scoped metadata and a single provider")?;
+        if target.local_shards.is_some() {
+            target.clusters.track_startup_shard_counts();
+        }
         binding.target = Some(Arc::new(target));
         Ok(self)
     }
