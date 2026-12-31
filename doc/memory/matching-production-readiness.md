@@ -96,9 +96,10 @@ change is justified by the incomplete comparison.
   fields and status classes were compared. [Live Prometheus scrapes](matching-poll-metrics.md)
   agree for workflow and activity dispatch, empty polls, invalid partition
   names and child-to-root delivery. Separate root and child processes matched
-  Go/Go on both mixed pairings and Rust/Rust for successful forwarded polls.
-  Cross-host timeouts, unexpected failures and complete OpenTelemetry export
-  remain unverified by this check.
+  Go/Go on both mixed pairings and Rust/Rust for forwarded dispatch, timeout,
+  child cancellation and replacement delivery after fixing a missed root
+  timeout counter. Process loss during a poll, unexpected failures and
+  complete OpenTelemetry export remain unverified by this check.
 - [Cassandra configuration](matching-cassandra-config.md) documents separate
   write and response budgets and a mutual-TLS relay test. DNS-SNI proxy
   routing and hot certificate reload are unsupported there. This evidence

@@ -79,7 +79,41 @@ the queue name before normalizing it across runs.
   and `forwarded_per_tl` once per type on partition 0. Its namespace-scoped
   `forwarded` counter reached two under `operation=AddWorkflowTask`.
 
-No scoped runtime discrepancy was found. This covers successful forwarding
-between separate processes on one runner. Cross-host timeouts, cancellation,
-unexpected failures, durations, bucket boundaries and OpenTelemetry export
-remain outside this check.
+## Forwarded timeout, cancellation and replacement delivery
+
+The [initial extended run](https://github.com/auenkr/temporal-rs/actions/runs/53032571687)
+passed Go/Go. Rust/Rust reached the correct three handler requests and three
+latency samples per method after child CancelOutstandingPoll, but its root
+still showed one poll timeout per type where Go showed two.
+
+Pinned Go service/matching/pri_matcher.go cancels the upstream call with
+the child poll context. The root sees its request context end and increments
+`poll_timeouts`. Rust can drop the RPC future before the matcher resumes.
+The waiter now reports an abandoned forwarded poll after withdrawal when
+there is no match and the queue is still running. Normal wait completion
+already handles explicit cancellation and skips this drop path.
+
+[Verification run 53035368546](https://github.com/auenkr/temporal-rs/actions/runs/53035368546)
+passed at `31f071e525170d0fbadf94e5d176e191a48e3a8e` using the same
+`matching_hosts` settings. The artifact now contains 32 snapshots, with
+phase 0 through 3 appended to each role filename. All four pairings check
+the following sequence independently for workflow and activity polls.
+
+1. Confirm a unique worker on both hosts and the root forwarding count.
+   Require an empty OK reply within the buffered five-second deadline.
+2. Deliver work to a replacement poll.
+3. Confirm a new outstanding poll on both hosts and the third forwarding
+   receipt. Cancel by ID on the child and require an empty OK within 3s.
+4. Deliver fresh work to a replacement poll. Both deliveries require matching
+   workflow IDs, a shared run ID within each round, nonempty tokens, attempt
+   one, workflow start event 3 and the scheduled activity ID.
+
+Each owner ended with four requests and four samples per handler histogram
+per type, including two poll timeouts. The child recorded two timeout
+samples with `forwarded=false` and two dispatch samples with `forwarded=true`.
+The root recorded exactly two successes and two local-to-remote matches per
+type. No service errors or additional dispatches appeared.
+
+These are separate processes on one runner with stable ownership during
+each round. The check does not cover process loss during a poll, unexpected
+failures, histogram boundaries, duration equality or OpenTelemetry export.
