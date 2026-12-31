@@ -18,8 +18,8 @@ import (
 	history "go.temporal.io/api/history/v1"
 	protocol "go.temporal.io/api/protocol/v1"
 	replication "go.temporal.io/api/replication/v1"
-	update "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/serviceerror"
+	update "go.temporal.io/api/update/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	serverenums "go.temporal.io/server/api/enums/v1"
 	versions "go.temporal.io/server/api/history/v1"
@@ -266,10 +266,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		rust := peers == "receiver" || peers == "sender-rust"
 		if rust {
 			for label, mutate := range map[string]func(*pb.WorkflowExecutionInfo){
-				"missing":  func(bad *pb.WorkflowExecutionInfo) { delete(bad.UpdateInfos, id) },
-				"count":    func(bad *pb.WorkflowExecutionInfo) { bad.UpdateCount++ },
-				"event":    func(bad *pb.WorkflowExecutionInfo) { bad.UpdateInfos[id].GetCompletion().EventId-- },
-				"batch":    func(bad *pb.WorkflowExecutionInfo) { bad.UpdateInfos[id].GetCompletion().EventBatchId++ },
+				"missing": func(bad *pb.WorkflowExecutionInfo) { delete(bad.UpdateInfos, id) },
+				"count":   func(bad *pb.WorkflowExecutionInfo) { bad.UpdateCount++ },
+				"event":   func(bad *pb.WorkflowExecutionInfo) { bad.UpdateInfos[id].GetCompletion().EventId-- },
+				"batch":   func(bad *pb.WorkflowExecutionInfo) { bad.UpdateInfos[id].GetCompletion().EventBatchId++ },
 				"identity": func(bad *pb.WorkflowExecutionInfo) {
 					bad.UpdateInfos[uuid.NewString()] = bad.UpdateInfos[id]
 					delete(bad.UpdateInfos, id)
