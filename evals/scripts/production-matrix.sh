@@ -116,6 +116,45 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == matching_hosts && ${MATCHING_DISPATCH_RAW:-} == legacy ]]; then
+  for mode in legacy bytes; do
+    export MATCHING_DISPATCH_RAW="$mode" MATCHING_PEER=go
+    control=baseline
+    if [[ $mode == bytes ]]; then
+      control=go_go_bytes
+      run_candidate "$control"
+    fi
+    run_candidate "rust_go_$mode" matching
+    export MATCHING_PEER=rust
+    run_candidate "go_rust_$mode"
+    run_candidate "rust_rust_$mode" matching
+    for pair in rust_go go_rust rust_rust; do
+      ../bin/evals compare "$RESULTS/$control.json" "$RESULTS/${pair}_$mode.json" >> "$GITHUB_STEP_SUMMARY"
+    done
+  done
+  exit 0
+fi
+if [[ ${EVALS_SCENARIO:-} == matching_dispatch && ${MATCHING_DISPATCH_RAW:-} == legacy ]]; then
+  failed=0
+  bash "$0" lane rust_matching matching || failed=1
+  export MATCHING_DISPATCH_RAW=bytes
+  run_candidate go_bytes
+  bash "$0" lane rust_bytes matching || failed=1
+  if ((failed == 0)); then
+    ../bin/evals compare "$RESULTS/go_bytes.json" "$RESULTS/rust_bytes.json" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  exit "$failed"
+fi
+if [[ ${EVALS_SCENARIO:-} == matching_query && ${MATCHING_QUERY_PAGES:-} == true &&
+      ${frontend:-auto} == rust && ${history:-auto} == rust && ${matching:-auto} == rust && ${worker:-auto} == go ]]; then
+  # Isolate each continuation service before testing the complete path. Run
+  # each lane in its own shell so a failing arm keeps its strict error checks.
+  failed=0
+  bash "$0" lane rust_frontend_matching frontend matching || failed=1
+  bash "$0" lane rust_history_matching history matching || failed=1
+  bash "$0" lane rust_together frontend history matching || failed=1
+  exit "$failed"
+fi
 if [[ ${SCHEDULER_MATCHING_PAIR:-} == true ]]; then
   [[ $EVALS_SCENARIO == scheduler_to_workflow_drain && $SCHEDULER_LONG_OUTAGE == true ]]
   run_candidate rust_matching matching

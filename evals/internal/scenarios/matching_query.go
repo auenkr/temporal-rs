@@ -34,6 +34,7 @@ func checkQueryPages(ctx context.Context, e *Env, task *ws.PollWorkflowTaskQueue
 		return fmt.Errorf("expected first five events and a continuation, got %d events, token bytes=%d", len(events), len(token))
 	}
 	pages := 1
+	sizes := []int{len(events)}
 	for len(token) > 0 {
 		if pages >= 6 {
 			return errors.New("query replay continuation did not terminate")
@@ -44,7 +45,9 @@ func checkQueryPages(ctx context.Context, e *Env, task *ws.PollWorkflowTaskQueue
 		if err != nil {
 			return err
 		}
-		events = append(events, page.GetHistory().GetEvents()...)
+		batch := page.GetHistory().GetEvents()
+		sizes = append(sizes, len(batch))
+		events = append(events, batch...)
 		token = page.NextPageToken
 		pages++
 	}
@@ -64,7 +67,7 @@ func checkQueryPages(ctx context.Context, e *Env, task *ws.PollWorkflowTaskQueue
 			return fmt.Errorf("upsert event %d expected typed %s, got %v", index+1, alias, fields)
 		}
 	}
-	fmt.Printf("query replay namespace=%s alias=%s pages=%d events=10 typed upserts=5,10\n", e.Namespace, alias, pages)
+	fmt.Printf("query replay namespace=%s alias=%s pages=%d sizes=%v events=10 typed upserts=5,10\n", e.Namespace, alias, pages, sizes)
 	return nil
 }
 
@@ -73,6 +76,12 @@ func matchingQuery(ctx context.Context, e *Env) error {
 	if os.Getenv("MATCHING_QUERY_PAGES") != "true" {
 		return queryReplay(ctx, e, "EvalsQueryKeyword", false)
 	}
+	return pairedKeywordNamespaces(ctx, e, func(other *Env, alias string) error {
+		return queryReplay(ctx, other, alias, true)
+	})
+}
+
+func pairedKeywordNamespaces(ctx context.Context, e *Env, probe func(*Env, string) error) error {
 	// SQL assigns free fields in arbitrary order. Fill the keyword slots in
 	// fresh namespaces so both workers must translate the very same column.
 	for _, prefix := range []string{"Blue", "Green"} {
@@ -97,7 +106,7 @@ func matchingQuery(ctx context.Context, e *Env) error {
 		if !strings.HasPrefix(alias, prefix) {
 			return fmt.Errorf("missing %s alias for Keyword01", prefix)
 		}
-		if err := queryReplay(ctx, other, alias, true); err != nil {
+		if err := probe(other, alias); err != nil {
 			return fmt.Errorf("%s: %w", prefix, err)
 		}
 	}

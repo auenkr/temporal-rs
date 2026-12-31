@@ -8,6 +8,7 @@ use temporal_proto::temporal::server::api::historyservice::v1::RecordWorkflowTas
 use temporal_proto::temporal::server::api::matchingservice::v1::PollWorkflowTaskQueueResponse;
 use temporal_proto::temporal::server::api::taskqueue::v1::LimiterRef;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
+use temporal_validation::search_attributes::Translator;
 use temporal_worker_versioning::capabilities::directive_deployment;
 use tokio::time::Instant;
 
@@ -23,6 +24,7 @@ impl HistoryRpc {
         poll: PollWorkflowTaskQueueRequest,
         limiters: Vec<LimiterRef>,
         deadline: Option<Instant>,
+        search_attributes: &Translator,
     ) -> Result<PollWorkflowTaskQueueResponse> {
         let data = task
             .event_data()
@@ -31,6 +33,7 @@ impl HistoryRpc {
             workflow_id: data.workflow_id.clone(),
             run_id: data.run_id.clone(),
         };
+        let poll_namespace = poll.namespace.clone();
         let request = RecordWorkflowTaskStartedRequest {
             namespace_id: data.namespace_id.clone(),
             workflow_execution: Some(execution.clone()),
@@ -67,7 +70,18 @@ impl HistoryRpc {
             version: started.version,
             ..Default::default()
         };
-        let mut raw_history = started.raw_history;
+        // Go processes legacy field 20 here. Only field 21's byte batches
+        // travel on to Frontend for translation on a direct poll.
+        let mut history = started.history;
+        if started.raw_history_bytes.is_empty()
+            && let Some(mut raw) = started.raw_history
+        {
+            search_attributes
+                .outgoing_events(&mut raw.events, poll_namespace.as_str())
+                .await?;
+            history = Some(raw);
+        }
+        let mut raw_history = None;
         for batch in started.raw_history_bytes {
             raw_history
                 .get_or_insert_with(History::default)
@@ -90,7 +104,7 @@ impl HistoryRpc {
             started_time: started.started_time,
             queries: started.queries,
             messages: started.messages,
-            history: started.history,
+            history,
             next_page_token: started.next_page_token,
             raw_history,
             ..Default::default()

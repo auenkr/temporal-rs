@@ -31,14 +31,14 @@ import (
 func MatchingHosts(peer *cluster.Cluster, scenario string) Scenario {
 	return Scenario{Name: scenario, Once: true, Run: func(ctx context.Context, e *Env) error {
 		if scenario == "matching_cancel_fanout" {
-			return e.matchingHosts(ctx, peer, false)
+			return e.matchingHosts(ctx, peer, false, "")
 		}
 		if scenario == "matching_eviction" {
-			return e.matchingHosts(ctx, peer, true)
+			return e.matchingHosts(ctx, peer, true, "")
 		}
 		for cycle := 1; cycle <= 2; cycle++ {
 			fmt.Println("Matching membership cycle", cycle, "peer", peer.PIDs())
-			if err := e.matchingHosts(ctx, peer, false); err != nil {
+			if err := e.matchingHosts(ctx, peer, false, ""); err != nil {
 				return fmt.Errorf("cycle %d: %w", cycle, err)
 			}
 		}
@@ -76,7 +76,15 @@ func (e *Env) matchingScheduleControl(ctx context.Context) error {
 	return e.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, 2)
 }
 
-func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful bool) error {
+func MatchingRawHosts(peer *cluster.Cluster) Scenario {
+	return Scenario{Name: "matching_raw_hosts", Once: true, Run: func(ctx context.Context, e *Env) error {
+		return pairedKeywordNamespaces(ctx, e, func(other *Env, alias string) error {
+			return other.matchingHosts(ctx, peer, false, alias)
+		})
+	}}
+}
+
+func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful bool, rawAlias string) error {
 	const primary, second = "127.0.0.1:7235", "127.0.0.1:7335"
 	ns, err := e.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: e.Namespace})
 	if err != nil {
@@ -140,7 +148,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 				fmt.Println("resolver view", time.Now().UTC(), addr, key, parts[0].OwnerHostName)
 			}
 			writes := 4
-			if os.Getenv("MATCHING_CANCEL_ARRIVAL") == "true" {
+			if os.Getenv("MATCHING_CANCEL_ARRIVAL") == "true" || rawAlias != "" {
 				writes = 1
 			}
 			if len(parts) != writes || parts[0].Key != key || hosts[parts[0].OwnerHostName] == nil || owner != "" && owner != parts[0].OwnerHostName {
@@ -152,6 +160,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_cancel_fanout" {
 		return e.cancelFanout(ctx, id, peer.PIDs()["matching"], hosts[primary], hosts[second], route)
+	}
+	if rawAlias != "" {
+		return dispatchRawTasks(ctx, e, id, rawAlias, "Keyword01", hosts[primary], hosts[second], route)
 	}
 	var name string
 	var owners [4]string

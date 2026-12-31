@@ -143,7 +143,7 @@ impl Engine {
         self: &Arc<Self>,
         p: Partition,
         mut meta: PollMetadata,
-        poll: Poll,
+        mut poll: Poll,
         call: CallContext,
     ) -> Result<Option<StartedTask>> {
         let single_session = meta.is_single_session();
@@ -193,6 +193,12 @@ impl Engine {
                 }
                 Err(error) => return Err(error),
             };
+            // Forwarded polls omit the namespace name.
+            if let Poll::Workflow(request) = &mut poll
+                && request.namespace.is_empty()
+            {
+                request.namespace = m.config.namespace().to_owned();
+            }
             let _counts = m.report_counts();
             m.check_counts(false)?;
             let start = crate::clock::unix_nanos(self.services.queues.time.as_ref());
@@ -235,6 +241,17 @@ impl Engine {
                     // that of the queue they polled.
                     if let StartedTask::Workflow(response) = &mut response {
                         response.backlog_count_hint = q.backlog_count_hint();
+                        // The forwarding hop has already decoded the wire batches.
+                        // Prefer processed history if the peer supplied both fields.
+                        if let Some(mut raw) = response.raw_history.take()
+                            && response.history.is_none()
+                        {
+                            self.services
+                                .search_attributes
+                                .outgoing_events(&mut raw.events, m.config.namespace())
+                                .await?;
+                            response.history = Some(raw);
+                        }
                     }
                     return Ok(Some(response));
                 }
@@ -342,7 +359,13 @@ impl Engine {
             Poll::Workflow(request) => {
                 let mut request = request.clone();
                 hide(&mut request.worker_version_capabilities);
-                let started = history.start_workflow(task, request, limiters, deadline);
+                let started = history.start_workflow(
+                    task,
+                    request,
+                    limiters,
+                    deadline,
+                    &self.services.search_attributes,
+                );
                 Ok(StartedTask::Workflow(Box::new(started.await?)))
             }
             Poll::Activity(request) => {

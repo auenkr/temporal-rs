@@ -623,10 +623,16 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		fmt.Printf("Matching primary=%s pid=%d peer=%s pid=%d executable=%s\n", impl["matching"], c.PIDs()["matching"], peerImpl, pid, path)
 		selected = []scenarios.Scenario{scenarios.MatchingHosts(peer, scenario)}
+		if scenario == "matching_hosts" && os.Getenv("MATCHING_DISPATCH_RAW") != "" {
+			selected = []scenarios.Scenario{scenarios.MatchingRawHosts(peer)}
+		}
 		iterations = 1
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_dispatch" {
 		selected = []scenarios.Scenario{scenarios.MatchingDispatch}
+		if os.Getenv("MATCHING_DISPATCH_RAW") != "" {
+			selected = []scenarios.Scenario{scenarios.MatchingRawDispatch}
+		}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_stream" {
 		selected = []scenarios.Scenario{scenarios.MatchingStream}
@@ -1158,6 +1164,14 @@ func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
 	if os.Getenv("EVALS_SCENARIO") == "matching_dispatch" {
 		dynamicConfig, err = filepath.Abs("config/matching-dispatch.yaml")
+	}
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "matching_dispatch" || focus == "matching_hosts" {
+		switch os.Getenv("MATCHING_DISPATCH_RAW") {
+		case "legacy":
+			dynamicConfig, err = filepath.Abs("config/matching-raw-legacy.yaml")
+		case "bytes":
+			dynamicConfig, err = filepath.Abs("config/matching-raw-bytes.yaml")
+		}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_stream" || os.Getenv("EVALS_SCENARIO") == "matching_recovery" {
 		dynamicConfig, err = filepath.Abs("config/matching-stream.yaml")
