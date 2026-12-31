@@ -244,6 +244,28 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Target committed before source confirmation
+
+Focused `scheduler_claim_committed` run [53052600768](https://github.com/auenkr/temporal-rs/actions/runs/53052600768)
+on `6132edc05` passed pinned Go and mixed History. Only the mixed fixture
+crashes Rust after target creation and before replying. At crash, PID 32413
+left one reserved execution `8c8ffc9b-eced-4854-9bdd-c6b57a1659be` on shard 4
+and zero confirmed actions on shard 1. Go patched version 10 to 11 without
+changing transfer 3145737 or the target count. Earlier run 53049710077 exposed
+a pre-commit-only zero-target assertion; both paths now require the count to
+remain unchanged through that patch.
+
+Fresh Rust PID 33100 rejected the old claim, stale transfer and older source
+version. Only a rearmed decision matching the complete request, reserved run
+and persisted registration could transition to resumed. A missing target
+cannot take the creation path during this recovery. The matrix required one
+creation and three Rust replays for one request/run. Go confirmed one action
+with zero remaining budget; later Rust and Go replays kept the same target.
+
+This is a selected crash point with sequential processes, not automatic
+discovery of ambiguous commits or concurrent owner fencing. Production
+registration remains disabled.
+
 ## PostgreSQL claim recovery across fresh processes
 
 [Focused scheduler_claim_postgres 53044307385](https://github.com/auenkr/temporal-rs/actions/runs/53044307385)

@@ -229,6 +229,9 @@ func (c *Cluster) launch(service string) error {
 			return fmt.Errorf("PostgreSQL claim requires a clean Actions candidate")
 		}
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_CLAIM_POSTGRES=1", "EVALS_CLAIM_PHASE="+c.SchedulerClaimPhase)
+		if os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1" {
+			cmd.Env = append(cmd.Env, "EVALS_CLAIM_COMMITTED=1")
+		}
 	} else if service == "history" && impl == Rust && c.SchedulerGrantDir != "" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_GRANT_DIR="+c.SchedulerGrantDir)
 		cmd.Env = append(cmd.Env, "EVALS_CLAIM_PHASE="+c.SchedulerClaimPhase)

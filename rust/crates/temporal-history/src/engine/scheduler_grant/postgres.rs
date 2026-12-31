@@ -99,10 +99,13 @@ pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<
         return Err(Error::invalid_argument("scheduler grant mismatch"));
     }
     if recovering() {
+        if committed_fixture() {
+            return Err(Error::invalid_argument("missing committed scheduler target"));
+        }
         advance(&grant, "rearmed", "resumed").await?;
     } else {
         advance(&grant, "issued", "claimed").await?;
-        if std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("hold") {
+        if !committed_fixture() && std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("hold") {
             std::future::pending::<()>().await;
         }
     }

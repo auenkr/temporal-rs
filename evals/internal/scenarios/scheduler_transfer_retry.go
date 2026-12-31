@@ -85,7 +85,7 @@ func checkTransferRetryTimer(ctx context.Context, ns, id string, start *schedule
 
 // The original History has exited with a synced claim. Let Go advance the
 // paused schedule without allowing the outstanding transfer to dispatch.
-func advanceClaimSource(ctx context.Context, env *Env, ns, id, root string, pending *schedulespb.BufferedStart) error {
+func advanceClaimSource(ctx context.Context, env *Env, ns, id, root string, pending *schedulespb.BufferedStart, targets int) error {
 	version := func() (int64, error) {
 		row, err := executionRows(ctx, ns, id, root, `SELECT db_record_version FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid);`)
 		if err != nil {
@@ -145,7 +145,7 @@ func advanceClaimSource(ctx context.Context, env *Env, ns, id, root string, pend
 		return fmt.Errorf("Go patch changed transfer %d: %v", task.GetTaskId(), err)
 	}
 	fmt.Printf("scheduler claim advanced source=%s transfer=%d versions=%d->%d\n", root, task.GetTaskId(), before, after)
-	return schedulerTargetCount(ctx, ns, id, 0)
+	return schedulerTargetCount(ctx, ns, id, targets)
 }
 
 // Lose the response inside the start client, before the Invoker classifies
@@ -156,6 +156,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 	crash := grant && original == cluster.Rust && os.Getenv("SCHEDULER_CLAIM_RECOVERY") == "1"
 	var reserved string
 	postgres := crash && os.Getenv("SCHEDULER_CLAIM_POSTGRES") == "1"
+	committed := postgres && os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1"
 	var issuer, recovery int
 	if postgres {
 		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_rust_history" ||
@@ -226,6 +227,11 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 							if _, err := fmt.Sscan(row, &reserved, &pid); err != nil || pid != issuer {
 								return fmt.Errorf("waiting for PostgreSQL claim by %d: %s", issuer, row)
 							}
+							if committed {
+								if err := schedulerTargetCount(ctx, ns, id, 1); err != nil {
+									return err
+								}
+							}
 							return uuid.Validate(reserved)
 						}
 						data, err := os.ReadFile(filepath.Join(dir, "held"))
@@ -241,12 +247,24 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 					if err := env.Cluster.CrashService("history"); err != nil {
 						return err
 					}
-					if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {
+					count := 0
+					if committed {
+						count = 1
+						row, err := executionRows(ctx, ns, previous.WorkflowId, reserved, "SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid);")
+						if err != nil || row != "1" {
+							return fmt.Errorf("missing reserved execution %s: %q %v", reserved, row, err)
+						}
+						_, state, err := schedulerRoot(ctx, ns, id, true)
+						if err != nil || state.GetInfo().GetActionCount() != 0 {
+							return fmt.Errorf("expected unconfirmed source: %v %v", state, err)
+						}
+					}
+					if err := schedulerTargetCount(ctx, ns, id, count); err != nil {
 						return err
 					}
-					fmt.Printf("scheduler claim crashed pid=%d reserved=%s targets=0\n", pid, reserved)
+					fmt.Printf("scheduler claim crashed pid=%d reserved=%s targets=%d\n", pid, reserved, count)
 					if os.Getenv("SCHEDULER_CLAIM_ADVANCE") == "1" {
-						if err := advanceClaimSource(ctx, env, ns, id, root, previous); err != nil {
+						if err := advanceClaimSource(ctx, env, ns, id, root, previous, count); err != nil {
 							return fmt.Errorf("advance claimed transfer: %w", err)
 						}
 					}
