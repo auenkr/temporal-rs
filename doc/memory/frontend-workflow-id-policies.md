@@ -297,3 +297,57 @@ History 164131599944 and Rust History 164131600327 both passed Go-to-Rust
 and Rust-to-Go recovery. All four cases observed acceptance event 5 before
 loss, one successful attachment after Unavailable, one durable run, one
 completion and two matching closed replays. No production change was needed.
+
+## History replacement after acceptance and before retry
+
+Add `EVALS_SWAP_ACCEPTED_HISTORY=true` to the mixed lost-acceptance
+fixture. Run both initial History choices. In each job use a new workflow
+for each row. The first row swaps to the opposite implementation and the
+second swaps back.
+
+| Initial History | First Frontend → retry | History at acceptance → retry |
+| --- | --- | --- |
+| Go | Go → Rust | Go → Rust |
+| Go | Rust → Go | Rust → Go |
+| Rust | Go → Rust | Rust → Go |
+| Rust | Rust → Go | Go → Rust |
+
+The observer confirms the accepted event while the update handler is
+waiting for release. The proxy discards the response and the caller
+observes Unavailable. Only then call SwapHistory. Require both listeners
+to agree on History departure and rejoin, a new History PID running the
+expected binary, and unchanged peers. Before retrying, read the same
+history through the opposite Frontend and require equality with the
+pre-loss history. The retry sends the unchanged request, including the
+same start request ID and update ID. Compare its accepted update response
+to the withheld response and require Started=false. Continue through the
+completion waiters, linked outcome, final workflow result, closed replays
+and completed PostgreSQL row checks above.
+
+This is a controlled process replacement in an isolated Actions cluster.
+The SDK worker and both Frontends stay live. A worker restart, abrupt
+History crash and failure during a database commit are separate cases.
+
+[Initial run 53009782690](https://github.com/auenkr/temporal-rs/actions/runs/53009782690)
+on `5a41110e7` restored acceptance event 5 on both replacement binaries.
+The full accepted update responses differed in both directions. Go included
+the workflow event link and Rust omitted it. Checking only UpdateRef would
+have missed this. Go's `service/history/api/updateworkflow/api.go` uses
+responseLink and CreateCompletedResponse to reference the accepted event.
+
+Rust now reads the committed acceptance ID after waiting for the lifecycle
+stage and links ordinary accepted and completed responses. The registry
+already restores this ID from persisted state or completed history.
+Missing event IDs never produce an invented event reference. This change
+does not implement callback attachment request-ID links or rejection
+workflow links. Compare the original link with the actual accepted event
+and retain full response equality across replacement and link equality
+through completion and closed replay.
+
+[Fixed run 53010886382](https://github.com/auenkr/temporal-rs/actions/runs/53010886382)
+used verification commit `d4bfebf73` targeting `d8ebf3f83`. Go-first job
+164140150048 and Rust-first job 164140149404 passed all four combinations.
+Each replacement restored event 5 before retry. Each unchanged retry
+attached to the original update. Each workflow returned 1 with a single
+durable run, one acceptance and completion, and matching closed replays.
+Go vet, Rust formatting and the locked server build passed.
