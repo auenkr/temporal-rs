@@ -63,6 +63,7 @@ async fn archive_sqlite_pages() {
     );
     let branch = new_history_branch(Uuid::new_v4().to_string(), None, Vec::new());
     let request = ArchiveRequest {
+        namespace: "fixture",
         namespace_id: "ns",
         workflow_id: "workflow/雪",
         run_id: "run",
@@ -104,6 +105,7 @@ async fn archive_sqlite_pages() {
         }
     }
     assert_eq!(read_history_page(&output, &read).unwrap().batches, batches);
+    check_history_parts(&manager, &directory).await;
 }
 
 #[tokio::test]
@@ -209,4 +211,79 @@ async fn mixed_s3_pages() {
     assert_eq!(last.records.len(), 1);
     assert_eq!(last.records[0].run_id, "c");
     assert!(last.next_page_token.is_empty());
+}
+
+async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path) {
+    use std::fs;
+    use temporal_proto::temporal::server::api::archiver::v1::HistoryBlob;
+
+    let endpoint = env::var("S3_FIXTURE").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    let provider = HistoryProvider::register(&ArchivalTarget {
+        state: ARCHIVAL_ENABLED.into(),
+        provider: Some(ArchiverProvider {
+            s3store: Some(temporal_config::S3Archiver {
+                endpoint: Some(endpoint),
+                region: "us-east-1".into(),
+                s3_force_path_style: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let data = fs::read(root.join("parts.json")).unwrap();
+    let blob: HistoryBlob = temporal_common::archival::decode_archive(&data).unwrap();
+    let branch = new_history_branch(Uuid::new_v4().to_string(), None, Vec::new());
+    for (index, batch) in blob.body.iter().enumerate() {
+        let append = AppendHistoryNodesRequest {
+            shard_id: 1,
+            is_new_branch: index == 0,
+            info: String::new(),
+            branch_token: branch.clone(),
+            events: batch.events.iter().cloned().map(Stored::new).collect(),
+            prev_transaction_id: index as i64,
+            transaction_id: index as i64 + 1,
+        };
+        manager.append_history_nodes(&append).await.unwrap();
+    }
+    let uri = "s3://bucket/archive";
+    let token = fs::read(root.join("parts.go")).unwrap();
+    for run_id in ["go-parts", "rust-parts"] {
+        let request = ArchiveRequest {
+            namespace: "fixture",
+            namespace_id: "ns",
+            workflow_id: "parts/雪",
+            run_id,
+            close_failover_version: 10,
+            next_event_id: 6,
+        };
+        let result = provider
+            .archive(uri, manager, &request, 1, branch.clone(), 1)
+            .await;
+        let mut read = HistoryRequest {
+            namespace_id: "ns",
+            workflow_id: "parts/雪",
+            run_id,
+            close_failover_version: Some(10),
+            next_page_token: None,
+            page_size: 1,
+        };
+        if run_id == "go-parts" {
+            result.unwrap();
+            read.next_page_token = Some(&token);
+            read.page_size = 3;
+            let tail = provider.read(uri.into(), read).await.unwrap();
+            assert!(tail.batches == blob.body[2..]);
+            assert!(tail.next_page_token.is_none());
+        } else {
+            assert!(matches!(result.unwrap_err().kind(), ErrorKind::Unavailable));
+            let first = provider.read(uri.into(), read).await.unwrap();
+            assert!(first.batches == blob.body[..2]);
+            let cursor = first.next_page_token.unwrap();
+            assert_eq!(cursor, token);
+            fs::write(root.join("parts.rust"), cursor).unwrap();
+        }
+    }
 }
