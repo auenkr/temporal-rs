@@ -1,77 +1,51 @@
-# System Worker evidence snapshot, 2026-12-28
+# System Worker registration audit, 2026-12-31
 
-Go pin `6f1263af4e13f70502187053004d4680d582e043`. Main `b11f702fd` and
-Worker integration `485874456` expose **8 of 28** explicit SDK workflow
-registration slots under scoped settings. **20 lack a corresponding service
-registration** in those registries. This measures wiring only. No evidence
-here establishes a drop-in replacement for the Go service.
+**No default production Worker replacement.** Of 28 Go workflow names, 4 have scoped Rust service registration, 21 have eval-only service registration and 3 lack service registration. All three missing names have offline implementations. The 21 eval names include nine behind a mock migration provider. These counts describe reachable wiring across configurations, not a single runnable registry or a migration percentage.
 
-Count production calls to `RegisterWorkflowWithOptions` beneath
-`go/service/worker`. Exclude tests, mocks, replay and the two calls in
-`worker.go` that delegate registration to components. Compare with
-`rust/crates/temporal-worker/src/{components,global}.rs` and the startup
-conditions in `temporal-server/src/services/worker.rs`. Count both batch
-names once each (7/27 with aliases collapsed). Optional Go features count
-even when disabled. Exclude activities, CHASM components outside that tree,
-queue consumers, operational behavior and SDK runtime support. Slots differ
-greatly in cost and do not yield a migration percentage.
+## Revisions and counting rule
 
-| Go family | Slots | Rust scoped | Remaining registration or execution work |
-|---|---:|---:|---|
-| Per namespace | 6 | 4 | Scheduler, dummy and both batch names wired. Deployment and version workflows need production registration and full routing, drainage and eviction behavior. |
-| DLQ and parent close | 2 | 2 | Dedicated evaluation namespace. Verify shared system queues and rolling upgrades. |
-| Scanners | 7 | 2 | Task queue and history have guarded fixtures. Missing executions, build ID and three schedule invariant registrations. Verify repair safety separately. |
-| Migration | 9 | 0 | Six classic and three sharded registrations, including their activity dependencies and durable recovery. |
-| Namespace deletion | 3 | 0 | Parent, reclamation and execution deletion. Mock replay below leaves live side effects unverified. |
-| Namespace restore | 1 | 0 | Verify real restore, retries and conflicts before enabling. |
+Source audit of [main c538e28b6](https://github.com/auenkr/temporal-rs/tree/c538e28b6d87e31c846f44baf5d1672d462e477e) and [verified branch d784fc3d0](https://github.com/auenkr/temporal-rs/tree/d784fc3d07429390d46ebcf162d375ffffb90f80). Both pin Go at `6f1263af4e13f70502187053004d4680d582e043`. Identical Git objects cover the Rust Worker crate (`115f6f2f2`), server Worker entry point (`54e13f604`) and its provider directory (`1589eb238`). The branch adds experiments and evidence outside those paths. No new CI was run for this audit. The [December 28 snapshot](https://github.com/auenkr/temporal-rs/blob/2afbfc99e/doc/memory/system-worker-inventory.md) grouped some eval paths with scoped registrations. Its estimate and 8/28 figure are historical.
 
-## Evidence by revision
+Count the explicit SDK RegisterWorkflowWithOptions calls in go/service/worker, excluding tests, mocks and replayers. The two RegisterWorkflow calls in worker.go dispatch to components. Count both batch aliases separately. Collapsing that pair gives 27 slots. Exclude activities, queue consumers, SDK adapters and CHASM outside this tree. Go paths below are relative to that directory. Rust paths are relative to [temporal-worker/src](../../rust/crates/temporal-worker/src) unless prefixed by S for [temporal-server/src/services/worker](../../rust/crates/temporal-server/src/services/worker).
 
-* **Main** has the scoped registries. The following later branch results
-  should not be attributed to main.
-* **Worker integration** `485874456` includes concurrent scoped managers
-  and shutdown, election and takeover work. Its earlier `334ef0b8f` passed
-  12/12 jobs in 52229791933 including four global executor pairings,
-  scheduler markers and mock namespace checks. Later 52232375362 covered
-  ten read-only SQL cases. Runs 52233861851 and 52235271584 exercised
-  replay. Run 52237045204 at `ed453584e` covered six process takeovers
-  across both directions with one lookup, protected rejection and mock
-  mark. These are separate revisions. See `system-worker-integration.md`.
-  In 52222810935 only the held final batch target proved first writer.
-* **Separate lease branches** passed automatic per-namespace heartbeats
-  (52238779872, `fc169f619`) and shutdown (52242586883, `643478831`).
-  Global grouping (52241971278, `9d2046860`) exercised three queue
-  instances, renewal and final shutdown snapshots on Go peers. These
-  results do not establish a combined mixed-cluster rollout.
-* **Deletion branches** remain disabled. Parent `afbe462a2` passed
-  52245701587 with matching child commands, 14 synthetic histories replayed
-  by both implementations and 41 unit tests. See `worker-delete-parent.md`.
-  M6 reclamation `e11167ed2` passed 52247163788 with five mock histories.
-  Combining child `df2b1f5f1` with the parent passed both replayers in
-  52247779957 but failed Clippy on the pinned deprecated reuse policy.
-  Follow-up `c3e6fdd00` run 52248882904 was pending at audit time.
+[Server startup](../../rust/crates/temporal-server/src/services/worker.rs) requires the worker-batch feature and an explicit selector. Production means ordinary Go-equivalent service startup, with zero names here. Scoped means TEMPORAL_WORKER_BATCH_NAMESPACE selects one non-system namespace without an eval provider. Eval means the server requires an isolated namespace, fixture or special eval selector. Missing means no server workflow binding. TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE requires a distinct evals- namespace even for real RPC handlers. Namespace replication alone registers none of the 28.
 
-## Remaining production work and estimate
+## Workflow map
 
-Keep shared polling gated until workers can handle every enabled type on
-each queue. Prioritize deployment workflows and migration, then safe
-deletion, restore and scanner side effects. Verify namespace replication
-under global configuration with all members participating, dynamic
-ownership changes, old histories, upgrades, failure recovery, observability
-and sustained load. No combined evidence reviewed covers these across
-all persistence backends. A mock command match cannot establish deletion
-safety or durable recovery after partial writes.
+| Go registration site | Exact workflow name | Rust status | Binding and dependency |
+|---|---|---|---|
+| scheduler/fx.go | temporal-sys-scheduler-workflow | Scoped | components.rs register_scheduler, Frontend, History migration target and dynamic limits |
+| dummy/fx.go | temporal-sys-dummy-workflow | Scoped | components.rs dummy::register on the per-namespace queue |
+| batcher/fx.go | temporal-sys-batch-workflow | Scoped | components.rs register_batcher, legacy alias for the activity path |
+| batcher/fx.go | temporal-sys-batch-workflow-protobuf | Scoped | Same batcher, Frontend, Admin, History and rate limits |
+| workerdeployment/fx.go | temporal-sys-worker-deployment-workflow | Eval | components.rs Registration, routing, controller status and Matching sync |
+| workerdeployment/fx.go | temporal-sys-worker-deployment-version-workflow | Eval | Same provider, version lifecycle and separate poller checks for deletion |
+| dlq/workflow.go | temporal-sys-dlq-workflow | Eval | global.rs default queue and separate DLQ activities, History and cluster Admin |
+| parentclosepolicy/processor.go | temporal-sys-parent-close-policy-workflow | Eval | global.rs parent_registration, enabled dedicated queue, History and remote Frontend forwarding |
+| scanner/scanner.go | temporal-sys-tq-scanner-workflow | Eval | global.rs scanner, S/scanner_target.rs disposable SQL guard, real task-store deletes |
+| scanner/scanner.go | temporal-sys-history-scanner-workflow | Eval | scanner/history.rs branch inventory, retention verification needs separate dependencies |
+| scanner/scanner.go | temporal-sys-executions-scanner-workflow | Eval | S/executions_scan.rs explicit SQL keys, dry run without repair clients |
+| scanner/scanner.go | build-id-scavenger | Eval | S/build_id_scan.rs visibility counts, dry run without Matching writes |
+| scanner/scanner.go | schedule-invariants-overdue-next-action-time-scanner | Eval | S/schedule_invariants.rs overdue read-only visibility check |
+| scanner/scanner.go | schedule-invariants-stuck-open-scanner | Eval | Same provider, stuck-open selector |
+| scanner/scanner.go | schedule-invariants-unknown-state-scanner | Eval | Same provider, unknown-state selector |
+| migration/fx.go | catchup | Eval | global/migration.rs register_catchup, fixture lag reader |
+| migration/fx.go | force-replication | Eval | migration/classic.rs register, default workflow and dedicated activities |
+| migration/fx.go | force-replication-v2 | Eval | migration/classic.rs register_v2, same provider restriction |
+| migration/fx.go | namespace-handover | Eval | migration/handover.rs register, classic activity dependencies |
+| migration/fx.go | namespace-handover-v2 | Eval | Same registration loop, version-specific handover |
+| migration/fx.go | force-task-queue-user-data-replication | Eval | migration/user_data.rs register_classic, task queue replication |
+| migration/fx.go | force-replication-sharded | Eval | migration/sharded/parent.rs parent, dedicated sharded queue |
+| migration/fx.go | force-replication-sharded-worker | Eval | migration/sharded.rs worker, prefixed activities including ReplicateBatch |
+| migration/fx.go | force-task-queue-user-data-replication-sharded | Eval | migration/user_data.rs register_sharded, dedicated queue |
+| deletenamespace/fx.go | temporal-sys-delete-namespace-workflow | Missing | delete_namespace/guarded.rs private parent, metadata activities alone cannot start it |
+| deletenamespace/fx.go | temporal-sys-reclaim-namespace-resources-workflow | Missing | Offline reclamation child, visibility and final deletion dependencies |
+| deletenamespace/fx.go | temporal-sys-delete-executions-workflow | Missing | Offline execution child, paging and dedicated deletion activity required |
+| restorenamespace/fx.go | temporal-sys-restore-namespace | Eval | S/restore_visibility.rs target selection, visibility, History and optional peer discovery |
 
-Rough planning range for one experienced engineer with working peer APIs
-and disposable CI, in engineer-weeks, assuming reuse of existing SDK work:
+## Production priorities and evidence
 
-* 8–16 for migration and deployment workflows with replay and activities.
-* 5–10 for namespace deletion, restore and remaining scanners.
-* 3–6 for shared queues, lifecycle, configuration and ownership integration.
-* 4–8 for mixed upgrades, fault and backend checks and resulting fixes.
-
-Total **20–40 engineer-weeks** for this scoped backlog, low confidence.
-This is a judgment estimate without measured throughput. It excludes new
-peer-service implementations, broader CHASM work and production soak time.
-Re-estimate after a real deployment takeover and a restartable migration
-slice expose any additional SDK or persistence dependencies.
+1. **Close the shared per-namespace queue first.** Go can dispatch all six names to the same queue. The four scoped handlers cannot substitute for the two deployment readers. TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL must equal the batch namespace and pass the evals-deployment- guard. components.rs currently requires revision 2, maximum 100 versions and demotion signals off. TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL adds separate poller checks. Replace the single-namespace binding with per-namespace clients and configuration, cover nondefault routing, version drainage, controller and deletion dependencies, then test mixed ownership, restart and rollback before lifting the guard. [Provider evidence](worker-deployment-provider.md) and [public deletion](worker-deployment-public-delete.md) cover selected paths independently.
+2. **Preserve replay and exact counts during rollout.** Unchanged Workers rejected child-based parent histories with TMPRL1100 in [52932742946](https://github.com/auenkr/temporal-rs/actions/runs/52932742946). On the branch, [52937427553](https://github.com/auenkr/temporal-rs/actions/runs/52937427553) used disposable admission changes on both Frontends. [52942107022](https://github.com/auenkr/temporal-rs/actions/runs/52942107022) proved Rust system Worker registration, retention of a pin through Go Frontend rollback, denial at the active concurrency limit, compatible drain and fresh unpinned completion at 2/2. Go SDK pollers executed the prototype. Neither production Frontend selects this pin. Keep compatible readers until drain and retain the [strict 10/11 regression](worker-batch-count-parity.md). Explicit pairs do not establish query attribution or partial progress.
+3. **Complete the default global queue before shared polling.** The live migration counts, lists and metadata paths return read-only activity queues before workflow registration. All nine workflow bindings require eval-migration-catchup plus TEMPORAL_WORKER_MIGRATION_MOCK through S/migration_fixture.rs. Replace both probe providers with real source and target clients, shard replication, task queue data writes, verification, handover and restart checkpoints. [Catchup takeover](worker-migration-catchup-cross.md) covers one slice. For deletion, global/deletion.rs exposes metadata activities while [OfflineFamily](worker-delete-family-guard.md) owns a private mock registry. Bind the entire parent and child chain only with protected-name and Nexus checks, safe rename, resumable execution deletion and final cleanup. Restore needs durable target discovery and replica coverage beyond its evals-restore- allowlist. [Peer takeover](worker-restore-peer-midtakeover.md) exercised specific failure windows.
+4. **Qualify dedicated queues and lifecycle separately.** Verify DLQ and parent-close forwarding, caller identity, retries and mixed peers. For scanners, global/scanners.rs binds handlers independently of startup. Preserve store guards until ownership, schedules, backend coverage, mutation safety and partial failure recovery are verified. A namespace boundary cannot contain task-store deletes. [SQL handoff](worker-sql-scanner-handoff.md) and [execution inventory](system-worker-executions-scanner.md) have different side effects. Validate all-member namespace replication, membership changes, per-host placement, shutdown and observability before broad activation. Queue consumers and repair providers are additional work outside the count.
