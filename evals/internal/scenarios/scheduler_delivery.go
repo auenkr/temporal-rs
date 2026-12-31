@@ -23,6 +23,7 @@ import (
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	tokenpb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
+	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -49,6 +50,10 @@ func SchedulerChain(original string) Scenario {
 	return schedulerScenario(original, "scheduler_chain")
 }
 
+func SchedulerDeliveryRetry(original string) Scenario {
+	return schedulerScenario(original, "scheduler_delivery_retry")
+}
+
 func SchedulerDelivery(original string) Scenario {
 	return schedulerScenario(original, "scheduler_delivery")
 }
@@ -59,9 +64,10 @@ func SchedulerPendingDue(original string) Scenario {
 
 // Rust recovers the pending invocation from History on each restart.
 func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, describe *schedulerpb.DescribeScheduleRequest, recovery string) error {
-	chain := recovery != ""
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
+	outage := strings.HasPrefix(id, "retry-delivery-")
+	chain := recovery != "" && !outage
 	reverse := strings.HasPrefix(id, "chain-reverse-")
 	due := strings.HasPrefix(id, "chain-due-concurrent-")
 	fire := time.Now().UTC().Truncate(time.Hour)
@@ -324,6 +330,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	}
 	// Inspect the actual source callback independently of the receiver.
 	var token *tokenpb.NexusOperationCompletion
+	var backoff *callbackpb.CallbackState
 	source := func(closed bool) error {
 		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+start.WorkflowId, "-v", "rid="+start.RunId)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
@@ -349,7 +356,17 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		if string(raw) != string(token.ComponentRef) {
 			return fmt.Errorf("changed callback reference")
 		}
-		return verifySuccess(cb, 1)
+		if backoff == nil {
+			return verifySuccess(cb, 1)
+		}
+		if err := verifySuccess(cb, 2); err != nil {
+			return err
+		}
+		if !proto.Equal(cb.Callback, backoff.Callback) || !proto.Equal(cb.RegistrationTime, backoff.RegistrationTime) ||
+			cb.LastAttemptCompleteTime.AsTime().Before(backoff.NextAttemptScheduleTime.AsTime()) {
+			return fmt.Errorf("changed registration or early retry: %v", cb)
+		}
+		return nil
 	}
 	if err := source(false); err != nil {
 		return err
@@ -381,10 +398,16 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		return nil
 	}
 	owners := []string{original, original, cluster.Go}
+	if outage {
+		owners = []string{original, recovery, cluster.Go}
+	}
 	if early || concurrent {
 		owners = []string{recovery, recovery, cluster.Go}
 	}
 	for phase, owner := range owners {
+		if outage && phase == 0 {
+			env.Cluster.UnavailableCompletion = start.RequestId
+		}
 		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 			if phase == 0 {
 				if !early {
@@ -392,6 +415,18 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return err
 					}
 				}
+				if outage {
+					backoff, err = awaitSchedulerBackoff(ctx, env, ns, id, start)
+					return err
+				}
+			}
+			if outage && phase == 1 {
+				if err := pendingSchedulerDelivery(ctx, env, ns, id, start, backoff); err != nil {
+					return err
+				}
+				fmt.Printf("scheduler retry preserved owner=%s request=%s due=%v now=%v\n", owner, start.RequestId, backoff.NextAttemptScheduleTime.AsTime(), time.Now().UTC())
+			}
+			if phase == 0 || outage && phase == 1 {
 				if err := eventually(ctx, 40*time.Second, check); err != nil {
 					return err
 				}
@@ -433,9 +468,53 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			fmt.Printf("scheduler delivery owner=%s phase=%d workflow=%s scheduler=%s completed once with original payload\n", owner, phase, start.RunId, root.RunId)
 			return nil
 		})
+		env.Cluster.UnavailableCompletion = ""
 		if err != nil {
 			return fmt.Errorf("delivery %s phase %d: %w", owner, phase, err)
 		}
 	}
 	return nil
+}
+
+func pendingSchedulerDelivery(ctx context.Context, env *Env, ns, id string, start *schedulespb.BufferedStart, saved *callbackpb.CallbackState) error {
+	cb, err := drainCallback(ctx, ns, env.Client.GetWorkflow(ctx, start.WorkflowId, start.RunId))
+	if err != nil || !proto.Equal(saved, cb) {
+		return fmt.Errorf("callback backoff changed: %v %v", cb, err)
+	}
+	_, inv, last, err := schedulerCallbackRows(ctx, ns, id)
+	if err != nil {
+		return err
+	}
+	if len(inv.BufferedStarts) != 1 || !proto.Equal(inv.BufferedStarts[0], start) || last.Success != nil || last.Failure != nil {
+		return fmt.Errorf("receiver changed before retry: %v %v", inv, last)
+	}
+	if err := singleSchedulerTarget(ctx, ns, id); err != nil {
+		return err
+	}
+	if !time.Now().Before(saved.NextAttemptScheduleTime.AsTime()) {
+		return fmt.Errorf("missed persisted retry deadline: %v", saved)
+	}
+	return nil
+}
+
+func awaitSchedulerBackoff(ctx context.Context, env *Env, ns, id string, start *schedulespb.BufferedStart) (*callbackpb.CallbackState, error) {
+	var saved *callbackpb.CallbackState
+	err := eventually(ctx, 50*time.Second, func() error {
+		cb, err := drainCallback(ctx, ns, env.Client.GetWorkflow(ctx, start.WorkflowId, start.RunId))
+		if err != nil {
+			return err
+		}
+		if cb.RequestId != start.RequestId || cb.GetStatus() != callbackpb.CALLBACK_STATUS_BACKING_OFF ||
+			cb.Attempt != 1 || cb.LastAttemptFailure == nil || cb.LastAttemptCompleteTime == nil ||
+			cb.NextAttemptScheduleTime == nil || !cb.NextAttemptScheduleTime.AsTime().After(cb.LastAttemptCompleteTime.AsTime()) {
+			return fmt.Errorf("waiting for durable scheduler backoff: %v", cb)
+		}
+		saved = cb
+		return pendingSchedulerDelivery(ctx, env, ns, id, start, saved)
+	})
+	if err != nil {
+		return nil, err
+	}
+	fmt.Printf("scheduler receiver outage request=%s failed=%v due=%v\n", saved.RequestId, saved.LastAttemptCompleteTime.AsTime(), saved.NextAttemptScheduleTime.AsTime())
+	return saved, nil
 }

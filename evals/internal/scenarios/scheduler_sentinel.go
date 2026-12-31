@@ -273,6 +273,20 @@ func schedulerScenario(original, name string) Scenario {
 			}
 			return nil
 		}
+		if name == "scheduler_delivery_retry" {
+			interval = 5 * time.Second
+			pairs := [][2]string{{cluster.Go, cluster.Go}}
+			if original == cluster.Rust {
+				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}}
+			}
+			for _, pair := range pairs {
+				id := "retry-delivery-" + uuid.NewString()
+				if err := checkSchedulerDelivery(ctx, env, pair[0], run, migrate(id), describe(id), pair[1]); err != nil {
+					return fmt.Errorf("delivery retry %s to %s: %w", pair[0], pair[1], err)
+				}
+			}
+			return nil
+		}
 		if name == "scheduler_delivery" {
 			return checkSchedulerDelivery(ctx, env, original, run, migrate(real), describe(real), "")
 		}
