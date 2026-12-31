@@ -183,7 +183,9 @@ impl HttpBulkTransport {
                 .is_ok_and(|v| v["found"] == false)
         {
             // The pinned Go client raises an HTTP error before the store checks Found.
-            return Err(E::Unavailable("GetWorkflowExecution failed: VisibilityStore: Error 404 (Not Found)".into()));
+            return Err(E::Unavailable(
+                "GetWorkflowExecution failed: VisibilityStore: Error 404 (Not Found)".into(),
+            ));
         }
         if !status.is_success() {
             let msg = format!("Elasticsearch search failed: {status}");
