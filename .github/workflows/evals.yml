@@ -78,7 +78,7 @@ on:
         type: boolean
         default: false
       matching_poll_metrics:
-        description: Compare poll metrics in matching_polls or across matching_hosts owners
+        description: Compare poll metrics in matching_polls, matching_hosts (child drain) or matching_eviction (root drain)
         type: boolean
         default: false
       matching_scale_crash:
@@ -298,7 +298,8 @@ jobs:
       - name: Select isolated Matching poll metrics
         if: inputs.matching_poll_metrics
         run: |
-          [[ "$EVALS_SCENARIO" == matching_polls || "$EVALS_SCENARIO" == matching_hosts ]]
+          [[ "$EVALS_SCENARIO" == matching_polls || "$EVALS_SCENARIO" == matching_hosts || "$EVALS_SCENARIO" == matching_eviction ]]
+          test "${{ inputs.matching_sdk_repoll }}" != true
           test "${{ inputs.matching_dispatch_raw }}" != true
           test "${{ inputs.matching_scale_down }}" != true
           test "${{ inputs.matching_scale_crash }}" != true

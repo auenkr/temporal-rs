@@ -89,6 +89,17 @@ func MatchingPollMetrics(impl string) Scenario {
 	}}
 }
 
+func drainingPollRoot() bool {
+	return os.Getenv("EVALS_SCENARIO") == "matching_eviction" && os.Getenv("MATCHING_POLL_METRICS") == "true"
+}
+
+func pollMetricsEndpoint(role string) string {
+	if (role == "child") != drainingPollRoot() {
+		return "http://127.0.0.1:9098/metrics"
+	}
+	return "http://127.0.0.1:9097/metrics"
+}
+
 type drainingPoll struct {
 	root, child pollProbe
 	identity    string
@@ -127,6 +138,18 @@ func (c *pollClient) drainPollPeer(ctx context.Context, peer *cluster.Cluster, r
 		return nil, err
 	}
 	for _, p := range polls {
+		if drainingPollRoot() {
+			// An empty parent response leaves the original child poll waiting
+			// locally. Require exactly one live waiter before releasing it.
+			select {
+			case err := <-p.result:
+				return nil, fmt.Errorf("%s child ended on root drain: %v", p.root.kind, err)
+			default:
+			}
+			if err := p.child.shutdown(bounded, p.identity, 1); err != nil {
+				return nil, fmt.Errorf("%s surviving child: %w", p.root.kind, err)
+			}
+		}
 		if err := awaitEmptyPoll(p.result); err != nil {
 			return nil, fmt.Errorf("%s SIGTERM receipt: %w", p.root.kind, err)
 		}
@@ -255,10 +278,7 @@ func (c *pollClient) comparePollMetrics(ctx context.Context, impl, baseline, rol
 // Require positive observations on the baseline too. Compare timer sample counts
 // and labels across implementations, leaving elapsed time out of the comparison.
 func (c *pollClient) pollSeries(ctx context.Context, phase int, role string) (map[string]float64, error) {
-	endpoint := "http://127.0.0.1:9097/metrics"
-	if role == "child" {
-		endpoint = "http://127.0.0.1:9098/metrics"
-	}
+	endpoint := pollMetricsEndpoint(role)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -280,9 +300,10 @@ func (c *pollClient) pollSeries(ctx context.Context, phase int, role string) (ma
 	totals, want := make(map[string]float64), make(map[string]float64)
 	// Empty, successful, invalid, then child and parent RPCs.
 	requests := float64(phase + 1)
+	replaced := role != "" && phase == 5 && (role == "root") == drainingPollRoot()
 	if role == "" {
 		requests = []float64{1, 2, 3, 5}[phase]
-	} else if role == "child" && phase == 5 {
+	} else if replaced {
 		requests = 1
 	}
 	for _, kind := range polledTypes {
@@ -292,9 +313,16 @@ func (c *pollClient) pollSeries(ctx context.Context, phase int, role string) (ma
 		}
 		if role != "" {
 			// Timeout, cancellation and graceful drain each precede a delivery.
-			// The replacement child starts with fresh counters.
-			if role == "child" && phase == 5 {
-				want[prefix+"poll_latency/dispatch/true"] = 1
+			// The replacement process starts with fresh counters.
+			if replaced {
+				if role == "child" {
+					want[prefix+"poll_latency/dispatch/true"] = 1
+				} else {
+					want[prefix+"forwarded_per_tl"] = 1
+					want["forwarded"]++
+					want[prefix+"poll_success"] = 1
+					want[prefix+"local_to_remote_matches"] = 1
+				}
 				continue
 			}
 			ended, delivered := float64(phase/2+1), float64((phase+1)/2)

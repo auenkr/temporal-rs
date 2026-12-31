@@ -625,7 +625,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		fmt.Printf("Matching primary=%s pid=%d peer=%s pid=%d executable=%s\n", impl["matching"], c.PIDs()["matching"], peerImpl, pid, path)
 		selected = []scenarios.Scenario{scenarios.MatchingHosts(peer, scenario)}
-		if scenario == "matching_hosts" && os.Getenv("MATCHING_POLL_METRICS") == "true" {
+		if (scenario == "matching_hosts" || scenario == "matching_eviction") && os.Getenv("MATCHING_POLL_METRICS") == "true" {
 			selected = []scenarios.Scenario{scenarios.MatchingPollHosts(peer, impl["matching"]+"-"+peerImpl)}
 		}
 		if scenario == "matching_hosts" && os.Getenv("MATCHING_DISPATCH_RAW") != "" {

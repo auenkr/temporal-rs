@@ -19,7 +19,7 @@ func forwardedRegistration(ctx context.Context, root pollProbe, worker string, c
 		return err
 	}
 	return eventually(ctx, 8*time.Second, func() error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9097/metrics", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pollMetricsEndpoint("root"), nil)
 		if err != nil {
 			return err
 		}
