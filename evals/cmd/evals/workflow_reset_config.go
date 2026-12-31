@@ -30,6 +30,7 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 	if os.Getenv("EVALS_RESET_RELOAD") == "true" {
 		return resetReload(ctx, ns, owner, clients, func() error { return verify(owner) })
 	}
+	late := os.Getenv("EVALS_RESET_LATE") == "true"
 	chain := os.Getenv("EVALS_RESET_CHAIN") == "true"
 	enabled := chain
 	exports := []string{
@@ -40,15 +41,36 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 	if chain {
 		exports = []string{"config/reset-ns-off.yaml", "config/reset-ns-on.yaml"}
 	}
+	var delayed []func(int) error
+	if late {
+		exports = []string{"config/dynamicconfig.yaml", "config/dynamicconfig.yaml"}
+		for _, mixed := range []bool{false, true} {
+			for _, continueRun := range []bool{false, true} {
+				step, err := prepareLateReset(ctx, ns, clients, continueRun, mixed)
+				if err != nil {
+					return err
+				}
+				if mixed {
+					delayed = append(delayed, step)
+					continue
+				}
+				for stage := range 2 {
+					if err := step(stage); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
 	var retries []func(resetSetting) error
-	for _, export := range exports {
+	for stage, export := range exports {
 		setting, err := readResetExport(export, ns)
 		if err != nil {
 			return fmt.Errorf("replacement=%s export=%s: %w", setting, export, err)
 		}
 		nextEnabled := setting == resetEnabled
 		// Chain mode carries the original request and both histories across both swaps.
-		if !chain || len(retries) == 0 {
+		if !late && (!chain || len(retries) == 0) {
 			retries = nil
 			for i := range clients {
 				for _, explicit := range []bool{false, true} {
@@ -76,6 +98,15 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 		pids["history"] = after["history"]
 		if err := verify(next); err != nil {
 			return err
+		}
+		if late {
+			for _, step := range delayed {
+				if err := step(stage); err != nil {
+					return fmt.Errorf("late reset owner=%s stage=%d: %w", next, stage, err)
+				}
+			}
+			owner = next
+			continue
 		}
 		if chain {
 			applied, err := appliedResetSetting(ctx, clients[0], ns)
