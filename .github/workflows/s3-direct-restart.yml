@@ -57,6 +57,8 @@ jobs:
           rustup toolchain install --no-self-update
           cargo build --locked -p temporal-server
       - working-directory: evals
+        env:
+          ONLY_FAILBACK: ${{ contains(github.event.head_commit.message, '[failback-only]') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -68,8 +70,15 @@ jobs:
           export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
           cp archival/restart.yaml "$DYNAMIC_CONFIG"
           printf '\nsystem.namespaceMinRetentionGlobal:\n  - value: 1s\n' >> "$DYNAMIC_CONFIG"
-          for pair in go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go; do
+          pairs='go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go go_rust_failback'
+          if [[ "$ONLY_FAILBACK" == true ]]; then pairs=go_rust_failback; fi
+          for pair in $pairs; do
             writers=${pair%_global}
+            writers=${writers%_failback}
+            if [[ "$pair" == *_failback ]]; then
+              bash scripts/setup-postgres.sh global_standby visibility_standby > "$RUNNER_TEMP/standby-schema.log"
+              printf '\nsystem.clusterMetadataRefreshInterval:\n  - value: 1s\nsystem.namespaceCacheRefreshInterval:\n  - value: 1s\nhistory.ReplicationStreamSendEmptyTaskDuration:\n  - value: 5s\n' >> "$DYNAMIC_CONFIG"
+            fi
             export FIRST=${writers%_*} SECOND=${writers#*_} ARCHIVE_MODE=${pair##*_}
             echo "History $pair"
             export DBNAME="archive_restart_$pair" VISIBILITY_DBNAME="archive_restart_visibility_$pair"
