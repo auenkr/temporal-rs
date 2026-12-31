@@ -2,6 +2,10 @@ name: Live Worker and batch coordinator recovery
 on:
   workflow_dispatch:
     inputs:
+      admission_probe:
+        description: Probe default-off StartBatchOperation routing and management API compatibility
+        type: boolean
+        default: false
       routing_probe:
         description: Drain versioned runs on an isolated queue during rollback to shared batch admission
         type: boolean
@@ -70,15 +74,19 @@ jobs:
           sed -i '/^func .* RequestCancelWorkflowExecution(/,/^}/ { /if err := wh.linkValidator.Validate/i\ if err := recoveryLink(request); err != nil { return nil, err }
           }' "$RUNNER_TEMP/frontend.go"
           test "$(grep -c 'recoveryLink(request)' "$RUNNER_TEMP/frontend.go")" = 1
+          if [[ "${{ inputs.admission_probe }}" == true ]]; then
+            sed -i '/WorkflowId: *request.GetJobId(),/,/Input: *inputPayload,/s/Name: primitives.PerNSWorkerTaskQueue/Name: recoveryQueue(request, primitives.PerNSWorkerTaskQueue)/' "$RUNNER_TEMP/frontend.go"
+            test "$(grep -c "recoveryQueue(request," "$RUNNER_TEMP/frontend.go")" = 1
+          fi
           printf '{"Replace":{"%s":"%s","%s":"%s"}}' "$src" "$RUNNER_TEMP/frontend.go" \
             "$PWD/service/frontend/recovery_gate.go" "$GITHUB_WORKSPACE/evals/worker/testdata/recovery_gate.go" > "$RUNNER_TEMP/overlay.json"
           go build -overlay "$RUNNER_TEMP/overlay.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd ../evals
           cp worker/testdata/worker_recovery_test.go cmd/evals/
-          if [[ "${{ inputs.version_probe || inputs.routing_probe }}" == true ]]; then
+          if [[ "${{ inputs.version_probe || inputs.routing_probe || inputs.admission_probe }}" == true ]]; then
             cp worker/testdata/batch_version_test.go cmd/evals/
-            if [[ "${{ inputs.routing_probe }}" == true ]]; then
+            if [[ "${{ inputs.routing_probe || inputs.admission_probe }}" == true ]]; then
               sed -i '/poller := worker.New/i\ worker.SetStickyWorkflowCacheSize(0)' cmd/evals/worker_recovery_test.go
             fi
             sed -i '/t.Logf("first=%s mode=%s attempt=2 raw=/i\ checkBatchVersion(t, ctx, cli, m.Items[0].W, m.Items[0].R)' cmd/evals/worker_recovery_test.go
@@ -100,9 +108,10 @@ jobs:
         working-directory: evals
         env:
           CONVERSION: ${{ inputs.conversion }}
-          LINKED: ${{ inputs.linked || inputs.principal_probe || inputs.receipt_probe || inputs.version_probe || inputs.routing_probe }}
+          LINKED: ${{ inputs.linked || inputs.principal_probe || inputs.receipt_probe || inputs.version_probe || inputs.routing_probe || inputs.admission_probe }}
           VERSION_DIR: ${{ runner.temp }}
-          ROUTING_PROBE: ${{ inputs.routing_probe }}
+          ROUTING_PROBE: ${{ inputs.routing_probe || inputs.admission_probe }}
+          ADMISSION_PROBE: ${{ inputs.admission_probe }}
           RECEIPT_PROBE: ${{ inputs.receipt_probe }}
           PRINCIPAL_PROBE: ${{ inputs.principal_probe }}
         run: |
@@ -111,7 +120,7 @@ jobs:
           modes=(query)
           if [[ "$CONVERSION" == true ]]; then modes=(explicit race); fi
           if [[ "$LINKED" == true ]]; then modes=(linked compete); fi
-          if [[ "${{ inputs.version_probe || inputs.routing_probe }}" == true ]]; then modes=(linked); fi
+          if [[ "${{ inputs.version_probe || inputs.routing_probe || inputs.admission_probe }}" == true ]]; then modes=(linked); fi
           for mode in "${modes[@]}"; do
             export BATCH_INPUT="$mode"
             for first in go rust; do
@@ -119,6 +128,9 @@ jobs:
               bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
               ../bin/recovery.test -test.v -test.timeout=7m -test.run='^TestWorkerRecovery$' | tee "$RUNNER_TEMP/$first.log" || failed=1
               grep -F -- '--- PASS: TestWorkerRecovery (' "$RUNNER_TEMP/$first.log" || failed=1
+              if [[ "$ADMISSION_PROBE" == true ]]; then
+                grep -F "admission describe=invalid stop=invalid drained=true" "$RUNNER_TEMP/$first.log" || failed=1
+              fi
               if [[ "$ROUTING_PROBE" == true ]]; then
                 grep -E "isolated first=$first tasks=[0-9]+ legacy_pollers=0 drained=true" "$RUNNER_TEMP/$first.log" || failed=1
               fi
@@ -141,11 +153,12 @@ jobs:
           done
           exit "$failed"
       - name: Replay the same histories through the Rust batch workflow
-        if: inputs.version_probe || inputs.routing_probe
+        if: inputs.version_probe || inputs.routing_probe || inputs.admission_probe
         working-directory: rust
         env:
           VERSION_DIR: ${{ runner.temp }}
-          ROUTING_PROBE: ${{ inputs.routing_probe }}
+          ROUTING_PROBE: ${{ inputs.routing_probe || inputs.admission_probe }}
+          ADMISSION_PROBE: ${{ inputs.admission_probe }}
         run: |
           set -euo pipefail
           cp evals/batch_version.rs crates/temporal-worker/src/batcher/

@@ -17,6 +17,19 @@ import (
 
 var recoveryCalls atomic.Int64
 
+// Called only by the disposable admission probe, after normal validation.
+func recoveryQueue(r *workflowservice.StartBatchOperationRequest, shared string) string {
+	dir := os.Getenv("RECOVERY_DIR")
+	if dir == "" || r.Namespace != "evals-recovery" || r.GetCancellationOperation() == nil ||
+		r.VisibilityQuery != "" || len(r.TargetExecutions) != 1 || r.TargetExecutions[0].GetRunId() == "" {
+		return shared
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "admit")); err == nil && string(data) == "version-1" {
+		return "eval-version"
+	}
+	return shared
+}
+
 // Model a trusted adapter before normal public link validation. A deterministic
 // request ID identifies a protocol operation, not an authenticated principal.
 func recoveryLink(r *workflowservice.RequestCancelWorkflowExecutionRequest) error {

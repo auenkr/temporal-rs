@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
@@ -84,8 +87,38 @@ func checkBatchVersion(t *testing.T, ctx context.Context, c client.Client, id, r
 		must(w.Start())
 		return w
 	}
-	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: input.Request.JobId, TaskQueue: queue}, name, &input)
-	must(err)
+	admission := os.Getenv("ADMISSION_PROBE") == "true"
+	flag := filepath.Join(os.Getenv("RECOVERY_DIR"), "admit")
+	var r client.WorkflowRun
+	api := c.WorkflowService()
+	const ns = "evals-recovery"
+	waitSlot := func() {
+		end := time.Now().Add(30 * time.Second)
+		for {
+			count, err := c.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: ns, Query: batcher.OpenBatchOperationQuery})
+			must(err)
+			if count.Count == 0 {
+				return
+			}
+			if time.Now().After(end) {
+				t.Fatal("open batch did not leave visibility")
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	if admission {
+		waitSlot()
+		must(os.WriteFile(flag, []byte("version-1"), 0600))
+		_, err := api.StartBatchOperation(ctx, input.Request)
+		must(err)
+		d, err := c.DescribeWorkflowExecution(ctx, input.Request.JobId, "")
+		must(err)
+		r = c.GetWorkflow(ctx, input.Request.JobId, d.WorkflowExecutionInfo.Execution.RunId)
+	} else {
+		var err error
+		r, err = c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: input.Request.JobId, TaskQueue: queue}, name, &input)
+		must(err)
+	}
 	if routing {
 		// No compatible poller yet. Only the unchanged system Worker is running.
 		h := read(r.GetID(), r.GetRunID())
@@ -123,11 +156,47 @@ func checkBatchVersion(t *testing.T, ctx context.Context, c client.Client, id, r
 		if wins != 1 {
 			t.Fatal("missing or duplicate cancellation")
 		}
-		must(c.SignalWorkflow(ctx, r.GetID(), r.GetRunID(), "drain", true))
+		if admission {
+			must(os.Remove(flag))
+			// Both public management operations validate the queue before acting.
+			invalid := func(err error) {
+				var bad *serviceerror.InvalidArgument
+				if !errors.As(err, &bad) || !strings.Contains(err.Error(), "JobId does not refer to a batch operation") {
+					t.Fatalf("unexpected management response: %v", err)
+				}
+			}
+			_, err := api.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace: ns, JobId: r.GetID()})
+			invalid(err)
+			_, err = api.StopBatchOperation(ctx, &workflowservice.StopBatchOperationRequest{Namespace: ns, JobId: r.GetID(), Reason: "probe"})
+			invalid(err)
+			retry := func(open bool) {
+				_, err := api.StartBatchOperation(ctx, input.Request)
+				var duplicate *serviceerror.WorkflowExecutionAlreadyStarted
+				var busy *serviceerror.ResourceExhausted
+				if !errors.As(err, &duplicate) && !(open && errors.As(err, &busy) && busy.Cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT) {
+					t.Fatalf("unexpected retry response: %v", err)
+				}
+				d, err2 := c.DescribeWorkflowExecution(ctx, r.GetID(), "")
+				must(err2)
+				if d.WorkflowExecutionInfo.Execution.RunId != r.GetRunID() || d.ExecutionConfig.TaskQueue.Name != queue {
+					t.Fatal("rollback retry changed the run or queue")
+				}
+				t.Logf("admission open=%t retry=%T run=%s queue=%s", open, err, r.GetRunID(), queue)
+			}
+			retry(true)
+			must(c.SignalWorkflow(ctx, r.GetID(), r.GetRunID(), "drain", true))
+			w = launch("isolated-drain")
+			must(r.Get(ctx, nil))
+			waitSlot()
+			retry(false)
+			t.Log("admission describe=invalid stop=invalid drained=true")
+		} else {
+			must(c.SignalWorkflow(ctx, r.GetID(), r.GetRunID(), "drain", true))
+		}
 		// Roll back admission by using only the real batch API for the next job.
 		target, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "rollback-target", TaskQueue: "evals-recovery"}, recoveryWait)
 		must(err)
-		req := input.Request
+		req := proto.Clone(input.Request).(*workflowservice.StartBatchOperationRequest)
 		req.JobId = "rollback-job"
 		req.TargetExecutions[0].BusinessId = target.GetID()
 		req.TargetExecutions[0].RunId = target.GetRunID()
@@ -153,11 +222,13 @@ func checkBatchVersion(t *testing.T, ctx context.Context, c client.Client, id, r
 			}
 		}
 		h := read(r.GetID(), r.GetRunID())
-		if legacy != 1 || h.Events[len(h.Events)-1].GetWorkflowTaskScheduledEventAttributes().GetTaskQueue().GetName() != queue {
+		if legacy != 1 || (!admission && h.Events[len(h.Events)-1].GetWorkflowTaskScheduledEventAttributes().GetTaskQueue().GetName() != queue) {
 			t.Fatal("marked task did not remain isolated throughout rollback")
 		}
-		w = launch("isolated-drain")
-		t.Logf("rollback first=%s shared=%s legacy=1 pending=%s", os.Getenv("FIRST"), sharedQueue, queue)
+		if !admission {
+			w = launch("isolated-drain")
+		}
+		t.Logf("rollback first=%s shared=%s legacy=1 isolated=%s", os.Getenv("FIRST"), sharedQueue, queue)
 	}
 	defer w.Stop()
 	must(r.Get(ctx, nil))
