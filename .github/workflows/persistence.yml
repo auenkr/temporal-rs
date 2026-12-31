@@ -163,9 +163,11 @@ jobs:
       CHASM_ASYNC_WRITER: ${{ (inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && matrix.writer || '' }}
       CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
+      EVALS_DELAYED_REQUESTS: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ceb924009a04b902a7a04c41dfcb5eeea9271103
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -199,6 +201,11 @@ jobs:
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
+          for side in go rust; do
+            for sws in true false; do
+              grep "Delayed requests frontend=$side withStart=$sws events=7 canceled before execution" "$RUNNER_TEMP/business-ids.log"
+            done
+          done
           if [[ "$CHASM_STARTUP" == true ]]; then
             test "$(grep -Fc 'Frontend startup verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
             exit 0
@@ -234,6 +241,13 @@ jobs:
           elif [[ "$CHASM_TERMINAL" == true ]]; then
             grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
           fi
+      - name: Check delayed workflow eval
+        if: always() && matrix.history == 'go'
+        working-directory: evals
+        run: |
+          gofmt -d cmd/evals/{workflow_signed_duration,workflow_delayed_requests,visibility_business_ids}.go
+          test -z "$(gofmt -l cmd/evals/{workflow_signed_duration,workflow_delayed_requests,visibility_business_ids}.go)"
+          go vet ./cmd/evals
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
