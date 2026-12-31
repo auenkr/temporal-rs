@@ -1739,6 +1739,18 @@ impl WorkflowApi {
                 }
                 phase = if update && phase == RootBatch::TaskCompletion {
                     RootBatch::closed_update(&batch, &batches, last.event_id, info)?
+                } else if update_tail
+                    && phase == RootBatch::DelayedSchedule
+                    && batch.len() == 2
+                    && batch[0].event_id == 2
+                    && batch[0].event_type() == EventType::WorkflowTaskScheduled
+                    && batch[1].event_type() == EventType::WorkflowTaskStarted
+                {
+                    // A committed speculative task persists schedule and start together.
+                    // Validate both links without changing the stored batch boundary.
+                    phase
+                        .validate(&batch[..1], status, last.event_id, "")?
+                        .validate(&batch[1..], status, last.event_id, "")?
                 } else if phase == RootBatch::ChildStarted {
                     let invalid = || Error::invalid_argument("invalid child start batch");
                     let [started, schedule] = batch.as_slice() else {
