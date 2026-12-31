@@ -9,7 +9,7 @@ use temporal_proto::temporal::api::history::v1::{
     ActivityTaskCancelRequestedEventAttributes, ActivityTaskScheduledEventAttributes,
     ExternalWorkflowExecutionSignaledEventAttributes,
     SignalExternalWorkflowExecutionFailedEventAttributes,
-    SignalExternalWorkflowExecutionInitiatedEventAttributes,
+    SignalExternalWorkflowExecutionInitiatedEventAttributes, TimerStartedEventAttributes,
     WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionCanceledEventAttributes,
     WorkflowExecutionSignaledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
     WorkflowExecutionTimedOutEventAttributes, WorkflowTaskCompletedEventAttributes,
@@ -41,10 +41,10 @@ enum RootBatch {
     OutgoingResult,
     PendingTimeout,
     OutgoingClosed,
-    ActivityTermination,
+    PendingTermination,
     ActivityTaskStart,
     ActivityTaskCompletion,
-    ActivityClosed,
+    PendingClosed,
     Closed,
 }
 
@@ -1122,7 +1122,31 @@ impl WorkflowApi {
         } else {
             None
         };
-        let terminated_activity = activity && status == WorkflowExecutionStatus::Terminated;
+        let timers = !snapshot.timer_infos.is_empty();
+        let pending_work = activity || timers;
+        let terminated_work = pending_work && status == WorkflowExecutionStatus::Terminated;
+        if timers {
+            if fork
+                || chain
+                || child
+                || scheduled
+                || info.has_retry_policy
+                || info.attempt != 1
+                || info.cancel_requested
+                || info.signal_count != 0
+                || !snapshot.signal_requested_ids.is_empty()
+                || outgoing.is_some()
+                || activity
+                || info.activity_count != 0
+                || (!terminated_work && status != WorkflowExecutionStatus::Completed)
+            {
+                return Err(Error::NotPorted("unsupported pending timer snapshot"));
+            }
+            let count = snapshot.timer_infos.len() as i64;
+            if count != info.user_timer_count || last.event_id != count + 5 {
+                return Err(Error::invalid_argument("invalid pending timer count"));
+            }
+        }
         let cancel_activity =
             activity && status == WorkflowExecutionStatus::Completed && last.event_id == 10;
         let activity_chain = activity
@@ -1162,7 +1186,7 @@ impl WorkflowApi {
                 || info.signal_count != 0
                 || outgoing.is_some()
                 || !snapshot.signal_requested_ids.is_empty()
-                || (!terminated_activity
+                || (!terminated_work
                     && !require_started
                     && (status != WorkflowExecutionStatus::Completed || last.event_id != 6))
             {
@@ -1186,7 +1210,7 @@ impl WorkflowApi {
                 {
                     return Err(invalid());
                 }
-                if (terminated_activity || require_started) && !queued {
+                if (terminated_work || require_started) && !queued {
                     let first = pending.first_scheduled_time.ok_or_else(invalid)?;
                     let scheduled = pending.scheduled_time.ok_or_else(invalid)?;
                     let heartbeat = pending.last_heartbeat_update_time.ok_or_else(invalid)?;
@@ -1284,7 +1308,7 @@ impl WorkflowApi {
             && matches!(last.event_id, 5 | 6 | 9)
             && info.cancel_requested == (last.event_id != 5);
         match execution.status() {
-            _ if signaled || outgoing.is_some() || activity => {}
+            _ if signaled || outgoing.is_some() || pending_work => {}
             WorkflowExecutionStatus::Terminated if !successor && last.event_id == 3 => {}
             WorkflowExecutionStatus::Terminated
                 if !fork
@@ -1362,7 +1386,6 @@ impl WorkflowApi {
             || !info.update_infos.is_empty()
             || !snapshot.buffered_events.is_empty()
             || !snapshot.child_execution_infos.is_empty()
-            || !snapshot.timer_infos.is_empty()
             || !snapshot.request_cancel_infos.is_empty()
             || snapshot.chasm_nodes.keys().any(|path| !path.is_empty())
             || last.event_id.checked_add(1) != Some(snapshot.next_event_id)
@@ -1463,7 +1486,7 @@ impl WorkflowApi {
                     if next != want {
                         return Err(Error::invalid_argument("expected activity chain close"));
                     }
-                    RootBatch::ActivityClosed
+                    RootBatch::PendingClosed
                 } else if phase == RootBatch::ActivityTaskCompletion {
                     let invalid = || Error::invalid_argument("invalid activity cancellation");
                     let [done, cancel, close] = batch.as_slice() else {
@@ -1483,12 +1506,12 @@ impl WorkflowApi {
                         return Err(invalid());
                     }
                     phase.check_completion(done)?;
-                    RootBatch::ActivityClosed
-                } else if phase == RootBatch::ActivityTermination {
+                    RootBatch::PendingClosed
+                } else if phase == RootBatch::PendingTermination {
                     RootBatch::Termination.validate(&batch, status, last.event_id, "")?;
-                    RootBatch::ActivityClosed
-                } else if activity && phase == RootBatch::TaskCompletion {
-                    let invalid = || Error::invalid_argument("invalid activity close batch");
+                    RootBatch::PendingClosed
+                } else if pending_work && phase == RootBatch::TaskCompletion {
+                    let invalid = || Error::invalid_argument("invalid pending work batch");
                     let [done, rest @ ..] = batch.as_slice() else {
                         return Err(invalid());
                     };
@@ -1497,10 +1520,29 @@ impl WorkflowApi {
                         return Err(invalid());
                     }
                     phase.check_completion(done)?;
-                    let (schedules, tail) = rest
-                        .split_at_checked(snapshot.activity_infos.len())
-                        .ok_or_else(invalid)?;
+                    let count = snapshot.activity_infos.len() + snapshot.timer_infos.len();
+                    let (schedules, tail) = rest.split_at_checked(count).ok_or_else(invalid)?;
                     for schedule in schedules {
+                        if timers {
+                            let attrs = TimerStartedEventAttributes::of(schedule)?;
+                            let row = snapshot
+                                .timer_infos
+                                .get(&attrs.timer_id)
+                                .ok_or_else(invalid)?;
+                            let timeout = attrs.start_to_fire_timeout.as_ref();
+                            if schedule.event_type() != EventType::TimerStarted
+                                || attrs.workflow_task_completed_event_id != done.event_id
+                                || attrs.timer_id.is_empty()
+                                || schedule.event_time.is_none()
+                                || row.started_event_id != schedule.event_id
+                                || row.version != schedule.version
+                                || crate::time::from_proto_duration(timeout)
+                                    <= crate::time::Duration::ZERO
+                            {
+                                return Err(invalid());
+                            }
+                            continue;
+                        }
                         let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
                         if schedule.event_type() != EventType::ActivityTaskScheduled
                             || attrs.workflow_task_completed_event_id != done.event_id
@@ -1515,7 +1557,7 @@ impl WorkflowApi {
                         }
                     }
                     match tail {
-                        [] if terminated_activity => RootBatch::ActivityTermination,
+                        [] if terminated_work => RootBatch::PendingTermination,
                         [] if activity_timeout => RootBatch::PendingTimeout,
                         [next] if second_task => {
                             if next.event_type() != EventType::WorkflowTaskScheduled {
@@ -1524,7 +1566,7 @@ impl WorkflowApi {
                             WorkflowTaskScheduledEventAttributes::of(next)?;
                             RootBatch::ActivityTaskStart
                         }
-                        [close] if !terminated_activity && !require_started => {
+                        [close] if !terminated_work && !require_started => {
                             let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
                             if close.event_type() != EventType::WorkflowExecutionCompleted
                                 || end.workflow_task_completed_event_id != done.event_id
@@ -1532,7 +1574,7 @@ impl WorkflowApi {
                             {
                                 return Err(invalid());
                             }
-                            RootBatch::ActivityClosed
+                            RootBatch::PendingClosed
                         }
                         _ => return Err(invalid()),
                     }
@@ -1556,7 +1598,7 @@ impl WorkflowApi {
                         return Err(Error::invalid_argument("unexpected pending timeout"));
                     }
                     if activity_timeout {
-                        RootBatch::ActivityClosed
+                        RootBatch::PendingClosed
                     } else {
                         RootBatch::OutgoingClosed
                     }
@@ -1639,7 +1681,7 @@ impl WorkflowApi {
                 } else {
                     phase.validate(
                         &batch,
-                        if terminated_activity {
+                        if terminated_work {
                             WorkflowExecutionStatus::Completed
                         } else {
                             execution.status()
@@ -1735,8 +1777,8 @@ impl WorkflowApi {
         } else {
             None
         };
-        let expected_close = if activity {
-            RootBatch::ActivityClosed
+        let expected_close = if pending_work {
+            RootBatch::PendingClosed
         } else if outgoing.is_some() {
             RootBatch::OutgoingClosed
         } else if combined && (cron_timeout || failed_cron) {
@@ -1789,8 +1831,8 @@ impl WorkflowApi {
         if (plain_signal || activity_chain) && successor && !workflow_initiated {
             return Err(Error::invalid_argument("invalid workflow run ancestry"));
         }
-        let plain_activity = activity && !activity_retry && !activity_cron;
-        if (termination || plain_cancel || continued_child || plain_signal || plain_activity)
+        let plain_work = pending_work && !activity_retry && !activity_cron;
+        if (termination || plain_cancel || continued_child || plain_signal || plain_work)
             && (start.attempt != 1
                 || execution.first_execution_run_id != info.first_execution_run_id
                 || !info.transition_history.is_empty()
@@ -2180,7 +2222,7 @@ impl WorkflowApi {
                 &execution.create_request_id,
                 batches,
                 NewRun::default(),
-                (activity || outgoing.is_some()).then_some(&snapshot),
+                (pending_work || outgoing.is_some()).then_some(&snapshot),
             )?;
             if signaled {
                 for id in &snapshot.signal_requested_ids {

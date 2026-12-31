@@ -129,7 +129,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
 			activityClose := len(want.Events) >= 6 && int64(len(want.Events)-5) == state.ExecutionInfo.ActivityCount && want.Events[4].GetActivityTaskScheduledEventAttributes() != nil
-			if !activityClose && len(want.Events) != 2 && len(want.Events) != 3 && len(want.Events) != 5 {
+			timerClose := len(want.Events) == 7 && state.ExecutionInfo.UserTimerCount == 2 && want.Events[4].GetTimerStartedEventAttributes() != nil
+			if !activityClose && !timerClose && len(want.Events) != 2 && len(want.Events) != 3 && len(want.Events) != 5 {
 				return fmt.Errorf("unexpected termination length %d", len(want.Events))
 			}
 		default:
@@ -173,8 +174,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	if activityCron {
 		tail = strings.TrimPrefix(tail, "activity-")
 	}
-	activityRuns := map[string]bool{}
-	observeActivities := func() error {
+	observedRuns := map[string]bool{}
+	observeWork := func() error {
 		db := &workerCluster{restoreCluster: standby}
 		if _, err := db.sql(ctx, `CREATE TABLE activity_work(kind text, data bytea);
 CREATE FUNCTION observe_activity_work() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -185,7 +186,7 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		}
 		return nil
 	}
-	checkActivities := func() error {
+	checkWork := func() error {
 		db := &workerCluster{restoreCluster: standby}
 		rows, err := db.sql(ctx, `SELECT kind,encode(data,'hex') FROM activity_work`)
 		if err != nil {
@@ -199,18 +200,88 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			}
 			if kind == "transfer_tasks" {
 				var task pb.TransferTaskInfo
-				if proto.Unmarshal(data, &task) != nil || (activityRuns[task.RunId] && task.TaskType == serverenums.TASK_TYPE_TRANSFER_ACTIVITY_TASK) {
+				if proto.Unmarshal(data, &task) != nil || (observedRuns[task.RunId] && task.TaskType == serverenums.TASK_TYPE_TRANSFER_ACTIVITY_TASK) {
 					return fmt.Errorf("unexpected activity transfer: %v", &task)
 				}
 			} else {
 				var task pb.TimerTaskInfo
-				if proto.Unmarshal(data, &task) != nil || (activityRuns[task.RunId] && (task.TaskType == serverenums.TASK_TYPE_ACTIVITY_TIMEOUT || task.TaskType == serverenums.TASK_TYPE_ACTIVITY_RETRY_TIMER)) {
-					return fmt.Errorf("unexpected activity timer: %v", &task)
+				if proto.Unmarshal(data, &task) != nil || (observedRuns[task.RunId] && (task.TaskType == serverenums.TASK_TYPE_USER_TIMER || task.TaskType == serverenums.TASK_TYPE_ACTIVITY_TIMEOUT || task.TaskType == serverenums.TASK_TYPE_ACTIVITY_RETRY_TIMER)) {
+					return fmt.Errorf("unexpected standby timer: %v", &task)
 				}
 			}
 		}
-		fmt.Println("verified pending activity identity and retry policy without activity transfer or timer on replay")
+		fmt.Println("verified closed replay without activity transfer, activity timer or user timer")
 		return nil
+	}
+	if tail == "timer-completed" || tail == "timer-terminated" {
+		terminated := tail == "timer-terminated"
+		run, events, err := closedTimerSnapshot(local, active, name, ns, terminated)
+		if err != nil {
+			return err
+		}
+		state, err := read(ctx, source, run)
+		if err != nil || state.GetExecutionInfo().GetUserTimerCount() != 2 || len(state.TimerInfos) != 2 {
+			return fmt.Errorf("source timers: %v %v", state.GetTimerInfos(), err)
+		}
+		for index, id := range []string{"later", "earlier"} {
+			event := events.Events[4+index]
+			attrs := event.GetTimerStartedEventAttributes()
+			row := state.TimerInfos[id]
+			if attrs.GetTimerId() != id || attrs.WorkflowTaskCompletedEventId != 4 || row.GetTimerId() != id || row.StartedEventId != event.EventId || row.Version != event.Version ||
+				!row.ExpiryTime.AsTime().Equal(event.EventTime.AsTime().Add(attrs.StartToFireTimeout.AsDuration())) || (row.TaskStatus == 1) != (terminated && index == 1) {
+				return fmt.Errorf("unexpected timer %s: %v event %v", id, row, event)
+			}
+		}
+		observedRuns[run.RunId] = true
+		if err := observeWork(); err != nil {
+			return err
+		}
+		peers := os.Getenv("RESTORE_RUST_PEERS")
+		rust := peers == "receiver" || peers == "sender-rust"
+		if rust {
+			for label, mutate := range map[string]func(*pb.WorkflowMutableState){
+				"missing": func(bad *pb.WorkflowMutableState) { delete(bad.TimerInfos, "later") },
+				"event":   func(bad *pb.WorkflowMutableState) { bad.TimerInfos["earlier"].StartedEventId = 5 },
+				"expiry":  func(bad *pb.WorkflowMutableState) { bad.TimerInfos["later"].ExpiryTime.Seconds++ },
+				"status":  func(bad *pb.WorkflowMutableState) { bad.TimerInfos["later"].TaskStatus = 1 },
+				"id":      func(bad *pb.WorkflowMutableState) { bad.TimerInfos["later"].TimerId = "earlier" },
+			} {
+				bad := proto.Clone(state).(*pb.WorkflowMutableState)
+				mutate(bad)
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected timer %s rejection: %v", label, err)
+				}
+				if rows, err := snapshotStorage(ctx, ns, run); err != nil || rows != "" {
+					return fmt.Errorf("timer %s published rows %q: %v", label, rows, err)
+				}
+			}
+		}
+		before := relay.stateReads.Load()
+		for replay := range 2 {
+			if replay == 1 && rust {
+				bad := proto.Clone(state).(*pb.WorkflowMutableState)
+				bad.TimerInfos["earlier"].ExpiryTime.Seconds++
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected changed timer replay rejection: %v", err)
+				}
+			}
+			if err := send(state); err != nil {
+				return err
+			}
+			if err := verify(run, events, 1); err != nil {
+				return err
+			}
+			stored, err := read(ctx, target, run)
+			if err != nil || stored.GetExecutionInfo().GetUserTimerCount() != 2 || len(stored.TimerInfos) != 2 || relay.stateReads.Load() != before+1 {
+				return fmt.Errorf("timer replay mismatch: %v %v", stored.GetTimerInfos(), err)
+			}
+			for id, row := range state.TimerInfos {
+				if !proto.Equal(stored.TimerInfos[id], row) {
+					return fmt.Errorf("timer %s got %v want %v", id, stored.TimerInfos[id], row)
+				}
+			}
+		}
+		return checkWork()
 	}
 	mixed := tail == "activity-mixed"
 	cancelActivity := tail == "activity-cancel"
@@ -246,8 +317,8 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			}
 		}
 		fmt.Printf("source pending activities: %v\n", state.ActivityInfos)
-		activityRuns[run.RunId] = true
-		if err := observeActivities(); err != nil {
+		observedRuns[run.RunId] = true
+		if err := observeWork(); err != nil {
 			return err
 		}
 		peers := os.Getenv("RESTORE_RUST_PEERS")
@@ -325,7 +396,7 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				}
 			}
 		}
-		return checkActivities()
+		return checkWork()
 	}
 	outgoingUnlimited := tail == "signal-unlimited"
 	outgoingTimeout := tail == "signal-timeout"
@@ -731,7 +802,7 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 	outgoingIDs := map[uuid.UUID]string{}
 	activityRequests := map[string]string{}
 	if activityChain {
-		if err := observeActivities(); err != nil {
+		if err := observeWork(); err != nil {
 			return err
 		}
 	}
@@ -786,7 +857,7 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 					return fmt.Errorf("activity request reused by %s and %s", owner, item.run.RunId)
 				}
 				activityRequests[row.RequestId] = item.run.RunId
-				activityRuns[item.run.RunId] = true
+				observedRuns[item.run.RunId] = true
 				return nil
 			}
 			if outgoingChain {
@@ -1027,7 +1098,7 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 			if len(activityRequests) != int(wantReads) {
 				return fmt.Errorf("unexpected activity request count %d", len(activityRequests))
 			}
-			return checkActivities()
+			return checkWork()
 		}
 		if outgoingChain {
 			if holdTransfers {
@@ -2240,6 +2311,41 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 	}
 	return chain, nil
+}
+
+func closedTimerSnapshot(ctx context.Context, active *restoreCluster, name, ns string, terminated bool) (*common.WorkflowExecution, *history.History, error) {
+	req := smokeStartRequest(name)
+	req.WorkflowId = shardOnePrefixed(ns, "timer-snapshot-")
+	started, err := active.workflow.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+	task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+	if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) {
+		return nil, nil, fmt.Errorf("timer sender poll: %v", err)
+	}
+	var commands []*command.Command
+	for index, id := range []string{"later", "earlier"} {
+		attrs := &command.StartTimerCommandAttributes{TimerId: id, StartToFireTimeout: durationpb.New(time.Minute / time.Duration(index+1))}
+		commands = append(commands, &command.Command{CommandType: enums.COMMAND_TYPE_START_TIMER, Attributes: &command.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: attrs}})
+	}
+	if !terminated {
+		commands = append(commands, &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}})
+	}
+	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken, Commands: commands}); err != nil {
+		return nil, nil, err
+	}
+	if terminated {
+		if _, err := active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Identity: req.Identity}); err != nil {
+			return nil, nil, err
+		}
+	}
+	events, err := fullLocalHistory(ctx, active.workflow, name, run)
+	if err != nil || len(events.GetEvents()) != 7 || (terminated && events.Events[6].GetWorkflowExecutionTerminatedEventAttributes() == nil) || (!terminated && events.Events[6].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4) {
+		return nil, nil, fmt.Errorf("unexpected timer history: %v %v", events, err)
+	}
+	return run, events, nil
 }
 
 func activityBeat(run *common.WorkflowExecution, attempt int32) *common.Payloads {
