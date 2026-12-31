@@ -210,7 +210,7 @@ impl MutableState {
                 }
             }
             self.apply_event(request_id, batch_id, event, new_run_id)?;
-            if closed.is_some() && event.event_type() == EventType::TimerFired {
+            if closed.is_some() && event.event_type() == EventType::WorkflowTaskScheduled {
                 self.mark_next_user_timer()?;
             }
         }

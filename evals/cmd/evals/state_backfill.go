@@ -215,6 +215,7 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		return nil
 	}
 	mixedTimers := tail == "timer-mixed-armed" || tail == "timer-mixed-later"
+	timerChain := tail == "timer-chain" || tail == "timer-retry"
 	if tail == "timer-completed" || tail == "timer-terminated" || mixedTimers {
 		terminated := tail == "timer-terminated"
 		starts := int64(2)
@@ -693,7 +694,7 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 	cancellation := parentClose || tail == "external-canceled-tail" || tail == "requested-canceled-tail" || tail == "canceled-tail"
 	includeRoot := (cancellation && !retryChild && !cronChild) || tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
 	signalChain := tail == "signal-tail" || tail == "signal-workflow-tail" || tail == "signal-pending-tail"
-	focusedTail := activityChain || outgoingChain || cron || expiry || includeRoot || retryChild || signalChain || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
+	focusedTail := timerChain || activityChain || outgoingChain || cron || expiry || includeRoot || retryChild || signalChain || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
 	signaled := tail == "signal"
@@ -833,7 +834,7 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 	}
 	outgoingIDs := map[uuid.UUID]string{}
 	activityRequests := map[string]string{}
-	if activityChain {
+	if activityChain || timerChain {
 		if err := observeWork(); err != nil {
 			return err
 		}
@@ -870,13 +871,25 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 		}
 		last := chain[len(chain)-1].run
 		checkProgress := func(item *snapshotRun, state *pb.WorkflowMutableState) error {
-			if activityRetry {
+			if activityRetry || tail == "timer-retry" {
 				info := state.GetExecutionInfo()
 				start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
 				if !info.GetHasRetryPolicy() || info.Attempt != start.Attempt || info.RetryMaximumAttempts != int32(len(chain)) ||
 					!proto.Equal(info.RetryInitialInterval, start.RetryPolicy.GetInitialInterval()) || info.RetryBackoffCoefficient != start.RetryPolicy.GetBackoffCoefficient() {
-					return fmt.Errorf("activity workflow retry mismatch for %s", item.run.RunId)
+					return fmt.Errorf("workflow retry mismatch for %s", item.run.RunId)
 				}
+			}
+			if timerChain {
+				event := item.events.Events[4]
+				attrs := event.GetTimerStartedEventAttributes()
+				row := state.GetTimerInfos()[item.run.WorkflowId]
+				if attrs.GetTimerId() != item.run.WorkflowId || attrs.WorkflowTaskCompletedEventId != 4 || state.GetExecutionInfo().GetUserTimerCount() != 1 || len(state.TimerInfos) != 1 ||
+					row.GetTimerId() != item.run.WorkflowId || row.StartedEventId != 5 || row.Version != event.Version || row.TaskStatus != 1 ||
+					!row.ExpiryTime.AsTime().Equal(event.EventTime.AsTime().Add(attrs.StartToFireTimeout.AsDuration())) || !proto.Equal(row, item.state.TimerInfos[item.run.WorkflowId]) {
+					return fmt.Errorf("timer progress mismatch for %s: %v event %v", item.run.RunId, row, event)
+				}
+				observedRuns[item.run.RunId] = true
+				return nil
 			}
 			if activityChain {
 				row := state.GetActivityInfos()[5]
@@ -1005,6 +1018,13 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 			}
 		}
 		peers := os.Getenv("RESTORE_RUST_PEERS")
+		if timerChain && (peers == "receiver" || peers == "sender-rust") {
+			bad := proto.Clone(chain[0].state).(*pb.WorkflowMutableState)
+			bad.TimerInfos = chain[1].state.TimerInfos
+			if err := send(bad); status.Code(err) != codes.InvalidArgument {
+				return fmt.Errorf("expected cross-run timer rejection: %v", err)
+			}
+		}
 		if activityChain && (peers == "receiver" || peers == "sender-rust") {
 			bad := proto.Clone(chain[0].state).(*pb.WorkflowMutableState)
 			bad.ActivityInfos[5].LastHeartbeatDetails = chain[1].state.ActivityInfos[5].LastHeartbeatDetails
@@ -1125,6 +1145,9 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 		}
 		if relay.stateReads.Load() != baseReads+wantReads {
 			return fmt.Errorf("unexpected %s history reads %d", tail, relay.stateReads.Load()-baseReads)
+		}
+		if timerChain {
+			return checkWork()
 		}
 		if activityChain {
 			if len(activityRequests) != int(wantReads) {
@@ -1626,10 +1649,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		kind = strings.TrimPrefix(kind, "activity-")
 	}
 	activityTimeout := kind == "continue-activity-timeout"
+	timerChain := kind == "continue-timer-chain" || kind == "continue-timer-retry"
 	activityChain := kind == "continue-activity-chain" || kind == "continue-activity-retry" || activityCron
 	if activityTimeout {
 		kind = "timeout-root"
-	} else if kind == "continue-activity-retry" {
+	} else if kind == "continue-activity-retry" || kind == "continue-timer-retry" {
 		kind = "retry"
 	}
 	startActivity := func(run *common.WorkflowExecution, token []byte, forceTask bool) error {
@@ -2036,13 +2060,20 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) || len(task.GetTaskToken()) == 0 {
 			return nil, fmt.Errorf("%s poll %v: %v", kind, item.run, err)
 		}
-		if activityChain {
-			if err := startActivity(item.run, task.TaskToken, true); err != nil {
+		if activityChain || timerChain {
+			if timerChain {
+				delay := time.Duration(30+index) * time.Second
+				attrs := &command.StartTimerCommandAttributes{TimerId: item.run.WorkflowId, StartToFireTimeout: durationpb.New(delay)}
+				start := &command.Command{CommandType: enums.COMMAND_TYPE_START_TIMER, Attributes: &command.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: attrs}}
+				if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken, Commands: []*command.Command{start}, ForceCreateNewWorkflowTask: true}); err != nil {
+					return nil, err
+				}
+			} else if err := startActivity(item.run, task.TaskToken, true); err != nil {
 				return nil, err
 			}
 			task, err = active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
 			if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) {
-				return nil, fmt.Errorf("activity chain close poll: %v", err)
+				return nil, fmt.Errorf("pending work chain close poll: %v", err)
 			}
 		}
 		var outcome *command.Command
@@ -2131,7 +2162,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 		item.events, err = fullLocalHistory(ctx, active.workflow, name, item.run)
 		count := 5 + len(signals)
-		if activityChain {
+		if activityChain || timerChain {
 			count = 9
 		}
 		if destination != nil {
@@ -2219,7 +2250,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			next := chain[index+1]
 			next.run.RunId = closeEvent.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
 			completion := int64(4)
-			if activityChain {
+			if activityChain || timerChain {
 				completion = 8
 			}
 			if cron && outcome.GetCompleteWorkflowExecutionCommandAttributes() != nil {
