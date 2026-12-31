@@ -154,3 +154,26 @@ This evidence concerns history import only. It does not establish worker
 resumption, external effect safety, fork repair, concurrent writes,
 multi-page or archived exports, or recovery from interruption during staging.
 No reader was advanced manually and the diagnostic remains offline.
+
+## Interrupted Admin import with a retained token
+
+[Actions 53009875537](https://github.com/auenkr/temporal-rs/actions/runs/53009875537)
+at `1c72957b3` passed Go → Go, Go → Rust, Rust → Go and Rust → Rust
+with `reader_resume=true`. The disposable fixture kills standby History
+after the first successful ImportWorkflowExecution response for each run.
+This places the interruption before commit for the open run and before the
+termination batch for the closed run. Each restart uses the same binary
+and database. A local read of the post-reader control confirms readiness.
+
+The tree and single node 1 retained their PostgreSQL xmin across SIGKILL,
+restart and replay of the first batch with the saved token. Execution and
+current rows remained absent. Local workflow history stayed unavailable
+at each live checkpoint. The client continued with the token returned by
+replay, staged any remaining batch and committed with an empty batch list.
+Both histories then matched the source, and a complete second import left
+all checked row versions unchanged. The offline continuity check passed
+after both imports. No service or diagnostic changes were needed.
+
+This covers receiver loss between acknowledged requests while the client
+retains the token. Lost responses, token loss, interruption within a write
+and switching receiver implementations mid-import remain unverified.
