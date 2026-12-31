@@ -327,6 +327,7 @@ impl NamespaceRuntime for Components {
                                     &namespace,
                                     self.dependencies.config.clone(),
                                 ),
+                                matching.clone(),
                             );
                             workflow::register_controller_status(
                                 &mut registry,
