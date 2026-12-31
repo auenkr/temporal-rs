@@ -284,6 +284,9 @@ func TestDeploymentProvider(t *testing.T) {
 	poll := func(q, build string) worker.Worker {
 		w := worker.New(selected, q, worker.Options{Identity: "poll-" + q, LocalActivityWorkerOnly: true, DeploymentOptions: worker.DeploymentOptions{UseVersioning: true, Version: worker.WorkerDeploymentVersion{DeploymentName: name, BuildID: build}, DefaultVersioningBehavior: workflow.VersioningBehaviorPinned}})
 		w.RegisterWorkflow(providerTask)
+		if os.Getenv("DEPLOYMENT_REPLACE_RAMP") == "1" {
+			w.RegisterWorkflow(heldRamp)
+		}
 		must(w.Start())
 		return w
 	}
@@ -315,7 +318,7 @@ func TestDeploymentProvider(t *testing.T) {
 		return resp.State
 	}
 	if demotion {
-		checkDemotion(t, ctx, selected, servers, services, target, parent, version, first, state, check)
+		checkDemotion(t, ctx, selected, servers, services, target, parent, version, first, state, check, poll, queues, nsID)
 		return
 	}
 	if eviction {

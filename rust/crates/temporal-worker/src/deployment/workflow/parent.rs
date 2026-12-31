@@ -219,8 +219,19 @@ impl Route {
             ));
         };
         self.validate_manager(d)?;
+        // With an unversioned current, Go does not require a missing-queue
+        // check. Keep replacement confined to the scoped drainage provider.
+        let replacing = self.percentage.is_some()
+            && s.scoped.as_ref().is_some_and(|settings| settings.eviction)
+            && r.current_version == UNVERSIONED
+            && r.ramping_version != self.key
+            && versions::external_from_string_v31(&r.ramping_version).is_some()
+            && d.versions.get(&r.ramping_version).is_some_and(|old| {
+                old.compute_config.is_none() && old.status == Status::Ramping as i32
+            });
         if summary.compute_config.is_some()
             || (!demoting
+                && !replacing
                 && !self.unchanged(r)
                 && (r.current_version != UNVERSIONED
                     || (!r.ramping_version.is_empty() && r.ramping_version != self.key)))
@@ -284,6 +295,11 @@ impl Route {
         } else if !self.unchanged(&r) {
             let now = Some(to_proto_timestamp(ctx.now()));
             let via_current = self.unversioned_ramp(&read(state));
+            let previous_ramp = (self.percentage.is_some()
+                && !via_current
+                && !r.ramping_version.is_empty()
+                && r.ramping_version != self.key)
+                .then(|| r.ramping_version.clone());
             let demoting = self.key == UNVERSIONED && !via_current;
             let key = if demoting || via_current {
                 r.current_version.clone()
@@ -335,7 +351,7 @@ impl Route {
             }
             update.routing_config = Some(r.clone());
             let mut summary = if signal {
-                signal_demotion(ctx, state, &key, build, &r).await?
+                signal_demotion(ctx, state, &key, build, &r, now).await?
             } else {
                 sync(ctx, state, name, &key, build, update, r.revision_number).await?
             };
@@ -348,15 +364,24 @@ impl Route {
                 });
                 demotion_mode(ctx, state)?;
             }
-            let mut s = read(state);
-            if let Some(old) = s.data.versions.get(&key) {
-                summary.create_time = old.create_time.or(summary.create_time);
-                summary.first_activation_time =
-                    old.first_activation_time.or(summary.first_activation_time);
-                summary.task_queue_family_summary = old.task_queue_family_summary.clone();
+            store_summary(state, key, summary);
+            if let Some(previous) = previous_ramp {
+                let old = versions::external_from_string_v31(&previous).ok_or_else(unsupported)?;
+                // Match Go's setRamp ordering. A failed activation must never
+                // demote the still-active ramp or commit the pending config.
+                let summary = if demotion_mode(ctx, state)? {
+                    signal_demotion(ctx, state, &previous, old.build_id, &r, now).await?
+                } else {
+                    let update = SyncVersionStateUpdateArgs {
+                        routing_update_time: now,
+                        routing_config: Some(r.clone()),
+                        ..Default::default()
+                    };
+                    sync(ctx, state, name, &previous, old.build_id, update, r.revision_number).await?
+                };
+                store_summary(state, previous, summary);
             }
-            s.data.versions.insert(key, summary);
-            s.data.routing_config = Some(r);
+            read(state).data.routing_config = Some(r);
         }
         let mut s = read(state);
         s.data.conflict_token = next;
@@ -364,6 +389,16 @@ impl Route {
         creation::memo(ctx, name, &s.data);
         Ok(Some(out))
     }
+}
+
+fn store_summary(state: &Shared, key: String, mut summary: WorkerDeploymentVersionSummary) {
+    let mut s = read(state);
+    if let Some(old) = s.data.versions.get(&key) {
+        summary.create_time = old.create_time.or(summary.create_time);
+        summary.first_activation_time = old.first_activation_time.or(summary.first_activation_time);
+        summary.task_queue_family_summary = old.task_queue_family_summary.clone();
+    }
+    s.data.versions.insert(key, summary);
 }
 
 fn demotion_mode(ctx: &Context, state: &Shared) -> Result<bool, Error> {
@@ -398,6 +433,7 @@ async fn signal_demotion(
     key: &str,
     build: String,
     routing: &RoutingConfig,
+    now: Option<prost_types::Timestamp>,
 ) -> Result<WorkerDeploymentVersionSummary, Error> {
     use temporal_proto::temporal::{
         api::enums::v1::VersionDrainageStatus, server::api::deployment::v1::DemoteVersionSignalArgs,
@@ -438,7 +474,6 @@ async fn signal_demotion(
         .get(key)
         .cloned()
         .ok_or_else(unsupported)?;
-    let now = routing.current_version_changed_time;
     summary.status = Status::Draining as i32;
     summary.current_since_time = None;
     summary.ramping_since_time = None;

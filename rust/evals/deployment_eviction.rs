@@ -8,7 +8,15 @@ async fn replay_eviction_histories() {
     for owner in ["go", "rust"] {
         let namespace = std::fs::read_to_string(root.join(format!("{owner}-go/namespace"))).unwrap();
         let demotion = std::env::var("DEPLOYMENT_DEMOTION").as_deref() == Ok("1");
-        let count = if demotion { 2 } else if std::env::var("DEPLOYMENT_INTERRUPT").as_deref() == Ok("1") { 4 } else { 3 };
+        let count = if std::env::var("DEPLOYMENT_REPLACE_RAMP").as_deref() == Ok("1") {
+            3
+        } else if demotion {
+            2
+        } else if std::env::var("DEPLOYMENT_INTERRUPT").as_deref() == Ok("1") {
+            4
+        } else {
+            3
+        };
         for index in 0..count {
             let case = if demotion { "demotion" } else { "eviction" };
             let path = root.join(format!("{owner}-go/{case}-{index}.pb"));
@@ -24,10 +32,10 @@ async fn replay_eviction_histories() {
                 Arc::new(registry),
                 &namespace,
                 WorkflowExecution {
-                    workflow_id: if demotion && index == 1 {
-                        "temporal-sys-worker-deployment-version:provider:build"
-                    } else {
-                        "temporal-sys-worker-deployment:provider"
+                    workflow_id: match (demotion, index) {
+                        (true, 1) => "temporal-sys-worker-deployment-version:provider:build",
+                        (true, 2) => "temporal-sys-worker-deployment-version:provider:next",
+                        _ => "temporal-sys-worker-deployment:provider",
                     }.into(),
                     run_id: "replay".into(),
                 },
