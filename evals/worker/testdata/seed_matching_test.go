@@ -64,8 +64,8 @@ func TestSeedMatchingReplay(t *testing.T) {
 	env, err := serverEnvironment()
 	require.NoError(t, err)
 	port := "5432"
-	scope:=os.Getenv("SEED_SCOPE")
- if scope=="recovery" || scope=="durable" {
+	scope := os.Getenv("SEED_SCOPE")
+	if scope == "recovery" || scope == "durable" {
 		port = "55432"
 		env = append(env, "DB_PORT="+port)
 	}
@@ -74,8 +74,8 @@ func TestSeedMatchingReplay(t *testing.T) {
 	cluster.Services = []string{"matching", "history", "frontend"}
 	services := map[string][]string{}
 	var held <-chan string
-	if scope=="lost" || scope=="durable" {
-		port, hit, stop := seedSQLFault(t, ctx, true, "evals-matching-d-update",port)
+	if scope == "lost" || scope == "durable" {
+		port, hit, stop := seedSQLFault(t, ctx, true, "evals-matching-d-update", port)
 		defer stop()
 		held = hit
 		services["matching"] = []string{"DB_PORT=" + port}
@@ -114,7 +114,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 	runs := []scenario{{order: "abcde", first: 6}, {order: "abcdde", first: 21}}
 	owner := kind
 	modes := []string{"pre", "post"}
-	if scope=="durable" || scope == "open" || scope == "update" || scope == "lost" || scope == "recovery" {
+	if scope == "durable" || scope == "open" || scope == "update" || scope == "lost" || scope == "recovery" {
 		modes = []string{scope}
 	}
 	for _, source := range []string{"go", "rust"} {
@@ -138,9 +138,9 @@ func TestSeedMatchingReplay(t *testing.T) {
 		}, 45*time.Second, 200*time.Millisecond)
 		versions := map[string]int64{}
 		var prior *p.TaskQueueUserData
-		lostReply:=run.mode=="lost" || run.mode=="durable"
- restartMatching:=lostReply || run.mode=="recovery"
- if run.mode=="update" || restartMatching {
+		lostReply := run.mode == "lost" || run.mode == "durable"
+		restartMatching := lostReply || run.mode == "recovery"
+		if run.mode == "update" || restartMatching {
 			prior = priorSeedD(t, ctx, matching, id)
 			versions["migration-seed-d"] = 2
 		}
@@ -193,7 +193,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 				}
 			}
 			if step == 3 && lostReply {
-				owner,db = loseSeedCommit(t, ctx, c, db, matching, req, driverEnv, owner, prior, held, interrupt)
+				owner, db = loseSeedCommit(t, ctx, c, db, matching, req, driverEnv, owner, prior, held, interrupt)
 				versions[q] = 3
 				_, err = fmt.Fprintf(trace, "%s D committed, reply withheld, replacement sql=3 cache=3 clock=103/4/1\n", label)
 				require.NoError(t, err)
