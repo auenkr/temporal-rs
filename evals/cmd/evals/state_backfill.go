@@ -609,7 +609,12 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 				var forward *adminRound
 				openForward := func(tip int64) error {
+					previous := forward
 					forward = &adminRound{ctx: ctx, workflow: run.WorkflowId, forward: run.RunId, ready: make(chan struct{}), done: make(chan error, 1)}
+					if previous != nil {
+						forward.replayID = previous.last.Load()
+						forward.startEvent = previous.startEvent
+					}
 					forward.stopAtStart = tail == "update-cold-start" && tip == 7
 					forward.tip.Store(tip)
 					select {
