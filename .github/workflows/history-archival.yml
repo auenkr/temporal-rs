@@ -8,6 +8,7 @@ on:
       - rust/crates/temporal-common/src/archival/**
       - rust/crates/temporal-common/tests/archival.rs
       - rust/crates/temporal-persistence/src/archival.rs
+      - rust/crates/temporal-persistence/src/archival/s3.rs
       - rust/crates/temporal-persistence/tests/archival.rs
       - rust/crates/temporal-history/src/engine/delete/archival.rs
       - rust/crates/temporal-history/src/engine/delete/archival/**
