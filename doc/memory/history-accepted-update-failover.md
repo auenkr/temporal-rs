@@ -153,3 +153,27 @@ All pairs rejected stale completions, matched the full 13-event history
 and stored one completion at 12 in batch 11 with the same polled result.
 This covers reconnect while the replacement task is scheduled. Replay
 after that task has started or closed remains outside this case.
+
+## Reverse replay after replacement start and close
+
+Select `update-late` for both timings. The reverse relay drops the ACK for
+the displaced v2 completion and admits the replacement stream only after
+both databases and the forward observer reach event 10 (v11 task started)
+or 13 (workflow closed). The replacement result contains `returned-v11`
+so replaying the original outcome cannot satisfy the final polls.
+
+In [the baseline](https://github.com/auenkr/temporal-rs/actions/runs/52965457987)
+Go passed both timings. Rust senders ended the stream without replaying the
+task. Rust receivers saw the replay from Go but did not acknowledge it.
+ec86e98e1 extends the retained-branch sender check to the linked started
+task and the exact winning completion pointer. Receivers require a unique
+stored sibling and verify the replayed events against it before ACK.
+This path performs no workflow mutation and keeps the active RPC guard.
+
+[Actions verification](https://github.com/auenkr/temporal-rs/actions/runs/52966759934)
+passed both timings in all four pairings. The task ID survived reconnect,
+version histories were unchanged, stale completion was rejected again
+and automatic forward delivery converged on all 13 events. Each database
+held one completion at 12 in batch 11 and current-run polls returned the
+v11 result. These checks cover one accepted update and a single replacement
+task, with no receiver process restart.
