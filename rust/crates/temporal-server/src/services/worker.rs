@@ -195,6 +195,30 @@ async fn build_scoped(
     if is_set(BATCH_NAMESPACE) {
         managers.push(build_batch(shared)?);
     }
+    if let Some(scope) = std::env::var_os("TEMPORAL_WORKER_CONTROLLER_CLEANUP_EVAL") {
+        for selector in [
+            BATCH_NAMESPACE,
+            DEPLOYMENT_EVAL,
+            "TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL",
+        ] {
+            if std::env::var_os(selector).as_ref() != Some(&scope) {
+                return Err(
+                    "controller cleanup requires matching scoped registration and deletion".into(),
+                );
+            }
+        }
+        let runtime = temporal_worker::components::CleanupController::new(
+            scope
+                .into_string()
+                .map_err(|_| "invalid controller namespace")?,
+            Frontend::new(shared.rpc.local_frontend()),
+        )?;
+        managers.push(namespace_manager(
+            shared,
+            format!("rust-worker-{}", std::process::id()),
+            Arc::new(runtime),
+        )?);
+    }
     let replicator = if std::env::var(REPLICATION).is_ok_and(|value| value == "true") {
         Some(build_replicator(shared).await?)
     } else {

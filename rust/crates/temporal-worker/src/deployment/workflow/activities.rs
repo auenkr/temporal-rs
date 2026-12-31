@@ -52,9 +52,26 @@ pub(crate) fn register_routing(
     history: Arc<dyn HistoryService>,
     namespace_id: String,
     max: i64,
-    deletion: bool,
+    deletion_scope: Option<String>,
 ) {
-    if deletion {
+    if let Some(scope) = deletion_scope {
+        // Go binds the same controller client to parent rollback and version
+        // deletion. Keep its lifetime tied to this namespace worker registry.
+        let client = history.clone();
+        let id = namespace_id.clone();
+        registry.activity(provision::DELETE, move |ctx, args| {
+            let allowed = ctx.info.namespace == scope
+                && ctx.info.task_queue == temporal_common::primitives::PER_NS_WORKER_TASK_QUEUE
+                && ctx.info.workflow_type == WORKFLOW_TYPE;
+            let client = client.clone();
+            let id = id.clone();
+            async move {
+                if !allowed {
+                    return Err(invalid("unexpected controller cleanup scope"));
+                }
+                execute(ctx, args, provision::DELETE, client, id, max).await
+            }
+        });
         creation::register_start(registry, history, namespace_id, max);
     } else {
         register_actions(registry, history, namespace_id, max, &[REGISTER, SYNC]);
@@ -119,7 +136,7 @@ async fn execute(
                 ..Default::default()
             }),
         )
-    } else if action == WCI {
+    } else if matches!(action, WCI | provision::DELETE) {
         let a: DeleteWorkerControllerInstanceInput = decode(args.as_ref()).map_err(invalid)?;
         identity = a.identity;
         let mut input = std::collections::BTreeMap::new();
@@ -147,7 +164,17 @@ async fn execute(
     versions::validate_field(versions::DEPLOYMENT_NAME_FIELD, &v.deployment_name, max)
         .map_err(invalid)?;
     versions::validate_field(versions::BUILD_ID_FIELD, &v.build_id, max).map_err(invalid)?;
-    let workflow_id = if action == WCI {
+    if action == provision::DELETE {
+        let expected = format!(
+            "{}:{}",
+            temporal_worker_versioning::WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX,
+            v.deployment_name
+        );
+        if ctx.info.workflow_execution.workflow_id != expected {
+            return Err(invalid("unexpected controller cleanup parent"));
+        }
+    }
+    let workflow_id = if matches!(action, WCI | provision::DELETE) {
         format!(
             "temporal-sys-worker-controller-instance:{}:{}",
             v.deployment_name, v.build_id
@@ -238,7 +265,10 @@ async fn execute(
         let result =
             tokio::select! {()=ctx.cancel.cancelled()=>return Err(Error::canceled(None)),r=rpc=>r};
         let response = match result {
-            Err(e) if matches!(action, DELETE | WCI) && e.code() == tonic::Code::NotFound => {
+            Err(e)
+                if matches!(action, DELETE | WCI | provision::DELETE)
+                    && e.code() == tonic::Code::NotFound =>
+            {
                 return Ok(None);
             }
             Err(e) => return Err(crate::service_error(&e.into())),

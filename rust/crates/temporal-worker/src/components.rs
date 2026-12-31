@@ -35,6 +35,8 @@ use crate::{
     scheduler,
 };
 
+mod controller;
+pub use controller::CleanupController;
 mod deployment;
 pub use deployment::MockDeploymentStarts;
 const DEPLOYMENT: &str = "deployment-startup-probe";
@@ -354,7 +356,8 @@ impl NamespaceRuntime for Components {
                                 keys::MAX_ID_LENGTH_LIMIT
                                     .get(&self.dependencies.config)
                                     .get(),
-                                self.deployment_deletion,
+                                self.deployment_deletion
+                                    .then(|| namespace.name().to_owned()),
                             );
                             if self.deployment_deletion {
                                 deployment::register_drainage(

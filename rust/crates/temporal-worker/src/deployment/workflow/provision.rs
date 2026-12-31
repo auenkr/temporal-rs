@@ -21,7 +21,7 @@ use temporal_worker_versioning::{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX, version a
 
 pub(super) const SCALE: &str = "UpdateWorkerControllerInstance";
 const UPDATE: &str = "UpdateWorkerControllerInstanceFromDeployment";
-const DELETE: &str = "DeleteWorkerControllerInstanceFromDeployment";
+pub(super) const DELETE: &str = "DeleteWorkerControllerInstanceFromDeployment";
 
 fn invalid(e: impl ToString) -> Error {
     Error::application(e.to_string(), "errInvalidComputeConfig", true)
