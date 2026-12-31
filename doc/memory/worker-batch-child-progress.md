@@ -99,3 +99,27 @@ stranded. The late reply changed neither terminal count. The first target
 had a recorded child cancellation even when the heartbeat update was
 rejected after termination. No Go/Rust discrepancy warranted a service
 change. This uses Go History in both arms and compares Frontends only.
+
+## Rust History with both Frontends
+
+[Focused Actions job](https://github.com/auenkr/temporal-rs/actions/runs/53042545975/job/164245243220)
+passed all 18 arms at ec3f8874c from d9f820ada. The same job ran the 14
+pinned Go History controls, replaced History with Rust and repeated both
+commit orders through each Frontend. It checked both service executables
+before each group and used separate namespaces. Matching stayed Go.
+
+The disposable build inserts rust/evals/child_heartbeat_gate.rs around the
+Rust handler's engine call. The first barrier precedes lease acquisition.
+The second follows successful persistence and lease release. The same
+independently bounded RPC and strict history assertions apply to both engines.
+
+| All four History and Frontend pairs | Running | Failed before and after reply | Reply | Requests on first / second |
+| --- | --- | --- | --- | --- |
+| Stop first | 0/0 | 0/0 | NotFound | 1 / 0 |
+| Heartbeat first | 1/2 | 1/2 | OK | 1 / 0 |
+
+All eight in-flight arms reported zero operation failures and terminated
+both parent and child. No service discrepancy surfaced. The swap occurs
+between groups, so this does not cover changing History during the RPC.
+Select child_progress in worker-query-ledger.yml to reproduce. The temporary
+branch trigger was removed and the manual input remains off by default.
