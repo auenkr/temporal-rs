@@ -1261,7 +1261,14 @@ func serverEnvironment() ([]string, error) {
 		return nil, err
 	}
 	db, prefix := "postgres12", "POSTGRES"
-	if os.Getenv("CHILD_MYSQL") == "1" {
+	if os.Getenv("REVERSE_MYSQL") == "1" {
+		name := os.Getenv("DBNAME")
+		if os.Getenv("EVALS_SCENARIO") != "history_reverse" || (name != "temporal_baseline" && name != "temporal_rust_history") ||
+			os.Getenv("VISIBILITY_DBNAME") != strings.Replace(name, "temporal_", "temporal_visibility_", 1) || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "33306" || os.Getenv("GITHUB_ACTIONS") != "true" {
+			return nil, errors.New("reverse History MySQL requires disposable Actions databases")
+		}
+		db, prefix = "mysql8", "MYSQL"
+	} else if os.Getenv("CHILD_MYSQL") == "1" {
 		focus, name := os.Getenv("EVALS_SCENARIO"), os.Getenv("DBNAME")
 		if (focus != "build_child" && focus != "build_fair") || (name != "temporal_baseline" && name != "temporal_rust_matching" && name != "temporal_negative") ||
 			os.Getenv("VISIBILITY_DBNAME") != strings.Replace(name, "temporal_", "temporal_visibility_", 1) || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "33306" || os.Getenv("GITHUB_ACTIONS") != "true" {

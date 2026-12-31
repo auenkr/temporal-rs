@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# Only the opt-in Matching child matrix uses MySQL. Each job has its own service container.
+# Opt-in MySQL jobs each have their own service container.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-if [[ ${CHILD_MYSQL:-0} != 1 ]]; then
+if [[ ${CHILD_MYSQL:-0} != 1 && ${REVERSE_MYSQL:-0} != 1 ]]; then
   exec "$here/setup-postgres.sh" "$@"
 fi
 [[ $GITHUB_ACTIONS == true && $SQL_HOST == 127.0.0.1 && $SQL_PORT == 33306 ]]
-[[ $EVALS_SCENARIO == build_child || $EVALS_SCENARIO == build_fair ]]
-[[ $1 == temporal_baseline || $1 == temporal_negative || $1 == temporal_rust_matching ]]
+if [[ ${REVERSE_MYSQL:-0} == 1 ]]; then
+  [[ $EVALS_SCENARIO == history_reverse && ( $1 == temporal_baseline || $1 == temporal_rust_history ) ]]
+else
+  [[ $EVALS_SCENARIO == build_child || $EVALS_SCENARIO == build_fair ]]
+  [[ $1 == temporal_baseline || $1 == temporal_negative || $1 == temporal_rust_matching ]]
+fi
 [[ $2 == "temporal_visibility_${1#temporal_}" ]]
 export SQL_PLUGIN=mysql8
 for db in "$1" "$2"; do

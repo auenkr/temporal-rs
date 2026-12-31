@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
+	"strings"
 
 	"github.com/google/uuid"
 	historypb "go.temporal.io/api/history/v1"
@@ -76,8 +78,15 @@ func prepareReverseReset(ctx context.Context, env *Env, reverse func(string, str
 		return nil, err
 	}
 	if deleteBaseNamespace != "" {
-		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
-			return nil, fmt.Errorf("requires disposable Actions postgres")
+		mysql := os.Getenv("REVERSE_MYSQL") == "1"
+		port := "5432"
+		if mysql {
+			port = "33306"
+		}
+		db := os.Getenv("DBNAME")
+		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != port ||
+			(db != "temporal_baseline" && db != "temporal_rust_history") {
+			return nil, fmt.Errorf("requires disposable Actions SQL")
 		}
 		// Save a cursor whose entire remaining range survives on disk.
 		prefix, err := page(old, 1, saved, before[3:4])
@@ -98,13 +107,19 @@ func prepareReverseReset(ctx context.Context, env *Env, reverse func(string, str
 		if err != nil || deleted.GetResponse() == nil || len(deleted.Response.Warnings) != 0 {
 			return nil, fmt.Errorf("delete terminated base: %v, %v", deleted, err)
 		}
-		rows, err := repairRows(ctx, deleteBaseNamespace, base, `SELECT
+		var rows string
+		if mysql {
+			rows, err = reverseResetMySQLRows(ctx, db, deleteBaseNamespace, id, old)
+		} else {
+			rows, err = repairRows(ctx, deleteBaseNamespace, base, `SELECT
 			(SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid)),
 			(SELECT count(*) FROM history_tree WHERE tree_id=uuid_send(:'rid'::uuid)),
 			(SELECT array_agg(node_id ORDER BY node_id) FROM history_node WHERE tree_id=uuid_send(:'rid'::uuid));`)
+		}
 		if err != nil || rows != "0 1 {1,3,4}" {
 			return nil, fmt.Errorf("expected only shared nodes and reset suffix, got %q: %v", rows, err)
 		}
+		fmt.Printf("reverse retention port=%s rows=%s\n", port, rows)
 		return func() error {
 			want := fmt.Sprintf("workflow execution not found for workflow ID %q and run ID %q", id, old)
 			for _, check := range []struct {
@@ -180,4 +195,18 @@ func prepareReverseReset(ctx context.Context, env *Env, reverse func(string, str
 		_, err = page(fork, 100, boundary, current[:3])
 		return err
 	}, nil
+}
+
+func reverseResetMySQLRows(ctx context.Context, db, namespace, workflow, run string) (string, error) {
+	cmd := exec.CommandContext(ctx, "mysql", "--no-defaults", "--protocol=TCP", "-h", "127.0.0.1", "-P", "33306",
+		"-u", os.Getenv("SQL_USER"), "--batch", "--raw", "--skip-column-names", db)
+	cmd.Env = append(os.Environ(), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stdin = strings.NewReader(fmt.Sprintf(`SET @tree = UUID_TO_BIN('%s');
+		SELECT CONCAT_WS(' ',
+			(SELECT COUNT(*) FROM executions WHERE namespace_id=UUID_TO_BIN('%s') AND workflow_id='%s' AND run_id=@tree),
+			(SELECT COUNT(*) FROM history_tree WHERE tree_id=@tree),
+			(SELECT CONCAT('{', GROUP_CONCAT(node_id ORDER BY node_id), '}') FROM history_node WHERE tree_id=@tree));`,
+		uuid.MustParse(run), uuid.MustParse(namespace), uuid.MustParse(workflow)))
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
 }

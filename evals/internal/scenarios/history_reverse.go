@@ -22,7 +22,7 @@ import (
 func HistoryReverse(original string) Scenario {
 	return Scenario{Name: "history_reverse", Once: true, Run: func(ctx context.Context, env *Env) error {
 		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" {
-			return fmt.Errorf("requires disposable Actions PostgreSQL")
+			return fmt.Errorf("requires disposable Actions SQL")
 		}
 		ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
 		if err != nil {
