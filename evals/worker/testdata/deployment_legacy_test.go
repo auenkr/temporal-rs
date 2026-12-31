@@ -46,7 +46,9 @@ func readLegacyHistory(t *testing.T, ctx context.Context, c client.Client, id, r
 			require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes(), "%s %s %s", id, run, ev)
 		}
 		require.Nil(t, ev.GetWorkflowTaskTimedOutEventAttributes())
-		if !drainage { require.Nil(t, ev.GetActivityTaskFailedEventAttributes()) }
+		if !drainage {
+			require.Nil(t, ev.GetActivityTaskFailedEventAttributes())
+		}
 		require.Nil(t, ev.GetActivityTaskTimedOutEventAttributes())
 		if a := ev.GetMarkerRecordedEventAttributes(); a.GetMarkerName() == "MutableSideEffect" {
 			var marker string
@@ -738,7 +740,7 @@ func legacyLimit(ns string) []byte {
 
 func legacyRegistration(build, queue string) *d.RegisterWorkerInWorkerDeploymentArgs {
 	return &d.RegisterWorkerInWorkerDeploymentArgs{
-		Version: &d.WorkerDeploymentVersion{DeploymentName: "provider", BuildId: build},
+		Version:       &d.WorkerDeploymentVersion{DeploymentName: "provider", BuildId: build},
 		TaskQueueName: queue, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 100,
 	}
 }
@@ -749,7 +751,7 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 	parent := wd.GenerateDeploymentWorkflowID("provider")
 	old := wd.GenerateVersionWorkflowID("provider", "current")
 	held, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID: "legacy-pin", TaskQueue: "never-polled",
+		ID: "legacy-pin", TaskQueue: families[0],
 		VersioningOverride: &client.PinnedVersioningOverride{Version: worker.WorkerDeploymentVersion{DeploymentName: "provider", BuildID: "current"}},
 	}, providerTask)
 	require.NoError(t, err)
@@ -871,10 +873,16 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 						require.False(t, req.SkipDrainage)
 						attempts++
 						deletion = ev.EventId
-						if attempts == 1 { require.Equal(t, 1, rev) }
+						if attempts == 1 {
+							require.Equal(t, 1, rev)
+						}
 					case "GetVersionDrainageStatus":
 						checks++
-						if checks == 1 || role == "drain-refresh" { require.Equal(t, 1, rev) } else { require.Equal(t, 2, rev) }
+						if checks == 1 || role == "drain-refresh" {
+							require.Equal(t, 1, rev)
+						} else {
+							require.Equal(t, 2, rev)
+						}
 					case "SyncDeploymentVersionUserData":
 						var req d.SyncDeploymentVersionUserDataRequest
 						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))

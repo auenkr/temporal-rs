@@ -33,7 +33,10 @@ fn validate_poll(state: &State, name: &str, args: &Poll) -> Result<(), Error> {
     let v = args.version.as_ref().ok_or_else(unsupported)?;
     // Resume an existing non-compute deployment at capacity during takeover.
     let at_capacity = scoped_legacy_eviction(state)
-        && !state.data.versions.contains_key(&versions::to_string_v31(Some(v)));
+        && !state
+            .data
+            .versions
+            .contains_key(&versions::to_string_v31(Some(v)));
     let continuing = state.revision == 1
         && state.scoped.is_some()
         && !state.deleted

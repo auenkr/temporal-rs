@@ -248,7 +248,8 @@ pub(super) async fn run(
         return Err(unsupported("legacy deployment startup").into());
     }
     let scoped_v1 = version == 1 && mode == Mode::Scoped;
-    if version < 2 && (data.compute_config.is_some() || (!scoped_v1 && lifecycle::draining(&data))) {
+    if version < 2 && (data.compute_config.is_some() || (!scoped_v1 && lifecycle::draining(&data)))
+    {
         return Err(unsupported("compute controllers and legacy drainage").into());
     }
     data.create_time
