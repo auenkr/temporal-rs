@@ -415,7 +415,26 @@ impl Receiver {
                             "replicated activity belongs to another shard",
                         ));
                     }
-                    Box::pin(api.apply_stream_activity(activity)).await?;
+                    // A persistence wait must neither starve the Go sender's
+                    // liveness monitor nor expose this batch's candidate ACK.
+                    let mut apply = Box::pin(api.apply_stream_activity(activity));
+                    loop {
+                        tokio::select! {
+                            result = &mut apply => {
+                                result?;
+                                break;
+                            }
+                            _ = tokio::time::sleep(sync_interval), if committed.is_some() => {
+                                if !shard.is_valid() {
+                                    return Err(Error::unavailable("replication shard closed"));
+                                }
+                                if let Some(request) = &committed {
+                                    call.requests.send(request.clone()).await
+                                        .map_err(|_| Error::unavailable("replication stream closed"))?;
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 let Some(HistoryTaskAttributes(history)) = task.attributes else {

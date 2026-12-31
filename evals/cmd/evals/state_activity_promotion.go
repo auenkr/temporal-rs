@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +21,16 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+func standbyHeartbeatSQL(ctx context.Context, query string) (string, error) {
+	cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", "global_standby", "-c", query)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("standby heartbeat SQL: %s: %w", out, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
 
 type heartbeatLag struct {
 	run     atomic.Pointer[common.WorkflowExecution]
@@ -52,7 +64,13 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		}
 	}
 	out := &adminRound{ctx: ctx, workflow: req.WorkflowId, checkpoint: true, ready: make(chan struct{}), done: make(chan error, 1)}
-	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-delayed" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-delayed-20" {
+	blocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-blocked"
+	streamCtx, disconnect := context.WithCancel(ctx)
+	defer disconnect()
+	if blocked {
+		out.ctx = streamCtx
+	}
+	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-delayed" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-delayed-20" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-blocked" {
 		out.lag = &heartbeatLag{held: make(chan time.Time, 1), release: make(chan struct{})}
 	}
 	if err := open(relay.adminRounds, out); err != nil {
@@ -83,6 +101,9 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 	}
 	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-delayed" {
 		attrs.HeartbeatTimeout = durationpb.New(12 * time.Second)
+	}
+	if blocked {
+		attrs.HeartbeatTimeout = durationpb.New(40 * time.Second)
 	}
 	schedule := &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs}}
 	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: []*command.Command{schedule}}); err != nil {
@@ -165,6 +186,75 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 			return fmt.Errorf("checkpoint 2 not observed")
 		}
 	}
+	resume := int32(1)
+	if blocked {
+		// Sequence increments survive rollback. Only the first write sleeps
+		// and fails, leaving the sender responsible for replaying its task.
+		_, err := standbyHeartbeatSQL(ctx, fmt.Sprintf(`
+CREATE SEQUENCE heartbeat_gate;
+CREATE FUNCTION block_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF nextval('heartbeat_gate') = 1 THEN
+    PERFORM pg_sleep(5);
+    RAISE EXCEPTION 'fixture rolled back checkpoint';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER block_checkpoint BEFORE INSERT OR UPDATE ON activity_info_maps
+FOR EACH ROW WHEN (NEW.workflow_id = '%s' AND NEW.schedule_id = 5)
+EXECUTE FUNCTION block_checkpoint();`, run.WorkflowId))
+		if err != nil {
+			return err
+		}
+		close(out.lag.release)
+		const waiting = `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND query ILIKE '%activity_info_maps%'`
+		if err := awaitRestoreFor(ctx, 6*time.Second, "blocked standby write", func(context.Context) error {
+			if n, err := standbyHeartbeatSQL(ctx, waiting); err != nil || n != "1" {
+				return fmt.Errorf("sleeping writes=%s: %v", n, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		before := out.lag.idle.Load()
+		time.Sleep(2500 * time.Millisecond)
+		n, err := standbyHeartbeatSQL(ctx, waiting)
+		if err != nil || n != "1" || out.lag.idle.Load()-before < 2 || out.ack.Load() != 0 {
+			return fmt.Errorf("blocked writes=%s statuses=%d ack=%d: %v", n, out.lag.idle.Load()-before, out.ack.Load(), err)
+		}
+		disconnect()
+		select {
+		case err := <-out.done:
+			if err == nil || out.ack.Load() != 0 {
+				return fmt.Errorf("unexpected blocked close ack=%d: %v", out.ack.Load(), err)
+			}
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("blocked stream did not disconnect")
+		}
+		fmt.Printf("disconnected during blocked apply task=%d statuses=%d\n", out.last.Load(), out.lag.idle.Load()-before)
+		replay := &adminRound{ctx: ctx, workflow: req.WorkflowId, checkpoint: true, ready: make(chan struct{}), done: make(chan error, 1)}
+		replay.lag = &heartbeatLag{held: make(chan time.Time, 1), release: make(chan struct{})}
+		replay.lag.run.Store(run)
+		close(replay.lag.release)
+		if err := open(relay.adminRounds, replay); err != nil {
+			return err
+		}
+		select {
+		case err := <-replay.done:
+			if replay.last.Load() != out.last.Load() || replay.ack.Load() <= replay.last.Load() {
+				return fmt.Errorf("replay task=%d ack=%d: %v", replay.last.Load(), replay.ack.Load(), err)
+			}
+		case <-time.After(10 * time.Second):
+			return fmt.Errorf("missing replay ACK")
+		}
+		got, err := check(target, 1, 2)
+		if err != nil || !got.LastHeartbeatUpdateTime.AsTime().Equal(prior.LastHeartbeatUpdateTime.AsTime()) {
+			return fmt.Errorf("replayed checkpoint mismatch: %v %v", got, err)
+		}
+		due = got.LastHeartbeatUpdateTime.AsTime().Add(attrs.HeartbeatTimeout.AsDuration())
+		resume = 2
+		fmt.Printf("recovered checkpoint 2 task=%d ack=%d\n", replay.last.Load(), replay.ack.Load())
+	}
 	if err := promoteValidity(ctx, active, standby, clients, name, ns, req.WorkflowId); err != nil {
 		return err
 	}
@@ -186,17 +276,17 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 	poll.Identity = "replacement"
 	second, err := standby.workflow.PollActivityTaskQueue(ctx, poll)
 	if err != nil || second.GetAttempt() != 2 || second.ActivityId != attrs.ActivityId || !proto.Equal(second.WorkflowExecution, run) ||
-		!proto.Equal(second.HeartbeatDetails, activityBeat(run, 1)) || second.StartedTime.AsTime().Before(due) {
+		!proto.Equal(second.HeartbeatDetails, activityBeat(run, resume)) || second.StartedTime.AsTime().Before(due) {
 		return fmt.Errorf("replacement due=%v got=%v: %v", due, second, err)
 	}
-	retry, err := check(target, 2, 1)
+	retry, err := check(target, 2, resume)
 	if err != nil || retry.GetRetryLastFailure().GetTimeoutFailureInfo().GetTimeoutType() != enums.TIMEOUT_TYPE_HEARTBEAT {
 		return fmt.Errorf("missing heartbeat timeout: %v %v", retry, err)
 	}
 	if err := reject(target, codes.NotFound); err != nil {
 		return err
 	}
-	if got, err := check(target, 2, 1); err != nil || !proto.Equal(got, retry) {
+	if got, err := check(target, 2, resume); err != nil || !proto.Equal(got, retry) {
 		return fmt.Errorf("old token changed replacement: %v", err)
 	}
 	if err := recordWorkerEffect(dir, run.RunId, "replacement"); err != nil {
@@ -209,7 +299,7 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 	if err != nil {
 		return err
 	}
-	if lag := out.lag; lag != nil {
+	if lag := out.lag; lag != nil && !blocked {
 		if out.ack.Load() != 0 || !progress.LastHeartbeatUpdateTime.AsTime().After(prior.LastHeartbeatUpdateTime.AsTime()) {
 			return fmt.Errorf("replacement progress did not precede delayed ACK")
 		}
@@ -275,6 +365,6 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 			return fmt.Errorf("effect %s: %q %v", file, data, err)
 		}
 	}
-	fmt.Println("verified heartbeat timeout, recovered checkpoint 1, stale rejection, two attempts and one keyed effect")
+	fmt.Printf("verified heartbeat timeout, recovered checkpoint %d, stale rejection, two attempts and one keyed effect\n", resume)
 	return nil
 }
