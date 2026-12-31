@@ -1,6 +1,11 @@
 name: Query ledger via Temporal service APIs
 on:
   workflow_dispatch:
+    inputs:
+      child_progress:
+        description: Verify cancellation progress across Go and Rust Frontends
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -42,11 +47,24 @@ jobs:
           workspaces: rust
           save-if: false
       - uses: ./.github/actions/rust-release
-      - name: Check frozen queries and service attribution across History swaps
+      - name: Check the selected isolated Worker scenario
         working-directory: evals
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          if [[ "${{ inputs.child_progress }}" == true ]]; then
+            test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+            cp worker/testdata/batch_child_test.go cmd/evals/
+            gofmt -d cmd/evals/batch_child_test.go
+            CGO_ENABLED=0 go test -mod=mod -c -o ../bin/child.test ./cmd/evals
+            ../bin/child.test -test.v -test.timeout=12m -test.run='^TestBatchChild$' | tee "$RUNNER_TEMP/child.log"
+            for side in go rust; do
+              for mode in complete stop unpolled early early-unpolled; do
+                grep -E "frontend=$side mode=$mode .* stranded=0" "$RUNNER_TEMP/child.log"
+              done
+            done
+            exit 0
+          fi
           fixture=worker/testdata/query_ledger_test.go
           gofmt -d "$fixture"
           cp "$fixture" cmd/evals/
