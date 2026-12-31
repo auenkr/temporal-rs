@@ -118,6 +118,16 @@ impl WorkflowApi {
                 )
                 .into());
             }
+            if state.execution_state().state() == State::Completed
+                && last.event_id == 6
+                && state.execution_info().activity_count == 1
+                && let Some(activity) = state.pending().activity(5)
+                && (info.activity_count != 1
+                    || snapshot.activity_infos.len() != 1
+                    || snapshot.activity_infos.get(&5) != Some(activity))
+            {
+                return Err(Error::invalid_argument("pending activity replay mismatch"));
+            }
             let signals = state.pending().signals().items();
             if state.execution_state().state() == State::Completed
                 && (!signals.is_empty() || !snapshot.signal_infos.is_empty())

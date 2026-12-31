@@ -165,6 +165,90 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
+	if tail == "activity-pending" {
+		run, events, err := closedActivitySnapshot(local, active, name, ns)
+		if err != nil {
+			return err
+		}
+		state, err := read(ctx, source, run)
+		pending := state.GetActivityInfos()[5]
+		if err != nil || state.GetExecutionInfo().GetActivityCount() != 1 || len(state.ActivityInfos) != 1 || pending.GetScheduledEventId() != 5 ||
+			pending.ScheduledEventBatchId != 4 || pending.ActivityId != run.RunId || pending.Attempt != 1 || pending.StartedEventId != 0 || pending.TimerTaskStatus != 0 || pending.RetryMaximumAttempts != 3 {
+			return fmt.Errorf("unexpected source activity: %v %v", pending, err)
+		}
+		db := &workerCluster{restoreCluster: standby}
+		if _, err := db.sql(ctx, `CREATE TABLE activity_work(kind text, data bytea);
+CREATE FUNCTION observe_activity_work() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO activity_work VALUES (TG_TABLE_NAME, NEW.data); RETURN NEW; END $$;
+CREATE TRIGGER observe_activity_transfer AFTER INSERT ON transfer_tasks FOR EACH ROW EXECUTE FUNCTION observe_activity_work();
+CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW EXECUTE FUNCTION observe_activity_work();`); err != nil {
+			return err
+		}
+		peers := os.Getenv("RESTORE_RUST_PEERS")
+		rustReceiver := peers == "receiver" || peers == "sender-rust"
+		if rustReceiver {
+			for label, mutate := range map[string]func(*pb.WorkflowMutableState){
+				"batch":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].ScheduledEventBatchId++ },
+				"started": func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].StartedEventId = 6 },
+				"attempt": func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].Attempt++ },
+				"extra":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[7] = bad.ActivityInfos[5] },
+				"queue":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].TaskQueue += "-wrong" },
+			} {
+				bad := proto.Clone(state).(*pb.WorkflowMutableState)
+				mutate(bad)
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected activity %s rejection: %v", label, err)
+				}
+				if rows, err := snapshotStorage(ctx, ns, run); err != nil || rows != "" {
+					return fmt.Errorf("activity %s rejection published rows %q: %v", label, rows, err)
+				}
+			}
+		}
+		before := relay.stateReads.Load()
+		for replay := range 2 {
+			if replay == 1 && rustReceiver {
+				bad := proto.Clone(state).(*pb.WorkflowMutableState)
+				bad.ActivityInfos[5].ActivityId = uuid.NewString()
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected changed activity replay rejection: %v", err)
+				}
+			}
+			if err := send(state); err != nil {
+				return err
+			}
+			if err := verify(run, events, 1); err != nil {
+				return err
+			}
+			stored, err := read(ctx, target, run)
+			if err != nil || stored.GetExecutionInfo().GetActivityCount() != 1 || len(stored.ActivityInfos) != 1 || !proto.Equal(stored.ActivityInfos[5], pending) || relay.stateReads.Load() != before+1 {
+				return fmt.Errorf("activity replay mismatch: %v want %v: %v", stored.GetActivityInfos(), pending, err)
+			}
+		}
+		rows, err := db.sql(ctx, `SELECT kind,encode(data,'hex') FROM activity_work`)
+		if err != nil {
+			return err
+		}
+		for _, row := range strings.Fields(rows) {
+			kind, encoded, _ := strings.Cut(row, "|")
+			data, err := hex.DecodeString(encoded)
+			if err != nil {
+				return err
+			}
+			if kind == "transfer_tasks" {
+				var task pb.TransferTaskInfo
+				if proto.Unmarshal(data, &task) != nil || (task.RunId == run.RunId && task.TaskType == serverenums.TASK_TYPE_TRANSFER_ACTIVITY_TASK) {
+					return fmt.Errorf("unexpected activity transfer: %v", &task)
+				}
+			} else {
+				var task pb.TimerTaskInfo
+				if proto.Unmarshal(data, &task) != nil || (task.RunId == run.RunId && (task.TaskType == serverenums.TASK_TYPE_ACTIVITY_TIMEOUT || task.TaskType == serverenums.TASK_TYPE_ACTIVITY_RETRY_TIMER)) {
+					return fmt.Errorf("unexpected activity timer: %v", &task)
+				}
+			}
+		}
+		fmt.Println("verified pending activity identity and retry policy without activity transfer or timer on replay")
+		return nil
+	}
 	outgoingUnlimited := tail == "signal-unlimited"
 	outgoingTimeout := tail == "signal-timeout"
 	outgoingCron := tail == "signal-cron-mixed" || tail == "signal-cron-result-timeout"
@@ -1979,6 +2063,37 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 	}
 	return chain, nil
+}
+
+func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, ns string) (*common.WorkflowExecution, *history.History, error) {
+	req := smokeStartRequest(name)
+	req.WorkflowId = shardOnePrefixed(ns, "activity-snapshot-")
+	started, err := active.workflow.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+	task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+	if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) {
+		return nil, nil, fmt.Errorf("activity sender poll: %v", err)
+	}
+	attrs := &command.ScheduleActivityTaskCommandAttributes{
+		ActivityId: run.RunId, ActivityType: &common.ActivityType{Name: "pending"}, TaskQueue: req.TaskQueue,
+		StartToCloseTimeout: durationpb.New(10 * time.Second), ScheduleToCloseTimeout: durationpb.New(time.Minute),
+		RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: 3},
+	}
+	commands := []*command.Command{
+		{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs}},
+		{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}},
+	}
+	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands}); err != nil {
+		return nil, nil, err
+	}
+	events, err := fullLocalHistory(ctx, active.workflow, name, run)
+	if err != nil || len(events.GetEvents()) != 6 || events.Events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != run.RunId || events.Events[5].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 {
+		return nil, nil, fmt.Errorf("unexpected closed activity history: %v %v", events, err)
+	}
+	return run, events, nil
 }
 
 func pendingWorkflowSignal(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns string, target *common.WorkflowExecution) (*hs.SignalWorkflowExecutionRequest, error) {
