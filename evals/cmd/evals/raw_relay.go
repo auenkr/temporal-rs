@@ -22,6 +22,8 @@ import (
 // The only input after bind is one release byte. Reports go out on fd 3,
 // separate from ordinary logs. Neither a task nor a cursor crosses back in.
 type rawReport struct {
+	Stream  int32
+	Run     string
 	Kind    string
 	Address string
 	ID      int64
@@ -104,6 +106,9 @@ func runRawRelay(args []string) error {
 // The controller observes all generations, including acknowledgements sent
 // before the replacement has rediscovered the blocked task.
 type rawProcess struct {
+	prior   *reverseStream
+	live    atomic.Pointer[reverseStream]
+	run     atomic.Pointer[string]
 	reverse bool
 	ack     atomic.Int64
 	task    atomic.Int64
@@ -137,6 +142,7 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 	}
 	r.ack.Store(0)
 	r.task.Store(0)
+	r.run.Store(nil)
 	cmd := exec.CommandContext(ctx, os.Args[0], "raw-relay", r.address, direction)
 	cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = os.Stdout, os.Stderr, []*os.File{write}
 	r.input, err = cmd.StdinPipe()
@@ -161,8 +167,10 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 	fmt.Printf("fresh raw relay direction=%s pid=%d address=%s\n", direction, cmd.Process.Pid, r.address)
 	go func() {
 		defer close(r.drained)
+		defer r.live.Store(nil)
 		defer read.Close()
 		var done chan struct{}
+		var latest int32
 		for {
 			var event rawReport
 			if err := decoder.Decode(&event); err != nil {
@@ -172,9 +180,24 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 				return
 			}
 			switch event.Kind {
+			case "reverse-open":
+				if event.Stream > latest {
+					latest = event.Stream
+					r.ack.Store(0)
+					r.live.Store(&reverseStream{id: latest})
+				}
+			case "reverse-close":
+				if event.Stream == latest {
+					r.live.Store(nil)
+					r.ack.Store(0)
+				}
 			case "reverse-ack":
-				r.ack.Store(event.ID)
+				if current := r.live.Load(); current != nil && current.id == event.Stream {
+					current.ack.Store(event.ID)
+					r.ack.Store(event.ID)
+				}
 			case "reverse-task":
+				r.run.Store(&event.Run)
 				r.task.CompareAndSwap(0, event.ID)
 			case "ack":
 				p.observe(event.ID)
@@ -240,6 +263,9 @@ func (r *rawProcess) verifyReverse(ctx context.Context, standby *restoreCluster)
 		return fmt.Errorf("expected one reverse history comparison")
 	}
 	fmt.Printf("reverse at failback pid=%d task=%d ack=%d\n", r.cmd.Process.Pid, r.task.Load(), r.ack.Load())
+	if os.Getenv("RAW_READINESS") == "true" {
+		return r.checkReconnect(ctx, standby)
+	}
 	client := adminservice.NewAdminServiceClient(standby.conn)
 	if err := awaitRestore(ctx, "reverse termination acknowledged and persisted", func(call context.Context) error {
 		id, ack := r.task.Load(), r.ack.Load()

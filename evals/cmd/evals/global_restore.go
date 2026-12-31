@@ -1173,6 +1173,11 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				}
 				fmt.Println("reverse release after retry failback v11")
 				if standby.terminal != nil && standby.terminal.reverse != nil {
+					if os.Getenv("RAW_READINESS") == "true" {
+						if err := standby.terminal.reverse.heldTarget(ctx, standby, takeover.RunId); err != nil {
+							return err
+						}
+					}
 					if _, err := standby.terminal.reverse.input.Write([]byte{1}); err != nil {
 						return err
 					}

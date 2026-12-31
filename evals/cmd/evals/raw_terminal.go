@@ -134,6 +134,9 @@ func (p *rawTerminal) restart(ctx context.Context, peer *restoreCluster) error {
 				return err
 			}
 			fmt.Printf("reverse readiness owner=%d pid=%d atRetry=%d fresh=%d\n", i, r.cmd.Process.Pid, initial, r.ack.Load())
+			if i == 0 && os.Getenv("RAW_READINESS") == "true" {
+				r.prior = r.live.Load()
+			}
 		}
 		epoch, cursor, err := pollCheckpoint(ctx)
 		if err != nil || cursor <= 0 || cursor < previous || cursor > p.blocked.Load() || p.unsafe.Load() {
