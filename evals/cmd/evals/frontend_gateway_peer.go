@@ -109,6 +109,34 @@ func gatewayQueryPeer(ctx context.Context, services *cluster.Cluster, run gatewa
 	p := &queryPeer{run: run, calls: make(chan chan error)}
 	history.RegisterHistoryServiceServer(server, p)
 	go server.Serve(listener)
+	// A reconnect can hit the gap between process exit and net.Listen.
+	// Establish a separate successful round trip before measuring errors.
+	ready, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	go func() {
+		select {
+		case reply := <-p.calls:
+			reply <- status.Error(codes.InvalidArgument, "query peer ready")
+		case <-ready.Done():
+		}
+	}()
+	for {
+		code, body, err := queryThroughGateway(ready, run.id, run.run, "2000m")
+		var got struct {
+			Code    int
+			Message string
+		}
+		if err != nil || json.Unmarshal(body, &got) != nil {
+			return fmt.Errorf("query peer readiness HTTP %d %.256s (%v)", code, body, err)
+		}
+		if code == 400 && got.Code == int(codes.InvalidArgument) && got.Message == "query peer ready" {
+			break
+		}
+		if code != 503 || got.Code != int(codes.Unavailable) {
+			return fmt.Errorf("unexpected peer readiness HTTP %d %.256s", code, body)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	for _, test := range []struct {
 		code codes.Code
 		msg  string
