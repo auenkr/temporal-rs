@@ -1,8 +1,5 @@
 name: Query ledger via Temporal service APIs
 on:
-  push:
-    branches: [t3/appointy-batch-progress-reporting]
-    paths: [evals/worker/testdata/batch_child_test.go]
   workflow_dispatch:
     inputs:
       child_progress:
@@ -43,9 +40,9 @@ jobs:
           go-version-file: go/go.mod
           cache-dependency-path: evals/go.sum
       - uses: ./.github/actions/go-server-tools
-        if: github.event_name != 'push' && !inputs.child_progress
+        if: ${{ !inputs.child_progress }}
       - name: Build disposable Go History with first heartbeat barriers
-        if: github.event_name == 'push' || inputs.child_progress
+        if: inputs.child_progress
         run: |
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           python3 evals/worker/testdata/child_heartbeat_gate.py
@@ -64,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          if [[ "${{ github.event_name == 'push' || inputs.child_progress }}" == true ]]; then
+          if [[ "${{ inputs.child_progress }}" == true ]]; then
             test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
             cp worker/testdata/batch_child_test.go cmd/evals/
             gofmt -d cmd/evals/batch_child_test.go

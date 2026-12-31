@@ -61,3 +61,41 @@ no reported progress and cannot establish that no cancellation occurred.
 Pinned Go and Rust agreed, so no service change was warranted. The barrier
 covers a reporter that has started before stop. It does not exercise a
 heartbeat RPC already in flight.
+
+## First heartbeat in flight at stop
+
+From 559e1e84f, child_progress adds two more cases per Frontend. Only
+the disposable Actions build patches pinned Go History. The gate in
+evals/worker/testdata/child_heartbeat_gate.py pauses outside the workflow
+lock in recordactivitytaskheartbeat.Invoke. It selects the eval job and
+the special request identity, then keys the barrier by parent run ID.
+The normal workflow update, status checks and response are unchanged.
+
+After matching the first cancellation to the exact child run and initiation
+event, the reporter sends one explicit RecordActivityTaskHeartbeat RPC
+with its SDK activity token and a 1/2 payload. The second target stays
+blocked. The test waits for History to reach the barrier, checks running
+Describe, stops the batch, waits for both terminations and checks terminal
+Describe while the RPC is outstanding. Only then does it release History,
+check the RPC outcome, reread terminal counts and verify both target histories.
+
+[Initial probe](https://github.com/auenkr/temporal-rs/actions/runs/53038936982)
+observed context cancellation before release in all four new arms when the
+RPC inherited the activity context. To measure the server outcome, the
+corrected probe uses a ten-second RPC context derived from the test arm.
+This isolates commit order from SDK cancellation and heartbeat throttling.
+It does not claim that a normal SDK caller receives the late reply.
+
+[Focused Actions job](https://github.com/auenkr/temporal-rs/actions/runs/53040651800/job/164238984826)
+passed all 14 arms at 322016f37. Both Frontends returned the following.
+
+| Commit order | Running | Failed before reply | Heartbeat reply | Failed after reply | Requests on first / second |
+| --- | --- | --- | --- | --- | --- |
+| Stop first | 0/0 | 0/0 | NotFound | 0/0 | 1 / 0 |
+| Heartbeat first | 1/2 | 1/2 | OK | 1/2 | 1 / 0 |
+
+Both executions remained listed with zero operation failures. No child was
+stranded. The late reply changed neither terminal count. The first target
+had a recorded child cancellation even when the heartbeat update was
+rejected after termination. No Go/Rust discrepancy warranted a service
+change. This uses Go History in both arms and compares Frontends only.
