@@ -1,0 +1,362 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
+	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+)
+
+func rollingWorkflow(ctx workflow.Context) (string, error) {
+	workflow.GetSignalChannel(ctx, "release").Receive(ctx, nil)
+	if err := workflow.Sleep(ctx, 4*time.Second); err != nil {
+		return "", err
+	}
+	return workflow.GetInfo(ctx).WorkflowExecution.ID, nil
+}
+
+type rollingSample struct {
+	ID, Run, RequestID         string
+	Phase                      [3]int32
+	SentMS, AckMS, LatencyUS   [3]int64
+	LagMS, LifetimeUS, Signals int64
+}
+
+func (s *rollingSample) drive(ctx context.Context, origin, due time.Time, ns string, peers []client.Client, phase *atomic.Int32) error {
+	s.LagMS = time.Since(due).Milliseconds()
+	if s.LagMS > 250 {
+		return fmt.Errorf("launch lag %d ms", s.LagMS)
+	}
+	for i, delay := range []time.Duration{0, 4 * time.Second, 1500 * time.Millisecond} {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		call, cancel := context.WithTimeout(ctx, 5*time.Second)
+		s.Phase[i] = phase.Load()
+		peer := peers[s.Phase[i]]
+		start := time.Now()
+		s.SentMS[i] = start.Sub(origin).Milliseconds()
+		var err error
+		if i == 0 {
+			var run client.WorkflowRun
+			run, err = peer.ExecuteWorkflow(call, client.StartWorkflowOptions{
+				ID: s.ID, TaskQueue: ns, WorkflowExecutionTimeout: 90 * time.Second,
+				WorkflowIDReusePolicy: enums.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
+			}, rollingWorkflow)
+			if err == nil {
+				s.Run = run.GetRunID()
+			}
+		} else {
+			_, err = peer.WorkflowService().SignalWorkflowExecution(call, &wf.SignalWorkflowExecutionRequest{
+				Namespace: ns, WorkflowExecution: &common.WorkflowExecution{WorkflowId: s.ID, RunId: s.Run},
+				SignalName: "release", RequestId: s.RequestID,
+			})
+		}
+		s.LatencyUS[i] = time.Since(start).Microseconds()
+		s.AckMS[i] = time.Since(origin).Milliseconds()
+		cancel()
+		if err != nil {
+			return fmt.Errorf("request %d for %s via phase %d: %w", i, s.ID, s.Phase[i], err)
+		}
+	}
+	return nil
+}
+
+func (s *rollingSample) verify(ctx context.Context, sdk client.Client) error {
+	var got string
+	if err := sdk.GetWorkflow(ctx, s.ID, s.Run).Get(ctx, &got); err != nil {
+		return err
+	}
+	it := sdk.GetWorkflowHistory(ctx, s.ID, s.Run, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var started time.Time
+	var starts, timers, fired, completed int
+	for next := int64(1); it.HasNext(); next++ {
+		e, err := it.Next()
+		if err != nil {
+			return err
+		}
+		if e.EventId != next {
+			return fmt.Errorf("history gap at %d", next)
+		}
+		switch e.EventType {
+		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED:
+			starts++
+			started = e.EventTime.AsTime()
+		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
+			if e.GetWorkflowExecutionSignaledEventAttributes().SignalName != "release" {
+				return fmt.Errorf("unexpected signal on %s", s.ID)
+			}
+			s.Signals++
+		case enums.EVENT_TYPE_TIMER_STARTED:
+			timers++
+		case enums.EVENT_TYPE_TIMER_FIRED:
+			fired++
+		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED:
+			completed++
+			s.LifetimeUS = e.EventTime.AsTime().Sub(started).Microseconds()
+		}
+	}
+	if got != s.ID || starts != 1 || s.Signals != 1 || timers != 1 || fired != 1 || completed != 1 || s.LifetimeUS < 7500000 || s.LifetimeUS > 30000000 {
+		return fmt.Errorf("unexpected history %+v result=%q starts=%d timers=%d/%d completed=%d", s, got, starts, timers, fired, completed)
+	}
+	return nil
+}
+
+func TestFrontendRollingLoad(t *testing.T) {
+	if os.Getenv("ROLLING_LOAD") != "1" {
+		t.Skip("dedicated Actions fixture")
+	}
+	out := os.Getenv("RESULTS")
+	candidate := os.Getenv("ROLLING_CANDIDATE")
+	if candidate != cluster.Go && candidate != cluster.Rust {
+		t.Fatal("expected Go control or Rust Frontend")
+	}
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" ||
+		os.Getenv("DBNAME") != "temporal_frontend_rolling_"+candidate || os.Getenv("VISIBILITY_DBNAME") != "visibility_frontend_rolling_"+candidate || out == "" || os.Getenv("EVALS_SCENARIO") != "" {
+		t.Fatal("requires isolated Actions PostgreSQL and local listeners")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	defer cancel()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	env, err := serverEnvironment()
+	check(err)
+	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
+	c, err := cluster.Start(ctx, cluster.Config{
+		Binaries: binaries, Env: env, LogDir: out,
+		Impl: map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Go},
+	})
+	check(err)
+	defer c.Kill()
+	before := c.PIDs()
+	for _, pid := range before {
+		_, err := verifiedExecutable(pid, cluster.Go)
+		check(err)
+	}
+	ns := "rolling-" + uuid.NewString()
+	setup, err := scenarios.SetupNamespace(ctx, c, ns)
+	check(err)
+	setup.Close()
+
+	log, err := os.Create(filepath.Join(out, "candidate-frontend.log"))
+	check(err)
+	defer log.Close()
+	cmd := exec.CommandContext(ctx, binaries[candidate], "--allow-no-auth", "start", "--service", "frontend")
+	cmd.Env = append(env, "FRONTEND_GRPC_PORT=9233", "FRONTEND_MEMBERSHIP_PORT=9933", "FRONTEND_HTTP_PORT=9243")
+	cmd.Stdout, cmd.Stderr = log, log
+	check(cmd.Start())
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	const address = "127.0.0.1:9233"
+	check(c.ExpectSecondFrontend(ctx, address))
+	_, err = verifiedExecutable(cmd.Process.Pid, candidate)
+	check(err)
+	dial := func(addr string) client.Client {
+		sdk, err := client.DialContext(ctx, client.Options{HostPort: addr, Namespace: ns})
+		check(err)
+		_, err = sdk.CountWorkflow(ctx, &wf.CountWorkflowExecutionsRequest{Namespace: ns})
+		check(err)
+		return sdk
+	}
+	goSDK := dial(cluster.FrontendAddress)
+	defer goSDK.Close()
+	nextSDK := dial(address)
+	defer nextSDK.Close()
+	startWorker := func(sdk client.Client) func() {
+		w := worker.New(sdk, ns, worker.Options{StickyScheduleToStartTimeout: time.Second})
+		w.RegisterWorkflow(rollingWorkflow)
+		check(w.Start())
+		stop := sync.OnceFunc(w.Stop)
+		return stop
+	}
+	stopGo := startWorker(goSDK)
+	defer stopGo()
+	var phase atomic.Int32
+	origin := time.Now()
+	peers := []client.Client{goSDK, nextSDK, goSDK}
+	const limit = 360
+	samples := make([]rollingSample, limit)
+	failures := make(chan error, limit)
+	done := make(chan int, 1)
+	halt := make(chan struct{})
+	go func() {
+		var pending sync.WaitGroup
+		i := 0
+		defer func() {
+			pending.Wait()
+			done <- i
+		}()
+		for ; i < limit; i++ {
+			due := origin.Add(time.Duration(i) * 500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return
+			case <-halt:
+				return
+			case <-time.After(time.Until(due)):
+			}
+			s := &samples[i]
+			s.ID, s.RequestID = fmt.Sprintf("%s-%03d", ns, i), uuid.NewString()
+			pending.Go(func() {
+				if err := s.drive(ctx, origin, due, ns, peers, &phase); err != nil {
+					failures <- err
+				}
+			})
+		}
+	}()
+	time.Sleep(12 * time.Second)
+	stopNext := startWorker(nextSDK)
+	defer stopNext()
+	phase.Store(1)
+	up := time.Since(origin).Milliseconds()
+	time.Sleep(6 * time.Second)
+	stopGo()
+	check(c.StopService("frontend"))
+	time.Sleep(8 * time.Second)
+	check(c.StartService(ctx, "frontend"))
+	after := c.PIDs()
+	if before["frontend"] == after["frontend"] {
+		t.Fatal("Go Frontend was not replaced")
+	}
+	_, err = verifiedExecutable(after["frontend"], cluster.Go)
+	check(err)
+	_, err = goSDK.CountWorkflow(ctx, &wf.CountWorkflowExecutionsRequest{Namespace: ns})
+	check(err)
+	stopRollback := startWorker(goSDK)
+	defer stopRollback()
+	phase.Store(2)
+	down := time.Since(origin).Milliseconds()
+	t.Logf("namespace=%s go=%d %s=%d go=%d cutovers-ms=%d,%d", ns, before["frontend"], candidate, cmd.Process.Pid, after["frontend"], up, down)
+	time.Sleep(6 * time.Second)
+	stopNext()
+	check(cmd.Process.Signal(syscall.SIGTERM))
+	check(cmd.Wait())
+	time.Sleep(10 * time.Second)
+	close(halt)
+	count := <-done
+	close(failures)
+	for err := range failures {
+		t.Error(err)
+	}
+	if t.Failed() || count == limit {
+		t.Fatalf("load failed or hit safety limit after %d starts", count)
+	}
+	samples = samples[:count]
+	verifyRollingLedger(t, ctx, goSDK, ns, samples, []int64{up, down}, out)
+	for role, pid := range c.PIDs() {
+		if role != "frontend" && before[role] != pid {
+			t.Fatalf("%s changed during rollout", role)
+		}
+		_, err := verifiedExecutable(pid, cluster.Go)
+		check(err)
+	}
+}
+
+func verifyRollingLedger(t *testing.T, ctx context.Context, sdk client.Client, ns string, samples []rollingSample, cuts []int64, out string) {
+	t.Helper()
+	expected := map[string]string{}
+	runs := map[string]bool{}
+	var latency [3][4][]int64
+	var crossings, retries [2]int
+	var maxLag int64
+	for i := range samples {
+		s := &samples[i]
+		if s.Run == "" || runs[s.Run] || expected[s.ID] != "" {
+			t.Fatalf("duplicate or empty run: %+v", s)
+		}
+		expected[s.ID], runs[s.Run] = s.Run, true
+		if err := s.verify(ctx, sdk); err != nil {
+			t.Fatalf("%s: %v", s.ID, err)
+		}
+		maxLag = max(maxLag, s.LagMS)
+		for j, phase := range s.Phase {
+			latency[phase][j] = append(latency[phase][j], s.LatencyUS[j])
+		}
+		latency[s.Phase[0]][3] = append(latency[s.Phase[0]][3], s.LifetimeUS)
+		for j, at := range cuts {
+			if s.AckMS[0] < at && s.SentMS[1] > at && s.Phase[0] != s.Phase[1] {
+				crossings[j]++
+			}
+			if s.AckMS[1] < at && s.SentMS[2] > at && s.Phase[1] != s.Phase[2] {
+				retries[j]++
+			}
+		}
+	}
+	data, err := json.MarshalIndent(samples, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(out, "ledger.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for phase, metrics := range latency {
+		for metric, values := range metrics {
+			if len(values) < 12 {
+				t.Fatalf("insufficient phase %d metric %d samples: %d", phase, metric, len(values))
+			}
+			slices.Sort(values)
+			name := []string{"start", "signal", "replay", "lifetime"}[metric]
+			t.Logf("phase=%d metric=%s n=%d p50-us=%d p95-us=%d max-us=%d", phase, name, len(values), values[(len(values)-1)/2], values[(95*len(values)-1)/100], values[len(values)-1])
+		}
+	}
+	if min(crossings[0], crossings[1]) < 4 || min(retries[0], retries[1]) < 1 {
+		t.Fatalf("insufficient cross-Frontend requests: starts=%v replay=%v", crossings, retries)
+	}
+	// A successful Get alone would miss an extra execution with a different run ID.
+	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		seen := map[string]bool{}
+		req := &wf.ListWorkflowExecutionsRequest{Namespace: ns, PageSize: 25}
+		for {
+			page, err := sdk.WorkflowService().ListWorkflowExecutions(wait, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range page.Executions {
+				id := row.Execution.WorkflowId
+				if seen[id] || expected[id] != row.Execution.RunId || row.Status != enums.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+					t.Fatalf("unexpected visibility row %v", row)
+				}
+				seen[id] = true
+			}
+			req.NextPageToken = page.NextPageToken
+			if len(req.NextPageToken) == 0 {
+				break
+			}
+		}
+		if len(seen) == len(samples) {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Logf("rolling completed=%d duplicates=0 crossed=%v replayed=%v max-launch-lag-ms=%d", len(samples), crossings, retries, maxLag)
+}
