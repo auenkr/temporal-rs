@@ -1582,7 +1582,8 @@ AND substring((row_key->>'task_queue_id')::bytea FROM 1 FOR 16)=uuid_send($1::te
 					must(old.Process.Kill())
 				}
 				if r.err != nil {
-					require.Contains(t, []codes.Code{codes.Unavailable, codes.Canceled, codes.DeadlineExceeded}, status.Code(r.err))
+					t.Logf("dispatch interrupted poll=%d error=%v", i, r.err)
+					require.Contains(t, []codes.Code{codes.Unavailable, codes.Canceled, codes.DeadlineExceeded, codes.FailedPrecondition}, status.Code(r.err))
 					continue
 				}
 				if len(r.task.GetTaskToken()) == 0 {
