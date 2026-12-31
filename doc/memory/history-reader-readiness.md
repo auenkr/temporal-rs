@@ -738,3 +738,28 @@ rejected the superseded completion while attempt 2 ran and rejected both
 tokens after completion. Each pair of histories agreed on one completion,
 and two worker calls retained one keyed claim. These observations cover
 incrementing stamps and the temporary owner's stale queue only.
+
+### Retry deadline during a History outage
+
+Run `history-activity-failover-start.yml` with `probe=rollback`,
+`rollback_matching=rust` and `rollback_overdue=true`. The outage is opt-in.
+[Actions 53045793030](https://github.com/auenkr/temporal-rs/actions/runs/53045793030)
+passed both directions sequentially at `15848dd60` with stable Rust Matching.
+
+The namespace still named the temporary owner at version 2. Its isolated
+History process had exited more than 34 seconds before the deadline.
+Two seconds after expiry its database still held the unstarted stamp-1
+retry with the original deadline. The original History owner still rejected
+a same-shard write. Only then did the fixture request rollback. Both clusters
+observed version 11 before the former owner restarted as passive.
+
+| History sequence | Final ownership check after due | Delivery after due |
+| --- | ---: | ---: |
+| Go → Rust → Go | 6.065 s | 6.074 s |
+| Rust → Go → Rust | 5.106 s | 5.119 s |
+
+Polling began after all four shard checks and a second comparison of pending
+state. These offsets include the intentional wait and ownership checks, so
+they cannot establish timer dispatch latency. Both deliveries carried the
+original heartbeat. Both runs rejected stale completions, converged on one
+version-11 completion and retained one keyed effect across two worker calls.
