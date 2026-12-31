@@ -98,3 +98,40 @@ unpolled queues. Counts measure recorded signals, not worker processing.
   would introduce duplicate delivery. Supply a stable ID for equivalent
   behavior across Frontends. This experiment does not cover independent
   client retries, transport disconnects or indexed creation.
+
+## Separate signal retries after Frontend replacement
+
+Enable EVALS_MIXED_HELD_UPDATE and EVALS_SIGNAL_REPLACEMENT in the
+isolated Actions cluster. This uses unmodified service binaries. A client
+interceptor captures each decoded success, clears the response and returns
+Unavailable to the caller. Disable gRPC retries. For each initiating
+Frontend, use two unpolled workflows, one with TemporalChangeVersion and
+one without. Send SignalWithStart to create, SignalWithStart to signal the
+existing run and an ordinary SignalWorkflowExecution to its workflow ID.
+Each logical operation has a distinct nonempty caller request ID.
+
+Before killing the initiating Frontend, read each current run through the
+other listener. Require one workflow start and one matching event per
+request ID. Reap the process, restart the same implementation and verify
+its PID changed while History stayed up. Replay the original requests
+on fresh connections through the opposite implementation first and
+through the restarted listener second. Compare the full responses,
+including run, chain, Started and signal links, with the withheld
+successes. Compare the full current histories with their pre-crash copies.
+
+Generate and retain an ID before the first attempt, reuse that ID and
+request on ambiguous failure and choose a new ID for each intended signal.
+An ordinary signal can target a specific run if the caller already knows
+it. This fixture uses workflow ID alone and keeps that run open. It does
+not establish deduplication across a new run, after closure or after
+History replacement. It measures recorded events, not application side
+effects. The loss is injected after decoding, not by a broken network.
+
+[Focused Actions 53044557028](https://github.com/auenkr/temporal-rs/actions/runs/53044557028)
+passed candidate `144149a3a` with driver `ec6b767d9` on
+`wip/dec31-check-signal-replace` using only terminal_business_ids.
+Job 164251906119 retained Go History PID 18805. Job 164251906561 retained
+Rust History PID 19036. Each job replaced both Frontends in turn. Across
+four replacements, 24 withheld replies and 48 separate retries left eight
+runs with 24 signals and zero duplicates. All response comparisons passed.
+The driver echoes result markers with grep. No production fix was required.
