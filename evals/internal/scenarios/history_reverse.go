@@ -66,7 +66,7 @@ func HistoryReverse(original string) Scenario {
 				return fmt.Errorf("reverse event %d at offset %d disagrees with forward history", event.EventId, index)
 			}
 		}
-		var saved []byte
+		var saved, relayed []byte
 		for phase, side := range []string{original, original, cluster.Go, original} {
 			if phase > 0 {
 				if err := env.Cluster.SwapHistory(ctx, side); err != nil {
@@ -97,6 +97,12 @@ func HistoryReverse(original string) Scenario {
 				return reply.NextPageToken, nil
 			}
 			if phase > 0 {
+				if phase >= 2 {
+					// The previous host advanced a cursor issued two hosts ago.
+					if _, err := page(relayed, full.History.Events[3:]); err != nil {
+						return fmt.Errorf("resume relayed reverse cursor: %w", err)
+					}
+				}
 				second, err := page(saved, full.History.Events[2:3])
 				if err != nil {
 					return err
@@ -104,6 +110,14 @@ func HistoryReverse(original string) Scenario {
 				if _, err := page(second, full.History.Events[3:]); err != nil {
 					return err
 				}
+				relayed = second
+				// Replay the original bytes with the matching explicit run. A limit
+				// of two must include both the singleton and the whole final batch.
+				resized, err := read(run.GetRunID(), 2, saved)
+				if err != nil || !proto.Equal(resized.GetHistory(), &historypb.History{Events: full.History.Events[2:]}) || len(resized.GetNextPageToken()) != 0 {
+					return fmt.Errorf("%s resized reverse replay: %v, %v", side, resized, err)
+				}
+				fmt.Printf("reverse phase=%d relayed=%t resized_ids=[3,2,1] exhausted=true\n", phase, phase >= 2)
 				reloaded, err := read(run.GetRunID(), 100, nil)
 				if err != nil || !proto.Equal(full, reloaded) {
 					return fmt.Errorf("%s full reverse response changed after takeover: %v, %v", side, reloaded, err)
