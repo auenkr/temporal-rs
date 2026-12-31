@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -260,6 +261,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		t.Fatalf("unexpected direct retry %s", retry)
 	}
 	actual := &historypb.History{}
+	var pages []*historypb.History
 	for i, data := range parts {
 		blob := &archiverpb.HistoryBlob{}
 		check(codec.NewJSONPBEncoder().Decode(data, blob))
@@ -267,9 +269,11 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		if h.GetRunId() != run || h.GetWorkflowId() != id || h.GetIsLast() != (i == 2) || h.GetFirstEventId() != int64(len(actual.Events)+1) {
 			t.Fatalf("wrong part %d header %v", i, h)
 		}
+		start := len(actual.Events)
 		for _, batch := range blob.Body {
 			actual.Events = append(actual.Events, batch.Events...)
 		}
+		pages = append(pages, &historypb.History{Events: actual.Events[start:]})
 		if h.LastEventId != int64(len(actual.Events)) || h.EventCount != h.LastEventId-h.FirstEventId+1 {
 			t.Fatalf("wrong part %d extent %v", i, h)
 		}
@@ -286,6 +290,68 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		after, archived, err := read(false)
 		return err == nil && archived && proto.Equal(live, after)
 	})
+	// Reconnect after each replacement. Keep the original cursor bytes from
+	// both page boundaries and exercise each independently on the next reader.
+	replace := func(next string) {
+		t.Helper()
+		old := servers.PIDs()["frontend"]
+		check(servers.StopService("frontend"))
+		impl["frontend"] = next
+		check(servers.StartService(ctx, "frontend"))
+		if servers.PIDs()["frontend"] == old {
+			t.Fatal("frontend process was not replaced")
+		}
+		fresh, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		check(err)
+		t.Cleanup(func() { _ = fresh.Close() })
+		service = wf.NewWorkflowServiceClient(fresh)
+		wait(next+" live history absent", func() bool {
+			_, _, err := read(true)
+			return status.Code(err) == codes.NotFound
+		})
+	}
+	page := func(index int, token []byte) []byte {
+		t.Helper()
+		resp, err := service.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{
+			Namespace: ns, Execution: execution, MaximumPageSize: 1, NextPageToken: bytes.Clone(token),
+		})
+		check(err)
+		if !resp.Archived || !proto.Equal(resp.History, pages[index]) || (len(resp.NextPageToken) == 0) != (index == len(pages)-1) {
+			t.Fatalf("%s page %d archived=%t events=%d token=%q", impl["frontend"], index, resp.Archived, len(resp.GetHistory().GetEvents()), resp.NextPageToken)
+		}
+		return bytes.Clone(resp.NextPageToken)
+	}
+	traverse := func() [][]byte {
+		t.Helper()
+		tokens := [][]byte{nil}
+		for i := range pages {
+			tokens = append(tokens, page(i, tokens[i]))
+		}
+		t.Logf("%s frontend PID %d page lengths %d %d %d cursors %q", impl["frontend"], servers.PIDs()["frontend"], len(pages[0].Events), len(pages[1].Events), len(pages[2].Events), tokens[1:3])
+		return tokens
+	}
+	resume := func(from string, tokens [][]byte) {
+		t.Helper()
+		for start := 1; start < len(pages); start++ {
+			token := tokens[start]
+			for i := start; i < len(pages); i++ {
+				token = page(i, token)
+				if !bytes.Equal(token, tokens[i+1]) {
+					t.Fatalf("%s cursor mismatch after page %d", impl["frontend"], i)
+				}
+			}
+		}
+		t.Logf("%s to %s resumed both archived cursors", from, impl["frontend"])
+	}
+	goTokens := traverse()
+	replace(cluster.Rust)
+	resume(cluster.Go, goTokens)
+	rustTokens := traverse()
+	if !bytes.Equal(goTokens[1], rustTokens[1]) || !bytes.Equal(goTokens[2], rustTokens[2]) {
+		t.Fatal("independent frontend cursor bytes differ")
+	}
+	replace(cluster.Go)
+	resume(cluster.Rust, rustTokens)
 	mu.Lock()
 	defer mu.Unlock()
 	if strings.Join(puts, " ") != "0 1 2" {
