@@ -12,7 +12,10 @@ use temporal_proto::temporal::{
     api::{
         enums::v1::ScheduleOverlapPolicy,
         schedule::v1::{ScheduleSpec, schedule_action::Action},
-        workflowservice::v1::{RequestCancelWorkflowExecutionRequest, StartWorkflowExecutionRequest, TerminateWorkflowExecutionRequest},
+        workflowservice::v1::{
+            RequestCancelWorkflowExecutionRequest, StartWorkflowExecutionRequest,
+            TerminateWorkflowExecutionRequest,
+        },
     },
     server::{
         api::schedule::v1::BufferedStart,
@@ -56,9 +59,11 @@ pub(super) fn supported(s: &SchedulerState, period: i64) -> bool {
                 || (buffer::cancel_other(s)
                     && period == buffer::TIMER_SECONDS
                     && p.overlap_policy == ScheduleOverlapPolicy::CancelOther as i32)
-                || (buffer::terminate_other(s) && period == buffer::TIMER_SECONDS
+                || (buffer::terminate_other(s)
+                    && period == buffer::TIMER_SECONDS
                     && p.overlap_policy == ScheduleOverlapPolicy::TerminateOther as i32)
-                || (buffer::fifo(s) && period == buffer::TIMER_SECONDS
+                || (buffer::fifo(s)
+                    && period == buffer::TIMER_SECONDS
                     && p.overlap_policy == ScheduleOverlapPolicy::BufferAll as i32)
                 || ((s.schedule_id.starts_with("chain-buffer-")
                     || s.schedule_id.starts_with("chain-hourly-")
@@ -239,18 +244,27 @@ pub fn overlap_request(
     }
     let invalid = || ServiceError::failed_precondition("invalid scheduler overlap target");
     let inv = ctx.data(ctx.component(root, INVOKER)?.ok_or_else(invalid)?)?;
-    let targets = if terminate { &inv.terminate_workflows } else { &inv.cancel_workflows };
+    let targets = if terminate {
+        &inv.terminate_workflows
+    } else {
+        &inv.cancel_workflows
+    };
     let Some(target) = targets.first() else {
         return Ok(None);
     };
     if !buffer::automatic(scheduler, inv) {
         return Err(invalid());
     }
-    let workflow_execution = Some(temporal_proto::temporal::api::common::v1::WorkflowExecution {
-        workflow_id: target.workflow_id.clone(),
-        run_id: String::new(),
-    });
-    let identity = format!("temporal-scheduler-{}-{}", scheduler.namespace, scheduler.schedule_id);
+    let workflow_execution = Some(
+        temporal_proto::temporal::api::common::v1::WorkflowExecution {
+            workflow_id: target.workflow_id.clone(),
+            run_id: String::new(),
+        },
+    );
+    let identity = format!(
+        "temporal-scheduler-{}-{}",
+        scheduler.namespace, scheduler.schedule_id
+    );
     Ok(Some(if terminate {
         OverlapRequest::Terminate(TerminateWorkflowExecutionRequest {
             namespace: scheduler.namespace.clone(),
@@ -280,7 +294,9 @@ pub fn acknowledge_overlap(
     if overlap_request(&ctx.as_context(), root)?.as_ref() != Some(request) {
         return Ok(false);
     }
-    let inv = ctx.component(root, INVOKER)?.ok_or_else(|| ServiceError::internal("missing invoker"))?;
+    let inv = ctx
+        .component(root, INVOKER)?
+        .ok_or_else(|| ServiceError::internal("missing invoker"))?;
     match request {
         OverlapRequest::Cancel(_) => ctx.data_mut(inv)?.cancel_workflows.clear(),
         OverlapRequest::Terminate(_) => ctx.data_mut(inv)?.terminate_workflows.clear(),

@@ -434,7 +434,8 @@ impl WorkflowApi {
             && schedule.starts_with("chain-timers-terminate-")
             && !terminate.first_execution_run_id.is_empty()
             && terminate.namespace == state.namespace().name()
-            && terminate.identity == format!("temporal-scheduler-{}-{schedule}", terminate.namespace)
+            && terminate.identity
+                == format!("temporal-scheduler-{}-{schedule}", terminate.namespace)
             && terminate.reason == "terminated by schedule overlap policy"
         {
             state.prepare_scheduler_overlap()?;

@@ -455,27 +455,34 @@ impl WorkflowApi {
             SchedulerDispatch::Overlap(request) => {
                 use temporal_chasm::scheduler::outbound::OverlapRequest;
                 lease.release()?;
-                let history = history.ok_or(Error::NotPorted("scheduler overlap requires History"))?;
+                let history =
+                    history.ok_or(Error::NotPorted("scheduler overlap requires History"))?;
                 shard.assert_ownership().await?;
                 let namespace_id = task.workflow_key.namespace_id.clone();
                 match &request {
                     OverlapRequest::Cancel(cancel) => {
-                        history.request_cancel_workflow_execution(tonic::Request::new(
-                            api::RequestCancelWorkflowExecutionRequest {
-                                namespace_id,
-                                cancel_request: Some(cancel.clone()),
-                                ..Default::default()
-                            },
-                        )).await.map_err(ServiceError::from)?;
+                        history
+                            .request_cancel_workflow_execution(tonic::Request::new(
+                                api::RequestCancelWorkflowExecutionRequest {
+                                    namespace_id,
+                                    cancel_request: Some(cancel.clone()),
+                                    ..Default::default()
+                                },
+                            ))
+                            .await
+                            .map_err(ServiceError::from)?;
                     }
                     OverlapRequest::Terminate(terminate) => {
-                        history.terminate_workflow_execution(tonic::Request::new(
-                            api::TerminateWorkflowExecutionRequest {
-                                namespace_id,
-                                terminate_request: Some(terminate.clone()),
-                                ..Default::default()
-                            },
-                        )).await.map_err(ServiceError::from)?;
+                        history
+                            .terminate_workflow_execution(tonic::Request::new(
+                                api::TerminateWorkflowExecutionRequest {
+                                    namespace_id,
+                                    terminate_request: Some(terminate.clone()),
+                                    ..Default::default()
+                                },
+                            ))
+                            .await
+                            .map_err(ServiceError::from)?;
                     }
                 }
                 shard.assert_ownership().await?;

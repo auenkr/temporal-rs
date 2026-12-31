@@ -97,9 +97,7 @@ pub(super) fn full_slot(starts: &[BufferedStart], fire: chrono::DateTime<chrono:
 pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     let timers = s.schedule_id.starts_with("chain-timers-");
     let period = if timers { TIMER_SECONDS } else { 3600 };
-    if !(timers || s.schedule_id.starts_with("chain-hourly-"))
-        || !outbound::supported(s, period)
-    {
+    if !(timers || s.schedule_id.starts_with("chain-hourly-")) || !outbound::supported(s, period) {
         return false;
     }
     let Some(schedule) = &s.schedule else {
@@ -121,7 +119,9 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
         (cancel_other(s), &inv.cancel_workflows),
         (terminate_other(s), &inv.terminate_workflows),
     ] {
-        if !targets.is_empty() && !(allowed && matches!(targets.as_slice(), [target]
+        if !targets.is_empty()
+            && !(allowed
+                && matches!(targets.as_slice(), [target]
             if replacement_pair(inv).is_some_and(|leader| leader.workflow_id == target.workflow_id
                 && leader.run_id == target.run_id)))
         {
@@ -163,10 +163,19 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
             times[0]
         }
         [only] if timers => time(only),
-        [leader, _, incoming] if timers && !cancel_other(s) && !terminate_other(s) && incoming.attempt == 0
-            && incoming.run_id.is_empty() && incoming.start_time.is_none()
-            && !incoming.has_callback && incoming.completed.is_none()
-            && full_slot(&starts[..2], time(incoming)) => time(leader),
+        [leader, _, incoming]
+            if timers
+                && !cancel_other(s)
+                && !terminate_other(s)
+                && incoming.attempt == 0
+                && incoming.run_id.is_empty()
+                && incoming.start_time.is_none()
+                && !incoming.has_callback
+                && incoming.completed.is_none()
+                && full_slot(&starts[..2], time(incoming)) =>
+        {
+            time(leader)
+        }
         [left, right] if (time(left) - time(right)).abs() == chrono::Duration::seconds(period) => {
             time(left).min(time(right))
         }
@@ -291,8 +300,12 @@ impl PureTaskHandler for Process {
         let scheduler = ctx.data(root)?;
         let terminate = charge && terminate_other(scheduler);
         let replace = terminate || (charge && cancel_other(scheduler));
-        let exhausted = charge && fifo(scheduler)
-            && scheduler.schedule.as_ref().and_then(|schedule| schedule.state.as_ref())
+        let exhausted = charge
+            && fifo(scheduler)
+            && scheduler
+                .schedule
+                .as_ref()
+                .and_then(|schedule| schedule.state.as_ref())
                 .is_some_and(|state| state.remaining_actions == 0);
         let now = to_proto_timestamp(ctx.now());
         let i = ctx.data_mut(h)?;
@@ -342,7 +355,11 @@ impl PureTaskHandler for Process {
             } else {
                 i.cancel_workflows.push(target);
             }
-            return ctx.add_task::<Execute>(h, TaskAttributes::immediate(), InvokerExecuteTask::default());
+            return ctx.add_task::<Execute>(
+                h,
+                TaskAttributes::immediate(),
+                InvokerExecuteTask::default(),
+            );
         }
         let info = ctx.data_mut(root)?.info.as_mut().ok_or_else(invalid)?;
         info.overlap_skipped = info

@@ -456,7 +456,9 @@ impl MutableState {
                     .and_then(scheduler::active::period)
                     .is_none()
                 {
-                    if transfer && let Some(request) = scheduler::outbound::overlap_request(ctx, root)? {
+                    if transfer
+                        && let Some(request) = scheduler::outbound::overlap_request(ctx, root)?
+                    {
                         return Ok(SchedulerDispatch::Overlap(request));
                     }
                     return Ok(SchedulerDispatch::Starts(vec![
