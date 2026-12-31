@@ -77,3 +77,57 @@ unchanged. Only the three Rust-first merge windows exposed all three
 rows. The other 15 still exposed only ID 2. The pre-fix punctuation
 difference was established by source inspection. This run exercised
 pinned Go and the corrected Rust build.
+
+## Pre-drain cursor and read-only refill reconciliation
+
+From `0a6a53ce8`, fixture `51d513ed1` uses the same disposable Actions
+PostgreSQL guard, three owner sequences and two drain operations. It takes
+a real one-item Admin page ending at ID 0 **before** draining IDs 0 and 1.
+The Go writer then inserts marked payloads at 0, 1 and 2. Each listener
+reads with the pre-drain token and independently starts a fresh listing.
+
+### Why a Frontend-only repair is unsafe
+
+Pinned Go `6f1263af4` in `go/common/persistence/sql/queue.go` allocates
+from the last row or starts at zero on an empty queue. ReadMessagesFromDLQ
+replaces the lower bound with the decoded token. The eight bytes in
+`go/common/persistence/sql/common.go` encode only a signed ID. Rust SQL
+in `rust/crates/temporal-persistence/src/sql/queue.rs` uses the same bounds.
+An old cursor after ID 0 and a current one after ID 0 are indistinguishable.
+Continuing can skip a new task. Restarting every page can repeat tasks.
+Clamping to the ack still hides refills. Changing Rust alone cannot change
+what the all-Go interval writes or reads.
+
+### Safe scope and rollout constraints
+
+- Under a quiescent fixture, use the stored ack to partition the inventory.
+  Read the hidden prefix `(-1, ack]` one task per page through pinned Go
+  persistence, including the terminal empty page. Append the fresh Admin
+  listing above the ack. Compare the ordered result without deduplication to
+  the full physical read, including IDs and complete task protobufs. Check
+  metadata and payload bytes again after each listener. The direct prefix
+  read is confined to the eval. No new service route or mutation is needed.
+- Treat this as an inventory of rows still present. A physical row does
+  not establish whether its effect was already applied. The fixture controls
+  writers and administrators. Before/after byte equality alone cannot prove
+  a consistent multi-page snapshot under concurrent writes.
+- Keep destructive administration gated where drains and refills can
+  overlap or recycled IDs are possible. Discard old bounds and cursors
+  across drains. A fresh listing alone cannot clear the gate. Preserve a
+  consistent snapshot and correlate hidden rows with enqueue and application
+  records before any operator decision. Never automatically reset the ack
+  or feed the combined inventory into merge or replay.
+- Transparent mixed-owner rollout still requires coordinated writer identity
+  allocation and cursor invalidation across every participant, plus handling
+  for existing hidden rows and unbounded purge acks. See the
+  [allocator and anchor counterexamples](m8-namespace-replication.md#id-reuse-investigation).
+  Rust's guarded merge, production schema and pinned Go remain unchanged.
+
+[Focused run 53021322015](https://github.com/auenkr/temporal-rs/actions/runs/53021322015)
+passed job 164175054693 on `51d513ed1`. All 18 verified listener windows
+reported `stale=1,2 inventory=0,1,2`. The stale cursor skipped new ID 0
+every time and exposed ID 1 even where the fresh listing showed only 2.
+The read-only inventory had no gaps or duplicates in all 18 comparisons,
+including the 15 windows with ack 1. All snapshot checks passed. This
+establishes complete accounting for this frozen refill only. The public
+API alone still misses rows and no replay safety claim follows.
