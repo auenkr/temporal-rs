@@ -1,7 +1,5 @@
 name: Query ledger via Temporal service APIs
 on:
-  push:
-    branches: [wip/dec31-query-ledger-16ecb417b]
   workflow_dispatch:
 permissions:
   contents: read
