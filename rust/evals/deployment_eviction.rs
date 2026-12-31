@@ -1,0 +1,47 @@
+
+#[tokio::test]
+async fn replay_eviction_histories() {
+    use prost::Message;
+    use temporal_proto::temporal::api::{common::v1::WorkflowExecution, history::v1::History};
+
+    let root = std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap());
+    for owner in ["go", "rust"] {
+        let namespace = std::fs::read_to_string(root.join(format!("{owner}-go/namespace"))).unwrap();
+        let demotion = std::env::var("DEPLOYMENT_DEMOTION").as_deref() == Ok("1");
+        let count = if std::env::var("DEPLOYMENT_REPLACE_RAMP").as_deref() == Ok("1") {
+            3
+        } else if demotion {
+            2
+        } else if std::env::var("DEPLOYMENT_INTERRUPT").as_deref() == Ok("1") {
+            4
+        } else {
+            3
+        };
+        for index in 0..count {
+            let case = if demotion { "demotion" } else { "eviction" };
+            let path = root.join(format!("{owner}-go/{case}-{index}.pb"));
+            let history = History::decode(std::fs::read(&path).unwrap().as_slice()).unwrap();
+            let mut registry = Registry::new();
+            // Recorded limit and demotion markers must win over both default getters.
+            register_scoped(&mut registry, ScopedSettings {
+                limit: Arc::new(|| 100),
+                signal_demotion: Arc::new(|| false),
+                eviction: true,
+            });
+            temporal_workflow::replay(
+                Arc::new(registry),
+                &namespace,
+                WorkflowExecution {
+                    workflow_id: match (demotion, index) {
+                        (true, 1) => "temporal-sys-worker-deployment-version:provider:build",
+                        (true, 2) => "temporal-sys-worker-deployment-version:provider:next",
+                        _ => "temporal-sys-worker-deployment:provider",
+                    }.into(),
+                    run_id: "replay".into(),
+                },
+                history,
+            ).await.unwrap();
+            println!("replayed {}", path.display());
+        }
+    }
+}

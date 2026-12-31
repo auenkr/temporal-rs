@@ -4,11 +4,14 @@ mod discovery;
 pub use discovery::VersionDiscovery;
 use temporal_proto::temporal::{
     api::deployment::v1::WorkerDeploymentVersionInfo,
-    server::api::deployment::v1::{
-        DescribeVersionFromWorkerDeploymentActivityArgs as DescribeArgs,
-        DescribeVersionFromWorkerDeploymentActivityResult as DescribeResult,
-        IsVersionMissingTaskQueuesArgs as MissingArgs,
-        IsVersionMissingTaskQueuesResult as MissingResult,
+    server::api::{
+        deployment::v1::{
+            DescribeVersionFromWorkerDeploymentActivityArgs as DescribeArgs,
+            DescribeVersionFromWorkerDeploymentActivityResult as DescribeResult,
+            IsVersionMissingTaskQueuesArgs as MissingArgs,
+            IsVersionMissingTaskQueuesResult as MissingResult,
+        },
+        matchingservice::v1::matching_service_server::MatchingService,
     },
 };
 use temporal_workflow::ActivityContext;
@@ -32,6 +35,55 @@ pub trait VersionReader: Send + Sync {
 
 fn invalid(error: value::DecodeError) -> Error {
     Error::application(error.to_string(), "InvalidArgument", true)
+}
+
+struct ScopedReader {
+    discovery: VersionDiscovery,
+    matching: Arc<dyn MatchingService>,
+}
+
+#[async_trait::async_trait]
+impl VersionReader for ScopedReader {
+    async fn describe_version(
+        &self,
+        ctx: ActivityContext,
+        version: String,
+        report_task_queue_stats: bool,
+    ) -> Result<WorkerDeploymentVersionInfo, Error> {
+        if report_task_queue_stats {
+            return Err(Error::application(
+                "deployment description does not report task queue stats",
+                "InvalidArgument",
+                true,
+            ));
+        }
+        self.discovery.describe_version(&ctx, &version).await
+    }
+
+    async fn is_version_missing_task_queues(
+        &self,
+        ctx: ActivityContext,
+        previous: String,
+        next: String,
+    ) -> Result<bool, Error> {
+        self.discovery
+            .missing_task_queues(&ctx, self.matching.as_ref(), &previous, &next)
+            .await
+    }
+}
+
+pub(crate) fn register_discovery(
+    registry: &mut Registry,
+    discovery: VersionDiscovery,
+    matching: Arc<dyn MatchingService>,
+) {
+    register(
+        registry,
+        Arc::new(ScopedReader {
+            discovery,
+            matching,
+        }),
+    );
 }
 
 pub(crate) fn register(registry: &mut Registry, reader: Arc<dyn VersionReader>) {

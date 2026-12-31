@@ -5,15 +5,19 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	common "go.temporal.io/api/common/v1"
 	computepb "go.temporal.io/api/compute/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	e "go.temporal.io/api/enums/v1"
+	query "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
 	tq "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -21,20 +25,126 @@ import (
 	controller "go.temporal.io/auto-scaled-workers/wci/workflow"
 	wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	d "go.temporal.io/server/api/deployment/v1"
+	history "go.temporal.io/server/api/historyservice/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
+	internal "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/sdk"
 	wd "go.temporal.io/server/service/worker/workerdeployment"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func providerTask(ctx workflow.Context) (string, error) {
 	return workflow.GetInfo(ctx).TaskQueueName, nil
+}
+
+// A separate internal driver queue leaves all system activity polls to the server.
+func describeProvider(ctx workflow.Context, key string) (*d.DescribeVersionFromWorkerDeploymentActivityResult, error) {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		TaskQueue: "temporal-sys-per-ns-tq", ScheduleToCloseTimeout: 30 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1},
+	})
+	var result d.DescribeVersionFromWorkerDeploymentActivityResult
+	err := workflow.ExecuteActivity(ctx, "DescribeVersionFromWorkerDeployment", &d.DescribeVersionFromWorkerDeploymentActivityArgs{Version: key}).Get(ctx, &result)
+	return &result, err
+}
+
+func missingProviderQueues(ctx workflow.Context, next string) (bool, error) {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		TaskQueue: "temporal-sys-per-ns-tq", ScheduleToCloseTimeout: 30 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1},
+	})
+	var result d.IsVersionMissingTaskQueuesResult
+	err := workflow.ExecuteActivity(ctx, "IsVersionMissingTaskQueues", &d.IsVersionMissingTaskQueuesArgs{
+		PrevCurrentVersion: "provider.build", NewCurrentVersion: next,
+	}).Get(ctx, &result)
+	return result.IsMissingTaskQueues, err
+}
+
+func checkProviderRead(t *testing.T, ctx context.Context, c client.Client, ns, nsID, phase string, pid int) {
+	t.Helper()
+	require.True(t, strings.HasPrefix(ns, "evals-deployment-"))
+	const queue = "temporal-sys-per-ns-eval-description"
+	w := worker.New(c, queue, worker.Options{LocalActivityWorkerOnly: true})
+	w.RegisterWorkflow(describeProvider)
+	w.RegisterWorkflow(missingProviderQueues)
+	require.NoError(t, w.Start())
+	defer w.Stop()
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	key := "provider.build"
+	kind := "describeProvider"
+	checkQueues := strings.HasPrefix(phase, "queues-")
+	if checkQueues {
+		kind = "missingProviderQueues"
+		key = "provider.candidate"
+	}
+	if phase == "missing" || phase == "queues-unknown" {
+		key = "provider.unknown"
+	}
+	args, err := sdk.PreferProtoDataConverter.ToPayloads(key)
+	require.NoError(t, err)
+	id := "describe-" + phase
+	request := &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: ns, WorkflowId: id, WorkflowType: &common.WorkflowType{Name: kind},
+		TaskQueue: &tq.TaskQueue{Name: queue, Kind: e.TASK_QUEUE_KIND_NORMAL}, Input: args,
+		RequestId: uuid.NewString(), Identity: "fixture", WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+		WorkflowExecutionTimeout: durationpb.New(time.Minute), WorkflowRunTimeout: durationpb.New(time.Minute),
+	}
+	started, err := history.NewHistoryServiceClient(conn).StartWorkflowExecution(ctx, &history.StartWorkflowExecutionRequest{NamespaceId: nsID, StartRequest: request})
+	require.NoError(t, err)
+	var result d.DescribeVersionFromWorkerDeploymentActivityResult
+	var missing bool
+	var output any = &result
+	if checkQueues {
+		output = &missing
+	}
+	err = c.GetWorkflow(ctx, id, started.RunId).Get(ctx, output)
+	if phase == "queues-unknown" {
+		require.ErrorContains(t, err, "Version provider.unknown not found in deployment")
+	} else if checkQueues {
+		require.NoError(t, err)
+		require.Equal(t, phase == "queues-backlog" || phase == "queues-rate-only" || phase == "queues-backlog-only" || phase == "queues-restored", missing)
+	} else if phase == "missing" {
+		require.ErrorContains(t, err, "Worker Deployment Version not found")
+	} else {
+		require.NoError(t, err)
+		var names []string
+		for _, q := range result.TaskQueueInfos {
+			require.Equal(t, e.TASK_QUEUE_TYPE_WORKFLOW, q.Type)
+			names = append(names, q.Name)
+		}
+		require.ElementsMatch(t, []string{"provider-a", "provider-z"}, names)
+	}
+	it := c.GetWorkflowHistory(ctx, id, started.RunId, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	count := 0
+	for it.HasNext() {
+		event, err := it.Next()
+		require.NoError(t, err)
+		if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
+			count++
+			require.Equal(t, int32(1), a.Attempt)
+			require.Contains(t, a.Identity, "temporal-system@")
+			if os.Getenv("WORKER_IMPL") == cluster.Rust {
+				require.Equal(t, fmt.Sprintf("temporal-system@rust-worker-%d@%s", pid, ns), a.Identity)
+			}
+		}
+		require.Nil(t, event.GetWorkflowTaskFailedEventAttributes())
+	}
+	require.Equal(t, 1, count)
+	if checkQueues {
+		t.Logf("verified membership phase=%s missing=%t error=%t attempt=1", phase, missing, err != nil)
+		return
+	}
+	t.Logf("verified description phase=%s queues=%d attempt=1", phase, len(result.TaskQueueInfos))
 }
 
 func TestDeploymentProvider(t *testing.T) {
@@ -53,7 +163,7 @@ func TestDeploymentProvider(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != db {
 		t.Fatal("requires disposable Actions PostgreSQL")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()
 	must := func(err error) {
 		t.Helper()
@@ -66,13 +176,34 @@ func TestDeploymentProvider(t *testing.T) {
 		t.Fatal("invalid worker")
 	}
 	target := "evals-deployment-" + uuid.NewString()
+	must(os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "namespace"), []byte(target), 0600))
+	limit := 100
+	eviction := os.Getenv("DEPLOYMENT_EVICTION") == "1"
+	demotion := os.Getenv("DEPLOYMENT_DEMOTION") == "1"
+	if demotion {
+		require.False(t, eviction || os.Getenv("DEPLOYMENT_INTERRUPT") == "1")
+		require.Equal(t, cluster.Go, frontend)
+		config := filepath.Join(t.TempDir(), "demotion.yaml")
+		must(os.WriteFile(config, []byte("matching.enableWorkerDeploymentVersionDemotionSignal:\n  - value: true\n"), 0600))
+		t.Setenv("DYNAMIC_CONFIG", config)
+	}
+	if frontend == cluster.Rust || eviction {
+		limit = 3
+		config := filepath.Join(t.TempDir(), "deployment.yaml")
+		override := fmt.Sprintf("\nmatching.maxVersionsInDeployment:\n  - value: %d\n    constraints:\n      namespace: %s\n", limit, target)
+		must(os.WriteFile(config, []byte(override), 0600))
+		t.Setenv("DYNAMIC_CONFIG", config)
+	}
 	env, err := serverEnvironment()
 	must(err)
 	interrupt := os.Getenv("DEPLOYMENT_INTERRUPT") == "1"
+	if os.Getenv("DEPLOYMENT_PINNED") == "1" {
+		require.True(t, eviction && interrupt, "pinned refresh requires eviction and interrupt")
+	}
 	if interrupt {
 		require.True(t, public)
 	}
-	if owner == cluster.Rust || interrupt {
+	if owner == cluster.Rust || interrupt || eviction || demotion {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+target, "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL="+target)
 		if os.Getenv("DEPLOYMENT_DELETE") == "1" {
 			env = append(env, "TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL="+target)
@@ -150,11 +281,23 @@ func TestDeploymentProvider(t *testing.T) {
 		}
 	}
 	first := map[string]string{}
-	for _, q := range families {
+	poll := func(q, build string) worker.Worker {
 		w := worker.New(selected, q, worker.Options{Identity: "poll-" + q, LocalActivityWorkerOnly: true, DeploymentOptions: worker.DeploymentOptions{UseVersioning: true, Version: worker.WorkerDeploymentVersion{DeploymentName: name, BuildID: build}, DefaultVersioningBehavior: workflow.VersioningBehaviorPinned}})
 		w.RegisterWorkflow(providerTask)
+		if os.Getenv("DEPLOYMENT_REPLACE_RAMP") == "1" {
+			w.RegisterWorkflow(heldRamp)
+		}
 		must(w.Start())
-		defer w.Stop()
+		return w
+	}
+	currentPollers := map[string]worker.Worker{}
+	defer func() {
+		for _, w := range currentPollers {
+			w.Stop()
+		}
+	}()
+	for _, q := range families {
+		currentPollers[q] = poll(q, build)
 		check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE, 0)
 		for _, id := range ids {
 			info, err := selected.DescribeWorkflowExecution(ctx, id, "")
@@ -173,6 +316,14 @@ func TestDeploymentProvider(t *testing.T) {
 		var resp d.QueryDescribeWorkerDeploymentResponse
 		must(r.Get(&resp))
 		return resp.State
+	}
+	if demotion {
+		checkDemotion(t, ctx, selected, servers, services, target, parent, version, first, state, check, poll, queues, nsID)
+		return
+	}
+	if eviction {
+		checkEviction(t, ctx, selected, servers, services, queues, target, nsID, state, poll, check, swap)
+		return
 	}
 	remove := func(v string) error {
 		if public {
@@ -206,6 +357,8 @@ func TestDeploymentProvider(t *testing.T) {
 		}
 	}
 	before := state()
+	checkProviderRead(t, ctx, selected, target, nsID, "inactive", initial["worker"])
+	checkProviderRead(t, ctx, selected, target, nsID, "missing", initial["worker"])
 	require.Len(t, before.Versions, 1)
 	require.Equal(t, "__unversioned__", before.RoutingConfig.CurrentVersion)
 	require.NotEmpty(t, before.ConflictToken)
@@ -216,6 +369,89 @@ func TestDeploymentProvider(t *testing.T) {
 	require.Equal(t, "__unversioned__", promoted.PreviousVersion)
 	require.NotEmpty(t, promoted.ConflictToken)
 	require.False(t, bytes.Equal(before.ConflictToken, promoted.ConflictToken))
+	checkProviderRead(t, ctx, selected, target, nsID, "current", initial["worker"])
+	// Hold one real task on the current version while the candidate gains the
+	// omitted family. The inactive candidate must never consume that task.
+	const held = "provider-z"
+	currentPollers[held].Stop()
+	delete(currentPollers, held)
+	addCandidate := func(q string) worker.Worker {
+		w := poll(q, "candidate")
+		require.Eventually(t, func() bool {
+			r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
+			return err == nil && r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[name].GetVersions()["candidate"] != nil
+		}, 40*time.Second, 250*time.Millisecond)
+		return w
+	}
+	defer addCandidate("provider-a").Stop()
+	checkProviderRead(t, ctx, selected, target, nsID, "queues-unknown", initial["worker"])
+	stats := func(current string, backlog int64, rate bool) {
+		kind := e.TASK_QUEUE_TYPE_WORKFLOW
+		q := &tq.TaskQueue{Name: held, Kind: e.TASK_QUEUE_KIND_NORMAL}
+		require.Eventually(t, func() bool {
+			legacy, err := queues.DescribeTaskQueue(ctx, &matching.DescribeTaskQueueRequest{NamespaceId: nsID, DescRequest: &workflowservice.DescribeTaskQueueRequest{TaskQueue: q, TaskQueueType: kind}})
+			if err != nil || legacy.GetDescResponse().GetVersioningInfo().GetCurrentVersion() != current {
+				return false
+			}
+			r, err := queues.DescribeTaskQueue(ctx, &matching.DescribeTaskQueueRequest{NamespaceId: nsID, DescRequest: &workflowservice.DescribeTaskQueueRequest{
+				TaskQueue: q, ApiMode: e.DESCRIBE_TASK_QUEUE_MODE_ENHANCED, TaskQueueType: kind, TaskQueueTypes: []e.TaskQueueType{kind},
+				Versions: &tq.TaskQueueVersionSelection{BuildIds: []string{"provider:build"}}, ReportStats: true,
+			}})
+			s := r.GetDescResponse().GetVersionsInfo()["provider:build"].GetTypesInfo()[int32(kind)].GetStats()
+			if err != nil || s == nil || s.ApproximateBacklogCount != backlog || s.TasksAddRate < 0 || (s.TasksAddRate > 0) != rate {
+				return false
+			}
+			t.Logf("Matching current=%s queue=%s backlog=%d rate=%f", current, held, s.ApproximateBacklogCount, s.TasksAddRate)
+			return true
+		}, 60*time.Second, 500*time.Millisecond)
+	}
+	checkSignal := func(phase, current string, backlog int64, rate bool) {
+		stats(current, backlog, rate)
+		checkProviderRead(t, ctx, selected, target, nsID, phase, initial["worker"])
+		stats(current, backlog, rate)
+	}
+	checkSignal("queues-idle", key, 0, false)
+	// A query increments Matching's add rate without persisting a workflow task.
+	call, cancel := context.WithTimeout(ctx, 3*time.Second)
+	_, err = queues.QueryWorkflow(call, &matching.QueryWorkflowRequest{
+		NamespaceId: nsID, TaskQueue: &tq.TaskQueue{Name: held, Kind: e.TASK_QUEUE_KIND_NORMAL},
+		QueryRequest: &workflowservice.QueryWorkflowRequest{
+			Namespace: target, Execution: &common.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()},
+			Query: &query.WorkflowQuery{QueryType: "rate-probe"},
+		},
+		VersionDirective: &internal.TaskVersionDirective{Behavior: e.VERSIONING_BEHAVIOR_PINNED, DeploymentVersion: &d.WorkerDeploymentVersion{DeploymentName: name, BuildId: build}},
+	})
+	cancel()
+	require.Error(t, err, "no current poller should answer")
+	checkSignal("queues-rate-only", key, 0, true)
+	pending, err := selected.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "held-current", TaskQueue: held}, providerTask)
+	must(err)
+	checkSignal("queues-backlog", key, 1, true)
+	checkSignal("queues-backlog-only", key, 1, false)
+	// Change only the other deployment's routing record in disposable Matching.
+	// Its newer current wins until cleared. Preserve the original revision.
+	changeOwner := func(revision int64, version *deploymentpb.WorkerDeploymentVersion) {
+		request := &matching.SyncDeploymentUserDataRequest{
+			NamespaceId: nsID, TaskQueue: held, DeploymentName: "other", TaskQueueTypes: []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW},
+			UpdateRoutingConfig: &deploymentpb.RoutingConfig{RevisionNumber: revision, CurrentDeploymentVersion: version, CurrentVersionChangedTime: timestamppb.Now()},
+		}
+		if version != nil {
+			request.UpsertVersionsData = map[string]*d.WorkerDeploymentVersionData{"new": {RevisionNumber: revision, Status: e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT}}
+		}
+		r, err := queues.SyncDeploymentUserData(ctx, request)
+		must(err)
+		require.True(t, r.RoutingConfigChanged)
+	}
+	changeOwner(2, &deploymentpb.WorkerDeploymentVersion{DeploymentName: "other", BuildId: "new"})
+	checkSignal("queues-reassigned", "other.new", 1, false)
+	changeOwner(3, nil)
+	checkSignal("queues-restored", key, 1, false)
+	defer addCandidate(held).Stop()
+	checkSignal("queues-present", key, 1, false)
+	currentPollers[held] = poll(held, build)
+	var resumed string
+	must(pending.Get(ctx, &resumed))
+	require.Equal(t, held, resumed)
 	for _, q := range families {
 		check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 1)
 		run, err := selected.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "dispatch-" + q, TaskQueue: q}, providerTask)
@@ -249,12 +485,24 @@ func TestDeploymentProvider(t *testing.T) {
 	after := state()
 	require.Equal(t, key, after.RoutingConfig.CurrentVersion)
 	require.Equal(t, int64(1), after.RoutingConfig.RevisionNumber)
+	limitSeen := false
 	for _, id := range ids {
 		it := selected.GetWorkflowHistory(ctx, id, first[id], false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		seen := false
 		for it.HasNext() {
 			event, err := it.Next()
 			must(err)
+			if a := event.GetMarkerRecordedEventAttributes(); id == parent && a.GetMarkerName() == "MutableSideEffect" {
+				var marker string
+				var nested common.Payloads
+				must(sdk.PreferProtoDataConverter.FromPayloads(a.Details["data"], &marker, &nested))
+				if marker == "getMaxVersions" {
+					var recorded int
+					must(sdk.PreferProtoDataConverter.FromPayloads(&nested, &recorded))
+					require.Equal(t, limit, recorded)
+					limitSeen = true
+				}
+			}
 			if a := event.GetWorkflowTaskCompletedEventAttributes(); a != nil {
 				require.NotEmpty(t, a.Identity)
 				if owner == cluster.Rust {
@@ -266,6 +514,8 @@ func TestDeploymentProvider(t *testing.T) {
 		}
 		require.True(t, seen)
 	}
+	require.True(t, limitSeen)
+	t.Logf("recorded getMaxVersions=%d", limit)
 	if services["worker"] == cluster.Rust {
 		for _, kind := range []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW, e.TASK_QUEUE_TYPE_ACTIVITY} {
 			r, err := control.WorkflowService().DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{Namespace: other, TaskQueue: &tq.TaskQueue{Name: queue}, TaskQueueType: kind})
@@ -288,6 +538,43 @@ func TestDeploymentProvider(t *testing.T) {
 
 	if os.Getenv("DEPLOYMENT_CONTROLLER_RESTART") != "1" {
 		return
+	}
+	token := after.ConflictToken
+	for i, percent := range []float32{25, 50, 0} {
+		ramp := "__unversioned__"
+		if percent == 0 {
+			ramp = ""
+		}
+		u, err := selected.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: parent, UpdateName: wd.SetRampingVersion, Args: []any{&d.SetRampingVersionArgs{
+			Identity: "operator", Version: ramp, Percentage: percent, ConflictToken: token,
+		}}, WaitForStage: client.WorkflowUpdateStageCompleted})
+		must(err)
+		var response d.SetRampingVersionResponse
+		must(u.Get(ctx, &response))
+		require.Equal(t, []float32{0, 25, 50}[i], response.PreviousPercentage)
+		require.NotEmpty(t, response.ConflictToken)
+		require.NotEqual(t, token, response.ConflictToken)
+		token = response.ConflictToken
+		rev := int64(i + 2)
+		for _, q := range families {
+			check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, rev)
+		}
+		require.Eventually(t, func() bool {
+			s := state()
+			r := s.RoutingConfig
+			if r.RevisionNumber != rev || r.CurrentVersion != key || r.RampingVersion != ramp || r.RampingVersionPercentage != percent || !bytes.Equal(s.ConflictToken, token) || len(s.PropagatingRevisions) != 0 {
+				return false
+			}
+			for _, q := range families {
+				data, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
+				stored := data.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[name]
+				if err != nil || !proto.Equal(r, stored.GetRoutingConfig()) {
+					return false
+				}
+			}
+			return true
+		}, 45*time.Second, 250*time.Millisecond)
+		t.Logf("verified routing revision=%d percentage=%.0f families=2", rev, percent)
 	}
 	// Restore an existing controller on its own SDK queue. The server Worker owns
 	// only the deployment side of this interaction.
@@ -385,7 +672,7 @@ func TestDeploymentProvider(t *testing.T) {
 	require.Equal(t, 1, completed)
 	require.Equal(t, 2, signals)
 	for _, q := range families {
-		check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 1)
+		check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 4)
 	}
 	t.Logf("verified controller queries=%d completed=%d signals=%d failed-recovered-failed", queries, completed, signals)
 }

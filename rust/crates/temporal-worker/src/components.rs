@@ -141,17 +141,13 @@ impl Components {
             .get(config)
             .value(namespace)
             != 2
-            || keys::MATCHING_MAX_VERSIONS_IN_DEPLOYMENT
-                .get(config)
-                .value(namespace)
-                != 100
-            || keys::MATCHING_ENABLE_WORKER_DEPLOYMENT_VERSION_DEMOTION_SIGNAL
-                .get(config)
-                .get()
+            || !(1..=100).contains(
+                &keys::MATCHING_MAX_VERSIONS_IN_DEPLOYMENT
+                    .get(config)
+                    .value(namespace),
+            )
         {
-            return Err(
-                "deployment registration requires revision 2 and default routing settings".into(),
-            );
+            return Err("deployment registration requires revision 2 and 1-100 versions".into());
         }
         self.bind_deployment(Deployment::Registration(matching))?;
         Ok(self)
@@ -319,7 +315,34 @@ impl NamespaceRuntime for Components {
                     use crate::deployment::workflow;
                     match &self.deployment {
                         Some(Deployment::Registration(matching)) if component == REGISTRATION => {
-                            workflow::register(&mut registry, || 2);
+                            let demotion =
+                                keys::MATCHING_ENABLE_WORKER_DEPLOYMENT_VERSION_DEMOTION_SIGNAL
+                                    .get(&self.dependencies.config);
+                            if demotion.get() && !self.deployment_deletion {
+                                return Err(RuntimeError::Fatal(
+                                    "signal demotion requires scoped deployment drainage".into(),
+                                ));
+                            }
+                            let limit = keys::MATCHING_MAX_VERSIONS_IN_DEPLOYMENT
+                                .get(&self.dependencies.config);
+                            let scope = namespace.name().to_owned();
+                            workflow::register_scoped(
+                                &mut registry,
+                                workflow::ScopedSettings {
+                                    limit: Arc::new(move || limit.value(&scope)),
+                                    signal_demotion: Arc::new(move || demotion.get()),
+                                    eviction: self.deployment_deletion,
+                                },
+                            );
+                            workflow::reads::register_discovery(
+                                &mut registry,
+                                workflow::reads::VersionDiscovery::new(
+                                    self.dependencies.history.clone(),
+                                    &namespace,
+                                    self.dependencies.config.clone(),
+                                ),
+                                matching.clone(),
+                            );
                             workflow::register_controller_status(
                                 &mut registry,
                                 self.dependencies.frontend.clone(),
@@ -334,6 +357,11 @@ impl NamespaceRuntime for Components {
                                 self.deployment_deletion,
                             );
                             if self.deployment_deletion {
+                                deployment::register_drainage(
+                                    &mut registry,
+                                    self.dependencies.frontend.clone(),
+                                    namespace.name().to_owned(),
+                                );
                                 workflow::pollers::register(
                                     &mut registry,
                                     matching.clone(),

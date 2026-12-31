@@ -56,16 +56,30 @@ pub struct DrainageSettings {
     pub refresh_ns: fn() -> i64,
 }
 
+const DEFAULT_DRAINAGE: DrainageSettings = DrainageSettings {
+    signal_demotion: false,
+    grace_ns: || 180_000_000_000,
+    refresh_ns: || 300_000_000_000,
+};
+
+#[derive(Clone)]
+pub(crate) struct ScopedSettings {
+    pub limit: Arc<dyn Fn() -> i64 + Send + Sync>,
+    pub signal_demotion: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub eviction: bool,
+}
+
 pub fn register(registry: &mut Registry, version: fn() -> i64) {
-    register_with_drainage(
-        registry,
-        version,
-        DrainageSettings {
-            signal_demotion: false,
-            grace_ns: || 180_000_000_000,
-            refresh_ns: || 300_000_000_000,
-        },
-    );
+    register_with_drainage(registry, version, DEFAULT_DRAINAGE);
+}
+
+pub(crate) fn register_scoped(registry: &mut Registry, limit: ScopedSettings) {
+    let drainage = DrainageSettings {
+        // Pinned Go's namespace refresh default differs from the workflow fallback.
+        refresh_ns: || 180_000_000_000,
+        ..DEFAULT_DRAINAGE
+    };
+    register_parent_and_version(registry, || 2, drainage, Some(limit));
 }
 
 pub fn register_with_drainage(
@@ -73,11 +87,27 @@ pub fn register_with_drainage(
     version: fn() -> i64,
     settings: DrainageSettings,
 ) {
+    register_parent_and_version(registry, version, settings, None);
+}
+
+fn register_parent_and_version(
+    registry: &mut Registry,
+    version: fn() -> i64,
+    settings: DrainageSettings,
+    limit: Option<ScopedSettings>,
+) {
     registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| {
         version::run(ctx, input, version, settings, version::Mode::Standard)
     });
     registry.workflow(WORKFLOW_TYPE, move |ctx, input| {
-        run(ctx, input, version, settings.signal_demotion, false)
+        run(
+            ctx,
+            input,
+            version,
+            settings.signal_demotion,
+            false,
+            limit.clone(),
+        )
     });
 }
 
@@ -85,7 +115,7 @@ pub fn register_with_drainage(
 /// The server registry stays disabled until the external controller client is available.
 pub fn register_provisioning_parent(registry: &mut Registry, version: fn() -> i64) {
     registry.workflow(WORKFLOW_TYPE, move |ctx, input| {
-        run(ctx, input, version, false, true)
+        run(ctx, input, version, false, true, None)
     });
 }
 
@@ -115,6 +145,7 @@ struct State {
     revision: i64,
     signal_demotion: bool,
     provisioning: bool,
+    scoped: Option<ScopedSettings>,
     deleted: bool,
 }
 
@@ -125,6 +156,22 @@ fn read(state: &Shared) -> MutexGuard<'_, State> {
 }
 
 impl State {
+    fn max_versions(&self, ctx: &Context) -> Result<i64, Error> {
+        let limit = recorded(ctx, "getMaxVersions", || {
+            self.scoped
+                .as_ref()
+                .map_or(100, |settings| (settings.limit)())
+        });
+        if self.scoped.is_some() && !(1..=100).contains(&limit) {
+            return Err(Error::application(
+                "unsupported scoped deployment version limit",
+                "FailedPrecondition",
+                true,
+            ));
+        }
+        Ok(limit)
+    }
+
     fn create(&self, args: &CreateWorkerDeploymentArgs) -> Result<(), Error> {
         if self.data.create_request_id != args.request_id {
             return Err(Error::application(EXISTS, EXISTS, true));
@@ -271,6 +318,7 @@ async fn run(
     version: fn() -> i64,
     signal_demotion: bool,
     provisioning: bool,
+    scoped: Option<ScopedSettings>,
 ) -> WorkflowResult {
     let mut args: WorkerDeploymentWorkflowArgs =
         decode(input.as_ref()).map_err(|e| Error::application(e.to_string(), "", false))?;
@@ -294,6 +342,7 @@ async fn run(
         revision,
         signal_demotion,
         provisioning,
+        scoped,
         ..Default::default()
     }));
     queries(&ctx, &state);
@@ -380,7 +429,7 @@ async fn acquire(ctx: &Context, state: &Shared) -> Result<Guard, Error> {
     Ok(Guard(state.clone()))
 }
 
-fn recorded(ctx: &Context, id: &str, get: fn() -> i64) -> i64 {
+fn recorded(ctx: &Context, id: &str, get: impl FnOnce() -> i64) -> i64 {
     let result = ctx.mutable_side_effect(
         id,
         get,
@@ -414,7 +463,7 @@ pub fn version_replay_registry(version: fn() -> i64) -> Registry {
 pub(crate) fn register_startup_probe(registry: &mut Registry) {
     register_legacy_version(registry, || 1);
     registry.workflow(WORKFLOW_TYPE, |ctx, input| {
-        run(ctx, input, || 1, false, false)
+        run(ctx, input, || 1, false, false, None)
     });
 }
 

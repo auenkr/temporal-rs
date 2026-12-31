@@ -3,6 +3,14 @@
 
 pub mod workflow;
 
+pub(crate) fn pinned_query(version: &Version) -> String {
+    let id = version::to_string_v32(Some(version));
+    format!(
+        "TemporalWorkerDeploymentVersion = '{}' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'",
+        id.replace('\'', "''")
+    )
+}
+
 use std::collections::BTreeMap;
 
 use prost::Name;
