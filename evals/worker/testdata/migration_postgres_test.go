@@ -18,10 +18,10 @@ import (
 )
 
 type migrationStoredTarget struct {
-	Version int64
+	Version  int64
 	Encoding string
-	Raw []byte
-	Count int32
+	Raw      []byte
+	Count    int32
 }
 
 // Retain the protobuf bytes and SQL version. A successful activity alone

@@ -75,3 +75,14 @@ Check that the Worker listener is closed, verify and reap the exact child
 with SIGKILL, then roll back the lock and start a fresh Worker. Keep the
 original Go peers and driver alive. This tests interruption before the initial
 GET completes, separately from the second-page failure injection above.
+
+[Run 53038278339](https://github.com/auenkr/temporal-rs/actions/runs/53038278339)
+passed at fbee3ce86 with Go 6f1263af4e13f70502187053004d4680d582e043.
+[Artifact 18359608710](https://github.com/auenkr/temporal-rs/actions/runs/53038278339/artifacts/18359608710)
+contains all ten snapshots, histories, logs and identical 39-row traces.
+Go PID 11281 and Rust PID 11648 were interrupted while PostgreSQL backends
+1674 and 1824 respectively waited on the metadata read. Replacement PIDs
+11293 and 11658 served both routes. All five snapshots per owner matched
+byte for byte. The stored zero returned four after retry, 32 stayed 32,
+and missing and negative target failures matched. No further scoped provider
+change was indicated. The runner formatting patch was applied.
