@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+ "os/exec"
+ "go.temporal.io/server/common/sdk"
 	"path/filepath"
 	"testing"
 	"time"
@@ -46,12 +48,15 @@ func liveLaunch(ctx workflow.Context) ([]string, error) {
 func checkLiveLaunch(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string) {
 	root := filepath.Join(os.Getenv("RESULTS"), "launch-effects")
 	require.NoError(t, os.Mkdir(root, 0700))
-	first := launchRun(t, ctx, c, servers, ns, root, false)
-	second := launchRun(t, ctx, c, servers, ns, root, true)
+	first := launchRun(t, ctx, c, servers, ns, root, false,false)
+	second := launchRun(t, ctx, c, servers, ns, root, true,false)
 	require.NotEqual(t, first, second)
+ require.NoError(t,os.WriteFile(root+".crash",nil,0600))
+ third:=launchRun(t,ctx,c,servers,ns,root,true,true)
+ require.NotContains(t,[]string{first,second},third)
 }
 
-func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns, root string, rustDriver bool) string {
+func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns, root string, rustDriver,crash bool) string {
 	queue := "eval-launch-driver"
 	file := "launch"
 	count := 2
@@ -60,6 +65,7 @@ func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *clus
 		queue = "eval-cleanup-controller"
 		file = "launch-rust"
 		count = 4
+ if crash {file="launch-crash";count=6}
 	} else {
 		driver := worker.New(c, "eval-launch-driver", worker.Options{LocalActivityWorkerOnly: true})
 		driver.RegisterWorkflowWithOptions(liveLaunch, options)
@@ -76,35 +82,35 @@ func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *clus
 				return false
 			}
 			a := d.PendingActivities[0]
-			return a.ActivityId == id && a.Attempt == 2 && a.GetLastFailure().GetMessage() == owner+":"+key
-		}, 45*time.Second, 100*time.Millisecond, "missing committed first attempt for "+id)
+			if crash {
+    ready,err:=os.ReadFile(root+"."+owner+"-ready")
+    return err==nil && string(ready)==key && a.ActivityId==id && a.Attempt==1 && a.State==e.PENDING_ACTIVITY_STATE_STARTED
+   }
+   return a.ActivityId == id && a.Attempt == 2 && a.GetLastFailure().GetMessage() == owner+":"+key
+		}, 65*time.Second, 100*time.Millisecond, "missing committed first attempt for "+id)
 		return key
 	}
 	a := wait("a", "rust")
 	old := servers.PIDs()["worker"]
-	require.NoError(t, servers.StopService("worker"))
-	replacement := worker.New(c, "eval-cleanup-controller", worker.Options{Identity: "go-launch", DisableWorkflowWorker: !rustDriver})
-	if rustDriver {
-		replacement.RegisterWorkflowWithOptions(liveLaunch, options)
-	}
-	replacement.RegisterActivityWithOptions(func(ctx context.Context) (string, error) {
-		info := activity.GetInfo(ctx)
-		key := liveLaunchKey(info.WorkflowNamespace, info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.ActivityID)
-		f, err := os.OpenFile(filepath.Join(root, key), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err == nil {
-			f.Close()
-		}
-		if info.Attempt == 1 && err == nil {
-			return "", temporal.NewApplicationError("go:"+key, "LostCompletion")
-		}
-		if info.Attempt == 2 && os.IsExist(err) {
-			return "go:" + key, nil
-		}
-		return "", fmt.Errorf("unexpected attempt %d or effect %v", info.Attempt, err)
-	}, activity.RegisterOptions{Name: "EvalLaunch"})
+ var b string
+ if crash {
+  require.NoError(t,servers.CrashService("worker"))
+  cmd:=exec.CommandContext(ctx,os.Args[0],"-test.run=^TestLaunchReplacement$","-test.v")
+  cmd.Env=append(os.Environ(),"LAUNCH_REPLACEMENT_NS="+ns)
+  cmd.Stdout,cmd.Stderr=os.Stdout,os.Stderr
+  require.NoError(t,cmd.Start())
+  func(){
+    defer func(){_ = cmd.Process.Kill(); _=cmd.Wait()}()
+    b=wait("b","go")
+  }()
+  require.Equal(t,-1,cmd.ProcessState.ExitCode())
+  t.Logf("crashed after synced effects rust=%d go=%d before completion",old,cmd.Process.Pid)
+ } else {
+ require.NoError(t, servers.StopService("worker"))
+ replacement:=launchReplacement(c,root,rustDriver,false)
 	require.NoError(t, replacement.Start())
-	var b string
 	func() { defer replacement.Stop(); b = wait("b", "go") }()
+ }
 	require.NotEqual(t, a, b)
 	require.NoError(t, servers.StartService(ctx, "worker"))
 	pid := servers.PIDs()["worker"]
@@ -128,7 +134,11 @@ func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *clus
 		}
 		if start := ev.GetActivityTaskStartedEventAttributes(); start != nil {
 			require.EqualValues(t, 2, start.Attempt)
-			require.Equal(t, []string{"rust:" + a, "go:" + b}[len(owners)], start.GetLastFailure().GetMessage())
+   if crash {
+    require.Equal(t,e.TIMEOUT_TYPE_START_TO_CLOSE,start.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
+   } else {
+   require.Equal(t, []string{"rust:" + a, "go:" + b}[len(owners)], start.GetLastFailure().GetMessage())
+   }
 			owners = append(owners, start.Identity)
 		}
 	}
@@ -148,4 +158,51 @@ func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *clus
 	t.Logf("launch takeover rust=%d go=go-launch rust=%d attempts=4 effects=2 replay=passed", old, pid)
 	t.Logf("driver=%s workflow owners=%v run=%s", file, workflowOwners, run.GetRunID())
 	return run.GetRunID()
+}
+
+func launchReplacement(c client.Client,root string,rustDriver,crash bool)worker.Worker{
+ options:=workflow.RegisterOptions{Name:"EvalLaunchDriver"}
+	replacement := worker.New(c, "eval-cleanup-controller", worker.Options{Identity: "go-launch", DisableWorkflowWorker: !rustDriver})
+	if rustDriver {
+		replacement.RegisterWorkflowWithOptions(liveLaunch, options)
+	}
+	replacement.RegisterActivityWithOptions(func(ctx context.Context) (string, error) {
+		info := activity.GetInfo(ctx)
+		key := liveLaunchKey(info.WorkflowNamespace, info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.ActivityID)
+		f, err := os.OpenFile(filepath.Join(root, key), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			if err=f.Sync();err!=nil {f.Close();return "",err}; err=f.Close()
+		}
+		if info.Attempt == 1 && err == nil {
+   if crash {
+    dir,err:=os.Open(root)
+    if err!=nil{return "",err}
+    defer dir.Close()
+    if err=dir.Sync();err!=nil{return "",err}
+    if err=os.WriteFile(root+".go-ready",[]byte(key),0600);err!=nil{return "",err}
+    <-ctx.Done()
+    return "",ctx.Err()
+   }
+			return "", temporal.NewApplicationError("go:"+key, "LostCompletion")
+		}
+		if info.Attempt == 2 && os.IsExist(err) {
+			return "go:" + key, nil
+		}
+		return "", fmt.Errorf("unexpected attempt %d or effect %v", info.Attempt, err)
+	}, activity.RegisterOptions{Name: "EvalLaunch"})
+
+ return replacement
+}
+
+// The parent kills this separate process while its activity cannot acknowledge.
+func TestLaunchReplacement(t *testing.T){
+ ns:=os.Getenv("LAUNCH_REPLACEMENT_NS")
+ if ns=="" {t.Skip("only started by the live takeover fixture")}
+ c,err:=client.DialContext(t.Context(),client.Options{DataConverter:sdk.PreferProtoDataConverter,HostPort:cluster.FrontendAddress,Namespace:ns})
+ require.NoError(t,err)
+ defer c.Close()
+ w:=launchReplacement(c,filepath.Join(os.Getenv("RESULTS"),"launch-effects"),true,true)
+ require.NoError(t,w.Start())
+ defer w.Stop()
+ <-t.Context().Done()
 }

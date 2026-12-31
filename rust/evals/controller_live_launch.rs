@@ -41,6 +41,12 @@ pub(crate) fn register_live_launch(registry: &mut Registry) {
             .write(true)
             .open(std::path::Path::new(&root).join(&key));
         match (info.attempt, result) {
+            (1, Ok(file)) if std::path::Path::new(&root).with_extension("crash").exists() => {
+                file.sync_all().map_err(invalid)?;
+                std::fs::File::open(&root).and_then(|d|d.sync_all()).map_err(invalid)?;
+                std::fs::write(std::path::Path::new(&root).with_extension("rust-ready"), &key).map_err(invalid)?;
+                std::future::pending().await
+            }
             (1, Ok(_)) => Err(Error::application(
                 format!("rust:{key}"),
                 "LostCompletion",
@@ -55,13 +61,13 @@ pub(crate) fn register_live_launch(registry: &mut Registry) {
 }
 
 #[tokio::test]
-#[ignore = "needs both closed histories from live controller takeover"]
+#[ignore = "needs closed histories from live controller takeover"]
 async fn replay_launch_drivers() {
     use prost::Message;
     use temporal_proto::temporal::api::{common::v1::WorkflowExecution, history::v1::History};
     let root = std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap()).join("rust-go");
     let ns = std::fs::read_to_string(root.join("namespace")).unwrap();
-    for name in ["launch", "launch-rust"] {
+    for name in ["launch", "launch-rust","launch-crash"] {
         let run_id = std::fs::read_to_string(root.join(format!("{name}.run"))).unwrap();
         let history = History::decode(
             std::fs::read(root.join(format!("{name}.pb")))
