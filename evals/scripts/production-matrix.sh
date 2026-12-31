@@ -116,6 +116,16 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == matching_query && ${MATCHING_QUERY_PAGES:-} == true &&
+      ${frontend:-auto} == rust && ${history:-auto} == rust && ${matching:-auto} == rust && ${worker:-auto} == go ]]; then
+  # Isolate each continuation service before testing the complete path. Run
+  # each lane in its own shell so a failing arm keeps its strict error checks.
+  failed=0
+  bash "$0" lane rust_frontend_matching frontend matching || failed=1
+  bash "$0" lane rust_history_matching history matching || failed=1
+  bash "$0" lane rust_together frontend history matching || failed=1
+  exit "$failed"
+fi
 if [[ ${SCHEDULER_MATCHING_PAIR:-} == true ]]; then
   [[ $EVALS_SCENARIO == scheduler_to_workflow_drain && $SCHEDULER_LONG_OUTAGE == true ]]
   run_candidate rust_matching matching

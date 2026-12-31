@@ -34,6 +34,7 @@ func checkQueryPages(ctx context.Context, e *Env, task *ws.PollWorkflowTaskQueue
 		return fmt.Errorf("expected first five events and a continuation, got %d events, token bytes=%d", len(events), len(token))
 	}
 	pages := 1
+	sizes := []int{len(events)}
 	for len(token) > 0 {
 		if pages >= 6 {
 			return errors.New("query replay continuation did not terminate")
@@ -44,7 +45,9 @@ func checkQueryPages(ctx context.Context, e *Env, task *ws.PollWorkflowTaskQueue
 		if err != nil {
 			return err
 		}
-		events = append(events, page.GetHistory().GetEvents()...)
+		batch := page.GetHistory().GetEvents()
+		sizes = append(sizes, len(batch))
+		events = append(events, batch...)
 		token = page.NextPageToken
 		pages++
 	}
@@ -64,7 +67,7 @@ func checkQueryPages(ctx context.Context, e *Env, task *ws.PollWorkflowTaskQueue
 			return fmt.Errorf("upsert event %d expected typed %s, got %v", index+1, alias, fields)
 		}
 	}
-	fmt.Printf("query replay namespace=%s alias=%s pages=%d events=10 typed upserts=5,10\n", e.Namespace, alias, pages)
+	fmt.Printf("query replay namespace=%s alias=%s pages=%d sizes=%v events=10 typed upserts=5,10\n", e.Namespace, alias, pages, sizes)
 	return nil
 }
 
