@@ -166,6 +166,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: a8a3fe1af6ca9669c7eab05f869afca481e98c89
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -198,6 +199,9 @@ jobs:
       - working-directory: evals
         run: |
           set -o pipefail
+          export DYNAMIC_CONFIG="$RUNNER_TEMP/nexus-prefix.yaml"
+          export EVALS_NEXUS_PREFIX_CASE=true
+          printf 'nexusoperation.rejectedHeaderPrefixes:\n  - value: ["İ-"]\n' > "$DYNAMIC_CONFIG"
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
           if [[ "$CHASM_STARTUP" == true ]]; then
             test "$(grep -Fc 'Frontend startup verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
@@ -234,6 +238,23 @@ jobs:
           elif [[ "$CHASM_TERMINAL" == true ]]; then
             grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
           fi
+      - name: Verify standalone Nexus header cases
+        if: always() && inputs.live_business_ids
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo test --locked -p temporal-frontend --lib standalone_nexus:: | tee "$RUNNER_TEMP/nexus-tests"
+          grep 'header_case_matches_go_at_the_normalized_size_limit ... ok' "$RUNNER_TEMP/nexus-tests"
+          cargo fmt --all --check
+          test -z "$(gofmt -l ../evals/cmd/evals/{standalone_header_case,nexus_header_collision}.go)"
+          (cd ../evals && go vet ./cmd/evals)
+          grep 'Nexus header parity writer=go ' "$RUNNER_TEMP/business-ids.log"
+          grep 'Nexus header parity writer=rust ' "$RUNNER_TEMP/business-ids.log"
+          for side in go rust; do
+            grep "Nexus HTTP fields writer=$side " "$RUNNER_TEMP/business-ids.log"
+            grep "Nexus configured prefix writer=$side " "$RUNNER_TEMP/business-ids.log"
+            grep "Nexus map collisions writer=$side " "$RUNNER_TEMP/business-ids.log"
+          done
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
