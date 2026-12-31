@@ -359,3 +359,29 @@ health. Neither proves that History has converged. The local markers are
 after Go ring startup and after Rust role advertisement respectively.
 These samples do not establish a performance bound or prove that the
 readiness change removes the need for dispatch retries.
+
+## Delayed, failed and interrupted local Frontend membership
+
+[Focused PostgreSQL run 52963863244](https://github.com/auenkr/temporal-rs/actions/runs/52963863244)
+passed at a6927728d. Dispatch persistence.yml with concurrent_cancel_ids=startup.
+One job launched three separate pinned Go and three Rust public frontend
+processes against the same live Go peers. The job label reflects the initial
+Go cluster. The six process-specific markers identify the implementations.
+
+The Actions-only instrumentation holds each selected process inside local
+membership bootstrap before advertisement. Each returned 21 explicit
+WorkflowService NOT_SERVING health responses over at least one second.
+A missing health service or refused connection cannot satisfy the check.
+
+| Action while held | Pinned Go | Rust |
+| --- | --- | --- |
+| Release to real bootstrap | Served once after release, clean stop | Served once after release, clean stop |
+| Inject bootstrap error | Never served, fatal exit 1 | Never served, fatal exit 1 |
+| SIGTERM without release | Never served, exit 0 in 6.2 ms | Never served, exit 0 in 20.8 ms |
+
+Failure required the injected cause and the normal failed-to-start-ringpop
+log. Shutdown used the existing 60-second bound with no gate release.
+Times are observations from one run. This isolates local initialization
+and lifecycle handling. It does not simulate a network partition, exercise
+internal frontend TLS or prove remote resolver convergence. No production
+or peer retry changes were needed beyond the readiness fix in f50f29910.
