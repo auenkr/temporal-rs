@@ -476,3 +476,43 @@ errors, empty SQL tables for the rejected ID and corrected-ID replay.
 The live case targets an empty metadata value in an update header. The
 pending-request unit test uses an argument payload. Cancellation timing
 was not part of this validation fix.
+
+## Update-with-Start cancellation and missing update polling
+
+[Cancellation run 53018888582](https://github.com/auenkr/temporal-rs/actions/runs/53018888582)
+passed candidate `c24e27370` through driver `c487ada65`. The
+[fixture](../../evals/cmd/evals/workflow_update_cancel.go) uses Go and Rust
+public listeners sharing one History implementation per job. Set
+`EVALS_MIXED_HELD_UPDATE=true` and `EVALS_CANCEL_UPDATE_START=true` in
+the focused disposable namespace fixture. Each listener takes a turn
+issuing the request. The other observes the update and submits retries.
+
+Cancel the waiting RPC at an observed ADMITTED stage before the worker
+starts or after ACCEPTED with the handler blocked. Check the initial
+history, no completion, client Canceled, unchanged poll state and a
+malformed retry with ordered Aborted and InvalidArgument errors. Require
+unchanged history before the corrected retry. Attach to the same run and
+update, release the handler, and compare completed responses before and
+after Workflow closure. Verify one acceptance, one matching completion,
+one handler invocation and the completed PostgreSQL execution rows.
+This tests caller cancellation on an existing run. It does not establish
+that a server abandons its internal wait promptly or recover an in-memory
+admission across process loss.
+
+The first fixture checked only NotFound for an unknown update. In
+[pinned Go PollWorkflowExecutionUpdate](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/service/history/api/pollupdate/api.go#L60)
+the missing registry entry returns `update %q not found`. Both Frontends
+forward this History error. [Rust History](../../rust/crates/temporal-history/src/engine/updates.rs)
+returned the fixed string `Update not found`. Candidate `a3399621d` uses
+the existing Go-compatible string quoting helper only on that lookup
+failure. The extended fixture compares complete gRPC status protos against
+the pinned service error for plain, escaped and Unicode IDs on a closed
+workflow. The pre-fix difference was identified in source.
+
+[Focused Actions 53029904350](https://github.com/auenkr/temporal-rs/actions/runs/53029904350)
+tested `a3399621d` through driver `a8dcb3b68`. Go History job 164203490559
+and Rust History job 164203491032 passed. Each job required four
+cancellation markers and four groups of six exact missing-update errors.
+All eight cancellation scenarios and 48 status comparisons passed.
+The verification branch selected only the two live jobs. Formatting
+and the locked Rust build passed along with Go vet and the harness build.

@@ -67,9 +67,12 @@ give the evidence needed to close a gap. Priorities below are rollout recommenda
   and [Rust History fix](https://github.com/auenkr/temporal-rs/actions/runs/53017647363)
   matched through both Frontends on the configured 512-byte header boundary,
   zero rejected rows and corrected 511-byte replay.
-- [ ] **Missing validation at cutoff.** Extend the [update evidence](frontend-workflow-id-policies.md)
-  to cancellation before and after acceptance. Compare client errors, durable
-  history and corrected retries through the opposite Frontend at each stage.
+- [x] **Cancellation follow-up after the snapshot.** [Focused Actions 53029904350](https://github.com/auenkr/temporal-rs/actions/runs/53029904350)
+  passed eight Update-with-Start cases at ADMITTED and ACCEPTED through
+  both Frontends with Go and Rust History. Corrected retries attached to
+  the original run. All 48 missing-update status checks matched pinned Go
+  after the [quoted ID fix](frontend-workflow-id-policies.md#update-with-start-cancellation-and-missing-update-polling).
+  Server-side wait cleanup and process loss during admission remain unverified.
 - [ ] **Intentional behavior difference.** For sticky queries, [live reassignment](https://github.com/auenkr/temporal-rs/actions/runs/52662797926)
   showed an old timeout clearing Go's newer binding while Rust retained it.
   Keep the [stale-reset guard](frontend-gateway-sticky-reassignment.md) and
