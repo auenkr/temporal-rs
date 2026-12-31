@@ -15,8 +15,9 @@ node=$(docker run -d --rm -p 127.0.0.1:19200:9200 \
   -e cluster.routing.allocation.disk.watermark.high=256mb \
   -e cluster.routing.allocation.disk.watermark.flood_stage=128mb "$image")
 cleanup_node() {
+  local exit_status=$?
   if [[ -n "${frontend_pid:-}" ]]; then touch results/frontend.stop; fi
-  if [[ $? != 0 ]]; then docker logs --tail 80 "$node" || true; fi
+  if [[ $exit_status != 0 ]]; then docker logs --tail 80 "$node" || true; fi
   docker rm -f "$node" >/dev/null
 }
 trap cleanup_node EXIT
