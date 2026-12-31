@@ -24,6 +24,7 @@ type gatedDB struct {
 }
 
 type gatedTx struct {
+	deleted bool
 	sqlplugin.Tx
 	shard int32
 	gate int32
@@ -49,6 +50,12 @@ func (tx *gatedTx) ReadLockShards(ctx context.Context, f sqlplugin.ShardsFilter)
 }
 
 func (tx *gatedTx) Commit() error {
+	if tx.deleted && tx.loseAck {
+		if err := tx.Tx.Commit(); err != nil {
+			return err
+		}
+		return fmt.Errorf("lost execution delete reply")
+	}
 	if tx.shard != 0 && tx.abortCommit {
 		if err := tx.Rollback(); err != nil {
 			return err
@@ -188,6 +195,7 @@ func overlap(t *testing.T, db *sql.DB, shard int32, serverBlock, guarded bool) {
 // Fail after the last DELETE has executed, before txExecute can commit.
 func (tx *gatedTx) DeleteFromExecutions(ctx context.Context, filter sqlplugin.ExecutionsFilter) (sql.Result, error) {
 	result, err := tx.Tx.DeleteFromExecutions(ctx, filter)
+	tx.deleted = err == nil
 	if err == nil && tx.abortDelete {
 		return nil, fmt.Errorf("interrupted after execution delete")
 	}

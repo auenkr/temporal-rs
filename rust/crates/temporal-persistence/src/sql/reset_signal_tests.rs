@@ -585,6 +585,7 @@ tokio::task_local! {
     pub(super) static LOSE_CONTINUE_ACK: ();
     pub(super) static ABORT_UPDATE_COMMIT: ();
     pub(super) static ABORT_DELETE: ();
+    pub(super) static LOSE_DELETE_ACK: ();
 }
 
 async fn lost_continue_response(store: &SqlExecutionStore, shard: i32) {
@@ -1002,13 +1003,20 @@ async fn sql_conflict_rollback() {
         }
         std::fs::write(gate.with_extension("done"), []).unwrap();
     }
-    for shard in [211, 212] {
+    for shard in [211, 212, 221, 222] {
         let gate = dir.join(shard.to_string());
         wait_for_gate(&gate.with_extension("start")).await;
         let (key, _, _) = continue_fixture(shard, 10, 0);
         let delete = store.delete_workflow_execution(&key);
-        if shard == 211 {
+        if shard == 211 || shard == 221 {
             delete.await.unwrap();
+        } else if shard == 222 {
+            let error = LOSE_DELETE_ACK.scope((), delete).await.unwrap_err();
+            assert_eq!(error.go_type_name(), "serviceerror.Unavailable");
+            assert_eq!(
+                error.to_string(),
+                "DeleteWorkflowExecution: failed to commit transaction: lost execution delete reply"
+            );
         } else {
             let error = ABORT_DELETE.scope((), delete).await.unwrap_err();
             assert_eq!(error.go_type_name(), "serviceerror.Unavailable");

@@ -9,6 +9,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/chasm"
 	p "go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/service/history/tasks"
 )
 
 // Compare every intermediate state, including an execution whose pointer has
@@ -73,7 +74,7 @@ func deleteRuns(t *testing.T, db *sql.DB, store p.ExecutionStore,
 	}
 }
 
-func deleteRecovery(t *testing.T, db *sql.DB, store, interrupted p.ExecutionStore,
+func deleteRecovery(t *testing.T, db *sql.DB, store, interrupted, lost p.ExecutionStore,
 	seed func(int32, int64, int64) *p.InternalUpdateWorkflowExecutionRequest,
 ) {
 	ctx := t.Context()
@@ -84,7 +85,7 @@ func deleteRecovery(t *testing.T, db *sql.DB, store, interrupted p.ExecutionStor
 		"request_cancel_info_maps": "initiated_id", "signal_info_maps": "initiated_id",
 		"timer_info_maps": "timer_id",
 	}
-	for _, shard := range []int32{210, 211, 212} {
+	for _, shard := range []int32{210, 211, 212, 220, 221, 222} {
 		exec := func(query string) {
 			_, err := db.ExecContext(ctx, storeQuery(db, query), shard)
 			require.NoError(t, err)
@@ -131,6 +132,53 @@ func deleteRecovery(t *testing.T, db *sql.DB, store, interrupted p.ExecutionStor
 		runRust := func() {
 			require.NoError(t, os.WriteFile(marker(shard, "start"), nil, 0600))
 			awaitFile(t, shard, "done")
+		}
+		if shard >= 220 {
+			if shard == 222 {
+				runRust()
+			} else {
+				err := lost.DeleteWorkflowExecution(ctx, key)
+				require.ErrorAs(t, err, new(*serviceerror.Unavailable))
+				require.EqualError(t, err, "DeleteWorkflowExecution: failed to commit transaction: lost execution delete reply")
+			}
+			check(1)
+			// Advance B to C before replaying the deletion of A.
+			req.UpdateWorkflowMutation.Tasks[tasks.CategoryReplication][0].Key = tasks.NewImmediateKey(43)
+			req.UpdateWorkflowMutation.UpsertSignalRequestedIDs = nil
+			advanceSuccessor(t, store, req)
+			advanced := make(map[string][][][]byte)
+			for table, rows := range before {
+				advanced[table] = readRows(t, db, table, shard)
+				if table != "executions" && table != "signals_requested_sets" {
+					require.Equal(t, rows[1:], advanced[table], table)
+				}
+			}
+			for table := range kept {
+				advanced[table] = readRows(t, db, table, shard)
+			}
+			for _, table := range []string{"executions", "signals_requested_sets"} {
+				require.Len(t, advanced[table], 2)
+				require.Equal(t, append(make([]byte, 15), 3), advanced[table][0][2])
+				require.Equal(t, append(make([]byte, 15), 4), advanced[table][1][2])
+			}
+			require.Len(t, advanced["current_executions"], 1)
+			require.Equal(t, append(make([]byte, 15), 4), advanced["current_executions"][0][2])
+			require.Len(t, advanced["history_node"], 4)
+			require.Len(t, advanced["history_tree"], 2)
+			require.Len(t, advanced["replication_tasks"], 2)
+			if shard == 221 {
+				runRust()
+			} else {
+				require.NoError(t, store.DeleteWorkflowExecution(ctx, key))
+			}
+			for table, rows := range advanced {
+				require.Equal(t, rows, readRows(t, db, table, shard), table)
+				if shard != 220 && table != "buffered_events" {
+					require.Equal(t, readRows(t, db, table, 220), rows, table)
+				}
+			}
+			t.Logf("lost delete reply shard=%d delayed retry preserved B and C across 13 tables", shard)
+			continue
 		}
 		if shard == 212 {
 			runRust()
