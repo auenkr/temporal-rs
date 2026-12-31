@@ -237,7 +237,7 @@ func resizeDriver(ctx workflow.Context, stale bool) error {
 	return nil
 }
 func receiptDriver(ctx workflow.Context, stale bool) error { return resizeDriver(ctx, stale) }
-func resizeWriter(ctx workflow.Context, stale bool) error { return resizeDriver(ctx, stale) }
+func resizeWriter(ctx workflow.Context, stale bool) error  { return resizeDriver(ctx, stale) }
 func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string, p *launchProvider) {
 	driver := worker.New(c, "eval-resize-driver", worker.Options{LocalActivityWorkerOnly: true})
 	opts := workflow.RegisterOptions{Name: "EvalResizeDriver"}

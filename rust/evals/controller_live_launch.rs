@@ -113,7 +113,8 @@ fn register_resize(registry: &mut Registry) {
         let id = &ctx.info.activity_id;
         let scoped = match ctx.info.workflow_execution.workflow_id.as_str() {
             "eval-resize" => {
-                !writer && matches!(size, 7 | 2)
+                !writer
+                    && matches!(size, 7 | 2)
                     && (*id == size.to_string()
                         || (guard
                             && (*id == format!("later-{size}") || *id == format!("miss-{size}"))))
