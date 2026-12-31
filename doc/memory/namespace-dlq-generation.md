@@ -224,3 +224,43 @@ Both were blocked. A bypassing rollback writer blocked the check and
 unknown rollback enforcement remained indeterminate. The frozen results
 remained 15 blocked and three indeterminate. None of these observations
 authorize replay or close the production rollout gate.
+
+### Concurrent SQLite allocation and rollback
+
+The follow-up to `642df105b` adds a fixture-only commit log to the
+[disposable writer test](../../evals/scripts/testdata/namespace-dlq/writer_test.go).
+Its sequence is independent of the message ID. Each successful write in
+the concurrent burst commits one row. SQLite serializes the writers, so
+the sequence records their publication order without relying on callback
+timing or sorting by the ID being tested.
+
+- A held private transaction forces pinned Go's default immediate transaction
+  to encounter a lock. After rollback, both the Go and direct SQL paths
+  encounter an injected statement failure after the trigger has updated
+  the floor and inserted the log row. Neither failure may publish a row,
+  consume an ID or leave a log entry.
+- A barrier releases 12 pinned Go calls and 12 direct SQL calls on two
+  independent connections. Only this burst uses a five-second SQLite busy
+  timeout. Each connection serializes its callers. The barrier does not
+  guarantee alternating owners or simultaneous database execution.
+- Close all connections and reopen. Compare every label and ID from the
+  committed sequence against pinned Go reads with page size five. Drain
+  the burst and switch back to the default Go writer. Check the old cursor
+  and finite purge bound again with enforcement retained and removed.
+
+[Focused Actions 53024303138](https://github.com/auenkr/temporal-rs/actions/runs/53024303138)
+passed both jobs at `9bece1c8a`. The earlier 53024194329 stopped at
+import formatting before executing the writer test. The controlled conflict
+and both injected failures left the floor at 4. All 24 burst labels appeared
+once in commit order at IDs 5 through 28 and matched the reopened pages.
+All 12 Go calls committed before the 12 direct SQL calls in this particular
+burst. Only the held transaction proves overlap at the database lock.
+
+Rollback Go reported 1 but stored 29. Its old bound 1 removed nothing and
+its old cursor after 0 returned the new row. Removing enforcement recycled
+ID 0 despite the recorded floor of 29. The same token silently skipped it
+and the same deletion bound removed it. **Pinned Go accepted both stale
+references.** The separate offline checker blocked each against the modeled
+post-burst metadata with next ID 30. No service rejection, crash recovery
+or replay authorization is implied. The prototype uses no live queue and
+makes no production schema or configuration changes.
