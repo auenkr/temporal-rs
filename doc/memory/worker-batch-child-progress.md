@@ -123,3 +123,79 @@ both parent and child. No service discrepancy surfaced. The swap occurs
 between groups, so this does not cover changing History during the RPC.
 Select child_progress in worker-query-ledger.yml to reproduce. The temporary
 branch trigger was removed and the manual input remains off by default.
+
+## Sequential replacement during the first heartbeat
+
+From ac5323a9b, the child_progress probe also holds Go Frontend and Matching
+fixed while crashing History before the update or after persistence but
+before the response. Each boundary runs Go to Go, Go to Rust, then Rust
+to Go in separate namespaces. The reporter uses longer timeouts only in
+these arms so the same attempt can survive membership convergence.
+
+The caller must still be waiting at the crash. The harness reaps the source,
+waits for the bounded call to fail, then starts the replacement after ring
+removal. This prevents a retry from populating missing progress. It checks
+source and replacement executables, PID changes, the same parent run and
+reporter attempt one. It reads running counts on both hosts, then stops
+through the replacement and checks terminal counts, both terminations and
+target histories. The existing stop-first label means a pre-update crash in
+these arms. Stop occurs after recovery. No live RPC connection is migrated.
+
+[Focused Actions job](https://github.com/auenkr/temporal-rs/actions/runs/53044850838/job/164252883758)
+passed at 840e23d83. All 18 existing controls and six replacement arms
+passed. Each replacement logged a transport failure for the held call.
+
+| Go to Go, Go to Rust and Rust to Go | Running before crash | Running after restart | Failed after stop | First / second requests |
+| --- | --- | --- | --- | --- |
+| Before update | 0/0 | 0/0 | 0/0 | 1 / 0 |
+| After commit before reply | 1/2 | 1/2 | 1/2 | 1 / 0 |
+
+Every replacement retained both target entries with zero reported errors.
+Both parent and child terminated and no second cancellation occurred.
+A transport error alone cannot distinguish these persistence outcomes.
+No production changes were needed. This covers sequential replacement on
+shared disposable PostgreSQL with the stock Worker stopped.
+
+## Visibility-selected targets
+
+From 9d31cea36 select query_child in worker-query-ledger.yml. The stock
+Worker remains stopped. The SDK coordinator accepts the scoped query
+`WorkflowId IN ('first','second')` with no explicit executions. A selection
+activity applies pinned Go's running-or-paused cancellation predicate and
+follows visibility cursors with page size one. Its completed result freezes
+the selected workflow and run pairs before the child starts. Sorting by ID
+makes the first cancellation deterministic. The reporter still counts only
+verified target origins, never the number of rows missing from visibility.
+
+The fixture separately checks the starting run pairs, the remaining eligible
+set, exact target request multiplicity and an excluded running control.
+Public Describe must echo the original query and return no explicit targets.
+The ordinary stop and completion cases wait for the first target to leave
+the eligible set before reading running counts. The earlier explicit input
+remains available through child_progress. The two inputs default to false.
+
+[Focused Actions job](https://github.com/auenkr/temporal-rs/actions/runs/53049090527/job/164266791325)
+passed all 34 query arms at ad1e8f99f. The previous job stopped on import
+order before executing tests. Each of the four Go/Rust Frontend and History
+pairings passed the same seven cases with zero operation errors.
+
+| Case | Running | Terminal | Target requests |
+| --- | --- | --- | --- |
+| Complete | 1/2 | Completed 2/2 | 2 |
+| Stop after persisted progress | 1/2 | Failed 1/2 | 1 |
+| Unpolled with persisted estimate | 0/2 | Failed 0/2 | 0 |
+| Early stop | 0/0 | Failed 0/0 | 1 |
+| Early unpolled stop | 0/0 | Failed 0/0 | 0 |
+| Stop before heartbeat commit | 0/0 | Failed 0/0 | 1 |
+| Heartbeat committed before stop | 1/2 | Failed 1/2 | 1 |
+
+Six additional sequential replacements through Go Frontend matched the
+explicit controls. Go to Go, Go to Rust and Rust to Go retained 0/0 before
+commit and 1/2 after commit through recovery and stop. Each had one request.
+All 34 excluded controls stayed running and no child was stranded.
+
+No Frontend or History count difference was observed. This adds query
+selection to the isolated SDK coordinator only. It does not resolve the
+[stock Worker partial-page restart undercount](worker-batch-count-parity.md),
+exercise simultaneous shared polling, or establish snapshot isolation
+while visibility is changing during selection.
