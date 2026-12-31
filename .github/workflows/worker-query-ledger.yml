@@ -2,6 +2,10 @@ name: Query ledger via Temporal service APIs
 on:
   workflow_dispatch:
     inputs:
+      query_source:
+        description: Replay a frozen query as workflow-issued cancellations across SDK Worker replacement
+        type: boolean
+        default: false
       redeliver:
         description: Kill History after target success before cancellation acknowledgment
         type: boolean
@@ -68,6 +72,17 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          if [[ "${{ inputs.query_source }}" == true ]]; then
+            cp worker/testdata/{history_receipt,query_source}_test.go cmd/evals/
+            gofmt -w cmd/evals/{history_receipt,query_source}_test.go
+            CGO_ENABLED=0 go test -mod=mod -c -o ../bin/source.test ./cmd/evals
+            ../bin/source.test -test.v -test.timeout=12m -test.run='^TestQuerySource$' | tee "$RUNNER_TEMP/source.log"
+            for side in go rust; do
+              grep -E "prototype to=$side .* credits=11 competing=false excluded=0" "$RUNNER_TEMP/source.log"
+              grep -E "prototype to=$side .* credits=10 competing=true excluded=0" "$RUNNER_TEMP/source.log"
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.receipt }}" == true || "$REDELIVER" == true ]]; then
             cp worker/testdata/history_receipt_test.go cmd/evals/
             gofmt -w cmd/evals/history_receipt_test.go
