@@ -63,3 +63,38 @@ three accepted and completed updates. The opposite listener replayed
 every update successfully. All 14 focused Rust tests passed after
 removing the Rust overlay. The runner reported two rustfmt line wraps,
 applied with these notes. No History or persistence changes were needed.
+
+## Signal IDs after a lost Frontend handler reply
+
+[Focused run 53043471690](https://github.com/auenkr/temporal-rs/actions/runs/53043471690)
+passed candidate `51176a34d` with driver `3eadecfa0` on
+`wip/dec31-check-signal-retry` using only terminal_business_ids. Jobs
+164248312603 and 164248313000 used Go and Rust History respectively.
+Each kept both Frontends alive. Count the 32 attempt pairs once since
+the driver's grep repeats summary lines. Success includes an explicitly
+checked behavioral difference with pinned Go `6f1263af4`.
+
+Enable EVALS_MIXED_HELD_UPDATE and EVALS_SIGNAL_RETRY_IDS and apply
+evals/scripts/frontend-signal-retry.py before building in Actions.
+The raw clients disable retries. Inside each public Frontend handler,
+record the ID after History success and return Unavailable on the first
+armed success. Require two attempts, a link identifying the final ID and
+run, and matching full histories from both listeners. The workflows use
+unpolled queues. Counts measure recorded signals, not worker processing.
+
+* All 16 supplied IDs, including non-UUID caller prefixes, survived both
+  attempts unchanged and had one event each.
+* Both Frontends forward an empty ordinary SignalWorkflowExecution ID
+  unchanged. History only deduplicates nonempty IDs. Each of the four
+  calls recorded two signals. Clients requiring deduplication must set IDs.
+* With no indexed fields, SignalWithStart generated a stable ID for each
+  create and existing-run call. All eight had one signal apiece.
+* With TemporalChangeVersion set on the existing run and an omitted ID,
+  Go clones the request before ValidateSignalWithStartRequest generates a
+  UUID. The handler retry clones the original again and records a second
+  signal with a new UUID. Rust generates once after authorization, so one
+  signal is recorded. Both History owners reproduced the same difference.
+  Keep Rust's existing duplicate protection. Matching this Go behavior
+  would introduce duplicate delivery. Supply a stable ID for equivalent
+  behavior across Frontends. This experiment does not cover independent
+  client retries, transport disconnects or indexed creation.

@@ -84,6 +84,9 @@ give the evidence needed to close a gap. Priorities below are rollout recommenda
 - [x] **History loss before admission.** [Four exact-ID retries](frontend-workflow-id-policies.md#history-failure-before-update-admission)
   started with zero execution rows and no pending wait. Each produced one
   durable completion with all observed wait entries accounted for.
+- [ ] **Indexed Signal-with-Start without an ID.** [Handler reply loss](frontend-start.md#signal-ids-after-a-lost-frontend-handler-reply)
+  produced two signals on Go and one on Rust for existing runs. Retain
+  Rust duplicate protection and require caller IDs for consistent delivery.
 - [x] **Update retry identity.** [Lost successful replies](frontend-start.md#update-ids-after-a-lost-committed-reply)
   reproduced five effects from three calls. After the Frontend fix, all four
   service combinations produced exactly three effects.
