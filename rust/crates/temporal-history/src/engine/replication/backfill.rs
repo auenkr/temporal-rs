@@ -600,7 +600,19 @@ impl WorkflowApi {
                             &branch.branch_token,
                         )
                     })
-                    .ok_or_else(|| Error::invalid_argument("Invalid pagination token."))?;
+                    .ok_or_else(|| {
+                        // Go decodes the branch before the storage cursor. Keep
+                        // rejecting well-formed identities absent from this run.
+                        use temporal_proto::temporal::server::api::persistence::v1::HistoryBranch;
+                        if HistoryBranch::decode(&branch.branch_token[..]).is_err() {
+                            Error::invalid_argument(concat!(
+                                "unable to parse branch token: error deserializing using Proto3 ",
+                                "encoding: proto:\u{a0}cannot parse invalid wire-format data"
+                            ))
+                        } else {
+                            Error::invalid_argument("Invalid pagination token.")
+                        }
+                    })?;
                 if keys::ENABLE_PAGINATION_TOKEN_BRANCH_VALIDATION
                     .get(&self.dynamic)
                     .get()

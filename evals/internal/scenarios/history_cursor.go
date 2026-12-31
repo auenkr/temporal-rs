@@ -29,6 +29,7 @@ type cursorFork struct {
 	nodes     map[int64][]byte
 	fork      []byte
 	switchTo  func(int32) error
+	replace   func(*historyspb.VersionHistories) error
 }
 
 func seedCursorFork(ctx context.Context, ns string, run client.WorkflowRun) (*cursorFork, error) {
@@ -111,6 +112,14 @@ COMMIT;`, "-v", "parent="+parent.BranchId, "-v", "fork="+branch.BranchId, "-v", 
 		return nil, fmt.Errorf("seed fork: %q %v", rows, err)
 	}
 	fixture.switchTo = func(index int32) error {
+		if index == fixture.histories.CurrentVersionHistoryIndex {
+			return fmt.Errorf("branch %d already current", index)
+		}
+		next := proto.Clone(fixture.histories).(*historyspb.VersionHistories)
+		next.CurrentVersionHistoryIndex = index
+		return fixture.replace(next)
+	}
+	fixture.replace = func(next *historyspb.VersionHistories) error {
 		previous, err := query(`SELECT encode(data,'hex') FROM executions` + key)
 		if err != nil {
 			return err
@@ -120,17 +129,17 @@ COMMIT;`, "-v", "parent="+parent.BranchId, "-v", "fork="+branch.BranchId, "-v", 
 			return err
 		}
 		current := &persistencepb.WorkflowExecutionInfo{}
-		if err := proto.Unmarshal(data, current); err != nil || !proto.Equal(current.VersionHistories, fixture.histories) || index == fixture.histories.CurrentVersionHistoryIndex {
+		if err := proto.Unmarshal(data, current); err != nil || !proto.Equal(current.VersionHistories, fixture.histories) {
 			return fmt.Errorf("unexpected pre-switch histories: %v, %v", current.VersionHistories, err)
 		}
-		current.VersionHistories.CurrentVersionHistoryIndex = index
+		current.VersionHistories = next
 		data, err = proto.Marshal(current)
 		if err != nil {
 			return err
 		}
 		rows, err := query(`UPDATE executions SET data=decode(:'updated','hex')`+key+` AND data=decode(:'old','hex') RETURNING 1`, "-v", "updated="+hex.EncodeToString(data), "-v", "old="+previous)
 		if err != nil || rows != "1" {
-			return fmt.Errorf("switch current branch to %d: %q %v", index, rows, err)
+			return fmt.Errorf("replace version histories: %q %v", rows, err)
 		}
 		fixture.histories = current.VersionHistories
 		return nil

@@ -1,7 +1,7 @@
 name: History raw V1 and V2 cursors
 on:
   push:
-    branches: [wip/history-raw-v2-paired, wip/m2-history-raw, wip/m2-history-thirteen, wip/history-raw-v2-switch, wip/m2-history-switch, wip/history-raw-v1-switch, wip/m2-history-raw-switches, wip/history-raw-stale-boundaries, wip/m2-history-boundaries, wip/history-raw-format, wip/m2-history-mixed, wip/m2-history-safety, wip/m2-reverse-guards]
+    branches: [wip/history-raw-v2-paired, wip/m2-history-raw, wip/m2-history-thirteen, wip/history-raw-v2-switch, wip/m2-history-switch, wip/history-raw-v1-switch, wip/m2-history-raw-switches, wip/history-raw-stale-boundaries, wip/m2-history-boundaries, wip/history-raw-format, wip/m2-history-mixed, wip/m2-history-safety, wip/m2-reverse-guards, t3/appointy-history-reverse-pagination]
   workflow_dispatch:
 permissions:
   contents: read

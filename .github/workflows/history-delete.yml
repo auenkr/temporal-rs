@@ -370,7 +370,7 @@ jobs:
           rustup toolchain install --no-self-update
           if [[ "$EVALS_SCENARIO" == history_raw_v2 ]]; then
             rustfmt --edition 2024 --check crates/temporal-history/src/engine/replication/backfill.rs
-            test -z "$(gofmt -l ../evals/internal/scenarios/history_raw_v2.go)"
+            test -z "$(gofmt -l ../evals/internal/scenarios/history_raw_v2.go ../evals/internal/scenarios/history_cursor.go)"
           fi
           if [[ "$EVALS_SCENARIO" == history_reverse ]]; then
             rustfmt --edition 2024 --check crates/temporal-history/src/engine/history_reverse.rs

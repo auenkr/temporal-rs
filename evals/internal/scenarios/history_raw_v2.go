@@ -294,6 +294,7 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 		snapshot *historyspb.VersionHistories
 	}
 	var readers []reader
+	var removed probe
 	for _, test := range probes {
 		readers = append(readers, reader{test, before})
 		fresh, err := read(test, after, nil, 1, 3)
@@ -301,6 +302,9 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 			return fmt.Errorf("%s concurrent first page: %w", test.version, err)
 		}
 		test.saved = fresh
+		if test.version == "V2" {
+			removed = test
+		}
 		readers = append(readers, reader{test, after})
 	}
 	advance := func(next, stopBefore int64, restore bool) error {
@@ -339,7 +343,75 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 		return err
 	}
 	fmt.Printf("concurrent raw on %s: V1/V2 branches %d and %d pinned across fork boundary and restore, four terminal streams\n", target, before.CurrentVersionHistoryIndex, after.CurrentVersionHistoryIndex)
-	return nil
+	// Remove only the sibling's mutable-state entry. Its nodes still exist,
+	// so Go can read them and Rust must enforce its live identity check.
+	index := before.CurrentVersionHistoryIndex
+	retained := &historyspb.VersionHistories{Histories: []*historyspb.VersionHistory{before.Histories[index]}}
+	if err := fixture.replace(retained); err != nil {
+		return err
+	}
+	if err := env.Cluster.SwapHistory(ctx, target); err != nil {
+		return err
+	}
+	conn, err := historyConn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	host := historyservice.NewHistoryServiceClient(conn)
+	reject := func(saved []byte, start int64, want string) error {
+		req := &adminservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Execution: execution, MaximumPageSize: 1, NextPageToken: saved, StartEventId: start, StartEventVersion: 10}
+		reply, err := host.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Request: req})
+		if reply.GetResponse() != nil || status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != want {
+			return fmt.Errorf("%s after pruning want %q, got %v, %v", target, want, reply, err)
+		}
+		return nil
+	}
+	var cursor tokenspb.RawHistoryContinuation
+	if err := proto.Unmarshal(removed.saved, &cursor); err != nil {
+		return err
+	}
+	cursor.VersionHistories.Histories[after.CurrentVersionHistoryIndex].BranchToken = []byte{0x80}
+	cursor.PersistenceToken = []byte("{")
+	broken, err := proto.Marshal(&cursor)
+	if err != nil {
+		return err
+	}
+	if err := reject(broken, -1, "Invalid FirstEventId and NextEventId combination."); err != nil {
+		return err
+	}
+	if err := reject(broken, 4, "Invalid pagination token."); err != nil {
+		return err
+	}
+	if err := reject(broken, 0, "unable to parse branch token: error deserializing using Proto3 encoding: proto:\u00a0cannot parse invalid wire-format data"); err != nil {
+		return err
+	}
+	if target == cluster.Rust {
+		if err := reject(removed.saved, 0, "Invalid pagination token."); err != nil {
+			return err
+		}
+	} else if _, err := read(removed, after, removed.saved, 3, 0); err != nil {
+		return fmt.Errorf("Go removed sibling: %w", err)
+	}
+	for _, test := range probes {
+		if test.version != "V2" {
+			continue
+		}
+		stale, err := staleRawBranch(test.saved, int(index))
+		if err != nil {
+			return err
+		}
+		for _, saved := range [][]byte{test.saved, stale} {
+			if _, err := read(test, before, saved, 3, 0); err != nil {
+				return fmt.Errorf("%s retained branch %d: %w", target, index, err)
+			}
+		}
+	}
+	fmt.Printf("V2 pruning on %s: retained %d exact and stale, removed %d and error precedence checked\n", target, index, after.CurrentVersionHistoryIndex)
+	if err := fixture.replace(after); err != nil {
+		return err
+	}
+	return env.Cluster.SwapHistory(ctx, target)
 }
 
 var rawDiagnosticFields = regexp.MustCompile(`"([^"\\]|\\.)*"|  (histories|items|version):`)
