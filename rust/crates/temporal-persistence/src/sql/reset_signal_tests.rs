@@ -303,6 +303,10 @@ async fn mysql_continue_as_new_rollback() {
         (15, true, true, true),
         (16, false, true, true),
         (17, true, false, false),
+        (31, false, false, false),
+        (32, true, false, false),
+        (33, false, false, false),
+        (34, true, false, false),
     ] {
         db.exec("INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')", vec![shard_id.into(), vec![0u8].into()]).await.unwrap();
         check_continue(&store, shard_id, guarded, takeover, retry).await;
@@ -416,6 +420,26 @@ async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool,
             store.update_workflow_execution(request).await
         }
     };
+    if shard_id >= 31 {
+        let dir = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap());
+        let gate = dir.join(shard_id.to_string());
+        request.update_workflow_mutation.db_record_version = 2;
+        COMMIT_GATE.scope(gate.clone(), write(&request)).await.unwrap();
+        wait_for_gate(&gate.with_extension("taken")).await;
+        assert_eq!(counts().await, [2, 2, 1]);
+        assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, successor);
+        // Only the new owner may advance the successor.
+        let next = request.new_workflow_snapshot.take().unwrap();
+        request.update_workflow_new_events.clear();
+        request.new_workflow_new_events.clear();
+        request.update_workflow_mutation.run_id = next.run_id;
+        request.update_workflow_mutation.execution_state = next.execution_state;
+        assert!(matches!(write(&request).await, Err(PersistenceError::ShardOwnershipLost { .. })));
+        request.range_id = 11;
+        write(&request).await.unwrap();
+        std::fs::write(gate.with_extension("done"), []).unwrap();
+        return;
+    }
     let error = write(&request).await.unwrap_err();
     assert!(
         matches!(
@@ -438,4 +462,26 @@ async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool,
         assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, successor);
         assert_eq!(store.get_workflow_execution(&key).await.unwrap().db_record_version, 2);
     }
+}
+
+tokio::task_local! {
+    static COMMIT_GATE: std::path::PathBuf;
+}
+
+pub(super) async fn before_continue_commit() {
+    if let Ok(gate) = COMMIT_GATE.try_with(Clone::clone) {
+        std::fs::write(gate.with_extension("ready"), []).unwrap();
+        wait_for_gate(&gate.with_extension("release")).await;
+    }
+}
+
+async fn wait_for_gate(path: &std::path::Path) {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {}", path.display()));
 }

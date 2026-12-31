@@ -3,6 +3,7 @@ package mysqlcontinue
 import (
 	"database/sql"
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -23,6 +24,8 @@ import (
 )
 
 func TestMySQLContinue(t *testing.T) {
+	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
+	require.NotEmpty(t, os.Getenv("CONTINUE_GATE"))
 	ctx := t.Context()
 	db, err := sql.Open("mysql", "root:temporal@tcp(127.0.0.1:33306)/reset_fences")
 	require.NoError(t, err)
@@ -53,7 +56,12 @@ func TestMySQLContinue(t *testing.T) {
 			DBRecordVersion: 1, NextEventID: 6,
 		}
 	}
-	for _, shard := range []int32{21, 23} {
+	deadlocks := deadlockCount(t, db)
+	for _, shard := range []int32{31, 32, 33, 34} {
+		overlap(t, db, shard, shard >= 33, shard%2 == 0)
+		awaitFile(t, shard, "done")
+	}
+	for _, shard := range []int32{21, 23, 41, 43} {
 		_, err := db.ExecContext(ctx, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, X'00', 'Proto3')", shard)
 		require.NoError(t, err)
 		_, err = store.CreateWorkflowExecution(ctx, &p.InternalCreateWorkflowExecutionRequest{
@@ -79,6 +87,26 @@ func TestMySQLContinue(t *testing.T) {
 			},
 			UpdateWorkflowNewEvents: node(6), NewWorkflowSnapshot: &next, NewWorkflowNewEvents: node(1),
 		}
+		if shard >= 41 {
+			req.UpdateWorkflowMutation.DBRecordVersion = 2
+			gated, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn}, logger, serializer)
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() { done <- gated.UpdateWorkflowExecution(ctx, req) }()
+			overlap(t, db, shard, shard == 43, false)
+			require.NoError(t, <-done)
+			req.NewWorkflowSnapshot = nil
+			req.UpdateWorkflowNewEvents, req.NewWorkflowNewEvents = nil, nil
+			req.UpdateWorkflowMutation.RunID = next.RunID
+			req.UpdateWorkflowMutation.ExecutionState = next.ExecutionState
+			req.UpdateWorkflowMutation.ExecutionStateBlob = next.ExecutionStateBlob
+			require.ErrorAs(t, store.UpdateWorkflowExecution(ctx, req), new(*p.ShardOwnershipLostError))
+			req.RangeID = 11
+			require.NoError(t, store.UpdateWorkflowExecution(ctx, req))
+			compare(t, db, shard, shard-10, false)
+			compare(t, db, shard, shard-9, false)
+			continue
+		}
 		if shard == 21 {
 			require.ErrorAs(t, store.UpdateWorkflowExecution(ctx, req), new(*p.WorkflowConditionFailedError))
 			compare(t, db, shard, 11, false)
@@ -99,6 +127,7 @@ func TestMySQLContinue(t *testing.T) {
 			compare(t, db, shard, 16, false)
 		}
 	}
+	require.Equal(t, deadlocks, deadlockCount(t, db), "unexpected InnoDB deadlock")
 }
 
 // Compare every persisted column except the fixture's shard key. Scan into

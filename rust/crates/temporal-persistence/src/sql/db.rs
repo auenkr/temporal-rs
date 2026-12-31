@@ -697,6 +697,10 @@ impl Tx<'_> {
         use PersistenceError as E;
         match result {
             Ok(v) => {
+                #[cfg(test)]
+                if op == "UpdateWorkflowExecution" {
+                    super::reset_signal_tests::before_continue_commit().await;
+                }
                 self.commit()
                     .await
                     .map_err(|e| convert_sql_error(op, "failed to commit transaction", e))?;

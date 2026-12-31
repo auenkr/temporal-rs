@@ -31,3 +31,26 @@ Guarded Rust keeps none. All retain only the unchanged predecessor and
 its current pointer. Successful retries converge on two executions, two
 nodes, one tree and the successor pointer. Go's MySQL session enables
 clientFoundRows for replaying identical history upserts.
+
+## Concurrent takeover
+
+The same isolated selector also exercises two overlapping schedules on
+the disposable MySQL 8.4 service. Go wraps the shard transaction's Commit
+and Rust uses a test-only task-local gate. Both stop after all execution
+writes. File signals coordinate clients, and Performance Schema must
+confirm lock contention before the test releases either barrier.
+
+| Wait observed | Go | Ordinary Rust | Guarded Rust |
+| --- | --- | --- | --- |
+| takeover waiting on the writer's shard record before commit | 41 | 31 | 32 |
+| issued COMMIT pending and takeover waiting for global write access | 43 | 33 | 34 |
+
+The second schedule uses FLUSH TABLES WITH READ LOCK on a dedicated
+connection in the disposable Actions service only. It demonstrates a
+server-blocked COMMIT. The first schedule separately proves shard locking
+without a global barrier. A third connection checks visibility while blocked.
+The takeover transaction checks the successor pointer, both runs, both
+history nodes and the tree before committing range 11. A stale range-10
+successor update must fail, then range 11 must advance the successor.
+All four tables must match Go after recovery, with no InnoDB deadlock
+counter increase. These are controlled orderings, not a load test.

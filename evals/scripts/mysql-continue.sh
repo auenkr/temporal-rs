@@ -1,9 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
+[[ ${GITHUB_ACTIONS:-} == true && ${RESET_FENCE_STORE:-} == mysql8 ]]
 repo=$PWD
-cd rust
-cargo test --locked -p temporal-persistence sql::reset_signal_tests::mysql_continue_as_new_rollback -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/continue.log"
-grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/continue.log"
+export CONTINUE_GATE
+CONTINUE_GATE=$(mktemp -d)
+trap 'rm -rf "$CONTINUE_GATE"' EXIT
 cd "$repo/go"
-go test -count=1 -v -timeout 10m "$repo/evals/history/testdata/mysql-continue/continue_test.go" | tee "$RUNNER_TEMP/continue-go.log"
+go test -c -o "$CONTINUE_GATE/compare" "$repo"/evals/history/testdata/mysql-continue/*_test.go
+cd "$repo/rust"
+cargo test --locked -p temporal-persistence sql::reset_signal_tests::mysql_continue_as_new_rollback -- --ignored --exact --nocapture >"$RUNNER_TEMP/continue.log" 2>&1 &
+writer=$!
+trap 'kill "$writer" 2>/dev/null || true; cat "$RUNNER_TEMP/continue.log"; rm -rf "$CONTINUE_GATE"' EXIT
+until [[ -f "$CONTINUE_GATE/31.ready" ]]; do
+  kill -0 "$writer" || exit 1
+  sleep 0.2
+done
+"$CONTINUE_GATE/compare" -test.v -test.timeout=5m | tee "$RUNNER_TEMP/continue-go.log"
+wait "$writer"
+grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/continue.log"
 grep -F -- '--- PASS: TestMySQLContinue ' "$RUNNER_TEMP/continue-go.log"
