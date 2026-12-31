@@ -215,3 +215,46 @@ Sequential replay during backoff and after closure also passed.
 
 These are single observations per setting. Formatting and Go vet passed.
 No production or schema changes were needed.
+
+## Distinct request IDs on the same delayed workflow
+
+Add EVALS_SWS_DISTINCT=true to the mixed fixture. Four callers each
+provide a different request ID, identity, start input, signal name and
+signal input for one fresh workflow ID. Two calls target each listener.
+The first signal must belong to the sole Started=true response and its
+start input must be the one recorded. Require a common run and first
+execution run ID, plus a request-specific signal link in every response.
+Match the four recorded signals by request ID and verify each name,
+identity and payload once. Caller index does not establish commit order.
+
+Under the default setting, the first additional signal wakes the run.
+The expected prefix is Started, Signaled, Signaled, TaskScheduled,
+Signaled, Signaled. With backoff enabled the prefix is Started and four
+Signaled events. The timer then schedules the first task as event 6.
+In both cases the worker sees the entire prefix, starts task event 7
+and finishes with TaskCompleted and ExecutionCompleted at 8 and 9.
+
+Replay all four requests on their opposite listeners before polling and
+after completion. The creator's reply must retain Started=true. The
+others must retain Started=false. Each reply must match its original
+protobuf and each replay group must leave current history unchanged.
+Check both Frontends' final histories and one PostgreSQL execution with
+next_event_id=10 and the winning create_request_id on the current row.
+
+[Focused run 52992794662](https://github.com/auenkr/temporal-rs/actions/runs/52992794662)
+verified d1b6d81b5 via 6808cf68e. All four bursts passed with one
+durable run, four signals and nine events each. All 32 cross-listener
+replays matched. Go formatting and vet passed.
+
+| Shared History | Backoff | Common client overlap (ms) | TaskScheduled event | Elapsed | Signal caller order |
+| --- | --- | ---: | ---: | ---: | --- |
+| Go | default | 8.263081 | 4 | 9.624660 ms | 0, 2, 1, 3 |
+| Go | enabled | 6.349519 | 6 | 10.001898685 s | 0, 2, 3, 1 |
+| Rust | default | 15.616855 | 4 | 63.301819 ms | 2, 0, 3, 1 |
+| Rust | enabled | 13.985717 | 6 | 10.003134018 s | 0, 2, 1, 3 |
+
+Even callers used Go, odd callers Rust. All observed creators used Go
+Frontend. This verifies Rust as a concurrent signaler and as the peer
+replaying the winning request, but does not establish a Rust Frontend
+win in a distinct-ID mixed burst. The timing check measures client RPC
+overlap only. No production changes were indicated.
