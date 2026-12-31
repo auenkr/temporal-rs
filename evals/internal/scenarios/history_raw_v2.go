@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/server/api/adminservice/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	persistencepb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -260,6 +261,39 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 		}
 		if err := rawTokenPrecedence(ctx, ns, execution, alternate, test.version, test.saved, before); err != nil {
 			return fmt.Errorf("%s validation on %s: %w", test.version, target, err)
+		}
+		if test.version == "V2" {
+			// Keep the saved tree/branch IDs, range and storage cursor. Simulate
+			// outdated metadata for the branch that is no longer current.
+			var cursor tokenspb.RawHistoryContinuation
+			if err := proto.Unmarshal(test.saved, &cursor); err != nil {
+				return err
+			}
+			index := before.CurrentVersionHistoryIndex
+			selected := cursor.VersionHistories.Histories[index]
+			var branch persistencepb.HistoryBranch
+			if err := proto.Unmarshal(selected.BranchToken, &branch); err != nil {
+				return err
+			}
+			if index == 1 {
+				branch.Ancestors = nil // Event 3 requires the restored ancestor.
+			} else {
+				// The root has no ancestors. Add an unknown metadata field.
+				branch.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
+			}
+			metadata, err := proto.Marshal(&branch)
+			if err != nil || bytes.Equal(metadata, selected.BranchToken) {
+				return fmt.Errorf("expected changed branch metadata: %v", err)
+			}
+			selected.BranchToken = metadata
+			stale, err := proto.Marshal(&cursor)
+			if err != nil {
+				return err
+			}
+			if _, err := read(test, before, stale, 3, 0); err != nil {
+				return fmt.Errorf("V2 metadata refresh on %s: %w", target, err)
+			}
+			fmt.Printf("V2 refresh on %s: saved branch %d restored, events 3..5 verified\n", target, index)
 		}
 		if _, err := read(test, before, test.saved, 3, 0); err != nil {
 			return fmt.Errorf("%s saved cursor on %s: %w", test.version, target, err)

@@ -368,6 +368,10 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          if [[ "$EVALS_SCENARIO" == history_raw_v2 ]]; then
+            rustfmt --edition 2024 --check crates/temporal-history/src/engine/replication/backfill.rs
+            test -z "$(gofmt -l ../evals/internal/scenarios/history_raw_v2.go)"
+          fi
           if [[ "$EVALS_SCENARIO" == history_reverse ]]; then
             rustfmt --edition 2024 --check crates/temporal-history/src/engine/history_reverse.rs
             test -z "$(gofmt -l ../evals/internal/scenarios/history_reverse*.go)"
