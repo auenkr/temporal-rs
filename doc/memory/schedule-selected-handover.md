@@ -317,3 +317,12 @@ Only its head starts; the rest stay deferred. The instrumented
 checks generation identities even as completion sorting rotates the queue.
 The eval checks FIFO order, predecessor close times, distinct run IDs,
 exact target counts, budget, conflict token and an exhausted fifth wake.
+
+[Focused Actions run 52871271018](https://github.com/auenkr/temporal-rs/actions/runs/52871271018)
+passed on `eab0defe6` (PostgreSQL, one iteration). Go→Rust and Rust→Go
+matched Go→Go: both queued requests survived takeover unchanged. Tick four
+reported three deferred, three actions remaining, one execution and zero
+skips. Release completed all four runs in nominal order with each successor
+linked to its predecessor's close time. Tick five retained the same four
+distinct run IDs, zero budget and four token increments. This verifies the
+bounded timer fixture, not unrestricted production BUFFER_ALL schedules.
