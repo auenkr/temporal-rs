@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -328,10 +329,16 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		connection = r.outbound.next.Add(1)
 	}
 	var stream int32
-	if r.reverseReport != nil && firstShard {
+	var reverseShard int
+	if r.reverseReport != nil && (firstShard || os.Getenv("RAW_MULTI_READY") == "true") {
+		server := strings.Join(md.Get("temporal-server-shard-id"), "")
+		reverseShard, err = strconv.Atoi(server)
+		if err != nil || reverseShard < 1 || reverseShard > 4 || server != strings.Join(md.Get("temporal-client-shard-id"), "") {
+			return fmt.Errorf("unexpected reverse shard mapping %s", server)
+		}
 		stream = r.streams.Add(1)
-		r.reverseReport(rawReport{Kind: "reverse-open", Stream: stream})
-		defer r.reverseReport(rawReport{Kind: "reverse-close", Stream: stream})
+		r.reverseReport(rawReport{Kind: "reverse-open", Stream: stream, Shard: reverseShard})
+		defer r.reverseReport(rawReport{Kind: "reverse-close", Stream: stream, Shard: reverseShard})
 	}
 	if (r.disconnect != nil || r.buffered != nil || r.cleanup != nil) && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
 		stream = r.streams.Add(1)
@@ -460,9 +467,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if up.Send(req) != nil {
 				return
 			}
-			if r.reverseReport != nil && firstShard {
+			if reverseShard != 0 {
 				state := req.GetSyncReplicationState()
-				r.reverseReport(rawReport{Kind: "reverse-ack", Stream: stream, ID: max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())})
+				r.reverseReport(rawReport{Kind: "reverse-ack", Stream: stream, Shard: reverseShard, ID: max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())})
 			}
 		}
 	}()
@@ -658,11 +665,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") {
 					r.resetID.Store(task.SourceTaskId)
 				}
+				if reverseShard > 1 && strings.HasPrefix(a.GetWorkflowId(), "ready-shard-") {
+					r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: a.RunId})
+				}
 				if !strings.HasPrefix(a.GetWorkflowId(), "gap-") {
 					continue
 				}
 				if r.firstID.CompareAndSwap(0, task.SourceTaskId) && r.reverseReport != nil && firstShard {
-					r.reverseReport(rawReport{Kind: "reverse-task", ID: task.SourceTaskId, Run: a.RunId})
+					r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: a.RunId})
 				}
 				if os.Getenv("GAP_ORDER") != "catchup" {
 					select {

@@ -1236,6 +1236,11 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				if err != nil {
 					return err
 				}
+				if os.Getenv("RAW_MULTI_READY") == "true" && successor == "retry" {
+					if err := standby.terminal.reverse.seedHealthy(ctx, standby, active, name, takeover.RunId); err != nil {
+						return err
+					}
+				}
 				events := closed.GetEvents()
 				if standby.reverse != nil {
 					run := proto.Clone(takeover).(*commonpb.WorkflowExecution)

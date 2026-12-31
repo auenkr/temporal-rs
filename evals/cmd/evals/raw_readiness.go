@@ -104,6 +104,11 @@ func (r *rawProcess) checkReconnect(ctx context.Context, standby *restoreCluster
 	if err != nil {
 		return err
 	}
+	if r.targets[0] != 0 {
+		if err := r.waitAll(ctx, standby, false); err != nil {
+			return err
+		}
+	}
 	if err := r.stop(); err != nil {
 		return err
 	}
@@ -119,6 +124,11 @@ func (r *rawProcess) checkReconnect(ctx context.Context, standby *restoreCluster
 	}
 	if _, err := r.waitCover(ctx, standby, target); err != nil {
 		return err
+	}
+	if r.targets[0] != 0 {
+		if err := r.waitAll(ctx, standby, false); err != nil {
+			return err
+		}
 	}
 	stale, err = r.sample(ctx, standby, old)
 	if err != nil || stale.ready(target) || stale.fresh {
