@@ -439,3 +439,17 @@ passed at `3865f9284` for Go→Go, Go→Rust and Rust→Go. Each recorded one
 cancel request (event 3), one deferred start and one remaining action at
 tick 2. Replacement started after canceled close by 12.46 ms (Go→Rust)
 and 11.38 ms (Rust→Go). Tick 3 retained exactly two runs and zero budget.
+
+## CANCEL_OTHER restart before cancellation closes
+
+`scheduler_timer_cancel_restart` stops History after the cancellation RPC
+is acknowledged (request event 3), with the worker still stopped and the
+leader still open. This tests pending workflow cancellation, not an unsent
+RPC. On restart, recheck the same leader, unchanged deferred request, one
+execution and one remaining action before starting the worker.
+
+[Focused run 52895846457](https://github.com/auenkr/temporal-rs/actions/runs/52895846457)
+passed at `a1a341d7b`. Replacement started 17.59 ms after canceled close
+on Go→Go and 19.05 ms after close on Rust→Rust. Both retained exactly one
+cancellation request and two distinct runs through tick 3 with zero budget.
+No production guard changes were needed.

@@ -65,7 +65,8 @@ impl MutableState {
             self.apply_batch(request_id, batch, &mut new_run_id, closed)?;
         }
         if let Some(snapshot) = closed {
-            if self.execution_state.status() == Status::Terminated {
+            let status = self.execution_state.status();
+            if matches!(status, Status::Terminated | Status::TimedOut) {
                 self.mark_next_user_timer()?;
             }
             let timers = self.pending.timers().items();
@@ -186,7 +187,33 @@ impl MutableState {
                 self.apply_signal_external_initiated(batch_id, event, signal.request_id.clone());
                 continue;
             }
+            if closed.is_some() {
+                let invalid = || Error::invalid_argument("invalid snapshot timer link");
+                let ended = match event.event_type() {
+                    EventType::TimerFired => {
+                        let fire = TimerFiredEventAttributes::of(event)?;
+                        let next = self.mark_next_user_timer()?.ok_or_else(invalid)?;
+                        if next.event_id != fire.started_event_id {
+                            return Err(invalid());
+                        }
+                        Some((&fire.timer_id, fire.started_event_id))
+                    }
+                    EventType::TimerCanceled => {
+                        let cancel = TimerCanceledEventAttributes::of(event)?;
+                        Some((&cancel.timer_id, cancel.started_event_id))
+                    }
+                    _ => None,
+                };
+                if let Some((id, started)) = ended
+                    && self.pending.timer(id).map(|row| row.started_event_id) != Some(started)
+                {
+                    return Err(invalid());
+                }
+            }
             self.apply_event(request_id, batch_id, event, new_run_id)?;
+            if closed.is_some() && event.event_type() == EventType::WorkflowTaskScheduled {
+                self.mark_next_user_timer()?;
+            }
         }
         Ok(())
     }
