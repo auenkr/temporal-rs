@@ -110,3 +110,37 @@ The logs show both exits before either launch on all four outages.
 
 No Rust correction was indicated. Only History processes were down together.
 The relay, Frontends and disposable PostgreSQL databases remained available.
+
+## Fresh forward relay during joint downtime
+
+[Focused Actions 53053187034](https://github.com/auenkr/temporal-rs/actions/runs/53053187034)
+passed at `559ab75ce` from `16cda5128`. Select `relay_restart` for this
+isolated two-lane fixture. The eval starts the forward relay as a separate
+process. On each outage it reaps standby History, waits for RPC cancellation,
+reaps active History, then kills and reaps the relay and drains observations.
+It reads the durable checkpoint with all three down. A new relay binds the
+same loopback address before source and standby start in that order.
+
+Each relay opens its own upstream connection, identifies the event 4 task
+from the live stream, drops streamed event 3 and returns an empty terminal
+page on its first (2,4) fetch. Its retry waits for a release byte on stdin.
+Only the last relay gets that byte. The controller collects observations
+on a separate pipe, including early acknowledgements and the expected raw
+page for comparison against a direct source read. It supplies no saved
+page, task ID, queue position or stream state to any replacement. Reusing
+the address is necessary because the cluster registration survives.
+
+- Go relay PIDs 6331, 6616 and 6743 rediscovered task 1048594. The inclusive
+  reader stayed at 1048594. Recovered wire and durable positions were 3145728.
+- Mixed relay PIDs 6692, 6952 and 7084 rediscovered task 1048647. The Go →
+  Rust → Go source recorded offline and reopened checkpoints of 1048576
+  then 1048647. The Rust → Go → Rust receiver recovered with wire position
+  3145748 and persisted position 3145728. Both covered the task after release.
+- Each lane made six fetches. Every receiver expected event 3 with version
+  tip 2 before release. No observed acknowledgement passed the gap early.
+  Both checked linked histories and mutable state after two duplicate replays.
+
+The controller, reverse relay, Frontends, supporting services and disposable
+PostgreSQL databases stay live. This exercises loss of all forward relay and
+History process memory, not a full infrastructure outage. No Rust change
+was indicated.
