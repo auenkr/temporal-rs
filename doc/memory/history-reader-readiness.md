@@ -506,3 +506,33 @@ The retry caused the additional append. Transport retransmission alone
 produced no duplicate published events. The Worker started after recovery,
 so this does not cover in-flight activity handoff or remote side effects.
 The fixture uses disposable runner storage. No service changes were needed.
+
+## In-flight activity across promotion and repeated completion ACK loss
+
+[Actions 53033433657](https://github.com/auenkr/temporal-rs/actions/runs/53033433657)
+at `c6ea71c65` passed all four History pairings with `reader_inflight=true`.
+An additional shard-1 workflow used real activity polling and completion
+RPCs. Both databases held the started attempt and heartbeat before namespace
+promotion. The poller recorded an effect and reported failure through the
+new owner using the original token. Attempt 2 retained the heartbeat.
+Attempt 1 completion returned NotFound while attempt 2 was running. Both
+tokens returned NotFound after completion retransmission.
+
+The relay dropped two ACKs covering the actual completion task. Three
+deliveries left the receiver's row versions unchanged. Both histories
+retained eight events with one version-2 completion for schedule 5,
+attempt 2 and the expected result, followed by one workflow task schedule.
+The fixture checked again after restart. The two attempts appended twice
+but the run/activity key kept only attempt 1's claim. The separate SDK
+Worker control and replay passed too. Effects are synced runner files.
+
+**Timing remains different.** Both promoted Go owners started the retry
+about 34.995 seconds before its scheduled time. Both promoted Rust owners
+started about 7 ms after it. See history-activity-inactive.md for earlier
+observations of stale transfer dispatch with default stamps. This fixture
+does not establish the cause or require equal retry timing.
+
+The first probe assumed three nodes. Both implementations persisted nodes
+1, 3, 4 and 6. The second probe encountered an empty poll on promotion.
+The final fixture requires the exact four boundaries and permits up to
+three polls within 90 seconds, validating the first actual delivery.
