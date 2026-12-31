@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -18,6 +19,13 @@ import (
 // Use three distinct executions with the same business ID. A missing division
 // predicate must be observable even if the frontend returns only one page.
 func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
+	rustHistory := os.Getenv("CHASM_RUST_HISTORY") == "true"
+	historyPID := c.PIDs()["history"]
+	if rustHistory {
+		if err := verifyHistoryProducer(historyPID); err != nil {
+			return err
+		}
+	}
 	ns := "business-" + uuid.NewString()
 	// Stay below the default namespace visibility quota on both frontends,
 	// including while waiting for the workflow control to become visible.
@@ -83,7 +91,32 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	if err := checkBusinessIDs(ctx, wf.NewWorkflowServiceClient(rustConn), ns, run, targets); err != nil {
 		return fmt.Errorf("production Rust frontend: %w", err)
 	}
+	if rustHistory {
+		if historyPID != after["history"] {
+			return fmt.Errorf("History changed while creating visibility records")
+		}
+		if err := verifyHistoryProducer(historyPID); err != nil {
+			return err
+		}
+		fmt.Printf("Rust History producer verified across frontend replacement, pid %d\n", historyPID)
+	}
 	fmt.Printf("Rust frontend verified same run IDs and division isolation, frontend pid %d -> %d\n", before["frontend"], after["frontend"])
+	return nil
+}
+
+// The focused Linux runner uses the production temporal-server binary for both roles.
+func verifyHistoryProducer(pid int) error {
+	binary, err := os.Stat(os.Getenv("NAMESPACE_FRONTEND"))
+	if err != nil {
+		return err
+	}
+	history, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(binary, history) {
+		return fmt.Errorf("History pid %d is not the production Rust server", pid)
+	}
 	return nil
 }
 
