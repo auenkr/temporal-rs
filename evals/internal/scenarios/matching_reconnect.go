@@ -64,7 +64,7 @@ func (e *Env) prepareReconnect(ctx context.Context, route func(string, string, s
 // drain. The latter must have a root receipt and a clean empty cancellation.
 func (p *reconnectProbe) preload(ctx context.Context, root, child matching.MatchingServiceClient) error {
 	trial := os.Getenv("MATCHING_RECONNECT_TRIAL")
-	if os.Getenv("MATCHING_RECONNECT_DIRECT") != "true" && trial != "2" && trial != "4" {
+	if os.Getenv("MATCHING_RECONNECT_BACKLOG") != "true" && os.Getenv("MATCHING_RECONNECT_DIRECT") != "true" && trial != "2" && trial != "4" {
 		return nil
 	}
 	probe := pollProbe{root, p.env.Namespace, p.ns, &tq.TaskQueue{Name: p.queue, Kind: enums.TASK_QUEUE_KIND_NORMAL}, enums.TASK_QUEUE_TYPE_WORKFLOW}

@@ -234,6 +234,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			}
 		}
 		var early, direct *reconnectProbe
+		var batch *reconnectBatch
 		if drainingPollRoot() {
 			early, err = e.prepareReconnect(ctx, routeFor, rootAddr, childAddr)
 			if err != nil {
@@ -242,6 +243,12 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			defer early.env.Close()
 			if err := early.preload(ctx, hosts[rootAddr], hosts[childAddr]); err != nil {
 				return fmt.Errorf("early queue preload: %w", err)
+			}
+			if os.Getenv("MATCHING_RECONNECT_BACKLOG") == "true" {
+				batch, err = early.queueBatch(ctx)
+				if err != nil {
+					return err
+				}
 			}
 			if os.Getenv("MATCHING_RECONNECT_DIRECT") == "true" {
 				direct, err = e.prepareReconnect(ctx, routeFor, rootAddr, childAddr)
@@ -283,19 +290,29 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 		if pollPair == "rust-go" {
 			next = cluster.Rust
 		}
-		if err := peer.ReplaceMatchingPeer(next, previous); err != nil {
+		rejoin := func(pid int) error {
+			if err := peer.ReplaceMatchingPeer(next, pid); err != nil {
+				return err
+			}
+			if err := membership(2); err != nil {
+				return err
+			}
+			if err := e.Cluster.WaitHistoryMatching(ctx, 2); err != nil {
+				return err
+			}
+			return eventually(ctx, 45*time.Second, checkOwners)
+		}
+		if err := rejoin(previous); err != nil {
 			return err
 		}
-		if err := membership(2); err != nil {
-			return err
-		}
-		if err := e.Cluster.WaitHistoryMatching(ctx, 2); err != nil {
-			return err
-		}
-		if err := eventually(ctx, 45*time.Second, checkOwners); err != nil {
-			return err
-		}
-		if drainingPollRoot() {
+		if batch != nil {
+			if err := batch.drain(ctx, hosts[childAddr], pollPair); err != nil {
+				return err
+			}
+			if err := eventually(ctx, 30*time.Second, func() error { return client.checkRootConnection(ctx) }); err != nil {
+				return err
+			}
+		} else if drainingPollRoot() {
 			if err := early.compareRoutes(ctx, direct, client, hosts[rootAddr], hosts[childAddr], pollPair, drainStart); err != nil {
 				return err
 			}
@@ -316,6 +333,22 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			if err := client.comparePollMetrics(ctx, pollPair, "go-go", role, 5); err != nil {
 				return fmt.Errorf("%s %s after rejoin: %w", pollPair, role, err)
 			}
+		}
+		if batch != nil {
+			pid := peer.PIDs()["matching"]
+			if err := peer.StopService("matching"); err != nil {
+				return err
+			}
+			if err := membership(1); err != nil {
+				return err
+			}
+			if err := e.Cluster.WaitHistoryMatching(ctx, 1); err != nil {
+				return err
+			}
+			if err := rejoin(pid); err != nil {
+				return err
+			}
+			return batch.verifyRestart(ctx, hosts[rootAddr], pollPair)
 		}
 		return nil
 	}
@@ -678,6 +711,10 @@ func awaitMatchingRows(ctx context.Context, ns, name string, runs []client.Workf
 
 // Read the exact persisted tasks, independent of the owner's checkpointed estimate.
 func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRun, seen map[string]string) (string, error) {
+	return matchingRowsForLayout(ctx, ns, name, runs, seen, false)
+}
+
+func matchingRowsForLayout(ctx context.Context, ns, name string, runs []client.WorkflowRun, seen map[string]string, rootOnly bool) (string, error) {
 	rows, err := chainSQL(ctx, name, `SELECT encode(task_queue_id,'hex'),task_id,encode(data,'hex'),store FROM (
  SELECT task_queue_id,task_id,data,'priority' AS store FROM tasks UNION ALL
  SELECT task_queue_id,task_id,data,'fair' FROM tasks_v2
@@ -737,7 +774,11 @@ func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRu
 		fmt.Println("incomplete SQL snapshot", counts, "missing", len(pending))
 		return "", fmt.Errorf("%w: missing %d tasks: %v", errPendingDispatch, len(pending), counts)
 	}
-	if len(pending) != 0 || counts[0] == 0 || counts[1] == 0 {
+	if rootOnly {
+		if len(pending) != 0 || counts[0] != len(runs) {
+			return "", fmt.Errorf("expected %d root tasks, got %v", len(runs), counts)
+		}
+	} else if len(pending) != 0 || counts[0] == 0 || counts[1] == 0 {
 		return "", fmt.Errorf("missing %d tasks or no split delivery: %v", len(pending), counts)
 	}
 	fmt.Println("exact stored task identities by partition", counts)
