@@ -1,5 +1,6 @@
 """One loopback TCP relay per Worker, cut together without scripted RPC errors."""
 import asyncio
+import faulthandler
 import json
 import os
 from pathlib import Path
@@ -78,9 +79,11 @@ class Relay:
 
 
 async def trial(profile, reopen):
+    print('starting', profile, flush=True)
     group = [Relay(policy, i, profile) for i in range(N) for policy in POLICIES]
     try:
         await asyncio.gather(*(r.start() for r in group))
+        print('launched', profile, flush=True)
         async with asyncio.timeout(18):
             while not all(r.events['ready'] and r.events['stored1'] for r in group):
                 for r in group:
@@ -89,6 +92,7 @@ async def trial(profile, reopen):
                 await asyncio.sleep(.02)
         await asyncio.sleep(.3)
         cut = now()
+        print('cut', profile, cut, flush=True)
         for r in group:
             r.cut()
         await asyncio.sleep(10)
@@ -97,6 +101,7 @@ async def trial(profile, reopen):
         await asyncio.sleep(reopen)
         await asyncio.gather(*(r.listen() for r in group))
         up = now()
+        print('up', profile, up, flush=True)
         await asyncio.sleep(max(0, 11.5 - reopen))
         # Observe the entire final-heartbeat deadline. The later activity
         # failure report may still be retrying through the same transport.
@@ -122,13 +127,15 @@ async def trial(profile, reopen):
                   'reconnected', sum(any(t >= cut for t in e['connect']) for e in rows), flush=True)
         (TMP / f'{profile}.json').write_text(json.dumps(dict(cut=cut, up=up, workers=[dict(policy=r.policy, **r.events) for r in group])))
     finally:
+        print('cleanup', profile, flush=True)
         for r in group:
             if hasattr(r, 'server'):
                 r.cut()
             if hasattr(r, 'proc') and r.proc.returncode is None:
                 r.proc.kill()
-        await asyncio.gather(*(r.proc.wait() for r in group if hasattr(r, 'proc')))
-        await asyncio.gather(*(r.reader for r in group if hasattr(r, 'reader')))
+        async with asyncio.timeout(5):
+            await asyncio.gather(*(r.proc.wait() for r in group if hasattr(r, 'proc')))
+            await asyncio.gather(*(r.reader for r in group if hasattr(r, 'reader')))
 
 
 async def main():
@@ -137,4 +144,5 @@ async def main():
 
 
 if os.environ.get('GITHUB_ACTIONS') == 'true':
+    faulthandler.dump_traceback_later(55, repeat=True)
     asyncio.run(main())
