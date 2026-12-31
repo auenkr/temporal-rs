@@ -1543,7 +1543,8 @@ impl WorkflowApi {
             && matches!(last.event_id, 5 | 6 | 9)
             && info.cancel_requested == (last.event_id != 5);
         let update = !info.update_infos.is_empty() || info.update_count != 0;
-        let continued_update = update && linked && status == WorkflowExecutionStatus::ContinuedAsNew;
+        let continued_update =
+            update && linked && status == WorkflowExecutionStatus::ContinuedAsNew;
         if update {
             if fork
                 || successor
