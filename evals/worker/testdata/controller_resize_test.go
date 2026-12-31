@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/server/common/sdk"
+ "google.golang.org/protobuf/proto"
 )
 
 func boundsMode() bool { return os.Getenv("RESIZE_BOUNDS") == "1" }
@@ -196,7 +197,8 @@ func verifyResize(t *testing.T, ctx context.Context, cli client.Client, env []st
 		u, err := cli.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: s.id, RunID: s.run, UpdateName: "update-worker-controller-instance", WaitForStage: client.WorkflowUpdateStageCompleted, Args: []any{req}})
 		require.NoError(t, err)
 		require.NoError(t, u.Get(ctx, nil))
-		s.advance(next)
+  if os.Getenv("RESIZE_ORDER")=="1" { s.orderProbe(group); return }
+  s.advance(next)
 		state := s.dump()
 		want := []int{3, 2, 2, 4, 2, 2}[i]
 		if payload != nil {
@@ -576,4 +578,91 @@ func (s *controllerSwitch) boundsCycles(first string) {
 	d, err := s.cli.DescribeWorkflowExecution(s.ctx, s.id, "")
 	require.NoError(t, err)
 	require.Equal(t, first, d.WorkflowExecutionInfo.FirstRunId)
+}
+
+// Exercise the normal controller update handler while its timer callback
+// is awaiting the first resize. Only registration can change capacity here.
+func (s *controllerSwitch) orderProbe(group map[string]any) {
+ t:=s.t
+ origin,replacement:="go-switch-add","rust-switch-retry-up"
+ if !goControl(){origin,replacement="rust-switch-patch","go-switch-retry-down"}
+ var run string
+ require.Eventually(t,func()bool{
+  d,err:=s.cli.DescribeWorkflowExecution(s.ctx,s.id,"")
+  if err!=nil{return false}
+  run=d.WorkflowExecutionInfo.Execution.RunId
+  if run==s.run{return false}
+  for _,ev:=range s.history(run).Events{if ev.GetWorkflowTaskCompletedEventAttributes()!=nil{return true}}
+  return false
+ },30*time.Second,200*time.Millisecond)
+ s.stop();s.stop=func(){}
+ s.run=run
+ s.waitFired(run)
+ s.start(origin)
+ base:=filepath.Join(os.Getenv("RESULTS"),run)
+ var id string
+ require.Eventually(t,func()bool{
+  data,err:=os.ReadFile(base+".resize.pending")
+  id=string(data)
+  return err==nil&&id!=""
+ },30*time.Second,100*time.Millisecond)
+ pending:=func(){
+  d,err:=s.cli.DescribeWorkflowExecution(s.ctx,s.id,run)
+  require.NoError(t,err)
+  require.Len(t,d.PendingActivities,1)
+  a:=d.PendingActivities[0]
+  require.Equal(t,id,a.ActivityId)
+  require.Equal(t,origin,a.LastWorkerIdentity)
+  require.Equal(t,"UpdateWorkerSetSize",a.ActivityType.Name)
+  require.Equal(t,e.PENDING_ACTIVITY_STATE_STARTED,a.State)
+  require.EqualValues(t,1,a.Attempt)
+ }
+ pending()
+ read:=func(path,want string){b,err:=os.ReadFile(path);require.NoError(t,err);require.Equal(t,want,string(b))}
+ read(base+".resize","1->3")
+ read(observedPath(),"3")
+ group["update_mask"]=[]string{"scaler.details"}
+ group["spec"].(map[string]any)["scaling"].(map[string]any)["config"]=boundPayload(1,2)
+ req:=map[string]any{"identity":"resize-fixture","upsert_scaling_groups":map[string]any{"primary":group}}
+ ctx,cancel:=context.WithTimeout(s.ctx,45*time.Second);defer cancel()
+ u,err:=s.cli.UpdateWorkflow(ctx,client.UpdateWorkflowOptions{WorkflowID:s.id,RunID:run,UpdateName:"update-worker-controller-instance",WaitForStage:client.WorkflowUpdateStageCompleted,Args:[]any{req}})
+ require.NoError(t,err)
+ require.NoError(t,u.Get(ctx,nil))
+ pending()
+ read(base+".bound","3->2")
+ read(observedPath(),"2")
+ t.Logf("registration committed before resize completion origin=%s run=%s activity=%s",origin,run,id)
+ s.stop(); s.stop=func(){};s.start(replacement)
+ require.Eventually(t,func()bool{b,err:=os.ReadFile(base+".resize.stale");return err==nil&&string(b)==id},155*time.Second,time.Second)
+ require.Eventually(t,func()bool{
+  for _,ev:=range s.history(run).Events{if ev.GetActivityTaskFailedEventAttributes()!=nil{return true}}
+  return false
+ },20*time.Second,250*time.Millisecond)
+ hist:=s.history(run)
+ var resize,registration,commit,retry,failed int64
+ polls:=0
+ for _,ev:=range hist.Events{
+  require.Nil(t,ev.GetWorkflowTaskFailedEventAttributes())
+  if a:=ev.GetActivityTaskScheduledEventAttributes();a!=nil{
+   switch a.ActivityType.Name{
+   case "PullStats":polls++
+   case "UpdateWorkerSetSize":require.Zero(t,resize);resize=ev.EventId
+   case "InvokeWorkersToRegisterTaskQueues":registration=ev.EventId
+   }
+  }
+  if a:=ev.GetActivityTaskCompletedEventAttributes();a!=nil&&a.ScheduledEventId==registration{commit=ev.EventId;require.Equal(t,origin,a.Identity)}
+  if a:=ev.GetActivityTaskStartedEventAttributes();a!=nil&&a.ScheduledEventId==resize{
+   retry=ev.EventId
+   require.EqualValues(t,2,a.Attempt);require.Equal(t,replacement,a.Identity)
+   require.Equal(t,e.TIMEOUT_TYPE_START_TO_CLOSE,a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType())
+  }
+  if a:=ev.GetActivityTaskFailedEventAttributes();a!=nil&&a.ScheduledEventId==resize{failed=ev.EventId;require.Equal(t,"StaleResize",a.Failure.GetApplicationFailureInfo().GetType())}
+ }
+ require.Equal(t,1,polls)
+ require.True(t,0<resize&&resize<registration&&registration<commit&&commit<retry&&retry<failed)
+ read(observedPath(),"2")
+ data,err:=proto.Marshal(hist);require.NoError(t,err)
+ require.NoError(t,os.WriteFile(base+".pb",data,0600))
+ s.replay(hist,data,replacement)
+ t.Logf("verified concurrent registration %s to %s run=%s events=%d,%d,%d,%d,%d capacity=2",origin,replacement,run,resize,registration,commit,retry,failed)
 }

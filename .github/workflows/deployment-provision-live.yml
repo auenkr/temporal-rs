@@ -6,6 +6,10 @@ on:
         description: Poll simulated capacity under changed minimum and maximum settings
         type: boolean
         default: false
+      resize_order:
+        description: Change registration bounds during an outstanding resize in both directions
+        type: boolean
+        default: false
       resize_bounds:
         description: Change simulated registration bounds before the next poll
         type: boolean
@@ -62,7 +66,7 @@ jobs:
     timeout-minutes: 50
     services:
       postgres:
-        image: ${{ !(inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && 'postgres:17.5' || '' }}
+        image: ${{ !(inputs.bounds_poll || inputs.resize_order || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
@@ -79,18 +83,19 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       DBNAME: temporal_provision_eval
       BOUNDS_POLL: ${{ inputs.bounds_poll && '1' || '0' }}
-      RESIZE_BOUNDS: ${{ (inputs.bounds_poll || inputs.resize_bounds) && '1' || '0' }}
+      RESIZE_ORDER: ${{ inputs.resize_order && '1' || '0' }}
+      RESIZE_BOUNDS: ${{ (inputs.bounds_poll || inputs.resize_order || inputs.resize_bounds) && '1' || '0' }}
       RESIZE_RECOVERY: ${{ inputs.resize_recovery && '1' || '0' }}
-      PAIRED: ${{ (inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && '1' || '0' }}
-      RESIZE_DRIFT: ${{ (inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && '1' || '0' }}
-      RESIZE_INTERRUPT: ${{ (inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt) && '1' || '0' }}
-      CONTROLLER_RESIZE: ${{ (inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize) && '1' || '0' }}
+      PAIRED: ${{ (inputs.bounds_poll || inputs.resize_order || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && '1' || '0' }}
+      RESIZE_DRIFT: ${{ (inputs.resize_order || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift) && '1' || '0' }}
+      RESIZE_INTERRUPT: ${{ (inputs.resize_order || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt) && '1' || '0' }}
+      CONTROLLER_RESIZE: ${{ (inputs.bounds_poll || inputs.resize_order || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize) && '1' || '0' }}
       CONTROLLER_ACTIONS: ${{ inputs.controller_actions && '1' || '0' }}
-      CONTROLLER_TIMERS: ${{ (inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
+      CONTROLLER_TIMERS: ${{ (inputs.bounds_poll || inputs.resize_order || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers) && '1' || '0' }}
       CONTROLLER_INTERRUPT: ${{ inputs.controller_interrupt && '1' || '0' }}
-      CONTROLLER_SWITCH: ${{ (inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
-      PROVISION_SCALING: ${{ (inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
-      PROVISION_RUST_CONTROLLER: ${{ (inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
+      CONTROLLER_SWITCH: ${{ (inputs.bounds_poll || inputs.resize_order || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch) && '1' || '0' }}
+      PROVISION_SCALING: ${{ (inputs.bounds_poll || inputs.resize_order || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.scaling) && '1' || '0' }}
+      PROVISION_RUST_CONTROLLER: ${{ (inputs.bounds_poll || inputs.resize_order || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift || inputs.resize_interrupt || inputs.controller_resize || inputs.controller_actions || inputs.controller_timers || inputs.controller_interrupt || inputs.controller_switch || inputs.rust_controller) && '1' || '0' }}
       VISIBILITY_DBNAME: temporal_provision_eval_visibility
       PROVISION_WORKER: ${{ github.workspace }}/rust/target/debug/examples/provision_live
       RESULTS: ${{ github.workspace }}/results
@@ -195,6 +200,11 @@ jobs:
         run: &run-lifecycle |
           scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           ../bin/provision.test -test.run '^TestProvisionLive$' -test.v -test.timeout=10m | tee "$RESULTS/live.log"
+          if [[ "$RESIZE_ORDER" == 1 ]]; then
+            grep -F 'verified concurrent registration' "$RESULTS/live.log"
+            grep -F 'verified dual replay' "$RESULTS/live.log"
+            exit 0
+          fi
           if [[ "$CONTROLLER_RESIZE" == 1 ]]; then
             if [[ "$BOUNDS_POLL" == 1 ]]; then
               test "$(grep -c 'verified switch ' "$RESULTS/live.log")" = 6
@@ -282,7 +292,7 @@ jobs:
 
   peers:
     needs: lifecycle
-    if: inputs.bounds_poll || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift
+    if: inputs.bounds_poll || inputs.resize_order || inputs.resize_bounds || inputs.resize_recovery || inputs.resize_drift
     strategy:
       fail-fast: false
       matrix:
