@@ -396,7 +396,8 @@ impl ShardImpl {
                     Err(shard.closed_error())
                 }
             };
-            let update = manager.update_workflow_execution_guarded(&mut request, Some(&check_owner));
+            let update =
+                manager.update_workflow_execution_guarded(&mut request, Some(&check_owner));
             let result = with_timeout(update).await;
             let mut tasks = vec![&request.update_workflow_mutation.tasks];
             tasks.extend(request.new_workflow_snapshot.iter().map(|new| &new.tasks));
