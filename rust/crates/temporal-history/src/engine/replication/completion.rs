@@ -44,9 +44,10 @@ pub(super) fn split_start(
         && info.new_execution_run_id.is_empty()
         && info.update_count == 1
         && info.update_infos.len() == 1
-        && info.update_infos.values().any(|u| {
-            matches!(&u.value, Some(Value::Acceptance(a)) if a.event_id == scheduled - 1)
-        })
+        && info
+            .update_infos
+            .values()
+            .any(|u| matches!(&u.value, Some(Value::Acceptance(a)) if a.event_id == scheduled - 1))
         && remote.items.len() == 2
         && remote.items[0].event_id == scheduled
         && remote.items[0].version < start.version
