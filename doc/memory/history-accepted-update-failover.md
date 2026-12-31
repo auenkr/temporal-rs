@@ -128,3 +128,28 @@ with the contiguous 13-event winning history. Both databases point to one
 completion at 12 in batch 11 for acceptance 5. Current-run polls agree,
 stale v1 and demoted v2 completions fail, and the v11 duplicate is rejected.
 Automatic forward stream scheduling was not exercised.
+
+## Automatic forward scheduling during reverse reconnect
+
+Select `update-forward`. The initial v1 prefix still uses the controlled
+fixture through event 6. After failback the forward Admin stream is open
+before releasing the delayed reverse tasks. No v11 catch-up RPC is used.
+The observer requires contiguous v11 events 8–13 for the same run and an
+ACK beyond the closing task. The reverse relay drops the first closing ACK
+and requires the same task ID and original v2 events on a new stream.
+
+[Baseline](https://github.com/auenkr/temporal-rs/actions/runs/52963006775)
+showed both Rust passive peers stopped replaying the unacknowledged v2
+completion after receiving the v11 failure and reschedule. The current
+branch no longer contains that outcome. In 66f23883c the Rust sender can
+read the retained sibling when the shared start, exact queued range,
+pending reschedule and single accepted update match. The previous direct
+active-namespace restriction is unchanged.
+
+[Verification](https://github.com/auenkr/temporal-rs/actions/runs/52964288671)
+passed four Go/Rust pairings and 27 focused Rust tests. Both Rust passive
+peers saw forward event 8 before reverse replay and event 13 afterward.
+All pairs rejected stale completions, matched the full 13-event history
+and stored one completion at 12 in batch 11 with the same polled result.
+This covers reconnect while the replacement task is scheduled. Replay
+after that task has started or closed remains outside this case.
