@@ -58,6 +58,44 @@ return its existing run without creating or attaching anything. An options
 update request ID cannot establish that start. Preserve the existing
 [replay control](schedule-selected-handover.md#receiver-provenance-and-registration-replay).
 
+## Binding a retry to the persisted source record
+
+[Focused scheduler_transfer_retry 53007252996](https://github.com/auenkr/temporal-rs/actions/runs/53007252996)
+passed at `1a3c2b077` on PostgreSQL. Under `eval-scheduler-chain`,
+`engine/scheduler.rs::persisted_scheduler_start` reads the exact scheduler
+run from persistence after releasing the queue lease. It reconstructs
+mutable state independently of the cache, requires active ownership,
+checks the current run pointer and compares the eligible Invoker transfer
+with the queued task, including task data, generation, offset, attempt
+and the complete outbound request. Only the reconstructed request goes
+to Frontend. This applies to tracked retry fixtures, including the limit
+variant. The focused run exercised the retry path through attempt four.
+
+After committing backoff the sender reads storage again with the old
+transfer and attempt. The matrix requires a newer version and rejection
+on each Rust owner. In `scheduler-source.txt`, scheduler run
+`01a2cd33-4f1c-7332-9b01-16ef88bb73ba` and request
+`sched-auto-9b3cf4f3-1287-5ccd-a3a4-f70acdef8455` stayed fixed.
+Attempt two bound at DB version 8 and was rejected at 9. After restart
+attempt three bound at 14 and was rejected at 15. Go committed attempt
+four with the original target `01a2cd33-4f29-7038-a8ba-2d237884b070`.
+Pinned Go also recovered on attempt four.
+
+### Remaining production dependencies
+
+The persisted Invoker proves eligibility at read time only. The record,
+current pointer and ownership checks are separate reads. They cannot
+exclude a pause, deletion or ownership change before target creation.
+No independent durable grant was written. A Rust-only field would need
+Go support for issuing, preserving and retiring grants during takeover.
+The receiver still needs a trusted internal route to the active source
+owner, a shared request normalization contract across Frontend and
+History, and a decision bound to the scheduler generation and target
+that survives an ambiguous RPC until reconciliation. Existing target
+replays need independent verification of their original registration.
+This run tested source ownership changes only. It did not establish
+cross-shard receiver authorization. Keep both production gates closed.
+
 ## Owner-side shadow comparison
 
 At `aa06b5dba`, `resolve_scheduler_transfer` reads the loaded run's Invoker
