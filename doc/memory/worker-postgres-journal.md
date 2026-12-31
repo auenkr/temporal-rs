@@ -44,7 +44,7 @@ covered all four only with an adapter on both sides.
 This fixture tests a bounded membership query with a two-row cap, one
 processor and sequential ownership. It does not snapshot future unfetched
 pages, fence concurrent Workers, handle retention or route across History
-hosts. The unrelated-operation control passes another job's UUID to the
+hosts. The original unrelated-operation control passes another job's UUID to the
 same classifier against each real persisted winner. It does not launch a
 second racing job. A new execution reusing a batch job ID also needs care
 because the Go UUID includes the job ID and target pair but omits the job run.
@@ -67,3 +67,36 @@ Final public counts were 11/11 with zero errors. Both excluded controls
 stayed open through cancellation and completed afterward. SQL verified
 fourteen executions, current records, histories and visibility rows, with
 eleven canceled and three completed. The workflow is manual-only again.
+
+## Real competing requests during the outage
+
+[All three isolated jobs passed at 7bc0f2626](https://github.com/auenkr/temporal-rs/actions/runs/53057563533).
+Each job gets its own PostgreSQL service, generated namespace and private
+queues. The launcher reaps the old Rust Worker and waits for the SDK to save
+its stopped checkpoint, histories and membership snapshots before intervening.
+No replacement polls until the intervention finishes. Each arm starts from
+2/11 saved, three visible cancellations and the fourth target held.
+
+| Intervention | Batch complete | Batch failed | Verified outcome |
+| --- | ---: | ---: | --- |
+| None | 11 | 0 | Recovered third target and dispatched eight new targets |
+| Two competing public cancellation requests | 10 | 1 | Batch won third, outage client won fourth, seven new batch targets |
+| Remove confirmed third intent | 10 | 1 | Matching persisted request ID alone did not earn replay credit |
+
+Both competing RPCs returned `OK`, including the call on the already
+canceled third target. Only the fourth target carried the competing UUID
+in persisted History state and the competing identity and cause in its
+cancellation event. The replacement recorded the foreign winner in `denied`
+without creating a batch intent for that target. On missing intent, the
+launcher archived the removed row outside the Worker and the replacement
+recorded the matching UUID with a missing-intent denial. The checker
+recomputes both operation IDs from each exact workflow/run pair and checks
+the exception against the interrupted page. A successful RPC or a canceled
+status by itself cannot identify the winning operation.
+
+All three jobs checked 11 unique cancellation events, two excluded controls,
+14 SQL execution/current/history/visibility records and 11 canceled plus
+three completed executions. The strict stock comparison remains unchanged.
+These are ordered first-writer cases during a restart, with a real separate
+public client. They do not test simultaneous writes between the Worker's
+preflight and dispatch or multiple active Worker owners.
