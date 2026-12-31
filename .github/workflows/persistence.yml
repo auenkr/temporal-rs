@@ -165,11 +165,12 @@ jobs:
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
       EVALS_MIXED_HELD_UPDATE: "true"
       EVALS_RESET_CONFIG_SWAP: "true"
-      DYNAMIC_CONFIG: config/reset-retry-disabled.yaml
+      EVALS_RESET_CHAIN: "true"
+      DYNAMIC_CONFIG: config/dynamicconfig.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: a970e47eb6ca05d5e0d488f3646569da5fb7e04b
+          ref: 6e5cf6af4f9aa3a34ea54e89f6410844d44f6748
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -207,13 +208,13 @@ jobs:
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
-          test "$(grep -c ^'Reset config ' "$RUNNER_TEMP/business-ids.log")" = 6
-          test "$(grep -c ^'Reset outcome ' "$RUNNER_TEMP/business-ids.log")" = 24
+          test "$(grep -c ^'Reset config ' "$RUNNER_TEMP/business-ids.log")" = 2
+          test "$(grep -c "^Reset outcome initial=true .* successors=1$" "$RUNNER_TEMP/business-ids.log")" = 8
           for rule in off on; do
             grep -F "export=config/reset-ns-$rule.yaml" "$RUNNER_TEMP/business-ids.log"
           done
-          test "$(grep -c "^Reset diagnostic .*replacement=enabled$" "$RUNNER_TEMP/business-ids.log")" = 12
-          test "$(grep -c "^Reset diagnostic .*replacement=disabled$" "$RUNNER_TEMP/business-ids.log")" = 12
+          test "$(grep -c "^Reset diagnostic .*replacement=enabled$" "$RUNNER_TEMP/business-ids.log")" = 4
+          test "$(grep -c "^Reset diagnostic .*replacement=disabled$" "$RUNNER_TEMP/business-ids.log")" = 4
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
