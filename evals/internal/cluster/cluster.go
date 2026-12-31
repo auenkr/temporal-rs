@@ -79,6 +79,7 @@ type Cluster struct {
 	// DropSchedulerReply only affects the next opt-in History process.
 	DropSchedulerReply     bool
 	BlockSchedulerDispatch bool
+	SchedulerQueueProbe    string
 	UnavailableCompletion  string
 	HoldSchedulerReply     bool
 	cfg                    Config
@@ -216,6 +217,9 @@ func (c *Cluster) launch(service string) error {
 	}
 	if service == "history" && c.BlockSchedulerDispatch {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
+	}
+	if service == "history" && c.SchedulerQueueProbe != "" && os.Getenv("EVALS_SCENARIO") == "scheduler_predispatch" {
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_QUEUE="+c.SchedulerQueueProbe)
 	}
 	if service == "history" && c.HoldSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_HOLD_SCHEDULER_REPLY="+logPath+".release")
@@ -646,6 +650,44 @@ func (c *Cluster) SchedulerTransferObserved(identity, request string, taskID int
 		!strings.Contains(log, "scheduler shadow transfer false "+request+"\n") &&
 		strings.Count(log, "scheduler shadow retired true "+request+"\n") == want &&
 		strings.Count(log, fmt.Sprintf("scheduler stale transfer true %s %d\n", request, taskID)) == want
+}
+
+func (c *Cluster) HeldSchedulerTask(run string) (int64, error) {
+	data, err := os.ReadFile(c.processes["history"].logPath)
+	if err != nil {
+		return 0, err
+	}
+	prefix := "scheduler queue hold " + run + " "
+	var id int64
+	for _, line := range strings.Split(string(data), "\n") {
+		if rest, ok := strings.CutPrefix(line, prefix); ok {
+			var attempt int
+			if _, err := fmt.Sscan(rest, &id, &attempt); err != nil || attempt < 1 {
+				return 0, fmt.Errorf("invalid scheduler queue observation %q", line)
+			}
+		}
+	}
+	if id <= 0 {
+		return 0, fmt.Errorf("waiting for queue acknowledgment barrier for %s", run)
+	}
+	return id, nil
+}
+
+func (c *Cluster) SchedulerQueueReplay(run, request string, id int64) error {
+	data, err := os.ReadFile(c.processes["history"].logPath)
+	if err != nil {
+		return err
+	}
+	log := string(data)
+	if strings.Contains(log, "scheduler shadow transfer ") || strings.Contains(log, "scheduler shadow retired ") ||
+		strings.Contains(log, "scheduler configured Frontend start "+request) || strings.Contains(log, "scheduler unexpected replay start") {
+		return fmt.Errorf("retired transfer dispatched again for %s", request)
+	}
+	if !strings.Contains(log, fmt.Sprintf("scheduler queue empty %s %d\n", run, id)) ||
+		!strings.Contains(log, fmt.Sprintf("scheduler queue replay %s %d 1\n", run, id)) {
+		return fmt.Errorf("waiting for stale queue delivery run=%s task=%d", run, id)
+	}
+	return nil
 }
 
 // SwapMatching reuses the queue storage and checks the new process before any poll.

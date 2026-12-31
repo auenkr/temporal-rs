@@ -475,6 +475,18 @@ impl WorkflowApi {
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
         let dispatch = state.scheduler_dispatch(c, &shard.services().metrics)?;
+        #[cfg(feature = "eval-scheduler-chain")]
+        if matches!(&dispatch, SchedulerDispatch::Starts(starts) if starts.is_empty())
+            && std::env::var("EVALS_SCHEDULER_QUEUE").is_ok_and(|probe| {
+                probe.strip_prefix("replay:") == Some(task.workflow_key.run_id.as_str())
+            })
+        {
+            scheduler_marker!(
+                "scheduler queue empty {} {}",
+                task.workflow_key.run_id,
+                task.task_id
+            );
+        }
         #[cfg(not(feature = "eval-scheduler-chain"))]
         let SchedulerDispatch::Starts(mut pending) = dispatch;
         #[cfg(feature = "eval-scheduler-chain")]

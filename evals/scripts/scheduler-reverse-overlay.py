@@ -8,7 +8,7 @@ out = pathlib.Path(sys.argv[1])
 text = source.read_text()
 anchor = '\t// Record action results on the Invoker (internal state), as well as the'
 assert text.count(anchor) == 1 and text.count('import (') == 1
-text = text.replace('import (', 'import (\n\t"os"', 1).replace(anchor, '''
+text = text.replace('import (', 'import (\n\t"os"\n\t"strings"', 1).replace(anchor, '''
     if path := os.Getenv("EVALS_HOLD_SCHEDULER_REPLY"); path != "" && len(result.CompletedStarts) == 1 {
         start := result.CompletedStarts[0]
         fmt.Fprintf(os.Stderr, "scheduler held reply %s %s %s\\n", start.RequestId, start.WorkflowId, start.RunId)
@@ -28,6 +28,9 @@ text = text.replace('import (', 'import (\n\t"os"', 1).replace(anchor, '''
 before = '\tictx := h.newInvokerTaskHandlerContext(ctx, scheduler)'
 assert text.count(before) == 1
 text = text.replace(before, r'''
+    if strings.HasPrefix(os.Getenv("EVALS_SCHEDULER_QUEUE"), "replay:") && len(invoker.getEligibleBufferedStarts()) > 0 {
+        fmt.Fprintln(os.Stderr, "scheduler unexpected replay start")
+    }
     if os.Getenv("EVALS_BLOCK_SCHEDULER_DISPATCH") == "1" {
         if starts := invoker.getEligibleBufferedStarts(); len(starts) == 1 {
             fmt.Fprintf(os.Stderr, "scheduler blocked dispatch %s %s\n", starts[0].RequestId, starts[0].WorkflowId)
@@ -38,6 +41,32 @@ text = text.replace(before, r'''
 replacement = out / 'scheduler-invoker.go'
 replacement.write_text(text)
 replacements = {str(source): str(replacement)}
+
+# Lose the queue acknowledgment only after the actual Go handler returns.
+# The recovery process must see the stale-task error from CHASM itself.
+executor = pathlib.Path('service/history/transfer_queue_active_task_executor.go').resolve()
+transfer = executor.read_text()
+call = 'err = t.executeChasmSideEffectTransferTask(ctx, task)'
+assert transfer.count(call) == 1
+transfer = transfer.replace('import (', 'import (\n\t"os"', 1).replace(call, call + r'''
+        if probe := os.Getenv("EVALS_SCHEDULER_QUEUE"); probe != "" && task.Info.GetTypeId() == chasm.GenerateTypeID("scheduler.execute") {
+            var missing *serviceerror.NotFound
+            stale := errors.As(err, &missing) && missing.Error() == "task is no longer valid"
+            fmt.Fprintf(os.Stderr, "scheduler queue result %s %d %d %v\n", task.RunID, task.TaskID, task.Attempt, err)
+            if probe == "hold:"+task.RunID && (err == nil || stale) {
+                if err == nil {
+                    fmt.Fprintf(os.Stderr, "scheduler queue hold %s %d %d\n", task.RunID, task.TaskID, task.Attempt)
+                }
+                err = serviceerror.NewUnavailable("injected lost scheduler queue acknowledgment")
+            }
+            if probe == "replay:"+task.RunID && stale {
+                fmt.Fprintf(os.Stderr, "scheduler queue empty %s %d\nscheduler queue replay %s %d %d\n", task.RunID, task.TaskID, task.RunID, task.TaskID, task.Attempt)
+            }
+        }
+''')
+executor_path = out / 'scheduler-transfer.go'
+executor_path.write_text(transfer)
+replacements[str(executor)] = str(executor_path)
 
 # Only the first Go owner gets a nonempty release file. Park the actual
 # acknowledgment mutation after it has captured its original range, before
