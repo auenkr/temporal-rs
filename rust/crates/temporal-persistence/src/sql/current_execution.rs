@@ -102,6 +102,14 @@ impl CurrentRow {
             Ok(state) => state,
             Err(e) => return e,
         };
+        self.conflict_from_state(msg, state)
+    }
+
+    fn conflict_from_state(
+        &self,
+        msg: String,
+        state: WorkflowExecutionState,
+    ) -> PersistenceError {
         PersistenceError::CurrentWorkflowConditionFailed(Box::new(CurrentWorkflowConditionFailed {
             msg,
             request_ids: state.request_ids,
@@ -341,7 +349,20 @@ impl CurrentKey {
                 current.run_id(),
                 uuid_bytes::to_string(previous_run_id)
             );
-            return Err(current.conflict(msg));
+            let mut state = current.execution_state()?;
+            // Go WorkflowExecutionStateFromBlob restores the original start request
+            // for older rows. Repair only the conflict payload, never the stored blob.
+            if tx.dialect() == Dialect::MySql && !state.create_request_id.is_empty() {
+                state
+                    .request_ids
+                    .entry(state.create_request_id.clone())
+                    .or_insert_with(|| RequestIdInfo {
+                        event_type: wire::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+                        event_id: 1,
+                        ..Default::default()
+                    });
+            }
+            return Err(current.conflict_from_state(msg, state));
         }
         // Most updates do not change the record. The lock above is held either way.
         if current == *row {

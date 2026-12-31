@@ -106,3 +106,21 @@ with the committed successor. The store does not return a second success.
 passed at acba99c26. All five replays matched the Go conflict and preserved
 one predecessor, one successor, one successor pointer, two history nodes
 and one tree. No production behavior change was needed.
+
+## Delayed replay after a second Continue-As-New
+
+The immediate replay cases cannot detect a conflict reporting the requested
+successor instead of the latest run. Shards 70–75 mirror 60–65, with pinned
+Go advancing B to C before the new owner repeats A to B. Shard 70 preserves
+an uninterrupted three-run chain. The observer compares the entire chain
+against it before and after retry, including B's closing node on B's branch.
+
+Go common/persistence/serialization/serializer.go WorkflowExecutionStateFromBlob
+restores a nonempty CreateRequestId missing from RequestIds as a workflow
+start at event 1. Rust's SQL conflict path decoded the wire fields directly,
+so a legacy C blob with only an attached request lost its start request in
+the error. MySQL update conflicts now fill only the missing entry in memory.
+No stored bytes, ownership checks or history publication rules change.
+The retry must report C, first run A, version 19, the restored start and
+the existing attached request at event 5. The single current pointer stays
+on C with three execution rows, four history nodes and two branch trees.

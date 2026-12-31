@@ -329,7 +329,7 @@ async fn mysql_continue_as_new_rollback() {
             );
         }
     }
-    for shard in 62..=65 {
+    for shard in (62..=65).chain(72..=75) {
         lost_continue_response(&store, shard).await;
     }
 }
@@ -586,7 +586,7 @@ async fn lost_continue_response(store: &SqlExecutionStore, shard: i32) {
     let gate = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap())
         .join(shard.to_string());
     wait_for_gate(&gate.with_extension("start")).await;
-    let retry = shard <= 63;
+    let retry = shard % 10 <= 3;
     let (_, _, request) = continue_fixture(shard, if retry { 11 } else { 10 }, 0);
     let update = async {
         if shard % 2 == 0 {
@@ -600,7 +600,18 @@ async fn lost_continue_response(store: &SqlExecutionStore, shard: i32) {
         let PersistenceError::CurrentWorkflowConditionFailed(conflict) = error else {
             panic!("unexpected replay result: {error:?}");
         };
-        assert_eq!(conflict.run_id, request.new_workflow_snapshot.unwrap().run_id);
+        if shard >= 70 {
+            assert_eq!(conflict.run_id, Uuid::from_u128(4).to_string());
+            assert_eq!(conflict.first_execution_run_id, Uuid::from_u128(2).to_string());
+            assert_eq!(conflict.last_write_version, 19);
+            assert_eq!(conflict.request_ids.len(), 2);
+            let start = &conflict.request_ids["latest-start"];
+            assert_eq!(start.event_type, crate::wire::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED);
+            assert_eq!(start.event_id, 1);
+            assert_eq!(conflict.request_ids["attached"].event_id, 5);
+        } else {
+            assert_eq!(conflict.run_id, request.new_workflow_snapshot.unwrap().run_id);
+        }
         assert_eq!(conflict.state, workflow_state::RUNNING);
     } else {
         let error = LOSE_CONTINUE_ACK.scope((), update).await.unwrap_err();
