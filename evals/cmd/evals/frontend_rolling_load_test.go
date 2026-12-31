@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -48,6 +49,66 @@ type rollingSample struct {
 	SentUS                     [3]int64
 	Local, Remote              [3]string
 	Retried                    [3]bool
+	CommittedEvent, ObservedUS int64
+}
+
+func (s *rollingSample) handover(ctx context.Context, ns string, peers []client.Client, phase *atomic.Int32, req *wf.SignalWorkflowExecutionRequest, socket *grpcpeer.Peer) error {
+	old := s.Phase[1]
+	if old > 1 {
+		return fmt.Errorf("missed handover for %s", s.ID)
+	}
+	addr := "192.0.2.2:7233"
+	if old == 1 {
+		addr = "192.0.2.2:9233"
+	}
+	// Isolate the withheld HTTP/2 reply from worker polls and other calls.
+	first, err := client.DialContext(ctx, client.Options{HostPort: addr, Namespace: ns})
+	if err != nil {
+		return err
+	}
+	defer first.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := first.WorkflowService().SignalWorkflowExecution(ctx, req)
+		done <- err
+	}()
+	for phase.Load() == old {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	replacement := peers[old+1]
+	it := replacement.GetWorkflowHistory(ctx, s.ID, s.Run, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for it.HasNext() {
+		event, err := it.Next()
+		if err != nil {
+			return err
+		}
+		if signal := event.GetWorkflowExecutionSignaledEventAttributes(); signal != nil {
+			if signal.SignalName != "release" || s.CommittedEvent != 0 {
+				return fmt.Errorf("unexpected pre-retry signal on %s", s.ID)
+			}
+			s.CommittedEvent = event.EventId
+		}
+	}
+	if s.CommittedEvent == 0 {
+		return fmt.Errorf("missing committed signal on %s", s.ID)
+	}
+	s.ObservedUS = time.Now().UnixMicro()
+	marker := filepath.Join(os.Getenv("RESULTS"), "..", "..", s.RequestID)
+	if err := os.WriteFile(marker, []byte(s.Run), 0600); err != nil {
+		return err
+	}
+	err = <-done
+	var unavailable *serviceerror.Unavailable
+	if !errors.As(err, &unavailable) && status.Code(err) != codes.Unavailable {
+		return fmt.Errorf("expected lost response for %s, got %v", s.ID, err)
+	}
+	s.Retried[1] = true
+	_, err = replacement.WorkflowService().SignalWorkflowExecution(ctx, req, grpc.Peer(socket))
+	return err
 }
 
 func (s *rollingSample) drive(ctx context.Context, origin, due time.Time, ns string, peers []client.Client, phase *atomic.Int32) error {
@@ -78,6 +139,11 @@ func (s *rollingSample) drive(ctx context.Context, origin, due time.Time, ns str
 			if err == nil {
 				s.Run = run.GetRunID()
 			}
+		} else if i == 1 && strings.HasPrefix(s.RequestID, "commit-") {
+			err = s.handover(call, ns, peers, phase, &wf.SignalWorkflowExecutionRequest{
+				Namespace: ns, WorkflowExecution: &common.WorkflowExecution{WorkflowId: s.ID, RunId: s.Run},
+				SignalName: "release", RequestId: s.RequestID,
+			}, &socket)
 		} else {
 			req := &wf.SignalWorkflowExecutionRequest{
 				Namespace: ns, WorkflowExecution: &common.WorkflowExecution{WorkflowId: s.ID, RunId: s.Run},
@@ -133,6 +199,9 @@ func (s *rollingSample) verify(ctx context.Context, sdk client.Client) error {
 			started = e.EventTime.AsTime()
 			s.OpenedUS = started.UnixMicro()
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
+			if s.CommittedEvent != 0 && s.CommittedEvent != e.EventId {
+				return fmt.Errorf("committed event changed on %s", s.ID)
+			}
 			if e.GetWorkflowExecutionSignaledEventAttributes().SignalName != "release" {
 				return fmt.Errorf("unexpected signal on %s", s.ID)
 			}
@@ -272,7 +341,13 @@ func TestFrontendRollingLoad(t *testing.T) {
 			}
 			s := &samples[i]
 			s.ID, s.RequestID = fmt.Sprintf("%s-%03d", ns, i), uuid.NewString()
-			if os.Getenv("ROLLING_RESET") == "1" {
+			if os.Getenv("ROLLING_COMMIT") == "1" {
+				if i == 56 || i == 296 {
+					s.RequestID = "commit-" + s.RequestID
+				} else {
+					s.RequestID = "track-" + s.RequestID
+				}
+			} else if os.Getenv("ROLLING_RESET") == "1" {
 				// First signal about 0.45s after upgrade and rollback.
 				if i == 68 || i == 308 {
 					s.RequestID = "reset-" + s.RequestID

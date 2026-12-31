@@ -30,18 +30,27 @@ async def frames(reader, writer, requests, downstream):
         data = await reader.readexactly(size)
         if sending and kind == 0 and size >= 5 and int.from_bytes(data[1:5], "big") == size - 5:
             body = gzip.decompress(data[5:]) if data[0] == 1 else data[5:]
-            match = re.search(rb"(?:reset|track)-[0-9a-f-]{36}", body)
+            match = re.search(rb"(?:reset|track|commit)-[0-9a-f-]{36}", body)
             if match:
                 key = match[0].decode()
                 workflow = re.search(rb"rolling-[0-9a-f-]{36}-[0-9]{3}", body)
                 run = re.search(rb"[0-9a-f-]{36}", body[workflow.end():])
                 print("send", key, port, peer, time.time_ns() // 1000,
                       workflow[0].decode(), run[0].decode(), flush=True)
-                if key.startswith("reset-") and key not in reset_ids:
+                if key.startswith(("reset-", "commit-")) and key not in reset_ids:
                     requests[stream] = key
         if not sending and kind == 1 and stream in requests:
             key = requests.pop(stream)
             if key not in reset_ids:
+                if key.startswith("commit-"):
+                    print("hold", key, port, peer, time.time_ns() // 1000, flush=True)
+                    marker = pathlib.Path(sys.argv[4]) / key
+                    for _ in range(800):
+                        if marker.exists():
+                            break
+                        await asyncio.sleep(0.005)
+                    else:
+                        raise TimeoutError(key)
                 reset_ids.add(key)
                 sock = downstream.get_extra_info("socket")
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -105,6 +114,8 @@ def report(root):
     for row in rows:
         for i in (1, 2):
             port = 9233 if row["Phase"][i] == 1 else 7233
+            if i == 1 and row["CommittedEvent"]:
+                port = 7233 if port == 9233 else 9233
             assert row["Remote"][i] == f"{RELAY}:{port}", row
             assert row["Local"][i].startswith(HOST + ":"), row
             assert row["LatencyUS"][i] >= 9000, row
@@ -116,7 +127,7 @@ def report(root):
     summarize(root, "matched-first", rows[72:296], (1,))
     if os.getenv("ROLLING_INTERRUPT") == "1":
         recovery(root, rows)
-    if os.getenv("ROLLING_RESET") == "1":
+    if os.getenv("ROLLING_RESET") == "1" or os.getenv("ROLLING_COMMIT") == "1":
         resets(root, rows)
 
 
@@ -125,7 +136,7 @@ def resets(root, rows):
     identities = {r["RequestID"]: [r["ID"], r["Run"]] for r in rows}
     assert len(events) == 480
     for line in (root.parents[1] / "relay.log").read_text().splitlines():
-        if line.startswith(("send ", "reset ")):
+        if line.startswith(("send ", "reset ", "hold ")):
             action, key, port, peer, stamp, *identity = line.split()
             if key in events:
                 if action == "send":
@@ -136,6 +147,17 @@ def resets(root, rows):
         key = row["RequestID"]
         history = events[key]
         assert len(history) >= 2, (slot, history)
+        if os.getenv("ROLLING_COMMIT") == "1" and slot in (56, 296):
+            old, new = (7233, 9233) if slot == 56 else (9233, 7233)
+            assert [e[0] for e in history] == ["send", "hold", "reset", "send", "send"], history
+            assert [e[1] for e in history] == [old, old, old, new, new], history
+            assert row["CommittedEvent"] > 0 and row["Retried"][1]
+            sent, held, reset, retried, replay = [e[3] for e in history]
+            end = row["SentUS"][1] + row["LatencyUS"][1]
+            assert sent <= held < row["ObservedUS"] < reset < retried < end < replay, history
+            print(root, "confirmed", slot, "event", row["CommittedEvent"],
+                  "held-us", reset-held, "recovery-us", end-reset)
+            continue
         for i in (1, 2):
             sent = row["SentUS"][i]
             end = sent + row["LatencyUS"][i]
@@ -145,7 +167,7 @@ def resets(root, rows):
                                  for e in group), (slot, i, history)
             explicit += int(row["Retried"][i])
             extra += len(sends) - 1
-            if slot in (68, 308) and i == 1:
+            if os.getenv("ROLLING_RESET") == "1" and slot in (68, 308) and i == 1:
                 assert row["Phase"][i] == (1 if slot == 68 else 2)
                 assert [e[0] for e in group[:3]] == ["send", "reset", "send"], group
                 assert group[0][2] == group[1][2] != group[2][2], group
