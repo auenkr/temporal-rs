@@ -24,6 +24,10 @@ on:
       - rust/crates/temporal-workflow/**
   workflow_dispatch:
     inputs:
+      staging_only:
+        description: Isolated Go and Rust History scanners with abandoned import branches
+        type: boolean
+        default: false
       pgx_only:
         description: Compare pgx scans, isolated Worker startup and recovery on PostgreSQL
         type: boolean
@@ -71,6 +75,7 @@ concurrency:
 
 jobs:
   unit:
+    if: ${{ !inputs.staging_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -135,7 +140,7 @@ jobs:
     steps:
       - id: select
         env:
-          SCENARIOS: ${{ inputs.pgx_only && '["scan","history-store","history-disabled","server","history-server","history-shutdown"]' || inputs.history_transient_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.execution_only && '["execution-read"]' || inputs.history_server_only && '["history-disabled","history-server","history-shutdown"]' || inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["execution-read","history-disabled","history-server","history-shutdown","history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]' }}
+          SCENARIOS: ${{ inputs.staging_only && '["history-store"]' || inputs.pgx_only && '["scan","history-store","history-disabled","server","history-server","history-shutdown"]' || inputs.history_transient_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.execution_only && '["execution-read"]' || inputs.history_server_only && '["history-disabled","history-server","history-shutdown"]' || inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["execution-read","history-disabled","history-server","history-shutdown","history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]' }}
         run: echo "scenarios=$SCENARIOS" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -175,13 +180,14 @@ jobs:
 
   compare:
     needs: [go-tools, rust-tools]
-    name: ${{ matrix.store }} / ${{ matrix.scenario }}
+    name: ${{ matrix.store }} / ${{ matrix.scenario }}${{ inputs.staging_only && format(' / {0}', matrix.staging) || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        store: ${{ fromJSON((inputs.pgx_only || (inputs.history_transient_only && inputs.history_transient_store == 'postgres12_pgx')) && '["postgres12_pgx"]' || inputs.history_transient_only && (inputs.history_transient_store == 'mysql8' && '["mysql8"]' || '["postgres12"]') || '["postgres12","mysql8"]') }}
+        store: ${{ fromJSON(inputs.staging_only && '["postgres12"]' || (inputs.pgx_only || (inputs.history_transient_only && inputs.history_transient_store == 'postgres12_pgx')) && '["postgres12_pgx"]' || inputs.history_transient_only && (inputs.history_transient_store == 'mysql8' && '["mysql8"]' || '["postgres12"]') || '["postgres12","mysql8"]') }}
+        staging: ${{ fromJSON(inputs.staging_only && '["go","rust"]' || '["default"]') }}
         scenario: ${{ fromJSON(needs.rust-tools.outputs.scenarios) }}
     services:
       postgres:
@@ -286,6 +292,7 @@ jobs:
         working-directory: evals
         env:
           CGO_ENABLED: "0"
+          STAGING_SCANNER: ${{ inputs.staging_only && matrix.staging || '' }}
           SCENARIO: ${{ matrix.scenario }}
         run: |
           set -o pipefail

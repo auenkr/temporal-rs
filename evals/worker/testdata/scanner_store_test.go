@@ -21,6 +21,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
@@ -159,6 +160,39 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	}
 	live, closed := start("live"), start("closed")
 	must(cli.TerminateWorkflow(ctx, closed.GetID(), closed.GetRunID(), "fixture"))
+	staging := os.Getenv("STAGING_SCANNER") != ""
+	read := func(r client.WorkflowRun) *historypb.History {
+		it := cli.GetWorkflowHistory(ctx, r.GetID(), r.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		h := &historypb.History{}
+		for it.HasNext() {
+			event, err := it.Next()
+			must(err)
+			h.Events = append(h.Events, event)
+		}
+		if len(h.Events) == 0 {
+			t.Fatal("empty source history")
+		}
+		return h
+	}
+	before := map[string]*historypb.History{}
+	published := map[uuid.UUID]uuid.UUID{}
+	if staging {
+		if scenario != "history-store" || os.Getenv("GITHUB_ACTIONS") != "true" || plugin != "postgres12" || address != "127.0.0.1:5432" || side != os.Getenv("STAGING_SCANNER") {
+			t.Fatal("staging requires isolated Actions PostgreSQL")
+		}
+		// Mirror real branch identities only. The scanner never writes to the cluster store.
+		source, err := dbsql.Open(driver, strings.TrimSuffix(dsn, inventory)+"temporal_scanner_eval")
+		must(err)
+		defer source.Close()
+		for _, r := range []client.WorkflowRun{live, closed} {
+			before[r.GetID()] = read(r)
+			tree := uuid.MustParse(r.GetRunID())
+			var raw []byte
+			must(source.QueryRowContext(ctx, "SELECT branch_id FROM history_tree WHERE tree_id=$1", tree[:]).Scan(&raw))
+			published[tree], err = uuid.FromBytes(raw)
+			must(err)
+		}
+	}
 	var fault scannerFault
 	probes := map[int]client.WorkflowRun{}
 	if transient {
@@ -207,6 +241,12 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	seed := func(index int, label, info string, shard int32, age time.Duration, keep bool) {
 		tree := uuid.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d", index))
 		branch := uuid.New()
+		if staging && (label == "live" || label == "closed" || strings.HasPrefix(label, "stage-") || strings.HasPrefix(label, "orphan:")) {
+			tree = uuid.MustParse(info[strings.LastIndex(info, ":")+1:])
+			if label == "live" || label == "closed" {
+				branch = published[tree]
+			}
+		}
 		if label == "committed" {
 			committed = branch
 		}
@@ -260,6 +300,9 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	}
 	for i, r := range []client.WorkflowRun{live, closed} {
 		seed(101+offset+i, r.GetID(), nsid+":"+r.GetID()+":"+r.GetRunID(), common.WorkflowIDToHistoryShard(nsid, r.GetID(), 4), old, true)
+		if staging {
+			seed(101+i, "stage-"+r.GetID(), nsid+":"+r.GetID()+":"+r.GetRunID(), common.WorkflowIDToHistoryShard(nsid, r.GetID(), 4), old, true)
+		}
 	}
 	for i := 0; !crash && i < 2; i++ {
 		id := fmt.Sprintf("orphan:%d", i)
@@ -541,6 +584,9 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	}
 	t.Logf("%s attempt %d SQL progress %+v", side, expectedAttempt, counts)
 	pages, successes, skips := 2, 4, 101
+	if staging {
+		successes += 2
+	}
 	if crash {
 		pages, successes, skips = 3, 3, 199
 	}
@@ -604,6 +650,13 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		if state.WorkflowExecutionInfo.Status != expected {
 			t.Fatal("unexpected state", r.GetID())
 		}
+		if staging && !proto.Equal(before[r.GetID()], read(r)) {
+			t.Fatal("source history changed", r.GetID())
+		}
+	}
+	if staging {
+		t.Logf("%s scanner removed two unpublished branches and preserved both branch pairs and source histories", side)
+		return // The job owns this disposable inventory. No manual deletion.
 	}
 	// Reset only the verified isolated records from this trial.
 	for _, table := range tables {

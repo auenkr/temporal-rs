@@ -696,6 +696,18 @@ func TestTaskQueueScanner(t *testing.T) {
 	}
 	if os.Getenv("SCENARIO") == "history-store" {
 		t.Run("history-store", func(t *testing.T) {
+			if side := os.Getenv("STAGING_SCANNER"); side != "" {
+				if side != cluster.Go && side != cluster.Rust {
+					t.Fatal("unknown scanner", side)
+				}
+				cli, ns := setup(t)
+				scanStore(ctx, t, cli, ns, side, false, rustCommand(ns, "--history-store"), nil)
+				_, owners := history(t, cli, ns)
+				if !owners[side] {
+					t.Fatalf("missing owner %s", side)
+				}
+				return
+			}
 			for _, resume := range []bool{false, true} {
 				outcomes := map[string][]string{}
 				for _, side := range sides {
