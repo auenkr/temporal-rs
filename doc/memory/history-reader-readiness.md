@@ -228,3 +228,33 @@ wall-clock scheduling, cleanup after retention, a Rust scanner worker,
 or eventual reclamation of an extra branch while the run exists.
 Keep staging tokens where possible. An age threshold alone cannot
 distinguish an abandoned unpublished import from one still in progress.
+
+## Rust scanner parity for branches sharing a run
+
+[Actions 53013947472](https://github.com/auenkr/temporal-rs/actions/runs/53013947472)
+at `c9da72792` used `scanner.yml` with `staging_only=true`. Each scanner
+activity ran once in its own disposable PostgreSQL job with a Go workflow.
+The isolated inventory mirrored real tree and branch IDs for a running and
+a terminated workflow. Each had a synthetic staged sibling with the same
+cleanup key. Two more age-eligible branches represented unpublished runs.
+Both workers consulted real Go History mutable state. Neither job ran
+manual deletion or inventory reset.
+
+Both activities removed the two missing-run branches and kept all four
+branches associated with existing runs. The exact 107 surviving branch IDs
+matched in both inventory tables per trial. Workflow histories and statuses
+were unchanged. Both reported six successes (two removals and four retained
+branches), two expected errors for malformed metadata and invalid namespace,
+101 age skips and two pages.
+
+Retention here is deliberate at run granularity. Go's `Scavenger.handleTask`
+and Rust's `inspect` in `rust/crates/temporal-worker/src/scanner/history.rs`
+accept a successful mutable-state lookup without testing membership in the
+run's version histories. Only typed missing-run or missing-namespace errors
+authorize orphan removal. Closing a run alone does not qualify it.
+
+The prior Go-worker trial exercised actual interrupted imports. This trial
+uses the guarded Rust scanner example and a separate SQL inventory with
+synthetic nodes. It verifies the scanner decision and preserves the server
+database boundary. It does not enable production registration or establish
+eventual reclamation via the separate retention mechanism.
