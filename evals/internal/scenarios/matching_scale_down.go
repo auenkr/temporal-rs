@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -321,13 +322,30 @@ func (e *Env) recoveryOverlap(ctx context.Context, name string, runs []client.Wo
 
 func (e *Env) freshDrainWave(ctx context.Context, name string, snapshot func(int32, int64) error, deliver func([]client.WorkflowRun) error) error {
 	var fresh []client.WorkflowRun
-	for range 12 {
+	for i := range 12 {
 		wid := uuid.NewString()
+		if os.Getenv("MATCHING_SCALE_TRACE") == "true" {
+			// Only the oldest task should be old enough to advertise priority
+			// backlog. Its removal retires the sticky forwarder mid-poll.
+			if i == 1 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(2500 * time.Millisecond):
+				}
+			}
+			if i >= 1 && i <= 3 {
+				wid = "drain-probe-" + wid
+			}
+		}
 		run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: wid, TaskQueue: name, WorkflowExecutionTimeout: time.Minute}, completeWorkflow, wid)
 		if err != nil {
 			return err
 		}
 		fresh = append(fresh, run)
+		if os.Getenv("MATCHING_SCALE_TRACE") == "true" {
+			fmt.Println("probe run", run.GetRunID(), dispatchKey(run.GetRunID()))
+		}
 	}
 	if err := eventually(ctx, 20*time.Second, func() error { return snapshot(1, int64(len(fresh))) }); err != nil {
 		return err

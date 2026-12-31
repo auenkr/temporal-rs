@@ -1,0 +1,45 @@
+diff --git a/rust/crates/temporal-matching/src/dispatch.rs b/rust/crates/temporal-matching/src/dispatch.rs
+index c25fb9018..e0c852b46 100644
+--- a/rust/crates/temporal-matching/src/dispatch.rs
++++ b/rust/crates/temporal-matching/src/dispatch.rs
+@@ -296,9 +296,12 @@ impl Engine {
+             } else {
+                 vec![]
+             };
++            let probe_run = task.event_data().map_or("", |d| d.run_id.as_str());
++            tracing::info!(poller = %meta.poller_id, source = %meta.forwarded_from, run = probe_run, "probe target");
+             let result = self
+                 .start_task(&task, &poll, hides_build_id, refs, call.deadline)
+                 .await;
++            tracing::info!(poller = %meta.poller_id, run = probe_run, ok = result.is_ok(), "probe recorded");
+             let mut response = match result {
+                 Ok(response) => response,
+                 Err(error) => {
+diff --git a/rust/crates/temporal-matching/src/matcher.rs b/rust/crates/temporal-matching/src/matcher.rs
+index e769376c0..1f5c7b04b 100644
+--- a/rust/crates/temporal-matching/src/matcher.rs
++++ b/rust/crates/temporal-matching/src/matcher.rs
+@@ -524,7 +524,10 @@ impl Matcher {
+             }
+             let (client, source) = (&*self.parts.client, &self.parts.partition);
+             let work = forward_poll(client, &metadata, source, &job.target, call.deadline);
+-            match on_behalf_of(&call, &job.stop, work).await.flatten() {
++            tracing::info!(poller = %metadata.poller_id, priority = is_priority_backlog, source = %source.rpc_name(), "probe forward");
++            let traced = on_behalf_of(&call, &job.stop, work).await.flatten();
++            tracing::info!(poller = %metadata.poller_id, retired = job.stop.is_cancelled(), caller_done = call.error().is_some(), task = matches!(&traced, Ok(Some(_))), "probe result");
++            match traced {
+                 Ok(Some(task)) => {
+                     claimed.finish(task);
+                     retrier.reset();
+diff --git a/rust/crates/temporal-matching/src/task.rs b/rust/crates/temporal-matching/src/task.rs
+index e243da27c..fe50987ee 100644
+--- a/rust/crates/temporal-matching/src/task.rs
++++ b/rust/crates/temporal-matching/src/task.rs
+@@ -530,6 +530,7 @@ impl MatchedTask {
+ impl Drop for MatchedTask {
+     fn drop(&mut self) {
+         if !self.is_finished {
++            tracing::info!(run = self.task.event_data().map_or("", |d| d.run_id.as_str()), "probe unfinished match");
+             // The handler of a poll is dropped when its caller goes away, maybe during the call to
+             // history. An internal error would make the request that added the task run again here.
+             self.end(TaskOutcome::Started(Err(canceled())), true);

@@ -77,6 +77,10 @@ on:
         description: Force History health threshold violations during history_handoff
         type: boolean
         default: false
+      matching_scale_trace:
+        description: Trace delayed History replies during matching_hosts child loss
+        type: boolean
+        default: false
       matching_scale_crash:
         description: Kill the child owner during matching_hosts managed drain
         type: boolean
@@ -292,7 +296,7 @@ jobs:
           submodules: true
           persist-credentials: false
       - name: Select managed partition drain
-        if: inputs.matching_scale_down || inputs.matching_scale_crash
+        if: inputs.matching_scale_down || inputs.matching_scale_crash || inputs.matching_scale_trace
         run: |
           test "$EVALS_SCENARIO" = matching_hosts
           test "${{ inputs.matching_dispatch_raw }}" != true
@@ -300,6 +304,11 @@ jobs:
           echo MATCHING_SCALE_DOWN=true >> "$GITHUB_ENV"
           echo MATCHING_SCALE_CRASH=${{ inputs.matching_scale_crash }} >> "$GITHUB_ENV"
           echo DYNAMIC_CONFIG=config/matching-scale-down.yaml >> "$GITHUB_ENV"
+          if [[ "${{ inputs.matching_scale_trace }}" == true ]]; then
+            echo MATCHING_SCALE_CRASH=true >> "$GITHUB_ENV"
+            echo MATCHING_SCALE_TRACE=true >> "$GITHUB_ENV"
+            printf '\nmatching.ephemeralDataUpdateInterval:\n  - value: 100ms\nmatching.backlogNegligibleAge:\n  - value: 2s\n' >> evals/config/matching-scale-down.yaml
+          fi
       - name: Select raw workflow dispatch controls
         if: inputs.matching_dispatch_raw
         run: |
@@ -400,6 +409,12 @@ jobs:
             test "${#overlay[@]}" = 0
             python3 ../evals/scripts/blocker-transport.py "$RUNNER_TEMP"
             overlay=(-overlay="$RUNNER_TEMP/blocker.json")
+          fi
+          if [[ "${MATCHING_SCALE_TRACE:-}" == true ]]; then
+            test "${#overlay[@]}" = 0
+            python3 ../evals/scripts/matching-scale-trace.py "$RUNNER_TEMP"
+            git -C .. apply rust/evals/matching-scale-trace.patch
+            overlay=(-overlay="$RUNNER_TEMP/scale-trace.json")
           fi
           if (( ${#overlay[@]} )); then
             go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
@@ -616,9 +631,17 @@ jobs:
         run: >-
           ../bin/evals run -label baseline -iterations "$ITERATIONS"
           -out "$RESULTS/baseline.json" -logs "$RESULTS/baseline-logs"
+      - name: Trace the Rust survivor independently of the Go control outcome
+        if: ${{ !cancelled() && inputs.matching_scale_trace && (steps.go_control.outcome == 'success' || steps.go_control.outcome == 'failure') }}
+        working-directory: evals
+        env:
+          MATCHING_PEER: go
+        run: |
+          cp ../bin/registered.txt "$RESULTS/registered.txt"
+          bash scripts/production-matrix.sh lane rust_go matching
       - name: Read production service registry
         id: registry
-        if: ${{ !cancelled() && (success() || (inputs.scheduler_long_outage && steps.go_control.outcome == 'failure')) && inputs.scenario != 'scheduler_timing' && inputs.scenario != 'scheduler_durable' && inputs.scenario != 'scheduler_cleanup_observe' && inputs.scenario != 'scheduler_delete_loss' }}
+        if: ${{ !cancelled() && !inputs.matching_scale_trace && (success() || (inputs.scheduler_long_outage && steps.go_control.outcome == 'failure')) && inputs.scenario != 'scheduler_timing' && inputs.scenario != 'scheduler_durable' && inputs.scenario != 'scheduler_cleanup_observe' && inputs.scenario != 'scheduler_delete_loss' }}
         working-directory: rust
         run: |
           if [[ "${{ steps.rust_recipe.outputs.production }}" == true ]]; then
