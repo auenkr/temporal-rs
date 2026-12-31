@@ -397,3 +397,14 @@ passed at `a1a341d7b`. Replacement started 17.59 ms after canceled close
 on Go→Go and 19.05 ms after close on Rust→Rust. Both retained exactly one
 cancellation request and two distinct runs through tick 3 with zero budget.
 No production guard changes were needed.
+
+## CANCEL_OTHER mixed takeover before cancellation closes
+
+`scheduler_timer_cancel_pending` uses the same tick-2 barrier as the restart
+case, unlike `scheduler_timer_cancel`, which swaps before the request.
+[Focused run 52900031408](https://github.com/auenkr/temporal-rs/actions/runs/52900031408)
+passed at `b6b274e23`. Go→Go, Go→Rust and Rust→Go each preserved the active
+run and deferred request across takeover with event 3 already recorded,
+one execution and one action left. The replacement started after canceled
+close by 16.04, 12.68 and 10.85 ms respectively. Tick 3 confirmed a single
+cancel request, exactly two distinct runs and no remaining actions.
