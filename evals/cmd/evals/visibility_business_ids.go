@@ -207,6 +207,11 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	}); err != nil {
 		return fmt.Errorf("%s frontend: %w", first, err)
 	}
+	if terminal == nil && !rustHistory {
+		if err := targets.checkNexusHeaderCase(ctx, firstAPI, ns, first); err != nil {
+			return err
+		}
+	}
 	checkOutcome := func(reader wf.WorkflowServiceClient) error {
 		desc, err := reader.DescribeNexusOperationExecution(ctx, &wf.DescribeNexusOperationExecutionRequest{
 			Namespace: ns, OperationId: "target-0", RunId: targets.nexus[0], IncludeOutcome: true,
@@ -256,6 +261,11 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	secondAPI := wf.NewWorkflowServiceClient(secondConn)
 	if err := checkBusinessIDs(ctx, secondAPI, ns, run, targets); err != nil {
 		return fmt.Errorf("%s frontend: %w", second, err)
+	}
+	if terminal == nil && !rustHistory {
+		if err := targets.checkNexusHeaderCase(ctx, secondAPI, ns, second); err != nil {
+			return err
+		}
 	}
 	if writer != "" && second == cluster.Go {
 		if err := checkOutcome(secondAPI); err != nil {

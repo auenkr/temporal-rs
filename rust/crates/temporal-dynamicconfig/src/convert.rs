@@ -1,7 +1,7 @@
 //! Conversions from configured values to the types of settings.
 
 use regex::Regex;
-use temporal_common::go::{Duration, Value, strconv};
+use temporal_common::go::{self, Duration, Value, strconv};
 use temporal_common::timestamp::parse_duration_default_seconds;
 
 use crate::structure::Structure;
@@ -154,7 +154,7 @@ fn quote_meta(literal: &str) -> String {
 /// A list of strings in lower case.
 pub fn lower_case_list(value: &Value) -> Result<Vec<String>, String> {
     let list: Vec<String> = structure(value, Vec::new())?;
-    Ok(list.iter().map(|s| s.to_lowercase()).collect())
+    Ok(list.iter().map(|s| go::to_lower(s)).collect())
 }
 
 /// A list of nonempty strings in lower case.

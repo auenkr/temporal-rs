@@ -154,7 +154,7 @@ impl Settings {
         let mut size = 0;
         let mut lowered = BTreeMap::new();
         for (key, value) in headers {
-            let lower = key.to_lowercase();
+            let lower = go::to_lower(key);
             size += lower.len() + value.len();
             if disallowed.contains(&lower) {
                 let key = quote(key);
