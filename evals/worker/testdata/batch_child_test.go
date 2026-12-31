@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
@@ -24,12 +26,14 @@ import (
 	batchspb "go.temporal.io/server/api/batch/v1"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/service/worker/batcher"
+	wd "go.temporal.io/server/service/worker/workerdeployment"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
 const childQueue = "eval-batch-child-v1"
 const pinAddress = "127.0.0.1:9233"
+const registrationNS = "evals-deployment-batchpin"
 
 type childMember struct{ ID, Run string }
 
@@ -88,9 +92,14 @@ func TestBatchChild(t *testing.T) {
 	must(err)
 	replay := os.Getenv("PARENT_REPLAY") == "true"
 	pin := os.Getenv("PIN_SERVER")
+	registration := os.Getenv("RUST_REGISTRATION") == "true"
 	if pin != "" {
 		worker.SetStickyWorkflowCacheSize(0)
-		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE=eval-child-rust-pin")
+		if registration {
+			env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+registrationNS, "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL="+registrationNS)
+		} else {
+			env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE=eval-child-rust-pin")
+		}
 	}
 	if replay {
 		worker.SetStickyWorkflowCacheSize(0)
@@ -98,6 +107,9 @@ func TestBatchChild(t *testing.T) {
 	}
 	bins := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	impl := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Go}
+	if registration {
+		impl["worker"] = cluster.Rust
+	}
 	servers, err := cluster.Start(ctx, cluster.Config{Binaries: bins, Impl: impl, Env: env, LogDir: t.TempDir()})
 	must(err)
 	defer servers.Kill()
@@ -106,6 +118,10 @@ func TestBatchChild(t *testing.T) {
 		bins[cluster.Go] = pin
 		must(servers.StartService(ctx, "frontend"))
 		bins[cluster.Go] = os.Getenv("GO_SERVER")
+		if registration {
+			testChildArm(t, ctx, servers, cluster.Rust, "pin")
+			return
+		}
 		if binary := os.Getenv("RUST_PIN_SERVER"); binary != "" {
 			cmd := exec.CommandContext(ctx, binary, "--allow-no-auth", "start", "--service", "frontend")
 			cmd.Env = append(env[:len(env):len(env)], "FRONTEND_GRPC_PORT=9233", "FRONTEND_MEMBERSHIP_PORT=9933", "FRONTEND_HTTP_PORT=9243")
@@ -177,6 +193,10 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		}
 	}
 	ns := "eval-child-" + side + "-" + mode
+	registration := os.Getenv("RUST_REGISTRATION") == "true"
+	if registration {
+		ns = registrationNS
+	}
 	setup, err := scenarios.SetupNamespace(ctx, servers, ns)
 	must(err)
 	defer setup.Close()
@@ -205,6 +225,16 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		w.RegisterWorkflowWithOptions(childCoordinator, workflow.RegisterOptions{Name: batcher.BatchWFTypeProtobufName})
 		must(w.Start())
 		return w
+	}
+	ids := []string{wd.GenerateDeploymentWorkflowID("batchprobe"), wd.GenerateVersionWorkflowID("batchprobe", "v1")}
+	if registration {
+		for _, id := range ids {
+			_, err := c.DescribeWorkflowExecution(ctx, id, "")
+			var missing *serviceerror.NotFound
+			if !errors.As(err, &missing) {
+				t.Fatalf("expected absent deployment %s: %v", id, err)
+			}
+		}
 	}
 	parent := launch("eval-coordinator")
 	defer func() {
@@ -345,6 +375,31 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		}
 	}
 	describe(enumspb.BATCH_OPERATION_STATE_RUNNING)
+	var fresh []*commonpb.Execution
+	if registration {
+		pids := servers.PIDs()
+		want := fmt.Sprintf("temporal-system@rust-worker-%d@%s", pids["worker"], ns)
+		for _, id := range ids {
+			events, err := history(ctx, childMember{ID: id})
+			must(err)
+			completed := 0
+			for _, e := range events {
+				if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+					if a.Identity != want {
+						t.Fatalf("unexpected registration owner %v", a)
+					}
+					completed++
+				}
+				if e.GetWorkflowTaskFailedEventAttributes() != nil {
+					t.Fatalf("registration failed %v", e)
+				}
+			}
+			if completed == 0 {
+				t.Fatalf("no registration tasks for %s", id)
+			}
+			t.Logf("registered id=%s owner=%s completions=%d", id, want, completed)
+		}
+	}
 	status := enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED
 	state := enumspb.BATCH_OPERATION_STATE_FAILED
 	expected := 1
@@ -362,6 +417,45 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 	if pinned {
 		parent.Stop()
 		parent = nil
+		if registration {
+			// The cluster binary map was restored after launching the pin overlay.
+			before := servers.PIDs()["frontend"]
+			actual, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", before))
+			must(err)
+			if actual != os.Getenv("PIN_SERVER") {
+				t.Fatal("missing pinned frontend")
+			}
+			must(servers.SwapNamespaceFrontend(ctx, cluster.Go))
+			after := servers.PIDs()["frontend"]
+			actual, err = os.Readlink(fmt.Sprintf("/proc/%d/exe", after))
+			must(err)
+			if before == after || actual != os.Getenv("GO_SERVER") {
+				t.Fatalf("incorrect rollback binary %s", actual)
+			}
+			wait("open pinned batch", func() bool {
+				r, err := c.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: ns, Query: batcher.OpenBatchOperationQuery})
+				must(err)
+				return r.Count == 1
+			})
+			for _, id := range []string{"rollback-first", "rollback-second"} {
+				r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "eval-target"}, receiptWait)
+				must(err)
+				fresh = append(fresh, &commonpb.Execution{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: id, RunId: r.GetRunID()})
+			}
+			_, err = api.StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{Namespace: ns, JobId: "rollback-job", Reason: req.Reason, TargetExecutions: fresh, Operation: req.Operation})
+			var busy *serviceerror.ResourceExhausted
+			if !errors.As(err, &busy) || busy.Cause != enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT {
+				t.Fatalf("expected concurrency guard, got %v", err)
+			}
+			d, err := c.DescribeWorkflowExecution(ctx, req.JobId, "")
+			must(err)
+			v := d.WorkflowExecutionInfo.GetVersioningInfo().GetVersioningOverride().GetPinned().GetVersion()
+			if v.GetDeploymentName() != "batchprobe" || v.GetBuildId() != "v1" || d.WorkflowExecutionInfo.Status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+				t.Fatalf("rollback changed active pin %v", d)
+			}
+			describe(enumspb.BATCH_OPERATION_STATE_RUNNING)
+			t.Logf("active rollback frontend=%d->%d busy=%s", before, after, busy.Cause)
+		}
 		if mode == "pin" {
 			must(servers.StopService("worker"))
 			startStock()
@@ -497,8 +591,11 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			t.Fatal("replacement did not drain pinned run")
 		}
 		req.JobId = "rollback-job"
-		req.TargetExecutions = nil
+		req.TargetExecutions = fresh
 		for _, id := range []string{"rollback-first", "rollback-second"} {
+			if registration {
+				break
+			}
 			r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "eval-target"}, receiptWait)
 			must(err)
 			req.TargetExecutions = append(req.TargetExecutions, &commonpb.Execution{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: id, RunId: r.GetRunID()})
@@ -517,6 +614,11 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		must(err)
 		legacy := 0
 		for _, e := range h {
+			if registration {
+				if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil && a.Identity != fmt.Sprintf("temporal-system@rust-worker-%d@%s", servers.PIDs()["worker"], ns) {
+					t.Fatalf("wrong legacy owner %v", a)
+				}
+			}
 			if a := e.GetActivityTaskScheduledEventAttributes(); a != nil && a.ActivityType.Name == "BatchActivityWithProtobuf" {
 				legacy++
 			}
@@ -526,6 +628,14 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		}
 		if legacy != 1 || result.SuccessCount != 2 || result.ErrorCount != 0 {
 			t.Fatalf("rollback activities=%d result=%+v", legacy, result)
+		}
+		if registration {
+			d, err := c.DescribeWorkflowExecution(ctx, req.JobId, "")
+			must(err)
+			if d.WorkflowExecutionInfo.GetVersioningInfo().GetVersioningOverride() != nil {
+				t.Fatal("fresh admission inherited pin")
+			}
+			t.Log("registration=rust active=blocked pin=retained fresh=unversioned")
 		}
 		if mode == "pin" {
 			t.Logf("pinned=%s excluded=true drained=2 rollback=2", side)

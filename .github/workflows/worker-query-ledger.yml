@@ -2,6 +2,10 @@ name: Query ledger via Temporal service APIs
 on:
   workflow_dispatch:
     inputs:
+      rust_registration:
+        description: Register through the Rust system Worker and roll back admission during active work
+        type: boolean
+        default: false
       rust_pin:
         description: Compare pinned batch admission and management on paired live Frontends
         type: boolean
@@ -70,7 +74,7 @@ jobs:
       - uses: ./.github/actions/go-server-tools
         if: ${{ !inputs.redeliver }}
       - name: Build disposable pinned batch admission
-        if: inputs.pinned_parent || inputs.rust_pin
+        if: inputs.pinned_parent || inputs.rust_pin || inputs.rust_registration
         working-directory: go
         run: |
           set -euo pipefail
@@ -104,7 +108,7 @@ jobs:
           save-if: false
       - uses: ./.github/actions/rust-release
         with:
-          variant: ${{ (inputs.parent_replay || inputs.pinned_parent || inputs.rust_pin) && 'worker-batch' || 'production' }}
+          variant: ${{ (inputs.parent_replay || inputs.pinned_parent || inputs.rust_pin || inputs.rust_registration) && 'worker-batch' || 'production' }}
       - name: Build a separate Rust Frontend with the eval admission pin
         if: inputs.rust_pin
         working-directory: rust
@@ -131,11 +135,16 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          if [[ "${{ inputs.pinned_parent || inputs.rust_pin }}" == true ]]; then
+          if [[ "${{ inputs.pinned_parent || inputs.rust_pin || inputs.rust_registration }}" == true ]]; then
             cp worker/testdata/{history_receipt,batch_child}_test.go cmd/evals/
             gofmt -w cmd/evals/batch_child_test.go
             CGO_ENABLED=0 go test -mod=mod -c -o ../bin/pin.test ./cmd/evals
-            ../bin/pin.test -test.v -test.timeout=12m -test.run='^TestBatchChild$' | tee "$RUNNER_TEMP/pin.log"
+            RUST_REGISTRATION="${{ inputs.rust_registration }}" ../bin/pin.test -test.v -test.timeout=12m -test.run='^TestBatchChild$' | tee "$RUNNER_TEMP/pin.log"
+            if [[ "${{ inputs.rust_registration }}" == true ]]; then
+              grep -F 'registration=rust active=blocked pin=retained fresh=unversioned' "$RUNNER_TEMP/pin.log"
+              grep -F 'pinned=rust excluded=true drained=2 rollback=2' "$RUNNER_TEMP/pin.log"
+              exit 0
+            fi
             for side in go rust; do
               grep -F "pinned=$side excluded=true drained=2 rollback=2" "$RUNNER_TEMP/pin.log"
             done
