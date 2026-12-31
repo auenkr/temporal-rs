@@ -106,7 +106,8 @@ jobs:
               test "$(grep -c 'verified public FailedPrecondition' "$RESULTS/provider.log")" = "$denials"
               test "$(grep -c 'verified public repeat' "$RESULTS/provider.log")" = "$spares"
             fi
-            grep -oE 'verified (provider|deletion|controller|public|interruption) .*' "$RESULTS/provider.log" > "$RESULTS/outcome"
+            test "$(grep -c 'verified description phase=' "$RESULTS/provider.log")" = 3
+            grep -oE 'verified (description|provider|deletion|controller|public|interruption) .*' "$RESULTS/provider.log" > "$RESULTS/outcome"
             diff -u "$root/go-go/outcome" "$RESULTS/outcome"
           }
           for frontend in go rust; do

@@ -5,12 +5,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	common "go.temporal.io/api/common/v1"
 	computepb "go.temporal.io/api/compute/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	e "go.temporal.io/api/enums/v1"
@@ -21,9 +23,11 @@ import (
 	controller "go.temporal.io/auto-scaled-workers/wci/workflow"
 	wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	d "go.temporal.io/server/api/deployment/v1"
+	history "go.temporal.io/server/api/historyservice/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common/sdk"
 	wd "go.temporal.io/server/service/worker/workerdeployment"
@@ -35,6 +39,75 @@ import (
 
 func providerTask(ctx workflow.Context) (string, error) {
 	return workflow.GetInfo(ctx).TaskQueueName, nil
+}
+
+// A separate internal driver queue leaves all system activity polls to the server.
+func describeProvider(ctx workflow.Context, key string) (*d.DescribeVersionFromWorkerDeploymentActivityResult, error) {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		TaskQueue: "temporal-sys-per-ns-tq", ScheduleToCloseTimeout: 30 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1},
+	})
+	var result d.DescribeVersionFromWorkerDeploymentActivityResult
+	err := workflow.ExecuteActivity(ctx, "DescribeVersionFromWorkerDeployment", &d.DescribeVersionFromWorkerDeploymentActivityArgs{Version: key}).Get(ctx, &result)
+	return &result, err
+}
+
+func checkProviderRead(t *testing.T, ctx context.Context, c client.Client, ns, nsID, phase string, pid int) {
+	t.Helper()
+	require.True(t, strings.HasPrefix(ns, "evals-deployment-"))
+	const queue = "temporal-sys-per-ns-eval-description"
+	w := worker.New(c, queue, worker.Options{LocalActivityWorkerOnly: true})
+	w.RegisterWorkflow(describeProvider)
+	require.NoError(t, w.Start())
+	defer w.Stop()
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	key := "provider.build"
+	if phase == "missing" {
+		key = "provider.unknown"
+	}
+	args, err := sdk.PreferProtoDataConverter.ToPayloads(key)
+	require.NoError(t, err)
+	id := "describe-" + phase
+	request := &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: ns, WorkflowId: id, WorkflowType: &common.WorkflowType{Name: "describeProvider"},
+		TaskQueue: &tq.TaskQueue{Name: queue, Kind: e.TASK_QUEUE_KIND_NORMAL}, Input: args,
+		RequestId: uuid.NewString(), Identity: "fixture", WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+		WorkflowExecutionTimeout: durationpb.New(time.Minute), WorkflowRunTimeout: durationpb.New(time.Minute),
+	}
+	started, err := history.NewHistoryServiceClient(conn).StartWorkflowExecution(ctx, &history.StartWorkflowExecutionRequest{NamespaceId: nsID, StartRequest: request})
+	require.NoError(t, err)
+	var result d.DescribeVersionFromWorkerDeploymentActivityResult
+	err = c.GetWorkflow(ctx, id, started.RunId).Get(ctx, &result)
+	if phase == "missing" {
+		require.ErrorContains(t, err, "Worker Deployment Version not found")
+	} else {
+		require.NoError(t, err)
+		var names []string
+		for _, q := range result.TaskQueueInfos {
+			require.Equal(t, e.TASK_QUEUE_TYPE_WORKFLOW, q.Type)
+			names = append(names, q.Name)
+		}
+		require.ElementsMatch(t, []string{"provider-a", "provider-z"}, names)
+	}
+	it := c.GetWorkflowHistory(ctx, id, started.RunId, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	count := 0
+	for it.HasNext() {
+		event, err := it.Next()
+		require.NoError(t, err)
+		if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
+			count++
+			require.Equal(t, int32(1), a.Attempt)
+			require.Contains(t, a.Identity, "temporal-system@")
+			if os.Getenv("WORKER_IMPL") == cluster.Rust {
+				require.Equal(t, fmt.Sprintf("temporal-system@rust-worker-%d@%s", pid, ns), a.Identity)
+			}
+		}
+		require.Nil(t, event.GetWorkflowTaskFailedEventAttributes())
+	}
+	require.Equal(t, 1, count)
+	t.Logf("verified description phase=%s queues=%d attempt=1", phase, len(result.TaskQueueInfos))
 }
 
 func TestDeploymentProvider(t *testing.T) {
@@ -206,6 +279,8 @@ func TestDeploymentProvider(t *testing.T) {
 		}
 	}
 	before := state()
+	checkProviderRead(t, ctx, selected, target, nsID, "inactive", initial["worker"])
+	checkProviderRead(t, ctx, selected, target, nsID, "missing", initial["worker"])
 	require.Len(t, before.Versions, 1)
 	require.Equal(t, "__unversioned__", before.RoutingConfig.CurrentVersion)
 	require.NotEmpty(t, before.ConflictToken)
@@ -216,6 +291,7 @@ func TestDeploymentProvider(t *testing.T) {
 	require.Equal(t, "__unversioned__", promoted.PreviousVersion)
 	require.NotEmpty(t, promoted.ConflictToken)
 	require.False(t, bytes.Equal(before.ConflictToken, promoted.ConflictToken))
+	checkProviderRead(t, ctx, selected, target, nsID, "current", initial["worker"])
 	for _, q := range families {
 		check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 1)
 		run, err := selected.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "dispatch-" + q, TaskQueue: q}, providerTask)

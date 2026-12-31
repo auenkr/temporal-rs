@@ -34,17 +34,37 @@ fn invalid(error: value::DecodeError) -> Error {
     Error::application(error.to_string(), "InvalidArgument", true)
 }
 
-pub(crate) fn register(registry: &mut Registry, reader: Arc<dyn VersionReader>) {
-    let describe = reader.clone();
+fn register_description<F, Fut>(registry: &mut Registry, describe: F)
+where
+    F: Fn(ActivityContext, String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<WorkerDeploymentVersionInfo, Error>> + Send + 'static,
+{
     registry.activity("DescribeVersionFromWorkerDeployment", move |ctx, input| {
-        let reader = describe.clone();
+        let args = decode::<DescribeArgs>(input.as_ref()).map_err(invalid);
+        let result = args.map(|args| describe(ctx, args.version));
         async move {
-            let args: DescribeArgs = decode(input.as_ref()).map_err(invalid)?;
-            let info = reader.describe_version(ctx, args.version, false).await?;
+            let info = result?.await?;
             Ok(Some(encode(&DescribeResult {
                 task_queue_infos: info.task_queue_infos,
             })))
         }
+    });
+}
+
+/// The routing activity only needs task queue membership, without backlog stats.
+pub(crate) fn register_discovery(registry: &mut Registry, discovery: VersionDiscovery) {
+    let discovery = Arc::new(discovery);
+    register_description(registry, move |ctx, version| {
+        let discovery = discovery.clone();
+        async move { discovery.describe_version(&ctx, &version).await }
+    });
+}
+
+pub(crate) fn register(registry: &mut Registry, reader: Arc<dyn VersionReader>) {
+    let describe = reader.clone();
+    register_description(registry, move |ctx, version| {
+        let reader = describe.clone();
+        async move { reader.describe_version(ctx, version, false).await }
     });
     registry.activity("IsVersionMissingTaskQueues", move |ctx, input| {
         let reader = reader.clone();
