@@ -89,8 +89,8 @@ as interrupted. Completion order cannot determine the owning ID.
 
 Rust limits this single-task recovery path to four IDs. This is a scoped
 recovery bound, not a Go service limit. For N IDs, the close event must
-fall between 5 + N and 5 + 2N. The second-task exception remains limited
-to one ID. Each completion consumes its acceptance once and must match its
+fall between 5 + N and 5 + 2N. Each completion consumes its acceptance
+once and must match its
 metadata. The full reconstructed map must match before publication.
 
 [Focused run 52931866133](https://github.com/auenkr/temporal-rs/actions/runs/52931866133)
@@ -99,10 +99,32 @@ Both deliveries preserved per-ID polling, pointers, ownership, history and
 branch with one successful fetch. Rust rejected a fifth entry before fetch,
 swapped completions before publication and on replay, and standby writes.
 
+## Multiple acceptances followed by a second workflow task
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-batch-split`.
+All N acceptances persist in batch 4 before the worker polls again. The
+next task is scheduled at 5 + N, started at 6 + N and completed at 7 + N.
+Neither sender redelivers the accepted requests. The third ID fails before
+the first succeeds. Pinned Go stores completion events 11 and 12 in batch
+10 for three IDs, or 12 and 13 in batch 11 for four. The second and optional
+fourth ID keep acceptance events 6 and 8 and poll as interrupted.
+
+The split path permits at most four IDs and one additional task. Its close
+range overlaps the single-task range. Validate the schedule, start and
+completion links and consume the first batch's acceptances by ID when
+checking the final responses. Close event number alone cannot select a path.
+
+[Focused run 52933562266](https://github.com/auenkr/temporal-rs/actions/runs/52933562266)
+at `b7da341ad` passed 27 Rust tests and all eight Go/Rust comparisons.
+Each poll matched the expected ID and outcome. Duplicate delivery preserved
+the owner, branch, full history and pointer map with one successful fetch.
+Rust rejected stale batch 4 pointers before publication, swapped completions
+before publication and on replay, a fifth ID before fetch and standby writes.
+
 ## Remaining recovery priorities
 
-1. Multiple updates spanning tasks and linked runs. Test reused IDs and
-   stale predecessors without changing the current owner.
+1. Acceptances distributed across tasks and linked runs. Test reused IDs
+   and stale predecessors without changing the current owner.
 2. Reset admissions, callbacks and Nexus context. Go can omit the accepted
    request after an admission event. Require that durable evidence before
    accepting a missing request or restoring callback state.
