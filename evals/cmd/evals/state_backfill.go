@@ -129,7 +129,12 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW:
 			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
-			if len(want.Events) >= 6 {
+			if state.ExecutionInfo.ChildExecutionCount != 0 {
+				if state.ExecutionInfo.ChildExecutionCount != 1 || len(want.Events) != 8 || want.Events[4].GetStartChildWorkflowExecutionInitiatedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 ||
+					want.Events[5].GetChildWorkflowExecutionStartedEventAttributes().GetInitiatedEventId() != 5 || want.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
+					return fmt.Errorf("unexpected terminated parent history: %v", want)
+				}
+			} else if len(want.Events) >= 6 {
 				var activities, timers int64
 				for _, event := range want.Events[4 : len(want.Events)-1] {
 					switch event.EventType {
@@ -233,6 +238,10 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		fmt.Println("verified closed replay without activity transfer, activity timer or user timer")
 		return nil
 	}
+	terminateParent := strings.HasPrefix(tail, "child-external-")
+	if terminateParent {
+		tail = strings.Replace(tail, "child-external-", "child-started-", 1)
+	}
 	childStarted := tail == "child-started-abandon" || tail == "child-started-terminate" || tail == "child-started-cancel"
 	if childStarted || tail == "child-pending-terminate" || tail == "child-pending-cancel" || tail == "child-pending-abandon" {
 		policy := enums.PARENT_CLOSE_POLICY_TERMINATE
@@ -267,9 +276,11 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			if _, err := active.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands[:1]}); err != nil {
 				return err
 			}
-			task, err = active.workflow.PollWorkflowTaskQueue(local, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
-			if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || task.GetStartedEventId() != 8 {
-				return fmt.Errorf("parent poll after child start: %v %v", task.GetHistory(), err)
+			if !terminateParent {
+				task, err = active.workflow.PollWorkflowTaskQueue(local, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+				if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || task.GetStartedEventId() != 8 {
+					return fmt.Errorf("parent poll after child start: %v %v", task.GetHistory(), err)
+				}
 			}
 			if err := awaitRestore(local, "first child task scheduled", func(call context.Context) error {
 				current, err := source.GetMutableState(call, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: child.WorkflowId}})
@@ -287,12 +298,26 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			commands = commands[1:]
 			closeID = 10
 		}
-		if _, err := active.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands}); err != nil {
+		if terminateParent {
+			closeID = 8
+			if _, err := active.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: run.RunId, Identity: req.Identity}); err != nil {
+				return err
+			}
+		} else if _, err := active.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands}); err != nil {
 			return err
 		}
 		events, err := fullLocalHistory(local, active.workflow, name, run)
-		if err != nil || len(events.GetEvents()) != closeID || events.Events[closeID-1].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != int64(closeID-1) {
+		if err != nil || len(events.GetEvents()) != closeID {
 			return fmt.Errorf("pending parent history: %v %v", events, err)
+		}
+		end := events.Events[closeID-1]
+		if terminateParent {
+			terminated := end.GetWorkflowExecutionTerminatedEventAttributes()
+			if terminated.GetReason() != run.RunId || terminated.Identity != req.Identity || events.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
+				return fmt.Errorf("unexpected external parent termination: %v", events)
+			}
+		} else if end.GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != int64(closeID-1) {
+			return fmt.Errorf("invalid parent completion: %v", end)
 		}
 		init := events.Events[4].GetStartChildWorkflowExecutionInitiatedEventAttributes()
 		state, err := read(ctx, source, run)

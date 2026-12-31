@@ -1147,7 +1147,8 @@ impl WorkflowApi {
         if mixed_work && (chain || scheduled || info.has_retry_policy) {
             return Err(Error::NotPorted("unsupported linked mixed pending work"));
         }
-        let started_child = pending_child && last.event_id == 10;
+        let terminated_parent = status == WorkflowExecutionStatus::Terminated && last.event_id == 8;
+        let started_child = pending_child && (terminated_parent || last.event_id == 10);
         if pending_child {
             if fork
                 || chain
@@ -1163,7 +1164,7 @@ impl WorkflowApi {
                 || timers
                 || info.activity_count != 0
                 || info.user_timer_count != 0
-                || status != WorkflowExecutionStatus::Completed
+                || (!terminated_parent && status != WorkflowExecutionStatus::Completed)
                 || (!started_child && last.event_id != 6)
             {
                 return Err(Error::NotPorted("unsupported pending child snapshot"));
@@ -1592,7 +1593,11 @@ impl WorkflowApi {
                         return Err(invalid());
                     }
                     WorkflowTaskScheduledEventAttributes::of(schedule)?;
-                    RootBatch::WorkTaskStart
+                    if terminated_parent {
+                        RootBatch::PendingTermination
+                    } else {
+                        RootBatch::WorkTaskStart
+                    }
                 } else if phase == RootBatch::TimerFire {
                     let invalid = || Error::invalid_argument("invalid timer fire batch");
                     let [fire, schedule] = batch.as_slice() else {
