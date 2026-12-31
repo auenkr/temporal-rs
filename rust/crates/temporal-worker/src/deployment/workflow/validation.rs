@@ -190,7 +190,12 @@ fn spec(args: &Value) -> Result<Value, Error> {
     Ok(Value::Object(groups))
 }
 
-fn validate_provider(key: &str, group: &Value, providers: &[String], require_role: bool) -> Result<(), Error> {
+fn validate_provider(
+    key: &str,
+    group: &Value,
+    providers: &[String],
+    require_role: bool,
+) -> Result<(), Error> {
     if group["region_ids"]
         .as_array()
         .is_some_and(|r| !r.is_empty())
@@ -202,13 +207,17 @@ fn validate_provider(key: &str, group: &Value, providers: &[String], require_rol
     let provider = group["compute"]["provider_type"]
         .as_str()
         .unwrap_or_default();
-    if !matches!(provider, "test-invoke" | "aws-ecs" | "aws-lambda") || !providers.iter().any(|p| p == provider) {
+    if !matches!(provider, "test-invoke" | "aws-ecs" | "aws-lambda")
+        || !providers.iter().any(|p| p == provider)
+    {
         return Err(invalid(format!(
             "{key}: Could not instantiate compute provider with type '{provider}'"
         )));
     }
     let config = &group["compute"]["config"];
-    let cfg = if config.is_null() { serde_json::Map::new() } else {
+    let cfg = if config.is_null() {
+        serde_json::Map::new()
+    } else {
         let bad = || invalid(format!("{key}: expected a JSON provider configuration"));
         if config["metadata"]["encoding"] != STANDARD.encode("json/plain") {
             return Err(bad());
@@ -240,7 +249,10 @@ fn arn_parts(arn: &str) -> Result<[&str; 6], &'static str> {
     if !arn.starts_with("arn:") {
         return Err("arn: invalid prefix");
     }
-    arn.splitn(6, ':').collect::<Vec<_>>().try_into().map_err(|_| "arn: not enough sections")
+    arn.splitn(6, ':')
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| "arn: not enough sections")
 }
 
 fn aws_preflight(
@@ -255,11 +267,17 @@ fn aws_preflight(
     if require_role {
         for name in ["role", "role_external_id"] {
             if field(name).is_empty() {
-                return Err(invalid(format!("{key}: {label} compute provider requires {name:?} to be configured")));
+                return Err(invalid(format!(
+                    "{key}: {label} compute provider requires {name:?} to be configured"
+                )));
             }
         }
     }
-    let prefix = if lambda { "cannot connect to the compute provider: " } else { "" };
+    let prefix = if lambda {
+        "cannot connect to the compute provider: "
+    } else {
+        ""
+    };
     let bad = |message: &str| invalid(format!("{key}: {prefix}{message}"));
     let resource = if lambda {
         let arn = field("arn");
@@ -284,7 +302,13 @@ fn aws_preflight(
         }
     };
     if let Some(arn) = resource {
-        let region_error = |msg: &str| if lambda { bad(msg) } else { bad(&format!("failed to extract region from cluster ARN: {msg}")) };
+        let region_error = |msg: &str| {
+            if lambda {
+                bad(msg)
+            } else {
+                bad(&format!("failed to extract region from cluster ARN: {msg}"))
+            }
+        };
         if arn_parts(arn).map_err(region_error)?[3].is_empty() {
             return Err(region_error(&format!("region not found in ARN: {arn}")));
         }
@@ -301,7 +325,11 @@ fn aws_preflight(
     }
     // Pinned Go next builds a client and checks resource access. This isolated
     // Worker must never report that step as successful or make a cloud call.
-    Err(Error::application(format!("{key}: live {label} resource validation is unavailable"), "FailedPrecondition", true))
+    Err(Error::application(
+        format!("{key}: live {label} resource validation is unavailable"),
+        "FailedPrecondition",
+        true,
+    ))
 }
 
 #[cfg(test)]
@@ -311,12 +339,26 @@ mod tests {
     #[test]
     fn local_checks_do_not_authorize_cloud_resources() {
         for (provider, mut cfg) in [
-            ("aws-ecs", json!({"cluster":"fixture","service":"example","region":"us-east-1"})),
-            ("aws-lambda", json!({"arn":"arn:aws:lambda:us-east-1:000000000000:function:fixture"})),
+            (
+                "aws-ecs",
+                json!({"cluster":"fixture","service":"example","region":"us-east-1"}),
+            ),
+            (
+                "aws-lambda",
+                json!({"arn":"arn:aws:lambda:us-east-1:000000000000:function:fixture"}),
+            ),
         ] {
-            let check = |cfg: &Value, required| aws_preflight("primary", provider, cfg.as_object().unwrap(), required).unwrap_err();
-            assert_eq!(check(&cfg, true).application_info().unwrap().r#type, "InvalidArgument");
-            assert_eq!(check(&cfg, false).application_info().unwrap().r#type, "FailedPrecondition");
+            let check = |cfg: &Value, required| {
+                aws_preflight("primary", provider, cfg.as_object().unwrap(), required).unwrap_err()
+            };
+            assert_eq!(
+                check(&cfg, true).application_info().unwrap().r#type,
+                "InvalidArgument"
+            );
+            assert_eq!(
+                check(&cfg, false).application_info().unwrap().r#type,
+                "FailedPrecondition"
+            );
             cfg["role"] = json!("arn:aws:iam::000000000000:role/fixture");
             cfg["role_external_id"] = json!("fixture");
             let err = check(&cfg, true);

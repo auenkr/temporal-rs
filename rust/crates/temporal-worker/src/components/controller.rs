@@ -66,7 +66,8 @@ impl NamespaceRuntime for CleanupController {
         let version = settings::WORKER_CONTROLLER_VALIDATE_WORKFLOW_VERSION.get(&self.config);
         let enabled = settings::WORKER_CONTROLLER_ENABLED.get(&self.config);
         let providers = settings::WORKER_CONTROLLER_ENABLED_COMPUTE_PROVIDERS.get(&self.config);
-        let require_role = settings::WORKER_CONTROLLER_AWS_REQUIRE_ROLE_AND_EXTERNAL_ID.get(&self.config);
+        let require_role =
+            settings::WORKER_CONTROLLER_AWS_REQUIRE_ROLE_AND_EXTERNAL_ID.get(&self.config);
         let scope = namespace.clone();
         let target = namespace.clone();
         crate::deployment::workflow::validation::register(
