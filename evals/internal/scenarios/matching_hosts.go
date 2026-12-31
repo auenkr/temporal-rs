@@ -152,14 +152,14 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 	}
 	// List hashes the supplied root name verbatim. Ask both resolvers for
 	// the actual default RoutingKey, then independently check local loads.
-	route := func(name string, part int, kind enums.TaskQueueType) (string, error) {
+	routeFor := func(namespace, id, name string, part int, kind enums.TaskQueueType) (string, error) {
 		if part != 0 {
 			name = fmt.Sprintf("/_sys/%s/%d", name, part)
 		}
 		key := fmt.Sprintf("%s:%s:%d", id, name, kind)
 		var owner string
 		for addr, svc := range hosts {
-			r, err := svc.ListTaskQueuePartitions(ctx, &matching.ListTaskQueuePartitionsRequest{Namespace: e.Namespace, NamespaceId: id, TaskQueue: &tq.TaskQueue{Name: key}})
+			r, err := svc.ListTaskQueuePartitions(ctx, &matching.ListTaskQueuePartitionsRequest{Namespace: namespace, NamespaceId: id, TaskQueue: &tq.TaskQueue{Name: key}})
 			if err != nil {
 				return "", fmt.Errorf("%s: %w", addr, err)
 			}
@@ -177,6 +177,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			owner = parts[0].OwnerHostName
 		}
 		return owner, nil
+	}
+	route := func(name string, part int, kind enums.TaskQueueType) (string, error) {
+		return routeFor(e.Namespace, id, name, part, kind)
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_cancel_fanout" {
 		return e.cancelFanout(ctx, id, peer.PIDs()["matching"], hosts[primary], hosts[second], route)
@@ -236,9 +239,18 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 				}
 			}
 		}
+		var early *reconnectProbe
+		if drainingPollRoot() {
+			early, err = e.prepareReconnect(ctx, routeFor, rootAddr, childAddr)
+			if err != nil {
+				return err
+			}
+			defer early.env.Close()
+		}
 		// The primary's counters span the entire handover.
 		previous := peer.PIDs()["matching"]
-		workers, err := client.drainPollPeer(ctx, peer, hosts[rootAddr], hosts[childAddr], id)
+		var drainStart time.Time
+		workers, err := client.drainPollPeer(ctx, peer, hosts[rootAddr], hosts[childAddr], id, &drainStart)
 		if err != nil {
 			return fmt.Errorf("%s graceful drain: %w", pollPair, err)
 		}
@@ -277,7 +289,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			return err
 		}
 		if drainingPollRoot() {
-			if err := client.waitForRootConnection(ctx); err != nil {
+			if err := early.measure(ctx, client, hosts[childAddr], pollPair, drainStart); err != nil {
 				return err
 			}
 		}

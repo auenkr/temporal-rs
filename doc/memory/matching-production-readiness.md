@@ -101,9 +101,10 @@ change is justified by the incomplete comparison.
   timeout counter. Graceful child replacement in both directions also
   matched on surviving root counters, waiter cleanup and delivery. Graceful
   root replacement passed with surviving child polls after verifying child
-  connectivity to the new root. Immediate delivery at resolver convergence,
-  abrupt process loss and complete OpenTelemetry export remain unverified
-  by this check.
+  connectivity to the new root. Early workflow requests submitted at resolver
+  convergence reached the first poll in all four sampled handovers. A prior
+  Go miss prevents a general five-second guarantee. Abrupt process loss and
+  complete OpenTelemetry export remain unverified by this check.
 - [Cassandra configuration](matching-cassandra-config.md) documents separate
   write and response budgets and a mutual-TLS relay test. DNS-SNI proxy
   routing and hot certificate reload are unsupported there. This evidence

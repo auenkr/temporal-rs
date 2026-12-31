@@ -187,3 +187,40 @@ and first attempts. The child ended with six handler samples per type and
 three forwarded dispatch samples. The new root recorded one handler sample,
 one forwarding receipt and one success per type. No production difference
 was confirmed. The check excludes crashes and sticky queues.
+
+## Early requests during planned root reconnection
+
+[Focused run 53045931916](https://github.com/auenkr/temporal-rs/actions/runs/53045931916)
+passed at `5ef48c68ec28f6d46ea65de04313398ed289ce70` with the same
+`matching_eviction` poll metrics settings and pinned Go. A second isolated
+namespace keeps the original control's exact counters and five-second
+workflow and activity receipt gates intact. Its queue also resolves to
+child 1 on the survivor and root 0 on the replacing peer.
+
+Submit once immediately after Frontend, History and both Matching resolvers
+converge. The first scrape after acceptance showed no control namespace
+GetTaskQueueUserData request at any new root. The child poll started before
+the first positive observation in all four cases. This marker measures
+observed traffic and cannot pinpoint transport readiness.
+
+| Child | Root change | Accepted | Poll began | Marker seen | Receipt from join | SIGTERM to receipt |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Go | Go to Go | 7 | 11 | 542 | 2155 | 2960 |
+| Go | Rust to Go | 8 | 11 | 1557 | 2132 | 4416 |
+| Rust | Go to Rust | 7 | 50 | 532 | 2384 | 2801 |
+| Rust | Rust to Go | 11 | 14 | 818 | 2408 | 3730 |
+
+All values are milliseconds from convergence except the last column, which
+starts just before signaling the retiring root. It includes shutdown,
+replacement, convergence and first delivery. It is an elapsed handover
+interval, not proof of continuous unavailability.
+
+Each workflow arrived on the first child poll within five seconds. All
+receipts matched workflow and run IDs, first attempt, start event 3 and a
+nonempty token. Closed history had exactly one task schedule, start, task
+completion and workflow completion. No duplicate start or loss was observed.
+Only empty OK replies permit another poll for the same run. That recovery
+path was not exercised. The separate post-connectivity control passed too.
+These are single samples. The earlier Go miss remains evidence that resolver
+agreement alone cannot guarantee a first receipt. No production change was
+justified. Crashes and sticky queues remain excluded.
