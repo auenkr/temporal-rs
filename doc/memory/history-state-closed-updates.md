@@ -26,11 +26,28 @@ pointer and outcome with one successful fetch. Unknown IDs returned
 NotFound. Rust rejected corrupt counts, keys and pointers before publication,
 changed pointers on replay, and standby update writes.
 
+## Acceptance and completion in different tasks
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-split`.
+The first task records acceptance 5 in batch 4 and schedules task 6. The
+source database already holds one acceptance pointer before the next poll.
+The worker starts task 7 without receiving the request again. Task completion
+8, update completion 9 and workflow completion 10 share the second batch.
+Pinned Go links completion to acceptance 5, but the stored completion pointer
+is **event 9, batch 8**, not batch 4. Rust checks both task chains and the
+original request identity before comparing the reconstructed update map.
+
+[Focused run 52923472584](https://github.com/auenkr/temporal-rs/actions/runs/52923472584)
+at `ad993658e` passed 27 Rust tests and all eight Go/Rust comparisons.
+Standby polling returned the exact success or application failure after
+both deliveries. Owner, branch and history were preserved with one fetch.
+Rust rejected the stale acceptance batch before publication and on replay,
+and kept writes active-only. Unknown update IDs returned NotFound.
+
 ## Remaining recovery priorities
 
-1. Split acceptance and completion across tasks. The completion batch is
-   then different from the acceptance batch. Also test an accepted update
-   interrupted by closure; do not manufacture a completion pointer.
+1. Test an accepted update interrupted by closure before a worker response.
+   Do not manufacture a completion pointer.
 2. Multiple updates and linked runs. Test mixed outcomes, swapped pointers,
    reused IDs and stale predecessors without changing the current owner.
 3. Reset admissions, callbacks and Nexus context. Go can omit the accepted
