@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
@@ -25,6 +26,9 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 		}
 		defer conn.Close()
 		clients = append(clients, wf.NewWorkflowServiceClient(conn))
+	}
+	if os.Getenv("EVALS_RESET_RELOAD") == "true" {
+		return resetReload(ctx, ns, owner, clients, func() error { return verify(owner) })
 	}
 	enabled := false
 	for _, export := range []string{
