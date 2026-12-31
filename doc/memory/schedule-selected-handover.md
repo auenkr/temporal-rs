@@ -468,3 +468,23 @@ the final action and tick 4 preserved the same two distinct run IDs with no
 extra token change. Production guards are unchanged. ALLOW_ALL has separate
 active scheduler coverage but concurrent mixed-owner timer starts were not
 verified here.
+
+## Automatic ALLOW_ALL with two live workflows
+
+`scheduler_timer_allow_all` uses the public CreateSchedule path with
+`scheduler-create.yaml` and production History, without the chain overlay.
+ALLOW_ALL records recent actions rather than tracking completion callbacks.
+Do not infer concurrency from those records alone: leave the private worker
+stopped until both distinct scheduled targets report RUNNING with no close
+time. Swap History after the first recorded start and before the second
+15-second boundary. Recheck the first run and schedule ID, then verify
+both workflow results and scheduled history attributes after worker release.
+Observe one more boundary before checking the persisted execution count.
+
+[Focused run 52916551760](https://github.com/auenkr/temporal-rs/actions/runs/52916551760)
+passed at `592e93bcb` for Go→Go, Rust→Go, Go→Rust and Rust→Rust. Each
+replacement process saw one action, one remaining and token 2. The two
+concurrent runs consumed exactly two actions, with token 3, zero remaining
+and no skips. The same two run IDs survived the exhausted boundary without
+duplicates. Rust restart changed PID 32369 → 33521. No runtime or guard
+changes were needed.
