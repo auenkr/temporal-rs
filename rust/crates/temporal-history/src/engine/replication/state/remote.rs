@@ -9,7 +9,8 @@ use temporal_proto::temporal::api::history::v1::{
     ActivityTaskCancelRequestedEventAttributes, ActivityTaskScheduledEventAttributes,
     ExternalWorkflowExecutionSignaledEventAttributes,
     SignalExternalWorkflowExecutionFailedEventAttributes,
-    SignalExternalWorkflowExecutionInitiatedEventAttributes, TimerStartedEventAttributes,
+    SignalExternalWorkflowExecutionInitiatedEventAttributes, TimerCanceledEventAttributes,
+    TimerFiredEventAttributes, TimerStartedEventAttributes,
     WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionCanceledEventAttributes,
     WorkflowExecutionSignaledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
     WorkflowExecutionTimedOutEventAttributes, WorkflowTaskCompletedEventAttributes,
@@ -44,6 +45,9 @@ enum RootBatch {
     PendingTermination,
     ActivityTaskStart,
     ActivityTaskCompletion,
+    TimerFire,
+    TimerTaskStart,
+    TimerCompletion,
     PendingClosed,
     Closed,
 }
@@ -1123,6 +1127,9 @@ impl WorkflowApi {
             None
         };
         let timers = !snapshot.timer_infos.is_empty();
+        let mixed_timers = timers
+            && status == WorkflowExecutionStatus::Completed
+            && info.user_timer_count.checked_add(10) == Some(last.event_id);
         let pending_work = activity || timers;
         let terminated_work = pending_work && status == WorkflowExecutionStatus::Terminated;
         if timers {
@@ -1143,7 +1150,9 @@ impl WorkflowApi {
                 return Err(Error::NotPorted("unsupported pending timer snapshot"));
             }
             let count = snapshot.timer_infos.len() as i64;
-            if count != info.user_timer_count || last.event_id != count + 5 {
+            let ended = if mixed_timers { 2 } else { 0 };
+            let wrong_close = !mixed_timers && last.event_id != count + 5;
+            if count + ended != info.user_timer_count || wrong_close {
                 return Err(Error::invalid_argument("invalid pending timer count"));
             }
         }
@@ -1465,12 +1474,47 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if phase == RootBatch::ActivityTaskStart {
+                phase = if phase == RootBatch::TimerFire {
+                    let invalid = || Error::invalid_argument("invalid timer fire batch");
+                    let [fire, schedule] = batch.as_slice() else {
+                        return Err(invalid());
+                    };
+                    if fire.event_type() != EventType::TimerFired
+                        || schedule.event_type() != EventType::WorkflowTaskScheduled
+                    {
+                        return Err(invalid());
+                    }
+                    TimerFiredEventAttributes::of(fire)?;
+                    WorkflowTaskScheduledEventAttributes::of(schedule)?;
+                    RootBatch::TimerTaskStart
+                } else if phase == RootBatch::TimerCompletion {
+                    let invalid = || Error::invalid_argument("invalid timer cancellation");
+                    let [done, cancel, close] = batch.as_slice() else {
+                        return Err(invalid());
+                    };
+                    let request = TimerCanceledEventAttributes::of(cancel)?;
+                    let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
+                    if done.event_type() != EventType::WorkflowTaskCompleted
+                        || cancel.event_type() != EventType::TimerCanceled
+                        || request.workflow_task_completed_event_id != done.event_id
+                        || close.event_type() != EventType::WorkflowExecutionCompleted
+                        || end.workflow_task_completed_event_id != done.event_id
+                        || !end.new_execution_run_id.is_empty()
+                    {
+                        return Err(invalid());
+                    }
+                    phase.check_completion(done)?;
+                    RootBatch::PendingClosed
+                } else if matches!(phase, RootBatch::ActivityTaskStart | RootBatch::TimerTaskStart) {
                     let next = RootBatch::TaskStart.validate(&batch, status, last.event_id, "")?;
                     if next != RootBatch::TaskCompletion {
                         return Err(Error::invalid_argument("expected second task start"));
                     }
-                    RootBatch::ActivityTaskCompletion
+                    if mixed_timers {
+                        RootBatch::TimerCompletion
+                    } else {
+                        RootBatch::ActivityTaskCompletion
+                    }
                 } else if phase == RootBatch::ActivityTaskCompletion && !cancel_activity {
                     let next = RootBatch::TaskCompletion.validate(
                         &batch,
@@ -1520,22 +1564,22 @@ impl WorkflowApi {
                         return Err(invalid());
                     }
                     phase.check_completion(done)?;
-                    let count = snapshot.activity_infos.len() + snapshot.timer_infos.len();
+                    let count = if timers {
+                        usize::try_from(info.user_timer_count).map_err(|_| invalid())?
+                    } else {
+                        snapshot.activity_infos.len()
+                    };
                     let (schedules, tail) = rest.split_at_checked(count).ok_or_else(invalid)?;
+                    let mut timer_ids = std::collections::HashSet::new();
                     for schedule in schedules {
                         if timers {
                             let attrs = TimerStartedEventAttributes::of(schedule)?;
-                            let row = snapshot
-                                .timer_infos
-                                .get(&attrs.timer_id)
-                                .ok_or_else(invalid)?;
                             let timeout = attrs.start_to_fire_timeout.as_ref();
                             if schedule.event_type() != EventType::TimerStarted
                                 || attrs.workflow_task_completed_event_id != done.event_id
                                 || attrs.timer_id.is_empty()
                                 || schedule.event_time.is_none()
-                                || row.started_event_id != schedule.event_id
-                                || row.version != schedule.version
+                                || !timer_ids.insert(&attrs.timer_id)
                                 || crate::time::from_proto_duration(timeout)
                                     <= crate::time::Duration::ZERO
                             {
@@ -1557,6 +1601,8 @@ impl WorkflowApi {
                         }
                     }
                     match tail {
+                        [] if mixed_timers => RootBatch::TimerFire,
+                        _ if mixed_timers => return Err(invalid()),
                         [] if terminated_work => RootBatch::PendingTermination,
                         [] if activity_timeout => RootBatch::PendingTimeout,
                         [next] if second_task => {
