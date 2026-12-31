@@ -169,7 +169,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ad7ebae799cea429800bf2f3d064b3a10d1286bd
+          ref: a970e47eb6ca05d5e0d488f3646569da5fb7e04b
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -190,7 +190,8 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
-          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_reset_config,workflow_reset_diagnostic}.go internal/cluster/frontend_pair.go
+          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_reset_config,workflow_reset_diagnostic,workflow_reset_export,workflow_reset_export_test}.go internal/cluster/frontend_pair.go
+          go test ./cmd/evals -run "^TestResetExport$" -count=1 -v
           go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
           scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
@@ -206,13 +207,13 @@ jobs:
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
-          test "$(grep -c ^'Reset config ' "$RUNNER_TEMP/business-ids.log")" = 4
-          test "$(grep -c ^'Reset outcome ' "$RUNNER_TEMP/business-ids.log")" = 16
-          for missing in true false; do
-            for disabled in true false; do
-              test "$(grep -cx "Reset diagnostic missing_evidence=$missing writes_disabled=$disabled" "$RUNNER_TEMP/business-ids.log")" = 4
-            done
+          test "$(grep -c ^'Reset config ' "$RUNNER_TEMP/business-ids.log")" = 6
+          test "$(grep -c ^'Reset outcome ' "$RUNNER_TEMP/business-ids.log")" = 24
+          for rule in off on; do
+            grep -F "export=config/reset-ns-$rule.yaml" "$RUNNER_TEMP/business-ids.log"
           done
+          test "$(grep -c "^Reset diagnostic .*replacement=enabled$" "$RUNNER_TEMP/business-ids.log")" = 12
+          test "$(grep -c "^Reset diagnostic .*replacement=disabled$" "$RUNNER_TEMP/business-ids.log")" = 12
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
