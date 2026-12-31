@@ -138,3 +138,22 @@ records and exact history across duplicate delivery, and left the successful
 destination at one signal. No standby signal transfer or destination appeared.
 Each Rust receiver rejected six malformed snapshots including a resurrected
 failed row, plus changed and swapped pending IDs on replay.
+
+## Continue-As-New with pending outgoing signals
+
+`cancellation=signal-continued` sends one signal in the same task as each
+Continue-As-New or terminal completion. Every run has initiation 5 in
+batch 4 and closes at 6. Both senders retain a **different** committed
+SignalInfo UUID per run, even for identical initiation IDs and targets.
+Do not move a predecessor's row to its successor. Go's task refresher
+skips signal generation for both closed statuses. Rust checks the close's
+completion and successor IDs and requires workflow-initiated successors.
+The new chain path excludes mixed outcomes, children, retry and cron.
+
+[Focused run 52878412750](https://github.com/auenkr/temporal-rs/actions/runs/52878412750)
+at `9d8cddeaf` passed 25 Rust tests and all four Go/Rust pairs. Each pair
+checked 22 run-specific IDs across both two-run orders and all six three-run
+orders. Predecessors never took current ownership; the terminal run retained
+it through duplicate and stale replay. Each history was fetched once, the
+standby inserted no signal transfer, and the active destination's two-event
+history remained unchanged. No standby destination was created.
