@@ -8,8 +8,8 @@ mod processor;
 pub use processor::{BulkProcessor, BulkTransport, ProcessorConfig};
 
 pub use ack::{Acknowledgement, BulkResponse, PendingWrites};
-pub use http::HttpBulkTransport;
 use base64::{Engine, engine::general_purpose::STANDARD};
+pub use http::HttpBulkTransport;
 pub use keys::{document_id, visibility_task_key};
 use serde_json::{Map, Value, json};
 use temporal_common::{enums::GoEnum, go::Time};

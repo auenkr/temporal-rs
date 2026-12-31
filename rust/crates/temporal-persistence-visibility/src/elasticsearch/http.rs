@@ -25,7 +25,11 @@ impl BulkRequest {
             metadata.insert("version".into(), json!(self.version));
         }
         metadata.insert("version_type".into(), json!("external"));
-        let action = if self.document.is_some() { "index" } else { "delete" };
+        let action = if self.document.is_some() {
+            "index"
+        } else {
+            "delete"
+        };
         let mut bytes = go::json::to_vec(&json!({(action): metadata})).expect("JSON metadata");
         bytes.push(b'\n');
         if let Some(doc) = &self.document {
@@ -51,7 +55,12 @@ impl HttpBulkTransport {
         base.set_path(&path);
         base.set_query(None);
         base.set_fragment(None);
-        Self { client, endpoint: base, gzip, auth: None }
+        Self {
+            client,
+            endpoint: base,
+            gzip,
+            auth: None,
+        }
     }
 
     pub fn basic_auth(mut self, username: String, password: String) -> Self {
@@ -62,14 +71,17 @@ impl HttpBulkTransport {
     async fn call(&self, body: &[u8]) -> Option<BulkResponse> {
         let mut attempt = 1;
         loop {
-            let mut request = self.client.post(self.endpoint.clone())
+            let mut request = self
+                .client
+                .post(self.endpoint.clone())
                 .header(header::CONTENT_TYPE, "application/x-ndjson")
                 .body(body.to_vec());
             if let Some((user, password)) = &self.auth {
                 request = request.basic_auth(user, Some(password));
             }
             if self.gzip {
-                request = request.header(header::CONTENT_ENCODING, "gzip")
+                request = request
+                    .header(header::CONTENT_ENCODING, "gzip")
                     .header(header::VARY, "Accept-Encoding");
             }
             match request.send().await {
@@ -105,7 +117,10 @@ impl BulkTransport for HttpBulkTransport {
         if batch.is_empty() {
             return None;
         }
-        let mut body = batch.iter().flat_map(BulkRequest::ndjson).collect::<Vec<_>>();
+        let mut body = batch
+            .iter()
+            .flat_map(BulkRequest::ndjson)
+            .collect::<Vec<_>>();
         if self.gzip {
             let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
             encoder.write_all(&body).ok()?;

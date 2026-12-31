@@ -2,7 +2,9 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use serde_json::json;
 use temporal_persistence::PersistenceError;
-use temporal_persistence_visibility::elasticsearch::{BulkProcessor, BulkRequest, HttpBulkTransport, ProcessorConfig};
+use temporal_persistence_visibility::elasticsearch::{
+    BulkProcessor, BulkRequest, HttpBulkTransport, ProcessorConfig,
+};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -14,15 +16,19 @@ async fn main() {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(250))
-        .build().unwrap();
-    let transport = HttpBulkTransport::new(client, url, gzip)
-        .basic_auth("fixture".into(), "local".into());
-    let processor = BulkProcessor::new(ProcessorConfig {
-        workers: NonZeroUsize::MIN,
-        actions: NonZeroUsize::new(2),
-        bytes: None,
-        interval: Duration::ZERO,
-    }, Arc::new(transport));
+        .build()
+        .unwrap();
+    let transport =
+        HttpBulkTransport::new(client, url, gzip).basic_auth("fixture".into(), "local".into());
+    let processor = BulkProcessor::new(
+        ProcessorConfig {
+            workers: NonZeroUsize::MIN,
+            actions: NonZeroUsize::new(2),
+            bytes: None,
+            interval: Duration::ZERO,
+        },
+        Arc::new(transport),
+    );
     processor.start().await;
     let index = BulkRequest {
         index: "test-index".into(),
@@ -43,7 +49,7 @@ async fn main() {
     };
     let a = processor.add(index).await.unwrap();
     let b = processor.add(delete).await.unwrap();
-    for ack in [a,b] {
+    for ack in [a, b] {
         match ack.wait(Duration::from_secs(40).into()).await {
             Ok(()) => println!("ACK"),
             Err(PersistenceError::Unavailable(_)) => println!("NACK"),
