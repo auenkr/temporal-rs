@@ -990,11 +990,13 @@ impl WorkflowApi {
             && info.signal_external_count == 1
             && last.event_id == 6;
         let activity = !snapshot.activity_infos.is_empty();
-        let activity_cron = activity
+        let timers = !snapshot.timer_infos.is_empty();
+        let pending_work = activity || timers;
+        let work_cron = pending_work
             && !info.cron_schedule.is_empty()
             && !info.has_retry_policy
             && ((timed_out && last.event_id == 6) || (!timed_out && last.event_id == 9));
-        let pending_cron = outgoing_cron || activity_cron;
+        let pending_cron = outgoing_cron || work_cron;
         let cron_task = cron_cancel
             || ((last.event_id == 5 || pending_cron)
                 && ((linked && cron_close)
@@ -1125,24 +1127,22 @@ impl WorkflowApi {
         } else {
             None
         };
-        let timers = !snapshot.timer_infos.is_empty();
         let mixed_timers = timers
             && status == WorkflowExecutionStatus::Completed
             && info.user_timer_count.checked_add(10) == Some(last.event_id);
-        let pending_work = activity || timers;
         let terminated_work = pending_work && status == WorkflowExecutionStatus::Terminated;
         let work_chain = pending_work
             && !info.has_retry_policy
             && last.event_id == 9
             && ((linked && status == WorkflowExecutionStatus::ContinuedAsNew)
                 || (successor && !linked && status == WorkflowExecutionStatus::Completed));
-        let activity_timeout = activity && timed_out;
+        let work_timeout = pending_work && timed_out;
         let work_retry = pending_work
             && info.has_retry_policy
             && limit > 1
             && (1..=limit).contains(&info.attempt)
             && successor == (info.attempt > 1)
-            && if activity_timeout {
+            && if work_timeout {
                 last.event_id == 6
                     && before_execution_deadline(info)
                     && (timeout_retry || exhausted)
@@ -1152,11 +1152,11 @@ impl WorkflowApi {
                         || (!linked && successor && status == WorkflowExecutionStatus::Completed))
             };
         if timers {
-            let linked_timer = work_chain || work_retry;
+            let linked_timer = work_chain || work_retry || work_cron;
             if fork
                 || (chain && !linked_timer)
                 || child
-                || scheduled
+                || (scheduled && !(work_cron && cron))
                 || info.has_retry_policy != work_retry
                 || (!work_retry && info.attempt != 1)
                 || info.cancel_requested
@@ -1185,16 +1185,16 @@ impl WorkflowApi {
         let cancel_activity =
             activity && status == WorkflowExecutionStatus::Completed && last.event_id == 10;
         let pending_retry = outgoing_retry || work_retry;
-        let pending_timeout = outgoing_timeout || activity_timeout;
-        let recurring_task = (work_retry || activity_cron) && !timed_out;
+        let pending_timeout = outgoing_timeout || work_timeout;
+        let recurring_task = (work_retry || work_cron) && !timed_out;
         let second_task = cancel_activity || work_chain || recurring_task;
-        let require_started = second_task || activity_timeout;
+        let require_started = second_task || work_timeout;
         if activity {
             if fork
-                || (chain && !work_chain && !work_retry && !activity_cron)
-                || (activity_timeout && !work_retry && !activity_cron)
+                || (chain && !work_chain && !work_retry && !work_cron)
+                || (work_timeout && !work_retry && !work_cron)
                 || child
-                || (scheduled && !(activity_cron && cron))
+                || (scheduled && !(work_cron && cron))
                 || info.has_retry_policy != work_retry
                 || info.cancel_requested
                 || (!work_retry && info.attempt != 1)
@@ -1528,7 +1528,7 @@ impl WorkflowApi {
                         last.event_id,
                         &info.new_execution_run_id,
                     )?;
-                    let want = if activity_cron && status == WorkflowExecutionStatus::Failed {
+                    let want = if work_cron && status == WorkflowExecutionStatus::Failed {
                         RootBatch::CronFailure
                     } else {
                         RootBatch::Closed
@@ -1610,7 +1610,7 @@ impl WorkflowApi {
                         [] if mixed_timers => RootBatch::TimerFire,
                         _ if mixed_timers => return Err(invalid()),
                         [] if terminated_work => RootBatch::PendingTermination,
-                        [] if activity_timeout => RootBatch::PendingTimeout,
+                        [] if work_timeout => RootBatch::PendingTimeout,
                         [next] if second_task => {
                             if next.event_type() != EventType::WorkflowTaskScheduled {
                                 return Err(invalid());
@@ -1649,7 +1649,7 @@ impl WorkflowApi {
                     if result != want {
                         return Err(Error::invalid_argument("unexpected pending timeout"));
                     }
-                    if activity_timeout {
+                    if work_timeout {
                         RootBatch::PendingClosed
                     } else {
                         RootBatch::OutgoingClosed
@@ -1883,7 +1883,7 @@ impl WorkflowApi {
         if (plain_signal || work_chain) && successor && !workflow_initiated {
             return Err(Error::invalid_argument("invalid workflow run ancestry"));
         }
-        let plain_work = pending_work && !work_retry && !activity_cron;
+        let plain_work = pending_work && !work_retry && !work_cron;
         if (termination || plain_cancel || continued_child || plain_signal || plain_work)
             && (start.attempt != 1
                 || execution.first_execution_run_id != info.first_execution_run_id

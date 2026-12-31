@@ -65,7 +65,8 @@ impl MutableState {
             self.apply_batch(request_id, batch, &mut new_run_id, closed)?;
         }
         if let Some(snapshot) = closed {
-            if self.execution_state.status() == Status::Terminated {
+            let status = self.execution_state.status();
+            if matches!(status, Status::Terminated | Status::TimedOut) {
                 self.mark_next_user_timer()?;
             }
             let timers = self.pending.timers().items();
