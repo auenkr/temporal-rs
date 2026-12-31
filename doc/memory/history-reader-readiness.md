@@ -893,3 +893,31 @@ ready checkpoints. This is evidence for a live pre-write barrier, not a
 durability guarantee or a repair for an already skipped task. Use `ready`
 or `immediate` to isolate one arm; `off` remains the default. No service
 change or fixed readiness delay was introduced.
+
+## Immediate cancellation with persisted reader initialization
+
+[53056168371](https://github.com/auenkr/temporal-rs/actions/runs/53056168371)
+at `88aab9484` used `probe=rollback`, `rollback_matching=rust` and
+`cancellation_stream=prevention`. Both arms kept reverse shard 1 disconnected
+through the worker acknowledgment and durable terminal write. No caller
+wait for replication. The relay logs raw sender frames and receiver ACKs
+before forwarding them unchanged, bypassing all fault transformations.
+
+All three stock controls failed strict completeness. With no persisted
+replication queue at restart, the **first service frame** advertised exclusive
+2097160 with zero tasks, before the receiver returned 2097160. Task 2097159
+already existed. The relay controlled timing but did not advance the cursor.
+Go `StreamSenderImpl.catchupBeginWatermark` returns the current end without
+reader state; Rust `handler/replication.rs` initializes missing positions to
+`[end(shard.as_ref()); 3]`. Reconnect did not repair the omission.
+
+`cancellation_stream=durable` alone sets `history.shardFirstUpdateInterval`
+and `history.shardUpdateMinInterval` to `0s` in the eval config, leaving
+batch size unchanged. Go → Go, Go → Rust and Rust → Go persisted cursors
+1048576, 1048591 and 1048593 respectively, unchanged across restart before
+release. All passed: the frame crossing 2097159 carried the task, and after
+forced reconnect each recorded one delivery, 13 passive events and durable
+2097160. The paired workflow stays red because stock failures are not masked.
+This prevents the missing-reader case when a prior ACK exists; it cannot
+bootstrap a never-connected reader or repair skipped history. More frequent
+shard writes are an opt-in test tradeoff, not a production default.
