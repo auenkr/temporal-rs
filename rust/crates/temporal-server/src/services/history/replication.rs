@@ -410,8 +410,11 @@ impl Receiver {
                 let mut apply = Box::pin(async {
                     match task.attributes {
                         Some(SyncActivityTaskAttributes(activity)) => {
-                            if workflow_shard(&activity.namespace_id, &activity.workflow_id, self.shards)
-                                != client.shard_id
+                            if workflow_shard(
+                                &activity.namespace_id,
+                                &activity.workflow_id,
+                                self.shards,
+                            ) != client.shard_id
                             {
                                 return Err(Error::invalid_argument(
                                     "replicated activity belongs to another shard",
@@ -420,16 +423,26 @@ impl Receiver {
                             api.apply_stream_activity(activity).await
                         }
                         Some(HistoryTaskAttributes(history)) => {
-                            if workflow_shard(&history.namespace_id, &history.workflow_id, self.shards)
-                                != client.shard_id
+                            if workflow_shard(
+                                &history.namespace_id,
+                                &history.workflow_id,
+                                self.shards,
+                            ) != client.shard_id
                             {
                                 return Err(Error::invalid_argument(
                                     "replicated workflow belongs to another shard",
                                 ));
                             }
-                            tracing::debug!(task_id = task.source_task_id, "applying stream history");
-                            api.apply_stream_history(remote, admin.as_ref(), history).await?;
-                            tracing::debug!(task_id = task.source_task_id, "applied stream history");
+                            tracing::debug!(
+                                task_id = task.source_task_id,
+                                "applying stream history"
+                            );
+                            api.apply_stream_history(remote, admin.as_ref(), history)
+                                .await?;
+                            tracing::debug!(
+                                task_id = task.source_task_id,
+                                "applied stream history"
+                            );
                             Ok(())
                         }
                         _ => Err(Error::NotPorted("non-history replication task")),
