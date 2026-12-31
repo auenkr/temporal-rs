@@ -58,11 +58,24 @@ func (f *continuityFixture) beginHandoff(ctx context.Context, active, standby *r
 
 func (f *continuityFixture) completeHandoff(ctx context.Context, old, owner *restoreCluster) error {
 	a := f.inflight
+	var timing *retryTiming
+	if os.Getenv("READER_TIMING") == "true" {
+		timing = &retryTiming{activity: a, db: &workerCluster{restoreCluster: owner}}
+		if err := timing.beforeFailure(ctx); err != nil {
+			return err
+		}
+	}
+	sent := time.Now()
 	failed := &failure.Failure{Message: "retry after effect", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "temporary"}}}
 	if _, err := owner.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{
 		Namespace: f.name, TaskToken: a.first.TaskToken, Identity: a.poll.Identity, Failure: failed,
 	}); err != nil {
 		return fmt.Errorf("fail promoted attempt: %w", err)
+	}
+	if timing != nil {
+		if err := timing.afterFailure(ctx, sent, time.Now()); err != nil {
+			return err
+		}
 	}
 	call, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -80,6 +93,11 @@ func (f *continuityFixture) completeHandoff(ctx context.Context, old, owner *res
 	}
 	if second.CurrentAttemptScheduledTime == nil || second.StartedTime == nil {
 		return fmt.Errorf("missing promoted retry timing")
+	}
+	if timing != nil {
+		if err := timing.verify(second, time.Now()); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("inflight retry start offset=%s\n", second.StartedTime.AsTime().Sub(second.CurrentAttemptScheduledTime.AsTime()))
 	complete := func(token []byte) error {
