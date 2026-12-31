@@ -52,7 +52,7 @@ fn mixed_visibility_resume() {
         write_visibility(&root, &record, 0o600, 0o700).unwrap();
     }
 
-    let resume = |token| query_visibility_page(&root, "mixed", 2, token, query).unwrap();
+    let resume = |token: &[u8]| query_visibility_page(&root, "mixed", 2, token, query).unwrap();
     let middle = resume(saved.as_bytes());
     assert_eq!(middle.records.len(), 2);
     assert_eq!(middle.records[0].run_id, "rust-3");
