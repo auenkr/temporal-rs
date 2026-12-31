@@ -135,3 +135,21 @@ original successor. Four fresh controls confirmed the settings. No extra
 runs or terminal events appeared. This protection depends on the tagged
 successor remaining current. The fixture does not establish deduplication
 against a historical run once a distinct reset has superseded it.
+
+## Delayed retry after a different run becomes current
+
+Use `EVALS_RESET_LATE=true` with the mixed held-update and reset config
+swap flags and the default enabled config throughout. Keep the original
+explicit base, completed task event 4 and request ID A. Omitting the run ID
+would target a different history after Continue-As-New, whose new run has
+no completed task at that point. The delay here is a change of current run,
+not an elapsed-time expiry.
+
+`workflow_reset_late.go` exercises a second reset with distinct ID B and a
+Continue-As-New command on the first tagged successor. Each job runs both
+cases under a single History owner through Go Frontend, then repeats them
+with two History replacements. The mixed case submits A via Go Frontend,
+advances the workflow via Rust Frontend under the second owner, then sends
+A via Rust and Go Frontends after the original implementation takes over
+again. Every stage checks the current pointer, row count, serialized IDs,
+event 1 request entries, terminal events and fork or continuation links.
