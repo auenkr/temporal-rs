@@ -62,3 +62,63 @@ history, or writes after capture. A cold sender may start at the shard
 end when the reader is absent. Reconcile earlier history separately and
 repeat for each destination. See [failback epochs](m3-failback-epoch.md)
 and [tiered scope semantics](history-tiered-replication-ack.md).
+
+## Known-run continuity before reader setup
+
+Run `evals history-continuity < known-runs.json` separately from the reader
+check. This offline command takes a nonempty JSON array. Each entry needs
+the following fields.
+
+| Field | Evidence |
+| --- | --- |
+| `NamespaceID`, `WorkflowID`, `RunID` | Same explicit identity for both local exports. Disable cross-cluster redirection. |
+| `SourceNext` | Independent next event ID for the authoritative branch at the export boundary. |
+| `Source` | Base64-encoded binary `temporal.api.history.v1.History` with all pages concatenated in order, events 1 through SourceNext minus one. |
+| `Destination` | Same format for the destination, preserving original event IDs. |
+| `DestinationNotFound` | Set true and omit Destination only for confirmed absence. Never translate an unavailable endpoint, incomplete page or permission error into absence. |
+
+Output contains inclusive `Missing` and `Different` event ID ranges per run.
+Different means unequal protobuf events at the same ID. Null means no
+such ranges. Any gap, mismatch or invalid input exits nonzero. Duplicate
+identities, incomplete sources and extra, repeated or reordered destination
+events fail validation. The tool does not discover workflows or authenticate
+the supplied identity labels. Keep raw payloads private.
+
+### Paired evidence
+
+[Run 53007071149](https://github.com/auenkr/temporal-rs/actions/runs/53007071149)
+at 26a650341 passed `history-tiered-ack.yml` with only
+`reader_continuity=true`. Pinned Go and Rust History sources each started
+two local shard-1 workflows before connecting the Go standby. One was
+terminated. All four destination readers were absent, then established.
+After namespace promotion a third workflow on shard 1 replicated normally.
+The durable tiered minimum reached 1048603 past retained task 1048601 on
+Go and 1048600 on Rust. The control histories matched. Both older runs
+were absent on each standby, blocking continuity for events 1–2 and 1–3.
+These local histories predated global replication eligibility. This does
+not demonstrate loss of tasks already queued for a connected destination.
+
+[The first comparison](https://github.com/auenkr/temporal-rs/actions/runs/53006124764)
+exposed Go Frontend's specific InvalidArgument history-not-found response,
+which also mentions retention. The fixture requires that exact response
+or NotFound, checks the namespace UUID and verifies zero execution, current,
+tree and node rows for the fresh destination run. The source boundary comes
+from executions. Offline tests also cover interior gaps and changed events.
+
+### Before requesting backfill
+
+1. Inventory every expected run, including predecessors and successors,
+   and pin the authoritative branch, versions and cutover boundaries.
+   Obtain complete source pages while retained. Resolve retention, archival
+   and access failures before treating missing data as recoverable.
+2. Check the destination namespace, shard mapping, current owner and any
+   competing branch. Investigate divergent events separately. Never infer
+   that a newer owner can be overwritten from a missing event range.
+3. Confirm a supported recovery path and remote history access. See
+   [closed snapshot backfill](history-state-backfill.md) and
+   [open workflow restrictions](history-state-open.md). A running workflow
+   cannot be restored by forcing a closed snapshot.
+4. After separately authorized recovery, repeat both checks on consistent
+   exports and verify current ownership and pending work. Neither diagnostic
+   issues a backfill, changes a cursor or certifies unlisted runs. The paired
+   fixture did not perform recovery or exercise concurrent source changes.

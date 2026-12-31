@@ -11,7 +11,9 @@ for replacing History in a live global namespace.
 Use the [offline reader check](history-reader-readiness.md) for each
 destination. The paired comparison verified missing and established
 readers. A live cutover still needs independent per-shard boundaries
-and evidence for history predating reader creation.
+and a [known-run continuity comparison](history-reader-readiness.md#known-run-continuity-before-reader-setup).
+Both Go and Rust sources demonstrated missing pre-promotion histories
+despite a caught-up reader. Coverage depends on a complete run inventory.
 
 | Verified coverage | Remaining work before relying on it |
 | --- | --- |
