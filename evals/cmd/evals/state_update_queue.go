@@ -23,29 +23,26 @@ type updateQueueProbe struct {
 // Advance past the ordinary HIGH history exactly once, leaving the generated
 // LOW snapshot unacknowledged. Only the real standby consumes it from here.
 func seedUpdateQueue(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name string, last snapshotRun) (int64, error) {
-	resp, err := admin.NewAdminServiceClient(active.conn).GenerateLastHistoryReplicationTasks(ctx, &admin.GenerateLastHistoryReplicationTasksRequest{
-		Namespace: name, Execution: last.run, TargetClusters: []string{"standby"},
-	})
-	if err != nil || resp.GetHistoryLength() != int64(len(last.events.Events)) {
-		return 0, fmt.Errorf("generate terminal snapshot: %v %v", resp, err)
-	}
 	call, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	stream, err := source.StreamWorkflowReplicationMessages(tieredShardContext(call, 1, 1))
 	if err != nil {
 		return 0, err
 	}
-	var id, high int64
+	// With no persisted reader, Go starts both lanes at the current queue end.
+	var id, high, low int64
+	generated := false
 	for id == 0 || high <= id {
 		frame, err := stream.Recv()
 		if err != nil {
-			return 0, fmt.Errorf("capture terminal queue position: %w", err)
+			return 0, fmt.Errorf("capture terminal queue position high=%d low=%d task=%d: %w", high, low, id, err)
 		}
 		batch := frame.GetMessages()
 		switch batch.GetPriority() {
 		case enums.TASK_PRIORITY_HIGH:
 			high = batch.ExclusiveHighWatermark
 		case enums.TASK_PRIORITY_LOW:
+			low = batch.ExclusiveHighWatermark
 			for _, task := range batch.ReplicationTasks {
 				snapshot := task.GetSyncWorkflowStateTaskAttributes()
 				if id != 0 || !snapshot.GetIsForceReplication() || snapshot.GetWorkflowState().GetExecutionState().GetRunId() != last.run.RunId || task.SourceTaskId >= batch.ExclusiveHighWatermark {
@@ -55,6 +52,15 @@ func seedUpdateQueue(ctx context.Context, active *restoreCluster, source hs.Hist
 			}
 		default:
 			return 0, fmt.Errorf("expected tiered stream")
+		}
+		if !generated && high > 0 && low > 0 {
+			resp, err := admin.NewAdminServiceClient(active.conn).GenerateLastHistoryReplicationTasks(call, &admin.GenerateLastHistoryReplicationTasksRequest{
+				Namespace: name, Execution: last.run, TargetClusters: []string{"standby"},
+			})
+			if err != nil || resp.GetHistoryLength() != int64(len(last.events.Events)) {
+				return 0, fmt.Errorf("generate terminal snapshot: %v %v", resp, err)
+			}
+			generated = true
 		}
 	}
 	positions := [3]int64{id, high, id}
