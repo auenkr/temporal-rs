@@ -1,0 +1,44 @@
+name: Worker heartbeat deadline experiment
+on:
+  push:
+    branches: [wip/dec31-heartbeat-boundary-ae77c060f]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: false
+      - name: Replay the observed budget and measure final Worker sends
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 evals/heartbeat_boundary.rs
+          git diff -- evals/heartbeat_boundary.rs
+          log="$RUNNER_TEMP/boundary.log"
+          for policy in existing reserve; do
+            export POLICY="$policy"
+            python3 ../evals/worker/testdata/heartbeat_boundary.py "$policy"
+            cargo test --locked -p temporal-workflow --lib worker::rpc:: -- --nocapture --test-threads=1 | tee -a "$log"
+            for service in recover offline; do
+              SERVICE="$service" cargo test --locked -p temporal-workflow --test activity_heartbeat final_heartbeat_retries_within_the_throttle_interval -- --exact --nocapture | tee -a "$log"
+            done
+          done
+          test "$(grep -c 'boundary candidate=' "$log")" -eq 16
+          test "$(grep -c 'loopback policy=' "$log")" -eq 4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: heartbeat-boundary
+          path: ${{ runner.temp }}/boundary.log
+          retention-days: 7
