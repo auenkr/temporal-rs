@@ -20,6 +20,8 @@ struct Grant {
     transfer_id: i64,
     #[prost(string, tag = "4")]
     target_run: String,
+    #[prost(bytes = "vec", tag = "5")]
+    transfer_info: Vec<u8>,
 }
 
 // One source and target process per fixture. A file alone cannot authorize
@@ -54,6 +56,7 @@ impl WorkflowApi {
         mut request: StartWorkflowExecutionRequest,
         source_version: i64,
         transfer_id: i64,
+        transfer: &crate::tasks::Chasm,
     ) -> Result<()> {
         if !key.workflow_id.starts_with(PREFIX)
             || !temporal_chasm::scheduler::isolated_target(&request)
@@ -72,10 +75,11 @@ impl WorkflowApi {
             ..Default::default()
         };
         let dir = directory()?;
-        let grant = Grant {
+        let mut grant = Grant {
             decision: Some(decision),
             source_version,
             transfer_id,
+            transfer_info: transfer.info.encode_to_vec(),
             target_run: if recovering() {
                 read("claimed")?.target_run
             } else {
@@ -83,9 +87,14 @@ impl WorkflowApi {
             },
         };
         if recovering() {
-            if grant != read("issued")? || grant != read("claimed")? {
+            let issued = read("issued")?;
+            // A generator wake may advance the row without superseding the
+            // live transfer. Keep the issuance version as a lower bound.
+            grant.source_version = issued.source_version;
+            if source_version < issued.source_version || grant != issued || grant != read("claimed")? {
                 return Err(Error::invalid_argument("stale scheduler transfer"));
             }
+            eprintln!("scheduler recovery versions {} {source_version}", issued.source_version);
             *ACTIVE.lock().expect("grant lock") = Some(grant);
             return Ok(());
         }

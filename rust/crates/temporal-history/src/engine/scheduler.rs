@@ -719,16 +719,17 @@ impl WorkflowApi {
                         match frontend.start_workflow_execution(probe).await {
                             Err(err) if err.code() == tonic::Code::InvalidArgument
                                 && err.message() == "inactive scheduler claim" => {}
-                            _ => return Err(Error::internal("inactive claim accepted")),
+                            Err(err) => return Err(Error::unavailable(err.to_string())),
+                            Ok(_) => return Err(Error::internal("inactive claim accepted")),
                         }
                         if self.issue_scheduler_grant(
-                            key, bound.clone(), version, task.task_id.saturating_sub(1),
+                            key, bound.clone(), version, task.task_id.saturating_sub(1), c,
                         ).is_ok() {
                             return Err(Error::internal("stale scheduler transfer accepted"));
                         }
                         scheduler_marker!("scheduler recovery fenced {} {}", bound.request_id, task.task_id);
                     }
-                    self.issue_scheduler_grant(key, bound.clone(), version, task.task_id)?;
+                    self.issue_scheduler_grant(key, bound.clone(), version, task.task_id, c)?;
                     let mut altered = bound.clone();
                     altered.input = None;
                     match frontend.start_workflow_execution(tonic::Request::new(altered)).await {
