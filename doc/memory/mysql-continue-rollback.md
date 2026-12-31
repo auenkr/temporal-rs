@@ -54,3 +54,9 @@ history nodes and the tree before committing range 11. A stale range-10
 successor update must fail, then range 11 must advance the successor.
 All four tables must match Go after recovery, with no InnoDB deadlock
 counter increase. These are controlled orderings, not a load test.
+
+[Actions 53035391693](https://github.com/auenkr/temporal-rs/actions/runs/53035391693)
+passed all six overlap cases at 19f3d858c. The enabled lock_deadlocks
+counter in information_schema.INNODB_METRICS did not increase. Use that
+counter on MySQL 8.4 because SHOW GLOBAL STATUS LIKE 'Innodb_deadlocks'
+returned no row in the disposable service.
