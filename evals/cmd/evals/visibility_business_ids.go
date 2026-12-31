@@ -21,23 +21,30 @@ import (
 // predicate must be observable even if the frontend returns only one page.
 func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	writer := os.Getenv("CHASM_ASYNC_WRITER")
-	if err := businessIDCase(ctx, c, writer, false); err != nil {
-		return err
+	orders := []string{""}
+	if os.Getenv("CHASM_ORDERED_CANCEL") == "true" {
+		orders = []string{"ack-first", "callback-first"}
 	}
-	if writer == "" {
-		return nil
-	}
-	// Start the second case with a fresh namespace and the same History.
-	// When Rust wrote the first case the second reader was already Go.
-	if writer == cluster.Go {
-		if err := c.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
-			return err
+	for i, order := range orders {
+		for _, failed := range []bool{false, true} {
+			// Each case starts on Go. Rust writers already ended on Go.
+			if (i > 0 || failed) && writer == cluster.Go {
+				if err := c.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
+					return err
+				}
+			}
+			if err := businessIDCase(ctx, c, writer, failed, order); err != nil {
+				return err
+			}
+			if writer == "" {
+				return nil
+			}
 		}
 	}
-	return businessIDCase(ctx, c, writer, true)
+	return nil
 }
 
-func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, failed bool) error {
+func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, failed bool, order string) error {
 	rustHistory := os.Getenv("CHASM_RUST_HISTORY") == "true"
 	historyPID := c.PIDs()["history"]
 	if rustHistory {
@@ -80,7 +87,8 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	targets := standaloneTargets{
 		failedNexus:     failed,
 		raceCallbacks:   os.Getenv("CHASM_RACE") == "true",
-		cancelAckRace:   os.Getenv("CHASM_CONCURRENT_CANCEL") == "true",
+		cancelOrder:     order,
+		cancelAckRace:   order != "" || os.Getenv("CHASM_CONCURRENT_CANCEL") == "true",
 		concurrentStart: os.Getenv("CHASM_CONCURRENT_START") == "true",
 		earlyCallback:   os.Getenv("CHASM_EARLY") == "true",
 	}
@@ -90,6 +98,13 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	}
 	if err := targets.start(ctx, conn, goAPI, ns); err != nil {
 		return fmt.Errorf("prepare standalone targets: %w", err)
+	}
+	if order != "" {
+		d, err := goAPI.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
+		if err != nil || d.GetNamespaceInfo().GetId() == "" {
+			return fmt.Errorf("resolve cancellation namespace: %v", err)
+		}
+		targets.namespaceID = d.NamespaceInfo.Id
 	}
 	workflow, err := goAPI.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
 		Namespace: ns, WorkflowId: "target-0", RequestId: uuid.NewString(),
@@ -190,6 +205,16 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 			info := desc.GetInfo().GetCancellationInfo()
 			if info.GetReason() != visibilityCancelReason {
 				return fmt.Errorf("missing durable cancellation request: %v", info)
+			}
+			if order != "" {
+				want := enumspb.NEXUS_OPERATION_CANCELLATION_STATE_SCHEDULED
+				if order == "ack-first" {
+					want = enumspb.NEXUS_OPERATION_CANCELLATION_STATE_SUCCEEDED
+				}
+				if info.GetAttempt() != targets.cancelAttempt || info.GetState() != want {
+					return fmt.Errorf("%s changed cancellation after replay: %v", order, info)
+				}
+				fmt.Printf("Ordered cancellation verified order=%s failed=%t state=%s attempt=%d\n", order, failed, want, info.GetAttempt())
 			}
 			fmt.Printf("Cancellation after callback failed=%t state=%s attempt=%d\n", targets.failedNexus, info.GetState(), info.GetAttempt())
 		}

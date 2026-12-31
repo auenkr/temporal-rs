@@ -185,7 +185,11 @@ func (s *standaloneTargets) raceCancelAck(ctx context.Context, api wf.WorkflowSe
 		Namespace: ns, Identity: worker, TaskToken: task.TaskToken, PollerGroupId: task.PollerGroupId,
 		Response: &nexuspb.Response{Variant: &nexuspb.Response_CancelOperation{CancelOperation: &nexuspb.CancelOperationResponse{}}},
 	}
-	if err := s.raceWorkerAck(ctx, api, ns, "cancel", ack); err != nil {
+	if s.cancelOrder != "" {
+		if err := s.orderedCancel(ctx, api, ns, ack); err != nil {
+			return err
+		}
+	} else if err := s.raceWorkerAck(ctx, api, ns, "cancel", ack); err != nil {
 		return err
 	}
 	if _, err := api.RequestCancelNexusOperationExecution(ctx, request); err != nil {
