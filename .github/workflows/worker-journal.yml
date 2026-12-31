@@ -1,10 +1,17 @@
 name: Worker PostgreSQL journal restart
 on:
+  push:
+    branches: [t3/appointy-batch-progress-reporting]
+    paths: [.github/workflows/worker-journal.yml]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [clean, race, missing]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -16,6 +23,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
+      JOURNAL_CASE: ${{ matrix.scenario }}
       CANARY_BATCH_MEMBERSHIP: 'true'
       CANARY_BATCH_ALIGNED: 'true'
       CANARY_BATCH_RESTART: 'true'
@@ -63,7 +71,7 @@ jobs:
           git rev-parse HEAD > results/revision
           git -C go rev-parse HEAD > results/go-revision
           test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w evals/cmd/canary-cluster/main.go evals/cmd/sdk-canary/batch_query.go
+          gofmt -w evals/cmd/canary-cluster/{main,competitor}.go evals/cmd/sdk-canary/batch_{query,cancel}.go
           gofmt -d evals/cmd/{canary-cluster,sdk-canary}/*.go | tee results/format.patch
           go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
           go version -m bin/sdk-canary | tee results/modules.txt
@@ -120,7 +128,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: worker-journal
+          name: worker-journal-${{ matrix.scenario }}
           path: results
           if-no-files-found: error
           retention-days: 7

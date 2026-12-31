@@ -1,7 +1,19 @@
 """Apply the Worker-only canary to the disposable pinned producer."""
 from stock_query_restart import edit, Path
 
+import os
+
+mode = os.environ['JOURNAL_CASE']
+if mode not in ('clean', 'race', 'missing'):
+    raise ValueError(mode)
+failures = int(mode != 'clean')
 launcher = 'cmd/canary-cluster/main.go'
+(Path('producer/evals/cmd/canary-cluster/competitor.go')).write_bytes(
+    Path(__file__).with_name('journal_competitor.go.inc').read_bytes())
+edit(launcher, 'next := cluster.Rust', 'if err := contest(ctx, cmd.Args[1], dir); err != nil {return err}\nnext := cluster.Rust')
+edit('cmd/sdk-canary/batch_cancel.go',
+     'desc.CompleteOperationCount != int64(count) || desc.FailureOperationCount != 0',
+     f'desc.CompleteOperationCount != int64(count)-{failures} || desc.FailureOperationCount != {failures}')
 edit(launcher, '"BATCH_GATE_DIR="+dir, "BATCH_GATE_NS="+ns', '"EVAL_BATCH_JOURNAL="+ns')
 edit(launcher, 'pid, err := c.CrashCanaryService("worker")', '''deadline := time.Now().Add(15*time.Second)
 for {
@@ -71,4 +83,9 @@ text = text[:text.index('    if explicit:\n        require(not any')] + '''    e
 ''' + text[text.index('def check(data'):]
 text = text.replace("        if not explicit:\n            data['before_fetch'] = verify_pages(arm, ns, query, ids, data)", '')
 text = text[:text.index('root = Path(sys.argv[1])')]
+text = text.replace("int(job['completeOperationCount']) == count and int(job.get('failureOperationCount', 0)) == 0",
+                    f"int(job['completeOperationCount']) == count - {failures} and int(job.get('failureOperationCount', 0)) == {failures}")
+text = text.replace("require(cancels[0]['identity'] == job['identity'] and cancels[0]['cause'] == job['reason'], 'cancel source')",
+                    """source = ('outage-client', 'competing cancellation') if run == foreign else (job['identity'], job['reason'])
+            require((cancels[0]['identity'], cancels[0]['cause']) == source, 'cancel source')""")
 (Path('producer/evals') / checker).write_text(text + Path(__file__).with_name('journal_checks.py').read_text())

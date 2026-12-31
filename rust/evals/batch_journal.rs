@@ -144,10 +144,26 @@ pub(super) async fn reconcile(
     .map_err(err)?;
     let ns = &p.batcher.namespace_id;
     let before = winner(ns, target).await?;
-    let replay = owned(&before, &id)?;
-    if earlier.as_ref().is_some_and(|saved| saved != &id) || (replay && earlier.is_none()) {
+    let decision = owned(&before, &id);
+    let refusal = match (&decision, earlier.as_deref()) {
+        (Err(_), _) => Some("foreign winner"),
+        (Ok(true), None) => Some("missing intent"),
+        (_, Some(saved)) if saved != id => Some("wrong intent"),
+        _ => None,
+    };
+    if let Some(reason) = refusal {
+        sqlx::query("INSERT INTO denied VALUES($1,$2,$3,$4,$5)")
+            .bind(run)
+            .bind(&target.execution.run_id)
+            .bind(&id)
+            .bind(&before)
+            .bind(reason)
+            .execute(&mut conn)
+            .await
+            .map_err(err)?;
         return Err(conflict());
     }
+    let replay = decision?;
     if !replay {
         if p.attempt_no == 1
             && sqlx::query_scalar::<_, i64>(
