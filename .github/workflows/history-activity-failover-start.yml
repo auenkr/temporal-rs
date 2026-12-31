@@ -7,6 +7,10 @@ on:
         type: choice
         options: [matching, history, rollback]
         default: matching
+      rollback_overdue:
+        description: Stop temporary History through the retry deadline before rollback
+        type: boolean
+        default: false
       rollback_matching:
         description: Matching implementation held fixed on both clusters during rollback
         type: choice
@@ -106,6 +110,7 @@ jobs:
       ACTIVITY_MATCHING_START: ${{ inputs.probe == 'matching' }}
       ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
+      ROLLBACK_OVERDUE: ${{ inputs.probe == 'rollback' && inputs.rollback_overdue }}
       READER_STAMP: ${{ matrix.stamp }}
       READER_TIMING: ${{ inputs.probe == 'rollback' }}
       READER_QUEUED_SWAP: ${{ inputs.probe == 'rollback' }}
@@ -152,6 +157,9 @@ jobs:
           if [[ "$ACTIVITY_RETRY_ROLLBACK" == true ]]; then
             grep -F 'retry timing verified stamp=1' "$RESULTS/control.log"
             grep -F 'rollback completion replicated' "$RESULTS/control.log"
+            if [[ "$ROLLBACK_OVERDUE" == true ]]; then
+              grep -F 'retry expired without serving owner' "$RESULTS/control.log"
+            fi
           fi
           case "$RESTORE_RUST_PEERS" in
             sender) pair=history_go ;;

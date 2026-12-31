@@ -330,7 +330,7 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 		goServices = nil
 	}
 	for _, service := range []string{"matching", "history"} {
-		if isolateHistory && service == "history" && mode == "go" {
+		if service == "history" && (isolateHistory && mode == "go" || offset == 1000 && os.Getenv("ROLLBACK_OVERDUE") == "true" && (mode == "go" || mode == "matching")) {
 			peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "history-go", service)
 			if err != nil {
 				return err

@@ -48,6 +48,7 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	}
 	rejected := func(err error, owner int) bool { return rejectedFor(name, err, owner) }
 	var during *promotionJoin
+	var restartPassive func() error
 	// M2's missing-execution signal observes ownership without consuming a token.
 	move := func(name, ns string, owner int, version int64) error {
 		target := cells[owner].name
@@ -75,6 +76,12 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 			}); err != nil {
 				return err
 			}
+		}
+		if restartPassive != nil {
+			if err := restartPassive(); err != nil {
+				return err
+			}
+			restartPassive = nil
 		}
 		if during != nil {
 			if err := during.stale(ctx, clients[1], ns, rejected); err != nil {
@@ -127,13 +134,26 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 			if !time.Now().Before(timing.due) {
 				return fmt.Errorf("retry already due before rollback")
 			}
+			overdue := os.Getenv("ROLLBACK_OVERDUE") == "true"
+			if overdue {
+				var err error
+				restartPassive, err = standby.stopThroughRetry(ctx, timing)
+				if err != nil {
+					return err
+				}
+				probe := &common.WorkflowExecution{WorkflowId: shardOnePrefixed(ns, "rollback-probe-")}
+				if err := fixture.rejectFormerOwner(ctx, active, standby, probe); err != nil {
+					return err
+				}
+				fmt.Printf("retry expired without serving owner overdue=%s\n", time.Since(timing.due))
+			}
 			if err := move(name, ns, 0, 11); err != nil {
 				return err
 			}
 			if err := pending(ctx); err != nil {
 				return err
 			}
-			if !time.Now().Before(timing.due) {
+			if !overdue && !time.Now().Before(timing.due) {
 				return fmt.Errorf("rollback missed pending retry window")
 			}
 			fmt.Printf("rollback fenced version=11 remaining=%s\n", time.Until(timing.due))
