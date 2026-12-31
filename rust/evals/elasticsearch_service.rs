@@ -121,7 +121,8 @@ impl Services for Startup {
             indices: [("visibility".into(), INDEX.into())].into(),
             ..Default::default()
         };
-        let (service, controller) = build_with_elasticsearch_secondary(&shared, &secondary, target).await?;
+        let (service, controller) =
+            build_with_elasticsearch_secondary(&shared, &secondary, target).await?;
         *self.controller.lock().unwrap() = Some(controller);
         Ok(service)
     }
@@ -337,7 +338,9 @@ async fn service(settled: bool, outage: bool) {
     cfg.persistence.visibility_store = "primary".into();
     let mut primary = cfg.persistence.data_stores["db"].clone();
     primary.sql.as_mut().unwrap().database_name = "visibility_eval".into();
-    cfg.persistence.data_stores.insert("primary".into(), primary);
+    cfg.persistence
+        .data_stores
+        .insert("primary".into(), primary);
     let db = managers(&cfg).await;
     let starts = pending(&db).await;
     let saved = db
@@ -357,33 +360,33 @@ async fn service(settled: bool, outage: bool) {
             starts.iter().map(|t| t.task_id).collect::<Vec<_>>()
         );
         if outage {
-        db.metadata_manager()
-            .unwrap()
-            .create_namespace(
-                &Stored::new(pb::NamespaceDetail {
-                    info: Some(pb::NamespaceInfo {
-                        id: NS.into(),
-                        name: "local".into(),
-                        state: NamespaceState::Registered as i32,
+            db.metadata_manager()
+                .unwrap()
+                .create_namespace(
+                    &Stored::new(pb::NamespaceDetail {
+                        info: Some(pb::NamespaceInfo {
+                            id: NS.into(),
+                            name: "local".into(),
+                            state: NamespaceState::Registered as i32,
+                            ..Default::default()
+                        }),
+                        config: Some(pb::NamespaceConfig {
+                            retention: Some(temporal_common::timestamp::to_proto_duration(
+                                temporal_common::go::Duration::HOUR,
+                            )),
+                            ..Default::default()
+                        }),
+                        replication_config: Some(pb::NamespaceReplicationConfig {
+                            active_cluster_name: CLUSTER.into(),
+                            clusters: vec![CLUSTER.into()],
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
-                    config: Some(pb::NamespaceConfig {
-                        retention: Some(temporal_common::timestamp::to_proto_duration(
-                            temporal_common::go::Duration::HOUR,
-                        )),
-                        ..Default::default()
-                    }),
-                    replication_config: Some(pb::NamespaceReplicationConfig {
-                        active_cluster_name: CLUSTER.into(),
-                        clusters: vec![CLUSTER.into()],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                false,
-            )
-            .await
-            .unwrap();
+                    false,
+                )
+                .await
+                .unwrap();
         }
     } else {
         assert!(starts.is_empty());
@@ -425,8 +428,12 @@ async fn service(settled: bool, outage: bool) {
     if outage {
         eventually("secondary retry", async || {
             let versions = target.versions.lock().unwrap();
-            starts.iter().all(|t| versions.iter().filter(|&&v| v == t.task_id).count() >= 2).then_some(())
-        }).await;
+            starts
+                .iter()
+                .all(|t| versions.iter().filter(|&&v| v == t.task_id).count() >= 2)
+                .then_some(())
+        })
+        .await;
         assert_eq!(pending(&db).await.len(), 2);
     } else if let Some(old) = old.filter(|_| settled) {
         let high = checkpoint(&db, old).await;

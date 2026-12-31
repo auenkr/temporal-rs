@@ -81,10 +81,18 @@ pub(super) async fn visibility(
     };
     let manager = if let Some((index, target)) = target {
         params.attributes = target.attributes;
-        let primary = if shared.config.persistence.visibility_store_config().sql.is_some() {
-            Some(new_manager(&shared.config.persistence, &params, &limits)
-                .await
-                .map_err(|e| e.to_string())?)
+        let primary = if shared
+            .config
+            .persistence
+            .visibility_store_config()
+            .sql
+            .is_some()
+        {
+            Some(
+                new_manager(&shared.config.persistence, &params, &limits)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )
         } else {
             None
         };
