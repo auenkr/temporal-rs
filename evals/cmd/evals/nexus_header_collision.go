@@ -108,25 +108,7 @@ func checkNexusHTTPNames(ctx context.Context, api wf.WorkflowServiceClient, ns, 
 	}
 	for _, names := range [][2]string{{"X-Case", "x-case"}, {"x-case", "X-Case"}} {
 		call, cancel := context.WithTimeout(ctx, 25*time.Second)
-		done := make(chan error, 1)
-		go func() {
-			task, err := api.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{
-				Namespace: ns, Identity: "header-worker", TaskQueue: &taskqueuepb.TaskQueue{Name: queue},
-			})
-			input := task.GetRequest()
-			if err != nil || input.GetHeader()["x-case"] != "first" || input.GetStartOperation().GetOperation() != "echo" {
-				done <- fmt.Errorf("expected first field at worker, got %q: %v", input.GetHeader()["x-case"], err)
-				return
-			}
-			out := &nexuspb.StartOperationResponse{Variant: &nexuspb.StartOperationResponse_SyncSuccess{
-				SyncSuccess: &nexuspb.StartOperationResponse_Sync{Payload: input.GetStartOperation().GetPayload()},
-			}}
-			_, err = api.RespondNexusTaskCompleted(call, &wf.RespondNexusTaskCompletedRequest{
-				Namespace: ns, Identity: "header-worker", TaskToken: task.TaskToken, PollerGroupId: task.PollerGroupId,
-				Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: out}},
-			})
-			done <- err
-		}()
+		done := headerWorker(call, api, ns, queue, "first", "")
 		code, body, err := nexusFieldRequest(call, path, names[0]+": first\r\n"+names[1]+": second")
 		if err != nil || code != http.StatusOK || body != "42" {
 			cancel()
@@ -139,4 +121,27 @@ func checkNexusHTTPNames(ctx context.Context, api wf.WorkflowServiceClient, ns, 
 	}
 	fmt.Printf("Nexus HTTP fields writer=%s invalid=3 valid=1 first-value=2\n", writer)
 	return nil
+}
+
+func headerWorker(call context.Context, api wf.WorkflowServiceClient, ns, queue, want, prefix string) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		task, err := api.PollNexusTaskQueue(call, &wf.PollNexusTaskQueueRequest{
+			Namespace: ns, Identity: "header-worker", TaskQueue: &taskqueuepb.TaskQueue{Name: queue},
+		})
+		input := task.GetRequest()
+		if err != nil || input.GetHeader()["x-case"] != want || input.GetHeader()["i-probe"] != prefix || input.GetStartOperation().GetOperation() != "echo" {
+			done <- fmt.Errorf("worker header length=%d: %v", len(input.GetHeader()["x-case"]), err)
+			return
+		}
+		out := &nexuspb.StartOperationResponse{Variant: &nexuspb.StartOperationResponse_SyncSuccess{
+			SyncSuccess: &nexuspb.StartOperationResponse_Sync{Payload: input.GetStartOperation().GetPayload()},
+		}}
+		_, err = api.RespondNexusTaskCompleted(call, &wf.RespondNexusTaskCompletedRequest{
+			Namespace: ns, Identity: "header-worker", TaskToken: task.TaskToken, PollerGroupId: task.PollerGroupId,
+			Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: out}},
+		})
+		done <- err
+	}()
+	return done
 }

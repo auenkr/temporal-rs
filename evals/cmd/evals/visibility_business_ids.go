@@ -300,6 +300,9 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 		fmt.Printf("Rust History producer verified across frontend replacement, pid %d\n", historyPID)
 	}
 	fmt.Printf("Rust frontend verified same run IDs and division isolation, frontend pid %d -> %d\n", before["frontend"], after["frontend"])
+	if os.Getenv("EVALS_NEXUS_H2") == "true" {
+		return checkNexusH2(ctx, c, ns)
+	}
 	return nil
 }
 
