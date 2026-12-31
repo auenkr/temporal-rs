@@ -53,6 +53,9 @@ func childCoordinator(ctx workflow.Context, input *batchspb.BatchOperationInput)
 		return result, err
 	}
 	reportOptions := workflow.ActivityOptions{StartToCloseTimeout: time.Minute, HeartbeatTimeout: 15 * time.Second}
+	if req.Reason == "replacement probe" {
+		reportOptions = workflow.ActivityOptions{StartToCloseTimeout: 3 * time.Minute, HeartbeatTimeout: 2 * time.Minute}
+	}
 	progress := workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, reportOptions), "reportProgress", members, execution.RunID)
 	err := child.Get(ctx, &result.SuccessCount)
 	if err != nil {
@@ -89,7 +92,7 @@ func TestBatchChild(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "query_ledger" || os.Getenv("SQL_HOST") != "127.0.0.1" {
 		t.Fatal("requires disposable Actions PostgreSQL")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 18*time.Minute)
 	defer cancel()
 	must := func(err error) {
 		t.Helper()
@@ -109,6 +112,18 @@ func TestBatchChild(t *testing.T) {
 		modes := []string{"stop-first", "heartbeat-first"}
 		if historySide == cluster.Rust {
 			must(servers.SwapQuotaFrontend(ctx, cluster.Go))
+			// Each sequence starts and ends on Go History. Do not continue
+			// after a failed arm with an unknown source process.
+			for _, boundary := range modes {
+				for _, pair := range [][2]string{{cluster.Go, cluster.Go}, {cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}} {
+					from, to := pair[0], pair[1]
+					if !t.Run(from+"-to-"+to+"-"+boundary, func(t *testing.T) {
+						testChildArm(t, ctx, servers, from, cluster.Go, boundary, to)
+					}) {
+						t.FailNow()
+					}
+				}
+			}
 			must(servers.SwapHistory(ctx, historySide))
 		} else {
 			modes = append(modes, "complete", "stop", "unpolled", "early", "early-unpolled")
@@ -128,15 +143,15 @@ func TestBatchChild(t *testing.T) {
 			}
 			for _, mode := range modes {
 				t.Run(historySide+"-"+side+"-"+mode, func(t *testing.T) {
-					testChildArm(t, ctx, servers, historySide, side, mode)
+					testChildArm(t, ctx, servers, historySide, side, mode, "")
 				})
 			}
 		}
 	}
 }
 
-func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, historySide, side, mode string) {
-	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, historySide, side, mode, replacement string) {
+	ctx, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
 	must := func(err error) {
 		t.Helper()
@@ -148,6 +163,18 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, h
 	early := mode == "early" || mode == "early-unpolled"
 	unpolled := mode == "unpolled" || mode == "early-unpolled"
 	ns := "eval-child-" + historySide + "-" + side + "-" + mode
+	if replacement != "" {
+		ns += "-to-" + replacement
+		for role, owner := range map[string]string{"history": historySide, "frontend": side} {
+			actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", servers.PIDs()[role]))
+			must(err)
+			want, err := os.Stat(os.Getenv(map[string]string{cluster.Go: "GO_SERVER", cluster.Rust: "RUST_SERVER"}[owner]))
+			must(err)
+			if !os.SameFile(actual, want) {
+				t.Fatalf("unexpected source %s", role)
+			}
+		}
+	}
 	setup, err := scenarios.SetupNamespace(ctx, servers, ns)
 	must(err)
 	defer setup.Close()
@@ -268,6 +295,9 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, h
 	}
 	req := &workflowservice.StartBatchOperationRequest{Namespace: ns, JobId: "eval-job", Reason: "child probe",
 		Operation: &workflowservice.StartBatchOperationRequest_CancellationOperation{CancellationOperation: &batchpb.BatchOperationCancellation{Identity: "eval"}}}
+	if replacement != "" {
+		req.Reason = "replacement probe"
+	}
 	for _, id := range []string{"first", "second"} {
 		r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "eval-target"}, receiptWait)
 		must(err)
@@ -368,6 +398,40 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, h
 		t.Logf("describe state=%s complete=%d total=%d", state, d.CompleteOperationCount, d.TotalOperationCount)
 	}
 	describe(enumspb.BATCH_OPERATION_STATE_RUNNING, partial)
+	if replacement != "" {
+		before := servers.PIDs()
+		select {
+		case err := <-rpcDone:
+			t.Fatalf("heartbeat returned before crash: %v", err)
+		default:
+		}
+		must(servers.CrashService("history"))
+		// Drain the bounded caller before restart so retries cannot write
+		// the missing heartbeat into the replacement's mutable state.
+		select {
+		case err := <-rpcDone:
+			if err == nil {
+				t.Fatal("held heartbeat unexpectedly succeeded")
+			}
+			t.Logf("lost heartbeat reply: %v", err)
+		case <-ctx.Done():
+			t.Fatal("heartbeat did not exit after crash")
+		}
+		must(servers.StartStoppedHistory(ctx, replacement))
+		after := servers.PIDs()
+		if before["history"] == after["history"] || before["frontend"] != after["frontend"] || before["matching"] != after["matching"] {
+			t.Fatalf("unexpected service replacement %v -> %v", before, after)
+		}
+		d, err := c.DescribeWorkflowExecution(ctx, req.JobId, "")
+		must(err)
+		if len(d.PendingActivities) != 1 || d.PendingActivities[0].Attempt != 1 || filepath.Join(os.Getenv("RUNNER_TEMP"), "child-hb-"+d.WorkflowExecutionInfo.Execution.RunId) != barrier {
+			t.Fatalf("unexpected recovered parent %v", d)
+		}
+		if mode == "stop-first" {
+			checkEmpty()
+		}
+		describe(enumspb.BATCH_OPERATION_STATE_RUNNING, partial)
+	}
 	status := enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED
 	state := enumspb.BATCH_OPERATION_STATE_FAILED
 	expected := 1
@@ -390,7 +454,7 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, h
 			return d.WorkflowExecutionInfo.Status == status
 		})
 	}
-	if inflight {
+	if inflight && replacement == "" {
 		// The parent and child are closed, but History has not replied yet.
 		select {
 		case err := <-rpcDone:
@@ -440,6 +504,10 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, h
 		if (i < expected && n != 1) || (i >= expected && n != 0) {
 			t.Fatalf("target=%s requests=%d", x.BusinessId, n)
 		}
+	}
+	if replacement != "" {
+		t.Logf("replacement=%s-to-%s boundary=%s complete=%d total=%d requests=%d stranded=0", historySide, replacement, mode, partial, total, expected)
+		return
 	}
 	t.Logf("history=%s frontend=%s mode=%s child=%s requests=%d stranded=0", historySide, side, mode, childRun, expected)
 }

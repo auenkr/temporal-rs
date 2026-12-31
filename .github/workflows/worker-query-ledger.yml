@@ -1,5 +1,8 @@
 name: Query ledger via Temporal service APIs
 on:
+  push:
+    branches: [t3/appointy-batch-progress-reporting]
+    paths: [evals/worker/testdata/batch_child_test.go]
   workflow_dispatch:
     inputs:
       child_progress:
@@ -40,9 +43,9 @@ jobs:
           go-version-file: go/go.mod
           cache-dependency-path: evals/go.sum
       - uses: ./.github/actions/go-server-tools
-        if: ${{ !inputs.child_progress }}
+        if: ${{ github.event_name != 'push' && !inputs.child_progress }}
       - name: Instrument both History implementations and build Go with first heartbeat barriers
-        if: inputs.child_progress
+        if: github.event_name == 'push' || inputs.child_progress
         run: |
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           python3 evals/worker/testdata/child_heartbeat_gate.py
@@ -61,12 +64,12 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          if [[ "${{ inputs.child_progress }}" == true ]]; then
+          if [[ "${{ github.event_name == 'push' || inputs.child_progress }}" == true ]]; then
             test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
             cp worker/testdata/batch_child_test.go cmd/evals/
             gofmt -d cmd/evals/batch_child_test.go
             CGO_ENABLED=0 go test -mod=mod -c -o ../bin/child.test ./cmd/evals
-            ../bin/child.test -test.v -test.timeout=12m -test.run='^TestBatchChild$' | tee "$RUNNER_TEMP/child.log"
+            ../bin/child.test -test.v -test.timeout=20m -test.run='^TestBatchChild$' | tee "$RUNNER_TEMP/child.log"
             for side in go rust; do
               for mode in complete stop unpolled early early-unpolled stop-first heartbeat-first; do
                 grep -E "history=go frontend=$side mode=$mode .* stranded=0" "$RUNNER_TEMP/child.log"
@@ -74,6 +77,10 @@ jobs:
               for mode in stop-first heartbeat-first; do
                 grep -E "history=rust frontend=$side mode=$mode .* stranded=0" "$RUNNER_TEMP/child.log"
               done
+            done
+            for pair in go-to-go go-to-rust rust-to-go; do
+              grep -F "replacement=$pair boundary=stop-first complete=0 total=0 requests=1 stranded=0" "$RUNNER_TEMP/child.log"
+              grep -F "replacement=$pair boundary=heartbeat-first complete=1 total=2 requests=1 stranded=0" "$RUNNER_TEMP/child.log"
             done
             exit 0
           fi
