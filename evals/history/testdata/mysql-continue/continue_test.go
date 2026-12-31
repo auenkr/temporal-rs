@@ -95,6 +95,7 @@ func TestMySQLContinue(t *testing.T) {
 	lost, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn, loseAck: true}, logger, serializer)
 	require.NoError(t, err)
 	lostResponse(t, db, store, lost, seed)
+	creationConflicts(t, db, store, seed)
 	for _, shard := range []int32{21, 23, 41, 43} {
 		_, err := db.ExecContext(ctx, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, X'00', 'Proto3')", shard)
 		require.NoError(t, err)
@@ -148,27 +149,7 @@ func TestMySQLContinue(t *testing.T) {
 func compare(t *testing.T, db *sql.DB, goShard, rustShard int32, guardedFailure bool) {
 	t.Helper()
 	for _, table := range []string{"executions", "current_executions", "history_node", "history_tree"} {
-		read := func(shard int32) [][][]byte {
-			rows, err := db.QueryContext(t.Context(), "SELECT * FROM "+table+" WHERE shard_id=? ORDER BY 2,3,4", shard)
-			require.NoError(t, err)
-			defer rows.Close()
-			cols, err := rows.Columns()
-			require.NoError(t, err)
-			require.Equal(t, "shard_id", cols[0])
-			var result [][][]byte
-			for rows.Next() {
-				values := make([][]byte, len(cols))
-				ptrs := make([]any, len(cols))
-				for i := range values {
-					ptrs[i] = &values[i]
-				}
-				require.NoError(t, rows.Scan(ptrs...))
-				result = append(result, values[1:])
-			}
-			require.NoError(t, rows.Err())
-			return result
-		}
-		want, got := read(goShard), read(rustShard)
+		want, got := readRows(t, db, table, goShard), readRows(t, db, table, rustShard)
 		if guardedFailure && (table == "history_node" || table == "history_tree") {
 			require.NotEmpty(t, want)
 			require.Empty(t, got)
@@ -177,4 +158,25 @@ func compare(t *testing.T, db *sql.DB, goShard, rustShard int32, guardedFailure 
 		}
 		t.Logf("%s Go shard %d rows=%d Rust shard %d rows=%d", table, goShard, len(want), rustShard, len(got))
 	}
+}
+
+func readRows(t *testing.T, db *sql.DB, table string, shard int32) [][][]byte {
+	rows, err := db.QueryContext(t.Context(), "SELECT * FROM "+table+" WHERE shard_id=? ORDER BY 2,3,4", shard)
+	require.NoError(t, err)
+	defer rows.Close()
+	cols, err := rows.Columns()
+	require.NoError(t, err)
+	require.Equal(t, "shard_id", cols[0])
+	var result [][][]byte
+	for rows.Next() {
+		values := make([][]byte, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range values {
+			ptrs[i] = &values[i]
+		}
+		require.NoError(t, rows.Scan(ptrs...))
+		result = append(result, values[1:])
+	}
+	require.NoError(t, rows.Err())
+	return result
 }

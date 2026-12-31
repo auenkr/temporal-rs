@@ -128,3 +128,23 @@ on C with three execution rows, four history nodes and two branch trees.
 [Actions 53037303787](https://github.com/auenkr/temporal-rs/actions/runs/53037303787)
 passed at d1413ccff. The Go replay and four delayed cross-implementation
 replays all returned the latest run and preserved every compared row.
+
+## MySQL creation conflicts on older records
+
+Update replay covered a missing start entry, but creation used a separate
+conflict path. MySQL now restores that entry when constructing the conflict
+for BrandNew, UpdateCurrent and BypassCurrent as well as update replay.
+The selector uses shards 80–88, each shared by pinned Go and Rust, with
+no history appends. It checks all three rejected creates and verifies
+unchanged executions and current_executions after each implementation.
+
+Go sql/errors.go and execution_util.go read the request IDs and chain root
+from serialized state when both payload and encoding are nonempty. Only
+a nonempty blob CreateRequestId missing from its map gets event 1. An
+explicit entry wins even if its event differs. A blank blob ID does not
+fall back to the column. Missing payload or encoding uses the column alone,
+including an empty key, with no chain root. Run ID, state, status and start
+time come from the current row. MySQL's creation join takes the version
+from executions (37 in this fixture), even when current_executions says 91.
+The test compares these fields, the conflict text and request event metadata
+directly with pinned Go for each mode.

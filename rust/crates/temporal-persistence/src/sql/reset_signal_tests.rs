@@ -332,6 +332,9 @@ async fn mysql_continue_as_new_rollback() {
     for shard in (62..=65).chain(72..=75) {
         lost_continue_response(&store, shard).await;
     }
+    for shard in 80..=88 {
+        creation_conflicts(&store, shard).await;
+    }
 }
 
 async fn seed_continue(
@@ -620,5 +623,59 @@ async fn lost_continue_response(store: &SqlExecutionStore, shard: i32) {
             PersistenceError::Unavailable(ref msg) if msg.contains("lost Continue-As-New reply")
         ));
     }
+    std::fs::write(gate.with_extension("done"), []).unwrap();
+}
+
+async fn creation_conflicts(store: &SqlExecutionStore, shard: i32) {
+    let gate = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap())
+        .join(shard.to_string());
+    wait_for_gate(&gate.with_extension("start")).await;
+    let (key, create, update) = continue_fixture(shard, 10, 0);
+    let mut results = Vec::new();
+    for mode in [
+        CreateWorkflowMode::BrandNew,
+        CreateWorkflowMode::UpdateCurrent,
+        CreateWorkflowMode::BypassCurrent,
+    ] {
+        let mut request = create.clone();
+        request.mode = mode;
+        if mode == CreateWorkflowMode::BypassCurrent {
+            request.new_workflow_snapshot.execution_state =
+                update.update_workflow_mutation.execution_state.clone();
+        } else {
+            request.new_workflow_snapshot = update.new_workflow_snapshot.clone().unwrap();
+        }
+        if mode == CreateWorkflowMode::UpdateCurrent {
+            request.previous_run_id = key.run_id.clone();
+            request.previous_last_write_version = 91;
+        }
+        let error = store.create_workflow_execution(&request).await.unwrap_err();
+        let PersistenceError::CurrentWorkflowConditionFailed(conflict) = error else {
+            panic!("unexpected create result on {shard} for {mode:?}: {error:?}");
+        };
+        let ids: serde_json::Map<_, _> = conflict
+            .request_ids
+            .iter()
+            .map(|(key, info)| {
+                let value = serde_json::json!([
+                    info.event_type,
+                    info.event_id,
+                    info.buffered_event_position
+                ]);
+                (key.clone(), value)
+            })
+            .collect();
+        results.push(serde_json::json!([
+            conflict.msg,
+            conflict.run_id,
+            conflict.first_execution_run_id,
+            conflict.state,
+            conflict.status,
+            conflict.last_write_version,
+            conflict.start_time.unwrap().timestamp_micros(),
+            ids
+        ]));
+    }
+    std::fs::write(gate.with_extension("json"), serde_json::to_vec(&results).unwrap()).unwrap();
     std::fs::write(gate.with_extension("done"), []).unwrap();
 }
