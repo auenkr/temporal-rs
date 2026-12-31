@@ -80,6 +80,7 @@ type Cluster struct {
 	DropSchedulerReply     bool
 	LoseStartResponse      bool
 	SchedulerGrantDir      string
+	SchedulerGrantPostgres bool
 	SchedulerClaimPhase    string
 	BlockSchedulerDispatch bool
 	SchedulerQueueProbe    string
@@ -221,7 +222,12 @@ func (c *Cluster) launch(service string) error {
 	if service == "history" && c.BlockSchedulerDispatch {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
 	}
-	if service == "history" && impl == Rust && c.SchedulerGrantDir != "" {
+	if service == "history" && impl == Rust && c.SchedulerGrantPostgres {
+		if c.SchedulerGrantDir != "" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_rust_history" {
+			return fmt.Errorf("PostgreSQL claim requires a clean Actions candidate")
+		}
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_CLAIM_POSTGRES=1", "EVALS_CLAIM_PHASE="+c.SchedulerClaimPhase)
+	} else if service == "history" && impl == Rust && c.SchedulerGrantDir != "" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_GRANT_DIR="+c.SchedulerGrantDir)
 		cmd.Env = append(cmd.Env, "EVALS_CLAIM_PHASE="+c.SchedulerClaimPhase)
 	}

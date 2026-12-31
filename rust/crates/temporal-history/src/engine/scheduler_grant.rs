@@ -1,5 +1,5 @@
-//! One irreversible dispatch decision per isolated History fixture. The
-//! private directory survives process swaps. No RPC supplies a file name.
+//! One irreversible dispatch decision per isolated History fixture.
+mod postgres;
 use super::*;
 use prost::Message;
 use std::fs::{self, File};
@@ -37,8 +37,13 @@ pub(super) fn recovering() -> bool {
     std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("recover")
 }
 
-pub(super) fn stale_source_version() -> Result<i64> {
-    Ok(read("issued")?.source_version.saturating_sub(1))
+pub(super) async fn stale_source_version() -> Result<i64> {
+    let issued = if postgres::enabled() {
+        postgres::load("claimed").await?
+    } else {
+        read("issued")?
+    };
+    Ok(issued.source_version.saturating_sub(1))
 }
 
 fn directory() -> Result<PathBuf> {
@@ -54,7 +59,7 @@ fn storage(err: std::io::Error) -> Error {
 
 impl WorkflowApi {
     // Called only with the request rebuilt from the active source record.
-    pub(super) fn issue_scheduler_grant(
+    pub(super) async fn issue_scheduler_grant(
         &self,
         key: &WorkflowKey,
         mut request: StartWorkflowExecutionRequest,
@@ -78,30 +83,39 @@ impl WorkflowApi {
             first_workflow_task_backoff: Some(Default::default()),
             ..Default::default()
         };
-        let dir = directory()?;
+        let sql = postgres::enabled();
         let mut grant = Grant {
             decision: Some(decision),
             source_version,
             transfer_id,
             transfer_info: transfer.info.encode_to_vec(),
-            target_run: if recovering() {
-                read("claimed")?.target_run
-            } else {
-                uuid::Uuid::new_v4().to_string()
-            },
+            target_run: uuid::Uuid::new_v4().to_string(),
         };
         if recovering() {
-            let issued = read("issued")?;
+            let issued = if sql {
+                postgres::load("claimed").await?
+            } else {
+                read("issued")?
+            };
+            grant.target_run.clone_from(&issued.target_run);
             // A generator wake may advance the row without superseding the
             // live transfer. Keep the issuance version as a lower bound.
             grant.source_version = issued.source_version;
-            if source_version < issued.source_version || grant != issued || grant != read("claimed")? {
+            if source_version < issued.source_version || grant != issued || (!sql && grant != read("claimed")?) {
                 return Err(Error::invalid_argument("stale scheduler transfer"));
             }
+            if sql {
+                postgres::advance(&grant, "claimed", "rearmed").await?;
+            } else {
+                *ACTIVE.lock().expect("grant lock") = Some(grant);
+            }
             eprintln!("scheduler recovery versions {} {source_version}", issued.source_version);
-            *ACTIVE.lock().expect("grant lock") = Some(grant);
             return Ok(());
         }
+        if sql {
+            return postgres::issue(&grant).await;
+        }
+        let dir = directory()?;
         let pending = dir.join("pending");
         let mut file = File::create_new(&pending).map_err(storage)?;
         file.write_all(&grant.encode_to_vec()).map_err(storage)?;
@@ -115,6 +129,9 @@ impl WorkflowApi {
 
 // Reserve a single recovery of the same run, without replacing the claim.
 pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<String> {
+    if postgres::enabled() {
+        return postgres::claim(input).await;
+    }
     let dir = directory()?;
     let grant = read("issued")?;
     if grant.decision.as_ref() != Some(input) {
@@ -139,8 +156,12 @@ pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<
     Ok(grant.target_run)
 }
 
-pub(super) fn verify_claim(namespace: &str, workflow: &str, request: &str, run: &str) -> Result<()> {
-    let grant = read("claimed")?;
+pub(super) async fn verify_claim(namespace: &str, workflow: &str, request: &str, run: &str) -> Result<()> {
+    let grant = if postgres::enabled() {
+        postgres::load("resumed").await?
+    } else {
+        read("claimed")?
+    };
     let decision = grant.decision.ok_or_else(|| Error::internal("empty grant"))?;
     if grant.target_run != run || decision.namespace_id != namespace
         || !decision.start_request.is_some_and(|start| {

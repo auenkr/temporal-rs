@@ -594,7 +594,8 @@ impl WorkflowApi {
                     &workflow_id,
                     &request_id,
                     &current.run_id,
-                )?;
+                )
+                .await?;
                 eprintln!("scheduler grant replay {request_id} {}", current.run_id);
             }
             shard.assert_ownership().await?;

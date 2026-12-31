@@ -155,7 +155,26 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 	grant := strings.HasPrefix(id, "chain-reverse-retry-grant-")
 	crash := grant && original == cluster.Rust && os.Getenv("SCHEDULER_CLAIM_RECOVERY") == "1"
 	var reserved string
-	if grant && original == cluster.Rust {
+	postgres := crash && os.Getenv("SCHEDULER_CLAIM_POSTGRES") == "1"
+	var issuer, recovery int
+	if postgres {
+		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_rust_history" ||
+			os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
+			return nil, fmt.Errorf("scheduler claims require the disposable Actions candidate database")
+		}
+		_, err := executionRows(ctx, ns, id, "", `CREATE TABLE eval_scheduler_grant (
+			slot integer PRIMARY KEY CHECK (slot=1), decision bytea NOT NULL, reserved text NOT NULL,
+			phase text NOT NULL CHECK (phase IN ('issued','claimed','rearmed','resumed')),
+			issuer bigint NOT NULL, holder bigint);`)
+		if err != nil {
+			return nil, err
+		}
+		env.Cluster.SchedulerGrantPostgres = true
+		defer func() {
+			env.Cluster.SchedulerGrantPostgres = false
+			env.Cluster.SchedulerClaimPhase = ""
+		}()
+	} else if grant && original == cluster.Rust {
 		dir, err := os.MkdirTemp("", "scheduler-grant-")
 		if err != nil {
 			return nil, err
@@ -196,7 +215,19 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 				}
 				if crash && phase == 1 {
 					dir := env.Cluster.SchedulerGrantDir
+					issuer = env.Cluster.PIDs()["history"]
 					if err := eventually(ctx, 35*time.Second, func() error {
+						if postgres {
+							row, err := executionRows(ctx, ns, id, "", `SELECT reserved,issuer FROM eval_scheduler_grant WHERE phase='claimed' AND holder=issuer;`)
+							var pid int
+							if err != nil {
+								return err
+							}
+							if _, err := fmt.Sscan(row, &reserved, &pid); err != nil || pid != issuer {
+								return fmt.Errorf("waiting for PostgreSQL claim by %d: %s", issuer, row)
+							}
+							return uuid.Validate(reserved)
+						}
 						data, err := os.ReadFile(filepath.Join(dir, "held"))
 						if err != nil {
 							return err
@@ -223,6 +254,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 					if err := env.Cluster.RecoverHistory(ctx, original); err != nil {
 						return err
 					}
+					recovery = env.Cluster.PIDs()["history"]
 				}
 			}
 			return eventually(ctx, 42*time.Second, func() error {
@@ -355,6 +387,13 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 		if err != nil {
 			return nil, fmt.Errorf("post-commit replay on %s: %w", owner, err)
 		}
+	}
+	if postgres {
+		row, err := executionRows(ctx, ns, id, target, `SELECT issuer,holder FROM eval_scheduler_grant WHERE reserved=:'rid' AND phase='resumed' AND issuer<>holder;`)
+		if err != nil || row != fmt.Sprintf("%d %d", issuer, recovery) {
+			return nil, fmt.Errorf("unexpected durable grant owners %q: %v", row, err)
+		}
+		fmt.Printf("scheduler PostgreSQL grant issuer=%d recovery=%d target=%s\n", issuer, recovery, target)
 	}
 	return previous, nil
 }

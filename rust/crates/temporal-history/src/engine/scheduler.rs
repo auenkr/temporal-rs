@@ -724,10 +724,11 @@ impl WorkflowApi {
                         }
                         for (snapshot, transfer) in [
                             (version, task.task_id.saturating_sub(1)),
-                            (super::scheduler_grant::stale_source_version()?, task.task_id),
+                            (super::scheduler_grant::stale_source_version().await?, task.task_id),
                         ] {
                             if self
                                 .issue_scheduler_grant(key, bound.clone(), snapshot, transfer, c)
+                                .await
                                 .is_ok()
                             {
                                 return Err(Error::internal("stale scheduler transfer accepted"));
@@ -739,7 +740,8 @@ impl WorkflowApi {
                             task.task_id
                         );
                     }
-                    self.issue_scheduler_grant(key, bound.clone(), version, task.task_id, c)?;
+                    self.issue_scheduler_grant(key, bound.clone(), version, task.task_id, c)
+                        .await?;
                     let mut altered = bound.clone();
                     altered.input = None;
                     match frontend.start_workflow_execution(tonic::Request::new(altered)).await {
