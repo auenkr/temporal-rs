@@ -1189,7 +1189,10 @@ impl WorkflowApi {
                         || (pending.attempt > 1
                             && (scheduled == first
                                 || !application_failure(failure)
-                                || !is_retryable(failure, &pending.retry_non_retryable_error_types)
+                                || !is_retryable(
+                                    failure,
+                                    &pending.retry_non_retryable_error_types,
+                                )
                                 || previous.is_none()
                                 || pending.stamp != 0 && pending.stamp != pending.attempt - 1))
                     {
