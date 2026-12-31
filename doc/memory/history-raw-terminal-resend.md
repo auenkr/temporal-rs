@@ -280,3 +280,40 @@ is unsupported and must be excluded before calling the mapping helpers.
 The four-slot fixture covers 4→4, 2→4 and 4→2 only. The larger shard ID
 indexes each pair and determines the workflow hash bucket. The check is
 read-only and scoped to the observed tasks, with no global cutover guarantee.
+
+## Tiered reverse readiness with sequential owners
+
+[Focused run 53058063354](https://github.com/auenkr/temporal-rs/actions/runs/53058063354)
+at `48058e587` passed the Go baseline and mixed lane. Select `tiered_readiness`
+in History early terminal resend. This mode uses four equally mapped shards
+and enables `history.EnableReplicationTaskTieredProcessing` in both clusters.
+It supersedes the single-scope restriction above only in this mode.
+
+Pinned Go `service/history/replication/stream_sender.go` stores overall,
+high and low in slots 0, 1 and 2. `priorityScopeIndex` in
+`replication_reader_group.go` uses those slots for restart. For failback
+we require both priorities. The reverse wire acknowledgement must contain
+both positions and their minimum as overall. `durableNext` checks the same
+minimum through `tieredPositions`, universal immediate ranges ending at
+MaxInt64 and no predicate groups. Require exactly three scopes in this mode
+even though Go can resume from a single legacy cursor. Unknown extra scopes,
+predicate partitions and reader-group extensions need separate semantics.
+The observer only reads persisted state. It never edits acknowledgements.
+
+**Live evidence.** Go replaced Go twice. The mixed forward receiver ran
+Rust → Go → Rust while the source ran Go → Rust → Go. All four reverse
+streams had fresh acknowledgements at each owner. With the termination
+held and the other three readers covered, all three positions on reader
+1 were 3145728 for Go (target 3145745) and 3145740 for mixed (target
+3145744). Both reached 3145746 after release. Stopping the relay rejected
+those covering values as stale. New relays covered the same targets again.
+
+**Synthetic evidence.** The captured live triples above had equal priority
+positions. On a private clone of the covering reader before and after
+reconnect, lower each priority in turn to the target while keeping the
+other priority and live wire acknowledgement advanced. An unchanged overall
+is inconsistent and rejected. Correcting overall to the target yields a
+valid but behind reader. Advancing both lagging positions by one restores
+readiness. Empty, truncated, nil-entry and extra-scope controls also fail
+closed. This does not establish live priority skew or tiered unequal-shard
+coverage. No shared polling implementation or production service changed.
