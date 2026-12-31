@@ -165,13 +165,12 @@ jobs:
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
       EVALS_MIXED_HELD_UPDATE: "true"
       EVALS_RESET_CONFIG_SWAP: "true"
-      EVALS_RESET_LATE: "true"
-      EVALS_RESET_ATTRIBUTE: "true"
+      EVALS_RESET_INDEX_DELAY: "true"
       DYNAMIC_CONFIG: config/dynamicconfig.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 755cb4e06091bcd6876cbfb8617d00488498064f
+          ref: 2935a28a8e310eef4c54e62a4cfff985d6bb5476
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -192,7 +191,7 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
-          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_reset_config,workflow_reset_diagnostic,workflow_reset_export,workflow_reset_export_test,workflow_reset_late,workflow_reset_withhold,workflow_reset_withhold_test,workflow_reset_attribute}.go internal/cluster/frontend_pair.go
+          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_reset_config,workflow_reset_diagnostic,workflow_reset_export,workflow_reset_export_test,workflow_reset_late,workflow_reset_withhold,workflow_reset_withhold_test,workflow_reset_attribute,workflow_reset_index}.go internal/cluster/frontend_pair.go
           go test ./cmd/evals -run "^(TestResetExport|TestResetGuardSurface)$" -count=1 -v
           go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
@@ -209,9 +208,8 @@ jobs:
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
-          test "$(grep -c "^Withheld reset .* mode=lost decision=unresolved runs=3$" "$RUNNER_TEMP/business-ids.log")" = 4
-          test "$(grep -c "^Reset attribution .*same_reason=2 history_id=false describe_matches=1 unrelated_matches=0$" "$RUNNER_TEMP/business-ids.log")" = 4
-          test "$(grep -c "^Reset attribution .*same_reason=1 history_id=false describe_matches=1 unrelated_matches=0$" "$RUNNER_TEMP/business-ids.log")" = 4
+          test "$(grep -c "^Reset index .*delayed=true runs=4 matches=1 evidence=observed-only replay=false$" "$RUNNER_TEMP/business-ids.log")" = 2
+          test "$(grep -c "^Reset index .*delayed=false runs=5 matches=2 evidence=ambiguous replay=false$" "$RUNNER_TEMP/business-ids.log")" = 2
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
