@@ -8,7 +8,7 @@ use temporal_proto::temporal::api::enums::v1::{
 use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::{
     ActivityTaskCancelRequestedEventAttributes, ActivityTaskScheduledEventAttributes,
-    ExternalWorkflowExecutionSignaledEventAttributes,
+    ChildWorkflowExecutionStartedEventAttributes, ExternalWorkflowExecutionSignaledEventAttributes,
     SignalExternalWorkflowExecutionFailedEventAttributes,
     SignalExternalWorkflowExecutionInitiatedEventAttributes,
     StartChildWorkflowExecutionInitiatedEventAttributes, TimerCanceledEventAttributes,
@@ -46,6 +46,7 @@ enum RootBatch {
     OutgoingClosed,
     PendingTermination,
     WorkTaskStart,
+    ChildStarted,
     WorkTaskCompletion,
     TimerFire,
     TimerCompletion,
@@ -1146,6 +1147,7 @@ impl WorkflowApi {
         if mixed_work && (chain || scheduled || info.has_retry_policy) {
             return Err(Error::NotPorted("unsupported linked mixed pending work"));
         }
+        let started_child = pending_child && last.event_id == 10;
         if pending_child {
             if fork
                 || chain
@@ -1162,7 +1164,7 @@ impl WorkflowApi {
                 || info.activity_count != 0
                 || info.user_timer_count != 0
                 || status != WorkflowExecutionStatus::Completed
-                || last.event_id != 6
+                || (!started_child && last.event_id != 6)
             {
                 return Err(Error::NotPorted("unsupported pending child snapshot"));
             }
@@ -1177,8 +1179,6 @@ impl WorkflowApi {
                 || row.initiated_event_id != 5
                 || row.initiated_event_batch_id != 4
                 || row.version != last.version
-                || row.started_event_id != 0
-                || !row.started_run_id.is_empty()
                 || row.clock.is_some()
                 || row.namespace_id != info.namespace_id
                 || row.started_workflow_id.is_empty()
@@ -1191,6 +1191,19 @@ impl WorkflowApi {
                         | ParentClosePolicy::Abandon
                 )
             {
+                return Err(invalid());
+            }
+            if started_child {
+                if row.parent_close_policy() != ParentClosePolicy::Abandon {
+                    return Err(Error::NotPorted("unsupported started child policy"));
+                }
+                if row.started_event_id != 6
+                    || row.started_run_id == execution.run_id
+                    || !uuid::Uuid::parse_str(&row.started_run_id).is_ok_and(|id| !id.is_nil())
+                {
+                    return Err(invalid());
+                }
+            } else if row.started_event_id != 0 || !row.started_run_id.is_empty() {
                 return Err(invalid());
             }
         }
@@ -1560,7 +1573,30 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if phase == RootBatch::TimerFire {
+                phase = if phase == RootBatch::ChildStarted {
+                    let invalid = || Error::invalid_argument("invalid child start batch");
+                    let [started, schedule] = batch.as_slice() else {
+                        return Err(invalid());
+                    };
+                    let attrs = ChildWorkflowExecutionStartedEventAttributes::of(started)?;
+                    let run = attrs.workflow_execution.as_ref().ok_or_else(invalid)?;
+                    let row = snapshot.child_execution_infos.get(&5).ok_or_else(invalid)?;
+                    let kind = attrs.workflow_type.as_ref().ok_or_else(invalid)?;
+                    if started.event_type() != EventType::ChildWorkflowExecutionStarted
+                        || schedule.event_type() != EventType::WorkflowTaskScheduled
+                        || started.event_id != row.started_event_id
+                        || attrs.initiated_event_id != row.initiated_event_id
+                        || attrs.namespace_id != row.namespace_id
+                        || attrs.namespace != row.namespace
+                        || kind.name != row.workflow_type_name
+                        || run.workflow_id != row.started_workflow_id
+                        || run.run_id != row.started_run_id
+                    {
+                        return Err(invalid());
+                    }
+                    WorkflowTaskScheduledEventAttributes::of(schedule)?;
+                    RootBatch::WorkTaskStart
+                } else if phase == RootBatch::TimerFire {
                     let invalid = || Error::invalid_argument("invalid timer fire batch");
                     let [fire, schedule] = batch.as_slice() else {
                         return Err(invalid());
@@ -1707,6 +1743,8 @@ impl WorkflowApi {
                         }
                     }
                     match tail {
+                        [] if started_child => RootBatch::ChildStarted,
+                        _ if started_child => return Err(invalid()),
                         [] if mixed_timers => RootBatch::TimerFire,
                         _ if mixed_timers => return Err(invalid()),
                         [] if terminated_work => RootBatch::PendingTermination,

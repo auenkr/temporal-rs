@@ -233,11 +233,12 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		fmt.Println("verified closed replay without activity transfer, activity timer or user timer")
 		return nil
 	}
-	if tail == "child-pending-terminate" || tail == "child-pending-cancel" || tail == "child-pending-abandon" {
+	childStarted := tail == "child-started-abandon"
+	if childStarted || tail == "child-pending-terminate" || tail == "child-pending-cancel" || tail == "child-pending-abandon" {
 		policy := enums.PARENT_CLOSE_POLICY_TERMINATE
 		if tail == "child-pending-cancel" {
 			policy = enums.PARENT_CLOSE_POLICY_REQUEST_CANCEL
-		} else if tail == "child-pending-abandon" {
+		} else if childStarted || tail == "child-pending-abandon" {
 			policy = enums.PARENT_CLOSE_POLICY_ABANDON
 		}
 		req := smokeStartRequest(name)
@@ -261,11 +262,23 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			{CommandType: enums.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION, Attributes: &command.Command_StartChildWorkflowExecutionCommandAttributes{StartChildWorkflowExecutionCommandAttributes: attrs}},
 			{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}},
 		}
+		closeID := 6
+		if childStarted {
+			if _, err := active.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands[:1]}); err != nil {
+				return err
+			}
+			task, err = active.workflow.PollWorkflowTaskQueue(local, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+			if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || task.GetStartedEventId() != 8 {
+				return fmt.Errorf("parent poll after child start: %v %v", task.GetHistory(), err)
+			}
+			commands = commands[1:]
+			closeID = 10
+		}
 		if _, err := active.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands}); err != nil {
 			return err
 		}
 		events, err := fullLocalHistory(local, active.workflow, name, run)
-		if err != nil || len(events.GetEvents()) != 6 || events.Events[5].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 {
+		if err != nil || len(events.GetEvents()) != closeID || events.Events[closeID-1].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != int64(closeID-1) {
 			return fmt.Errorf("pending parent history: %v %v", events, err)
 		}
 		init := events.Events[4].GetStartChildWorkflowExecutionInitiatedEventAttributes()
@@ -275,8 +288,33 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		if err != nil || init.GetWorkflowTaskCompletedEventId() != 4 || init.WorkflowId != child.WorkflowId || init.ParentClosePolicy != policy ||
 			state.GetExecutionInfo().GetChildExecutionCount() != 1 || len(state.ChildExecutionInfos) != 1 || row.GetCreateRequestId() != request ||
 			row.InitiatedEventId != 5 || row.InitiatedEventBatchId != 4 || row.Version != events.Events[4].Version || row.StartedWorkflowId != child.WorkflowId ||
-			row.StartedEventId != 0 || row.StartedRunId != "" || row.Clock != nil || row.Namespace != name || row.NamespaceId != ns || row.ParentClosePolicy != policy || row.WorkflowTypeName != child.WorkflowType.Name {
+			row.Namespace != name || row.NamespaceId != ns || row.ParentClosePolicy != policy || row.WorkflowTypeName != child.WorkflowType.Name {
 			return fmt.Errorf("unexpected pending child: %v %v", row, err)
+		}
+		var childRun *common.WorkflowExecution
+		var childHistory *history.History
+		if childStarted {
+			link := events.Events[5].GetChildWorkflowExecutionStartedEventAttributes()
+			childRun = link.GetWorkflowExecution()
+			if link.GetInitiatedEventId() != 5 || childRun.GetWorkflowId() != child.WorkflowId || childRun.RunId == "" || row.StartedEventId != 6 || row.StartedRunId != childRun.RunId {
+				return fmt.Errorf("started child mismatch: %v %v", link, row)
+			}
+			row.Clock = nil
+			if err := awaitRestore(local, "abandoned child scheduled", func(call context.Context) error {
+				childHistory, err = fullLocalHistory(call, active.workflow, name, childRun)
+				if err != nil || len(childHistory.GetEvents()) != 2 || childHistory.Events[1].GetWorkflowTaskScheduledEventAttributes() == nil {
+					return fmt.Errorf("expected one child start and schedule: %v %v", childHistory, err)
+				}
+				start := childHistory.Events[0].GetWorkflowExecutionStartedEventAttributes()
+				if !proto.Equal(start.GetParentWorkflowExecution(), run) || start.ParentInitiatedEventId != 5 || start.ParentWorkflowNamespaceId != ns {
+					return fmt.Errorf("invalid child ancestry: %v", start)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		} else if row.StartedEventId != 0 || row.StartedRunId != "" || row.Clock != nil {
+			return fmt.Errorf("unexpected child start: %v", row)
 		}
 		if err := observeWork(); err != nil {
 			return err
@@ -298,7 +336,11 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			} {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
 				mutate(bad)
-				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+				want := codes.InvalidArgument
+				if childStarted && label == "policy" {
+					want = codes.Unimplemented
+				}
+				if err := send(bad); status.Code(err) != want {
 					return fmt.Errorf("expected child %s rejection: %v", label, err)
 				}
 				if rows, err := snapshotStorage(ctx, ns, run); err != nil || rows != "" {
@@ -331,8 +373,17 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			if err != nil || stored.GetExecutionInfo().GetChildExecutionCount() != 1 || len(stored.ChildExecutionInfos) != 1 || !proto.Equal(stored.ChildExecutionInfos[5], row) || relay.stateReads.Load() != before+1 {
 				return fmt.Errorf("pending child replay mismatch: %v %v", stored.GetChildExecutionInfos(), err)
 			}
-			for _, client := range clients {
-				if _, err := client.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: child.WorkflowId}}); status.Code(err) != codes.NotFound {
+			for index, client := range clients {
+				current, err := client.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: child.WorkflowId}})
+				if childStarted && index == 0 {
+					if err != nil || !proto.Equal(current.GetExecution(), childRun) {
+						return fmt.Errorf("abandoned child owner changed: %v %v", current.GetExecution(), err)
+					}
+					got, err := fullLocalHistory(local, active.workflow, name, childRun)
+					if err != nil || !proto.Equal(got, childHistory) {
+						return fmt.Errorf("abandoned child history changed: %v %v", got, err)
+					}
+				} else if status.Code(err) != codes.NotFound {
 					return fmt.Errorf("unexpected child execution: %v", err)
 				}
 			}
@@ -358,7 +409,7 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				return fmt.Errorf("expected one child transfer, got %d", transfers)
 			}
 		}
-		fmt.Println("verified pending child request, one transfer and no child execution")
+		fmt.Printf("verified pending child request, one transfer, active child=%t and no standby child\n", childStarted)
 		return nil
 	}
 	mixedTimers := tail == "timer-mixed-armed" || tail == "timer-mixed-later"
