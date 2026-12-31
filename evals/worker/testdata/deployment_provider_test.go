@@ -180,6 +180,14 @@ func TestDeploymentProvider(t *testing.T) {
 	limit := 100
 	eviction := os.Getenv("DEPLOYMENT_EVICTION") == "1"
 	demotion := os.Getenv("DEPLOYMENT_DEMOTION") == "1"
+	legacy := os.Getenv("DEPLOYMENT_LEGACY") == "1"
+	if legacy {
+		require.False(t, eviction || demotion || os.Getenv("DEPLOYMENT_INTERRUPT") == "1")
+		require.Equal(t, cluster.Go, frontend)
+		config := filepath.Join(t.TempDir(), "legacy.yaml")
+		must(os.WriteFile(config, []byte(fmt.Sprintf("matching.deploymentWorkflowVersion:\n  - value: 1\n    constraints:\n      namespace: %s\n", target)), 0600))
+		t.Setenv("DYNAMIC_CONFIG", config)
+	}
 	if demotion {
 		require.False(t, eviction || os.Getenv("DEPLOYMENT_INTERRUPT") == "1")
 		require.Equal(t, cluster.Go, frontend)
@@ -196,6 +204,7 @@ func TestDeploymentProvider(t *testing.T) {
 	}
 	env, err := serverEnvironment()
 	must(err)
+	env = append(env, "DEPLOYMENT_ACK_SCHEDULE="+os.Getenv("DEPLOYMENT_ACK_SCHEDULE"))
 	interrupt := os.Getenv("DEPLOYMENT_INTERRUPT") == "1"
 	if os.Getenv("DEPLOYMENT_PINNED") == "1" {
 		require.True(t, eviction && interrupt, "pinned refresh requires eviction and interrupt")
@@ -210,6 +219,9 @@ func TestDeploymentProvider(t *testing.T) {
 		}
 	}
 	services := map[string]string{"frontend": frontend, "matching": cluster.Go, "history": cluster.Go, "worker": owner}
+	if legacy {
+		services["worker"] = cluster.Go
+	}
 	servers, err := cluster.Start(ctx, cluster.Config{Impl: services, Env: env, LogDir: os.Getenv("RESULTS"),
 		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}})
 	must(err)
@@ -291,6 +303,10 @@ func TestDeploymentProvider(t *testing.T) {
 		return w
 	}
 	currentPollers := map[string]worker.Worker{}
+	if legacy {
+		checkLegacyRegistration(t, ctx, selected, servers, services, owner, target, ids, poll, check)
+		return
+	}
 	defer func() {
 		for _, w := range currentPollers {
 			w.Stop()

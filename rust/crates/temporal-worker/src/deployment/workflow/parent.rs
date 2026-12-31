@@ -30,8 +30,22 @@ fn ready(state: &State) -> Result<(), Error> {
     Ok(())
 }
 fn validate_poll(state: &State, name: &str, args: &Poll) -> Result<(), Error> {
-    ready(state)?;
     let v = args.version.as_ref().ok_or_else(unsupported)?;
+    // A Go revision-one run can accept another queue for an existing
+    // version. Keep fresh starts, eviction and other mutations on revision two.
+    let continuing = state.revision == 1
+        && state.scoped.is_some()
+        && !state.deleted
+        && state
+            .data
+            .versions
+            .get(&versions::to_string_v31(Some(v)))
+            .is_some_and(|summary| {
+                summary.status == Status::Inactive as i32 && summary.compute_config.is_none()
+            });
+    if !continuing {
+        ready(state)?;
+    }
     if v.deployment_name != name || v.build_id.is_empty() || args.task_queue_name.is_empty() {
         return Err(Error::application(
             "invalid registration",
@@ -119,6 +133,7 @@ struct Route {
     percentage: Option<f32>,
     conflict: Bytes,
     allow_no_pollers: bool,
+    ignore_missing_task_queues: bool,
 }
 impl From<SetCurrentVersionArgs> for Route {
     fn from(a: SetCurrentVersionArgs) -> Self {
@@ -126,6 +141,7 @@ impl From<SetCurrentVersionArgs> for Route {
             identity: a.identity,
             key: a.version,
             percentage: None,
+            ignore_missing_task_queues: a.ignore_missing_task_queues,
             conflict: a.conflict_token,
             allow_no_pollers: a.allow_no_pollers,
         }
@@ -137,6 +153,7 @@ impl From<SetRampingVersionArgs> for Route {
             identity: a.identity,
             key: a.version,
             percentage: Some(a.percentage),
+            ignore_missing_task_queues: a.ignore_missing_task_queues,
             conflict: a.conflict_token,
             allow_no_pollers: a.allow_no_pollers,
         }
@@ -219,19 +236,20 @@ impl Route {
             ));
         };
         self.validate_manager(d)?;
-        // With an unversioned current, Go does not require a missing-queue
-        // check. Keep replacement confined to the scoped drainage provider.
-        let replacing = self.percentage.is_some()
+        let scoped_ramp = self.percentage.is_some()
             && s.scoped.as_ref().is_some_and(|settings| settings.eviction)
-            && r.current_version == UNVERSIONED
-            && r.ramping_version != self.key
-            && versions::external_from_string_v31(&r.ramping_version).is_some()
-            && d.versions.get(&r.ramping_version).is_some_and(|old| {
-                old.compute_config.is_none() && old.status == Status::Ramping as i32
-            });
+            && versions::external_from_string_v31(&self.key).is_some()
+            && (r.current_version == UNVERSIONED
+                || d.versions.get(&r.current_version).is_some_and(|current| {
+                    current.compute_config.is_none() && current.status == Status::Current as i32
+                }))
+            && (r.ramping_version.is_empty()
+                || d.versions.get(&r.ramping_version).is_some_and(|old| {
+                    old.compute_config.is_none() && old.status == Status::Ramping as i32
+                }));
         if summary.compute_config.is_some()
             || (!demoting
-                && !replacing
+                && !scoped_ramp
                 && !self.unchanged(r)
                 && (r.current_version != UNVERSIONED
                     || (!r.ramping_version.is_empty() && r.ramping_version != self.key)))
@@ -320,6 +338,13 @@ impl Route {
                 r.current_version_changed_time = now;
                 signal = demotion_mode(ctx, state)?;
             } else if let Some(p) = self.percentage {
+                if !via_current
+                    && !self.ignore_missing_task_queues
+                    && r.current_version != UNVERSIONED
+                    && r.ramping_version != self.key
+                {
+                    check_ramp_queues(ctx, &r.current_version, &self.key).await?;
+                }
                 if self.key.is_empty() || r.ramping_version != self.key {
                     r.ramping_version_changed_time = now;
                 }
@@ -398,6 +423,38 @@ impl Route {
         creation::memo(ctx, name, &s.data);
         Ok(Some(out))
     }
+}
+
+async fn check_ramp_queues(ctx: &Context, current: &str, next: &str) -> Result<(), Error> {
+    use temporal_proto::temporal::server::api::deployment::v1::{
+        IsVersionMissingTaskQueuesArgs, IsVersionMissingTaskQueuesResult,
+    };
+    let request = IsVersionMissingTaskQueuesArgs {
+        prev_current_version: current.into(),
+        new_current_version: next.into(),
+    };
+    let raw = ctx
+        .execute_activity(
+            creation::activity_options(5),
+            "IsVersionMissingTaskQueues",
+            [value::message(&request)],
+        )
+        .get()
+        .await?;
+    let result: IsVersionMissingTaskQueuesResult =
+        decode(raw.as_ref()).map_err(|e| Error::application(e.to_string(), "Internal", false))?;
+    if result.is_missing_task_queues {
+        let id = versions::from_string_v31(next).map_err(|_| unsupported())?;
+        let version = versions::to_string_v32(id.as_ref());
+        return Err(Error::application(
+            format!(
+                "proposed ramping version '{version}' is missing active task queues from the current version; these would become unversioned if it is set as the ramping version"
+            ),
+            "FailedPrecondition",
+            false,
+        ));
+    }
+    Ok(())
 }
 
 fn store_summary(state: &Shared, key: String, mut summary: WorkerDeploymentVersionSummary) {
