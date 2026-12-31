@@ -425,3 +425,54 @@ across four workflows. All 16 ADMITTED responses lacked links and outcomes.
 Each workflow recorded legacy acceptance 5 and attachment 6 with no
 CHASM update nodes before or after the accepted-state handoff. Completed
 and closed replay checks passed. No production divergence was observed.
+
+## Update-with-Start in-flight byte boundary
+
+Pin `6f1263af4e13f70502187053004d4680d582e043`. Go History
+`service/history/workflow/update/registry.go` adds registry.GetSize()
+and request.Size() and rejects equality with the configured limit.
+The new ID is already in the registry, so count its UTF-8 bytes twice
+(key and update field). An earlier unaccepted update also contributes
+its serialized google.protobuf.Any including the type URL.
+
+Use `EVALS_MIXED_HELD_UPDATE=true`, `EVALS_UPDATE_BYTE_LIMIT=true` and
+`DYNAMIC_CONFIG=config/update-size-boundary.yaml` on disposable PostgreSQL.
+The fixture uses an update header whose payload metadata has a nonempty
+key and empty bytes value. Go emits that value's tag and zero length.
+Prost omits both. Pad the header to a Go total of 512 bytes. Require
+ResourceExhausted with start Aborted and update ConcurrentLimit at
+namespace scope. Both executions and current_executions must remain empty
+on both listeners. Remove one byte, reuse the IDs through the opposite
+Frontend, and require the same successful result on replay.
+
+[Baseline 53015577390](https://github.com/auenkr/temporal-rs/actions/runs/53015577390)
+tested `691e59af9` with unchanged servers. Go History job 164155813209
+passed both Frontend directions. Rust History 164155813703 created the
+workflow and completed the update at 512 bytes. This isolates the gap
+to History admission despite its public ExecuteMultiOperation symptom.
+
+Rust now computes update request sizes using the existing Go-compatible
+payload, header and callback helpers. Cache the Go-packed byte count with
+the pending Any for later admissions, including registry resurrection.
+The actual worker message, limit setting, zero-disable behavior and SQL
+schema are unchanged.
+
+[Intermediate 53016660868](https://github.com/auenkr/temporal-rs/actions/runs/53016660868)
+tested `326d80b1e`. All four registry limit tests passed, including
+cumulative accounting of empty metadata in an earlier pending request.
+The public call then returned masked Internal. ConcurrentLimit handling
+called Lease::release even for the dirty, uncommitted new run. Its dirty
+state guard replaced the admission error. Match Go ApplyRequestWithLease:
+retain existing waiters only if the workflow is clean. Drop an uncommitted
+lease normally so no partial start is cached and the original namespace
+ResourceExhausted reaches the operation result. Keep the dirty-state guard.
+
+[Fixed run 53017647363](https://github.com/auenkr/temporal-rs/actions/runs/53017647363)
+used verification commit `7f9707591` and candidate `ddaf588ad`. Rust
+History job 164162707894 passed all four update limit unit tests, Rust
+formatting, the locked server build and Go vet. Both Frontends matched
+the pinned Go baseline at 512 and 511 bytes, including ordered per-operation
+errors, empty SQL tables for the rejected ID and corrected-ID replay.
+The live case targets an empty metadata value in an update header. The
+pending-request unit test uses an argument payload. Cancellation timing
+was not part of this validation fix.
