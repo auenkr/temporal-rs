@@ -28,3 +28,33 @@ formatting, changed Go file formatting and Go vet for cmd/evals passed.
 The live checks cover the public gRPC header map and persisted operation.
 They do not exercise arbitrary Unicode field names over HTTP or resolve
 collisions between differently cased keys in one map.
+
+## Colliding gRPC names and HTTP/1.1 field validation
+
+[Focused Actions 52978144884](https://github.com/auenkr/temporal-rs/actions/runs/52978144884)
+checked out a8a3fe1af6ca9669c7eab05f869afca481e98c89. The verification
+branch used live_business_ids=true with EVALS_NEXUS_PREFIX_CASE=true and
+a disposable nexusoperation.rejectedHeaderPrefixes setting of ["İ-"].
+Five standalone Nexus tests, formatting and Go vet for cmd/evals passed.
+
+StartNexusOperationExecution takes a protobuf map. In six starts per
+frontend X-I or X-İ collided with x-i. Both stored one x-i and exactly
+one input value, as read through Describe against Go History. Go retained
+the uppercase spelling's value once and the lowercase spelling's value
+five times. Rust retained the lowercase spelling's value all six times.
+Pinned Go ranges over an unordered map and overwrites the normalized key.
+Rust's BTreeMap walks sorted keys. No stable winner can be inferred from
+Go, so the eval accepts either original value and checks the stored key.
+
+Both charged both normalized entries before collapse. Two three-byte keys
+plus two 4093-byte values passed. One extra byte returned InvalidArgument.
+The configured prefix rejected I-Probe plus i-probe with one normalized
+key in the error. The reserved header and single-entry limits still passed.
+
+The HTTP probe sent literal field names on a loopback HTTP/1.1 connection.
+X-I reached the Nexus timeout validation marker. X-İ, X-ΟΣ and X Bad
+returned HTTP 400 without that marker. For valid repeated X-Case and x-case
+fields in both casing orders, Matching delivered the first wire value to
+a real worker and the echo returned HTTP 200. These HTTP results are
+separate from protobuf map behavior. HTTP/2 was outside this comparison.
+No production rule or byte limit changed.
