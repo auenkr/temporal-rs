@@ -33,6 +33,52 @@ def instrument():
            'eprintln!("membership {} serving", ' + now + ');')
 
 
+def startup():
+    # Gate only selected child processes, inside the real bootstrap call.
+    # Their lifecycle, fatal error handling and health publication remain intact.
+    monitor = "go/common/membership/ringpop/monitor.go"
+    insert(monitor, 'import (', '"os"')
+    insert(monitor, "func (rpo *monitor) bootstrapRingPop() error {", """
+    if gate := os.Getenv("EVALS_FRONTEND_GATE"); gate != "" {
+        println("eval-bootstrap-held")
+        for {
+            if action, err := os.ReadFile(gate); err == nil {
+                if string(action) == "fail" {
+                    return errors.New("eval-bootstrap-failure")
+                }
+                println("eval-bootstrap-released")
+                break
+            }
+            select {
+            case <-rpo.lifecycleCtx.Done():
+                return rpo.lifecycleCtx.Err()
+            case <-time.After(10 * time.Millisecond):
+            }
+        }
+    }""")
+    insert("go/service/frontend/workflow_handler.go",
+           "_ = wh.membershipMonitor.WaitUntilInitialized(context.Background())",
+           'println("eval-publishing-serving")')
+    insert("rust/crates/temporal-membership/src/monitor.rs",
+           "async fn bootstrap(&self, node: &Arc<Node>) -> Result<(), MonitorError> {", """
+        if let Some(gate) = std::env::var_os("EVALS_FRONTEND_GATE") {
+            eprintln!("eval-bootstrap-held");
+            loop {
+                if let Ok(action) = std::fs::read_to_string(&gate) {
+                    if action == "fail" {
+                        return Err(MonitorError::Address("eval-bootstrap-failure".into()));
+                    }
+                    eprintln!("eval-bootstrap-released");
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }""")
+    insert("rust/crates/temporal-server/src/services/frontend.rs",
+           "if monitor.wait_until_initialized().await.is_ok() {",
+           'eprintln!("eval-publishing-serving");')
+
+
 def report():
     logs = Path(os.environ["RESULTS"]) / "namespace-logs"
     paths = list(logs.glob("*-frontend-*.log")) + list(logs.glob("*-history-go.log"))
@@ -71,4 +117,4 @@ def report():
 
 if os.environ.get("GITHUB_ACTIONS") != "true":
     raise SystemExit("requires disposable Actions checkout")
-{"instrument": instrument, "report": report}[sys.argv[1]]()
+{"instrument": instrument, "report": report, "startup": startup}[sys.argv[1]]()
