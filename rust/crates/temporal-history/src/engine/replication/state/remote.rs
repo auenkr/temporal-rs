@@ -1505,7 +1505,10 @@ impl WorkflowApi {
                     }
                     phase.check_completion(done)?;
                     RootBatch::PendingClosed
-                } else if matches!(phase, RootBatch::ActivityTaskStart | RootBatch::TimerTaskStart) {
+                } else if matches!(
+                    phase,
+                    RootBatch::ActivityTaskStart | RootBatch::TimerTaskStart
+                ) {
                     let next = RootBatch::TaskStart.validate(&batch, status, last.event_id, "")?;
                     if next != RootBatch::TaskCompletion {
                         return Err(Error::invalid_argument("expected second task start"));

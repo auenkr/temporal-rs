@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type snapshotStartOverride struct {
@@ -247,6 +248,14 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		}
 		peers := os.Getenv("RESTORE_RUST_PEERS")
 		rust := peers == "receiver" || peers == "sender-rust"
+		ended := map[string]*pb.TimerInfo{}
+		if mixedTimers {
+			for _, event := range events.Events[6:8] {
+				attrs := event.GetTimerStartedEventAttributes()
+				expiry := event.EventTime.AsTime().Add(attrs.GetStartToFireTimeout().AsDuration())
+				ended[attrs.GetTimerId()] = &pb.TimerInfo{TimerId: attrs.GetTimerId(), Version: event.Version, StartedEventId: event.EventId, ExpiryTime: timestamppb.New(expiry)}
+			}
+		}
 		if rust {
 			mutations := map[string]func(*pb.WorkflowMutableState){
 				"missing": func(bad *pb.WorkflowMutableState) { delete(bad.TimerInfos, "later") },
@@ -255,14 +264,10 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				"status":  func(bad *pb.WorkflowMutableState) { bad.TimerInfos["later"].TaskStatus = 1 },
 				"id":      func(bad *pb.WorkflowMutableState) { bad.TimerInfos["later"].TimerId = "earlier" },
 			}
-			if mixedTimers {
-				for index, id := range []string{"canceled", "fired"} {
-					mutations[id] = func(bad *pb.WorkflowMutableState) {
-						row := bad.TimerInfos["later"]
-						delete(bad.TimerInfos, "later")
-						row.TimerId, row.StartedEventId = id, int64(7+index)
-						bad.TimerInfos[id] = row
-					}
+			for id, row := range ended {
+				mutations[id] = func(bad *pb.WorkflowMutableState) {
+					delete(bad.TimerInfos, "later")
+					bad.TimerInfos[id] = row
 				}
 			}
 			for label, mutate := range mutations {
@@ -283,6 +288,13 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				bad.TimerInfos["earlier"].ExpiryTime.Seconds++
 				if err := send(bad); status.Code(err) != codes.InvalidArgument {
 					return fmt.Errorf("expected changed timer replay rejection: %v", err)
+				}
+				for id, row := range ended {
+					bad := proto.Clone(state).(*pb.WorkflowMutableState)
+					bad.TimerInfos[id] = row
+					if err := send(bad); status.Code(err) != codes.InvalidArgument {
+						return fmt.Errorf("expected resurrected %s replay rejection: %v", id, err)
+					}
 				}
 			}
 			if err := send(state); err != nil {
