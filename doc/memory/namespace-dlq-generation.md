@@ -395,3 +395,47 @@ Neither writer reliably returns the assigned ID under rewriting. Keep
 the rollout gate closed pending reliable stored-ID reporting, durable
 enforcement through rollback and retirement of old references. No live
 queues, production migrations or replay authorization were involved.
+
+### PostgreSQL committed ID reporting
+
+From `ff3fb7211`, the disposable [Go adapter](../../evals/scripts/testdata/namespace-dlq/postgres_test.go)
+and [Rust adapter](../../rust/evals/dlq_writer.rs) each propose ID 0
+to the fixture's BEFORE INSERT trigger. Both use
+`INSERT … RETURNING message_id` to obtain the resulting row ID in that
+same transaction. The adapter exposes it only after successful COMMIT.
+Using a later MAX query could report a competing writer's ID. Looking up
+the payload would be ambiguous for identical deliveries.
+
+The adapters are direct database/sql and SQLx probes. They require the
+fixture allocator. Pinned Go's existing queue and Rust's normal queue
+still compute their own return values. A trigger cannot change those
+client calculations. In particular, the pinned Go empty-queue return
+value can differ from the inserted ID even without a trigger. Reverting
+to an older writer can therefore break reporting while the database
+continues to allocate correctly. Removing the allocator additionally
+loses protection against reuse.
+
+A deferred constraint trigger raises an error at commit after the insert
+returned a candidate ID. The fixture checks that neither adapter publishes
+an ID and the counter, queue and committed rows remain unchanged. This
+covers a known transaction abort. A lost commit response has an unknown
+outcome and requires separate durable reconciliation. No automatic retry
+or replay follows from an absent response.
+
+The cursor comparison uses the pinned Go reader independently of the
+adapter replies. It obtains a fresh page token from the first stored row,
+checks the second page, and retains the token across drain and downgrade.
+Even a correct committed ID contains no generation or proof that earlier
+tasks were applied.
+
+[Focused Actions 53027701696](https://github.com/auenkr/temporal-rs/actions/runs/53027701696)
+passed at `d3db39bd4`. Normal Rust reported 0 for stored ID 196.
+Both deferred failures withheld IDs. The adapted Rust and Go writers
+returned 198 and 199 respectively, exactly matching both pinned Go pages.
+After reopen, legacy Go reported 1 for stored ID 200. The retained token
+after 198 still returned 200 and bound 1 spared it. Removing enforcement
+recycled ID 0. Both the token after 198 and the original token after 0
+skipped that row. A fresh read found it and the old purge bound removed
+it. The offline checker blocked both modeled reference types. Correct
+reporting by participating writers leaves the mixed-version rollout gate
+closed. No production schema, queue implementation or default changed.
