@@ -1544,11 +1544,11 @@ impl WorkflowApi {
             && info.cancel_requested == (last.event_id != 5);
         let update = !info.update_infos.is_empty() || info.update_count != 0;
         let continued_update =
-            update && linked && status == WorkflowExecutionStatus::ContinuedAsNew;
+            update && !successor && linked && status == WorkflowExecutionStatus::ContinuedAsNew;
+        let update_tail = update && successor && !linked;
         if update {
             if fork
-                || successor
-                || (chain && !continued_update)
+                || (chain && !continued_update && !update_tail)
                 || scheduled
                 || child
                 || pending_work
@@ -2171,6 +2171,14 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let workflow_initiated = start.initiator() == ContinueAsNewInitiator::Workflow;
+        if update_tail
+            && (!workflow_initiated
+                || start.continued_execution_run_id != info.first_execution_run_id
+                || start.parent_workflow_execution.is_some()
+                || start.root_workflow_execution.is_some())
+        {
+            return Err(Error::invalid_argument("invalid update successor ancestry"));
+        }
         let termination =
             status == WorkflowExecutionStatus::Terminated && (successor || last.event_id == 5);
         if child_retry
