@@ -8,7 +8,7 @@ mode = os.environ["JOURNAL_CASE"]
 ns = data['before.json']['worker']['namespace']
 ids = data['runs.json']
 run = ids['cancel-job']
-pages, intents, barrier, denied = [json.loads(line) for line in (root / 'journal.txt').read_text().splitlines()]
+pages, intents, barrier, denied, trace = [json.loads(line) for line in (root / 'journal.txt').read_text().splitlines()]
 require([p['page'] for p in pages] == list(range(6)), 'page sequence')
 require(pages[1]['replayed'] and pages[1]['attempt'] == 1, 'missing replay')
 token = ''
@@ -24,14 +24,16 @@ for stage in ('partial', 'stopped'):
 require(sorted(selected) == sorted([[ns+'-'+t, ids[t]] for t in targets]), 'exact membership')
 require(set(data['requested.json']) == {w+'/'+r for w,r in selected[:3]}, 'first dispatches')
 require(barrier == [{'job_run':run,'target':selected[3][1]}], 'fourth held')
-foreign = selected[3][1] if mode == 'race' else None
+foreign = selected[3][1] if mode in ('race', 'client-first') else None
 check(data, arm, hostname)
 by_run = {i['target']:i for i in intents}
-loss = {'clean': None, 'race': 3, 'missing': 2}[mode]
-require(len(by_run) == len(intents) == 11 - int(loss is not None), 'intent count')
+loss = {'clean': None, 'race': 3, 'missing': 2, 'client-first': 3, 'worker-first': None}[mode]
+require(len(by_run) == len(intents) == 11 - int(mode in ('race', 'missing')), 'intent count')
 require(len(denied) == int(loss is not None), 'denied count')
 requests = data.get('competitor.json', [])
-require(len(requests) == (2 if mode == 'race' else 0), 'competing calls')
+dispatch = mode in ('client-first', 'worker-first')
+require(len(trace) == (7 if dispatch else 0), 'trace length')
+require(len(requests) == (2 if mode == 'race' else int(dispatch)), 'competing calls')
 for index, (workflow, target) in enumerate(selected):
     def request(suffix):
         return str(uuid.uuid5(uuid.UUID(int=0), f'{ns}-cancel-job{suffix}:cancel:{workflow}:{target}'))
@@ -39,7 +41,21 @@ for index, (workflow, target) in enumerate(selected):
         call = requests[index-2]
         require((call['workflow'], call['target'], call['request']) == (workflow, target, request('-other')), 'competitor binding')
         require(index == 2 or call['status'] == 'OK', 'competitor acceptance')
+    if dispatch and index == 3:
+        other = request('-other')
+        require(requests == [dict(workflow=workflow, target=target, request=other, status='OK')], 'competing RPC')
+        worker = ['worker-send', 'worker-ok']
+        client = ['client-send', 'client-ok']
+        order = ['unowned', 'client-ready'] + (client + worker if foreign else worker + client) + ['observed']
+        for row, stage in zip(trace, order, strict=True):
+            expected = other if stage.startswith('client-') or (stage == 'observed' and foreign) else request('')
+            require((row['target'], row['stage'], row['request']) == (target, stage, expected), 'dispatch order and owner')
     if index == loss:
+        if mode == 'client-first':
+            row = by_run[target]
+            require(row['attempt'] == 2 and row['job_run'] == run and row['request'] == request('') and not row['confirmed'], 'lost dispatch')
+            require(denied == [dict(job_run=run, target=target, expected=request(''), winner=other, reason='post-dispatch conflict')], 'foreign postflight')
+            continue
         reason = 'foreign winner' if foreign else 'missing intent'
         winner = request('-other') if foreign else request('')
         require(denied == [dict(job_run=run, target=target, expected=request(''), winner=winner, reason=reason)], 'denied ownership')
@@ -53,5 +69,5 @@ for index, (workflow, target) in enumerate(selected):
     require(row['job_run'] == run and row['confirmed'] and row['winner'] == row['request'] == request(''), 'owner')
     require(row['rejected'] == request('-other') != row['winner'], 'unrelated operation')
     require(row['attempt'] == (1 if index < 3 else 2) and row['recovered'] == (index == 2 and index != loss), 'reconciliation')
-print(mode, 'saved=2 visible=3', 'complete=', len(intents), 'failed=', len(denied),
-      'competitor statuses=', [c['status'] for c in requests], 'denials=', denied, 'unique effects=11 excluded=2')
+print(mode, 'saved=2 visible=3', 'complete=', sum(i['confirmed'] for i in intents), 'failed=', len(denied),
+      'competitor statuses=', [c['status'] for c in requests], 'trace=', [e['stage'] for e in trace], 'denials=', denied, 'unique effects=11 excluded=2')

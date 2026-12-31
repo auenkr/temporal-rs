@@ -1,5 +1,8 @@
 name: Worker PostgreSQL journal restart
 on:
+  push:
+    branches: [t3/appointy-batch-progress-reporting]
+    paths: [.github/workflows/worker-journal.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -8,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [clean, race, missing]
+        scenario: [client-first, worker-first]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:

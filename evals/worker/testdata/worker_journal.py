@@ -4,17 +4,21 @@ from stock_query_restart import edit, Path
 import os
 
 mode = os.environ['JOURNAL_CASE']
-if mode not in ('clean', 'race', 'missing'):
+if mode not in ('clean', 'race', 'missing', 'client-first', 'worker-first'):
     raise ValueError(mode)
-failures = int(mode != 'clean')
+failures = int(mode not in ('clean', 'worker-first'))
 launcher = 'cmd/canary-cluster/main.go'
 (Path('producer/evals/cmd/canary-cluster/competitor.go')).write_bytes(
     Path(__file__).with_name('journal_competitor.go.inc').read_bytes())
-edit(launcher, 'next := cluster.Rust', 'if err := contest(ctx, cmd.Args[1], dir); err != nil {return err}\nnext := cluster.Rust')
+if mode in ('client-first', 'worker-first'):
+    edit(launcher, 'err = <-done\n\tif after := check("after")',
+         'if err := contest(ctx, cmd.Args[1], dir); err != nil {return err}\nerr = <-done\n\tif after := check("after")')
+else:
+    edit(launcher, 'next := cluster.Rust', 'if err := contest(ctx, cmd.Args[1], dir); err != nil {return err}\nnext := cluster.Rust')
 edit('cmd/sdk-canary/batch_cancel.go',
      'desc.CompleteOperationCount != int64(count) || desc.FailureOperationCount != 0',
      f'desc.CompleteOperationCount != int64(count)-{failures} || desc.FailureOperationCount != {failures}')
-edit(launcher, '"BATCH_GATE_DIR="+dir, "BATCH_GATE_NS="+ns', '"EVAL_BATCH_JOURNAL="+ns')
+edit(launcher, '"BATCH_GATE_DIR="+dir, "BATCH_GATE_NS="+ns', '"EVAL_BATCH_JOURNAL="+ns, "EVAL_DISPATCH_ORDER="+os.Getenv("JOURNAL_CASE")')
 edit(launcher, 'pid, err := c.CrashCanaryService("worker")', '''deadline := time.Now().Add(15*time.Second)
 for {
     if time.Now().After(deadline) {return fmt.Errorf("missing PostgreSQL barrier")}

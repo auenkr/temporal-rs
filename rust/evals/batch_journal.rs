@@ -126,6 +126,34 @@ async fn winner(ns: &str, target: &Target) -> Result<String, Failed> {
     }
     Ok(info.cancel_request_id)
 }
+// The launcher runs the competing client in a separate process. Each stage
+// commits before releasing its peer. The processor deadline bounds the wait.
+async fn mark(conn: &mut PgConnection, run: &str, stage: &str, id: &str) -> Result<(), Failed> {
+    sqlx::query("INSERT INTO dispatch_trace(target,stage,request) VALUES($1,$2,$3)")
+        .bind(run)
+        .bind(stage)
+        .bind(id)
+        .execute(conn)
+        .await
+        .map_err(err)?;
+    Ok(())
+}
+
+async fn wait_for(conn: &mut PgConnection, run: &str, stage: &str) -> Result<(), Failed> {
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM dispatch_trace WHERE target=$1 AND stage=$2)",
+    )
+    .bind(run)
+    .bind(stage)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err)?
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
+
 pub(super) async fn reconcile(
     p: &Processor,
     caller: &Caller<'_>,
@@ -164,6 +192,17 @@ pub(super) async fn reconcile(
         return Err(conflict());
     }
     let replay = decision?;
+    let mode = std::env::var("EVAL_DISPATCH_ORDER").unwrap_or_default();
+    let contested = p.attempt_no == 2
+        && matches!(mode.as_str(), "client-first" | "worker-first")
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM barrier WHERE job_run=$1 AND target=$2)",
+        )
+        .bind(run)
+        .bind(&target.execution.run_id)
+        .fetch_one(&mut conn)
+        .await
+        .map_err(err)?;
     if !replay {
         if p.attempt_no == 1
             && sqlx::query_scalar::<_, i64>(
@@ -193,9 +232,38 @@ pub(super) async fn reconcile(
                 .await
                 .map_err(err)?;
         }
+        let key = target.execution.run_id.clone();
+        if contested {
+            mark(&mut conn, &key, "unowned", &id).await?;
+            let gate = if mode == "client-first" {
+                "client-ok"
+            } else {
+                "client-ready"
+            };
+            wait_for(&mut conn, &key, gate).await?;
+            mark(&mut conn, &key, "worker-send", &id).await?;
+        }
         caller.apply(target).await.map_err(|f| err(f.error))?;
+        if contested {
+            mark(&mut conn, &key, "worker-ok", &id).await?;
+            wait_for(&mut conn, &key, "client-ok").await?;
+        }
     }
     let actual = winner(ns, target).await?;
+    if contested {
+        mark(&mut conn, &target.execution.run_id, "observed", &actual).await?;
+    }
+    if !actual.is_empty() && actual != id {
+        sqlx::query("INSERT INTO denied VALUES($1,$2,$3,$4,'post-dispatch conflict')")
+            .bind(run)
+            .bind(&target.execution.run_id)
+            .bind(&id)
+            .bind(&actual)
+            .execute(&mut conn)
+            .await
+            .map_err(err)?;
+        return Err(conflict());
+    }
     if !owned(&actual, &id)? {
         return Err(err("request not persisted"));
     }
