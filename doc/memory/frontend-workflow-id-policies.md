@@ -128,3 +128,351 @@ on verification commit `e5bd9968d` tested candidate `ca270085a`. Go History
 directions. Each of the four bursts had two retries per listener, one
 persisted run, one acceptance, one completion and two matching closed
 replays. No production divergence was observed.
+
+## Initial Update-with-Start creation before acceptance
+
+Add `EVALS_RACE_UPDATE_CREATE=true` to the mixed held-update fixture.
+On a fresh workflow ID and unpolled queue, send four clones of the same
+ExecuteMultiOperation request with FAIL conflict policy and ACCEPTED wait
+stage. Both direct connections are warmed. Check two actual peers per
+Frontend, four outbound payloads before worker start, and no first reply
+until after the worker start call begins. Before enabling the worker,
+read the current history through both listeners. Require identical start
+and workflow-task-scheduled events with no acceptance.
+
+Pinned Go distinguishes the creator from callers attaching to a running
+update in `service/history/api/multioperation/api.go`. Only the creator
+reports Started and the first execution run ID. Require three identical
+attached responses with empty first execution run IDs, the same run ID,
+running status, start link and accepted update response as the creator.
+Then use the held-update checks above for four COMPLETED waiters, the
+single outcome, both closed replays, history and PostgreSQL rows.
+
+This is a free race. Outbound transport overlap before worker startup
+does not establish the order of History locks or prove every request
+reached History before its first transaction committed.
+
+[Focused run 53001272218](https://github.com/auenkr/temporal-rs/actions/runs/53001272218)
+used verification commit `516177511` and candidate `be51ae958`. Pinned Go
+History job 164107827168 and Rust History job 164107826815 both passed.
+Each observed one creator, three attachments, a single durable run, one
+accepted and completed update and equal closed replays. The Go listener
+(7233) won both races. Rust participated in both initial bursts but did
+not win either. No production mismatch was observed.
+
+## Controlled Rust creator before acceptance
+
+Add `EVALS_UPDATE_RUST_FIRST=true` alongside `EVALS_MIXED_HELD_UPDATE=true`
+and `EVALS_RACE_UPDATE_CREATE=true`. Only caller 1 (Rust port 9233) may
+send initially. Both Frontends resolve the current run and must return
+the same two events before the gate opens for two Go calls and one more
+Rust call. All four requests are identical and still waiting for acceptance.
+After all outbound payloads, resolve current again through both listeners
+and compare the full histories to the original two events. Only then start
+the SDK worker. Require the original Rust caller to be the sole Started
+response and all three follower replies to agree. The later four completion
+waiters, SQL checks and both closed replays use the same assertions as the
+unrestricted fixture.
+
+This controls which listener creates the workflow. The overlap check
+covers client RPCs across worker startup and does not measure server
+scheduling. Omit the Rust-first flag for the unrestricted creation race.
+
+[Focused run 53002555563](https://github.com/auenkr/temporal-rs/actions/runs/53002555563)
+used verification commit `0af15d2ae` and candidate `7816dab52`. Go History
+164112125770 and Rust History 164112125239 both verified the Rust creator
+on 9233, three attachments, one persisted run, one accepted and completed
+update and two matching closed replays. No production changes were needed.
+The earlier unrestricted results still stand.
+
+## Concurrent distinct updates with a shared start request
+
+Use `EVALS_MIXED_HELD_UPDATE=true` and `EVALS_DISTINCT_UPDATE_CREATE=true`
+in the same PostgreSQL matrix with the Rust-first flag unset. Keep one
+start request ID and FAIL conflict policy. Pinned Go
+`service/history/api/multioperation/api.go` checks an existing completed
+update by update ID first. On a running workflow, `canDedup` matches the
+create request ID and applies a new update or attaches to an existing one.
+Deduplicating the start must therefore preserve four distinct updates.
+
+Four calls (two per listener) carry independent update IDs and unique
+input tokens. Each waits for COMPLETED. The worker starts after all sends
+and both listeners see the unpolled run. One caller reports Started and
+three join that run. Each response must identify the requested update and
+return its own token with a result prefix. Replay in reverse order through
+the opposite Frontend while running and after normal workflow completion,
+comparing each entire update response to its original. The handler count
+must equal four. Verify each completion by ID, linked acceptance event ID
+and payload against its own result. Compare full histories across listeners
+and check one durable run and the current record in PostgreSQL. No delivery
+order or creator is prescribed. Different start request IDs are outside
+this case.
+
+[Focused run 53003976252](https://github.com/auenkr/temporal-rs/actions/runs/53003976252)
+used verification commit `f8c79e629` and candidate `ee933b502`.
+Go History 164116935406 and Rust History 164116935685 both passed with
+one run, four separate acceptances and completions, four isolated outcomes
+and eight matching replays per job. Go Frontend won both unrestricted
+races. No production divergence was observed.
+
+## Controlled Rust creator with distinct update IDs
+
+Combine `EVALS_MIXED_HELD_UPDATE=true`, `EVALS_DISTINCT_UPDATE_CREATE=true`
+and `EVALS_UPDATE_RUST_FIRST=true`. The distinct case uses the same
+creation gate directly, so `EVALS_RACE_UPDATE_CREATE` is unnecessary.
+One Rust request creates the workflow while polling is disabled. Both
+listeners must see the same initial two events before two Go callers and
+one Rust caller may send. All four share one start request ID and have
+independent update IDs and tokens. Require the original Rust caller to
+report Started and all four RPCs to overlap worker startup. The prior
+distinct-update assertions still apply, including reverse-order replay
+of each ID through the opposite listener while running and after close.
+This deliberately orders creation only. Update processing order is free.
+
+[Focused run 53004974807](https://github.com/auenkr/temporal-rs/actions/runs/53004974807)
+used verification commit `8548ef19e` targeting `840d4062b`. Pinned Go
+History 164120276594 and Rust History 164120276220 both passed. In each,
+port 9233 created the only run, three callers joined it, all four updates
+were accepted and completed with isolated outcomes, and four running plus
+four closed replays matched. This controlled result does not change the
+two Go wins in unrestricted run 53003976252.
+
+## Update-with-Start validation and partial failure
+
+Set `EVALS_MIXED_HELD_UPDATE=true` and `EVALS_UPDATE_VALIDATION=true`
+in the PostgreSQL terminal business-ID matrix. Each History implementation
+runs two cases with different initial Frontends. Keep the start request
+ID, update ID and FAIL conflict policy fixed across each case.
+
+* An empty update name fails during Frontend conversion. Require outer
+  InvalidArgument with MultiOperationExecutionFailure, an Aborted start
+  with MultiOperationExecutionAborted detail, and InvalidArgument on the
+  update. Retry through the opposite listener and compare the entire gRPC
+  status. Query executions and current_executions after each attempt using
+  the fresh random workflow ID to detect any partial start.
+* Fix only the name. The SDK worker now validates the negative payload
+  after the workflow starts. Go's workflow/update/status.go represents
+  rejection as a COMPLETED stage with a failed outcome. The registry
+  removes rejected updates. Check initial and opposite-listener rejection,
+  the running workflow, and absence of accepted or completed update events.
+* Correct the argument to 7 under the same IDs. Then restore the original
+  negative argument for running and closed replay. Check a workflow result
+  of 7, only one linked acceptance and completion, and one completed SQL
+  run with the original start request ID.
+
+[Focused run 53007173249](https://github.com/auenkr/temporal-rs/actions/runs/53007173249)
+used verification commit `b9a320bd5` targeting `733ccd241`. Pinned Go
+History 164127678901 and Rust History 164127678610 passed both Frontend
+directions. Malformed requests left zero rows. Both worker rejections
+left one running workflow eligible for a corrected same-ID update, which
+completed once and replayed successfully in both states. No production
+change was indicated. This checks sequential validation and correction,
+without injecting transaction or transport failures.
+
+## Lost Update-with-Start reply after confirmed acceptance
+
+Set `EVALS_MIXED_HELD_UPDATE=true` and `EVALS_LOST_UPDATE_ACCEPTANCE=true`
+in the disposable PostgreSQL matrix. The first RPC alone uses a temporary
+loopback gRPC proxy. The proxy forwards once to the selected Frontend
+and withholds the ACCEPTED response. An observer checks the upstream peer,
+Started flag, update reference and stage. Before disconnecting the caller,
+the opposite listener must read one matching accepted event and no completion
+while the worker is blocked on release.
+
+Stop only the proxy and require Unavailable, no response and one proxied
+call. Automatic client retries are disabled. Send the original request
+directly through the opposite listener without adding the observed run ID.
+Require Started=false, the same run and status, equal update responses
+and unchanged accepted history. The existing held-update probe then checks
+four completion waiters, one handler execution, one linked persisted outcome,
+one completed SQL run and equal closed replays through both listeners.
+
+This fault is downstream of a successful Frontend response. It leaves
+Frontend, History, worker and database processes running. It does not test
+a server crash or an interrupted database commit.
+
+[Focused run 53008340988](https://github.com/auenkr/temporal-rs/actions/runs/53008340988)
+used verification commit `ca51c4a88` targeting `75a16cd7c`. Pinned Go
+History 164131599944 and Rust History 164131600327 both passed Go-to-Rust
+and Rust-to-Go recovery. All four cases observed acceptance event 5 before
+loss, one successful attachment after Unavailable, one durable run, one
+completion and two matching closed replays. No production change was needed.
+
+## History replacement after acceptance and before retry
+
+Add `EVALS_SWAP_ACCEPTED_HISTORY=true` to the mixed lost-acceptance
+fixture. Run both initial History choices. In each job use a new workflow
+for each row. The first row swaps to the opposite implementation and the
+second swaps back.
+
+| Initial History | First Frontend → retry | History at acceptance → retry |
+| --- | --- | --- |
+| Go | Go → Rust | Go → Rust |
+| Go | Rust → Go | Rust → Go |
+| Rust | Go → Rust | Rust → Go |
+| Rust | Rust → Go | Go → Rust |
+
+The observer confirms the accepted event while the update handler is
+waiting for release. The proxy discards the response and the caller
+observes Unavailable. Only then call SwapHistory. Require both listeners
+to agree on History departure and rejoin, a new History PID running the
+expected binary, and unchanged peers. Before retrying, read the same
+history through the opposite Frontend and require equality with the
+pre-loss history. The retry sends the unchanged request, including the
+same start request ID and update ID. Compare its accepted update response
+to the withheld response and require Started=false. Continue through the
+completion waiters, linked outcome, final workflow result, closed replays
+and completed PostgreSQL row checks above.
+
+This is a controlled process replacement in an isolated Actions cluster.
+The SDK worker and both Frontends stay live. A worker restart, abrupt
+History crash and failure during a database commit are separate cases.
+
+[Initial run 53009782690](https://github.com/auenkr/temporal-rs/actions/runs/53009782690)
+on `5a41110e7` restored acceptance event 5 on both replacement binaries.
+The full accepted update responses differed in both directions. Go included
+the workflow event link and Rust omitted it. Checking only UpdateRef would
+have missed this. Go's `service/history/api/updateworkflow/api.go` uses
+responseLink and CreateCompletedResponse to reference the accepted event.
+
+Rust now reads the committed acceptance ID after waiting for the lifecycle
+stage and links ordinary accepted and completed responses. The registry
+already restores this ID from persisted state or completed history.
+Missing event IDs never produce an invented event reference. This change
+does not implement callback attachment request-ID links or rejection
+workflow links. Compare the original link with the actual accepted event
+and retain full response equality across replacement and link equality
+through completion and closed replay.
+
+[Fixed run 53010886382](https://github.com/auenkr/temporal-rs/actions/runs/53010886382)
+used verification commit `d4bfebf73` targeting `d8ebf3f83`. Go-first job
+164140150048 and Rust-first job 164140149404 passed all four combinations.
+Each replacement restored event 5 before retry. Each unchanged retry
+attached to the original update. Each workflow returned 1 with a single
+durable run, one acceptance and completion, and matching closed replays.
+Go vet, Rust formatting and the locked server build passed.
+
+## Rejected updates and callback-specific response links
+
+Go pin `6f1263af4e13f70502187053004d4680d582e043` selects links in
+`service/history/api/updateworkflow/api.go` (captureRequestIDLink,
+responseLink and CreateCompletedResponse). Resolve existing request IDs
+from the CHASM update attachment map first, then from legacy workflow
+request IDs without attach_time, as in `service/history/workflow/util.go`.
+Capture this while the workflow lease is held. A request still awaiting
+acceptance may project its event type. Rejection overrides that projection.
+A fresh request after completion cannot project a new attachment.
+
+| Request | Expected response link |
+| --- | --- |
+| Validator rejection with or without callbacks | Workflow with reason `Update rejected`, no event |
+| Original callback request | Request ID referencing UpdateAccepted |
+| Later callback attachment | Request ID referencing OptionsUpdated |
+| Same request ID without callbacks | Numeric acceptance event, no request reference |
+| New callback request after completion | Numeric acceptance event, no request reference |
+| Stage before acceptance | No link |
+
+Use the disposable mixed PostgreSQL fixture with
+`EVALS_MIXED_HELD_UPDATE=true`, `EVALS_SWAP_ACCEPTED_HISTORY=true`,
+`EVALS_UPDATE_LINKS=true` and `DYNAMIC_CONFIG=config/callback-handoff.yaml`.
+The public RPC under test is UpdateWorkflowExecution on a running workflow.
+Check the original and attached request IDs against history on both sides
+of the swap. Retry rejected requests through the other listener. Check
+completed and closed replays and observe both registered HTTP paths on
+127.0.0.1:18988. Production callback settings remain unchanged.
+
+[Focused run 53012631775](https://github.com/auenkr/temporal-rs/actions/runs/53012631775)
+on verification commit `af166371d` tested `3d2defa94`. Go-first job
+164146000825 and Rust-first job 164146000854 passed all four handoffs.
+The acceptance event was 8 or 11 depending on workflow task scheduling,
+and stayed unchanged across each replacement. All four cases observed
+the expected workflow, request and event links, two callback paths and
+matching outcomes. The pre-acceptance stage rule and legacy fallback were
+checked in source only. This test does not simulate a crash during HTTP
+delivery. The original omissions were identified by source comparison.
+
+## Pre-acceptance and legacy update links
+
+Add `EVALS_LEGACY_UPDATE_LINKS=true` to the mixed update link fixture
+and select `DYNAMIC_CONFIG=config/legacy-update-links.yaml`. Keep the
+public ACCEPTED wait policy. With no SDK poller on the unique queue,
+a two-second History soft timeout exposes ADMITTED without requesting
+a forbidden wait stage. Send the callback request and retry its update
+without callbacks. Require a matching update reference, no link, no
+outcome and unchanged two-event history. Replace History while unpolled
+and resend through the opposite listener. This verifies response semantics
+after resubmission, not survival of an in-memory admission.
+
+Start the SDK worker after those checks. With CHASM update registration
+disabled, pinned Go's applyUpdateRequestIDAndCallbacks writes event-backed
+legacy request IDs. Check the initial callback and a subsequent attachment
+against their acceptance and options events. Decode executions.state as
+WorkflowExecutionState and require matching event IDs and types, absent
+attach_time, and zero Updates nodes in chasm_node_maps. Repeat after a
+second History handoff. Complete the handler, replay with the original,
+attached, callback-free and fresh requests, replace History again and
+repeat. Verify closed replays and no observed HTTP callbacks.
+
+The current pinned server generates these legacy-shaped rows via the
+registration flag. No historic database snapshot or modified SQL data is
+required. Each job starts two workflows with opposite initial Frontends.
+Production defaults and validation guards are unchanged.
+
+[Focused run 53014050990](https://github.com/auenkr/temporal-rs/actions/runs/53014050990)
+used verification commit `56c63fac0` targeting `41af164b8`. Go-first
+164150702270 and Rust-first 164150702452 passed 12 History replacements
+across four workflows. All 16 ADMITTED responses lacked links and outcomes.
+Each workflow recorded legacy acceptance 5 and attachment 6 with no
+CHASM update nodes before or after the accepted-state handoff. Completed
+and closed replay checks passed. No production divergence was observed.
+
+## Update-with-Start in-flight byte boundary
+
+Pin `6f1263af4e13f70502187053004d4680d582e043`. Go History
+`service/history/workflow/update/registry.go` adds registry.GetSize()
+and request.Size() and rejects equality with the configured limit.
+The new ID is already in the registry, so count its UTF-8 bytes twice
+(key and update field). An earlier unaccepted update also contributes
+its serialized google.protobuf.Any including the type URL.
+
+Use `EVALS_MIXED_HELD_UPDATE=true`, `EVALS_UPDATE_BYTE_LIMIT=true` and
+`DYNAMIC_CONFIG=config/update-size-boundary.yaml` on disposable PostgreSQL.
+The fixture uses an update header whose payload metadata has a nonempty
+key and empty bytes value. Go emits that value's tag and zero length.
+Prost omits both. Pad the header to a Go total of 512 bytes. Require
+ResourceExhausted with start Aborted and update ConcurrentLimit at
+namespace scope. Both executions and current_executions must remain empty
+on both listeners. Remove one byte, reuse the IDs through the opposite
+Frontend, and require the same successful result on replay.
+
+[Baseline 53015577390](https://github.com/auenkr/temporal-rs/actions/runs/53015577390)
+tested `691e59af9` with unchanged servers. Go History job 164155813209
+passed both Frontend directions. Rust History 164155813703 created the
+workflow and completed the update at 512 bytes. This isolates the gap
+to History admission despite its public ExecuteMultiOperation symptom.
+
+Rust now computes update request sizes using the existing Go-compatible
+payload, header and callback helpers. Cache the Go-packed byte count with
+the pending Any for later admissions, including registry resurrection.
+The actual worker message, limit setting, zero-disable behavior and SQL
+schema are unchanged.
+
+[Intermediate 53016660868](https://github.com/auenkr/temporal-rs/actions/runs/53016660868)
+tested `326d80b1e`. All four registry limit tests passed, including
+cumulative accounting of empty metadata in an earlier pending request.
+The public call then returned masked Internal. ConcurrentLimit handling
+called Lease::release even for the dirty, uncommitted new run. Its dirty
+state guard replaced the admission error. Match Go ApplyRequestWithLease:
+retain existing waiters only if the workflow is clean. Drop an uncommitted
+lease normally so no partial start is cached and the original namespace
+ResourceExhausted reaches the operation result. Keep the dirty-state guard.
+
+[Fixed run 53017647363](https://github.com/auenkr/temporal-rs/actions/runs/53017647363)
+used verification commit `7f9707591` and candidate `ddaf588ad`. Rust
+History job 164162707894 passed all four update limit unit tests, Rust
+formatting, the locked server build and Go vet. Both Frontends matched
+the pinned Go baseline at 512 and 511 bytes, including ordered per-operation
+errors, empty SQL tables for the rejected ID and corrected-ID replay.
+The live case targets an empty metadata value in an update header. The
+pending-request unit test uses an argument payload. Cancellation timing
+was not part of this validation fix.

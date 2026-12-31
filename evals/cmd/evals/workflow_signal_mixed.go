@@ -20,7 +20,7 @@ import (
 
 const signalRustAddress = "127.0.0.1:9233"
 
-// Keep the original Go Frontend and a single History process throughout.
+// Keep both Frontends alive, with one History owner at a time.
 func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []string) (err error) {
 	held := os.Getenv("EVALS_MIXED_HELD_UPDATE") == "true"
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" ||
@@ -61,12 +61,16 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	if err := c.ExpectSecondFrontend(ctx, signalRustAddress); err != nil {
 		return err
 	}
+	history := cluster.Go
+	if os.Getenv("CHASM_RUST_HISTORY") == "true" {
+		history = cluster.Rust
+	}
 	verify := func() error {
 		for role, pid := range map[string]int{"frontend": pids["frontend"], "history": pids["history"]} {
 			if c.PIDs()[role] != pid {
 				return fmt.Errorf("%s process changed", role)
 			}
-			if role == "history" && os.Getenv("CHASM_RUST_HISTORY") == "true" {
+			if role == "history" && history == cluster.Rust {
 				if err := verifyRustProcess(role, pid); err != nil {
 					return err
 				}
@@ -86,11 +90,42 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	if err := verify(); err != nil {
 		return err
 	}
+	var replace func(context.Context) error
+	if held && os.Getenv("EVALS_SWAP_ACCEPTED_HISTORY") == "true" {
+		replace = func(ctx context.Context) error {
+			previous, next := history, cluster.Rust
+			if previous == cluster.Rust {
+				next = cluster.Go
+			}
+			old := pids["history"]
+			if err := c.SwapHistory(ctx, next); err != nil {
+				return err
+			}
+			after := c.PIDs()
+			for role, pid := range pids {
+				if after[role] == 0 || (role == "history") != (after[role] != pid) {
+					return fmt.Errorf("unexpected process change: %v -> %v", pids, after)
+				}
+			}
+			pids["history"], history = after["history"], next
+			if err := verify(); err != nil {
+				return err
+			}
+			fmt.Printf("Accepted update History replacement %s->%s pid=%d->%d\n", previous, next, old, pids["history"])
+			return nil
+		}
+	}
 	scenario := "SignalWithStart"
 	if held {
 		scenario = "Update-with-Start"
-		for _, creator := range []string{cluster.Go, cluster.Rust} {
-			if err := runHeldUpdate(ctx, api, ns, creator, true); err != nil {
+		creators := []string{cluster.Go, cluster.Rust}
+		if os.Getenv("EVALS_DISTINCT_UPDATE_CREATE") == "true" {
+			creators = []string{"distinct"}
+		} else if os.Getenv("EVALS_RACE_UPDATE_CREATE") == "true" {
+			creators = []string{"race"}
+		}
+		for _, creator := range creators {
+			if err := runHeldUpdate(ctx, api, ns, creator, true, replace); err != nil {
 				return fmt.Errorf("mixed held update creator=%s: %w", creator, err)
 			}
 		}

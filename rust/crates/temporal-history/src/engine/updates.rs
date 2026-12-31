@@ -4,8 +4,9 @@ use super::*;
 use crate::workflow::event_loader::EventLoader;
 use crate::workflow::update::{Limits, Registry, StoredUpdates, Update, WithEffects};
 use temporal_common::error::ErrorKind;
+use temporal_proto::temporal::api::common::v1::{Link, link};
 use temporal_proto::temporal::api::enums::v1::{
-    ResourceExhaustedCause, ResourceExhaustedScope, TaskQueueKind,
+    EventType, ResourceExhaustedCause, ResourceExhaustedScope, TaskQueueKind,
     UpdateWorkflowExecutionLifecycleStage as Stage,
 };
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
@@ -39,6 +40,9 @@ fn update_identity(
 
 struct PendingUpdate {
     update: Arc<Update>,
+    event_namespace: String,
+    attachment: Option<(String, EventType)>,
+    was_completed: bool,
     reference: UpdateRef,
     stage: Stage,
     timeout: std::time::Duration,
@@ -324,13 +328,30 @@ impl WorkflowApi {
             match admit(state, registry, &events, id, request).await {
                 Ok(admitted) => admitted,
                 Err(error) => {
-                    // Any other error drops the workflow from the cache, and its updates with it.
-                    if is_concurrent_limit(&error) {
+                    // Keep existing waiters only on a clean run. A new start is still
+                    // dirty and must be discarded without masking the limit error.
+                    if is_concurrent_limit(&error) && !state.is_dirty() {
                         lease.release()?;
                     }
                     return Err(error);
                 }
             };
+        // Capture while the lease still protects attachment metadata. A new
+        // request after completion cannot attach and must use the event ID.
+        let was_completed = update.is_completed();
+        let request_id = &request.request_id;
+        let attachment = if request_id.is_empty() || request.completion_callbacks.is_empty() {
+            None
+        } else {
+            match state.update_attachment_event(id, request_id) {
+                Ok(Some(kind)) => Some((request_id.clone(), kind)),
+                Ok(None) if !was_completed => {
+                    Some((request_id.clone(), update.event_link_type(request_id)))
+                }
+                // A failed lookup must not produce an unresolvable request link.
+                _ => None,
+            }
+        };
         let notify = first_input && registry.has_outgoing_messages(false);
         if buffered || notify {
             lease.admitted_update(shard.services().metrics.clone(), notify);
@@ -339,6 +360,9 @@ impl WorkflowApi {
             lease,
             PendingUpdate {
                 update,
+                event_namespace: input.namespace.clone(),
+                attachment,
+                was_completed,
                 reference,
                 stage,
                 timeout,
@@ -373,6 +397,9 @@ impl WorkflowApi {
     ) -> Result<api::UpdateWorkflowExecutionResponse> {
         let PendingUpdate {
             update,
+            event_namespace,
+            attachment,
+            was_completed,
             reference,
             stage,
             timeout,
@@ -385,13 +412,48 @@ impl WorkflowApi {
                 .await;
         }
         let status = update.wait_lifecycle_stage(stage, timeout, None).await?;
+        let link = reference.workflow_execution.as_ref().and_then(|execution| {
+            if !matches!(status.stage, Stage::Accepted | Stage::Completed) {
+                return None;
+            }
+            let id = update.accepted_event_id();
+            if id == EMPTY_EVENT_ID && !was_completed && status.stage == Stage::Completed {
+                return Some(Link {
+                    variant: Some(link::Variant::Workflow(link::Workflow {
+                        namespace: event_namespace,
+                        workflow_id: execution.workflow_id.clone(),
+                        run_id: execution.run_id.clone(),
+                        reason: "Update rejected".into(),
+                    })),
+                });
+            }
+            if let Some((request, kind)) = attachment {
+                return Some(start::request_id_link(
+                    &event_namespace,
+                    &execution.workflow_id,
+                    &execution.run_id,
+                    &request,
+                    kind,
+                ));
+            }
+            if id == EMPTY_EVENT_ID {
+                return None;
+            }
+            Some(start::history_link(
+                &event_namespace,
+                &execution.workflow_id,
+                &execution.run_id,
+                id,
+                EventType::WorkflowExecutionUpdateAccepted,
+            ))
+        });
         Ok(api::UpdateWorkflowExecutionResponse {
             response: Some(public::UpdateWorkflowExecutionResponse {
                 update_ref: Some(reference),
                 stage: status.stage as i32,
                 outcome: status.outcome,
                 propagated_nexus_serialization_context: update.nexus_context(),
-                ..Default::default()
+                link,
             }),
         })
     }

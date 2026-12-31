@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -38,11 +39,15 @@ func heldCounter(ctx workflow.Context) (int, error) {
 }
 
 func heldUpdateRetries(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string) error {
-	return runHeldUpdate(ctx, api, ns, impl, false)
+	return runHeldUpdate(ctx, api, ns, impl, false, nil)
 }
 
-func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, mixed bool) error {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, mixed bool, replace func(context.Context) error) error {
+	timeout := 90 * time.Second
+	if replace != nil {
+		timeout = 150 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	id := uuid.NewString()
 	c, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
@@ -52,10 +57,32 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	defer c.Close()
 	w := worker.New(c, id, worker.Options{DisableRegistrationAliasing: true})
 	w.RegisterWorkflowWithOptions(heldCounter, workflow.RegisterOptions{Name: "HeldCounter"})
-	if err := w.Start(); err != nil {
+	limit := mixed && os.Getenv("EVALS_UPDATE_BYTE_LIMIT") == "true"
+	if limit {
+		w.RegisterWorkflowWithOptions(policyCounter, workflow.RegisterOptions{Name: "PolicyCounter"})
+	}
+	links := mixed && os.Getenv("EVALS_UPDATE_LINKS") == "true"
+	if links {
+		w.RegisterWorkflowWithOptions(linkCounter, workflow.RegisterOptions{Name: "LinkCounter"})
+	}
+	validation := mixed && os.Getenv("EVALS_UPDATE_VALIDATION") == "true"
+	if validation {
+		w.RegisterWorkflowWithOptions(validationCounter, workflow.RegisterOptions{Name: "ValidationCounter"})
+	}
+	if impl == "distinct" {
+		w.RegisterWorkflowWithOptions(distinctCounter, workflow.RegisterOptions{Name: "DistinctCounter"})
+	}
+	started := false
+	startWorker := func() error {
+		err := w.Start()
+		started = err == nil
 		return err
 	}
-	defer w.Stop()
+	defer func() {
+		if started {
+			w.Stop()
+		}
+	}()
 	const accepted = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED
 	const completed = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED
 	const running = enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
@@ -89,17 +116,50 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 		defer conn.Close()
 		clients = append(clients, wf.NewWorkflowServiceClient(conn))
 	}
+	if mixed && impl == "distinct" {
+		return distinctUpdateCreation(ctx, c, clients, addresses, req, startWorker)
+	}
 	creator := 0
 	if mixed && impl == cluster.Rust {
 		creator = 1
 	}
-	var first peer.Peer
-	initial, err := clients[creator].ExecuteMultiOperation(ctx, req, grpc.Peer(&first))
+	if limit {
+		if err := startWorker(); err != nil {
+			return err
+		}
+		return updateByteBoundary(ctx, clients[creator], clients[1-creator], req, impl)
+	}
+	if links {
+		if replace == nil {
+			return fmt.Errorf("update links require History replacement")
+		}
+		return checkUpdateLinks(ctx, c, clients[creator], clients[1-creator], start, replace, impl, startWorker)
+	}
+	if validation {
+		if err := startWorker(); err != nil {
+			return err
+		}
+		return validateUpdateStart(ctx, c, clients[creator], clients[1-creator], req, impl)
+	}
+	var initial *wf.ExecuteMultiOperationResponse
+	if mixed && impl == "race" {
+		initial, err = raceUpdateCreation(ctx, clients, addresses, req, startWorker)
+	} else {
+		if err := startWorker(); err != nil {
+			return err
+		}
+		if mixed && (replace != nil || os.Getenv("EVALS_LOST_UPDATE_ACCEPTANCE") == "true") {
+			initial, err = loseUpdateAcceptance(ctx, clients, addresses, creator, req, replace)
+		} else {
+			var first peer.Peer
+			initial, err = clients[creator].ExecuteMultiOperation(ctx, req, grpc.Peer(&first))
+			if err == nil && (first.Addr == nil || first.Addr.String() != addresses[creator]) {
+				return fmt.Errorf("unexpected creator peer %v", first.Addr)
+			}
+		}
+	}
 	if err != nil || len(initial.GetResponses()) != 2 {
 		return fmt.Errorf("initial acceptance: %v %v", initial, err)
-	}
-	if first.Addr == nil || first.Addr.String() != addresses[creator] {
-		return fmt.Errorf("unexpected creator peer %v", first.Addr)
 	}
 	s := initial.Responses[0].GetStartWorkflow()
 	u := initial.Responses[1].GetUpdateWorkflow()
@@ -116,6 +176,7 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 		b := resp.Responses[1].GetUpdateWorkflow()
 		var count int
 		if a.GetStarted() || a.GetRunId() != run.RunId || a.GetStatus() != state || b.GetStage() != completed ||
+			!proto.Equal(b.GetLink(), u.GetLink()) ||
 			!proto.Equal(b.GetUpdateRef(), u.GetUpdateRef()) ||
 			converter.GetDefaultDataConverter().FromPayloads(b.GetOutcome().GetSuccess(), &count) != nil || count != 1 {
 			return fmt.Errorf("inconsistent retry: %v", resp)

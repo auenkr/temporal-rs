@@ -143,20 +143,24 @@ func checkSignalCreateRows(ctx context.Context, api wf.WorkflowServiceClient, re
 	return checkCompletedWorkflowRows(ctx, api, req.Namespace, req.WorkflowId, req.RequestId, runID, events)
 }
 
-func checkCompletedWorkflowRows(ctx context.Context, api wf.WorkflowServiceClient, namespace, workflowID, requestID, runID string, events int) error {
+func workflowEvalDB(ctx context.Context) (*pgx.Conn, error) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "temporal_business_ids" {
-		return fmt.Errorf("concurrent creation requires disposable Actions persistence")
+		return nil, fmt.Errorf("workflow checks require disposable Actions persistence")
 	}
+	cfg, err := pgx.ParseConfig("host=127.0.0.1 port=5432 dbname=temporal_business_ids sslmode=disable")
+	if err != nil {
+		return nil, err
+	}
+	cfg.User, cfg.Password = os.Getenv("SQL_USER"), os.Getenv("SQL_PASSWORD")
+	return pgx.ConnectConfig(ctx, cfg)
+}
+
+func checkCompletedWorkflowRows(ctx context.Context, api wf.WorkflowServiceClient, namespace, workflowID, requestID, runID string, events int) error {
 	ns, err := api.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: namespace})
 	if err != nil {
 		return err
 	}
-	cfg, err := pgx.ParseConfig("host=127.0.0.1 port=5432 dbname=temporal_business_ids sslmode=disable")
-	if err != nil {
-		return err
-	}
-	cfg.User, cfg.Password = os.Getenv("SQL_USER"), os.Getenv("SQL_PASSWORD")
-	db, err := pgx.ConnectConfig(ctx, cfg)
+	db, err := workflowEvalDB(ctx)
 	if err != nil {
 		return err
 	}

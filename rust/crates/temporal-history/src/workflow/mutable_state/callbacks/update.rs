@@ -208,6 +208,30 @@ impl MutableState {
         self.schedule_update_callbacks(Some(id))
     }
 
+    /// Resolve a recorded callback link even if new registrations are disabled.
+    pub(crate) fn update_attachment_event(
+        &self,
+        id: &str,
+        request: &str,
+    ) -> Result<Option<EventType>> {
+        if self
+            .chasm_nodes
+            .contains_key(&path(&["Updates", id], true)?)
+            && let Some(event) = self
+                .callback_update(id)?
+                .callback_attachment_event_references
+                .get(request)
+        {
+            return Ok(Some(event.event_type()));
+        }
+        Ok(self
+            .execution_state()
+            .request_ids
+            .get(request)
+            .filter(|info| info.attach_time.is_none())
+            .map(|info| info.event_type()))
+    }
+
     pub(crate) fn has_update_attachment(&self, id: &str, request: &str) -> Result<bool> {
         if self
             .chasm_nodes

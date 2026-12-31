@@ -36,6 +36,7 @@ use temporal_proto::temporal::api::update::v1::outcome::Value;
 use temporal_proto::temporal::api::update::v1::{
     Acceptance, Outcome, Rejection, Request, Response,
 };
+use temporal_validation::size;
 use tokio::time::{Instant, timeout_at};
 
 use self::abort::{Abort, AbortError};
@@ -141,7 +142,7 @@ pub struct Update {
 struct Fields {
     state: State,
     /// Until the update is accepted. `None` if an admitted event has the request.
-    request: Option<Any>,
+    request: Option<PackedRequest>,
     /// Of the request that admitted the update. Unknown if the update comes from the history.
     original_request_id: String,
     accepted_event_id: i64,
@@ -190,7 +191,7 @@ impl Update {
     fn admitted(
         id: &str,
         registry: &Arc<Shared>,
-        request: Option<Any>,
+        request: Option<PackedRequest>,
         original_request_id: String,
         nexus_context: Option<PropagatedSerializationContext>,
     ) -> Arc<Self> {
@@ -387,8 +388,9 @@ impl Update {
         if self.state() != State::Created {
             return Ok(());
         }
+        let payload_size = size::update_request(request);
         if let Some(registry) = self.registry.upgrade()
-            && let Err(error) = registry.check_size(request)
+            && let Err(error) = registry.check_size(payload_size)
         {
             self.leave_registry(EMPTY_EVENT_ID);
             return Err(error);
@@ -403,7 +405,7 @@ impl Update {
 
         let previous = {
             let mut fields = self.fields();
-            fields.request = Some(pack(request)?);
+            fields.request = Some(pack(request, payload_size)?);
             fields.original_request_id = request.request_id.clone();
             fields.nexus_context = request.propagated_nexus_serialization_context.clone();
             self.set_state(&mut fields, State::ProvisionallyAdmitted)
@@ -553,7 +555,7 @@ impl Update {
             id: self.request_message_id(),
             protocol_instance_id: self.id.clone(),
             sequencing_id: Some(sequencing_id),
-            body: Some(fields.request.clone()?),
+            body: Some(fields.request.as_ref()?.body.clone()),
         })
     }
 
@@ -724,7 +726,7 @@ impl Update {
             _ => 0,
         };
         self.id.len()
-            + fields.request.as_ref().map_or(0, Any::encoded_len)
+            + fields.request.as_ref().map_or(0, |r| r.go_size)
             + fields.nexus_context.as_ref().map_or(0, |c| c.encoded_len())
             + accepted
             + outcome
@@ -808,13 +810,21 @@ fn decode<M: prost::Message + Default>(body: &Any) -> Result<M> {
         .map_err(|error| Error::invalid_argument(format!("unable to unmarshal request: {error}")))
 }
 
-fn pack(request: &Request) -> Result<Any> {
-    Any::from_msg(request)
-        .map_err(|error| Error::invalid_argument(format!("unable to marshal request: {error}")))
+struct PackedRequest {
+    body: Any,
+    // The registry charges the Go encoding until acceptance or rejection.
+    go_size: usize,
 }
 
-fn unpack_request(request: &Any) -> Result<Request> {
-    Request::decode(&*request.value)
+fn pack(request: &Request, payload_size: usize) -> Result<PackedRequest> {
+    let body = Any::from_msg(request)
+        .map_err(|error| Error::invalid_argument(format!("unable to marshal request: {error}")))?;
+    let go_size = size::packed_update(&body.type_url, payload_size);
+    Ok(PackedRequest { body, go_size })
+}
+
+fn unpack_request(request: &PackedRequest) -> Result<Request> {
+    Request::decode(&*request.body.value)
         .map_err(|error| Error::internal(format!("unable to unmarshal original request: {error}")))
 }
 
