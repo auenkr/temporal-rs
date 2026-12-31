@@ -161,7 +161,11 @@ async fn create(ctx: &Context, state: &Shared, name: &str, args: Create) -> Resu
         .ok_or_else(|| Error::application("invalid version string", "InvalidArgument", false))?;
     if read(state).data.versions.len() as i64 >= limit {
         if version.deployment_name != name || version.build_id.is_empty() {
-            return Err(Error::application("invalid version", "InvalidArgument", true));
+            return Err(Error::application(
+                "invalid version",
+                "InvalidArgument",
+                true,
+            ));
         }
         parent::evict(ctx, state, name, &args.version, limit).await?;
     }

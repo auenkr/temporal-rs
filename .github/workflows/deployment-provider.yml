@@ -130,6 +130,14 @@ jobs:
               run_case "$impl" "$frontend"
             done
           done
+      - name: Replay the six captured eviction histories with the Rust registry
+        if: inputs.eviction
+        working-directory: rust
+        run: |
+          set -eo pipefail
+          cat evals/deployment_eviction.rs >> crates/temporal-worker/src/deployment/workflow.rs
+          cargo test -p temporal-worker --locked --features sdk --lib replay_eviction_histories -- --nocapture | tee "$RESULTS/replay.log"
+          test "$(grep -c '^replayed ' "$RESULTS/replay.log")" = 6
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

@@ -152,7 +152,9 @@ fn read(state: &Shared) -> MutexGuard<'_, State> {
 impl State {
     fn max_versions(&self, ctx: &Context) -> Result<i64, Error> {
         let limit = recorded(ctx, "getMaxVersions", || {
-            self.scoped.as_ref().map_or(100, |settings| (settings.limit)())
+            self.scoped
+                .as_ref()
+                .map_or(100, |settings| (settings.limit)())
         });
         if self.scoped.is_some() && !(1..=100).contains(&limit) {
             return Err(Error::application(
