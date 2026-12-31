@@ -79,6 +79,13 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	}
 	defer conn.Close()
 	goAPI := wf.NewWorkflowServiceClient(conn)
+	if os.Getenv("EVALS_SWS_BACKOFF") == "true" {
+		if _, err := goAPI.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+			Namespace: backoffNamespace, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
+		}); err != nil {
+			return err
+		}
+	}
 	if _, err := goAPI.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
 		Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
 	}); err != nil {

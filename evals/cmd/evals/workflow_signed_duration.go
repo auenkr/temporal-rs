@@ -16,14 +16,14 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func startDelayedRun(ctx context.Context, api wf.WorkflowServiceClient, ns string) (*commonpb.WorkflowExecution, error) {
+func startDelayedRun(ctx context.Context, api wf.WorkflowServiceClient, ns string, delay time.Duration) (*commonpb.WorkflowExecution, error) {
 	exec := &commonpb.WorkflowExecution{WorkflowId: "delayed-" + uuid.NewString()}
 	start, err := api.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
 		Namespace: ns, WorkflowId: exec.WorkflowId, RequestId: uuid.NewString(),
 		WorkflowType:             &commonpb.WorkflowType{Name: "DelayedClose"},
 		TaskQueue:                &taskqueuepb.TaskQueue{Name: exec.WorkflowId},
 		WorkflowExecutionTimeout: durationpb.New(10 * time.Minute),
-		WorkflowStartDelay:       durationpb.New(5 * time.Minute),
+		WorkflowStartDelay:       durationpb.New(delay),
 	})
 	if err != nil || start.GetRunId() == "" {
 		return nil, fmt.Errorf("start delayed workflow: %v %v", start, err)
@@ -32,7 +32,7 @@ func startDelayedRun(ctx context.Context, api wf.WorkflowServiceClient, ns strin
 	open, err := api.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: exec})
 	info := open.GetWorkflowExecutionInfo()
 	if err != nil || info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING || info.GetExecutionDuration() != nil ||
-		info.GetExecutionTime().AsTime().Sub(info.GetStartTime().AsTime()) != 5*time.Minute {
+		info.GetExecutionTime().AsTime().Sub(info.GetStartTime().AsTime()) != delay {
 		return nil, fmt.Errorf("open delayed workflow: %v %v", info, err)
 	}
 	return exec, nil
@@ -40,7 +40,7 @@ func startDelayedRun(ctx context.Context, api wf.WorkflowServiceClient, ns strin
 
 // Termination during backoff gives a negative duration without changing the clock.
 func closeBeforeExecution(ctx context.Context, api wf.WorkflowServiceClient, ns string) (*commonpb.WorkflowExecution, error) {
-	exec, err := startDelayedRun(ctx, api, ns)
+	exec, err := startDelayedRun(ctx, api, ns, 5*time.Minute)
 	if err != nil {
 		return nil, err
 	}
