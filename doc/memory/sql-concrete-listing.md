@@ -237,3 +237,31 @@ without duplicates. Compare captures within one seeded database because
 independent runs allocate different IDs. Pinned Go supplied History in all
 cases. No Rust discrepancy surfaced. This checks read-only target resolution
 and excludes replication delivery and timestamp equality with History.
+
+## Sequential History and Frontend handoffs
+
+At `e5be8d83c`, `migration_mysql_history_ties` and
+`migration_postgres_history_ties` extend the real-target fixture. Run them
+sequentially on one branch. The original `_ties` selectors retain Go History.
+
+| Backend | Focused Actions run | History PIDs Go → Rust → Go | Target reads |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53057048586](https://github.com/auenkr/temporal-rs/actions/runs/53057048586) | 6411 → 6664 → 6873 | 18 |
+| PostgreSQL 17.5 | [53057586015](https://github.com/auenkr/temporal-rs/actions/runs/53057586015) | 6813 → 7152 → 7441 | 18 |
+
+After page two returns without reporting completion, swap History first on
+the way to Rust and Frontend first on the way back. This keeps Go Frontend
+available for the History membership barrier. SwapHistory waits for process
+exit and ring removal before reusing the address, then verifies the binary.
+Only the requested PID may change at each step. Both directions retained
+activity 21 and its cursor through start-to-close timeout and attempt two.
+
+Per backend the pinned Go control saved six deterministic History protobufs
+in `migration-frontend-probe`. After Go → Rust, Rust History served all six
+through Rust Frontend. After Rust → Go, replacement Go History served them
+through Go Frontend. All 24 post-handoff reads matched their respective
+control byte for byte, including start identities and terminal events. The
+six ordered capture files per backend were identical with no duplicates.
+No Rust discrepancy surfaced. The targets were originally closed by Go.
+Only visibility timestamps were tied. These private-queue checks exercise
+listing recovery and target reads without replication delivery.
