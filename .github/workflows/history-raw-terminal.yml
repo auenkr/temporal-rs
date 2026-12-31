@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   resend:
     uses: ./.github/workflows/namespace-smoke.yml
