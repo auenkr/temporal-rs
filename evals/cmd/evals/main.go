@@ -668,6 +668,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_polls" {
 		selected = []scenarios.Scenario{scenarios.MatchingPolls()}
+		if os.Getenv("MATCHING_POLL_METRICS") == "true" {
+			selected = []scenarios.Scenario{scenarios.MatchingPollMetrics(impl["matching"])}
+		}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_eager_budget" {
 		selected = []scenarios.Scenario{scenarios.MatchingEagerBudget()}
