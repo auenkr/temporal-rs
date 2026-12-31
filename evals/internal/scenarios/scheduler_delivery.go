@@ -132,6 +132,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		}
 		var pending *schedulespb.BufferedStart
 		var originalTransfer schedulerTask
+		var observedAttempt int64
 		var rid string
 		for attempt := 0; attempt < 3; attempt++ {
 			env.Cluster.BlockSchedulerDispatch = pre && attempt == 0
@@ -206,6 +207,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return err
 					}
 					if originalTransfer != nil {
+						observedAttempt = b.Attempt
 						info := originalTransfer.GetChasmTaskInfo()
 						version := info.TaskVersionedTransition
 						identity := fmt.Sprintf("%s %s %d %d %d %d", b.RequestId, originalTransfer.GetRunId(), originalTransfer.GetTaskId(), version.NamespaceFailoverVersion, version.TransitionCount, info.TaskVersionedTransitionOffset)
@@ -267,7 +269,16 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					if attempt == 0 {
 						originalTransfer = task
 					} else if !proto.Equal(originalTransfer, task) {
-						return fmt.Errorf("physical transfer changed across lost reply: %v -> %v", originalTransfer, task)
+						// Go may already have durably advanced the retry while we
+						// inspected the target. Rust drops the reply before writing.
+						prev, next := originalTransfer.GetChasmTaskInfo(), task.GetChasmTaskInfo()
+						if owner != cluster.Go || observedAttempt <= pending.Attempt ||
+							task.GetRunId() != originalTransfer.GetRunId() || task.GetTaskId() <= originalTransfer.GetTaskId() ||
+							!proto.Equal(prev.ComponentInitialVersionedTransition, next.ComponentInitialVersionedTransition) ||
+							next.TaskVersionedTransition.TransitionCount <= prev.TaskVersionedTransition.TransitionCount {
+							return fmt.Errorf("unexpected transfer change across lost reply: %v -> %v", originalTransfer, task)
+						}
+						fmt.Printf("scheduler Go retry replaced transfer %d with %d for request=%s\n", originalTransfer.GetTaskId(), task.GetTaskId(), pending.RequestId)
 					}
 				}
 				if concurrent {
