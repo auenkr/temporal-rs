@@ -144,25 +144,38 @@ func updateBoundary(t *testing.T, db *sql.DB, store p.ExecutionStore,
 	seed func(int32, int64, int64) *p.InternalUpdateWorkflowExecutionRequest,
 ) {
 	ctx := t.Context()
-	for _, shard := range []int32{110, 120, 130} {
+	for _, shard := range []int32{110, 120, 130, 140, 150, 160} {
 		// Ordinary update, ordinary continuation, guarded continuation.
+		exhausted := shard >= 140
+		guarded := shard == 130 || shard == 160
+		initial := int64(math.MaxInt64 - 1)
+		if exhausted {
+			initial = math.MaxInt64
+		}
 		var req *p.InternalUpdateWorkflowExecutionRequest
 		for _, id := range []int32{shard, shard + 1} {
 			_, err := db.ExecContext(ctx, storeQuery(db, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')"), id, []byte{0})
 			require.NoError(t, err)
 			req = seed(id, 10, 0)
-			_, err = db.ExecContext(ctx, storeQuery(db, "UPDATE executions SET db_record_version=? WHERE shard_id=?"), int64(math.MaxInt64-1), id)
+			_, err = db.ExecContext(ctx, storeQuery(db, "UPDATE executions SET db_record_version=? WHERE shard_id=?"), initial, id)
 			require.NoError(t, err)
 		}
-		if shard == 110 {
+		if shard == 110 || shard == 140 {
 			req.NewWorkflowSnapshot, req.NewWorkflowNewEvents = nil, nil
 		}
 		before := readRows(t, db, "executions", shard)
 		pointer := readRows(t, db, "current_executions", shard)
 		for step, version := range []int64{math.MinInt64, math.MaxInt64} {
+			if exhausted {
+				var stored int64
+				require.NoError(t, db.QueryRowContext(ctx, storeQuery(db, "SELECT db_record_version FROM executions WHERE shard_id=?"), shard+1).Scan(&stored))
+				require.Equal(t, int64(math.MaxInt64), stored)
+				version = stored + 1
+			}
+			failed := exhausted || step == 0
 			req.UpdateWorkflowMutation.DBRecordVersion = version
 			err := store.UpdateWorkflowExecution(ctx, req)
-			if step == 0 {
+			if failed {
 				require.ErrorAs(t, err, new(*serviceerror.Unavailable))
 			} else {
 				require.NoError(t, err)
@@ -170,14 +183,18 @@ func updateBoundary(t *testing.T, db *sql.DB, store p.ExecutionStore,
 			gate := shard + int32(step)
 			require.NoError(t, os.WriteFile(marker(gate, "start"), nil, 0600))
 			awaitFile(t, gate, "done")
-			compare(t, db, shard+1, shard, shard == 130 && step == 0)
-			if step == 0 {
+			compare(t, db, shard+1, shard, guarded && failed)
+			if failed {
 				require.Equal(t, before, readRows(t, db, "executions", shard))
 				require.Equal(t, pointer, readRows(t, db, "current_executions", shard))
 			} else {
 				require.NotEqual(t, before, readRows(t, db, "executions", shard))
 			}
-			t.Logf("update boundary shard=%d version=%d matched Go", shard, version)
+			if exhausted {
+				require.Len(t, readRows(t, db, "history_node", shard+1), 1+len(req.NewWorkflowNewEvents))
+				require.Len(t, readRows(t, db, "history_tree", shard+1), len(req.NewWorkflowNewEvents))
+			}
+			t.Logf("update boundary shard=%d stored=%d attempt=%d requested=%d failed=%t matched Go", shard, initial, step+1, version, failed)
 		}
 	}
 }
