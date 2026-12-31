@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +17,23 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+// Read through Go before allowing any other writer to signal the new run.
+func verifyRustSignalPrefix(ctx context.Context, api wf.WorkflowServiceClient, req *wf.SignalWithStartWorkflowExecutionRequest, runID string) error {
+	run := &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: runID}
+	h, err := fullLocalHistory(ctx, api, req.Namespace, run)
+	if err != nil || runID == "" || len(h.GetEvents()) != 2 {
+		return fmt.Errorf("Go read of Rust creation: %v %v", h, err)
+	}
+	start := h.Events[0].GetWorkflowExecutionStartedEventAttributes()
+	signal := h.Events[1].GetWorkflowExecutionSignaledEventAttributes()
+	if !proto.Equal(start.GetInput(), req.Input) || !proto.Equal(start.GetFirstWorkflowTaskBackoff(), req.WorkflowStartDelay) ||
+		signal.GetRequestId() != req.RequestId || !proto.Equal(signal.GetInput(), req.SignalInput) {
+		return fmt.Errorf("unexpected Rust creation prefix: %v", h)
+	}
+	fmt.Printf("Controlled Rust creation run=%s request=%s Go read events=2 before release\n", runID, req.RequestId)
+	return nil
+}
 
 func distinctSignalCreate(ctx context.Context, api wf.WorkflowServiceClient, ns string) error {
 	const delay = 10 * time.Second
@@ -39,7 +57,8 @@ func distinctSignalCreate(ctx context.Context, api wf.WorkflowServiceClient, ns 
 		}
 		byID[key] = requests[i]
 	}
-	replies, err := signalBurst(ctx, requests)
+	rustFirst := os.Getenv("EVALS_SWS_RUST_FIRST") == "true"
+	replies, err := signalBurst(ctx, requests, rustFirst)
 	if err != nil {
 		return err
 	}
@@ -62,6 +81,9 @@ func distinctSignalCreate(ctx context.Context, api wf.WorkflowServiceClient, ns 
 	}
 	if creator == nil {
 		return fmt.Errorf("no creator: %v", replies)
+	}
+	if rustFirst && creator != requests[1] {
+		return fmt.Errorf("expected Rust caller 1 to create the run, got %s", creator.Identity)
 	}
 	// Creation records signal one. The first non-duplicate existing-run
 	// signal schedules a task immediately unless the namespace honors backoff.

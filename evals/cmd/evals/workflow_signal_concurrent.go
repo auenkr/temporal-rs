@@ -20,7 +20,7 @@ import (
 // The visibility fixture paces RPCs. Use separate warmed HTTP/2 connections
 // for creation only and require overlap in client transport observations.
 func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflowExecutionRequest, opts ...grpc.CallOption) (*wf.SignalWithStartWorkflowExecutionResponse, error) {
-	replies, err := signalBurst(ctx, [4]*wf.SignalWithStartWorkflowExecutionRequest{req, req, req, req}, opts...)
+	replies, err := signalBurst(ctx, [4]*wf.SignalWithStartWorkflowExecutionRequest{req, req, req, req}, false, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -32,7 +32,7 @@ func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflow
 	return replies[0], nil
 }
 
-func signalBurst(ctx context.Context, requests [4]*wf.SignalWithStartWorkflowExecutionRequest, opts ...grpc.CallOption) ([]*wf.SignalWithStartWorkflowExecutionResponse, error) {
+func signalBurst(ctx context.Context, requests [4]*wf.SignalWithStartWorkflowExecutionRequest, rustFirst bool, opts ...grpc.CallOption) ([]*wf.SignalWithStartWorkflowExecutionResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	addresses := []string{cluster.FrontendAddress}
@@ -61,21 +61,40 @@ func signalBurst(ctx context.Context, requests [4]*wf.SignalWithStartWorkflowExe
 		resp   *wf.SignalWithStartWorkflowExecutionResponse
 		err    error
 	}
-	var ready, done sync.WaitGroup
-	ready.Add(calls)
-	gate := make(chan struct{})
 	origin := time.Now()
-	for i := range results {
+	invoke := func(i int) {
 		r := &results[i]
 		r.timing.origin = origin
+		call := context.WithValue(ctx, startTimingKey{}, &r.timing)
+		api := clients[i%len(clients)]
+		options := append(opts[:len(opts):len(opts)], grpc.Peer(&r.remote))
+		r.resp, r.err = api.SignalWithStartWorkflowExecution(call, proto.CloneOf(requests[i]), options...)
+	}
+	// The controlled case serializes creation only. The free race still
+	// releases all four requests together and measures all four intervals.
+	concurrent := []int{0, 1, 2, 3}
+	if rustFirst {
+		if len(clients) != 2 {
+			return nil, fmt.Errorf("Rust-first ordering requires both Frontends")
+		}
+		invoke(1)
+		creator := &results[1]
+		if creator.err != nil || !creator.resp.GetStarted() || creator.remote.Addr == nil || creator.remote.Addr.String() != signalRustAddress {
+			return nil, fmt.Errorf("Rust creator peer=%v reply=%v err=%v", creator.remote.Addr, creator.resp, creator.err)
+		}
+		if err := verifyRustSignalPrefix(ctx, clients[0], requests[1], creator.resp.RunId); err != nil {
+			return nil, err
+		}
+		concurrent = []int{0, 2, 3}
+	}
+	var ready, done sync.WaitGroup
+	ready.Add(len(concurrent))
+	gate := make(chan struct{})
+	for _, i := range concurrent {
 		done.Go(func() {
-			call := context.WithValue(ctx, startTimingKey{}, &r.timing)
-			request := proto.CloneOf(requests[i])
 			ready.Done()
 			<-gate
-			api := clients[i%len(clients)]
-			options := append(opts[:len(opts):len(opts)], grpc.Peer(&r.remote))
-			r.resp, r.err = api.SignalWithStartWorkflowExecution(call, request, options...)
+			invoke(i)
 		})
 	}
 	ready.Wait()
@@ -87,6 +106,14 @@ func signalBurst(ctx context.Context, requests [4]*wf.SignalWithStartWorkflowExe
 		sent, reply := r.timing.rpcSent.Load(), r.timing.rpcReply.Load()
 		fmt.Printf("SignalWithStart request=%s call=%d peer=%v sent_ns=%d reply_ns=%d run=%s started=%t err=%v\n",
 			requests[i].RequestId, i, r.remote.Addr, sent, reply, r.resp.GetRunId(), r.resp.GetStarted(), r.err)
+		if rustFirst {
+			if i == 1 {
+				continue
+			}
+			if sent <= results[1].timing.rpcReply.Load() {
+				return nil, fmt.Errorf("call %d did not follow Rust creation", i)
+			}
+		}
 		lastSend = max(lastSend, sent)
 		if i == 0 || reply < firstReply {
 			firstReply = reply
@@ -94,7 +121,7 @@ func signalBurst(ctx context.Context, requests [4]*wf.SignalWithStartWorkflowExe
 	}
 	for i := range results {
 		r := &results[i]
-		if r.err != nil || r.timing.rpcSent.Load() == 0 || r.resp == nil {
+		if r.err != nil || r.timing.rpcSent.Load() == 0 || r.timing.rpcReply.Load() == 0 || r.resp == nil {
 			return nil, fmt.Errorf("concurrent call %d: response=%v error=%v first=%v", i, r.resp, r.err, results[0].resp)
 		}
 		if want := addresses[i%len(addresses)]; r.remote.Addr == nil || r.remote.Addr.String() != want {
@@ -104,7 +131,7 @@ func signalBurst(ctx context.Context, requests [4]*wf.SignalWithStartWorkflowExe
 	if lastSend >= firstReply {
 		return nil, fmt.Errorf("inconclusive overlap: last send %d first reply %d", lastSend, firstReply)
 	}
-	fmt.Printf("SignalWithStart request=%s calls=%d common_overlap_ns=%d\n", requests[0].RequestId, calls, firstReply-lastSend)
+	fmt.Printf("SignalWithStart request=%s calls=%d common_overlap_ns=%d rust_first=%t\n", requests[0].RequestId, len(concurrent), firstReply-lastSend, rustFirst)
 	replies := make([]*wf.SignalWithStartWorkflowExecutionResponse, calls)
 	for i := range results {
 		replies[i] = results[i].resp
