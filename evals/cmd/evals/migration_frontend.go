@@ -320,7 +320,7 @@ func migrationWorkflowReplay(ctx context.Context, ns string, phase int, baseline
 		resume, interrupt bool
 	}
 	stages := [][]stage{
-		{{"go-go", false, true}, {"go-go", true, true}, {"go-rust", false, false}, {"go-rust", false, true}},
+		{{"go-go", false, false}, {"go-go", true, false}, {"go-go", false, true}, {"go-go", true, true}, {"go-rust", false, false}, {"go-rust", false, true}},
 		{{"go-rust", true, true}, {"go-rust", true, false}, {"rust-go", false, false}, {"rust-go", false, true}},
 		{{"rust-go", true, true}, {"rust-go", true, false}},
 	}

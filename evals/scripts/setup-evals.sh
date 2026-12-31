@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Only the opt-in Matching child matrix uses MySQL. Each job has its own service container.
+# Matching child and migration probes opt into MySQL. Each job has its own service container.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-if [[ ${CHILD_MYSQL:-0} != 1 ]]; then
+if [[ ${MIGRATION_MYSQL:-false} == true ]]; then
+  [[ ${MIGRATION_FRONTEND:-false} == true && $SQL_USER == root && ${CHILD_MYSQL:-0} != 1 ]]
+  [[ $1 == temporal_business_ids && $2 == temporal_visibility_business_ids ]]
+elif [[ ${CHILD_MYSQL:-0} != 1 ]]; then
   exec "$here/setup-postgres.sh" "$@"
+else
+  [[ $EVALS_SCENARIO == build_child || $EVALS_SCENARIO == build_fair ]]
+  [[ $1 == temporal_baseline || $1 == temporal_negative || $1 == temporal_rust_matching ]]
+  [[ $2 == "temporal_visibility_${1#temporal_}" ]]
 fi
 [[ $GITHUB_ACTIONS == true && $SQL_HOST == 127.0.0.1 && $SQL_PORT == 33306 ]]
-[[ $EVALS_SCENARIO == build_child || $EVALS_SCENARIO == build_fair ]]
-[[ $1 == temporal_baseline || $1 == temporal_negative || $1 == temporal_rust_matching ]]
-[[ $2 == "temporal_visibility_${1#temporal_}" ]]
 export SQL_PLUGIN=mysql8
 for db in "$1" "$2"; do
   kind=temporal

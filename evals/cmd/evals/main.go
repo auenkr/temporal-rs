@@ -1261,6 +1261,14 @@ func serverEnvironment() ([]string, error) {
 		return nil, err
 	}
 	db, prefix := "postgres12", "POSTGRES"
+	if os.Getenv("MIGRATION_MYSQL") == "true" {
+		if os.Getenv("MIGRATION_FRONTEND") != "true" || os.Getenv("GITHUB_ACTIONS") != "true" ||
+			os.Getenv("DBNAME") != "temporal_business_ids" || os.Getenv("VISIBILITY_DBNAME") != "temporal_visibility_business_ids" ||
+			os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "33306" || os.Getenv("SQL_USER") != "root" {
+			return nil, errors.New("migration MySQL requires disposable Actions databases")
+		}
+		db, prefix = "mysql8", "MYSQL"
+	}
 	if os.Getenv("CHILD_MYSQL") == "1" {
 		focus, name := os.Getenv("EVALS_SCENARIO"), os.Getenv("DBNAME")
 		if (focus != "build_child" && focus != "build_fair") || (name != "temporal_baseline" && name != "temporal_rust_matching" && name != "temporal_negative") ||
