@@ -61,3 +61,25 @@ concurrent-write message. Both readers saw version 1 and Rust's Proto3
 payload. This verifies the Rust winner with a competing Go writer under
 controlled arrival order. It does not change the 24 Go wins in the free
 races or establish a general InnoDB scheduling guarantee.
+
+## Rollback with a competing writer
+
+[Focused run 52934257188](https://github.com/auenkr/temporal-rs/actions/runs/52934257188)
+passed both TestRustQueueAckRollback subtests on PostgreSQL, MySQL and
+file-backed SQLite at 182cd3f33. Dispatch Persistence with only
+queue_ack_rollback enabled. GoRollback holds a pinned Go SQL plugin
+UpdateQueueMetadata transaction. RustRollback holds the equivalent
+conditional UPDATE on the Rust interop server's SQL transaction. The
+holders use explicit transactions because the store API commits on success.
+The dedicated Rust connection acknowledges both the provisional write and
+the explicit rollback. No production hooks or schema changes are involved.
+
+The other language calls its regular UpdateAckLevel with expected version
+zero while the provisional write is open. PostgreSQL reports a blocked
+UPDATE in pg_stat_activity and MySQL reports a waiting record lock in
+performance_schema.data_locks. SQLite has no corresponding catalog. Its
+successful provisional UPDATE holds the writer lock and the competing call
+must remain pending for 250 ms. That interval cannot prove when the second
+process reached SQLite. After rollback the waiter must succeed without a
+caller retry. Both readers saw only the waiter's Proto3 payload at version 1
+in all six cases. No SQL compatibility fix was needed.
