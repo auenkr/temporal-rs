@@ -22,3 +22,7 @@ and chain IDs, state, status, start time and current-row version. Unlike
 the creation join, these methods take the version from current_executions.
 Both execution and pointer tables must remain unchanged. The JSON fixtures
 use Go's current protobuf JSON encoder, not historical enum aliases.
+
+[Actions 53039313193](https://github.com/auenkr/temporal-rs/actions/runs/53039313193)
+passed at 08c063de0. All 20 cases on each engine matched Go, including the
+mixed encodings. Both tables remained unchanged for all 40 comparisons.
