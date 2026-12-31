@@ -413,3 +413,28 @@ five ordered signals in seven events, preserved both controls and passed
 duplicate import and offline continuity checks. The diagnostic remains
 read-only. This covers standby process replacement between acknowledged
 staging and commit, excluding namespace failover and concurrent owners.
+
+## Namespace failover before suffix commit
+
+[Actions 53026022625](https://github.com/auenkr/temporal-rs/actions/runs/53026022625)
+at `84855bab6` passed all four Go/Rust History pairings with
+`reader_failover=true`. The disposable fixture changed the namespace owner
+from active (version 1) to standby (version 2) after staging the suffix
+and before commit. Both clusters reported the same namespace ID and new
+owner. With XDC forwarding disabled, the former owner returned the expected
+NamespaceNotActive detail for a write to the real execution. Rust targets
+also rejected a conflicting physical branch. The original two events
+remained visible until commit.
+
+The new owner committed through event 4 while stream delivery was held.
+After release the forward reader passed task 1048614 and both histories
+matched through event 6. The new owner's fifth signal produced event 7
+at version 2 and replicated back to the former owner. Each signal request
+was issued twice with the same ID. Both clusters had exactly the five
+ordered signals. Repeat Admin import preserved checked row versions and
+both offline continuity checks passed.
+
+This exercises one planned ownership change with a bounded stalled stream.
+The conflicting-branch check is Rust-only. Reverse delivery was verified
+by local history equality, without measuring a reverse reader checkpoint.
+No service, forwarding guard or offline diagnostic change was needed.
