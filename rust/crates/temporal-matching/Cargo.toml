@@ -27,6 +27,7 @@ temporal-proto = { workspace = true }
 temporal-rpc = { path = "../temporal-rpc" }
 temporal-sqlparser = { path = "../temporal-sqlparser" }
 temporal-streambatcher = { path = "../temporal-streambatcher" }
+temporal-validation = { path = "../temporal-validation" }
 temporal-worker = { path = "../temporal-worker" }
 temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }

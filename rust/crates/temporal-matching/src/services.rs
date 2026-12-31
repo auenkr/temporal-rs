@@ -7,6 +7,7 @@ use temporal_common::tqid::Partition;
 use temporal_namespace::Registry;
 use temporal_persistence::manager::{NamespaceReplicationQueue, NexusEndpointManager};
 use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::ConcurrencyService;
+use temporal_validation::search_attributes::Translator;
 use temporal_worker_versioning::search_attributes::WorkflowCounter;
 
 use crate::backlog::store::TaskStore;
@@ -32,6 +33,7 @@ pub struct Services {
 
 /// Process dependencies supplied by server startup, including the routed service clients.
 pub struct ServiceParts {
+    pub search_attributes: Translator,
     pub namespaces: Arc<Registry>,
     pub current_cluster: Arc<str>,
     pub tasks: Arc<temporal_persistence::manager::task::TaskManager>,
@@ -58,6 +60,7 @@ pub type Route = Box<dyn Fn(&Partition) -> Result<String> + Send + Sync>;
 
 /// A node shares one matching client across task forwarding and user data requests.
 pub struct NodeServices {
+    pub(crate) search_attributes: Translator,
     pub cluster_id: i64,
     pub history: Arc<crate::client::HistoryRpc>,
     pub(crate) concurrency: Arc<dyn ConcurrencyClient>,
@@ -79,6 +82,7 @@ impl NodeServices {
         let history = Arc::new(crate::client::HistoryRpc(parts.history));
         Self {
             cluster_id: parts.cluster_id,
+            search_attributes: parts.search_attributes,
             history: history.clone(),
             concurrency: Arc::new(crate::client::ConcurrencyRpc(parts.concurrency)),
             user_data_store: parts.tasks.clone(),

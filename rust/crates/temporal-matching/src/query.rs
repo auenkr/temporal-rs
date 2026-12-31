@@ -160,7 +160,17 @@ impl Engine {
             .await?
             .into_inner();
             let page = response.response.unwrap_or_default();
-            events = response.history.or(page.history).unwrap_or_default();
+            // Only the internal raw field bypasses History's search attribute processing.
+            // Query polls return processed history, so Frontend won't translate it again.
+            if let Some(mut raw) = response.history {
+                self.services
+                    .search_attributes
+                    .outgoing_events(&mut raw.events, ns.name())
+                    .await?;
+                events = raw;
+            } else {
+                events = page.history.unwrap_or_default();
+            }
             for blob in page.raw_history {
                 events
                     .merge(&blob.data[..])
