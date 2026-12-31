@@ -38,6 +38,7 @@ type rollingSample struct {
 	Phase                      [3]int32
 	SentMS, AckMS, LatencyUS   [3]int64
 	LagMS, LifetimeUS, Signals int64
+	OpenedUS, ClosedUS         int64
 }
 
 func (s *rollingSample) drive(ctx context.Context, origin, due time.Time, ns string, peers []client.Client, phase *atomic.Int32) error {
@@ -102,6 +103,7 @@ func (s *rollingSample) verify(ctx context.Context, sdk client.Client) error {
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED:
 			starts++
 			started = e.EventTime.AsTime()
+			s.OpenedUS = started.UnixMicro()
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
 			if e.GetWorkflowExecutionSignaledEventAttributes().SignalName != "release" {
 				return fmt.Errorf("unexpected signal on %s", s.ID)
@@ -113,6 +115,7 @@ func (s *rollingSample) verify(ctx context.Context, sdk client.Client) error {
 			fired++
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED:
 			completed++
+			s.ClosedUS = e.EventTime.AsTime().UnixMicro()
 			s.LifetimeUS = e.EventTime.AsTime().Sub(started).Microseconds()
 		}
 	}
@@ -131,8 +134,17 @@ func TestFrontendRollingLoad(t *testing.T) {
 	if candidate != cluster.Go && candidate != cluster.Rust {
 		t.Fatal("expected Go control or Rust Frontend")
 	}
+	store := "frontend_rolling_"
+	pair := os.Getenv("ROLLING_PAIR")
+	repeated := pair != ""
+	if repeated {
+		if !slices.Contains([]string{"a", "b", "c", "d"}, pair) {
+			t.Fatal("invalid load pair")
+		}
+		store += pair + "_"
+	}
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" ||
-		os.Getenv("DBNAME") != "temporal_frontend_rolling_"+candidate || os.Getenv("VISIBILITY_DBNAME") != "visibility_frontend_rolling_"+candidate || out == "" || os.Getenv("EVALS_SCENARIO") != "" {
+		os.Getenv("DBNAME") != "temporal_"+store+candidate || os.Getenv("VISIBILITY_DBNAME") != "visibility_"+store+candidate || out == "" || os.Getenv("EVALS_SCENARIO") != "" {
 		t.Fatal("requires isolated Actions PostgreSQL and local listeners")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
@@ -202,7 +214,10 @@ func TestFrontendRollingLoad(t *testing.T) {
 	var phase atomic.Int32
 	origin := time.Now()
 	peers := []client.Client{goSDK, nextSDK, goSDK}
-	const limit = 360
+	limit, spacing := 360, 500*time.Millisecond
+	if repeated {
+		limit, spacing = 480, 125*time.Millisecond
+	}
 	samples := make([]rollingSample, limit)
 	failures := make(chan error, limit)
 	done := make(chan int, 1)
@@ -215,7 +230,7 @@ func TestFrontendRollingLoad(t *testing.T) {
 			done <- i
 		}()
 		for ; i < limit; i++ {
-			due := origin.Add(time.Duration(i) * 500 * time.Millisecond)
+			due := origin.Add(time.Duration(i) * spacing)
 			select {
 			case <-ctx.Done():
 				return
@@ -232,9 +247,21 @@ func TestFrontendRollingLoad(t *testing.T) {
 			})
 		}
 	}()
-	time.Sleep(12 * time.Second)
+	// Switch between launch slots. Never compensate for late readiness by
+	// silently shortening the candidate measurement window.
+	at := func(second int) {
+		time.Sleep(time.Until(origin.Add(time.Duration(second)*time.Second + spacing/2)))
+	}
+	if repeated {
+		at(11)
+	} else {
+		time.Sleep(12 * time.Second)
+	}
 	stopNext := startWorker(nextSDK)
 	defer stopNext()
+	if repeated {
+		at(12)
+	}
 	phase.Store(1)
 	up := time.Since(origin).Milliseconds()
 	time.Sleep(6 * time.Second)
@@ -250,8 +277,14 @@ func TestFrontendRollingLoad(t *testing.T) {
 	check(err)
 	_, err = goSDK.CountWorkflow(ctx, &wf.CountWorkflowExecutionsRequest{Namespace: ns})
 	check(err)
+	if repeated {
+		at(41)
+	}
 	stopRollback := startWorker(goSDK)
 	defer stopRollback()
+	if repeated {
+		at(42)
+	}
 	phase.Store(2)
 	down := time.Since(origin).Milliseconds()
 	t.Logf("namespace=%s go=%d %s=%d go=%d cutovers-ms=%d,%d", ns, before["frontend"], candidate, cmd.Process.Pid, after["frontend"], up, down)
@@ -259,18 +292,28 @@ func TestFrontendRollingLoad(t *testing.T) {
 	stopNext()
 	check(cmd.Process.Signal(syscall.SIGTERM))
 	check(cmd.Wait())
-	time.Sleep(10 * time.Second)
+	if repeated {
+		at(60)
+	} else {
+		time.Sleep(10 * time.Second)
+	}
 	close(halt)
 	count := <-done
 	close(failures)
 	for err := range failures {
 		t.Error(err)
 	}
-	if t.Failed() || count == limit {
+	if t.Failed() || (!repeated && count == limit) {
 		t.Fatalf("load failed or hit safety limit after %d starts", count)
+	}
+	if repeated && (count != limit || up > 12250 || down > 42250) {
+		t.Fatalf("missed comparison schedule: starts=%d switch-ms=%d,%d", count, up, down)
 	}
 	samples = samples[:count]
 	verifyRollingLedger(t, ctx, goSDK, ns, samples, []int64{up, down}, out)
+	if repeated {
+		compareRollingSignals(t, samples)
+	}
 	for role, pid := range c.PIDs() {
 		if role != "frontend" && before[role] != pid {
 			t.Fatalf("%s changed during rollout", role)
@@ -278,6 +321,37 @@ func TestFrontendRollingLoad(t *testing.T) {
 		_, err := verifiedExecutable(pid, cluster.Go)
 		check(err)
 	}
+}
+
+func compareRollingSignals(t *testing.T, samples []rollingSample) {
+	t.Helper()
+	var opened, closed, signals []int64
+	for i, s := range samples {
+		opened = append(opened, s.OpenedUS)
+		closed = append(closed, s.ClosedUS)
+		// Starts from 9s through 36.875s send their first signals around
+		// 13s through 40.875s. Keep the same 224 slots in every trial.
+		if i >= 72 && i < 296 {
+			if s.Phase[1] != 1 {
+				t.Fatalf("slot %d missed candidate: %+v", i, s)
+			}
+			signals = append(signals, s.LatencyUS[1])
+		}
+	}
+	slices.Sort(opened)
+	slices.Sort(closed)
+	peak, ended := 0, 0
+	for i, start := range opened {
+		for ended < len(closed) && closed[ended] <= start {
+			ended++
+		}
+		peak = max(peak, i+1-ended)
+	}
+	if peak < 60 || len(signals) != 224 {
+		t.Fatalf("insufficient concurrency or samples: %d/%d", peak, len(signals))
+	}
+	slices.Sort(signals)
+	t.Logf("matched signals=%d peak-open=%d p95-us=%d", len(signals), peak, signals[(95*len(signals)-1)/100])
 }
 
 func verifyRollingLedger(t *testing.T, ctx context.Context, sdk client.Client, ns string, samples []rollingSample, cuts []int64, out string) {

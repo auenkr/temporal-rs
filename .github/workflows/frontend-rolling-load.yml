@@ -1,8 +1,13 @@
 name: Frontend rolling load
 on:
   workflow_dispatch:
+    inputs:
+      repeated:
+        description: Four paired trials at eight workflow starts per second
+        type: boolean
+        default: false
   push:
-    branches: [wip/dec31-frontend-rolling-load-68ab2e943]
+    branches: [wip/dec31-frontend-load-repeat-e3ae3b539]
     paths:
       - .github/workflows/frontend-rolling-load.yml
       - evals/cmd/evals/frontend_rolling_load_test.go
@@ -63,15 +68,23 @@ jobs:
         working-directory: evals
         env:
           CGO_ENABLED: '0'
+          REPEATED: ${{ github.event_name == 'push' || inputs.repeated }}
         shell: bash
         run: |
           source scripts/frontend-databases.sh
           root="$RESULTS"
           failed=0
-          for arm in go rust; do
-            export ROLLING_CANDIDATE="$arm" RESULTS="$root/$arm"
+          trials=(go rust)
+          if [[ "$REPEATED" == true ]]; then
+            trials=(a/go a/rust b/rust b/go c/go c/rust d/rust d/go)
+          fi
+          for trial in "${trials[@]}"; do
+            arm=${trial##*/}
+            export ROLLING_PAIR=""
+            if [[ "$REPEATED" == true ]]; then export ROLLING_PAIR="${trial%/*}"; fi
+            export ROLLING_CANDIDATE="$arm" RESULTS="$root/$trial"
             mkdir -p "$RESULTS"
-            frontend_databases frontend_rolling "$arm"
+            frontend_databases "frontend_rolling${ROLLING_PAIR:+_$ROLLING_PAIR}" "$arm"
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             if ! go test ./cmd/evals -count=1 -v -timeout 8m -run '^TestFrontendRollingLoad$' 2>&1 | tee "$RESULTS/test.log"; then
               failed=1
@@ -80,8 +93,20 @@ jobs:
             grep -F 'rolling completed=' "$RESULTS/test.log"
             grep -F -- '--- PASS: TestFrontendRollingLoad' "$RESULTS/test.log"
             jq -e 'length >= 36 and all(.[]; .Signals == 1)' "$RESULTS/ledger.json"
+            if [[ "$REPEATED" == true ]]; then
+              grep -F 'matched signals=224' "$RESULTS/test.log"
+              jq -e 'length == 480 and (map(.Run) | unique | length) == 480 and all(.[72:296][]; .Phase[1] == 1)' "$RESULTS/ledger.json"
+            fi
           done
           test "$failed" = 0
+          if [[ "$REPEATED" == true ]]; then
+            for pair in a b c d; do
+              jq -ns --arg pair "$pair" --slurpfile go "$root/$pair/go/ledger.json" --slurpfile rust "$root/$pair/rust/ledger.json" '
+                def p95: .[0][72:296] | map(.LatencyUS[1]) | sort | .[212];
+                {pair: $pair, go_us: ($go | p95), rust_us: ($rust | p95)}
+                | .delta_us = (.rust_us - .go_us)' | tee "$root/$pair/p95.json"
+            done
+          fi
       - name: Check formatting
         if: always()
         run: |
