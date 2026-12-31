@@ -25,3 +25,24 @@ history batches and must converge on the Go rows.
 passed at 25978410d. PostgreSQL 17.5 and MySQL 8.4 each matched all three
 Unavailable failures and all three corrected commits, including the guarded
 history rollback above. The Rust transaction boundary test also passed.
+
+## Existing execution at MaxInt64
+
+[Actions 53042339425](https://github.com/auenkr/temporal-rs/actions/runs/53042339425)
+passed at 17723118a on PostgreSQL 17.5 and MySQL 8.4. Shards 140/141,
+150/151 and 160/161 repeat the three paths above with MaxInt64 already
+stored. Each side rereads its own version before each of two attempts.
+The fixture applies the signed increment and calls the real SQL stores.
+The Rust transaction test separately exercises the increment at close.
+
+Both attempts returned Unavailable on every path. The requested MinInt64
+cannot be decremented by the SQL predicate without overflowing BIGINT.
+Neither execution data nor the current pointer changed, and no successor
+was inserted. Reloading and retrying cannot advance an exhausted version.
+The successful correction on shards 110–131 requires a lower stored version.
+
+Ordinary Go and Rust retained one history node for update, or two nodes and
+one tree for continuation. The repeated write did not duplicate those rows.
+Guarded Rust continuation retained zero nodes and zero trees on both attempts
+because its history writes share the failed transaction. Keep this deliberate
+difference from ordinary Go when comparing durable state.
