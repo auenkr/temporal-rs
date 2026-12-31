@@ -205,6 +205,7 @@ func TestDeploymentProvider(t *testing.T) {
 	env, err := serverEnvironment()
 	must(err)
 	env = append(env, "DEPLOYMENT_ACK_SCHEDULE="+os.Getenv("DEPLOYMENT_ACK_SCHEDULE"))
+	env = append(env, "DEPLOYMENT_LEGACY_SWITCH="+os.Getenv("DEPLOYMENT_LEGACY_SWITCH"))
 	interrupt := os.Getenv("DEPLOYMENT_INTERRUPT") == "1"
 	if os.Getenv("DEPLOYMENT_PINNED") == "1" {
 		require.True(t, eviction && interrupt, "pinned refresh requires eviction and interrupt")
@@ -303,6 +304,10 @@ func TestDeploymentProvider(t *testing.T) {
 		return w
 	}
 	currentPollers := map[string]worker.Worker{}
+	if os.Getenv("DEPLOYMENT_LEGACY_ROUTING") == "1" {
+		checkLegacyRouting(t, ctx, selected, servers, services, owner, target, nsID, queues, poll, check)
+		return
+	}
 	if legacy {
 		checkLegacyRegistration(t, ctx, selected, servers, services, owner, target, ids, poll, check)
 		return

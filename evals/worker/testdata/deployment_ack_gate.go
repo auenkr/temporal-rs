@@ -17,6 +17,13 @@ import (
 
 const ackParent = "temporal-sys-worker-deployment:provider"
 
+func outgoingBuild() string {
+	if os.Getenv("DEPLOYMENT_LEGACY_SWITCH") == "current" {
+		return "current"
+	}
+	return "build"
+}
+
 type ackBarrier struct {
 	once  sync.Once
 	ready chan struct{}
@@ -54,8 +61,8 @@ func EvalAckSignal(ctx context.Context, req *workflowservice.SignalWorkflowExecu
 	switch done.BuildId {
 	case "next":
 		activation.wait(ctx, "next")
-	case "build":
-		closing.wait(ctx, "build")
+	case outgoingBuild():
+		closing.wait(ctx, done.BuildId)
 		return func() {
 			if *result == nil {
 				delivered.release()
@@ -80,7 +87,7 @@ func EvalAckCompletion(ctx context.Context, id string, commands []*commandpb.Com
 			continue
 		}
 		pending := args.State.PropagatingRevisions
-		if pending["build"] == nil {
+		if pending[outgoingBuild()] == nil {
 			continue
 		}
 		if pending["next"] != nil {

@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	common "go.temporal.io/api/common/v1"
 	e "go.temporal.io/api/enums/v1"
@@ -17,6 +19,7 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	d "go.temporal.io/server/api/deployment/v1"
+	matching "go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
 	wd "go.temporal.io/server/service/worker/workerdeployment"
@@ -24,6 +27,11 @@ import (
 )
 
 func legacyHistory(t *testing.T, ctx context.Context, c client.Client, id, run string) (*h.History, int, string) {
+	t.Helper()
+	return readLegacyHistory(t, ctx, c, id, run, false)
+}
+
+func readLegacyHistory(t *testing.T, ctx context.Context, c client.Client, id, run string, collision bool) (*h.History, int, string) {
 	t.Helper()
 	history := &h.History{}
 	revision := -1
@@ -33,7 +41,9 @@ func legacyHistory(t *testing.T, ctx context.Context, c client.Client, id, run s
 		ev, err := it.Next()
 		require.NoError(t, err)
 		history.Events = append(history.Events, ev)
-		require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes(), "%s %s %s", id, run, ev)
+		if !collision {
+			require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes(), "%s %s %s", id, run, ev)
+		}
 		require.Nil(t, ev.GetWorkflowTaskTimedOutEventAttributes())
 		require.Nil(t, ev.GetActivityTaskFailedEventAttributes())
 		require.Nil(t, ev.GetActivityTaskTimedOutEventAttributes())
@@ -51,6 +61,32 @@ func legacyHistory(t *testing.T, ctx context.Context, c client.Client, id, run s
 		}
 	}
 	return history, revision, next
+}
+
+func replaceLegacyWorker(t *testing.T, ctx context.Context, servers *cluster.Cluster, services map[string]string, owner, ns string) string {
+	t.Helper()
+	// Only change the setting after both running workflows have persisted
+	// revision one. A new Worker must not re-evaluate those markers.
+	before := servers.PIDs()
+	require.NoError(t, servers.StopService("worker"))
+	require.NoError(t, os.WriteFile(os.Getenv("DYNAMIC_CONFIG"), []byte("{}\n"), 0600))
+	services["worker"] = owner
+	require.NoError(t, servers.StartService(ctx, "worker"))
+	after := servers.PIDs()
+	require.NotEqual(t, before["worker"], after["worker"])
+	for _, service := range []string{"frontend", "matching", "history"} {
+		require.Equal(t, before[service], after[service])
+	}
+	path, err := verifiedExecutable(after["worker"], owner)
+	require.NoError(t, err)
+	host, err := os.Hostname()
+	require.NoError(t, err)
+	if owner == cluster.Rust {
+		host = fmt.Sprintf("rust-worker-%d", after["worker"])
+	}
+	identity := "temporal-system@" + host + "@" + ns
+	t.Logf("replacement pid=%d binary=%s identity=%s", after["worker"], path, identity)
+	return identity
 }
 
 func checkLegacyRegistration(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, services map[string]string, owner, ns string, ids []string, poll func(string, string) worker.Worker, check func(string, e.WorkerDeploymentVersionStatus, int64)) {
@@ -89,27 +125,7 @@ func checkLegacyRegistration(t *testing.T, ctx context.Context, c client.Client,
 		waitMarker(id, open[id], 1)
 	}
 
-	// Only change the setting after both running workflows have persisted
-	// revision one. A new Worker must not re-evaluate those markers.
-	before := servers.PIDs()
-	require.NoError(t, servers.StopService("worker"))
-	require.NoError(t, os.WriteFile(os.Getenv("DYNAMIC_CONFIG"), []byte("{}\n"), 0600))
-	services["worker"] = owner
-	require.NoError(t, servers.StartService(ctx, "worker"))
-	after := servers.PIDs()
-	require.NotEqual(t, before["worker"], after["worker"])
-	for _, service := range []string{"frontend", "matching", "history"} {
-		require.Equal(t, before[service], after[service])
-	}
-	path, err := verifiedExecutable(after["worker"], owner)
-	require.NoError(t, err)
-	host, err := os.Hostname()
-	require.NoError(t, err)
-	if owner == cluster.Rust {
-		host = fmt.Sprintf("rust-worker-%d", after["worker"])
-	}
-	identity := "temporal-system@" + host + "@" + ns
-	t.Logf("replacement pid=%d binary=%s identity=%s", after["worker"], path, identity)
+	identity := replaceLegacyWorker(t, ctx, servers, services, owner, ns)
 
 	for i, q := range []string{"provider-b", "provider-c"} {
 		defer poll(q, "build").Stop()
@@ -193,4 +209,508 @@ func checkLegacyRegistration(t *testing.T, ctx context.Context, c client.Client,
 		check(q, inactive, 0)
 	}
 	t.Logf("verified legacy owner=%s revisions=1,2 queues=3", owner)
+}
+
+func checkLegacyRouting(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, services map[string]string, owner, ns, nsID string, queues matching.MatchingServiceClient, poll func(string, string) worker.Worker, check func(string, e.WorkerDeploymentVersionStatus, int64)) {
+	t.Helper()
+	const current, ramp = "provider.current", "provider.build"
+	parent := wd.GenerateDeploymentWorkflowID("provider")
+	active := wd.GenerateVersionWorkflowID("provider", "current")
+	candidate := wd.GenerateVersionWorkflowID("provider", "build")
+	ids := []string{parent, active, candidate}
+	role := os.Getenv("DEPLOYMENT_LEGACY_SWITCH")
+	switching := role == "current" || role == "ramp"
+	incoming := wd.GenerateVersionWorkflowID("provider", "next")
+	if switching {
+		ids = append(ids, incoming)
+	}
+	families := []string{"provider-a", "provider-z"}
+	state := func() *d.WorkerDeploymentLocalState {
+		r, err := c.QueryWorkflow(ctx, parent, "", wd.QueryDescribeDeployment)
+		require.NoError(t, err)
+		var out d.QueryDescribeWorkerDeploymentResponse
+		require.NoError(t, r.Get(&out))
+		return out.State
+	}
+	update := func(method string, args, result any) {
+		t.Helper()
+		u, err := c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: parent, UpdateName: method, Args: []any{args}, WaitForStage: client.WorkflowUpdateStageCompleted})
+		require.NoError(t, err)
+		require.NoError(t, u.Get(ctx, result))
+	}
+	readQueue := func(q string) (e.WorkerDeploymentVersionStatus, *d.WorkerDeploymentVersionData, string, string, float32, int64) {
+		r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
+		require.NoError(t, err)
+		stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["provider"]
+		rc := stored.GetRoutingConfig()
+		return stored.GetVersions()["current"].GetStatus(), stored.GetVersions()["build"], rc.GetCurrentDeploymentVersion().GetBuildId(), rc.GetRampingDeploymentVersion().GetBuildId(), rc.GetRampingVersionPercentage(), rc.GetRevisionNumber()
+	}
+	for _, q := range families {
+		defer poll(q, "build").Stop()
+		check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE, 0)
+		defer poll(q, "current").Stop()
+		require.Eventually(t, func() bool {
+			status, _, _, _, _, _ := readQueue(q)
+			return status == e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE
+		}, 45*time.Second, time.Second)
+		if switching {
+			defer poll(q, "next").Stop()
+			require.Eventually(t, func() bool {
+				r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
+				stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["provider"]
+				return err == nil && stored.GetVersions()["next"].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE
+			}, 45*time.Second, time.Second)
+		}
+	}
+	nextQueues := append([]string(nil), families...)
+	if role == "current" && os.Getenv("DEPLOYMENT_ACK_SCHEDULE") == "normal" {
+		// A larger incoming build exercises a second propagation batch and
+		// separates the two builds' summary and acknowledgement signals.
+		for i := 0; i < 24; i++ {
+			q := fmt.Sprintf("next-only-%02d", i)
+			update(wd.RegisterWorkerInWorkerDeployment, &d.RegisterWorkerInWorkerDeploymentArgs{
+				Version:       &d.WorkerDeploymentVersion{DeploymentName: "provider", BuildId: "next"},
+				TaskQueueName: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 100,
+			}, nil)
+			nextQueues = append(nextQueues, q)
+		}
+	}
+	var promoted d.SetCurrentVersionResponse
+	update(wd.SetCurrentVersion, &d.SetCurrentVersionArgs{Version: current, Identity: "operator", ConflictToken: state().ConflictToken}, &promoted)
+	require.Equal(t, "__unversioned__", promoted.PreviousVersion)
+	require.Eventually(t, func() bool {
+		s := state()
+		return s.RoutingConfig.CurrentVersion == current && len(s.PropagatingRevisions) == 0
+	}, 45*time.Second, time.Second)
+	protected := state().Versions[current]
+	require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, protected.GetStatus())
+	adjust := func(previous, percentage float32, revision int64) {
+		t.Helper()
+		before := state()
+		var result d.SetRampingVersionResponse
+		update(wd.SetRampingVersion, &d.SetRampingVersionArgs{Version: ramp, Percentage: percentage, Identity: "operator", ConflictToken: before.ConflictToken}, &result)
+		require.Equal(t, before.RoutingConfig.RampingVersion, result.PreviousVersion)
+		require.Equal(t, previous, result.PreviousPercentage)
+		require.NotEqual(t, before.ConflictToken, result.ConflictToken)
+		require.Eventually(t, func() bool {
+			s := state()
+			return len(s.PropagatingRevisions) == 0 && s.RoutingConfig.RevisionNumber == revision &&
+				s.RoutingConfig.CurrentVersion == current && s.RoutingConfig.RampingVersion == ramp &&
+				s.RoutingConfig.RampingVersionPercentage == percentage && s.Versions[ramp].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING
+		}, 45*time.Second, time.Second)
+		after := state()
+		require.True(t, proto.Equal(protected, after.Versions[current]))
+		require.Equal(t, result.ConflictToken, after.ConflictToken)
+		if previous != 0 {
+			require.True(t, proto.Equal(before.RoutingConfig.RampingVersionChangedTime, after.RoutingConfig.RampingVersionChangedTime))
+			require.True(t, proto.Equal(before.Versions[ramp].RampingSinceTime, after.Versions[ramp].RampingSinceTime))
+		}
+		for _, q := range families {
+			status, data, cur, build, pct, rev := readQueue(q)
+			require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, status)
+			require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING, data.GetStatus())
+			require.Equal(t, "current", cur)
+			require.Equal(t, "build", build)
+			require.Equal(t, percentage, pct)
+			require.Equal(t, revision, rev)
+		}
+		t.Logf("settled routing revision=%d percentage=%g", revision, percentage)
+	}
+	adjust(0, 25, 2)
+	// Select an idle continuation only after its start input has absorbed
+	// all pending summary and propagation signals from the previous update.
+	open := func(id string, want int, routing int64) string {
+		t.Helper()
+		var run string
+		require.Eventually(t, func() bool {
+			desc, err := c.DescribeWorkflowExecution(ctx, id, "")
+			require.NoError(t, err)
+			run = desc.WorkflowExecutionInfo.Execution.RunId
+			history, rev, next := legacyHistory(t, ctx, c, id, run)
+			if next != "" || rev != want {
+				return false
+			}
+			start := history.Events[0].GetWorkflowExecutionStartedEventAttributes()
+			if id == parent {
+				var args d.WorkerDeploymentWorkflowArgs
+				require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(start.Input, &args))
+				return args.State.RoutingConfig.RevisionNumber == routing && len(args.State.PropagatingRevisions) == 0
+			}
+			var args d.WorkerDeploymentVersionWorkflowArgs
+			require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(start.Input, &args))
+			v := args.VersionState
+			if id == incoming {
+				return v.Status == e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE && len(v.TaskQueueFamilies) == len(nextQueues)
+			}
+			if id == active {
+				return v.Status == e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT
+			}
+			return v.Status == e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING && v.RampPercentage == float32((routing-1)*25)
+		}, 30*time.Second, time.Second, "waiting for %s logic %d routing %d", id, want, routing)
+		return run
+	}
+	first, from := map[string]string{}, map[string]string{}
+	for _, id := range ids {
+		first[id] = stateFirstRun(t, ctx, c, id)
+		from[id] = open(id, 1, 2)
+	}
+	identity := replaceLegacyWorker(t, ctx, servers, services, owner, ns)
+	if switching {
+		checkLegacySwitch(t, ctx, c, queues, nsID, role, owner, identity, ids, families, nextQueues, from, first, state, update)
+		return
+	}
+	adjust(25, 50, 3)
+	// Current received no routing mutation. Advance it without overriding state.
+	require.NoError(t, c.SignalWorkflow(ctx, active, from[active], wd.ForceCANSignalName, &d.ForceCANVersionSignalArgs{}))
+	for _, id := range ids {
+		require.NotEqual(t, from[id], open(id, 2, 3))
+	}
+	adjust(50, 75, 4)
+	var manifest, signals, requests []string
+	for _, id := range ids {
+		require.Equal(t, first[id], stateFirstRun(t, ctx, c, id))
+		stop := open(id, 2, 4)
+		index := 0
+		for cursor := from[id]; cursor != stop; {
+			history, rev, next := legacyHistory(t, ctx, c, id, cursor)
+			require.NotEmpty(t, next)
+			require.Equal(t, index == 0, rev == 1)
+			require.Contains(t, []int{1, 2}, rev)
+			var scheduled []string
+			for _, ev := range history.Events {
+				require.Nil(t, ev.GetSignalExternalWorkflowExecutionFailedEventAttributes())
+				if a := ev.GetActivityTaskStartedEventAttributes(); a != nil {
+					require.Equal(t, identity, a.Identity)
+					require.Equal(t, int32(1), a.Attempt)
+				}
+				if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
+					scheduled = append(scheduled, a.ActivityType.Name)
+					if a.ActivityType.Name == "SyncWorkerDeploymentVersion" {
+						var req d.SyncVersionStateActivityArgs
+						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
+						require.Equal(t, ramp, req.Version)
+						require.Equal(t, int64(rev+2), req.UpdateArgs.RoutingConfig.RevisionNumber)
+						if rev == 1 {
+							u, err := uuid.Parse(req.RequestId)
+							require.NoError(t, err)
+							require.Equal(t, uuid.Version(4), u.Version())
+						} else {
+							require.Equal(t, "SyncWorkerDeploymentVersion-4", req.RequestId)
+						}
+						requests = append(requests, req.RequestId)
+					}
+				}
+				if a := ev.GetSignalExternalWorkflowExecutionInitiatedEventAttributes(); a != nil {
+					require.Equal(t, candidate, id)
+					require.Equal(t, parent, a.WorkflowExecution.WorkflowId)
+					signals = append(signals, a.SignalName)
+					if a.SignalName == "propagation-complete" {
+						var ack d.PropagationCompletionInfo
+						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &ack))
+						require.Equal(t, "build", ack.BuildId)
+						require.Equal(t, int64(rev+2), ack.RevisionNumber)
+					}
+				}
+				if a := ev.GetWorkflowExecutionContinuedAsNewEventAttributes(); a != nil {
+					require.Equal(t, identity, history.Events[a.WorkflowTaskCompletedEventId-1].GetWorkflowTaskCompletedEventAttributes().GetIdentity())
+					if id != parent {
+						var args d.WorkerDeploymentVersionWorkflowArgs
+						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &args))
+						v := args.VersionState
+						if id == active {
+							require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, v.Status)
+							require.True(t, proto.Equal(protected.CurrentSinceTime, v.CurrentSinceTime))
+						} else {
+							require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING, v.Status)
+							require.Equal(t, float32((rev+1)*25), v.RampPercentage)
+						}
+					}
+				}
+			}
+			if id == candidate {
+				require.Equal(t, []string{"SyncDeploymentVersionUserData", "CheckWorkerDeploymentUserDataPropagation"}, scheduled)
+			}
+			data, err := proto.Marshal(history)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("legacy-%d.pb", len(manifest))), data, 0600))
+			manifest = append(manifest, id)
+			replayer := worker.NewWorkflowReplayer()
+			replayer.RegisterWorkflowWithOptions(evictionParent, workflow.RegisterOptions{Name: wd.WorkerDeploymentWorkflowType})
+			replayer.RegisterWorkflowWithOptions(demotionVersion, workflow.RegisterOptions{Name: wd.WorkerDeploymentVersionWorkflowType})
+			require.NoError(t, replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), history))
+			t.Logf("replay id=%s run=%s logic=%d activities=%v", id, cursor, rev, scheduled)
+			cursor = next
+			index++
+		}
+	}
+	require.Len(t, requests, 2)
+	require.Equal(t, []string{"sync-version-summary", "propagation-complete", "propagation-complete"}, signals)
+	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "routing-ids"), []byte(strings.Join(manifest, "\n")+"\n"), 0600))
+	t.Logf("verified legacy routing owner=%s revisions=1,2 ramp=25,50,75 current=protected histories=%d", owner, len(manifest))
+}
+
+func checkLegacySwitch(t *testing.T, ctx context.Context, c client.Client, queues matching.MatchingServiceClient, nsID, role, owner, identity string, ids, families, nextQueues []string, from, first map[string]string, state func() *d.WorkerDeploymentLocalState, update func(string, any, any)) {
+	t.Helper()
+	parent, current, ramp, incoming := ids[0], ids[1], ids[2], ids[3]
+	outgoing, unchanged := ramp, current
+	oldBuild, keepBuild := "build", "current"
+	wantCurrent, wantRamp, pct := "current", "next", float32(50)
+	before := state()
+	if role == "current" {
+		outgoing, unchanged = current, ramp
+		oldBuild, keepBuild = "current", "build"
+		wantCurrent, wantRamp, pct = "next", "build", 25
+		var result d.SetCurrentVersionResponse
+		update(wd.SetCurrentVersion, &d.SetCurrentVersionArgs{Version: "provider.next", Identity: "operator", ConflictToken: before.ConflictToken}, &result)
+		require.Equal(t, "provider.current", result.PreviousVersion)
+		require.Equal(t, result.ConflictToken, state().ConflictToken)
+	} else {
+		var result d.SetRampingVersionResponse
+		update(wd.SetRampingVersion, &d.SetRampingVersionArgs{Version: "provider.next", Percentage: pct, Identity: "operator", ConflictToken: before.ConflictToken}, &result)
+		require.Equal(t, "provider.build", result.PreviousVersion)
+		require.Equal(t, float32(25), result.PreviousPercentage)
+		require.Equal(t, result.ConflictToken, state().ConflictToken)
+	}
+	require.NotEqual(t, before.ConflictToken, state().ConflictToken)
+	// The untouched workflow has no reason to continue until signaled.
+	require.NoError(t, c.SignalWorkflow(ctx, unchanged, from[unchanged], wd.ForceCANSignalName, &d.ForceCANVersionSignalArgs{}))
+	settled := func(status e.WorkerDeploymentVersionStatus) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			s := state()
+			rc := s.RoutingConfig
+			return len(s.PropagatingRevisions) == 0 && len(s.Versions) == 3 && rc.RevisionNumber == 3 &&
+				rc.CurrentVersion == "provider."+wantCurrent && rc.RampingVersion == "provider."+wantRamp && rc.RampingVersionPercentage == pct &&
+				s.Versions[rc.CurrentVersion].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT &&
+				s.Versions[rc.RampingVersion].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING &&
+				s.Versions["provider."+oldBuild].GetStatus() == status
+		}, 45*time.Second, time.Second)
+		s := state()
+		require.True(t, proto.Equal(before.Versions["provider."+keepBuild], s.Versions["provider."+keepBuild]))
+		old := s.Versions["provider."+oldBuild]
+		require.Nil(t, old.CurrentSinceTime)
+		require.Nil(t, old.RampingSinceTime)
+		require.NotNil(t, old.LastDeactivationTime)
+		for _, q := range families {
+			require.Eventually(t, func() bool {
+				r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
+				stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["provider"]
+				return err == nil && proto.Equal(stored.GetRoutingConfig(), s.RoutingConfig) &&
+					stored.GetVersions()[wantCurrent].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT &&
+					stored.GetVersions()[wantRamp].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING &&
+					stored.GetVersions()[oldBuild].GetStatus() == status
+			}, 30*time.Second, time.Second, "routing on %s", q)
+		}
+		t.Logf("settled legacy role=%s current=%s ramp=%s pct=%g old=%s status=%s", role, wantCurrent, wantRamp, pct, oldBuild, status)
+	}
+	settled(e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING)
+	protected := state()
+	for _, build := range []string{wantCurrent, wantRamp} {
+		u, err := c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: parent, UpdateName: wd.DeleteVersion, WaitForStage: client.WorkflowUpdateStageCompleted,
+			Args: []any{&d.DeleteVersionArgs{Identity: "operator", Version: "provider." + build}}})
+		if err == nil {
+			err = u.Get(ctx, nil)
+		}
+		require.ErrorContains(t, err, "current or ramping")
+	}
+	require.True(t, proto.Equal(protected, state()))
+	// Keep the replacement running through the first real revision-two timer.
+	require.Equal(t, identity, naturalDrain(t, ctx, c, outgoing, func() {}, e.VERSION_DRAINAGE_STATUS_DRAINED))
+	settled(e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED)
+	for _, q := range nextQueues[len(families):] {
+		r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
+		require.NoError(t, err)
+		stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["provider"]
+		require.True(t, proto.Equal(protected.RoutingConfig, stored.GetRoutingConfig()))
+		require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, stored.GetVersions()["next"].GetStatus())
+	}
+
+	var manifest, targets, acknowledgements []string
+	var requests []string
+	schedule := os.Getenv("DEPLOYMENT_ACK_SCHEDULE")
+	equal := schedule == "serial" || schedule == "collision"
+	var received []string
+	var failures, runs int
+	queueChecks := 0
+	for _, id := range ids {
+		require.Equal(t, first[id], stateFirstRun(t, ctx, c, id))
+		var stop string
+		require.Eventually(t, func() bool {
+			desc, err := c.DescribeWorkflowExecution(ctx, id, "")
+			require.NoError(t, err)
+			stop = desc.WorkflowExecutionInfo.Execution.RunId
+			history, rev, next := legacyHistory(t, ctx, c, id, stop)
+			if rev != 2 || next != "" {
+				return false
+			}
+			start := history.Events[0].GetWorkflowExecutionStartedEventAttributes()
+			if id == parent {
+				var args d.WorkerDeploymentWorkflowArgs
+				require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(start.Input, &args))
+				return args.State.Versions["provider."+oldBuild].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED
+			}
+			var args d.WorkerDeploymentVersionWorkflowArgs
+			require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(start.Input, &args))
+			v := args.VersionState
+			return v.Status == state().Versions["provider."+v.Version.BuildId].GetStatus()
+		}, 30*time.Second, time.Second)
+		for cursor := from[id]; cursor != stop; {
+			collision := schedule == "collision" && id == parent && cursor != from[id]
+			history, rev, next := readLegacyHistory(t, ctx, c, id, cursor, collision)
+			if equal && id == parent {
+				var events []int64
+				var rejected *h.HistoryEvent
+				for _, ev := range history.Events {
+					if a := ev.GetWorkflowExecutionSignaledEventAttributes(); a.GetSignalName() == "propagation-complete" {
+						var ack d.PropagationCompletionInfo
+						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &ack))
+						require.Equal(t, int64(3), ack.RevisionNumber)
+						received = append(received, ack.BuildId)
+						events = append(events, ev.EventId)
+					}
+					if a := ev.GetWorkflowTaskFailedEventAttributes(); a != nil {
+						require.True(t, collision)
+						require.Equal(t, e.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND, a.Cause)
+						require.Equal(t, identity, a.Identity)
+						require.Len(t, events, 1)
+						require.Nil(t, rejected)
+						rejected = ev
+						failures++
+					}
+				}
+				if len(events) > 0 {
+					runs++
+					require.Equal(t, 2, rev)
+					last := history.Events[len(history.Events)-1]
+					var args d.WorkerDeploymentWorkflowArgs
+					require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(last.GetWorkflowExecutionContinuedAsNewEventAttributes().GetInput(), &args))
+					require.True(t, proto.Equal(protected.RoutingConfig, args.State.RoutingConfig))
+					require.Len(t, args.State.PropagatingRevisions, 2-len(received))
+					if collision {
+						require.Len(t, events, 2)
+						require.NotNil(t, rejected)
+						require.Less(t, events[0], rejected.GetWorkflowTaskFailedEventAttributes().StartedEventId)
+						require.Equal(t, rejected.EventId+1, events[1])
+						recovered := 0
+						for _, ev := range history.Events {
+							if a := ev.GetWorkflowTaskCompletedEventAttributes(); a != nil && ev.EventId > events[1] {
+								require.Equal(t, identity, a.Identity)
+								recovered++
+							}
+						}
+						require.Equal(t, 1, recovered)
+						t.Logf("legacy collision first=%d rejection=%d second=%d close=%d", events[0], rejected.EventId, events[1], last.EventId)
+					} else {
+						require.Len(t, events, 1)
+						if runs == 1 {
+							require.NotNil(t, args.State.PropagatingRevisions[oldBuild])
+						}
+					}
+				}
+			}
+			require.NotEmpty(t, next)
+			require.Equal(t, cursor == from[id], rev == 1)
+			require.Contains(t, []int{1, 2}, rev)
+			var activities, signals, written []string
+			for _, ev := range history.Events {
+				require.Nil(t, ev.GetSignalExternalWorkflowExecutionFailedEventAttributes())
+				if a := ev.GetActivityTaskStartedEventAttributes(); a != nil {
+					require.Equal(t, identity, a.Identity)
+					require.Equal(t, int32(1), a.Attempt)
+				}
+				if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
+					activities = append(activities, a.ActivityType.Name)
+					switch a.ActivityType.Name {
+					case "IsVersionMissingTaskQueues":
+						var req d.IsVersionMissingTaskQueuesArgs
+						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
+						require.Equal(t, "provider.current", req.PrevCurrentVersion)
+						require.Equal(t, "provider.next", req.NewCurrentVersion)
+						queueChecks++
+					case "SyncWorkerDeploymentVersion":
+						var req d.SyncVersionStateActivityArgs
+						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
+						require.True(t, proto.Equal(protected.RoutingConfig, req.UpdateArgs.RoutingConfig))
+						u, err := uuid.Parse(req.RequestId)
+						require.NoError(t, err)
+						require.Equal(t, uuid.Version(4), u.Version())
+						requests = append(requests, req.RequestId)
+						targets = append(targets, req.Version)
+					case "SyncDeploymentVersionUserData":
+						var req d.SyncDeploymentVersionUserDataRequest
+						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
+						for _, entry := range req.Sync {
+							written = append(written, entry.Name)
+						}
+						if rev == 1 {
+							require.True(t, proto.Equal(protected.RoutingConfig, req.UpdateRoutingConfig))
+							require.Zero(t, req.UpsertVersionData.RevisionNumber)
+						}
+					}
+				}
+				if a := ev.GetSignalExternalWorkflowExecutionInitiatedEventAttributes(); a != nil {
+					require.Equal(t, parent, a.WorkflowExecution.WorkflowId)
+					signals = append(signals, a.SignalName)
+					if a.SignalName == "propagation-complete" {
+						var ack d.PropagationCompletionInfo
+						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &ack))
+						require.Equal(t, int64(3), ack.RevisionNumber)
+						acknowledgements = append(acknowledgements, ack.BuildId)
+					}
+				}
+				if a := ev.GetWorkflowExecutionContinuedAsNewEventAttributes(); a != nil {
+					require.Equal(t, identity, history.Events[a.WorkflowTaskCompletedEventId-1].GetWorkflowTaskCompletedEventAttributes().GetIdentity())
+				}
+			}
+			if rev == 1 {
+				switch id {
+				case parent:
+					require.Equal(t, []string{"IsVersionMissingTaskQueues", "SyncWorkerDeploymentVersion", "SyncWorkerDeploymentVersion"}, activities)
+				case outgoing, incoming:
+					want := families
+					if id == incoming {
+						want = nextQueues
+					}
+					require.ElementsMatch(t, want, written)
+					write, check := "SyncDeploymentVersionUserData", "CheckWorkerDeploymentUserDataPropagation"
+					if len(want) > 25 {
+						require.Equal(t, []string{write, write, check, check}, activities)
+					} else {
+						require.Equal(t, []string{write, check}, activities)
+					}
+					require.Equal(t, []string{"sync-version-summary", "propagation-complete"}, signals)
+				case unchanged:
+					require.Empty(t, activities)
+					require.Empty(t, signals)
+				}
+			}
+			data, err := proto.Marshal(history)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("legacy-%d.pb", len(manifest))), data, 0600))
+			manifest = append(manifest, id)
+			replayer := worker.NewWorkflowReplayer()
+			replayer.RegisterWorkflowWithOptions(evictionParent, workflow.RegisterOptions{Name: wd.WorkerDeploymentWorkflowType})
+			replayer.RegisterWorkflowWithOptions(demotionVersion, workflow.RegisterOptions{Name: wd.WorkerDeploymentVersionWorkflowType})
+			require.NoError(t, replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), history))
+			t.Logf("replay id=%s run=%s logic=%d activities=%v signals=%v", id, cursor, rev, activities, signals)
+			cursor = next
+		}
+	}
+	if equal {
+		require.Equal(t, []string{"next", oldBuild}, received)
+		if schedule == "collision" {
+			require.Equal(t, 1, failures)
+			require.Equal(t, 1, runs)
+		} else {
+			require.Zero(t, failures)
+			require.Equal(t, 2, runs)
+		}
+		t.Logf("verified legacy acknowledgements schedule=%s failures=%d runs=%d", schedule, failures, runs)
+	}
+	require.Equal(t, 1, queueChecks)
+	require.Equal(t, []string{"provider.next", "provider." + oldBuild}, targets)
+	require.NotEqual(t, requests[0], requests[1])
+	require.ElementsMatch(t, []string{"next", oldBuild}, acknowledgements)
+	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "routing-ids"), []byte(strings.Join(manifest, "\n")+"\n"), 0600))
+	t.Logf("verified legacy switch owner=%s role=%s protected=2 drained=true histories=%d", owner, role, len(manifest))
 }

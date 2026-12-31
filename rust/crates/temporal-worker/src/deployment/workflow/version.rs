@@ -25,7 +25,7 @@ use crate::deployment::VERSION_WORKFLOW_TYPE;
 struct Version {
     pending: usize,
     revisioned: bool,
-    legacy_registration: bool,
+    scoped_v1: bool,
     lock: temporal_workflow::Lock,
     data: VersionLocalState,
     dirty: bool,
@@ -172,9 +172,6 @@ async fn handlers(ctx: &Context, handle: &Handle) {
                 let _guard = enter(&ctx, &apply).await?;
                 lifecycle::live(&state(&apply))?;
                 if let Some(config) = args.routing_config.clone() {
-                    if !state(&apply).revisioned {
-                        return Err(unsupported("legacy async propagation"));
-                    }
                     return Ok(Some(encode(&routing::activate(
                         &ctx, &apply, args, config,
                     )?)));
@@ -261,7 +258,7 @@ pub(super) async fn run(
     let handle = Arc::new(Mutex::new(Version {
         pending: 0,
         revisioned: version >= 2,
-        legacy_registration: version == 1 && mode == Mode::Scoped,
+        scoped_v1: version == 1 && mode == Mode::Scoped,
         data,
         dirty: false,
         deleted: false,
@@ -535,11 +532,11 @@ async fn install_registration(ctx: &Context, handle: &Handle) {
                     let mut v = state(&apply);
                     if routing.is_some()
                         && !v.revisioned
-                        && (!v.legacy_registration || v.data.status() != Status::Inactive)
+                        && (!v.scoped_v1 || v.data.status() != Status::Inactive)
                     {
                         return Err(unsupported("legacy async registration"));
                     }
-                    (v.legacy_registration, register_queue(&mut v.data, args))
+                    (v.scoped_v1, register_queue(&mut v.data, args))
                 };
                 if let Some(mut request) = request {
                     if let Some(config) = routing {

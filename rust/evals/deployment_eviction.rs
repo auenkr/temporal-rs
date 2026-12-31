@@ -10,7 +10,16 @@ async fn replay_eviction_histories() {
         let demotion = std::env::var("DEPLOYMENT_DEMOTION").as_deref() == Ok("1");
         let schedule = std::env::var("DEPLOYMENT_ACK_SCHEDULE").unwrap_or_default();
         let legacy = std::env::var("DEPLOYMENT_LEGACY").as_deref() == Ok("1");
-        let count = if legacy {
+        let routing_ids = if std::env::var("DEPLOYMENT_LEGACY_ROUTING").as_deref() == Ok("1") {
+            let ids = std::fs::read_to_string(root.join(format!("{owner}-go/routing-ids"))).unwrap();
+            assert!(ids.lines().count() >= 5);
+            ids
+        } else {
+            String::new()
+        };
+        let count = if !routing_ids.is_empty() {
+            routing_ids.lines().count()
+        } else if legacy {
             4
         } else if schedule == "serial" {
             6
@@ -43,6 +52,7 @@ async fn replay_eviction_histories() {
                 &namespace,
                 WorkflowExecution {
                     workflow_id: match (demotion, index) {
+                        _ if !routing_ids.is_empty() => routing_ids.lines().nth(index).unwrap(),
                         (_, 1 | 3) if legacy => "temporal-sys-worker-deployment-version:provider:build",
                         (true, 1) => "temporal-sys-worker-deployment-version:provider:build",
                         (true, 2) => "temporal-sys-worker-deployment-version:provider:next",

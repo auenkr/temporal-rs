@@ -1,4 +1,4 @@
-//! Version 2 asynchronous propagation. Capture the ordered queue list and revision before yielding.
+//! Asynchronous propagation. Capture the ordered queue list and revision before yielding.
 use super::*;
 use temporal_worker_versioning::{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX, version::to_external};
 
@@ -35,9 +35,21 @@ pub(super) fn activate(
     routing: RoutingConfig,
 ) -> Result<SyncVersionStateResponse, Error> {
     let mut version = state(handle);
+    let scoped_v1 = version.scoped_v1;
+    let revisioned = version.revisioned;
     let data = &mut version.data;
     validate(data, &args)?;
     let status = target(data, &routing)?;
+    let legacy_route = scoped_v1
+        && matches!(
+            (data.status(), status),
+            (Status::Ramping, Status::Ramping)
+                | (Status::Inactive, Status::Ramping | Status::Current)
+                | (Status::Current | Status::Ramping, Status::Draining)
+        );
+    if !revisioned && !legacy_route {
+        return Err(unsupported("legacy async propagation"));
+    }
     if status == Status::Draining {
         drop(version);
         demote(ctx, handle, routing)?;
@@ -48,7 +60,7 @@ pub(super) fn activate(
             ..Default::default()
         });
     }
-    if data.status != status as i32 {
+    if revisioned && data.status != status as i32 {
         data.revision_number += 1;
     }
     let mut normalized = args;
@@ -75,15 +87,20 @@ pub(super) fn activate(
 
 pub(super) fn demote(ctx: &Context, handle: &Handle, routing: RoutingConfig) -> Result<(), Error> {
     let mut version = state(handle);
-    if !version.revisioned || target(&version.data, &routing)? != Status::Draining {
+    if !(version.revisioned || version.scoped_v1)
+        || target(&version.data, &routing)? != Status::Draining
+    {
         return Err(unsupported("non-demotion signal"));
     }
+    let revisioned = version.revisioned;
     let data = &mut version.data;
     data.current_since_time = None;
     data.ramping_since_time = None;
     data.ramp_percentage = 0.;
     data.status = Status::Draining as i32;
-    data.revision_number += 1;
+    if revisioned {
+        data.revision_number += 1;
+    }
     data.routing_update_time = [
         routing.current_version_changed_time,
         routing.ramping_version_changed_time,
@@ -117,6 +134,7 @@ pub(super) fn propagate_status(ctx: &Context, handle: &Handle, routing: Option<R
         .collect::<Vec<_>>();
     let update = revision(ctx, data);
     let revision_number = routing.as_ref().map(|r| r.revision_number);
+    let scoped_v1 = version.scoped_v1;
     let requests = entries
         .chunks(write_limit)
         .map(|chunk| SyncDeploymentVersionUserDataRequest {
@@ -154,11 +172,19 @@ pub(super) fn propagate_status(ctx: &Context, handle: &Handle, routing: Option<R
         for check in checks {
             if let Err(e) = wait(&task, check, 0).await {
                 tracing::error!(?e, "async propagation check failed");
+                if scoped_v1 {
+                    state(&handle).pending -= 1;
+                    return;
+                }
                 break;
             }
         }
-        // Go signals completion even when a propagation activity returned a terminal error.
+        // Revision one publishes the summary after successful propagation
+        // checks. Revision two signals completion even on a terminal check error.
         if let Some(revision_number) = revision_number {
+            if scoped_v1 {
+                lifecycle::notify(&task, &handle).await;
+            }
             let deployment = format!(
                 "{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}",
                 id.deployment_name
