@@ -3,9 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
- "os/exec"
- "net"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -27,19 +27,29 @@ import (
 )
 
 // The test goroutine forwards each call and verifies SQL before releasing its reply.
-type seedCall struct{
- ctx context.Context
- req *m.ApplyTaskQueueUserDataReplicationEventRequest
- reply chan *m.ApplyTaskQueueUserDataReplicationEventResponse
+type seedCall struct {
+	ctx   context.Context
+	req   *m.ApplyTaskQueueUserDataReplicationEventRequest
+	reply chan *m.ApplyTaskQueueUserDataReplicationEventResponse
 }
-type seedProxy struct{
- m.UnimplementedMatchingServiceServer
- calls chan seedCall
+type seedProxy struct {
+	m.UnimplementedMatchingServiceServer
+	calls chan seedCall
 }
-func (p *seedProxy) ApplyTaskQueueUserDataReplicationEvent(ctx context.Context,req *m.ApplyTaskQueueUserDataReplicationEventRequest)(*m.ApplyTaskQueueUserDataReplicationEventResponse,error){
- call:=seedCall{ctx,req,make(chan *m.ApplyTaskQueueUserDataReplicationEventResponse,1)}
- select{case p.calls<-call:case <-ctx.Done():return nil,ctx.Err()}
- select{case reply:=<-call.reply:return reply,nil;case <-ctx.Done():return nil,ctx.Err()}
+
+func (p *seedProxy) ApplyTaskQueueUserDataReplicationEvent(ctx context.Context, req *m.ApplyTaskQueueUserDataReplicationEventRequest) (*m.ApplyTaskQueueUserDataReplicationEventResponse, error) {
+	call := seedCall{ctx, req, make(chan *m.ApplyTaskQueueUserDataReplicationEventResponse, 1)}
+	select {
+	case p.calls <- call:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case reply := <-call.reply:
+		return reply, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func TestSeedMatchingReplay(t *testing.T) {
@@ -75,12 +85,27 @@ func TestSeedMatchingReplay(t *testing.T) {
 	trace, err := os.Create(filepath.Join(dir, "trace"))
 	require.NoError(t, err)
 	defer trace.Close()
-    listener,err:=net.Listen("tcp4","127.0.0.1:17435");require.NoError(t,err)
-    proxy:=&seedProxy{calls:make(chan seedCall)};server:=grpc.NewServer();m.RegisterMatchingServiceServer(server,proxy);defer server.Stop();go server.Serve(listener)
-    type scenario struct{order string;first int;mode,starter,source string}
-    runs:=[]scenario{{order:"abcde",first:6},{order:"abcdde",first:21}}
-    for _,source:=range []string{"go","rust"}{for _,mode:=range []string{"pre","post"}{for _,starter:=range []string{"go","rust"}{runs=append(runs,scenario{order:"abcdabcde",mode:mode,starter:starter,source:source})}}}
-    for _,run:=range runs{
+	listener, err := net.Listen("tcp4", "127.0.0.1:17435")
+	require.NoError(t, err)
+	proxy := &seedProxy{calls: make(chan seedCall)}
+	server := grpc.NewServer()
+	m.RegisterMatchingServiceServer(server, proxy)
+	defer server.Stop()
+	go server.Serve(listener)
+	type scenario struct {
+		order                 string
+		first                 int
+		mode, starter, source string
+	}
+	runs := []scenario{{order: "abcde", first: 6}, {order: "abcdde", first: 21}}
+	for _, source := range []string{"go", "rust"} {
+		for _, mode := range []string{"pre", "post"} {
+			for _, starter := range []string{"go", "rust"} {
+				runs = append(runs, scenario{order: "abcdabcde", mode: mode, starter: starter, source: source})
+			}
+		}
+	}
+	for _, run := range runs {
 		ns := "evals-migration-" + uuid.NewString()
 		_, err = cli.WorkflowService().RegisterNamespace(ctx, &ws.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
 		require.NoError(t, err)
@@ -92,25 +117,37 @@ func TestSeedMatchingReplay(t *testing.T) {
 			_, err := cli.CountWorkflow(ctx, &ws.CountWorkflowExecutionsRequest{Namespace: ns})
 			return err == nil
 		}, 45*time.Second, 200*time.Millisecond)
-        versions:=map[string]int64{}
-        label:=run.source+"-"+run.mode+"-"+run.starter
-        live:=run.mode!=""
-        caseDir:=filepath.Join(dir,"source-"+run.source)
-        done:=make(chan error,1)
-        if live{
-            require.NoError(t,os.MkdirAll(caseDir,0755))
-            cmd:=exec.CommandContext(ctx,"python3","worker/testdata/seed_restart.py")
-            cmd.Env=append(os.Environ(),"MODE="+run.mode,"STARTER="+run.starter,"SOURCE_ADMIN="+run.source,"RESULTS="+caseDir);cmd.Stdout=os.Stdout;cmd.Stderr=os.Stderr
-            require.NoError(t,cmd.Start());go func(){done<-cmd.Wait()}()
-        }
-        for step,ch:=range run.order{
-            var call seedCall
-            req:=new(m.ApplyTaskQueueUserDataReplicationEventRequest)
-            if live{
-                select{case call=<-proxy.calls:req=proto.Clone(call.req).(*m.ApplyTaskQueueUserDataReplicationEventRequest);case err:=<-done:t.Fatalf("%s stopped before step %d: %v",label,step,err);case <-time.After(95*time.Second):t.Fatalf("%s missing step %d",label,step)}
-            }else{
-                raw,err:=os.ReadFile(filepath.Join(filepath.Dir(dir),fmt.Sprintf("%s-%d.pb",kind,run.first+step)));require.NoError(t,err);require.NoError(t,proto.Unmarshal(raw,req))
-            }
+		versions := map[string]int64{}
+		label := run.source + "-" + run.mode + "-" + run.starter
+		live := run.mode != ""
+		caseDir := filepath.Join(dir, "source-"+run.source)
+		done := make(chan error, 1)
+		if live {
+			require.NoError(t, os.MkdirAll(caseDir, 0755))
+			cmd := exec.CommandContext(ctx, "python3", "worker/testdata/seed_restart.py")
+			cmd.Env = append(os.Environ(), "MODE="+run.mode, "STARTER="+run.starter, "SOURCE_ADMIN="+run.source, "RESULTS="+caseDir)
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			require.NoError(t, cmd.Start())
+			go func() { done <- cmd.Wait() }()
+		}
+		for step, ch := range run.order {
+			var call seedCall
+			req := new(m.ApplyTaskQueueUserDataReplicationEventRequest)
+			if live {
+				select {
+				case call = <-proxy.calls:
+					req = proto.Clone(call.req).(*m.ApplyTaskQueueUserDataReplicationEventRequest)
+				case err := <-done:
+					t.Fatalf("%s stopped before step %d: %v", label, step, err)
+				case <-time.After(95 * time.Second):
+					t.Fatalf("%s missing step %d", label, step)
+				}
+			} else {
+				raw, err := os.ReadFile(filepath.Join(filepath.Dir(dir), fmt.Sprintf("%s-%d.pb", kind, run.first+step)))
+				require.NoError(t, err)
+				require.NoError(t, proto.Unmarshal(raw, req))
+			}
 			require.Equal(t, "7d3b1a52-6f0e-4c0b-9d53-0a5f6f1f0a01", req.NamespaceId)
 			req.NamespaceId = id
 			q := "migration-seed-" + string(ch)
@@ -118,17 +155,25 @@ func TestSeedMatchingReplay(t *testing.T) {
 			i := int64(ch - 'a')
 			want := &p.TaskQueueUserData{Clock: &clock.HybridLogicalClock{WallClock: 100 + i, Version: int32(i + 1), ClusterId: 1}}
 			require.True(t, proto.Equal(want, req.UserData))
-			interrupt:=func(){
-                marker:=filepath.Join(caseDir,run.mode+"-"+run.starter+"-first.ready")
-                require.NoError(t,os.WriteFile(marker,[]byte("blocked D"),0600))
-                select{case <-call.ctx.Done():case <-time.After(15*time.Second):t.Fatal("first Worker did not disconnect")}
-            }
-            if live && step==3 && run.mode=="pre"{
-                var rows int;require.NoError(t,db.QueryRow(ctx,"SELECT count(*) FROM task_queue_user_data WHERE namespace_id=$1 AND task_queue_name=$2",key[:],q).Scan(&rows));require.Zero(t,rows)
-                _,err=fmt.Fprintf(trace,"%s D absent before forward\n",label);require.NoError(t,err)
-                interrupt();continue
-            }
-            response,err:=matching.ApplyTaskQueueUserDataReplicationEvent(ctx,req)
+			interrupt := func() {
+				marker := filepath.Join(caseDir, run.mode+"-"+run.starter+"-first.ready")
+				require.NoError(t, os.WriteFile(marker, []byte("blocked D"), 0600))
+				select {
+				case <-call.ctx.Done():
+				case <-time.After(15 * time.Second):
+					t.Fatal("first Worker did not disconnect")
+				}
+			}
+			if live && step == 3 && run.mode == "pre" {
+				var rows int
+				require.NoError(t, db.QueryRow(ctx, "SELECT count(*) FROM task_queue_user_data WHERE namespace_id=$1 AND task_queue_name=$2", key[:], q).Scan(&rows))
+				require.Zero(t, rows)
+				_, err = fmt.Fprintf(trace, "%s D absent before forward\n", label)
+				require.NoError(t, err)
+				interrupt()
+				continue
+			}
+			response, err := matching.ApplyTaskQueueUserDataReplicationEvent(ctx, req)
 			require.NoError(t, err)
 			versions[q]++
 			got, err := matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: id, TaskQueue: q, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
@@ -144,20 +189,36 @@ func TestSeedMatchingReplay(t *testing.T) {
 			require.Equal(t, version, got.GetUserData().GetVersion())
 			require.True(t, proto.Equal(want, stored), stored.String())
 			require.True(t, proto.Equal(want, got.GetUserData().GetData()))
-            if live{
-                if step==3{interrupt()}else{call.reply<-response}
-            }
-        }
-        if live{
-            select{case err:=<-done:require.NoError(t,err);case extra:=<-proxy.calls:t.Fatalf("unexpected redelivery %s",extra.req.TaskQueue);case <-time.After(90*time.Second):t.Fatal("restart driver timeout")}
-        }
+			if live {
+				if step == 3 {
+					interrupt()
+				} else {
+					call.reply <- response
+				}
+			}
+		}
+		if live {
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case extra := <-proxy.calls:
+				t.Fatalf("unexpected redelivery %s", extra.req.TaskQueue)
+			case <-time.After(90 * time.Second):
+				t.Fatal("restart driver timeout")
+			}
+		}
 		rows, err := db.Query(ctx, "SELECT task_queue_name,version,data FROM task_queue_user_data WHERE namespace_id=$1", key[:])
 		require.NoError(t, err)
 		final := map[string]int64{}
 		for rows.Next() {
 			var q string
 			var v int64
-			var raw []byte;require.NoError(t,rows.Scan(&q,&v,&raw));var data p.TaskQueueUserData;require.NoError(t,proto.Unmarshal(raw,&data));i:=int64(q[len(q)-1]-'a');require.True(t,proto.Equal(&p.TaskQueueUserData{Clock:&clock.HybridLogicalClock{WallClock:100+i,Version:int32(i+1),ClusterId:1}},&data))
+			var raw []byte
+			require.NoError(t, rows.Scan(&q, &v, &raw))
+			var data p.TaskQueueUserData
+			require.NoError(t, proto.Unmarshal(raw, &data))
+			i := int64(q[len(q)-1] - 'a')
+			require.True(t, proto.Equal(&p.TaskQueueUserData{Clock: &clock.HybridLogicalClock{WallClock: 100 + i, Version: int32(i + 1), ClusterId: 1}}, &data))
 			final[q] = v
 		}
 		require.NoError(t, rows.Err())

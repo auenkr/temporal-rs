@@ -86,11 +86,17 @@ func TestSeedBatchReplay(t *testing.T) {
 	reg := namespace.NewMockRegistry(ctrl)
 	ns := namespace.NewGlobalNamespaceForTest(&p.NamespaceInfo{Id: id, Name: "one"}, nil, &p.NamespaceReplicationConfig{Clusters: []string{"active", "standby"}}, 0)
 	reg.EXPECT().GetNamespaceByID(namespace.ID(id)).Return(ns, nil).AnyTimes()
-	live,err:=grpc.NewClient("127.0.0.1:17435",grpc.WithTransportCredentials(insecure.NewCredentials()),grpc.WithUnaryInterceptor(func(ctx context.Context,method string,req,reply any,cc *grpc.ClientConn,invoke grpc.UnaryInvoker,opts ...grpc.CallOption)error{
- err:=invoke(ctx,method,req,reply,cc,opts...);if err==nil{applied++};return err
- }));require.NoError(t,err);defer live.Close()
- m:=matchingservice.NewMatchingServiceClient(live)
- processor := newReplicationMessageProcessor("standby", "active", log.NewNoopLogger(), nil, dynamicconfig.GetBoolPropertyFn(false), dynamicconfig.GetBoolPropertyFn(false), nil, peer, metrics.NoopMetricsHandler, nil, nil, host, ring, nil, m, reg)
+	live, err := grpc.NewClient("127.0.0.1:17435", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		err := invoke(ctx, method, req, reply, cc, opts...)
+		if err == nil {
+			applied++
+		}
+		return err
+	}))
+	require.NoError(t, err)
+	defer live.Close()
+	m := matchingservice.NewMatchingServiceClient(live)
+	processor := newReplicationMessageProcessor("standby", "active", log.NewNoopLogger(), nil, dynamicconfig.GetBoolPropertyFn(false), dynamicconfig.GetBoolPropertyFn(false), nil, peer, metrics.NoopMetricsHandler, nil, nil, host, ring, nil, m, reg)
 	stop := func(cursor int64, count, fetches int) {
 		require.Equal(t, cursor, processor.lastProcessedMessageID)
 		require.Equal(t, cursor, processor.lastRetrievedMessageID)

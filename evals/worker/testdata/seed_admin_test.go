@@ -36,8 +36,9 @@ func TestSeedAdminPostgres(t *testing.T) {
 	require.Contains(t, []string{"go", "rust"}, starter)
 	source := os.Getenv("SOURCE_ADMIN")
 	require.Contains(t, []string{"go", "rust"}, source)
-	target:=os.Getenv("GLOBAL_KIND");require.Contains(t,[]string{"go","rust"},target)
- db := "temporal_seed_" + mode + "_" + starter + "_" + source+"_"+target
+	target := os.Getenv("GLOBAL_KIND")
+	require.Contains(t, []string{"go", "rust"}, target)
+	db := "temporal_seed_" + mode + "_" + starter + "_" + source + "_" + target
 	cfg := config.SQL{PluginName: postgresql.PluginName, DatabaseName: db, User: "temporal", Password: "temporal", ConnectAddr: "127.0.0.1:5432", ConnectProtocol: "tcp", MaxConns: 4, MaxIdleConns: 1}
 	logger := log.NewNoopLogger()
 	serializer := serialization.NewSerializer()
@@ -71,7 +72,7 @@ func TestSeedAdminPostgres(t *testing.T) {
 		for id := 6; id <= 10; id++ {
 			publish(id)
 		}
-		
+
 		require.NoError(t, q.UpdateAckLevel(ctx, 5, "standby"))
 		require.EqualValues(t, 5, ack())
 		return
@@ -93,7 +94,7 @@ func TestSeedAdminPostgres(t *testing.T) {
 		}
 		require.Equal(t, want, ack())
 		t.Logf("%s %s durable ack=%d", db, os.Getenv("FETCH"), want)
-		
+
 		return
 	case "serve":
 	default:
@@ -153,7 +154,7 @@ func TestSeedAdminPostgres(t *testing.T) {
 		require.Equal(t, []int64{5, 5, 5, 10}[step], call.before)
 		require.Equal(t, []int64{5, 5, 10, 10}[step], call.after)
 		last := int64(10)
-		
+
 		require.Equal(t, last, resp.Messages.LastRetrievedMessageId)
 		count := 0
 		if step < 2 {
