@@ -15,7 +15,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
-	enums "go.temporal.io/api/enums/v1"
+	common "go.temporal.io/api/common/v1"
+ deployment "go.temporal.io/api/deployment/v1"
+ enums "go.temporal.io/api/enums/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -64,11 +66,12 @@ func TestSeedMatchingReplay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()
 	dir := os.Getenv("RESULTS")
+ if os.Getenv("SEED_SCOPE")=="routing" {t.Setenv("DYNAMIC_CONFIG","config/build-handoff.yaml")}
 	env, err := serverEnvironment()
 	require.NoError(t, err)
 	port := "5432"
 	scope := os.Getenv("SEED_SCOPE")
-	if scope == "recovery" || scope == "durable" || scope == "conflict" || scope == "concurrent" {
+	if scope == "recovery" || scope == "durable" || scope == "conflict" || (scope == "concurrent" || scope=="routing") {
 		port = "55432"
 		env = append(env, "DB_PORT="+port)
 	}
@@ -77,7 +80,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 	cluster.Services = []string{"matching", "history", "frontend"}
 	services := map[string][]string{}
 	var held <-chan string
-	if scope == "lost" || scope == "durable" || scope == "conflict" || scope == "concurrent" {
+	if scope == "lost" || scope == "durable" || scope == "conflict" || (scope == "concurrent" || scope=="routing") {
 		port, hit, stop := seedSQLFault(t, ctx, true, "evals-matching-d-update", port)
 		defer stop()
 		held = hit
@@ -123,7 +126,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 	if scope == "conflict" {
 		modes = []string{"same", "mixed"}
 	}
-	if scope == "concurrent" {
+	if (scope == "concurrent" || scope=="routing") {
 		modes = []string{"stalesame", "freshsame", "stale", "fresh"}
 	}
 	for _, source := range []string{"go", "rust"} {
@@ -147,7 +150,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 		}, 45*time.Second, 200*time.Millisecond)
 		versions := map[string]int64{}
 		var prior *p.TaskQueueUserData
-		concurrent := scope == "concurrent" && run.mode != ""
+		concurrent := (scope == "concurrent" || scope=="routing") && run.mode != ""
 		conflict := concurrent || run.mode == "same" || run.mode == "mixed"
 		var winner *p.TaskQueueUserData
 		lostReply := conflict || run.mode == "lost" || run.mode == "durable"
@@ -194,7 +197,8 @@ func TestSeedMatchingReplay(t *testing.T) {
 			require.Equal(t, q, req.TaskQueue)
 			i := int64(ch - 'a')
 			want := &p.TaskQueueUserData{Clock: &clock.HybridLogicalClock{WallClock: 100 + i, Version: int32(i + 1), ClusterId: 1}}
-			require.True(t, proto.Equal(want, req.UserData))
+			if scope=="routing" && live && ch=='d' {want=seedRoute(false)}
+ require.True(t, proto.Equal(want, req.UserData),req.UserData.String())
 			interrupt := func() {
 				marker := filepath.Join(caseDir, run.mode+"-"+run.starter+"-first.ready")
 				require.NoError(t, os.WriteFile(marker, []byte("blocked D"), 0600))
@@ -334,7 +338,8 @@ func TestSeedMatchingReplay(t *testing.T) {
 				winner = &p.TaskQueueUserData{Clock: &clock.HybridLogicalClock{WallClock: 103, Version: 4, ClusterId: 1}}
 			}
 			require.True(t, proto.Equal(winner, got.GetUserData().GetData()))
-		}
+ if scope=="routing" {verifySeedRoute(t,ctx,cli.WorkflowService(),ns)}
+ }
 	}
 	var n int
 	require.NoError(t, db.QueryRow(ctx, "SELECT count(*) FROM queue WHERE queue_type=1").Scan(&n))
@@ -409,7 +414,8 @@ func raceSeedD(t *testing.T, parent context.Context, db *pgx.Conn, stale *m.Appl
 	defer conn.Close()
 	client := m.NewMatchingServiceClient(conn)
 	winner := newerSeedPayload()
-	fresh := &m.ApplyTaskQueueUserDataReplicationEventRequest{NamespaceId: stale.NamespaceId, TaskQueue: stale.TaskQueue, UserData: winner}
+ if os.Getenv("SEED_SCOPE")=="routing" {winner=seedRoute(true)}
+ fresh := &m.ApplyTaskQueueUserDataReplicationEventRequest{NamespaceId: stale.NamespaceId, TaskQueue: stale.TaskQueue, UserData: winner}
 	first, second := stale, fresh
 	if freshFirst {
 		first, second = fresh, stale
@@ -480,4 +486,30 @@ func raceSeedD(t *testing.T, parent context.Context, db *pgx.Conn, stale *m.Appl
 		return rb.response, winner
 	}
 	return ra.response, winner
+}
+
+// No version override or worker service. Only these two pollers can take the
+// first workflow task in this freshly registered namespace.
+func verifySeedRoute(t *testing.T,parent context.Context,svc ws.WorkflowServiceClient,ns string){
+ t.Helper()
+ require.True(t,strings.HasPrefix(ns,"evals-migration-"))
+ ctx,cancel:=context.WithTimeout(parent,35*time.Second);defer cancel()
+ const q="migration-seed-d"
+ id:=uuid.NewString()
+ run,err:=svc.StartWorkflowExecution(ctx,&ws.StartWorkflowExecutionRequest{Namespace:ns,WorkflowId:id,RequestId:uuid.NewString(),WorkflowType:&common.WorkflowType{Name:"seed-routing"},TaskQueue:&tq.TaskQueue{Name:q},WorkflowTaskTimeout:durationpb.New(30*time.Second)})
+ require.NoError(t,err)
+ type result struct{build string;task *ws.PollWorkflowTaskQueueResponse; err error}
+ results:=make(chan result,2)
+ polls,stop:=context.WithCancel(ctx);defer stop()
+ for _,build:=range []string{"blue","green"}{
+ go func(build string){
+ task,err:=svc.PollWorkflowTaskQueue(polls,&ws.PollWorkflowTaskQueueRequest{Namespace:ns,TaskQueue:&tq.TaskQueue{Name:q,Kind:enums.TASK_QUEUE_KIND_NORMAL},Identity:"seed-"+build,DeploymentOptions:&deployment.WorkerDeploymentOptions{DeploymentName:"seed-fleet",BuildId:build,WorkerVersioningMode:enums.WORKER_VERSIONING_MODE_VERSIONED}})
+ results<-result{build,task,err}
+ }(build)
+ }
+ got:=<-results
+ require.NoError(t,got.err);require.Equal(t,"green",got.build);require.NotEmpty(t,got.task.GetTaskToken());require.Equal(t,id,got.task.GetWorkflowExecution().GetWorkflowId());require.Equal(t,run.GetRunId(),got.task.GetWorkflowExecution().GetRunId())
+ stop();other:=<-results;require.Equal(t,"blue",other.build);require.Empty(t,other.task.GetTaskToken())
+ _,err=svc.TerminateWorkflowExecution(ctx,&ws.TerminateWorkflowExecutionRequest{Namespace:ns,WorkflowExecution:got.task.WorkflowExecution,Reason:"private route verified"});require.NoError(t,err)
+ t.Logf("private workflow delivered to green after restart namespace=%s run=%s",ns,run.RunId)
 }
