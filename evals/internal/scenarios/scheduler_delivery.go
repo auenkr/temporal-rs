@@ -131,6 +131,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			seed.State.GeneratorState.LastProcessedTime = timestamppb.New(time.Now().UTC().Truncate(time.Hour).Add(-time.Hour))
 		}
 		var pending *schedulespb.BufferedStart
+		var originalTransfer schedulerTask
 		var rid string
 		for attempt := 0; attempt < 3; attempt++ {
 			env.Cluster.BlockSchedulerDispatch = pre && attempt == 0
@@ -204,6 +205,20 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					if err := singleSchedulerTarget(ctx, ns, id); err != nil {
 						return err
 					}
+					if originalTransfer != nil {
+						info := originalTransfer.GetChasmTaskInfo()
+						version := info.TaskVersionedTransition
+						identity := fmt.Sprintf("%s %s %d %d %d %d", b.RequestId, originalTransfer.GetRunId(), originalTransfer.GetTaskId(), version.NamespaceFailoverVersion, version.TransitionCount, info.TaskVersionedTransitionOffset)
+						if owner == cluster.Rust && !env.Cluster.SchedulerTransferObserved(identity, b.RequestId, originalTransfer.GetTaskId(), attempt == 2) {
+							return fmt.Errorf("waiting for original transfer %s on attempt %d", identity, attempt)
+						}
+						if attempt == 2 {
+							if err := checkRetiredTransfer(ctx, originalTransfer); err != nil {
+								return err
+							}
+						}
+						fmt.Printf("scheduler persisted transfer owner=%s retired=%t identity=%s\n", owner, attempt == 2, identity)
+					}
 					fmt.Printf("scheduler outbound owner=%s attempt=%d request=%s run=%s recorded=%t invokerAttempt=%d\n", owner, attempt, b.RequestId, rid, b.HasCallback, b.Attempt)
 					return nil
 				})
@@ -244,8 +259,16 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return err
 					}
 				}
-				if err := pendingSchedulerTask(ctx, ns, id, reverse || due); err != nil {
+				task, err := readPendingSchedulerTask(ctx, ns, id, reverse || due)
+				if err != nil {
 					return err
+				}
+				if pre && reverse {
+					if attempt == 0 {
+						originalTransfer = task
+					} else if !proto.Equal(originalTransfer, task) {
+						return fmt.Errorf("physical transfer changed across lost reply: %v -> %v", originalTransfer, task)
+					}
 				}
 				if concurrent {
 					if err := replaceSchedulerOwner(ctx, env, ns, id, pending, rid, owner, recovery); err != nil {

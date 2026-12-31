@@ -630,6 +630,24 @@ func (c *Cluster) SchedulerDispatchBlocked(request, workflow string) bool {
 	return err == nil && strings.Contains(string(data), "scheduler blocked dispatch "+request+" "+workflow+"\n")
 }
 
+// Check only the current History process. A prior owner cannot satisfy a
+// takeover assertion, even when it handled the same physical transfer.
+func (c *Cluster) SchedulerTransferObserved(identity, request string, taskID int64, committed bool) bool {
+	data, err := os.ReadFile(c.processes["history"].logPath)
+	if err != nil {
+		return false
+	}
+	log := string(data)
+	want := 0
+	if committed {
+		want = 1
+	}
+	return strings.Contains(log, "scheduler resolved "+identity+"\n") &&
+		!strings.Contains(log, "scheduler shadow transfer false "+request+"\n") &&
+		strings.Count(log, "scheduler shadow retired true "+request+"\n") == want &&
+		strings.Count(log, fmt.Sprintf("scheduler stale transfer true %s %d\n", request, taskID)) == want
+}
+
 // SwapMatching reuses the queue storage and checks the new process before any poll.
 func (c *Cluster) SwapMatching(ctx context.Context, impl string) error {
 	previous := c.PIDs()["matching"]

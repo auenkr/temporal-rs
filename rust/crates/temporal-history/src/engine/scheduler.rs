@@ -548,6 +548,17 @@ impl WorkflowApi {
                         })
                     });
                 scheduler_marker!("scheduler shadow transfer {matched} {}", tracked.request_id);
+                if matched && let Some(version) = c.info.task_versioned_transition {
+                    scheduler_marker!(
+                        "scheduler resolved {} {} {} {} {} {}",
+                        tracked.request_id,
+                        owner.run_id,
+                        task.task_id,
+                        version.namespace_failover_version,
+                        version.transition_count,
+                        c.info.task_versioned_transition_offset
+                    );
+                }
             }
             lease.release()?;
             #[cfg(not(feature = "eval-scheduler-chain"))]
@@ -682,13 +693,7 @@ impl WorkflowApi {
             return Err(Error::unavailable("scheduler request changed"));
         }
         state.acknowledge_scheduler_start(result, &shard.services().metrics)?;
-        if c.destination.is_empty() {
-            let retired = state
-                .resolve_scheduler_transfer(&shard.services().metrics)
-                .is_ok_and(|next| next.is_none_or(|p| p.request_id() != request.request_id));
-            scheduler_marker!("scheduler shadow retired {retired} {}", request.request_id);
-        }
-        lease
+        let mut lease = lease
             .persist(
                 shard.as_ref(),
                 Write::Update(UpdateWorkflowMode::UpdateCurrent),
@@ -696,8 +701,26 @@ impl WorkflowApi {
                 None,
                 WriteEffects::default(),
             )
-            .await?
-            .release()
+            .await?;
+        if c.destination.is_empty() {
+            let state = lease.state().expect("persisted scheduler");
+            let retired = state
+                .resolve_scheduler_transfer(&shard.services().metrics)
+                .is_ok_and(|next| next.is_none_or(|p| p.request_id() != request.request_id));
+            scheduler_marker!("scheduler shadow retired {retired} {}", request.request_id);
+            // Revalidate the actual physical task under the same lease after
+            // commit. Never issue another RPC for this stale delivery.
+            let stale = matches!(
+                state.scheduler_dispatch(c, &shard.services().metrics),
+                Ok(SchedulerDispatch::Starts(starts)) if starts.is_empty()
+            );
+            scheduler_marker!(
+                "scheduler stale transfer {stale} {} {}",
+                request.request_id,
+                task.task_id
+            );
+        }
+        lease.release()
     }
 }
 
