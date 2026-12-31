@@ -33,7 +33,7 @@ func recoveryWait(ctx workflow.Context) error {
 
 func TestWorkerRecovery(t *testing.T) {
 	first := os.Getenv("FIRST")
-	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "recovery_"+first || (first != cluster.Go && first != cluster.Rust) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "recovery_"+os.Getenv("BATCH_INPUT")+"_"+first || (first != cluster.Go && first != cluster.Rust) {
 		t.Fatal("requires disposable Actions cluster")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
@@ -123,14 +123,20 @@ func TestWorkerRecovery(t *testing.T) {
 	must(poller.Start())
 	defer poller.Stop()
 	api := cli.WorkflowService()
-	conn, err := grpc.NewClient("passthrough:///"+cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	must(err)
-	defer conn.Close()
-	admin := adminservice.NewAdminServiceClient(conn)
+	mode := os.Getenv("BATCH_INPUT")
+	explicit := mode == "explicit" || mode == "race"
+	var admin adminservice.AdminServiceClient
+	if !explicit {
+		conn, err := grpc.NewClient("passthrough:///"+cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		must(err)
+		defer conn.Close()
+		admin = adminservice.NewAdminServiceClient(conn)
+	}
 	type pair struct{ W, R string }
 	type manifest struct {
 		Items   []pair
 		Control pair
+		Open    pair
 	}
 	request := func(x pair) string { return uuid.NewSHA1(uuid.Nil, []byte("job:cancel:"+x.W+":"+x.R)).String() }
 	winner := func(x pair) string {
@@ -177,6 +183,9 @@ func TestWorkerRecovery(t *testing.T) {
 			PageToken                                            []byte
 		}
 		must(dc.FromPayloads(a.HeartbeatDetails, &p))
+		if explicit {
+			return a.Attempt == 1 && p.SuccessCount == 0 && p.ErrorCount == 0 && p.CurrentPage == 0 && p.TotalEstimate == 11 && len(p.PageToken) == 0
+		}
 		return a.Attempt == 1 && p.SuccessCount == 2 && p.ErrorCount == 0 && p.CurrentPage == 1 && p.TotalEstimate == 11 && len(p.PageToken) > 0
 	}
 	if phase == "submit" {
@@ -190,6 +199,9 @@ func TestWorkerRecovery(t *testing.T) {
 			want[start(fmt.Sprintf("w%02d", i))] = true
 		}
 		m := manifest{Control: start("control")}
+		if explicit {
+			m.Open = start("open")
+		}
 		wait("visibility", func() bool { m.Items = list(); return len(m.Items) == 11 })
 		for _, x := range m.Items {
 			if !want[x] {
@@ -201,8 +213,15 @@ func TestWorkerRecovery(t *testing.T) {
 		must(err)
 		_, err = api.RequestCancelWorkflowExecution(ctx, &workflowservice.RequestCancelWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: "control", RunId: m.Control.R}, Identity: "batch-canceler", Reason: "batch", RequestId: "independent"})
 		must(err)
-		_, err = api.StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{Namespace: ns, JobId: "job", Reason: "batch", VisibilityQuery: query, MaxOperationsPerSecond: 1,
-			Operation: &workflowservice.StartBatchOperationRequest_CancellationOperation{CancellationOperation: &batchpb.BatchOperationCancellation{Identity: "batch-canceler"}}})
+		batch := &workflowservice.StartBatchOperationRequest{Namespace: ns, JobId: "job", Reason: "batch", VisibilityQuery: query, MaxOperationsPerSecond: 1,
+			Operation: &workflowservice.StartBatchOperationRequest_CancellationOperation{CancellationOperation: &batchpb.BatchOperationCancellation{Identity: "batch-canceler"}}}
+		if explicit {
+			batch.VisibilityQuery = ""
+			for _, x := range m.Items {
+				batch.TargetExecutions = append(batch.TargetExecutions, &commonpb.Execution{BusinessId: x.W, RunId: x.R, Type: enumspb.EXECUTION_TYPE_WORKFLOW})
+			}
+		}
+		_, err = api.StartBatchOperation(ctx, batch)
 		must(err)
 		wait("fourth held and three closed", func() bool {
 			_, err := os.Stat(filepath.Join(dir, "4"))
@@ -212,6 +231,14 @@ func TestWorkerRecovery(t *testing.T) {
 			data, err := os.ReadFile(filepath.Join(dir, fmt.Sprint(i+1)))
 			must(err)
 			x := m.Items[i]
+			if explicit {
+				id, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("id-%d", i+1)))
+				must(err)
+				if string(data) != x.W+"/"+x.R || string(id) != request(x) {
+					t.Fatalf("unexpected initial request %s %s", data, id)
+				}
+				continue
+			}
 			if string(data) != x.W+"/"+x.R || winner(x) != request(x) {
 				t.Fatalf("unexpected call %s for %v winner=%s want=%s", data, x, winner(x), request(x))
 			}
@@ -245,16 +272,33 @@ func TestWorkerRecovery(t *testing.T) {
 		return m, saved
 	}
 	m, saved := read()
-	if len(m.Items) != 11 || len(saved) != 2 || !saved[m.Items[0]] || !saved[m.Items[1]] || !checkpoint() || !slices.Equal(list(), m.Items[3:]) {
-		t.Fatal("expected durable 2/3 boundary with eight remaining")
+	if len(m.Items) != 11 || !checkpoint() || !slices.Equal(list(), m.Items[3:]) {
+		t.Fatal("expected three closed and eight remaining")
 	}
-	if winner(m.Control) != "independent" || winner(m.Control) == request(m.Control) {
-		t.Fatal("unrelated cancellation misattributed")
+	if explicit {
+		if len(saved) != 0 {
+			t.Fatal("unexpected external credit")
+		}
+		if mode == "race" {
+			// Another caller wins while both system Workers are down.
+			x := m.Items[10]
+			_, err := api.RequestCancelWorkflowExecution(ctx, &workflowservice.RequestCancelWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: x.W, RunId: x.R}, Identity: "batch-canceler", Reason: "batch", RequestId: "independent"})
+			must(err)
+			wait("independent close before takeover", func() bool { return slices.Equal(list(), m.Items[3:10]) })
+		}
+	} else {
+		if len(saved) != 2 || !saved[m.Items[0]] || !saved[m.Items[1]] {
+			t.Fatal("expected two saved credits")
+		}
+		if winner(m.Control) != "independent" || winner(m.Control) == request(m.Control) {
+			t.Fatal("unrelated cancellation misattributed")
+		}
+		credit(m.Items[2])
+		t.Logf("reloaded frozen=11 saved=2 fresh=8 recovered=%v", m.Items[2])
 	}
-	credit(m.Items[2])
-	t.Logf("reloaded frozen=11 saved=2 fresh=8 recovered=%v", m.Items[2])
 	must(os.WriteFile(filepath.Join(dir, "loaded"), nil, 0600))
-	must(cli.GetWorkflow(ctx, "job", "").Get(ctx, nil))
+	var result struct{ SuccessCount, ErrorCount int }
+	must(cli.GetWorkflow(ctx, "job", "").Get(ctx, &result))
 	desc, err := api.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace: ns, JobId: "job"})
 	must(err)
 	if desc.State != enumspb.BATCH_OPERATION_STATE_COMPLETED || desc.FailureOperationCount != 0 {
@@ -271,6 +315,41 @@ func TestWorkerRecovery(t *testing.T) {
 	}
 	if attempt != 2 {
 		t.Fatalf("unexpected attempt %d", attempt)
+	}
+	if explicit {
+		if result.SuccessCount != 11 || result.ErrorCount != 0 || desc.CompleteOperationCount != 11 || desc.Query != "" || len(desc.Executions) != 11 {
+			t.Fatalf("unexpected Worker result %+v or public count %v", result, desc)
+		}
+		calls, err := filepath.Glob(filepath.Join(dir, "retry-*"))
+		must(err)
+		if len(calls) != 11 {
+			t.Fatalf("expected eleven replay requests, got %d", len(calls))
+		}
+		seen := map[string]bool{}
+		for _, path := range calls {
+			data, err := os.ReadFile(path)
+			must(err)
+			seen[string(data)] = true
+		}
+		for i, x := range m.Items {
+			e := desc.Executions[i]
+			if e.BusinessId != x.W || e.RunId != x.R || e.Type != enumspb.EXECUTION_TYPE_WORKFLOW || !seen[x.W+"/"+x.R+"/"+request(x)] {
+				t.Fatalf("unexpected replay for %v", x)
+			}
+		}
+		open, err := cli.DescribeWorkflowExecution(ctx, m.Open.W, m.Open.R)
+		must(err)
+		if open.WorkflowExecutionInfo.Status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+			t.Fatal("excluded open workflow changed")
+		}
+		it := cli.GetWorkflowHistory(ctx, m.Open.W, m.Open.R, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for it.HasNext() {
+			e, err := it.Next()
+			must(err)
+			if e.GetWorkflowExecutionCancelRequestedEventAttributes() != nil {
+				t.Fatal("excluded workflow received cancellation")
+			}
+		}
 	}
 	wait("all targets closed", func() bool { return len(list()) == 0 })
 	for i, x := range append(slices.Clone(m.Items), m.Control) {
@@ -292,7 +371,7 @@ func TestWorkerRecovery(t *testing.T) {
 		if requests != 1 || closed != 1 {
 			t.Fatalf("%v requests=%d closed=%d", x, requests, closed)
 		}
-		if x == m.Control {
+		if explicit || x == m.Control {
 			continue
 		}
 		if winner(x) != request(x) {
@@ -301,6 +380,10 @@ func TestWorkerRecovery(t *testing.T) {
 		if i >= 3 {
 			credit(x)
 		}
+	}
+	if explicit {
+		t.Logf("first=%s mode=%s attempt=%d worker=%d public=%d errors=0 forwarded=3+11 excluded=2 independent_member=%t", first, mode, attempt, result.SuccessCount, desc.CompleteOperationCount, mode == "race")
+		return
 	}
 	_, final := read()
 	if len(final) != 11 || final[m.Control] {

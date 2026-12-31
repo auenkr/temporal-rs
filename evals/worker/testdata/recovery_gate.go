@@ -20,11 +20,17 @@ func recoveryGate(ctx context.Context, r *workflowservice.RequestCancelWorkflowE
 	if dir == "" || r.Namespace != os.Getenv("TEMPORAL_WORKER_BATCH_NAMESPACE") || r.Identity != "batch-canceler" || r.WorkflowExecution.GetWorkflowId() == "control" {
 		return nil
 	}
-	n := recoveryCalls.Add(1)
-	if _, err := os.Stat(filepath.Join(dir, "replaced")); err == nil {
+	if r.RequestId == "independent" {
 		return nil
 	}
 	pair := r.WorkflowExecution.GetWorkflowId() + "/" + r.WorkflowExecution.GetRunId()
+	n := recoveryCalls.Add(1)
+	if _, err := os.Stat(filepath.Join(dir, "replaced")); err == nil {
+		return os.WriteFile(filepath.Join(dir, fmt.Sprintf("retry-%d", n)), []byte(pair+"/"+r.RequestId), 0600)
+	}
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("id-%d", n)), []byte(r.RequestId), 0600); err != nil {
+		return err
+	}
 	if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(n)), []byte(pair), 0600); err != nil {
 		return err
 	}
