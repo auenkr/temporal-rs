@@ -27,7 +27,7 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 		clients = append(clients, wf.NewWorkflowServiceClient(conn))
 	}
 	enabled := false
-	for _, nextEnabled := range []bool{true, false, false} {
+	for _, nextEnabled := range []bool{true, true, false, false} {
 		var retries []func(bool) error
 		for i := range clients {
 			for _, explicit := range []bool{false, true} {
@@ -140,6 +140,14 @@ func prepareResetConfig(ctx context.Context, ns string, first, other wf.Workflow
 		return nil, err
 	}
 	return func(next bool) error {
+		warnings, err := diagnoseReset(ctx, start.WorkflowId, previous, req.RequestId, next)
+		if err != nil {
+			return err
+		}
+		if warnings.missingEvidence != !enabled || warnings.writesDisabled != !next {
+			return fmt.Errorf("unexpected reset warnings: %+v", warnings)
+		}
+		fmt.Printf("Reset diagnostic missing_evidence=%t writes_disabled=%t\n", warnings.missingEvidence, warnings.writesDisabled)
 		if err := attempt(other, next); err != nil {
 			return err
 		}
