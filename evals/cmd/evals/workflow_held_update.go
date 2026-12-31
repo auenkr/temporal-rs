@@ -147,6 +147,10 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 		}
 		return validateUpdateStart(ctx, c, clients[creator], clients[1-creator], req, impl)
 	}
+	legacyStart := mixed && os.Getenv("EVALS_LEGACY_START_CONFLICT") == "true"
+	if legacyStart {
+		start.RequestId = ""
+	}
 	var initial *wf.ExecuteMultiOperationResponse
 	if mixed && impl == "race" {
 		initial, err = raceUpdateCreation(ctx, clients, addresses, req, startWorker)
@@ -173,6 +177,13 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	if !s.GetStarted() || run.RunId == "" || s.GetStatus() != running || u.GetStage() != accepted || u.GetOutcome() != nil ||
 		u.GetUpdateRef().GetUpdateId() != update.Request.Meta.UpdateId || !proto.Equal(u.GetUpdateRef().GetWorkflowExecution(), run) {
 		return fmt.Errorf("expected unfinished update: %v", initial)
+	}
+	createID := start.RequestId
+	if legacyStart {
+		createID, err = legacyStartConflict(ctx, clients, req, run)
+		if err != nil {
+			return err
+		}
 	}
 	check := func(resp *wf.ExecuteMultiOperationResponse, state enumspb.WorkflowExecutionStatus) error {
 		if len(resp.GetResponses()) != 2 {
@@ -326,8 +337,11 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 			return err
 		}
 	}
-	if err := checkCompletedWorkflowRows(ctx, api, ns, id, start.RequestId, run.RunId, len(h.Events)); err != nil {
+	if err := checkCompletedWorkflowRows(ctx, api, ns, id, createID, run.RunId, len(h.Events)); err != nil {
 		return err
+	}
+	if legacyStart {
+		fmt.Printf("Legacy start creator=%s conflicts=4 completed=1 closed_replays=2\n", impl)
 	}
 	if mixed {
 		fmt.Printf("Mixed held creator=%s go=2 rust=2 overlap=4 runs=1 accepted=1 completed=1 closed_replays=2\n", impl)
