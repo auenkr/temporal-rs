@@ -11,13 +11,51 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	persistencepb "go.temporal.io/server/api/persistence/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
+	"go.temporal.io/server/chasm"
+	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const timerInterval = 20 * time.Second
+
+func checkTimerRegistration(ctx context.Context, env *Env, ref []byte, start *schedulespb.BufferedStart, saved **callbackpb.CallbackState) error {
+	var root persistencepb.ChasmComponentRef
+	if err := proto.Unmarshal(ref, &root); err != nil {
+		return err
+	}
+	run := env.Client.GetWorkflow(ctx, start.WorkflowId, start.RunId)
+	cb, err := drainCallback(ctx, root.NamespaceId, run)
+	if err != nil {
+		return err
+	}
+	nexus := cb.GetCallback().GetNexus()
+	raw, request, err := chasm.UnpackNexusCallbackToken(nexus.GetHeader()["temporal-callback-token"])
+	var target persistencepb.ChasmComponentRef
+	if err != nil || proto.Unmarshal(raw, &target) != nil || nexus.GetUrl() != chasm.NexusCompletionHandlerURL ||
+		target.NamespaceId != root.NamespaceId || target.BusinessId != root.BusinessId || target.RunId == "" || target.RunId != root.RunId ||
+		target.ArchetypeId != root.ArchetypeId || len(target.ComponentPath) != 0 || request != start.RequestId || cb.RequestId != request || cb.RegistrationTime == nil {
+		return fmt.Errorf("wrong scheduler callback for %s: %v", start.RunId, target.String())
+	}
+	if *saved != nil && (!proto.Equal((*saved).Callback, cb.Callback) || !proto.Equal((*saved).RegistrationTime, cb.RegistrationTime)) {
+		return fmt.Errorf("registration changed for %s", start.RunId)
+	}
+	if start.Completed == nil {
+		if cb.GetStatus() != callbackpb.CALLBACK_STATUS_STANDBY || cb.Attempt != 0 {
+			return fmt.Errorf("expected standby callback: %v", cb)
+		}
+		if *saved == nil {
+			*saved = cb
+		}
+	} else if err := verifySuccess(cb, 1); err != nil {
+		return err
+	}
+	fmt.Printf("scheduler registration target=%s root=%s request=%s registered=%v attempts=%d count=1\n", start.RunId, root.RunId, request, cb.RegistrationTime.AsTime(), cb.Attempt)
+	return nil
+}
 
 func SchedulerTimerSkip(original string) Scenario {
 	return schedulerScenario(original, "scheduler_timer_skip")
@@ -145,6 +183,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 		}
 		return fmt.Errorf("expected pending generator wake %v: %v", at, generator)
 	}
+	var registration *callbackpb.CallbackState
 	check := func(tick int) error {
 		generated := selected(tick)
 		count := generated
@@ -168,7 +207,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 		if state.GetPaused() || !state.GetLimitedActions() || state.GetRemainingActions() != int64(budget-count) || root.GetConflictToken() != s.ConflictToken+int64(count) || root.GetInfo().GetActionCount() != int64(count) || root.GetInfo().GetOverlapSkipped() != skips(tick) {
 			return fmt.Errorf("tick %d unexpected scheduler state: %v", tick, root)
 		}
-		_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
+		ref, inv, _, err := schedulerCallbackRows(ctx, ns, id)
 		if err != nil {
 			return err
 		}
@@ -226,6 +265,11 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				return fmt.Errorf("timer was not released by leader completion: %v", inv)
 			}
 			runs[index] = start.RunId
+		}
+		if skipOverlap {
+			if err := checkTimerRegistration(ctx, env, ref, inv.BufferedStarts[0], &registration); err != nil {
+				return err
+			}
 		}
 		if terminateOther && tick >= 2 {
 			if err := checkTimerTermination(ctx, env, id, inv); err != nil {
