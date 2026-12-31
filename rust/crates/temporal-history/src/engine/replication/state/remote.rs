@@ -1131,7 +1131,14 @@ impl WorkflowApi {
         } else {
             None
         };
+        let mixed_work = timers && activity;
+        if mixed_work && (chain || scheduled || info.has_retry_policy) {
+            return Err(Error::NotPorted("unsupported linked mixed pending work"));
+        }
+        let schedule_count = snapshot.activity_infos.len() + snapshot.timer_infos.len();
+        let pending_close_id = schedule_count as i64 + 5;
         let mixed_timers = timers
+            && !activity
             && status == WorkflowExecutionStatus::Completed
             && info.user_timer_count.checked_add(10) == Some(last.event_id);
         let terminated_work = pending_work && status == WorkflowExecutionStatus::Terminated;
@@ -1168,8 +1175,7 @@ impl WorkflowApi {
                 || info.signal_count != 0
                 || !snapshot.signal_requested_ids.is_empty()
                 || outgoing.is_some()
-                || activity
-                || info.activity_count != 0
+                || (!activity && info.activity_count != 0)
                 || (!linked_timer
                     && !terminated_work
                     && status != WorkflowExecutionStatus::Completed)
@@ -1181,14 +1187,16 @@ impl WorkflowApi {
             let wrong_close = if linked_timer {
                 count != 1
             } else {
-                !mixed_timers && last.event_id != count + 5
+                !mixed_timers && last.event_id != pending_close_id
             };
             if count + ended != info.user_timer_count || wrong_close {
                 return Err(Error::invalid_argument("invalid pending timer count"));
             }
         }
-        let cancel_activity =
-            activity && status == WorkflowExecutionStatus::Completed && last.event_id == 10;
+        let cancel_activity = activity
+            && !timers
+            && status == WorkflowExecutionStatus::Completed
+            && last.event_id == 10;
         let pending_retry = outgoing_retry || work_retry;
         let pending_timeout = outgoing_timeout || work_timeout;
         let recurring_task = (work_retry || work_cron) && !timed_out;
@@ -1208,7 +1216,8 @@ impl WorkflowApi {
                 || !snapshot.signal_requested_ids.is_empty()
                 || (!terminated_work
                     && !require_started
-                    && (status != WorkflowExecutionStatus::Completed || last.event_id != 6))
+                    && (status != WorkflowExecutionStatus::Completed
+                        || (!mixed_work && last.event_id != 6)))
             {
                 return Err(Error::NotPorted("unsupported pending activity snapshot"));
             }
@@ -1216,14 +1225,19 @@ impl WorkflowApi {
             let count = snapshot.activity_infos.len() as i64;
             if info.activity_count != count
                 || (second_task && count != 1)
-                || (!second_task && last.event_id != count + 5)
+                || (!second_task && last.event_id != pending_close_id)
             {
                 return Err(invalid());
             }
             let mut ids = std::collections::HashSet::new();
-            for id in 5..5 + count {
-                let pending = snapshot.activity_infos.get(&id).ok_or_else(invalid)?;
-                let queued = count > 1 && pending.attempt == 1 && pending.started_event_id == 0;
+            for (&id, pending) in &snapshot.activity_infos {
+                if !(5..pending_close_id).contains(&id) {
+                    return Err(invalid());
+                }
+                let queued = terminated_work
+                    && count > 1
+                    && pending.attempt == 1
+                    && pending.started_event_id == 0;
                 let transient = pending.started_event_id == crate::constants::TRANSIENT_EVENT_ID;
                 if (require_started && !transient)
                     || (cancel_activity && pending.cancel_request_id != 9)
@@ -1580,19 +1594,14 @@ impl WorkflowApi {
                         return Err(invalid());
                     }
                     phase.check_completion(done)?;
-                    let count = if timers {
-                        usize::try_from(info.user_timer_count).map_err(|_| invalid())?
-                    } else {
-                        snapshot.activity_infos.len()
-                    };
+                    let count = schedule_count + if mixed_timers { 2 } else { 0 };
                     let (schedules, tail) = rest.split_at_checked(count).ok_or_else(invalid)?;
                     let mut timer_ids = std::collections::HashSet::new();
                     for schedule in schedules {
-                        if timers {
+                        if timers && schedule.event_type() == EventType::TimerStarted {
                             let attrs = TimerStartedEventAttributes::of(schedule)?;
                             let timeout = attrs.start_to_fire_timeout.as_ref();
-                            if schedule.event_type() != EventType::TimerStarted
-                                || attrs.workflow_task_completed_event_id != done.event_id
+                            if attrs.workflow_task_completed_event_id != done.event_id
                                 || attrs.timer_id.is_empty()
                                 || schedule.event_time.is_none()
                                 || !timer_ids.insert(&attrs.timer_id)
@@ -1605,6 +1614,7 @@ impl WorkflowApi {
                         }
                         let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
                         if schedule.event_type() != EventType::ActivityTaskScheduled
+                            || !snapshot.activity_infos.contains_key(&schedule.event_id)
                             || attrs.workflow_task_completed_event_id != done.event_id
                             || attrs
                                 .activity_type

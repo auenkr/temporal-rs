@@ -321,16 +321,22 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		}
 		return checkWork()
 	}
-	mixed := tail == "activity-mixed"
+	withTimers := tail == "work-completed" || tail == "work-terminated"
+	mixed := tail == "activity-mixed" || tail == "work-terminated"
 	cancelActivity := tail == "activity-cancel"
 	backoff := tail == "activity-backoff" || mixed
-	if cancelActivity || backoff || tail == "activity-pending" || tail == "activity-started" || tail == "activity-retried" {
+	if withTimers || cancelActivity || backoff || tail == "activity-pending" || tail == "activity-started" || tail == "activity-retried" {
 		attempt := map[string]int32{"activity-started": 1, "activity-retried": 2, "activity-backoff": 1, "activity-mixed": 1, "activity-cancel": 1}[tail]
 		count := 1
 		if mixed {
 			count = 3
 		}
-		run, events, err := closedActivitySnapshot(local, active, name, ns, attempt, backoff, count, cancelActivity)
+		queuedID := int64(7)
+		if withTimers && mixed {
+			attempt = 1
+			queuedID = 8
+		}
+		run, events, err := closedActivitySnapshot(local, active, name, ns, attempt, backoff, count, cancelActivity, withTimers)
 		if err != nil {
 			return err
 		}
@@ -340,7 +346,7 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			pending.ScheduledEventBatchId != 4 || pending.ActivityId != run.RunId || pending.RetryMaximumAttempts != 3 ||
 			pending.CancelRequested != cancelActivity || (cancelActivity && pending.CancelRequestId != 9) ||
 			(attempt == 0 && (pending.Attempt != 1 || pending.StartedEventId != 0 || pending.TimerTaskStatus != 0)) ||
-			(backoff && (pending.Attempt != 2 || pending.StartedEventId != 0 || pending.StartVersion != 0 || pending.StartedTime != nil || pending.StartedClock != nil || pending.RequestId != "" || pending.TimerTaskStatus&^4 != 0 || !pending.ScheduledTime.AsTime().After(events.Events[4+count].EventTime.AsTime()))) ||
+			(backoff && (pending.Attempt != 2 || pending.StartedEventId != 0 || pending.StartVersion != 0 || pending.StartedTime != nil || pending.StartedClock != nil || pending.RequestId != "" || pending.TimerTaskStatus&^4 != 0 || !pending.ScheduledTime.AsTime().After(events.Events[len(events.Events)-1].EventTime.AsTime()))) ||
 			(attempt > 0 && !backoff && (pending.Attempt != attempt || pending.StartedEventId != server.TransientEventID || pending.StartedTime == nil)) ||
 			(attempt > 0 && (pending.LastHeartbeatUpdateTime == nil || !proto.Equal(pending.LastHeartbeatDetails, activityBeat(run, attempt)) || pending.StartedIdentity == "" || pending.RetryLastWorkerIdentity != pending.StartedIdentity)) ||
 			(attempt == 1 && !backoff && (pending.RetryLastFailure != nil || pending.LastAttemptCompleteTime != nil)) ||
@@ -348,10 +354,32 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			return fmt.Errorf("unexpected source activity: %v %v", pending, err)
 		}
 		if mixed {
-			running, queued := state.ActivityInfos[6], state.ActivityInfos[7]
+			running, queued := state.ActivityInfos[6], state.ActivityInfos[queuedID]
 			if running.GetActivityId() != run.RunId+"-running" || running.StartedEventId != server.TransientEventID || running.Attempt != 1 || running.RetryLastFailure != nil || !proto.Equal(running.LastHeartbeatDetails, activityBeat(run, 6)) ||
 				queued.GetActivityId() != run.RunId+"-queued" || queued.Attempt != 1 || queued.StartedEventId != 0 || queued.LastHeartbeatDetails != nil || queued.RetryLastFailure != nil {
 				return fmt.Errorf("unexpected mixed progress: %v", state.ActivityInfos)
+			}
+		}
+		if withTimers {
+			if state.ExecutionInfo.UserTimerCount != 2 || len(state.TimerInfos) != 2 {
+				return fmt.Errorf("unexpected mixed timer count: %v", state.TimerInfos)
+			}
+			for index, id := range []string{run.RunId, "earlier"} {
+				position := []int{5, 6}[index]
+				if mixed {
+					position = []int{6, 8}[index]
+				}
+				event := events.Events[position]
+				attrs := event.GetTimerStartedEventAttributes()
+				row := state.TimerInfos[id]
+				wantStatus := int64(0)
+				if mixed && index == 1 {
+					wantStatus = 1
+				}
+				if attrs.GetTimerId() != id || attrs.WorkflowTaskCompletedEventId != 4 || row.GetTimerId() != id || row.StartedEventId != event.EventId || row.Version != event.Version || row.TaskStatus != wantStatus ||
+					!row.ExpiryTime.AsTime().Equal(event.EventTime.AsTime().Add(attrs.StartToFireTimeout.AsDuration())) {
+					return fmt.Errorf("unexpected mixed timer %s: %v event %v", id, row, event)
+				}
 			}
 		}
 		fmt.Printf("source pending activities: %v\n", state.ActivityInfos)
@@ -382,9 +410,18 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			}
 			if mixed {
 				mutations["missing"] = func(bad *pb.WorkflowMutableState) { delete(bad.ActivityInfos, 6) }
-				mutations["duplicate"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[7].ActivityId = pending.ActivityId }
+				mutations["duplicate"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[queuedID].ActivityId = pending.ActivityId }
 				mutations["queued"] = func(bad *pb.WorkflowMutableState) {
-					bad.ActivityInfos[7].LastHeartbeatDetails = pending.LastHeartbeatDetails
+					bad.ActivityInfos[queuedID].LastHeartbeatDetails = pending.LastHeartbeatDetails
+				}
+			}
+			if withTimers {
+				mutations["timer link"] = func(bad *pb.WorkflowMutableState) { bad.TimerInfos[run.RunId].StartedEventId = 5 }
+				mutations["activity link"] = func(bad *pb.WorkflowMutableState) {
+					id := bad.TimerInfos[run.RunId].StartedEventId
+					bad.ActivityInfos[id] = bad.ActivityInfos[5]
+					bad.ActivityInfos[id].ScheduledEventId = id
+					delete(bad.ActivityInfos, 5)
 				}
 			}
 			if cancelActivity {
@@ -417,6 +454,13 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				if err := send(bad); status.Code(err) != codes.InvalidArgument {
 					return fmt.Errorf("expected changed activity replay rejection: %v", err)
 				}
+				if withTimers {
+					bad := proto.Clone(state).(*pb.WorkflowMutableState)
+					bad.TimerInfos[run.RunId].ExpiryTime.Seconds++
+					if err := send(bad); status.Code(err) != codes.InvalidArgument {
+						return fmt.Errorf("expected changed mixed timer replay rejection: %v", err)
+					}
+				}
 			}
 			if err := send(state); err != nil {
 				return err
@@ -427,6 +471,9 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			stored, err := read(ctx, target, run)
 			if err != nil || stored.GetExecutionInfo().GetActivityCount() != int64(count) || len(stored.ActivityInfos) != count || relay.stateReads.Load() != before+1 {
 				return fmt.Errorf("activity replay mismatch: %v want %v: %v", stored.GetActivityInfos(), state.ActivityInfos, err)
+			}
+			if withTimers && (stored.ExecutionInfo.UserTimerCount != 2 || len(stored.TimerInfos) != 2 || !proto.Equal(stored.TimerInfos[run.RunId], state.TimerInfos[run.RunId]) || !proto.Equal(stored.TimerInfos["earlier"], state.TimerInfos["earlier"])) {
+				return fmt.Errorf("mixed timer replay mismatch: %v", stored.TimerInfos)
 			}
 			for id, expected := range state.ActivityInfos {
 				if !proto.Equal(stored.ActivityInfos[id], expected) {
@@ -2482,7 +2529,7 @@ func activityBeat(run *common.WorkflowExecution, attempt int32) *common.Payloads
 	return &common.Payloads{Payloads: []*common.Payload{{Data: []byte(fmt.Sprintf("%s:%d", run.RunId, attempt))}}}
 }
 
-func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, ns string, attempts int32, backoff bool, count int, cancelActivity bool) (*common.WorkflowExecution, *history.History, error) {
+func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, ns string, attempts int32, backoff bool, count int, cancelActivity, withTimers bool) (*common.WorkflowExecution, *history.History, error) {
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "activity-snapshot-")
 	started, err := active.workflow.StartWorkflowExecution(ctx, req)
@@ -2517,6 +2564,16 @@ func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, n
 			schedule.TaskQueue.Name += suffix
 			commands = append(commands, extra)
 		}
+	}
+	closeIndex := 4 + count
+	if withTimers {
+		timer := func(id string, delay time.Duration) *command.Command {
+			attrs := &command.StartTimerCommandAttributes{TimerId: id, StartToFireTimeout: durationpb.New(delay)}
+			return &command.Command{CommandType: enums.COMMAND_TYPE_START_TIMER, Attributes: &command.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: attrs}}
+		}
+		commands = slices.Insert(commands, min(count, 2), timer(run.RunId, time.Minute))
+		commands = slices.Insert(commands, count+1, timer("earlier", 30*time.Second))
+		closeIndex += 2
 	}
 	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands, ForceCreateNewWorkflowTask: cancelActivity}); err != nil {
 		return nil, nil, err
@@ -2570,8 +2627,8 @@ func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, n
 		}
 	}
 	events, err := fullLocalHistory(ctx, active.workflow, name, run)
-	if err != nil || len(events.GetEvents()) != 5+count || events.Events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != run.RunId ||
-		(attempts == 0 && events.Events[5].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4) || (attempts > 0 && events.Events[4+count].GetWorkflowExecutionTerminatedEventAttributes() == nil) {
+	if err != nil || len(events.GetEvents()) != closeIndex+1 || events.Events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != run.RunId ||
+		(attempts == 0 && events.Events[closeIndex].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4) || (attempts > 0 && events.Events[closeIndex].GetWorkflowExecutionTerminatedEventAttributes() == nil) {
 		return nil, nil, fmt.Errorf("unexpected closed activity history: %v %v", events, err)
 	}
 	return run, events, nil
