@@ -387,8 +387,8 @@ impl ShardImpl {
             request.shard_id = shard.id;
             request.range_id = write.range_id;
             let manager = &shard.services.execution_manager;
-            // Detached writes outlive their stream. Fence new attempts after
-            // eviction without cancelling a store call already in progress.
+            // Detached writes outlive their stream. Fence retries and check
+            // ownership again before committing an in-flight SQL append.
             let check_owner = || {
                 if super::ShardContext::is_valid(shard.as_ref()) {
                     Ok(())
@@ -396,7 +396,7 @@ impl ShardImpl {
                     Err(shard.closed_error())
                 }
             };
-            let update = manager.update_workflow_execution_guarded(&mut request, check_owner);
+            let update = manager.update_workflow_execution_guarded(&mut request, Some(&check_owner));
             let result = with_timeout(update).await;
             let mut tasks = vec![&request.update_workflow_mutation.tasks];
             tasks.extend(request.new_workflow_snapshot.iter().map(|new| &new.tasks));

@@ -206,20 +206,33 @@ pub(super) async fn append_existing_tx(
 
 impl SqlExecutionStore {
     pub(super) async fn append_nodes(&self, request: &AppendHistoryNodesRequest) -> Result<()> {
+        self.append_nodes_checked(request, None).await
+    }
+
+    pub(super) async fn append_nodes_checked(
+        &self,
+        request: &AppendHistoryNodesRequest,
+        check_owner: Option<&(dyn Fn() -> Result<()> + Sync)>,
+    ) -> Result<()> {
         const OP: &str = "AppendHistoryNodes";
         let (tree_id, branch_id, node_args) = node_values(request)?;
         if !request.is_new_branch {
-            return match self
-                .db
-                .exec(&upsert_node_sql(self.db.dialect()), node_args)
-                .await
-            {
+            // Autocommit cannot retract a statement that was already running
+            // when CloseShard invalidated the owner.
+            let sql = upsert_node_sql(self.db.dialect());
+            let result = |write| match write {
                 Ok(_) => Ok(()),
                 Err(e @ DbError::Dup(_)) => Err(PersistenceError::ConditionFailed(format!(
                     "AppendHistoryNodes: row already exist: {e}"
                 ))),
                 Err(e) => Err(append_error(e)),
             };
+            if let Some(check) = check_owner {
+                let mut tx = self.db.begin(OP).await?;
+                let written = result(tx.exec(&sql, node_args).await);
+                return tx.finish(OP, written.and_then(|_| check())).await;
+            }
+            return result(self.db.exec(&sql, node_args).await);
         }
 
         let Some(tree_info) = &request.tree_info else {
@@ -236,7 +249,8 @@ impl SqlExecutionStore {
         ];
         let mut tx = self.db.begin(OP).await?;
         let result = insert_new_branch(&mut tx, node_args, tree_args).await;
-        tx.finish(OP, result).await
+        let checked = result.and_then(|_| check_owner.map_or(Ok(()), |check| check()));
+        tx.finish(OP, checked).await
     }
 
     pub(super) async fn delete_nodes(&self, request: &DeleteHistoryNodesRequest) -> Result<()> {

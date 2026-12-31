@@ -641,6 +641,25 @@ impl ExecutionStore for SqlExecutionStore {
         ))
     }
 
+    async fn update_workflow_execution_guarded(
+        &self,
+        request: &UpdateWorkflowExecutionRequest,
+        check_owner: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        check_owner()?;
+        for batch in request
+            .update_workflow_new_events
+            .iter()
+            .chain(&request.new_workflow_new_events)
+        {
+            self.append_nodes_checked(batch, Some(check_owner)).await?;
+        }
+        check_owner()?;
+        shard_locked!(self, "UpdateWorkflowExecution", request, |tx| update_tx(
+            tx, request
+        ))
+    }
+
     async fn conflict_resolve_workflow_execution(
         &self,
         request: &ConflictResolveWorkflowExecutionRequest,

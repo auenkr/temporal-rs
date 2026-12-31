@@ -598,8 +598,7 @@ impl ExecutionManager {
         &self,
         request: &mut UpdateWorkflowExecutionRequest<T>,
     ) -> Result<UpdateWorkflowExecutionResponse> {
-        self.update_workflow_execution_guarded(request, || Ok(()))
-            .await
+        self.update_workflow_execution_guarded(request, None).await
     }
 
     /// Check the owning shard on every attempt, including after retry backoff.
@@ -607,7 +606,7 @@ impl ExecutionManager {
     pub async fn update_workflow_execution_guarded<T: ToHistoryTask>(
         &self,
         request: &mut UpdateWorkflowExecutionRequest<T>,
-        check_owner: impl Fn() -> Result<()> + Send + Sync,
+        check_owner: Option<&(dyn Fn() -> Result<()> + Sync)>,
     ) -> Result<UpdateWorkflowExecutionResponse> {
         const OPERATION: &str = "UpdateWorkflowExecution";
         let shard_id = request.shard_id;
@@ -665,8 +664,14 @@ impl ExecutionManager {
                     self.assert_run_not_exists(shard_id, archetype_id, new)
                         .await?;
                 }
-                check_owner()?;
-                let result = self.store.update_workflow_execution(&store_request).await;
+                let result = match check_owner {
+                    Some(check) => {
+                        self.store
+                            .update_workflow_execution_guarded(&store_request, check)
+                            .await
+                    }
+                    None => self.store.update_workflow_execution(&store_request).await,
+                };
                 if result.as_ref().is_err_and(PersistenceError::is_conflict) {
                     let m = &store_request.update_workflow_mutation;
                     let ids = (&*m.namespace_id, &*m.workflow_id, &*m.run_id);
