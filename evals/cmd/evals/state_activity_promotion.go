@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -48,7 +49,15 @@ EXECUTE FUNCTION block_checkpoint();`, trigger))
 	return err
 }
 
-func disconnectBlockedWrite(ctx context.Context, out *adminRound, disconnect context.CancelFunc, table string) error {
+func standbyRange(ctx context.Context) (int64, error) {
+	value, err := standbyHeartbeatSQL(ctx, "SELECT range_id FROM shards WHERE shard_id=1")
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(value, 10, 64)
+}
+
+func disconnectBlockedWrite(ctx context.Context, out *adminRound, disconnect context.CancelFunc, table string, evict hs.HistoryServiceClient) error {
 	waiting := `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND query ILIKE '%` + table + `%'`
 	if err := awaitRestoreFor(ctx, 6*time.Second, "blocked standby write", func(context.Context) error {
 		if n, err := standbyHeartbeatSQL(ctx, waiting); err != nil || n != "1" {
@@ -64,13 +73,20 @@ func disconnectBlockedWrite(ctx context.Context, out *adminRound, disconnect con
 	if err != nil || n != "1" || out.lag.idle.Load()-before < 2 || out.ack.Load() != 0 {
 		return fmt.Errorf("blocked writes=%s statuses=%d ack=%d: %v", n, out.lag.idle.Load()-before, out.ack.Load(), err)
 	}
-	disconnect()
+	if evict != nil {
+		if _, err := evict.CloseShard(ctx, &hs.CloseShardRequest{ShardId: 1}); err != nil {
+			return fmt.Errorf("close blocked receiver shard: %w", err)
+		}
+		fmt.Printf("closed standby shard during task %d\n", out.last.Load())
+	} else {
+		disconnect()
+	}
 	select {
 	case err := <-out.done:
-		if err == nil || out.ack.Load() != 0 {
+		if (err == nil && evict == nil) || out.ack.Load() != 0 {
 			return fmt.Errorf("unexpected blocked close ack=%d: %v", out.ack.Load(), err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(25 * time.Second):
 		return fmt.Errorf("blocked stream did not disconnect")
 	}
 	fmt.Printf("disconnected during blocked apply task=%d statuses=%d\n", out.last.Load(), out.lag.idle.Load()-before)
@@ -110,7 +126,8 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 	}
 	out := &adminRound{ctx: ctx, workflow: req.WorkflowId, checkpoint: true, ready: make(chan struct{}), done: make(chan error, 1)}
 	blocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-blocked"
-	historyBlocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-blocked"
+	evicted := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-evicted"
+	historyBlocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-blocked" || evicted
 	streamCtx, disconnect := context.WithCancel(ctx)
 	defer disconnect()
 	if blocked || historyBlocked {
@@ -141,8 +158,10 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 	}
 	back := &adminRound{ctx: ctx, workflow: req.WorkflowId, forward: run.RunId, version: 2, timerClose: 11, ready: make(chan struct{}), done: make(chan error, 1)}
 	back.tip.Store(5)
-	if err := open(standby.adminRounds, back); err != nil {
-		return err
+	if !evicted {
+		if err := open(standby.adminRounds, back); err != nil {
+			return err
+		}
 	}
 	taskPoll := &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity}
 	task, err := active.workflow.PollWorkflowTaskQueue(ctx, taskPoll)
@@ -165,8 +184,38 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		return err
 	}
 	if historyBlocked {
-		if err := disconnectBlockedWrite(ctx, out, disconnect, "history_node"); err != nil {
+		var owner hs.HistoryServiceClient
+		var oldRange int64
+		if evicted {
+			owner = clients[1]
+			oldRange, err = standbyRange(ctx)
+			if err != nil || oldRange <= 0 {
+				return fmt.Errorf("initial standby range=%d: %v", oldRange, err)
+			}
+		}
+		if err := disconnectBlockedWrite(ctx, out, disconnect, "history_node", owner); err != nil {
 			return err
+		}
+		if evicted {
+			// Keep the replacement stream gated until the new shard has
+			// acquired a higher range and observed only the old prefix.
+			if err := awaitRestoreFor(ctx, 25*time.Second, "standby shard takeover", func(call context.Context) error {
+				state, err := read(call, owner, run)
+				if err != nil || state.GetNextEventId() != 4 || len(state.GetActivityInfos()) != 0 {
+					return fmt.Errorf("pre-replay next=%d: %v", state.GetNextEventId(), err)
+				}
+				current, err := standbyRange(call)
+				if err != nil || current <= oldRange {
+					return fmt.Errorf("standby range %d -> %d: %v", oldRange, current, err)
+				}
+				fmt.Printf("standby range %d -> %d before replay, next=4\n", oldRange, current)
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := open(standby.adminRounds, back); err != nil {
+				return err
+			}
 		}
 		taskID := out.last.Load()
 		out = &adminRound{ctx: ctx, workflow: req.WorkflowId, checkpoint: true, ready: make(chan struct{}), done: make(chan error, 1)}
@@ -282,7 +331,7 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 			return err
 		}
 		close(out.lag.release)
-		if err := disconnectBlockedWrite(ctx, out, disconnect, "activity_info_maps"); err != nil {
+		if err := disconnectBlockedWrite(ctx, out, disconnect, "activity_info_maps", nil); err != nil {
 			return err
 		}
 		replay := &adminRound{ctx: ctx, workflow: req.WorkflowId, checkpoint: true, ready: make(chan struct{}), done: make(chan error, 1)}
