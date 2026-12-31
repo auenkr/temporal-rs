@@ -153,3 +153,22 @@ advances the workflow via Rust Frontend under the second owner, then sends
 A via Rust and Go Frontends after the original implementation takes over
 again. Every stage checks the current pointer, row count, serialized IDs,
 event 1 request entries, terminal events and fork or continuation links.
+
+[Focused run 53053606569](https://github.com/auenkr/temporal-rs/actions/runs/53053606569)
+passed all eight cases on `1777aecbe` with driver `1991969f2`. The
+[first attempt](https://github.com/auenkr/temporal-rs/actions/runs/53052768740)
+read the continuation too early on both owners. Wait for its first task to
+be scheduled before replaying A to account for Continue-As-New backoff.
+
+Both single-owner controls and both mixed sequences produced four runs.
+The base terminated at event 5. The first A successor either terminated at
+event 6 after B or continued at event 8. The delayed A terminated the then
+current B at event 6 or the continuation at event 3, and returned a fresh
+running fork of the original base. Both A forks retained the same creation
+ID. The intervening run kept B or its generated continuation ID. The next
+immediate A returned the fourth run without changing history.
+
+Even with the default enabled, a historical ID alone cannot protect a
+later current run. After an uncertain reply, reconcile the current run
+and reset lineage before retrying. A repeated explicit-base reset can
+terminate newer work. Go and Rust agreed without server changes.
