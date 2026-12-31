@@ -293,3 +293,55 @@ recycled 0 despite floor 42. The stale cursor skipped it and the old purge
 bound deleted it. The offline checker blocked each modeled reference.
 The free burst again committed all 12 Go writes before the 12 direct SQL
 writes. No production change, rollout approval or replay authorization.
+
+### Free Go and Rust scheduling on SQLite
+
+From `c7cb607ee`, the [Go harness](../../evals/scripts/testdata/namespace-dlq/writer_test.go)
+starts a warmed [Rust process](../../rust/evals/dlq_writer.rs) for each
+of eight trials on the same temporary database. Each process uses its
+own persistence implementation and connection. Both attempt 12 labeled
+enqueues after a single start signal. Trials 0–3 have no added pauses.
+Trials 4–7 independently request a one-millisecond pause after each call.
+Timer granularity can differ. Neither writer waits for a turn or observes
+the other writer's progress. Each trial has a 30-second context deadline.
+
+An overlap pair means a Go and Rust enqueue call had intersecting wall
+clock intervals on the same runner. A switch means adjacent committed
+rows in the transaction log came from different languages. One switch
+means two contiguous batches. Overlapping calls can queue behind a single
+SQLite writer. Neither timing nor a switch proves simultaneous writes
+inside SQLite. The test requires observed overlap across the suite without
+requiring any particular first owner or switch count.
+
+After each trial, a pinned Go read must match every journal entry in
+commit order, each distinct label exactly once and the next 24 consecutive
+IDs. Check the floor before draining. After all trials close both clients,
+reopen, inject a failed insert on each path and verify the next rollback
+write. This is a clean reopen with simulated statement failures, separate
+from crash recovery or deployment readiness.
+
+[Focused Actions run 53025575536](https://github.com/auenkr/temporal-rs/actions/runs/53025575536)
+passed both jobs at `8d570eeee`. The eight trials committed 192 distinct
+labels at IDs 43–234 without gaps, duplicates or order mismatches.
+
+| Trial | Independent pauses | Overlap pairs | Writer switches | Final floor |
+| --- | --- | ---: | ---: | ---: |
+| 0 | No | 12 | 1 | 66 |
+| 1 | No | 12 | 1 | 90 |
+| 2 | No | 12 | 1 | 114 |
+| 3 | No | 12 | 1 | 138 |
+| 4 | Yes | 13 | 23 | 162 |
+| 5 | Yes | 14 | 23 | 186 |
+| 6 | Yes | 13 | 14 | 210 |
+| 7 | Yes | 14 | 19 | 234 |
+
+Go committed first in all eight trials. All unpaced trials committed
+12 Go rows followed by 12 Rust rows despite overlapping calls. All paced
+trials interleaved, with exact alternation in trials 4 and 5. Free Rust-first
+ordering remains unobserved. The earlier controlled result is separate.
+
+Both post-reopen failure injections were rejected. Rollback Go reported 1
+and stored 235. Bound 1 preserved the row. Removing enforcement recycled 0
+with the floor still at 235. The old cursor skipped it and the old purge
+bound deleted it. The offline checker blocked each reference at modeled
+next ID 236. No production changes or replay authorization.
