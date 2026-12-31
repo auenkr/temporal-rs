@@ -618,3 +618,45 @@ retained one completion after repeated reverse ACK loss and restart.
 This covers sequential promotion with Go Matching only. It does not
 establish concurrent ownership safety or exactly-once external effects.
 Service defaults and Rust timing checks remain unchanged.
+
+## Offline retry stamp prerequisite
+
+Before handing off retryable activities, use the existing reader snapshot
+plus separate, current file-based dynamic configuration exports from the
+source and destination History owners, in that order.
+
+```sh
+evals reader-readiness --retry-stamps source.yaml destination.yaml < snapshot.json
+```
+
+Check the exit status. The reader JSON array on stdout is unchanged.
+Stderr identifies each owner and system.enableActivityRetryStampIncrement.
+The combined check exits zero only for caught-up readers and two enabled
+settings. Reader lag still blocks even if both owners enable increments.
+Without the flag the command still checks readers alone.
+
+Use one global YAML boolean in each export, for example
+
+```yaml
+system.enableActivityRetryStampIncrement:
+  - value: true
+```
+
+An absent key in a valid mapping uses the unsafe false default. Explicit
+false is also unsafe. An unreadable file, empty export, invalid YAML,
+multiple documents, duplicate settings, competing entries, constrained
+values and quoted booleans give unknown status and block the handoff.
+Supply fresh exports and resolve ambiguity before proceeding. Empty
+constraints and lowercase keys are supported. The check reads files
+only and does not apply settings or verify that a process loaded them.
+Confirm both owners have the intended effective configuration before
+failure. Continue to require heartbeat continuity, ownership fencing,
+deadline checks and idempotent worker effects.
+
+For focused verification use history-readiness.yml with offline_stamps=true.
+The shared absent, disabled, enabled and lowercase global fixtures exercise
+pinned Go and Rust dynamic configuration collections without starting any
+services. Reader tests also cover missing files, mixed settings, ambiguous
+exports, unchanged stdout and lag.
+
+[Actions 53039533558](https://github.com/auenkr/temporal-rs/actions/runs/53039533558) passed both Go tests and the Rust fixture test at e26384689. Both live jobs were skipped.
