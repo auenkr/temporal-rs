@@ -125,7 +125,8 @@ impl<'a> Bucket<'a> {
                             }
                         }
                         Err(error) => {
-                            let missing = error.as_service_error().is_some_and(|e| e.is_not_found());
+                            let missing =
+                                error.as_service_error().is_some_and(|e| e.is_not_found());
                             if !missing {
                                 return Err(ServiceError::unavailable("S3 metadata lookup failed"));
                             }
