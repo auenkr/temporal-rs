@@ -355,11 +355,11 @@ func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cl
 	resizeCase(t, ctx, c, servers, ns, p, guardOpts, false)
 	setupResizeAllocator(t, ctx)
 	resizeCase(t, ctx, c, servers, ns, p, revOpts, false)
- t.Setenv("RESIZE_PG_ROOT",t.TempDir())
- defer resizeCluster(t,"cleanup")
- resizeCluster(t,"init")
- setupResizeAllocator(t,ctx)
- resizeCase(t,ctx,c,servers,ns,p,revOpts,false)
+	t.Setenv("RESIZE_PG_ROOT", t.TempDir())
+	defer resizeCluster(t, "cleanup")
+	resizeCluster(t, "init")
+	setupResizeAllocator(t, ctx)
+	resizeCase(t, ctx, c, servers, ns, p, revOpts, false)
 }
 
 func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string, p *launchProvider, opts workflow.RegisterOptions, stale bool) {
@@ -476,8 +476,10 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 			a := d.PendingActivities[0]
 			return a.ActivityId == id && a.Attempt == 2 && a.GetLastFailure().GetApplicationFailureInfo().GetType() == "UpdateWorkerSetSizeFailed" && a.GetLastFailure().GetMessage() == "ambiguous resize"
 		}, 40*time.Second, 100*time.Millisecond)
-		if fenced && resizeFailover(){status(size)}else if unseen {
- if size == "7" {
+		if fenced && resizeFailover() {
+			status(size)
+		} else if unseen {
+			if size == "7" {
 				status("2")
 			} else {
 				status("7")
@@ -497,8 +499,11 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 	}
 	wait("7")
 	require.NoError(t, servers.StopService("worker"))
- if fenced && resizeFailover(){resizeCluster(t,"promote");status("7")}
- newer()
+	if fenced && resizeFailover() {
+		resizeCluster(t, "promote")
+		status("7")
+	}
+	newer()
 	dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{wc.WorkerControllerEnabledComputeProviders.Key(): []string{"eval-set"}}, log.NewNoopLogger())
 	entry := namespace.NewLocalNamespaceForTest(&persistence.NamespaceInfo{Name: ns}, nil, "active")
 	acts := controller.NewActivities(entry, dc, nil, nil)
@@ -517,9 +522,12 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 			require.NoError(t, c.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "observed", true))
 		}
 		wait("2")
- }()
- if fenced && resizeFailover(){resizeCluster(t,"promote");status("2")}
- newer()
+	}()
+	if fenced && resizeFailover() {
+		resizeCluster(t, "promote")
+		status("2")
+	}
+	newer()
 	p.fresh(t)
 	require.NoError(t, servers.StartService(ctx, "worker"))
 	interleave("2")
@@ -541,7 +549,7 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 			require.Equal(t, prior, got)
 			data, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), revisionName()+".tsv"))
 			require.NoError(t, err)
-			wantTrace:=fmt.Sprintf(`1 reserve [] 2 2 reserve-7
+			wantTrace := fmt.Sprintf(`1 reserve [] 2 2 reserve-7
 1 rust-revision [%[1]s miss-7 7 1 1] 2 2 dropped
 2 reserve [] 2 2 reserve-4
 2 go-revision [%[2]s write 4 1 2] 2 4 commit
@@ -556,7 +564,8 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 6 reserve [] 4 4 reserve-2
 6 rust-revision [%[1]s later-2 2 1 6] 4 2 commit
 `, prefix, writers[0], writers[1])
- if resizeFailover(){wantTrace=fmt.Sprintf(`1 reserve [] 2 2 reserve-7
+			if resizeFailover() {
+				wantTrace = fmt.Sprintf(`1 reserve [] 2 2 reserve-7
 1 rust-revision [%[1]s miss-7 7 1 1] 2 7 lost-reply
 2 reserve [] 7 7 reserve-4
 2 go-revision [%[2]s write 4 1 2] 7 4 commit
@@ -570,8 +579,9 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 5 rust-revision [%[1]s miss-2 2 2 4] 4 4 rejected
 6 reserve [] 4 4 reserve-2
 6 rust-revision [%[1]s later-2 2 1 6] 4 2 commit
-`,prefix,writers[0],writers[1])}
- require.Equal(t,wantTrace,string(data))
+`, prefix, writers[0], writers[1])
+			}
+			require.Equal(t, wantTrace, string(data))
 		} else if unseen {
 			require.Len(t, writers, 4)
 			require.Equal(t, string(prior)+fmt.Sprintf(`rust-guard	[%[1]s miss-7 7 1]	2	2	dropped
