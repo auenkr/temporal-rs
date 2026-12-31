@@ -74,10 +74,10 @@ func replayTimerRegistration(ctx context.Context, env *Env, id string, target *w
 		}
 		return env.Client.WorkflowService().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
 			Namespace: env.Namespace, WorkflowId: workflowID, RequestId: requestID,
-			Identity: "temporal-scheduler-" + env.Namespace + "-" + id,
+			Identity:     "temporal-scheduler-" + env.Namespace + "-" + id,
 			WorkflowType: target.WorkflowType, TaskQueue: target.TaskQueue, Input: target.Input,
 			WorkflowIdReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
-			CompletionCallbacks: []*commonpb.Callback{callback},
+			CompletionCallbacks:   []*commonpb.Callback{callback},
 		})
 	}
 	var unrelated persistencepb.ChasmComponentRef
