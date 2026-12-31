@@ -67,7 +67,15 @@ impl Delivery {
                 {
                     CallbackOutcome::Retryable(status.to_string())
                 }
-                Err(status) => CallbackOutcome::Failed(status.to_string()),
+                Err(status) => {
+                    let reference_id = uuid::Uuid::new_v4();
+                    tracing::error!(
+                        "reference-id" = %reference_id,
+                        code = ?status.code(),
+                        "failed to complete Nexus operation"
+                    );
+                    CallbackOutcome::Failed(format!("internal error, reference-id: {reference_id}"))
+                }
             });
         }
         let url = Url::parse(&invocation.url).map_err(|_| TaskError::DependencyNotCompleted)?;

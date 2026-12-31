@@ -5,9 +5,12 @@ from pathlib import Path
 
 
 scenario = os.environ.get("EVALS_SCENARIO")
-if os.environ.get("GITHUB_ACTIONS") != "true" or scenario not in ("scheduler_delivery_retry", "scheduler_delivery_lost_ack"):
+if os.environ.get("GITHUB_ACTIONS") != "true" or scenario not in (
+    "scheduler_delivery_retry", "scheduler_delivery_lost_ack", "scheduler_delivery_terminal"
+):
     raise RuntimeError("requires the isolated scheduler delivery retry job")
 lost_ack = scenario == "scheduler_delivery_lost_ack"
+terminal = scenario == "scheduler_delivery_terminal"
 
 out = Path(os.environ["RUNNER_TEMP"])
 go = Path("service/history/handler.go").resolve()
@@ -25,6 +28,10 @@ source = source.replace("import (", 'import (\n\t"os"', 1).replace(anchor, '''
     ''' + anchor)
 if lost_ack:
     source = source.replace("scheduler receiver unavailable", "scheduler committed response lost")
+elif terminal:
+    source = source.replace('serviceerror.NewUnavailable("scheduler receiver unavailable")',
+                            'serviceerror.NewInvalidArgument("scheduler receiver rejected")')
+    source = source.replace("scheduler receiver unavailable", "scheduler receiver rejected")
 replacement = out / "scheduler-receiver.go"
 replacement.write_text(source)
 (out / "scheduler-receiver.json").write_text(json.dumps({"Replace": {str(go): str(replacement)}}))
@@ -56,4 +63,8 @@ else:
             return Err(Status::unavailable("scheduler receiver unavailable"));
         }
 ''')
+if terminal:
+    source = source.replace('Status::unavailable("scheduler receiver unavailable")',
+                            'Status::invalid_argument("scheduler receiver rejected")')
+    source = source.replace("scheduler receiver unavailable", "scheduler receiver rejected")
 rust.write_text(source)

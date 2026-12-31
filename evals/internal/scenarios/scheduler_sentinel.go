@@ -273,7 +273,7 @@ func schedulerScenario(original, name string) Scenario {
 			}
 			return nil
 		}
-		if name == "scheduler_delivery_retry" || name == "scheduler_delivery_lost_ack" {
+		if name == "scheduler_delivery_retry" || name == "scheduler_delivery_lost_ack" || name == "scheduler_delivery_terminal" {
 			interval = 5 * time.Second
 			pairs := [][2]string{{cluster.Go, cluster.Go}}
 			if original == cluster.Rust {
