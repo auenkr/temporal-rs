@@ -454,3 +454,35 @@ async fn cleanup_attempts_after_failures() {
     assert_eq!(calls, [10, 12]);
     assert_eq!(attempted, 12);
 }
+
+#[tokio::test]
+#[ignore = "requires the seed replay Actions fixtures and output directory"]
+async fn seed_processor_replay() {
+    use prost::Message;
+    use std::{env, fs, path::PathBuf};
+    let seeds = PathBuf::from(env::var_os("SEEDS").unwrap());
+    let results = PathBuf::from(env::var_os("RESULTS").unwrap());
+    for (label, ids) in [("partial", 6..=10), ("lost-ack", 21..=26)] {
+        let (standby, deps) = standby(label, "local").await;
+        let mut processor = standby.processor(deps);
+        standby.source.push_namespace(ID, "one");
+        for id in ids.clone() {
+            let raw = fs::read(seeds.join(format!("{label}-go-go-after-{id}.pb"))).unwrap();
+            let mut task = ReplicationTask::decode(raw.as_slice()).unwrap();
+            task.source_task_id = id;
+            let Some(Attributes::TaskQueueUserDataAttributes(attrs)) = &mut task.attributes else {
+                panic!("unexpected seed task");
+            };
+            attrs.namespace_id = ID.into();
+            standby.source.tasks.lock().unwrap().push(task);
+        }
+        processor.poll().await;
+        processor.poll().await;
+        assert_eq!(standby.source.cursors(), [-1, *ids.end()]);
+        let requests = standby.matching.requests.lock().unwrap();
+        assert_eq!(requests.len(), ids.clone().count());
+        for (id, request) in ids.zip(requests.iter()) {
+            fs::write(results.join(format!("rust-{id}.pb")), request.encode_to_vec()).unwrap();
+        }
+    }
+}
