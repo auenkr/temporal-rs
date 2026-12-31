@@ -1,5 +1,8 @@
 # Heartbeating workflow activity during lagged promotion
 
+See the [multi-cluster History migration checklist](history-multi-cluster-checklist.md)
+for rollout priorities, production dependencies and related evidence.
+
 Select `activity-lag` in history-state-backfill.yml.
 [Actions run 52979871911](https://github.com/auenkr/temporal-rs/actions/runs/52979871911)
 at e2bd06bb4 passed all four Go/Rust History pairings and 27 focused
