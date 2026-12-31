@@ -1,0 +1,112 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+// Use three distinct executions with the same business ID. A missing division
+// predicate must be observable even if the frontend returns only one page.
+func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
+	ns := "business-" + uuid.NewString()
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	goAPI := wf.NewWorkflowServiceClient(conn)
+	if _, err := goAPI.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+		Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
+	}); err != nil {
+		return err
+	}
+	var targets standaloneTargets
+	if err := targets.start(ctx, conn, goAPI, ns); err != nil {
+		return fmt.Errorf("prepare standalone targets: %w", err)
+	}
+	workflow, err := goAPI.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
+		Namespace: ns, WorkflowId: "target-0", RequestId: uuid.NewString(),
+		WorkflowType: &commonpb.WorkflowType{Name: "BusinessIDControl"},
+		TaskQueue: &taskqueuepb.TaskQueue{Name: "unpolled-" + uuid.NewString()},
+		WorkflowExecutionTimeout: durationpb.New(10 * time.Minute),
+	})
+	if err != nil {
+		return fmt.Errorf("start ordinary workflow: %w", err)
+	}
+	run := workflow.GetRunId()
+	if run == "" || run == targets.activity[0] || run == targets.nexus[0] || targets.activity[0] == targets.nexus[0] {
+		return fmt.Errorf("expected three distinct run IDs")
+	}
+	if err := retryStandalone(ctx, func() error {
+		return checkBusinessIDs(ctx, goAPI, ns, run, targets)
+	}); err != nil {
+		return fmt.Errorf("pinned Go frontend: %w", err)
+	}
+	before := c.PIDs()
+	fmt.Printf("Go frontend verified shared ID target-0: workflow=%s activity=%s nexus=%s\n", run, targets.activity[0], targets.nexus[0])
+	if err := c.SwapNamespaceFrontend(ctx, cluster.Rust); err != nil {
+		return err
+	}
+	after := c.PIDs()
+	for service, pid := range before {
+		if (service == "frontend") != (pid != after[service]) {
+			return fmt.Errorf("unexpected replacement: before=%v after=%v", before, after)
+		}
+	}
+	rustConn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer rustConn.Close()
+	if err := checkBusinessIDs(ctx, wf.NewWorkflowServiceClient(rustConn), ns, run, targets); err != nil {
+		return fmt.Errorf("production Rust frontend: %w", err)
+	}
+	fmt.Printf("Rust frontend verified same run IDs and division isolation, frontend pid %d -> %d\n", before["frontend"], after["frontend"])
+	return nil
+}
+
+func checkBusinessIDs(ctx context.Context, api wf.WorkflowServiceClient, ns, run string, targets standaloneTargets) error {
+	const control = "WorkflowId = 'target-0'"
+	w, err := api.ListWorkflowExecutions(ctx, &wf.ListWorkflowExecutionsRequest{Namespace: ns, Query: control, PageSize: 5})
+	if err != nil || len(w.GetExecutions()) != 1 || w.Executions[0].GetExecution().GetRunId() != run {
+		return fmt.Errorf("workflow list: %v, %v", w, err)
+	}
+	wc, err := api.CountWorkflowExecutions(ctx, &wf.CountWorkflowExecutionsRequest{Namespace: ns, Query: control})
+	if err != nil || wc.GetCount() != 1 {
+		return fmt.Errorf("workflow count: %v, %v", wc, err)
+	}
+	for i := range targets.activity {
+		id := fmt.Sprintf("target-%d", i)
+		for _, prefix := range []string{"", "Temporal"} {
+			aq := fmt.Sprintf("%sActivityId = '%s'", prefix, id)
+			a, err := api.ListActivityExecutions(ctx, &wf.ListActivityExecutionsRequest{Namespace: ns, Query: aq, PageSize: 5})
+			if err != nil || len(a.GetExecutions()) != 1 || a.Executions[0].ActivityId != id || a.Executions[0].RunId != targets.activity[i] {
+				return fmt.Errorf("%s list: %v, %v", aq, a, err)
+			}
+			ac, err := api.CountActivityExecutions(ctx, &wf.CountActivityExecutionsRequest{Namespace: ns, Query: aq})
+			if err != nil || ac.GetCount() != 1 {
+				return fmt.Errorf("%s count: %v, %v", aq, ac, err)
+			}
+			nq := fmt.Sprintf("%sOperationId = '%s'", prefix, id)
+			n, err := api.ListNexusOperationExecutions(ctx, &wf.ListNexusOperationExecutionsRequest{Namespace: ns, Query: nq, PageSize: 5})
+			if err != nil || len(n.GetOperations()) != 1 || n.Operations[0].OperationId != id || n.Operations[0].RunId != targets.nexus[i] {
+				return fmt.Errorf("%s list: %v, %v", nq, n, err)
+			}
+			nc, err := api.CountNexusOperationExecutions(ctx, &wf.CountNexusOperationExecutionsRequest{Namespace: ns, Query: nq})
+			if err != nil || nc.GetCount() != 1 {
+				return fmt.Errorf("%s count: %v, %v", nq, nc, err)
+			}
+		}
+	}
+	return nil
+}
