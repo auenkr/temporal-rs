@@ -101,3 +101,30 @@ used verification commit `f136f5921` and candidate `335c45a5d`.
 Go History job 164098745577 and Rust History job 164098745931 passed
 through both Frontends. All four combinations passed the overlap, SQL,
 single outcome and closed replay checks. No production fix was indicated.
+
+## Concurrent accepted retries split across live Frontends
+
+Set `EVALS_MIXED_HELD_UPDATE=true` in the disposable PostgreSQL business-ID
+matrix. This selects the shared two-listener fixture instead of the sequential
+Frontend replacement fixture. No error-mask or backoff override is needed.
+Both listeners stay up with the same History PID. Check process binaries
+and membership and run two separate workflows, first accepted through Go
+and then through Rust. The SDK worker and release/finish signals use Go.
+
+For each workflow, verify the creator peer and alternate the four retries
+between Go (7233) and Rust (9233) using direct gRPC clients with retries
+disabled. Check the actual peer for each reply. Require all four outbound
+payloads before comparing held histories on both Frontends. Each first
+response must follow the start of the release call. The evidence is client
+transport overlap across both listeners, without inferring a server lock
+order. Check identical update references and outcomes, a workflow result
+of one, and identical closed multi-operation replies. Compare full history
+by explicit run on Go and current run on Rust and apply the completed-row
+SQL check above. This does not race initial creation.
+
+[Focused run 52999955309](https://github.com/auenkr/temporal-rs/actions/runs/52999955309)
+on verification commit `e5bd9968d` tested candidate `ca270085a`. Go History
+164103395254 and Rust History 164103394808 passed with both creator
+directions. Each of the four bursts had two retries per listener, one
+persisted run, one acceptance, one completion and two matching closed
+replays. No production divergence was observed.
