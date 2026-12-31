@@ -253,6 +253,8 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	// the flag off so the recorded decision must control the command stream.
 	var sent, received int
 	var writes, acks, checked []string
+	var currentQueues []string
+	var promotions int
 	var signal d.DemoteVersionSignalArgs
 	for index, id := range ids {
 		for cursor := first[id]; cursor != ""; {
@@ -356,8 +358,17 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 						var req d.SyncDeploymentVersionUserDataRequest
 						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
 						if versioned && id == currentID {
-							require.Equal(t, int64(1), req.GetUpdateRoutingConfig().GetRevisionNumber())
-							capture = true
+							if req.GetUpdateRoutingConfig().GetRevisionNumber() == 0 {
+								require.Len(t, req.Sync, 1)
+								require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE, req.GetUpsertVersionData().GetStatus())
+								currentQueues = append(currentQueues, req.Sync[0].Name)
+							} else {
+								require.Equal(t, int64(1), req.GetUpdateRoutingConfig().GetRevisionNumber())
+								require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, req.GetUpsertVersionData().GetStatus())
+								require.Len(t, req.Sync, 2)
+								promotions++
+								capture = true
+							}
 						}
 						if req.GetUpdateRoutingConfig().GetRevisionNumber() == revision {
 							if replace && id == nextID {
@@ -407,6 +418,8 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	targets := ids[1:]
 	if versioned {
 		targets = targets[:2]
+		require.ElementsMatch(t, families, currentQueues)
+		require.Equal(t, 1, promotions)
 		require.Equal(t, []string{key, nextKey}, checked)
 		t.Log("verified current protected=true pinned=1 queue-checks=2")
 	}
