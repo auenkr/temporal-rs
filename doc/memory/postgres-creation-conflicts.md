@@ -18,3 +18,7 @@ are shared. The test compares pinned Go and Rust on each identical database
 row for BrandNew, UpdateCurrent and BypassCurrent. It checks the conflict
 text, run and chain IDs, request event metadata, state, status, start time
 in microseconds and version, plus unchanged execution and pointer rows.
+
+[Actions 53038626118](https://github.com/auenkr/temporal-rs/actions/runs/53038626118)
+passed at 56aa4ec4c. All 27 PostgreSQL cases matched pinned Go and both
+tables stayed unchanged. No other store ran in this verification.
