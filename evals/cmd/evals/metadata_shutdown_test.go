@@ -95,12 +95,27 @@ func TestHistoryMetadataShutdown(t *testing.T) {
 		t.Logf("metadata blocked impl=%s exit=%v elapsed-us=%d", impl, cmd.ProcessState, time.Since(start).Microseconds())
 	case <-time.After(5 * time.Second):
 		unready()
-		t.Fatalf("still running 5s after SIGTERM, metadata blocked=%t", waiting())
+		if impl != cluster.Go || !waiting() {
+			t.Fatalf("unexpected pending startup after SIGTERM for %s", impl)
+		}
+		// Pinned Go queues SIGTERM behind the lock. Reap the control
+		// before releasing it so the control cannot initialize the store.
+		t.Log("Go metadata still blocked 5s after SIGTERM, forcing fixture cleanup")
+		check(cmd.Process.Kill())
+		<-done
+		if cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			t.Fatal("unexpected Go control exit")
+		}
 	}
-	if impl == cluster.Rust && !cmd.ProcessState.Success() {
-		t.Fatal("Rust did not stop cleanly")
+	if impl == cluster.Rust && (!cmd.ProcessState.Success() || time.Since(start) > 2*time.Second) {
+		t.Fatal("Rust did not stop promptly and cleanly")
 	}
 	check(tx.Rollback(ctx))
+	var rows int
+	check(db.QueryRow(ctx, "SELECT count(*) FROM cluster_metadata_info").Scan(&rows))
+	if rows != 0 {
+		t.Fatalf("interrupted bootstrap left %d metadata rows", rows)
+	}
 	servers, err := cluster.Start(ctx, cluster.Config{
 		Binaries: bins, Env: env, LogDir: out,
 		Impl: map[string]string{"frontend": cluster.Go, "history": impl, "matching": cluster.Go, "worker": cluster.Go},

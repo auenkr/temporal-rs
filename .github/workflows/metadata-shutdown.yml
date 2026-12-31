@@ -70,6 +70,7 @@ jobs:
             grep -F "normal restart impl=$arm signals=1" "$RESULTS/test.log"
           done
           test "$failed" = 0
+          grep -F 'Stopping during cluster metadata initialization' "$root/rust/pending.log"
       - name: Check formatting
         if: always()
         run: |
