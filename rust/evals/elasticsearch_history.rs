@@ -1,5 +1,5 @@
 //! Installed as a child of shard::tests::queues only in the disposable CI checkout.
-use super::super::workflow_tasks::{Run, command, queue};
+use super::super::workflow_tasks::{Run, command};
 use super::*;
 use crate::queues::QueuedTask;
 use crate::tasks::TaskState;
@@ -18,11 +18,10 @@ use temporal_persistence_visibility::{
 use temporal_persistence_visibility_manager::VisibilityManager;
 use temporal_proto::temporal::api::{
     command::v1::{UpsertWorkflowSearchAttributesCommandAttributes, command::Attributes},
-    common::v1::{SearchAttributes, WorkflowType},
+    common::v1::SearchAttributes,
     enums::v1::CommandType,
     workflowservice::v1 as frontend,
 };
-use temporal_proto::temporal::server::api::historyservice::v1 as api;
 use temporal_searchattribute::{
     encode_keyword,
     testing::{TestMapper, TestMapperProvider, TestProvider},
@@ -173,8 +172,11 @@ async fn submit(
 }
 
 #[tokio::test]
+async fn seed_pending_visibility(){Run::postgres_run(true).await;}
+
+#[tokio::test]
 async fn elasticsearch_history_path() {
-    let mut run = Run::start(None).await;
+    let mut run = Run::postgres_run(false).await;
     let translator = temporal_validation::search_attributes::testing::translator(TestMapper {
         namespace: "local".into(),
         with_custom_schedule_id: false,
@@ -185,25 +187,6 @@ async fn elasticsearch_history_path() {
         Handler::noop(),
     );
     run.api = run.api.with_search_attributes(Arc::new(search));
-    Box::pin(
-        run.api
-            .start_workflow_execution(api::StartWorkflowExecutionRequest {
-                namespace_id: LOCAL_NS.into(),
-                attempt: 1,
-                start_request: Some(frontend::StartWorkflowExecutionRequest {
-                    workflow_id: "peer".into(),
-                    request_id: "peer-start".into(),
-                    task_queue: Some(queue()),
-                    workflow_type: Some(WorkflowType {
-                        name: "type".into(),
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-    )
-    .await
-    .unwrap();
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -251,7 +234,7 @@ async fn elasticsearch_history_path() {
         shadow_read: Property::fixed(false),
         secondary_writing_mode: Property::fixed("off".to_owned()),
     };
-    let starts = run.host.store.tasks(Category::VISIBILITY);
+    let starts = run.persisted(Category::VISIBILITY).await;
     assert_eq!(starts.len(), 2);
     assert!(
         starts
@@ -307,6 +290,7 @@ async fn elasticsearch_history_path() {
     assert_eq!(peer_doc["_version"], peer.task_id);
     let upsert = {
         let mut run = executor.run.write().await;
+        run.complete_visibility(&[&start,&peer]).await;
         snapshot(&run, "start", &start, &client).await;
         let (_, token) = run.poll().await;
         let attr = UpsertWorkflowSearchAttributesCommandAttributes {
@@ -327,9 +311,7 @@ async fn elasticsearch_history_path() {
         )
         .await
         .unwrap();
-        run.host
-            .store
-            .tasks(Category::VISIBILITY)
+        run.persisted(Category::VISIBILITY).await
             .into_iter()
             .find(|t| matches!(t.kind, TaskKind::UpsertVisibility))
             .unwrap()
@@ -337,18 +319,18 @@ async fn elasticsearch_history_path() {
     submit(&workers, &ctx, vec![upsert.clone()]).await;
     let close = {
         let mut run = executor.run.write().await;
+        run.complete_visibility(&[&upsert]).await;
         snapshot(&run, "upsert", &upsert, &client).await;
         run.host.time.advance(Duration::from_secs(3));
         run.close().await;
-        run.host
-            .store
-            .tasks(Category::VISIBILITY)
+        run.persisted(Category::VISIBILITY).await
             .into_iter()
             .find(|t| matches!(t.kind, TaskKind::CloseVisibility { .. }))
             .unwrap()
     };
     submit(&workers, &ctx, vec![close.clone()]).await;
     let run = executor.run.read().await;
+    run.complete_visibility(&[&close]).await;
     snapshot(&run, "close", &close, &client).await;
     assert_eq!(lock(&executor.attempts).len(), 5);
     assert_eq!(lock(&transport.batches).len(), 4);

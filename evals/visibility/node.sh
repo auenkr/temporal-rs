@@ -67,7 +67,24 @@ compare_frontends() {
   mv results/frontend.addr "results/$label.addr.done"
   mv results/frontend.stop "results/$label.stop.done"
 }
+# Stop the first History process with unconsumed tasks in the pinned Temporal schema.
+pg_history() {
+  PGPASSWORD=disposable psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d history_eval "$@"
+}
+pg_history -q -f go/schema/postgresql/v12/temporal/schema.sql
+(cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-history --lib \
+  shard::tests::queues::elasticsearch_history::seed_pending_visibility -- --exact --nocapture | tee ../results/history-seed.log)
+pg_history -Atc 'SELECT task_id FROM visibility_tasks WHERE shard_id=1 ORDER BY task_id' >results/pending.ids
+test "$(wc -l <results/pending.ids)" -eq 2
+seed_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
+curl -fsS "$base/temporal_visibility_v1_eval_history_rust/_count" | jq -e '.count == 0'
 HISTORY_FRONTEND=1 compare_frontends history-frontend
+recovered_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
+test "$recovered_range" -gt "$seed_range"
+test "$(pg_history -Atc 'SELECT count(*) FROM visibility_tasks WHERE shard_id=1')" -eq 0
+grep -Fx "$(cat results/start.task)" results/pending.ids
+grep -F "tasks=[$(paste -sd, results/pending.ids | sed 's/,/, /g')]" results/history-rust.log
+echo "PostgreSQL shard reacquired range $seed_range -> $recovered_range, pending visibility tasks 2 -> 0" | tee results/recovery.log
 grep -F "History to both Frontends close" results/history-frontend-go.log
 test -s results/close.pb
 cp evals/visibility/history.go.inc "go/$pkg/history_eval_test.go"

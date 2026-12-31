@@ -11,4 +11,8 @@ sed -i '/^name = "temporal-history"$/,/^]$/ {
  / "prost-types",/a\ "reqwest",
  / "temporal-persistence",/a\ "temporal-persistence-visibility",
 }' Cargo.lock
+# Use the acquired shard for transfer reads in the isolated lifecycle fixture.
+workflow="$history/src/shard/tests/workflow_tasks.rs"
+cat evals/elasticsearch_postgres.rs >> "$workflow"
+sed -i 's/fn last_transfer(&self)/async fn last_transfer(\&self)/;s/self.host.store.tasks(Category::TRANSFER)/self.persisted(Category::TRANSFER).await/;s/self.last_transfer();/self.last_transfer().await;/' "$workflow"
 cargo test --locked -p temporal-history --lib --no-run
