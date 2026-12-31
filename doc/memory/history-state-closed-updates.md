@@ -267,6 +267,35 @@ Replay 102 preserved SQL row identities and fetched no additional history.
 The direct RPC fixture explicitly redelivers the snapshot. It does not
 exercise automatic queue retry scheduling or persist a deferred snapshot.
 
+## Automatic LOW queue retry and receiver restart
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-queue`.
+The isolated fixture uses a pinned Go sender and compares Go and Rust
+standby History. With no persisted reader, Go's `catchupBeginWatermark`
+starts at the current queue end. [The first setup](https://github.com/auenkr/temporal-rs/actions/runs/52946449015)
+generated the task too early. Open both tiered lanes before generating
+one forced terminal snapshot. Advance HIGH past ordinary history while
+leaving LOW at the snapshot task. Release the standby stream once. The
+fixture never calls ReplicateWorkflowState or resends the task itself.
+
+[Focused run 52947594527](https://github.com/auenkr/temporal-rs/actions/runs/52947594527)
+at `7e93a9e0c` passed 27 Rust tests and both receiver comparisons.
+For task 1048659 the initial overall, HIGH and LOW positions were 1048659,
+1048660 and 1048659. Rust received the same task on two streams while
+the middle history returned NotFound. No execution, owner or history rows
+appeared and the durable checkpoint stayed at the task. Restoring source
+access alone let the third stream commit and acknowledge it. The existing
+receiver reconnect loop sufficed. No production retry change was needed.
+
+**Remaining Go divergence.** Go skips the middle proof read and committed
+on delivery one. Rust requires that proof and leaves LOW pending during
+the outage. An indefinitely missing middle can therefore delay Rust
+progress. Both receivers retained the terminal owner, exact history,
+update pointer and failure after restarting standby History. A fresh
+stream acknowledged past the task without another delivery, history
+fetch or change to SQL row identities. Restart was after durable progress.
+Restart during the outage and Rust senders were outside this comparison.
+
 ## Remaining recovery priorities
 
 1. These comparisons use explicit run IDs. Omitted-run lookup, chains
