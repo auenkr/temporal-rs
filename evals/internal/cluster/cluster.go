@@ -196,7 +196,7 @@ func (c *Cluster) launch(service string) error {
 	if service == "matching" && os.Getenv("EVALS_SCENARIO") == "rename_rpc" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "DYNAMIC_CONFIG_FILE_PATH="+os.Getenv("RENAME_CONFIG"))
 	}
-	if scenario := os.Getenv("EVALS_SCENARIO"); service == "history" && c.UnavailableCompletion != "" && (scenario == "scheduler_delivery_retry" || scenario == "scheduler_delivery_lost_ack" || scenario == "scheduler_delivery_terminal") {
+	if scenario := os.Getenv("EVALS_SCENARIO"); service == "history" && c.UnavailableCompletion != "" && (scenario == "scheduler_delivery_retry" || scenario == "scheduler_delivery_lost_ack" || scenario == "scheduler_delivery_terminal" || scenario == "scheduler_delivery_repeated") {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_UNAVAILABLE_COMPLETION="+c.UnavailableCompletion)
 	}
 	if service == "history" && c.BlockSchedulerDispatch {

@@ -70,6 +70,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	outage := strings.HasPrefix(id, "retry-delivery-")
 	lostAck := outage && os.Getenv("EVALS_SCENARIO") == "scheduler_delivery_lost_ack"
 	terminal := outage && os.Getenv("EVALS_SCENARIO") == "scheduler_delivery_terminal"
+	repeated := outage && os.Getenv("EVALS_SCENARIO") == "scheduler_delivery_repeated"
 	chain := recovery != "" && !outage
 	reverse := strings.HasPrefix(id, "chain-reverse-")
 	due := strings.HasPrefix(id, "chain-due-concurrent-")
@@ -362,7 +363,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		if backoff == nil {
 			return verifySuccess(cb, 1)
 		}
-		if err := verifySuccess(cb, 2); err != nil {
+		if err := verifySuccess(cb, backoff.Attempt+1); err != nil {
 			return err
 		}
 		if !proto.Equal(cb.Callback, backoff.Callback) || !proto.Equal(cb.RegistrationTime, backoff.RegistrationTime) ||
@@ -423,15 +424,20 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		return pendingSchedulerDelivery(ctx, env, ns, id, start, saved)
 	}
 	owners := []string{original, original, cluster.Go}
+	recoveryPhase := 1
 	if outage {
 		owners = []string{original, recovery, cluster.Go}
+	}
+	if repeated {
+		owners = []string{original, recovery, original, cluster.Go}
+		recoveryPhase = 2
 	}
 	if early || concurrent {
 		owners = []string{recovery, recovery, cluster.Go}
 	}
 	var failed *callbackpb.CallbackState
 	for phase, owner := range owners {
-		if outage && phase == 0 {
+		if outage && phase < recoveryPhase {
 			env.Cluster.UnavailableCompletion = start.RequestId
 		}
 		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
@@ -452,7 +458,10 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					})
 				}
 				if outage {
-					backoff, err = awaitSchedulerBackoff(ctx, env, ns, start, pending)
+					backoff, err = awaitSchedulerBackoff(ctx, env, ns, start, pending, nil)
+					if err == nil && repeated {
+						return checkRepeatedFailure(owner, backoff, nil)
+					}
 					if err == nil && lostAck {
 						fmt.Printf("scheduler committed before replacement owner=%s run=%s close=%v request=%s\n", owner, finished.RunId, finished.Completed.CloseTime.AsTime(), finished.RequestId)
 					}
@@ -486,13 +495,26 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				fmt.Printf("scheduler terminal preserved owner=%s phase=%d run=%s attempts=1 tasks=0 effects=0 at=%v\n", owner, phase, start.RunId, time.Now().UTC())
 				return nil
 			}
-			if outage && phase == 1 {
+			if outage && phase > 0 && phase <= recoveryPhase {
 				if err := pending(backoff); err != nil {
 					return err
 				}
 				fmt.Printf("scheduler retry preserved owner=%s request=%s due=%v now=%v\n", owner, start.RequestId, backoff.NextAttemptScheduleTime.AsTime(), time.Now().UTC())
+				if repeated && phase < recoveryPhase {
+					for backoff.Attempt < 3 {
+						previous := backoff
+						backoff, err = awaitSchedulerBackoff(ctx, env, ns, start, pending, previous)
+						if err != nil {
+							return err
+						}
+						if err := checkRepeatedFailure(owner, backoff, previous); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
 			}
-			if phase == 0 || outage && phase == 1 {
+			if phase == 0 || outage && phase == recoveryPhase {
 				if err := eventually(ctx, 40*time.Second, check); err != nil {
 					return err
 				}
@@ -500,7 +522,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			if err := check(); err != nil {
 				return err
 			}
-			if lostAck && phase == 1 {
+			if (lostAck || repeated) && phase == recoveryPhase {
 				cb, err := drainCallback(ctx, ns, env.Client.GetWorkflow(ctx, start.WorkflowId, start.RunId))
 				if err != nil {
 					return err
@@ -523,7 +545,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			if err := singleSchedulerTarget(ctx, ns, id); err != nil {
 				return err
 			}
-			if phase == 2 {
+			if phase == len(owners)-1 {
 				if due {
 					if err := checkDue(finished); err != nil {
 						return err
@@ -602,7 +624,38 @@ func pendingSchedulerDelivery(ctx context.Context, env *Env, ns, id string, star
 	return nil
 }
 
-func awaitSchedulerBackoff(ctx context.Context, env *Env, ns string, start *schedulespb.BufferedStart, pending func(*callbackpb.CallbackState) error) (*callbackpb.CallbackState, error) {
+func checkRepeatedFailure(owner string, cb, previous *callbackpb.CallbackState) error {
+	failure := cb.GetLastAttemptFailure()
+	ref, err := uuid.Parse(strings.TrimPrefix(failure.GetMessage(), "internal error, reference-id: "))
+	if err != nil || failure.GetMessage() != "internal error, reference-id: "+ref.String() ||
+		failure.GetApplicationFailureInfo() == nil || failure.GetApplicationFailureInfo().GetNonRetryable() {
+		return fmt.Errorf("expected opaque retryable callback error: %v", failure)
+	}
+	if previous != nil && (previous.LastAttemptFailure.Message == failure.Message ||
+		!proto.Equal(previous.Callback, cb.Callback) || !proto.Equal(previous.RegistrationTime, cb.RegistrationTime) ||
+		cb.LastAttemptCompleteTime.AsTime().Before(previous.NextAttemptScheduleTime.AsTime())) {
+		return fmt.Errorf("early retry or changed callback: %v -> %v", previous, cb)
+	}
+	interval := 12 * time.Second
+	if cb.Attempt > 1 {
+		interval = 18 * time.Second
+	}
+	delay := cb.NextAttemptScheduleTime.AsTime().Sub(cb.LastAttemptCompleteTime.AsTime())
+	if delay < interval*4/5 || delay > interval {
+		return fmt.Errorf("attempt %d delay %v outside jitter range for %v", cb.Attempt, delay, interval)
+	}
+	fmt.Printf("scheduler retry owner=%s attempt=%d delay=%v interval=%v reference=%s\n", owner, cb.Attempt, delay, interval, ref)
+	return nil
+}
+
+func awaitSchedulerBackoff(ctx context.Context, env *Env, ns string, start *schedulespb.BufferedStart, pending func(*callbackpb.CallbackState) error, previous *callbackpb.CallbackState) (*callbackpb.CallbackState, error) {
+	if previous != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Until(previous.NextAttemptScheduleTime.AsTime())):
+		}
+	}
 	var saved *callbackpb.CallbackState
 	err := eventually(ctx, 50*time.Second, func() error {
 		cb, err := drainCallback(ctx, ns, env.Client.GetWorkflow(ctx, start.WorkflowId, start.RunId))
@@ -610,7 +663,7 @@ func awaitSchedulerBackoff(ctx context.Context, env *Env, ns string, start *sche
 			return err
 		}
 		if cb.RequestId != start.RequestId || cb.GetStatus() != callbackpb.CALLBACK_STATUS_BACKING_OFF ||
-			cb.Attempt != 1 || cb.LastAttemptFailure == nil || cb.LastAttemptCompleteTime == nil ||
+			cb.Attempt != previous.GetAttempt()+1 || cb.LastAttemptFailure == nil || cb.LastAttemptCompleteTime == nil ||
 			cb.NextAttemptScheduleTime == nil || !cb.NextAttemptScheduleTime.AsTime().After(cb.LastAttemptCompleteTime.AsTime()) {
 			return fmt.Errorf("waiting for durable scheduler backoff: %v", cb)
 		}

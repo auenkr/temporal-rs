@@ -54,19 +54,6 @@ impl Delivery {
                 .await;
             return Ok(match response {
                 Ok(_) => CallbackOutcome::Succeeded,
-                Err(status)
-                    if matches!(
-                        status.code(),
-                        tonic::Code::Unavailable
-                            | tonic::Code::DeadlineExceeded
-                            | tonic::Code::ResourceExhausted
-                            | tonic::Code::Aborted
-                            | tonic::Code::Internal
-                            | tonic::Code::Unknown
-                    ) =>
-                {
-                    CallbackOutcome::Retryable(status.to_string())
-                }
                 Err(status) => {
                     let reference_id = uuid::Uuid::new_v4();
                     tracing::error!(
@@ -74,7 +61,16 @@ impl Delivery {
                         code = ?status.code(),
                         "failed to complete Nexus operation"
                     );
-                    CallbackOutcome::Failed(format!("internal error, reference-id: {reference_id}"))
+                    let message = format!("internal error, reference-id: {reference_id}");
+                    match status.code() {
+                        tonic::Code::Unavailable
+                        | tonic::Code::DeadlineExceeded
+                        | tonic::Code::ResourceExhausted
+                        | tonic::Code::Aborted
+                        | tonic::Code::Internal
+                        | tonic::Code::Unknown => CallbackOutcome::Retryable(message),
+                        _ => CallbackOutcome::Failed(message),
+                    }
                 }
             });
         }
