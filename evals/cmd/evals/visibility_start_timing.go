@@ -50,7 +50,7 @@ func (startTimingHandler) HandleRPC(ctx context.Context, event stats.RPCStats) {
 
 // The HTTP client waits for the paced gRPC call, and the gRPC client waits
 // for a connected HTTP socket. Measure the actual client events separately.
-func (s *standaloneTargets) raceStart(ctx context.Context, api wf.WorkflowServiceClient, ns string, ack *wf.RespondNexusTaskCompletedRequest) error {
+func (s *standaloneTargets) raceWorkerAck(ctx context.Context, api wf.WorkflowServiceClient, ns, kind string, ack *wf.RespondNexusTaskCompletedRequest) error {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	t := &startTiming{origin: time.Now(), httpReady: make(chan struct{}, 1), rpcReady: make(chan struct{})}
@@ -78,14 +78,14 @@ func (s *standaloneTargets) raceStart(ctx context.Context, api wf.WorkflowServic
 		cancel()
 	}
 	if callbackErr := <-done; err != nil || callbackErr != nil {
-		return fmt.Errorf("concurrent start acknowledgment: %v, callback: %v", err, callbackErr)
+		return fmt.Errorf("concurrent %s acknowledgment: %v, callback: %v", kind, err, callbackErr)
 	}
 	hs, hr := t.httpSent.Load(), t.httpReply.Load()
 	gs, gr := t.rpcSent.Load(), t.rpcReply.Load()
 	if hs <= 0 || gs <= 0 || hr <= hs || gr <= gs {
 		return fmt.Errorf("missing or invalid client timings: HTTP %d..%d gRPC %d..%d", hs, hr, gs, gr)
 	}
-	fmt.Printf("Nexus start timing failed=%t HTTP_ns=%d..%d gRPC_ns=%d..%d client_overlap=%t\n",
-		s.failedNexus, hs, hr, gs, gr, hs < gr && gs < hr)
+	fmt.Printf("Nexus %s timing failed=%t HTTP_ns=%d..%d gRPC_ns=%d..%d client_overlap=%t\n",
+		kind, s.failedNexus, hs, hr, gs, gr, hs < gr && gs < hr)
 	return nil
 }

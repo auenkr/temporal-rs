@@ -114,7 +114,7 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 		Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: success}},
 	}
 	if s.concurrentStart {
-		if err := s.raceStart(ctx, api, ns, ack); err != nil {
+		if err := s.raceWorkerAck(ctx, api, ns, "start", ack); err != nil {
 			return err
 		}
 	} else if _, err := api.RespondNexusTaskCompleted(ctx, ack); err != nil {
@@ -148,11 +148,48 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 	if s.raceCallbacks {
 		return s.raceNexusCallbacks(ctx, ns)
 	}
-	if err := s.deliverCallback(ctx, ns, false); err != nil {
+	if s.cancelAckRace {
+		if err := s.raceCancelAck(ctx, api, ns, queue, worker); err != nil {
+			return err
+		}
+	} else if err := s.deliverCallback(ctx, ns, false); err != nil {
 		return err
 	}
 	if !s.failedNexus {
 		fmt.Printf("Activity and async Nexus completed through %s frontend\n", writer)
+	}
+	return nil
+}
+
+const visibilityCancelReason = "visibility cancellation race"
+
+// Acknowledging a cancellation request does not decide the operation result.
+// Require a real cancel task before releasing its response alongside completion.
+func (s *standaloneTargets) raceCancelAck(ctx context.Context, api wf.WorkflowServiceClient, ns string, queue *taskqueuepb.TaskQueue, worker string) error {
+	request := &wf.RequestCancelNexusOperationExecutionRequest{
+		Namespace: ns, OperationId: "target-0", RunId: s.nexus[0],
+		RequestId: "cancel-" + s.nexus[0], Reason: visibilityCancelReason,
+	}
+	if _, err := api.RequestCancelNexusOperationExecution(ctx, request); err != nil {
+		return fmt.Errorf("request cancellation: %w", err)
+	}
+	task, err := api.PollNexusTaskQueue(ctx, &wf.PollNexusTaskQueueRequest{
+		Namespace: ns, Identity: worker, TaskQueue: queue,
+	})
+	cancel := task.GetRequest().GetCancelOperation()
+	if err != nil || len(task.GetTaskToken()) == 0 || cancel.GetOperationToken() != visibilityOperationToken ||
+		cancel.GetService() != "Eval" || cancel.GetOperation() != "Standalone" {
+		return fmt.Errorf("expected dispatched cancellation for target-0: %v %v", cancel, err)
+	}
+	ack := &wf.RespondNexusTaskCompletedRequest{
+		Namespace: ns, Identity: worker, TaskToken: task.TaskToken, PollerGroupId: task.PollerGroupId,
+		Response: &nexuspb.Response{Variant: &nexuspb.Response_CancelOperation{CancelOperation: &nexuspb.CancelOperationResponse{}}},
+	}
+	if err := s.raceWorkerAck(ctx, api, ns, "cancel", ack); err != nil {
+		return err
+	}
+	if _, err := api.RequestCancelNexusOperationExecution(ctx, request); err != nil {
+		return fmt.Errorf("same-ID cancellation replay after callback: %w", err)
 	}
 	return nil
 }
@@ -323,12 +360,15 @@ func (s *standaloneTargets) closedPair(ctx context.Context, api wf.WorkflowServi
 			out.activity, out.nexus = a, n
 		}
 	}
-	if s.raceCallbacks || s.earlyCallback || s.concurrentStart {
+	if s.raceCallbacks || s.earlyCallback || s.concurrentStart || s.cancelAckRace {
 		loser := "Failed"
 		if s.failedNexus {
 			loser = "Completed"
 		}
 		query := fmt.Sprintf("TemporalOperationId = 'target-0' and ExecutionStatus = '%s'", loser)
+		if s.cancelAckRace {
+			query = fmt.Sprintf("TemporalOperationId = 'target-0' and ExecutionStatus IN ('%s', 'Canceled')", loser)
+		}
 		list, err := api.ListNexusOperationExecutions(ctx, &wf.ListNexusOperationExecutionsRequest{Namespace: ns, Query: query, PageSize: 5})
 		if err != nil || len(list.GetOperations()) != 0 {
 			return nil, fmt.Errorf("losing status %s list: %v %v", loser, list, err)

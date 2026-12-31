@@ -80,6 +80,7 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	targets := standaloneTargets{
 		failedNexus:     failed,
 		raceCallbacks:   os.Getenv("CHASM_RACE") == "true",
+		cancelAckRace:   os.Getenv("CHASM_CONCURRENT_CANCEL") == "true",
 		concurrentStart: os.Getenv("CHASM_CONCURRENT_START") == "true",
 		earlyCallback:   os.Getenv("CHASM_EARLY") == "true",
 	}
@@ -184,6 +185,13 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 		})
 		if err != nil || desc.GetRunId() != targets.nexus[0] {
 			return fmt.Errorf("Go describe after duplicate: %v %v", desc, err)
+		}
+		if targets.cancelAckRace {
+			info := desc.GetInfo().GetCancellationInfo()
+			if info.GetReason() != visibilityCancelReason {
+				return fmt.Errorf("missing durable cancellation request: %v", info)
+			}
+			fmt.Printf("Cancellation after callback failed=%t state=%s attempt=%d\n", targets.failedNexus, info.GetState(), info.GetAttempt())
 		}
 		if targets.failedNexus {
 			if desc.GetInfo().GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_FAILED || desc.GetFailure().GetMessage() != "visibility failure" || desc.GetResult() != nil {
