@@ -11,6 +11,7 @@ import (
 	enums "go.temporal.io/api/enums/v1"
 	history "go.temporal.io/api/history/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	versions "go.temporal.io/server/api/history/v1"
 	hs "go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common/tasktoken"
 	"google.golang.org/grpc/codes"
@@ -19,7 +20,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func timerPromotion(ctx context.Context, active, standby *restoreCluster, clients []hs.HistoryServiceClient, name, ns string) error {
+func timerPromotion(ctx context.Context, active, standby *restoreCluster, clients []hs.HistoryServiceClient, name, ns string, overdue bool) error {
 	source, target := clients[0], clients[1]
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "timer-promotion-")
@@ -29,8 +30,15 @@ func timerPromotion(ctx context.Context, active, standby *restoreCluster, client
 		return err
 	}
 	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
-	stream := &adminRound{ctx: ctx, workflow: req.WorkflowId, forward: run.RunId, version: 2, ready: make(chan struct{}), done: make(chan error, 1)}
-	stream.tip.Store(6)
+	prefix, oldStart, fireID := int64(6), int64(7), int64(9)
+	delay := 20 * time.Second
+	if overdue {
+		prefix, oldStart, fireID = 5, 8, 6
+		delay = 5 * time.Second
+	}
+	closeID := fireID + 4
+	stream := &adminRound{ctx: ctx, workflow: req.WorkflowId, forward: run.RunId, version: 2, timerClose: closeID, ready: make(chan struct{}), done: make(chan error, 1)}
+	stream.tip.Store(prefix)
 	select {
 	case standby.adminRounds <- stream:
 	case <-time.After(30 * time.Second):
@@ -48,24 +56,30 @@ func timerPromotion(ctx context.Context, active, standby *restoreCluster, client
 	if err != nil || task.GetStartedEventId() != 3 || !proto.Equal(task.GetWorkflowExecution(), run) {
 		return fmt.Errorf("initial timer task: %v %v", task, err)
 	}
-	timer := &command.StartTimerCommandAttributes{TimerId: uuid.NewString(), StartToFireTimeout: durationpb.New(20 * time.Second)}
+	timer := &command.StartTimerCommandAttributes{TimerId: uuid.NewString(), StartToFireTimeout: durationpb.New(delay)}
 	begin := &command.Command{CommandType: enums.COMMAND_TYPE_START_TIMER, Attributes: &command.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: timer}}
 	_, err = active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
-		Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken, Commands: []*command.Command{begin}, ForceCreateNewWorkflowTask: true,
+		Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken, Commands: []*command.Command{begin}, ForceCreateNewWorkflowTask: !overdue,
 	})
 	if err != nil {
 		return fmt.Errorf("start timer: %w", err)
 	}
 	old, err := active.workflow.PollWorkflowTaskQueue(ctx, poll)
-	if err != nil || old.GetStartedEventId() != 7 || !proto.Equal(old.GetWorkflowExecution(), run) {
+	if err != nil || old.GetStartedEventId() != oldStart || !proto.Equal(old.GetWorkflowExecution(), run) {
 		return fmt.Errorf("withheld timer task: %v %v", old, err)
 	}
 	h, err := fullLocalHistory(ctx, active.workflow, name, run)
-	if err != nil || len(h.GetEvents()) != 7 || h.Events[4].GetTimerStartedEventAttributes().GetTimerId() != timer.TimerId || h.Events[6].Version != 1 {
+	if err != nil || int64(len(h.GetEvents())) != oldStart || h.Events[4].GetTimerStartedEventAttributes().GetTimerId() != timer.TimerId || h.Events[oldStart-1].Version != 1 {
 		return fmt.Errorf("timer prefix: %v %v", h, err)
 	}
 	due := h.Events[4].EventTime.AsTime().Add(timer.StartToFireTimeout.AsDuration())
-	for _, batch := range [][]*history.HistoryEvent{h.Events[:2], h.Events[2:3], h.Events[3:6]} {
+	if overdue {
+		fire := h.Events[5].GetTimerFiredEventAttributes()
+		if time.Now().Before(due) || fire.GetTimerId() != timer.TimerId || fire.GetStartedEventId() != 5 || h.Events[5].Version != 1 || h.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
+			return fmt.Errorf("missing old timer fire: %v", h)
+		}
+	}
+	for _, batch := range [][]*history.HistoryEvent{h.Events[:2], h.Events[2:3], h.Events[3:prefix]} {
 		if err := deliverOwnerBatch(ctx, target, ns, run, batch, nil); err != nil {
 			return fmt.Errorf("timer prefix at %d: %w", batch[0].EventId, err)
 		}
@@ -81,7 +95,7 @@ func timerPromotion(ctx context.Context, active, standby *restoreCluster, client
 		}
 		return nil
 	}
-	if err := check(ctx, target, 7, true); err != nil {
+	if err := check(ctx, target, prefix+1, true); err != nil {
 		return err
 	}
 	if err := promoteValidity(ctx, active, standby, clients, name, ns, req.WorkflowId); err != nil {
@@ -113,43 +127,64 @@ func timerPromotion(ctx context.Context, active, standby *restoreCluster, client
 		}
 		return nil
 	}
-	if err := complete(6); err != nil {
-		return err
-	}
-	if err := check(ctx, target, 9, true); err != nil {
-		return err
+	if !overdue {
+		if err := complete(6); err != nil {
+			return err
+		}
+		if err := check(ctx, target, 9, true); err != nil {
+			return err
+		}
 	}
 	if err := awaitRestoreFor(ctx, 45*time.Second, "promoted timer fired once", func(call context.Context) error {
-		return check(call, target, 11, false)
+		return check(call, target, fireID+2, false)
 	}); err != nil {
 		return err
 	}
 	finish := &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
 		Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}}
-	if err := complete(10, finish); err != nil {
+	if err := complete(fireID+1, finish); err != nil {
 		return err
 	}
 	winner, err := fullLocalHistory(ctx, standby.workflow, name, run)
-	if err != nil || len(winner.GetEvents()) != 13 || !proto.Equal(&history.History{Events: winner.Events[:6]}, &history.History{Events: h.Events[:6]}) {
+	if err != nil || int64(len(winner.GetEvents())) != closeID || !proto.Equal(&history.History{Events: winner.Events[:prefix]}, &history.History{Events: h.Events[:prefix]}) {
 		return fmt.Errorf("timer winner: %v %v", winner, err)
 	}
-	fire := winner.Events[8].GetTimerFiredEventAttributes()
-	if fire.GetTimerId() != timer.TimerId || fire.GetStartedEventId() != 5 || winner.Events[8].EventTime.AsTime().Before(due) || winner.Events[9].GetWorkflowTaskScheduledEventAttributes() == nil || winner.Events[12].GetWorkflowExecutionCompletedEventAttributes() == nil {
+	fire := winner.Events[fireID-1].GetTimerFiredEventAttributes()
+	if fire.GetTimerId() != timer.TimerId || fire.GetStartedEventId() != 5 || winner.Events[fireID-1].EventTime.AsTime().Before(due) || winner.Events[fireID].GetWorkflowTaskScheduledEventAttributes() == nil || winner.Events[closeID-1].GetWorkflowExecutionCompletedEventAttributes() == nil {
 		return fmt.Errorf("unexpected timer outcome: %v", winner)
 	}
-	for i, event := range winner.Events[6:] {
-		if event.EventId != int64(i+7) || event.Version != 2 || (i != 2 && event.GetTimerFiredEventAttributes() != nil) {
+	for i, event := range winner.Events[prefix:] {
+		if event.EventId != int64(i)+prefix+1 || event.Version != 2 || (event.EventId != fireID && event.GetTimerFiredEventAttributes() != nil) {
 			return fmt.Errorf("unexpected promoted event: %v", event)
 		}
 	}
-	if err := check(ctx, target, 14, false); err != nil {
+	if err := check(ctx, target, closeID+1, false); err != nil {
 		return err
 	}
-	return awaitRestoreFor(ctx, 35*time.Second, "verified one timer fire and automatic 13-event convergence", func(call context.Context) error {
+	if err := awaitRestoreFor(ctx, 35*time.Second, "verified one timer fire and automatic convergence", func(call context.Context) error {
 		got, err := fullLocalHistory(call, active.workflow, name, run)
-		if err != nil || !proto.Equal(got, winner) || stream.tip.Load() != 13 || stream.last.Load() <= 0 || stream.ack.Load() <= stream.last.Load() {
+		if err != nil || !proto.Equal(got, winner) || stream.tip.Load() != closeID || stream.last.Load() <= 0 || stream.ack.Load() <= stream.last.Load() {
 			return fmt.Errorf("timer stream tip=%d task=%d ack=%d stored=%d: %v", stream.tip.Load(), stream.last.Load(), stream.ack.Load(), len(got.GetEvents()), err)
 		}
-		return check(call, source, 14, false)
-	})
+		return check(call, source, closeID+1, false)
+	}); err != nil || !overdue {
+		return err
+	}
+	for _, batch := range [][]*history.HistoryEvent{winner.Events[5:7], winner.Events[7:8], winner.Events[8:]} {
+		data, err := proto.Marshal(&history.History{Events: batch})
+		if err != nil {
+			return err
+		}
+		_, err = source.ReplicateEventsV2(ctx, &hs.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: run,
+			VersionHistoryItems: []*versions.VersionHistoryItem{{EventId: 5, Version: 1}, {EventId: batch[len(batch)-1].EventId, Version: 2}},
+			Events:              &common.DataBlob{EncodingType: enums.ENCODING_TYPE_PROTO3, Data: data}})
+		if err != nil {
+			return fmt.Errorf("duplicate timer batch %d: %w", batch[0].EventId, err)
+		}
+	}
+	got, err := fullLocalHistory(ctx, active.workflow, name, run)
+	if err != nil || !proto.Equal(got, winner) {
+		return fmt.Errorf("timer replay changed history: %v %v", got, err)
+	}
+	return check(ctx, source, closeID+1, false)
 }

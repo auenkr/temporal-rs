@@ -204,8 +204,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
-	if tail == "timer-promotion" {
-		return timerPromotion(local, active, standby, clients, name, ns)
+	if tail == "timer-promotion" || tail == "timer-overdue" {
+		return timerPromotion(local, active, standby, clients, name, ns, tail == "timer-overdue")
 	}
 	interrupted := tail == "update-interrupted" || tail == "update-split-interrupted"
 	distributed := tail == "update-distributed-three" || tail == "update-distributed-four"

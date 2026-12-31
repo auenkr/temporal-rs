@@ -34,6 +34,7 @@ type adminRound struct {
 	replayID    int64
 	forward     string
 	version     int64
+	timerClose  int64
 	tip         atomic.Int64
 	stopAtStart bool
 	startEvent  *history.HistoryEvent
@@ -203,7 +204,7 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 							r.startEvent = event
 							r.last.Store(task.SourceTaskId)
 						}
-						if event.EventId == 13 && event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED {
+						if (event.EventId == 13 || event.EventId == r.timerClose) && event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED {
 							r.last.Store(task.SourceTaskId)
 						}
 					}
