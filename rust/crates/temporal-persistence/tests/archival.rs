@@ -369,7 +369,10 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path,
             assert_eq!(reads, blob.body.len());
             assert_eq!(fs::read(&progress.0).unwrap(), completed);
             assert_eq!(&log("heads")[heads..], suffix);
-            assert_eq!(&log("gets")[gets + prefix.len()..], [prefix, suffix].concat());
+            assert_eq!(
+                &log("gets")[gets + prefix.len()..],
+                [prefix, suffix].concat()
+            );
             read.next_page_token = Some(&token);
             read.page_size = blob.body.len() as i64 - 2;
             let tail = provider.read(uri.into(), read).await.unwrap();
