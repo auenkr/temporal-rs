@@ -58,3 +58,36 @@ fields in both casing orders, Matching delivered the first wire value to
 a real worker and the echo returned HTTP 200. These HTTP results are
 separate from protobuf map behavior. HTTP/2 was outside this comparison.
 No production rule or byte limit changed.
+
+## Native HTTP/2 dispatch
+
+For a focused reproduction, source evals/scripts/nexus-header-h2.sh in
+the live_business_ids Actions job immediately before namespace-smoke.
+Remove the disposable nexus-header-tls directory on exit. The script
+sets nexusoperation.limit.header.size to 8192 and rejectedHeaderPrefixes
+to ["İ-"]. The existing plaintext gRPC starts and HTTP/1.1 controls run
+before replacing just the public Frontend with Go and then Rust using
+a one-day loopback certificate. Both the worker gRPC client and HTTP/2
+client verify that certificate. No proxy or plaintext h2c is involved.
+
+The ordinary HTTP/2 client lowercases valid field names before encoding.
+Header.Add with X-Case and x-case builds one ordered slice, so this path
+tests repeated values. The separate malformed-name probe writes literal
+HPACK fields on fresh ALPN h2 connections. It requires PROTOCOL_ERROR
+on stream 1 or on the connection. A timeout, EOF or HTTP error response
+does not count. The valid control uses the Nexus timeout error body to
+prove that the handler ran.
+
+[Focused run 52979981786](https://github.com/auenkr/temporal-rs/actions/runs/52979981786)
+checked out b50ab51d6 via verification commit c2fa8bcbe. Both Frontends
+rejected literal X-Case, x-İ and x bad at the protocol layer. Valid h2
+requests reached the timeout marker (HTTP 400). All four repeated-field
+echoes per Frontend returned 200 and delivered the first value plus
+i-probe to the worker. This includes x-case plus its first value totaling
+8192 and 8193 bytes, excluding the second value and other fields.
+
+The standalone gRPC start rejected the prefix and the 8193-byte map
+on both servers. These settings govern operation creation. Applying them
+to incoming HTTP dispatch would break parity. This does not measure the
+transport's maximum header list size. Go vet and formatting passed.
+No production or configuration guard changes were needed.
