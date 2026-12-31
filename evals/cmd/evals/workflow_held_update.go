@@ -52,10 +52,17 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	defer c.Close()
 	w := worker.New(c, id, worker.Options{DisableRegistrationAliasing: true})
 	w.RegisterWorkflowWithOptions(heldCounter, workflow.RegisterOptions{Name: "HeldCounter"})
-	if err := w.Start(); err != nil {
+	started := false
+	startWorker := func() error {
+		err := w.Start()
+		started = err == nil
 		return err
 	}
-	defer w.Stop()
+	defer func() {
+		if started {
+			w.Stop()
+		}
+	}()
 	const accepted = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED
 	const completed = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED
 	const running = enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
@@ -93,13 +100,21 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	if mixed && impl == cluster.Rust {
 		creator = 1
 	}
-	var first peer.Peer
-	initial, err := clients[creator].ExecuteMultiOperation(ctx, req, grpc.Peer(&first))
+	var initial *wf.ExecuteMultiOperationResponse
+	if mixed && impl == "race" {
+		initial, err = raceUpdateCreation(ctx, clients, addresses, req, startWorker)
+	} else {
+		if err := startWorker(); err != nil {
+			return err
+		}
+		var first peer.Peer
+		initial, err = clients[creator].ExecuteMultiOperation(ctx, req, grpc.Peer(&first))
+		if err == nil && (first.Addr == nil || first.Addr.String() != addresses[creator]) {
+			return fmt.Errorf("unexpected creator peer %v", first.Addr)
+		}
+	}
 	if err != nil || len(initial.GetResponses()) != 2 {
 		return fmt.Errorf("initial acceptance: %v %v", initial, err)
-	}
-	if first.Addr == nil || first.Addr.String() != addresses[creator] {
-		return fmt.Errorf("unexpected creator peer %v", first.Addr)
 	}
 	s := initial.Responses[0].GetStartWorkflow()
 	u := initial.Responses[1].GetUpdateWorkflow()

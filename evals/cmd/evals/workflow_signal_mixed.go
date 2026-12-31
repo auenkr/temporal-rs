@@ -89,7 +89,11 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	scenario := "SignalWithStart"
 	if held {
 		scenario = "Update-with-Start"
-		for _, creator := range []string{cluster.Go, cluster.Rust} {
+		creators := []string{cluster.Go, cluster.Rust}
+		if os.Getenv("EVALS_RACE_UPDATE_CREATE") == "true" {
+			creators = []string{"race"}
+		}
+		for _, creator := range creators {
 			if err := runHeldUpdate(ctx, api, ns, creator, true); err != nil {
 				return fmt.Errorf("mixed held update creator=%s: %w", creator, err)
 			}
