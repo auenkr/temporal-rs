@@ -69,3 +69,53 @@ runner usage. Summed job execution was 2,619 s versus 2,013 s in
 Only the default Worker compatibility dispatch was requested. The
 transfer failure path, migration_only selection, reusable caller and
 main cache writes were not separately exercised. No full CI dispatch.
+
+## Balancing the live jobs
+
+In the six-job run the live runners accumulated 1,887 s. The named
+comparison steps accounted for 1,425 s. The other 462 s included
+92 s of downloads, 147 s of Go setup and 69 s of Go builds and schema
+setup, plus checkout, containers, extraction and job overhead. These
+costs repeat per runner. Reducing max-parallel alone would keep every
+setup and could add a second wave of waiting.
+
+Revision 50c51dc95 groups the existing steps on three isolated runners.
+The handoff job also covers DLQ, service schedules and Frontend replay.
+Migration keeps global owners, scanner cron and deployment drainage
+and adds the four Go Frontend CLI pairs. Takeover runs the schedule
+takeover and four Rust Frontend CLI pairs. The short migration mode
+uses handoff and migration, retaining parent close, cancellation, DLQ
+and the four paused migration pairs. The comparison job, SDK producer,
+artifact digest, rebuild commands, caches and aggregate gate are
+unchanged. Using half of the prior setup time suggests roughly 231
+runner seconds saved before cache, queue and test timing variation.
+
+[Missing artifact proof 52943289668](https://github.com/auenkr/temporal-rs/actions/runs/52943289668/job/163914678411)
+used a separate proof-only branch at c070e4d50. The producer provided
+no archive ID or digest. The migration consumer skipped download and
+extraction and ran the same build commands in 377 s. All seven files
+were executable, 124 SDK tests passed (eight ignored) and all four
+live paused migration combinations passed. This exercises the missing
+output case. It does not inject a corrupt archive. The proof branch
+deliberately omits unrelated jobs and should not be integrated.
+
+[Balanced run 52943219559](https://github.com/auenkr/temporal-rs/actions/runs/52943219559)
+passed on attempt one. The three live jobs used verified artifacts.
+Their combined Go logs matched the six-job run exactly by test name
+and multiplicity for 252 starts and 370 PASS lines including grep
+echoes. The SDK library again passed 124 tests with eight ignored.
+The separate compare job and final sdk check passed.
+
+| Measured metric | Six live jobs | Three live jobs |
+| --- | ---: | ---: |
+| Workflow wall time | 17m03s | 18m52s |
+| All jobs, summed execution | 2,619 s | 2,370 s |
+| Live jobs, summed execution | 1,887 s | 1,630 s |
+| Live time outside named comparisons | 462 s | 243 s |
+
+The balanced workflow saved 249 runner seconds (9.5%) and took 109 s
+longer. It retained 10m35s of the prior 12m24s wall-time gain against
+the historical serial median. Runner execution was 17.7% above the
+2,013 s serial reference, down from 30.1%. These are observed runs
+before billing rounding. Queue and cache conditions differed. The
+one-off fallback proof is separate from normal execution costs.
