@@ -87,7 +87,7 @@ func tieredClosedState(ctx context.Context, active, standby *restoreCluster, nam
 		if outcome == "failed" {
 			expectedStatus = api.WORKFLOW_EXECUTION_STATUS_FAILED
 		}
-		run, want, err = closedSnapshotRoot(local, active, name, ns, 1, outcome == "failed")
+		run, want, err = closedSnapshotRoot(local, active, name, ns, 1, outcome == "failed", false, nil)
 		if err != nil {
 			return err
 		}

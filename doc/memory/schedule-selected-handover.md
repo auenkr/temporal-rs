@@ -306,3 +306,58 @@ on December 30, 2026. After restart it handled the persisted 23:00:00 wake
 and the exhausted 23:00:20 wake. Both run IDs remained unchanged on tick
 three, with no extra execution or token increment. Together with run
 52849144891 this covers all four owner pairs for separate timer deliveries.
+
+## Active leader at the next timer
+
+`scheduler_timer_overlap` keeps the workflow worker stopped across the
+History swap and second real wake. Pinned Go appends the new BUFFER_ONE
+action, defers it at attempt -1 and does not charge it until selection.
+The instrumented Rust generator now permits an acknowledged, callback-tracked
+leader exactly one interval earlier, reusing the existing buffer processor.
+The eval requires one execution and one remaining action before starting
+the worker, then checks the deferred action's desired time against the first
+close time and verifies the exhausted third wake.
+
+[Focused Actions run 52858467467](https://github.com/auenkr/temporal-rs/actions/runs/52858467467)
+passed on `bfd36925d` (PostgreSQL, one iteration). Go→Go, Go→Rust and
+Rust→Go each reported `deferred=1 remaining=1 executions=1` at tick two.
+After release the original run and one distinct successor completed with
+no skips. The third wake advanced both watermarks without a third execution
+or another token change. This covers BUFFER_ONE, not SKIP or a full slot
+at the next arrival.
+
+## Active restart and a full BUFFER_ONE slot
+
+`scheduler_timer_full` restarts the same History implementation after tick
+one while the workflow is still active. Tick two occupies the slot. Pinned
+Go's `ProcessBuffer` includes the attempt -1 waiter before new arrivals,
+so ticks three and four increment `OverlapSkipped` without selecting a new
+start. Rust admits a transient third entry only for the instrumented timer
+pair with an acknowledged leader, its original waiter and a later, unstarted
+arrival. The existing buffer processor discards that arrival. The worker
+starts after tick four; tick five checks the exhausted budget.
+
+[Focused Actions run 52862647879](https://github.com/auenkr/temporal-rs/actions/runs/52862647879)
+passed on `bf9af96e0` (PostgreSQL, one iteration). Go→Go and Rust→Rust
+both retained the same active run and tick-two request through ticks two,
+three and four. Skips progressed 0, 1, 2 while executions and remaining
+budget both stayed at one. Release selected the original waiter exactly
+once. Tick five retained both completed run IDs, zero budget and two skips
+without another token increment.
+
+## Queued waiter before cross-owner takeover
+
+`scheduler_timer_queued` delays the History replacement until tick two
+has durably deferred the waiter and armed tick three. Compare the complete
+waiter protobuf immediately after takeover and again after each competing
+arrival. Only this selector gets a five-minute timeout: its candidate runs
+two five-tick sequences at 20-second intervals. Production guards and the
+instrumented Rust scheduler are unchanged.
+
+[Focused Actions run 52866632377](https://github.com/auenkr/temporal-rs/actions/runs/52866632377)
+passed on `f345375f4` (PostgreSQL, one iteration). Go→Rust and Rust→Go
+matched Go→Go. Each replacement saw the original active run and identical
+tick-two waiter. Ticks three and four raised skips to one and two without
+changing that waiter or consuming the remaining action. Release ran the
+original waiter once. Tick five retained exactly two completed executions,
+zero remaining actions and two token increments. The candidate took 210 s.

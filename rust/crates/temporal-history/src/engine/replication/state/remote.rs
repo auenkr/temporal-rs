@@ -6,10 +6,12 @@ use temporal_proto::temporal::api::enums::v1::{
 };
 use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::{
+    SignalExternalWorkflowExecutionInitiatedEventAttributes,
     WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionCanceledEventAttributes,
-    WorkflowExecutionTerminatedEventAttributes, WorkflowExecutionTimedOutEventAttributes,
-    WorkflowTaskCompletedEventAttributes, WorkflowTaskFailedEventAttributes,
-    WorkflowTaskScheduledEventAttributes, WorkflowTaskStartedEventAttributes,
+    WorkflowExecutionSignaledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
+    WorkflowExecutionTimedOutEventAttributes, WorkflowTaskCompletedEventAttributes,
+    WorkflowTaskFailedEventAttributes, WorkflowTaskScheduledEventAttributes,
+    WorkflowTaskStartedEventAttributes,
 };
 use temporal_proto::temporal::server::api::adminservice::v1::GetWorkflowExecutionRawHistoryV2Request;
 use temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState;
@@ -20,8 +22,8 @@ enum RootBatch {
     ChildStart,
     DelayedSchedule,
     TaskStart,
-    CancelRequested,
-    CancelCompletion,
+    InputReceived(i64),
+    InputCompletion(i64),
     TaskCompletion,
     Termination,
     RunTimeout,
@@ -33,10 +35,42 @@ enum RootBatch {
     CronTimeout,
     CronExhausted,
     CronNonRetryable,
+    OutgoingClosed,
     Closed,
 }
 
 impl RootBatch {
+    fn task_input(request: &HistoryEvent, status: WorkflowExecutionStatus) -> Result<()> {
+        match (status, request.event_type()) {
+            (WorkflowExecutionStatus::Canceled, EventType::WorkflowExecutionCancelRequested) => {
+                Self::cancel_request(request)
+            }
+            (
+                WorkflowExecutionStatus::Completed
+                | WorkflowExecutionStatus::Failed
+                | WorkflowExecutionStatus::ContinuedAsNew,
+                EventType::WorkflowExecutionSignaled,
+            ) => {
+                let signal = WorkflowExecutionSignaledEventAttributes::of(request)?;
+                if signal.signal_name.is_empty() {
+                    return Err(Error::unavailable("missing signal name"));
+                }
+                if let Some(sender) = &signal.external_workflow_execution {
+                    let valid = |id: &str| uuid::Uuid::parse_str(id).is_ok_and(|id| !id.is_nil());
+                    if signal.identity != "history-service"
+                        || sender.workflow_id.is_empty()
+                        || !valid(&sender.run_id)
+                        || !valid(&signal.request_id)
+                    {
+                        return Err(Error::unavailable("invalid workflow signal origin"));
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(Error::unavailable("unexpected snapshot task input")),
+        }
+    }
+
     fn cancel_request(request: &HistoryEvent) -> Result<()> {
         let attrs = WorkflowExecutionCancelRequestedEventAttributes::of(request)?;
         match &attrs.external_workflow_execution {
@@ -60,6 +94,58 @@ impl RootBatch {
             WorkflowExecutionStatus::TimedOut => Self::RunTimeout,
             _ => Self::TaskStart,
         }
+    }
+
+    fn check_completion(self, done: &HistoryEvent) -> Result<()> {
+        let task = WorkflowTaskCompletedEventAttributes::of(done)?;
+        let schedule = match self {
+            Self::InputCompletion(id) => id,
+            _ => done.event_id - 2,
+        };
+        let started = done.event_id - 1;
+        if task.scheduled_event_id != schedule || task.started_event_id != started {
+            return Err(Error::unavailable("unexpected snapshot task chain"));
+        }
+        Ok(())
+    }
+
+    fn outgoing_close(
+        self,
+        batch: &[Stored<HistoryEvent>],
+        info: &WorkflowExecutionInfo,
+        namespace: &str,
+    ) -> Result<Self> {
+        let invalid = || Error::invalid_argument("invalid outgoing signal snapshot");
+        let [done, initiated, close] = batch else {
+            return Err(invalid());
+        };
+        if self != Self::TaskCompletion
+            || done.event_id != 4
+            || done.event_type() != EventType::WorkflowTaskCompleted
+            || initiated.event_type() != EventType::SignalExternalWorkflowExecutionInitiated
+            || close.event_type() != EventType::WorkflowExecutionCompleted
+        {
+            return Err(invalid());
+        }
+        self.check_completion(done)?;
+        let signal = SignalExternalWorkflowExecutionInitiatedEventAttributes::of(initiated)?;
+        let target = signal.workflow_execution.as_ref().ok_or_else(invalid)?;
+        let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
+        if signal.workflow_task_completed_event_id != done.event_id
+            || signal.namespace_id != info.namespace_id
+            || signal.namespace != namespace
+            || signal.signal_name.is_empty()
+            || signal.child_workflow_only
+            || target.workflow_id.is_empty()
+            || target.workflow_id == info.workflow_id
+            || target.run_id == info.original_execution_run_id
+            || !uuid::Uuid::parse_str(&target.run_id).is_ok_and(|id| !id.is_nil())
+            || end.workflow_task_completed_event_id != done.event_id
+            || !end.new_execution_run_id.is_empty()
+        {
+            return Err(invalid());
+        }
+        Ok(Self::OutgoingClosed)
     }
 
     fn validate(
@@ -122,6 +208,12 @@ impl RootBatch {
                 if status == WorkflowExecutionStatus::Terminated && last == 2 {
                     return Ok(Self::Termination);
                 }
+                Ok(Self::DelayedSchedule)
+            }
+            (Self::DelayedSchedule, [signal])
+                if signal.event_type() == EventType::WorkflowExecutionSignaled =>
+            {
+                Self::task_input(signal, status)?;
                 Ok(Self::DelayedSchedule)
             }
             (Self::DelayedSchedule, [schedule])
@@ -225,22 +317,26 @@ impl RootBatch {
                 WorkflowExecutionTerminatedEventAttributes::of(close)?;
                 Ok(Self::Closed)
             }
-            (Self::TaskStart, [request])
-                if status == WorkflowExecutionStatus::Canceled
-                    && last == 6
-                    && request.event_id == 3
-                    && request.event_type() == EventType::WorkflowExecutionCancelRequested =>
+            (Self::TaskStart | Self::InputReceived(_), [request])
+                if request.event_type() == EventType::WorkflowExecutionSignaled
+                    || (status == WorkflowExecutionStatus::Canceled
+                        && last == 6
+                        && request.event_id == 3) =>
             {
-                Self::cancel_request(request)?;
-                Ok(Self::CancelRequested)
+                Self::task_input(request, status)?;
+                let scheduled = match self {
+                    Self::InputReceived(id) => id,
+                    _ => request.event_id - 1,
+                };
+                Ok(Self::InputReceived(scheduled))
             }
-            (Self::CancelRequested, [start])
+            (Self::InputReceived(scheduled), [start])
                 if start.event_type() == EventType::WorkflowTaskStarted =>
             {
-                if WorkflowTaskStartedEventAttributes::of(start)?.scheduled_event_id != 2 {
+                if WorkflowTaskStartedEventAttributes::of(start)?.scheduled_event_id != scheduled {
                     return Err(invalid());
                 }
-                Ok(Self::CancelCompletion)
+                Ok(Self::InputCompletion(scheduled))
             }
             (Self::TaskStart, [start]) if start.event_type() == EventType::WorkflowTaskStarted => {
                 let task = WorkflowTaskStartedEventAttributes::of(start)?;
@@ -249,36 +345,28 @@ impl RootBatch {
                 }
                 Ok(Self::TaskCompletion)
             }
-            (Self::TaskCompletion, [done, request, schedule])
-                if status == WorkflowExecutionStatus::Canceled
-                    && last == 9
+            (Self::TaskCompletion | Self::InputCompletion(_), [done, inputs @ .., schedule])
+                if !inputs.is_empty()
                     && expected_successor.is_empty()
-                    && done.event_id == 4
                     && done.event_type() == EventType::WorkflowTaskCompleted
-                    && request.event_type() == EventType::WorkflowExecutionCancelRequested
                     && schedule.event_type() == EventType::WorkflowTaskScheduled =>
             {
-                let task = WorkflowTaskCompletedEventAttributes::of(done)?;
-                if task.scheduled_event_id != 2 || task.started_event_id != 3 {
+                self.check_completion(done)?;
+                if status == WorkflowExecutionStatus::Canceled
+                    && (last != 9 || done.event_id != 4 || inputs.len() != 1)
+                {
                     return Err(invalid());
                 }
-                Self::cancel_request(request)?;
+                for input in inputs {
+                    Self::task_input(input, status)?;
+                }
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
                 Ok(Self::TaskStart)
             }
-            (Self::TaskCompletion | Self::CancelCompletion, [done, next])
+            (Self::TaskCompletion | Self::InputCompletion(_), [done, next])
                 if done.event_type() == EventType::WorkflowTaskCompleted =>
             {
-                let task = WorkflowTaskCompletedEventAttributes::of(done)?;
-                let schedule = if self == Self::CancelCompletion {
-                    2
-                } else {
-                    done.event_id - 2
-                };
-                let started = done.event_id - 1;
-                if task.scheduled_event_id != schedule || task.started_event_id != started {
-                    return Err(invalid());
-                }
+                self.check_completion(done)?;
                 if next.event_id < last && next.event_type() == EventType::WorkflowTaskScheduled {
                     WorkflowTaskScheduledEventAttributes::of(next)?;
                     return Ok(Self::TaskStart);
@@ -898,6 +986,49 @@ impl WorkflowApi {
             && (limit == 0 || info.attempt <= limit)
             && successor == (info.attempt > 1);
         let retry_cancel = child_retry && successor && info.cancel_requested;
+        let outgoing = if info.signal_external_count != 0 || !snapshot.signal_infos.is_empty() {
+            if fork
+                || chain
+                || child
+                || scheduled
+                || info.has_retry_policy
+                || info.cancel_requested
+                || info.attempt != 1
+                || info.signal_count != 0
+                || !snapshot.signal_requested_ids.is_empty()
+                || status != WorkflowExecutionStatus::Completed
+                || last.event_id != 6
+            {
+                return Err(Error::NotPorted("unsupported outgoing signal snapshot"));
+            }
+            let invalid = || Error::invalid_argument("invalid outgoing signal evidence");
+            let signal = snapshot.signal_infos.get(&5).ok_or_else(invalid)?;
+            if info.signal_external_count != 1
+                || snapshot.signal_infos.len() != 1
+                || signal.initiated_event_id != 5
+                || signal.initiated_event_batch_id != 4
+                || signal.version != last.version
+                || signal.last_update_versioned_transition.is_some()
+                || !uuid::Uuid::parse_str(&signal.request_id).is_ok_and(|id| !id.is_nil())
+            {
+                return Err(invalid());
+            }
+            Some(signal)
+        } else {
+            None
+        };
+        let signaled = !fork
+            && ((linked && status == WorkflowExecutionStatus::ContinuedAsNew)
+                || (!linked && cron_close))
+            && !child
+            && !scheduled
+            && !info.has_retry_policy
+            && !info.cancel_requested
+            && info.attempt == 1
+            && info.signal_count > 0
+            && last.event_id > info.signal_count
+            && last.event_id - info.signal_count >= 5
+            && (last.event_id - info.signal_count) % 3 == 2;
         let cancellation = status == WorkflowExecutionStatus::Canceled
             && !fork
             && !linked
@@ -906,6 +1037,7 @@ impl WorkflowApi {
             && matches!(last.event_id, 5 | 6 | 9)
             && info.cancel_requested == (last.event_id != 5);
         match execution.status() {
+            _ if signaled || outgoing.is_some() => {}
             WorkflowExecutionStatus::Terminated if !successor && last.event_id == 3 => {}
             WorkflowExecutionStatus::Terminated
                 if !fork
@@ -985,7 +1117,6 @@ impl WorkflowApi {
             || !snapshot.child_execution_infos.is_empty()
             || !snapshot.activity_infos.is_empty()
             || !snapshot.timer_infos.is_empty()
-            || !snapshot.signal_infos.is_empty()
             || !snapshot.request_cancel_infos.is_empty()
             || snapshot.chasm_nodes.keys().any(|path| !path.is_empty())
             || last.event_id.checked_add(1) != Some(snapshot.next_event_id)
@@ -1065,12 +1196,16 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = phase.validate(
-                    &batch,
-                    execution.status(),
-                    last.event_id,
-                    &info.new_execution_run_id,
-                )?;
+                phase = if outgoing.is_some() && phase == RootBatch::TaskCompletion {
+                    phase.outgoing_close(&batch, info, namespace.name())?
+                } else {
+                    phase.validate(
+                        &batch,
+                        execution.status(),
+                        last.event_id,
+                        &info.new_execution_run_id,
+                    )?
+                };
                 batches.push(batch);
             }
             request.next_page_token = page.next_page_token;
@@ -1082,6 +1217,35 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let start = WorkflowExecutionStartedEventAttributes::of(&batches[0][0])?;
+        let mut signal_ids = std::collections::HashSet::new();
+        let mut external_ids = std::collections::HashSet::new();
+        let mut signal_count = 0;
+        for event in batches.iter().flatten() {
+            if event.event_type() != EventType::WorkflowExecutionSignaled {
+                continue;
+            }
+            if !signaled {
+                return Err(Error::NotPorted("unsupported signaled snapshot"));
+            }
+            let signal = WorkflowExecutionSignaledEventAttributes::of(event)?;
+            signal_count += 1;
+            if !signal.request_id.is_empty() && !signal_ids.insert(signal.request_id.as_str()) {
+                return Err(Error::invalid_argument("duplicate snapshot signal"));
+            }
+            if signal.external_workflow_execution.is_some() {
+                external_ids.insert(signal.request_id.as_str());
+            }
+        }
+        if signaled
+            && (signal_count != info.signal_count
+                || snapshot
+                    .signal_requested_ids
+                    .iter()
+                    .any(|id| !signal_ids.remove(id.as_str()))
+                || !signal_ids.is_subset(&external_ids))
+        {
+            return Err(Error::invalid_argument("snapshot signal request mismatch"));
+        }
         if child != start.parent_workflow_execution.is_some()
             || (child && !valid_child_parent(info, start))
             || (child
@@ -1129,7 +1293,9 @@ impl WorkflowApi {
         } else {
             None
         };
-        let expected_close = if combined && (cron_timeout || failed_cron) {
+        let expected_close = if outgoing.is_some() {
+            RootBatch::OutgoingClosed
+        } else if combined && (cron_timeout || failed_cron) {
             match cron_retry_state(start, failure) {
                 RetryState::InProgress => RootBatch::Closed,
                 RetryState::MaximumAttemptsReached => RootBatch::CronExhausted,
@@ -1166,7 +1332,11 @@ impl WorkflowApi {
         {
             return Err(Error::invalid_argument("invalid child retry ancestry"));
         }
-        if (termination || (cancellation && !retry_cancel && !cron_cancel) || continued_child)
+        let plain_cancel = cancellation && !retry_cancel && !cron_cancel;
+        if signaled && successor && !workflow_initiated {
+            return Err(Error::invalid_argument("invalid signal run ancestry"));
+        }
+        if (termination || plain_cancel || continued_child || signaled || outgoing.is_some())
             && (start.attempt != 1
                 || execution.first_execution_run_id != info.first_execution_run_id
                 || !info.transition_history.is_empty()
@@ -1531,7 +1701,17 @@ impl WorkflowApi {
                 CreateWorkflowMode::BrandNew
             };
             rebuilt.provide_own_namespace()?;
-            rebuilt.apply_events(&execution.create_request_id, batches, NewRun::default())?;
+            rebuilt.apply_events_with_closed_signal(
+                &execution.create_request_id,
+                batches,
+                NewRun::default(),
+                outgoing,
+            )?;
+            if signaled {
+                for id in &snapshot.signal_requested_ids {
+                    rebuilt.add_signal_requested(id);
+                }
+            }
             rebuilt.apply_rebuilt_snapshot(snapshot)?;
             lease.install(rebuilt)?;
             Box::pin(lease.persist(
@@ -1910,6 +2090,87 @@ mod tests {
     }
 
     #[test]
+    fn outgoing_signal_requires_a_distinct_target_and_matching_completion() {
+        let start = event(
+            3,
+            WorkflowTaskStartedEventAttributes {
+                scheduled_event_id: 2,
+                ..Default::default()
+            },
+        );
+        let phase = RootBatch::TaskStart
+            .validate(&[start], WorkflowExecutionStatus::Completed, 6, "")
+            .unwrap();
+        let info = WorkflowExecutionInfo {
+            workflow_id: "sender".into(),
+            namespace_id: "ns".into(),
+            ..Default::default()
+        };
+        let check = |target: &str, namespace: &str, completion| {
+            let batch = [
+                event(
+                    4,
+                    WorkflowTaskCompletedEventAttributes {
+                        scheduled_event_id: 2,
+                        started_event_id: 3,
+                        ..Default::default()
+                    },
+                ),
+                event(
+                    5,
+                    SignalExternalWorkflowExecutionInitiatedEventAttributes {
+                        workflow_task_completed_event_id: completion,
+                        namespace_id: "ns".into(),
+                        namespace: namespace.into(),
+                        signal_name: "input".into(),
+                        workflow_execution: Some(WorkflowExecution {
+                            workflow_id: target.into(),
+                            run_id: "b1817301-6884-4ed5-95a8-e267c9b60218".into(),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                event(
+                    6,
+                    WorkflowExecutionCompletedEventAttributes {
+                        workflow_task_completed_event_id: 4,
+                        ..Default::default()
+                    },
+                ),
+            ];
+            phase.outgoing_close(&batch, &info, "local")
+        };
+        let valid = check("target", "local", 4).unwrap();
+        assert_eq!(valid, RootBatch::OutgoingClosed);
+        assert!(check("sender", "local", 4).is_err());
+        assert!(check("target", "other", 4).is_err());
+        assert!(check("target", "local", 3).is_err());
+    }
+
+    #[test]
+    fn signal_requires_a_name_and_valid_origin() {
+        let check = |name: &str, sender, status| {
+            let signal = event(
+                3,
+                WorkflowExecutionSignaledEventAttributes {
+                    signal_name: name.into(),
+                    external_workflow_execution: sender,
+                    ..Default::default()
+                },
+            );
+            RootBatch::TaskStart.validate(&[signal], status, 6, "")
+        };
+        let status = WorkflowExecutionStatus::Completed;
+        assert_eq!(
+            check("input", None, status).unwrap(),
+            RootBatch::InputReceived(2)
+        );
+        assert!(check("", None, status).is_err());
+        assert!(check("input", Some(WorkflowExecution::default()), status).is_err());
+        assert!(check("input", None, WorkflowExecutionStatus::Canceled).is_err());
+    }
+
+    #[test]
     fn flushed_client_cancel_requires_the_first_completed_task() {
         let check = |started, external, last| {
             let done = event(
@@ -2055,7 +2316,7 @@ mod tests {
             );
             phase.validate(&[start], status, 6, "")
         };
-        assert_eq!(check(0, 2).unwrap(), RootBatch::CancelCompletion);
+        assert_eq!(check(0, 2).unwrap(), RootBatch::InputCompletion(2));
         assert!(check(1, 2).is_err());
         assert!(check(0, 3).is_err());
     }

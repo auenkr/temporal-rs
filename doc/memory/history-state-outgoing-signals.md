@@ -1,0 +1,84 @@
+# Closed sender snapshots with outgoing signals
+
+Use `history-state-backfill.yml` with `cancellation=signal-outgoing`.
+This is a Go History source with Go and Rust receivers. It is distinct
+from `signal-pending`, which tests **incoming** request IDs on the target.
+
+## Durable evidence
+
+The fixture observes inserts into `signal_info_maps` in the disposable
+Actions PostgreSQL database. This records the committed protobuf even
+when the transfer finishes before a second RPC could observe it. It does
+not change the queue, command, history or mutable-state rows. Two real
+Go senders signal the same running destination:
+
+- The normal sender initiates at 5 in batch 4. Match the original
+  `SignalInfo.request_id` to the destination's event, then check that
+  acknowledgment 6 references 5 and the sender's pending map is empty.
+- The other sender issues signal and complete in one workflow task.
+  Close 6 is **not** an acknowledgment. Compare its persisted map with
+  the original insert and verify only the normal sender reached the
+  destination. Replay the closed snapshot twice, checking ownership,
+  history reads and the destination separately.
+
+## Why the Rust guard matters
+
+Pinned Go `6f1263af4e13f70502187053004d4680d582e043` creates the UUID in
+`api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1444`.
+`workflow/mutable_state_impl.go:5744` stores it in `SignalInfo`, not in
+the initiation history event. `transfer_queue_active_task_executor.go:741`
+stops a closed sender before delivery. `workflow/task_refresher.go:587`
+skips outgoing signal generation for completed runs. Missing-run snapshot
+recovery loads sanitized state (`ndc/workflow_state_replicator.go:1846`).
+These paths are relative to `go/service/history`.
+
+Rust `workflow/mutable_state/rebuild.rs:179` generates a fresh request ID
+and a signal task during ordinary event replay. Applying the full snapshot
+afterward is insufficient: `workflow/pending.rs:230` skips replacement
+when both update transitions are absent. The focused fixture disables
+transition history. Accepting that event layout by itself could therefore
+persist a different UUID and generate work Go would not recreate.
+
+Do not infer an acknowledgment or a right to resend from a retained row.
+
+## Original guard result
+
+[Run 52868963870](https://github.com/auenkr/temporal-rs/actions/runs/52868963870)
+on `c5a569005` passed 24 Rust tests and both comparison jobs. Go restored
+the original pending protobuf and replayed without a second fetch. Rust
+returned `Unimplemented: unsupported remote snapshot close` twice before
+any remote read or execution, owner or history write. The destination
+remained absent on standby; only the acknowledged signal appeared on the
+active destination. This is a verified rejection, not recovery parity.
+
+## Guarded snapshot recovery
+
+Only a completed, first-attempt, standalone root with the observed
+six-event layout qualifies. Require a single `SignalInfo` keyed by 5,
+count one, batch 4, matching version, no update transition, and a non-nil
+request UUID. Check the actual completion, initiation and close in the
+same batch, including the two references to task completion 4. The target
+must have a distinct workflow and run, explicit run UUID, same namespace
+and no child-only constraint. Reject chains, forks, retries, cron, mixed
+incoming signals and other pending work.
+
+The snapshot replay path applies the initiation with the durable UUID
+and skips transfer generation. Ordinary history replay is unchanged.
+History cannot independently authenticate a well-formed UUID on first
+delivery because the initiation event omits it. The source snapshot is
+authoritative for that field. On equal-version replay compare the pending
+record to local state and reject a substituted UUID without refetching.
+
+The focused eval observes standby `transfer_tasks` inserts, including tasks
+that could be consumed before a later query. It also checks the source
+destination history, absence of a standby destination, exact persisted
+protobuf, branch and owner, and one successful fetch across deliveries.
+
+[Focused run 52871980249](https://github.com/auenkr/temporal-rs/actions/runs/52871980249)
+on `466d7cd6b` passed 25 Rust tests and both Go→Go and Go→Rust jobs.
+Neither receiver inserted a signal transfer for the recovered sender or
+caused another delivery. Rust rejected eight malformed snapshots before
+fetch or publication (missing row, empty or nil UUID, wrong batch, event,
+version, extra row or incorrect count) and rejected a changed UUID on
+replay. Event 3 is a task start here, unlike the six-event cancellation
+layout; do not classify the event from history length alone.

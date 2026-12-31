@@ -118,6 +118,17 @@ impl WorkflowApi {
                 )
                 .into());
             }
+            let signals = state.pending().signals().items();
+            if state.execution_state().state() == State::Completed
+                && (!signals.is_empty() || !snapshot.signal_infos.is_empty())
+                && (signals.len() != snapshot.signal_infos.len()
+                    || state.execution_info().signal_external_count != info.signal_external_count
+                    || signals
+                        .iter()
+                        .any(|(id, signal)| snapshot.signal_infos.get(id) != Some(&**signal)))
+            {
+                return Err(Error::invalid_argument("outgoing signal replay mismatch"));
+            }
             if !info.sub_state_machines_by_type.is_empty()
                 && info.sub_state_machines_by_type
                     != state.execution_info().sub_state_machines_by_type
