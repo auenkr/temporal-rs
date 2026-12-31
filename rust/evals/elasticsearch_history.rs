@@ -172,7 +172,9 @@ async fn submit(
 }
 
 #[tokio::test]
-async fn seed_pending_visibility(){Run::postgres_run(true).await;}
+async fn seed_pending_visibility() {
+    Run::postgres_run(true).await;
+}
 
 #[tokio::test]
 async fn elasticsearch_history_path() {
@@ -290,7 +292,7 @@ async fn elasticsearch_history_path() {
     assert_eq!(peer_doc["_version"], peer.task_id);
     let upsert = {
         let mut run = executor.run.write().await;
-        run.complete_visibility(&[&start,&peer]).await;
+        run.complete_visibility(&[&start, &peer]).await;
         snapshot(&run, "start", &start, &client).await;
         let (_, token) = run.poll().await;
         let attr = UpsertWorkflowSearchAttributesCommandAttributes {
@@ -311,7 +313,8 @@ async fn elasticsearch_history_path() {
         )
         .await
         .unwrap();
-        run.persisted(Category::VISIBILITY).await
+        run.persisted(Category::VISIBILITY)
+            .await
             .into_iter()
             .find(|t| matches!(t.kind, TaskKind::UpsertVisibility))
             .unwrap()
@@ -323,7 +326,8 @@ async fn elasticsearch_history_path() {
         snapshot(&run, "upsert", &upsert, &client).await;
         run.host.time.advance(Duration::from_secs(3));
         run.close().await;
-        run.persisted(Category::VISIBILITY).await
+        run.persisted(Category::VISIBILITY)
+            .await
             .into_iter()
             .find(|t| matches!(t.kind, TaskKind::CloseVisibility { .. }))
             .unwrap()
