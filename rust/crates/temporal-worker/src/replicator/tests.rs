@@ -499,79 +499,70 @@ async fn seed_processor_replay() {
     }
 }
 
-struct SeedTranscript {
-    mode: &'static str,
+struct SeedAdmin {
     step: std::sync::atomic::AtomicUsize,
-    dir: std::path::PathBuf,
 }
 
 #[async_trait]
-impl AdminService for SeedTranscript {
-    async fn get_namespace_replication_messages(
-        &self,
-        request: Request<GetNamespaceReplicationMessagesRequest>,
-    ) -> Result<Response<GetNamespaceReplicationMessagesResponse>, Status> {
+impl AdminService for SeedAdmin {
+    async fn get_namespace_replication_messages(&self, request: Request<GetNamespaceReplicationMessagesRequest>) -> Result<Response<GetNamespaceReplicationMessagesResponse>,Status> {
         use prost::Message;
-        let step = self.step.fetch_add(1, Ordering::SeqCst);
-        let read = |suffix: &str| {
-            std::fs::read(self.dir.join(format!("{}-{step}-{suffix}.pb", self.mode))).unwrap()
-        };
-        let want =
-            GetNamespaceReplicationMessagesRequest::decode(read("request").as_slice()).unwrap();
-        assert_eq!(request.into_inner(), want);
-        Ok(Response::new(
-            GetNamespaceReplicationMessagesResponse::decode(read("response").as_slice()).unwrap(),
-        ))
+        use std::{env,fs,process::Command};
+        let step=self.step.fetch_add(1,Ordering::SeqCst);
+        let base=format!("{}/{}-{}-{step}",env::var("RESULTS").unwrap(),env::var("MODE").unwrap(),env::var("STARTER").unwrap());
+        fs::write(format!("{base}-request.pb"),request.into_inner().encode_to_vec()).unwrap();
+        let status=Command::new(env::var_os("ADMIN_TEST").unwrap()).args(["-test.v","-test.run=^TestSeedAdminPostgres$"]).env("FETCH",step.to_string()).status().unwrap();
+        assert!(status.success());
+        let raw=fs::read(format!("{base}-response.pb")).unwrap();
+        Ok(Response::new(GetNamespaceReplicationMessagesResponse::decode(raw.as_slice()).unwrap()))
     }
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned Go Admin transcript from seed replay Actions"]
+#[ignore = "requires the PostgreSQL seed replay Actions process harness"]
 async fn seed_batch_replay() {
     use prost::Message;
-    let dir = std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap());
-    for mode in ["mid", "boundary"] {
-        let (standby, deps) = standby(mode, "local").await;
-        standby.source.push_namespace(ID, "one");
-        let mut setup = standby.processor(deps);
-        setup.poll().await;
-        let admin = Arc::new(SeedTranscript {
-            mode,
-            step: Default::default(),
-            dir: dir.clone(),
-        });
-        let fresh = || Processor::new(setup.dependencies.clone(), "active".into(), admin.clone());
-        let mut first = fresh();
-        if mode == "mid" {
-            standby.matching.stop_at_e.store(true, Ordering::SeqCst);
-            tokio::select! {
-                ()=first.poll()=>panic!("batch returned before interruption"),
-                ()=standby.matching.reached_e.notified()=>{}
-            }
-            standby.matching.stop_at_e.store(false, Ordering::SeqCst);
-            assert_eq!(first.cursor, -1);
-        } else {
-            first.poll().await;
-            assert_eq!(first.cursor, 9);
+    use std::{env,fs};
+    assert_eq!(env::var("GITHUB_ACTIONS").unwrap(),"true");
+    let dir=std::path::PathBuf::from(env::var_os("RESULTS").unwrap());
+    let mode=env::var("MODE").unwrap();
+    let phase=env::var("PHASE").unwrap();
+    let (start,end,count,cursor)=match phase.as_str(){
+        "first"=>(0,1,4,if mode=="mid"{-1}else{9}),
+        "restart"=>(1,3,5,10),
+        "final"=>(3,4,0,10),
+        _=>panic!("unknown phase"),
+    };
+    let (standby,deps)=standby(&mode,"local").await;
+    standby.source.push_namespace(ID,"one");
+    let mut setup=standby.processor(deps);
+    setup.poll().await;
+    let admin=Arc::new(SeedAdmin{step:start.into()});
+    let mut processor=Processor::new(setup.dependencies.clone(),"active".into(),admin.clone());
+    if phase=="first" && mode=="mid" {
+        standby.matching.stop_at_e.store(true,Ordering::SeqCst);
+        tokio::select! {
+            ()=processor.poll()=>panic!("batch returned before interruption"),
+            ()=standby.matching.reached_e.notified()=>{}
         }
-        drop(first);
-        assert_eq!(admin.step.load(Ordering::SeqCst), 1);
-        assert_eq!(standby.matching.requests.lock().unwrap().len(), 4);
-        let mut restart = fresh();
-        restart.poll().await;
-        assert_eq!(restart.cursor, 10);
-        assert_eq!(standby.matching.requests.lock().unwrap().len(), 9);
-        restart.poll().await;
-        fresh().poll().await;
-        assert_eq!(admin.step.load(Ordering::SeqCst), 4);
-        let requests = standby.matching.requests.lock().unwrap();
-        assert_eq!(requests.len(), 9);
-        for (index, request) in requests.iter().enumerate() {
-            std::fs::write(
-                dir.join(format!("rust-{mode}-{index}.pb")),
-                request.encode_to_vec(),
-            )
-            .unwrap();
+    } else {
+        processor.poll().await;
+        if phase=="restart" {
+            assert_eq!(standby.matching.requests.lock().unwrap().len(),5);
+            processor.poll().await;
         }
+    }
+    assert_eq!(processor.cursor,cursor);
+    assert_eq!(admin.step.load(Ordering::SeqCst),end);
+    let requests=standby.matching.requests.lock().unwrap();
+    assert_eq!(requests.len(),count);
+    for (i,request) in requests.iter().enumerate(){
+        let index=if phase=="restart"{i+4}else{i};
+        fs::write(dir.join(format!("rust-{mode}-{index}.pb")),request.encode_to_vec()).unwrap();
+    }
+    fs::write(env::var_os("READY").unwrap(),"ready").unwrap();
+    if phase!="final"{
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        panic!("runner did not stop processor");
     }
 }

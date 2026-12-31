@@ -1,64 +1,62 @@
 package frontend
 
 import (
-	"context"
-	"fmt"
-	"os"
-	"path/filepath"
-	"testing"
+ "fmt"
+ "os"
+ "path/filepath"
+ "strconv"
+ "testing"
 
-	"github.com/stretchr/testify/require"
-	"go.temporal.io/server/api/adminservice/v1"
-	rep "go.temporal.io/server/api/replication/v1"
-	"go.temporal.io/server/common/log"
-	"go.temporal.io/server/common/persistence"
-	"go.uber.org/mock/gomock"
-	"google.golang.org/protobuf/proto"
+ "github.com/stretchr/testify/require"
+ "go.temporal.io/server/api/adminservice/v1"
+ rep "go.temporal.io/server/api/replication/v1"
+ "go.temporal.io/server/common/config"
+ "go.temporal.io/server/common/log"
+ "go.temporal.io/server/common/metrics"
+ "go.temporal.io/server/common/persistence"
+ "go.temporal.io/server/common/persistence/serialization"
+ "go.temporal.io/server/common/persistence/sql"
+ "go.temporal.io/server/common/persistence/sql/sqlplugin/postgresql"
+ "go.temporal.io/server/common/resolver"
+ "google.golang.org/protobuf/proto"
 )
 
-// Record a strict Admin transcript for both Worker implementations. Only the
-// source queue storage is mocked. A fresh fetch has to consult its ack level.
-func TestSeedAdminTranscript(t *testing.T) {
-	var tasks []*rep.ReplicationTask
-	for id := 6; id <= 10; id++ {
-		raw, err := os.ReadFile(filepath.Join(os.Getenv("SEEDS"), fmt.Sprintf("partial-go-go-after-%d.pb", id)))
-		require.NoError(t, err)
-		task := new(rep.ReplicationTask)
-		require.NoError(t, proto.Unmarshal(raw, task))
-		task.SourceTaskId = int64(id)
-		task.GetTaskQueueUserDataAttributes().NamespaceId = "7d3b1a52-6f0e-4c0b-9d53-0a5f6f1f0a01"
-		tasks = append(tasks, task)
-	}
-	for _, mode := range []string{"boundary", "mid"} {
-		q := persistence.NewMockNamespaceReplicationQueue(gomock.NewController(t))
-		h := &AdminHandler{namespaceReplicationQueue: q, logger: log.NewNoopLogger()}
-		ack := int64(5)
-		q.EXPECT().GetAckLevels(gomock.Any()).Times(3).DoAndReturn(func(context.Context) (map[string]int64, error) { return map[string]int64{"standby": ack}, nil })
-		q.EXPECT().UpdateAckLevel(gomock.Any(), int64(10), "standby").DoAndReturn(func(_ context.Context, id int64, _ string) error { ack = id; return nil })
-		for step, cursor := range []int64{-1, -1, 10, -1} {
-			last := int64(10)
-			if step == 0 && mode == "boundary" {
-				last = 9
-			}
-			after := int64(5)
-			if step >= 2 {
-				after = 10
-			}
-			q.EXPECT().GetReplicationMessages(gomock.Any(), after, gomock.Any()).Return(tasks[after-5:last-5], last, nil)
-			req := &adminservice.GetNamespaceReplicationMessagesRequest{ClusterName: "standby", LastRetrievedMessageId: cursor, LastProcessedMessageId: cursor}
-			resp, err := h.GetNamespaceReplicationMessages(t.Context(), req)
-			require.NoError(t, err)
-			if step < 2 {
-				require.EqualValues(t, 5, ack)
-			} else {
-				require.EqualValues(t, 10, ack)
-			}
-			t.Logf("%s step=%d cursor=%d after=%d last=%d ack=%d", mode, step, cursor, after, last, ack)
-			for suffix, msg := range map[string]proto.Message{"request": req, "response": resp} {
-				raw, err := proto.Marshal(msg)
-				require.NoError(t, err)
-				require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("%s-%d-%s.pb", mode, step, suffix)), raw, 0600))
-			}
-		}
-	}
+// Each invocation reopens the source database. Only the fetch carrying the
+// processed cursor can advance the initial standby acknowledgment.
+func TestSeedAdminPostgres(t *testing.T){
+ require.Equal(t,"true",os.Getenv("GITHUB_ACTIONS"))
+ mode,starter:=os.Getenv("MODE"),os.Getenv("STARTER")
+ require.Contains(t,[]string{"mid","boundary"},mode);require.Contains(t,[]string{"go","rust"},starter)
+ db:="temporal_seed_"+mode+"_"+starter
+ cfg:=config.SQL{PluginName:postgresql.PluginName,DatabaseName:db,User:"temporal",Password:"temporal",ConnectAddr:"127.0.0.1:5432",ConnectProtocol:"tcp",MaxConns:4,MaxIdleConns:1}
+ logger:=log.NewNoopLogger();serializer:=serialization.NewSerializer()
+ f:=sql.NewFactory(cfg,resolver.NewNoopResolver(),"active",logger,metrics.NoopMetricsHandler,serializer);defer f.Close()
+ store,err:=f.NewQueue(persistence.NamespaceReplicationQueueType);require.NoError(t,err)
+ q,err:=persistence.NewNamespaceReplicationQueue(store,serializer,"active",metrics.NoopMetricsHandler,logger);require.NoError(t,err);defer q.Close()
+ ctx:=t.Context()
+ publish:=func(id int){
+ raw,err:=os.ReadFile(filepath.Join(os.Getenv("SEEDS"),fmt.Sprintf("partial-go-go-after-%d.pb",id)));require.NoError(t,err)
+ task:=new(rep.ReplicationTask);require.NoError(t,proto.Unmarshal(raw,task));task.GetTaskQueueUserDataAttributes().NamespaceId="7d3b1a52-6f0e-4c0b-9d53-0a5f6f1f0a01";require.NoError(t,q.Publish(ctx,task))
+ }
+ ack:=func()int64{levels,err:=q.GetAckLevels(ctx);require.NoError(t,err);require.Contains(t,levels,"standby");return levels["standby"]}
+ switch os.Getenv("FETCH"){
+ case "setup":
+ for range 6 {publish(6)} // IDs 0..5 must be skipped by the stored cursor.
+ for id:=6;id<=9;id++{publish(id)};if mode=="mid"{publish(10)}
+ require.NoError(t,q.UpdateAckLevel(ctx,5,"standby"));require.EqualValues(t,5,ack());return
+ case "before","after","final":
+ want:=int64(10);if os.Getenv("FETCH")=="before"{want=5};require.Equal(t,want,ack());t.Logf("%s %s durable ack=%d",db,os.Getenv("FETCH"),want);return
+ }
+ step,err:=strconv.Atoi(os.Getenv("FETCH"));require.NoError(t,err)
+ base:=filepath.Join(os.Getenv("RESULTS"),fmt.Sprintf("%s-%s-%d",mode,starter,step))
+ raw,err:=os.ReadFile(base+"-request.pb");require.NoError(t,err);req:=new(adminservice.GetNamespaceReplicationMessagesRequest);require.NoError(t,proto.Unmarshal(raw,req))
+ cursor:=[]int64{-1,-1,10,-1}[step];require.Equal(t,"standby",req.ClusterName);require.Equal(t,cursor,req.LastRetrievedMessageId);require.Equal(t,cursor,req.LastProcessedMessageId)
+ before:=ack();require.Equal(t,[]int64{5,5,5,10}[step],before)
+ if mode=="boundary" && step==1{publish(10)}
+ h:=&AdminHandler{namespaceReplicationQueue:q,logger:logger};resp,err:=h.GetNamespaceReplicationMessages(ctx,req);require.NoError(t,err)
+ last:=int64(10);if mode=="boundary" && step==0{last=9};require.Equal(t,last,resp.Messages.LastRetrievedMessageId)
+ count:=0;if step<2{count=int(last)-5};require.Len(t,resp.Messages.ReplicationTasks,count);for i,task:=range resp.Messages.ReplicationTasks{require.EqualValues(t,6+i,task.SourceTaskId)}
+ after:=ack();require.Equal(t,[]int64{5,5,10,10}[step],after)
+ t.Logf("%s fetch=%d cursor=%d ack=%d->%d tasks=%d",db,step,cursor,before,after,count)
+ raw,err=proto.Marshal(resp);require.NoError(t,err);require.NoError(t,os.WriteFile(base+"-response.pb",raw,0600))
 }

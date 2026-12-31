@@ -1,5 +1,7 @@
 name: Seed replication consumer replay
 on:
+  push:
+    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,6 +22,8 @@ jobs:
       SQL_PORT: '5432'
       SQL_USER: temporal
       SQL_PASSWORD: temporal
+      ADMIN_TEST: ${{ github.workspace }}/bin/admin.test
+      GO_TEST: ${{ github.workspace }}/bin/processor.test
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
@@ -56,18 +60,31 @@ jobs:
         run: |
           cd go
           cp ../evals/worker/testdata/seed_admin_test.go service/frontend/
-          go test -count=1 -v -run '^TestSeedAdminTranscript$' ./service/frontend
+          go test -c -o "$ADMIN_TEST" ./service/frontend
           cp ../evals/worker/testdata/seed_processor_test.go service/worker/replicator/
-          go test -count=1 -v -run '^TestSeed(Processor|Batch)Replay$' ./service/worker/replicator
+          go test -c -o "$GO_TEST" ./service/worker/replicator
+          "$GO_TEST" -test.v -test.run=^TestSeedProcessorReplay$
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd ../evals
           cp worker/testdata/seed_matching_test.go cmd/evals/
           go test -mod=readonly -c -o ../bin/replay.test ./cmd/evals
       - name: Capture Rust Worker requests and build Matching
+        shell: bash
         working-directory: rust
         run: |
-          cargo test --locked -p temporal-worker --lib -- --ignored replicator::tests::seed_
+          cargo test --locked -p temporal-worker --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          RUST_TEST=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="temporal_worker" and .executable!=null) | .executable' "$RUNNER_TEMP/build.json")
+          test -x "$RUST_TEST"
+          export RUST_TEST
+          "$RUST_TEST" --ignored --exact replicator::tests::seed_processor_replay
+          for mode in mid boundary; do
+            for starter in go rust; do
+              ../evals/scripts/setup-postgres.sh "temporal_seed_${mode}_${starter}" "temporal_visibility_seed_${mode}_${starter}"
+            done
+          done
+          python3 ../evals/worker/testdata/seed_restart.py 2>&1 | tee "$RESULTS/restarts.log"
+          test "$(find "$RESULTS" -name "*.ready" | wc -l)" = 12
           for id in {6..10} {21..26}; do
             cmp "$RESULTS/go-$id.pb" "$RESULTS/rust-$id.pb"
           done
