@@ -19,3 +19,42 @@ not server-issued cursors. All 20 cases returned the exact message
 Keep the SQL scanner limitation in mind when interpreting migration checks.
 The inventory-based checks in system-worker-executions-dry-run.md exercise
 known execution keys. They cannot establish completeness of enumeration.
+
+## Migration uses SQL visibility
+
+The concrete listing limitation applies to the executions scanner. In pinned
+Go `service/worker/scanner/executions/task.go` returns pagination errors to
+the iterator and defers the task on failure. A successful empty page ends
+it. In Rust the execution manager propagates the store error before decoding
+states. The scanner example and the server's execution scan test explicitly
+require `Err(PersistenceError::Unimplemented(_))`. The inventory dry run reads
+known keys. None of these turns an unsupported SQL scan into an empty page.
+
+Classic force replication (`listExecutionsForReplication`) and sharded
+replication (`listWorkflowPageWithToken`) instead schedule ListWorkflows and
+ShardedListWorkflows. Go `service/worker/migration/activities.go` calls
+Frontend ListWorkflowExecutions. The handler resolves the namespace and
+forwards query, page size and opaque token to the visibility manager. Its
+SQL store calls listExecutionsInternal. Rust migration/classic.rs and
+migration/sharded.rs own pagination. The opt-in global/migration/list.rs
+binding calls Frontend once per page and propagates errors before converting
+the response. Rust Frontend's workflow_handler/visibility.rs delegates to
+visibility as well. See dec29-worker-list.md for the separate worker replay
+and live activity checks. The SQL comparison below is at the manager layer.
+
+Use Persistence `visibility_close_tie=true` for TestRustVisibilityCloseTie.
+The two managers read the same mixed-writer rows. Each page compares ordered
+messages and tokens, alternating which implementation supplies the cursor
+and testing both starting directions. Independent first-page query clocks
+are checked within a minute and normalized only for comparison. Later tokens
+must match byte for byte. A page size sequence of 1, 3, 2, 1000 consumes six
+matching runs and then a successful empty page. Sizes 2, 1, 1000 finish on
+a partial page. A missing workflow type returns no rows and no token on the
+first request. These are successful visibility results, distinct from the
+concrete store error above.
+
+[Actions 53047987894](https://github.com/auenkr/temporal-rs/actions/runs/53047987894)
+passed at 406e76031. The focused selector logged 80 variable-size cases
+across PostgreSQL default and pgx, MySQL and SQLite (five queries, two size
+sequences and two starting directions per configuration). Fixed sizes 1, 2
+and 4 also passed. No production change was needed.
