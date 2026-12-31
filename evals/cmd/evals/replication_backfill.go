@@ -951,7 +951,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if err := down.SendMsg(resp); err != nil {
 			return err
 		}
-		if trace != nil && batch != nil {
+		if batch := resp.GetMessages(); trace != nil && batch != nil {
 			fmt.Printf("cancel frame stream=%d exclusive=%d priority=%v tasks=%d\n", stream, batch.ExclusiveHighWatermark, batch.Priority, len(batch.ReplicationTasks))
 			for _, task := range batch.ReplicationTasks {
 				if run := task.GetHistoryTaskAttributes().GetRunId(); run != "" {
