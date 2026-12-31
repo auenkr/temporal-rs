@@ -439,3 +439,48 @@ skipped that row. A fresh read found it and the old purge bound removed
 it. The offline checker blocked both modeled reference types. Correct
 reporting by participating writers leaves the mixed-version rollout gate
 closed. No production schema, queue implementation or default changed.
+
+### Generation-bound handles and legacy bypass
+
+From `18320b3f3`, the [generation fixture](../../evals/scripts/testdata/namespace-dlq/generation_test.go)
+runs after allocator enforcement is removed in the disposable PostgreSQL
+test. Each fill writes Go, Rust, Go at IDs 0, 1, 2 with distinct labels.
+This separates validation from allocation. No production route consumes
+the test handles.
+
+For a single queue, the fixture records a random 16-byte handle with the
+current generation, purpose and either the pinned Go page token or a
+listed finite purge bound. The caller cannot supply a replacement lower
+or upper bound. Issuance and validation lock the generation row. Reads
+delegate to pinned Go on a separate connection while that lock is held.
+The fixture's coordinated purge checks the bound, deletes the listed
+prefix and advances the generation in one transaction. A rolled-back
+purge restores both rows and generation. A committed one invalidates
+earlier references, even if part of the queue remains. The fixture does
+not implement Admin ack handling or execute namespace tasks.
+
+**Rollout limit** — The lock protects only cooperating participants.
+Every operation that can recycle IDs must invalidate references atomically
+or be fenced, including rollback writers, old administrators, repairs and
+restores. Bare IDs and eight-byte tokens lack evidence of their issuance
+generation. Never attach the current generation to a supplied legacy
+reference. A deployment would need queue and cluster scoping, durable
+generation state that cannot regress on restore, coordinated issuance
+and validation, and a compatible client protocol or a mandatory gateway.
+A legacy reader cannot consume the new handle directly. Keep legacy
+access fenced through downgrade or stop before reusing IDs.
+
+[Focused Actions 53028606640](https://github.com/auenkr/temporal-rs/actions/runs/53028606640)
+passed at `61a8962f7`. Before and after coordinated drain the Go tokens
+were byte-identical. After refill the guard rejected both old handles,
+two raw references and two wrong-purpose handles. All three new rows
+remained. A fresh page returned 1 and 2. Pinned Go rejected the 16-byte
+handle directly. A fresh guarded purge left 2 and invalidated both handles.
+
+The negative control issued handles, then drained through unmodified Go
+without advancing the generation and refilled again. The guard accepted
+the now obsolete page and returned replacement rows 1 and 2. It also
+accepted the obsolete bound in a transaction deliberately rolled back.
+A direct legacy read skipped 0 and the old numeric purge deleted new rows
+0 and 1. This confirms the blocker even with durable handles if any owner
+can bypass invalidation. No rollout approval or replay authorization.
