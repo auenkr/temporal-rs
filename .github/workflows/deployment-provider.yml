@@ -2,6 +2,10 @@ name: Isolated deployment provider
 on:
   workflow_dispatch:
     inputs:
+      controller_cleanup:
+        description: Verify the parent rollback activity before and after scoped Worker restart
+        type: boolean
+        default: false
       legacy_switch:
         description: Compare Go and Rust revision-one ramp replacement and current reassignment
         type: choice
@@ -77,6 +81,7 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
+      DEPLOYMENT_CONTROLLER_CLEANUP: ${{ inputs.controller_cleanup && '1' || '0' }}
       DEPLOYMENT_PINNED: ${{ inputs.pinned && '1' || '0' }}
       DEPLOYMENT_ACK_SCHEDULE: ${{ matrix.schedule }}
       DEPLOYMENT_LEGACY: ${{ (inputs.legacy || inputs.legacy_routing || matrix.role != 'none') && '1' || '0' }}
@@ -162,6 +167,10 @@ jobs:
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/provider.test -test.v -test.timeout=13m -test.run '^TestDeploymentProvider$' | tee "$RESULTS/provider.log"
             grep -F -- '--- PASS: TestDeploymentProvider' "$RESULTS/provider.log"
+            if [[ "$DEPLOYMENT_CONTROLLER_CLEANUP" == 1 ]]; then
+              grep -F "verified controller cleanup worker=$impl phases=2 repeats=2" "$RESULTS/provider.log"
+              return
+            fi
             if [[ "$DEPLOYMENT_LEGACY_ROUTING" == 1 ]]; then
               if [[ "$DEPLOYMENT_LEGACY_SWITCH" != none ]]; then
                 if [[ "$DEPLOYMENT_LEGACY_SWITCH" == drain-* ]]; then
@@ -265,6 +274,7 @@ jobs:
             exit 0
           fi
           for frontend in go rust; do
+            if [[ "$frontend" == rust && "$DEPLOYMENT_CONTROLLER_CLEANUP" == 1 ]]; then break; fi
             if [[ "$frontend" == rust && "$DEPLOYMENT_LEGACY" == 1 ]]; then break; fi
             if [[ "$frontend" == rust && "$DEPLOYMENT_DEMOTION" == 1 ]]; then break; fi
             if [[ "$frontend" == rust && "$DEPLOYMENT_EVICTION" == 1 ]]; then break; fi
