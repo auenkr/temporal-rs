@@ -275,5 +275,28 @@ no last success or failure. The final Go description showed a paused
 schedule with zero actions, no running or recent workflow and zero
 remaining budget. Both Frontend artifacts counted ten start RPCs and
 the database contained exactly one target. No production change was needed.
-This covers successful target closure after exhaustion. Failure, timeout
-and cancellation outcomes were outside this probe.
+
+## Failure, timeout and cancellation after start retry exhaustion
+
+[Focused Actions run 52990860997](https://github.com/auenkr/temporal-rs/actions/runs/52990860997)
+passed at `160b8f7ad`. The `scheduler_exhausted_outcomes` matrix ran
+three PostgreSQL cases against pinned Go and mixed History owners
+(Go → Rust → Rust → Go). All six Frontend logs showed ten start RPCs
+for one target per case. After ten lost responses, attempt eleven
+retired the Invoker without another RPC or a budget refund.
+
+Before closure the target remained running through restart and takeover
+with its original callback on standby at zero attempts. Under Rust the
+failure case issued a nonretryable application failure and cancellation
+used the workflow command `CancelWorkflowExecution`. Both checked the
+close event and payload. External cancellation requests remain untested
+here. The timeout case let the three-minute run deadline expire without
+a worker or retry policy and checked that no successor started.
+
+Each callback succeeded on its first automatic delivery with no pending
+callback task. Its complete persisted state, including delivery time,
+survived Rust restart and Go takeover. Each owner accepted a conflicting
+late success on the original token. PostgreSQL still showed an empty
+Invoker and no last result or failure. Final Go Describe showed zero
+actions, zero remaining budget and no running or recent actions.
+Production code and trusted receiver registration guards were unchanged.

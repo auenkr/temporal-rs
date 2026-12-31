@@ -248,9 +248,13 @@ func schedulerScenario(original, name string) Scenario {
 		}
 		if name == "scheduler_transfer_limit" {
 			interval = 5 * time.Second
+			if outcome := os.Getenv("SCHEDULER_EXHAUSTED_OUTCOME"); outcome != "" {
+				seed := migrate("chain-reverse-retry-limit-" + uuid.NewString())
+				return checkTransferLimit(ctx, env, original, run, seed, false, outcome)
+			}
 			for _, kind := range []string{"terminal", "limit"} {
 				seed := migrate("chain-reverse-retry-" + kind + "-" + uuid.NewString())
-				if err := checkTransferLimit(ctx, env, original, run, seed, kind == "terminal"); err != nil {
+				if err := checkTransferLimit(ctx, env, original, run, seed, kind == "terminal", "success"); err != nil {
 					return fmt.Errorf("%s: %w", kind, err)
 				}
 			}
