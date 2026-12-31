@@ -849,7 +849,19 @@ impl Matcher {
                     () = self.parts.stop.cancelled() => false,
                 }
             };
-            let waited = self.data.enqueue_poller_and_wait(poller, has_ended).await;
+            // CancelOutstandingPoll at the child can drop the forwarded RPC.
+            // Go observes the canceled context even when the caller is gone.
+            let abandoned = || {
+                if !metadata.forwarded_from.is_empty() && !self.parts.stop.is_cancelled() {
+                    defs::POLL_TIMEOUT_PER_TASK_QUEUE_COUNTER
+                        .with(&self.parts.metrics)
+                        .record(1);
+                }
+            };
+            let waited = self
+                .data
+                .wait_for_poll(poller, has_ended, Some(&abandoned))
+                .await;
             if matches!(waited, Err(WaitError::Canceled(true))) {
                 defs::POLL_TIMEOUT_PER_TASK_QUEUE_COUNTER
                     .with(&self.parts.metrics)

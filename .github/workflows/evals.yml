@@ -77,6 +77,10 @@ on:
         description: Force History health threshold violations during history_handoff
         type: boolean
         default: false
+      matching_poll_metrics:
+        description: Compare poll metrics in matching_polls or across matching_hosts owners
+        type: boolean
+        default: false
       matching_scale_crash:
         description: Kill the child owner during matching_hosts managed drain
         type: boolean
@@ -292,6 +296,16 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Select isolated Matching poll metrics
+        if: inputs.matching_poll_metrics
+        run: |
+          [[ "$EVALS_SCENARIO" == matching_polls || "$EVALS_SCENARIO" == matching_hosts ]]
+          test "${{ inputs.matching_dispatch_raw }}" != true
+          test "${{ inputs.matching_scale_down }}" != true
+          test "${{ inputs.matching_scale_crash }}" != true
+          test "${{ inputs.matching_trace }}" != true
+          echo MATCHING_POLL_METRICS=true >> "$GITHUB_ENV"
+          echo DYNAMIC_CONFIG=config/matching-poll-metrics.yaml >> "$GITHUB_ENV"
       - name: Select managed partition drain
         if: inputs.matching_scale_down || inputs.matching_scale_crash
         run: |

@@ -1,0 +1,111 @@
+# Matching production readiness, 2026-12-31
+
+**Decision.** The evidence supports substituting Rust Matching in the tested
+configurations. Unrestricted production rollout remains unverified. In
+particular, a live worker can miss a workflow task that History has started
+when a sticky poll forwarder retires. The workflow in the trace recovered
+after its task timeout. Treat this as a delivery risk wherever an extra
+task timeout is unacceptable. The comparison with Go for that race is open.
+
+This assessment uses main `5db38985fce1fc1c9f9efdb19ae093e4c1ea869a` and
+Go `6f1263af4e13f70502187053004d4680d582e043`. The focused results below
+span several revisions. The later receipt and delayed-reply experiments
+are on separate branches. No deployment or new run was part of this review.
+
+## Evidence for substitution
+
+| Area | What passed | Boundary |
+| --- | --- | --- |
+| Integrated services | [Full CI 53004157658](https://github.com/auenkr/temporal-rs/actions/runs/53004157658/job/164130948615) verified 23 reports across eight lanes, each with the same 22 passing scenarios, including Matching alone and mixed service combinations. | These are repeated service combinations of 22 scenarios. The focused fault probes below have their own evidence. |
+| RPC surface | [Descriptor comparison 51958033352](matching-trace.md) paired all 44 method names by caller, window and status at `7b1a7a8f`. | A shared status per method leaves differences in background polls, heartbeats, retry counts and unexercised inputs possible. |
+| SDK and restart | [Acceptance 51931389892](m3-matching-acceptance.md) checked executable identity, both SDKs, live restart and 24 backlogged queues with Go peers. | Single-host PostgreSQL, loopback and no auth. Timing samples do not establish a latency objective. |
+| Mixed owners and task recovery | [Concurrent dispatch crash 52939449656](matching-dispatch-crash.md) completed 256 workflows once across four takeover orders. Only the 21 interrupted starts required a second attempt. [Managed drain 52988807818](matching-partition-scale-dispatch.md) preserved 48 queued tasks per pairing and routed 12 subsequent workflows to the root. | A durable completion can follow a missing response. Inspect scheduled IDs, starts, poll receipts and completions separately. |
+| Rate limits and fairness | [52999147692](matching-rate-resume.md) checked a zero-rate pause, four waiting polls, queue-only resume and reversed key weights. Each implementation drained 216 distinct first attempts. | One partition with fixed key settings. Changing key budgets during a backlog and sustained saturation remain open. |
+| History delivery | [52977153760](matching-raw-dispatch-hosts.md) checked 32 direct and forwarded workflows across all owner combinations and two alias mappings. [52968930530](matching-query-raw-pages.md) checked event continuity and typed values with Rust continuation services. | Stable membership during raw forwarding and sequential namespace mappings. No concurrent alias reassignment or proof of identical wire serialization. |
+| Nexus | [51945805531](matching-nexus.md) checked interrupted dispatch, late completion rejection, forwarding counters and endpoint takeover. | Owner loss occurred after forwarding. Simultaneous dispatch loss and asynchronous external callback recovery remain open. |
+| Persistence and replication | [Quorum admission 51952704712](matching-quorum-rpc.md) distinguished loaded, warm and cold queues. [Destination outage 51951066928](matching-replication.md) recovered routing updates in all four pairings. | Disposable Cassandra RF3 with PostgreSQL visibility and intact volumes. Source quorum loss, prolonged outages and multi-DC failover remain open. |
+
+## Confirmed differences with corrective evidence
+
+These historical findings had a specific Go control and a corresponding Rust
+change. They should remain regression checks.
+
+| Finding | Corrective evidence |
+| --- | --- |
+| Missing poll deadlines waited on Rust. Duplicate poller IDs canceled both registrations. | [51931616440 and 51933959612](matching-polls.md) verified immediate InvalidArgument and cancellation of the latest registration while retaining worker-level shutdown. |
+| Concurrent worker cancellation double-counted a poll already claimed for History. | [52528929803 and 52531244831](matching-cancel-arrival.md) verified one cancellation and zero on retry after unregistering at the match boundary. |
+| Raw query replay exposed a physical SQL field without the namespace alias or type. | [52960936841 and 52963203968](matching-query-raw-alias.md) verified typed aliases on normal and fallback replies. |
+| Eager dispatch reread changing backlog priorities within a grant. | [52539857772](matching-parity.md) verified one reading per physical queue per request in a component comparison. The live budget control did not force that race. |
+| Nexus clamped signed operation budgets and used the wrong missing-reply error. | [51932032955 and 51944156415](matching-nexus.md) cover the original mismatch and subsequent pinned comparison. |
+
+## Open incident — first receipt missing after scale-down
+
+The failure matters even though the workflow eventually completed. The
+following runs distinguish a failed transport attempt, a response deliberately
+left unanswered and a response never observed by the SDK.
+
+1. [52995676445](https://github.com/auenkr/temporal-rs/actions/runs/52995676445)
+   retried a poll sent to a killed endpoint. The survivor delivered attempt
+   one. [53009012722](https://github.com/auenkr/temporal-rs/actions/runs/53009012722)
+   recorded one receipt each for 384 fresh SDK workflows. Only the unanswered
+   controls received both starts 3 and 6.
+2. [53012610144](https://github.com/auenkr/temporal-rs/actions/runs/53012610144)
+   passed all 240 recovery timelines with overlapping submissions. In the
+   Rust survivor and Go peer case, one later workflow had starts 3 and 6
+   but only receipt 6. [53015926724](https://github.com/auenkr/temporal-rs/actions/runs/53015926724)
+   passed with priority forwarding disabled. This control alone cannot
+   identify the cause. See the [timing branch evidence](https://github.com/auenkr/temporal-rs/blob/1dff5acba/doc/memory/matching-partition-scale-dispatch.md).
+3. [Diagnostic run 53019489737](https://github.com/auenkr/temporal-rs/actions/runs/53019489737)
+   at `e0a7716d3` failed both strict checks for different reasons. The
+   [diagnostic fixture](https://github.com/auenkr/temporal-rs/blob/e0a7716d3/evals/scripts/matching-scale-trace.py)
+   delayed selected History replies by 300 ms **after** recording the start.
+   It used a 100 ms ephemeral update interval and a two-second backlog age
+   threshold with forwarding enabled. The Go control stopped before the
+   crash when the approximate count reached 61 after a 48-row SQL snapshot.
+   This does not establish 13 extra durable tasks.
+
+The Rust survivor trace for opaque run `dbadf5976289f12d` and poll
+`d5303ef1-ac82-4291-8052-d7a8edb6e7de` localizes the loss in the delayed
+case. Times are UTC on the same Actions runner.
+
+| Time | Observation |
+| --- | --- |
+| 18:59:38.989 | A sticky priority poll reached the normal queue. History recorded start 3 for schedule 2. |
+| 18:59:38.995 | The History engine returned success to the instrumented handler, which held the reply. |
+| 18:59:39.006 | The forwarder reported `retired=true`, `caller_done=false`, `task=false`. The target dropped the unfinished match. |
+| 18:59:39.295–39.299 | History observed a canceled context on reply. Another poll for schedule 2 encountered TaskAlreadyStarted. |
+| 18:59:48.993–49.005 | Timeout 4 led to schedule 5 and start 6. Frontend and the SDK received 6 and the completion succeeded. The original poll returned empty. |
+
+This proves a cancellation sequence under injected delay on Rust. The
+earlier uninstrumented incidents lack this internal trace. Pinned Go also
+connects forwarder retirement to the poll context in `pri_matcher.go`.
+Whether Go loses the response under the same conditions remains unknown.
+The decisive missing evidence is a Go control reaching the same post-commit
+window with the original backlog and receipt checks intact. Keep the
+forwarding default and strict first-receipt requirement. No production
+change is justified by the incomplete comparison.
+
+## Other limits on a rollout decision
+
+- The [SDK repoll study](matching-sdk-repoll.md) observed bursts on a
+  retiring Go host as well as a corrected Rust loop. Membership convergence
+  alone cannot prove that a cached connection delivers work. Track stale
+  calls and actual delivery separately.
+- [Handler telemetry](m4-matching-telemetry.md) and [event fields](m4-matching-event-fields.md)
+  extend the earlier implementation inventory. Sampled counters, normalized
+  fields and status classes were compared. [Live Prometheus scrapes](matching-poll-metrics.md)
+  agree for workflow and activity dispatch, empty polls, invalid partition
+  names and child-to-root delivery. Separate root and child processes matched
+  Go/Go on both mixed pairings and Rust/Rust for forwarded dispatch, timeout,
+  child cancellation and replacement delivery after fixing a missed root
+  timeout counter. Process loss during a poll, unexpected failures and
+  complete OpenTelemetry export remain unverified by this check.
+- [Cassandra configuration](matching-cassandra-config.md) documents separate
+  write and response budgets and a mutual-TLS relay test. DNS-SNI proxy
+  routing and hot certificate reload are unsupported there. This evidence
+  does not cover end-to-end authenticated service traffic.
+- The available runs do not establish sustained production load capacity,
+  tail latency under churn, or simultaneous root and child failure. Preserve
+  the distinction between transport retries, repeated starts on different
+  schedules and duplicate delivery of a single schedule when evaluating
+  future incidents.

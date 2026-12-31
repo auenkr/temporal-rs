@@ -635,6 +635,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		fmt.Printf("Matching primary=%s pid=%d peer=%s pid=%d executable=%s\n", impl["matching"], c.PIDs()["matching"], peerImpl, pid, path)
 		selected = []scenarios.Scenario{scenarios.MatchingHosts(peer, scenario)}
+		if scenario == "matching_hosts" && os.Getenv("MATCHING_POLL_METRICS") == "true" {
+			selected = []scenarios.Scenario{scenarios.MatchingPollHosts(peer, impl["matching"]+"-"+peerImpl)}
+		}
 		if scenario == "matching_hosts" && os.Getenv("MATCHING_DISPATCH_RAW") != "" {
 			selected = []scenarios.Scenario{scenarios.MatchingRawHosts(peer)}
 		}
@@ -678,6 +681,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_polls" {
 		selected = []scenarios.Scenario{scenarios.MatchingPolls()}
+		if os.Getenv("MATCHING_POLL_METRICS") == "true" {
+			selected = []scenarios.Scenario{scenarios.MatchingPollMetrics(impl["matching"])}
+		}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_eager_budget" {
 		selected = []scenarios.Scenario{scenarios.MatchingEagerBudget()}

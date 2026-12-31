@@ -1,0 +1,119 @@
+# Matching poll metrics on live servers
+
+[Focused Actions run 53025601498](https://github.com/auenkr/temporal-rs/actions/runs/53025601498)
+passed at `90af4676395d4725d7f82e3de7a5e866dde6b734` against Go
+`6f1263af4e13f70502187053004d4680d582e043`. Select `matching_polls` with
+`matching_poll_metrics=true`, one iteration, auto service choices and tracing
+off. Only Matching swaps to Rust. The evals artifact contains the four
+`poll-metrics-{go,rust}-{0,1}.json` snapshots.
+
+Use one partition and disable the server's per-namespace worker in this
+fixture. A fresh namespace without an eval SDK worker alone still showed
+[three requests for one completed poll](https://github.com/auenkr/temporal-rs/actions/runs/53023542674)
+on Go. The interceptor counts requests at entry and observes latency at
+return. Scheduler and batcher workers can hold other polls open in the same
+namespace. Handler metrics have no queue label to filter them out.
+
+For each of Workflow and Activity the direct empty poll returned OK with an
+empty protobuf. The subsequent Frontend poll delivered the expected workflow
+ID. Both servers exposed the following cumulative counts per type.
+
+| Series | After empty | After delivery |
+| --- | ---: | ---: |
+| service_requests | 1 | 2 |
+| service_latency and service_latency_nouserlatency, each | 1 | 2 |
+| poll_timeouts and poll_latency with poll_result=timeout, each | 1 | 1 |
+| poll_success and poll_latency with poll_result=dispatch, each | 0 | 1 |
+
+No service_errors series appeared. Successful handler series carried
+namespace, operation and service_name with no separate status code label.
+Queue latency used forwarded=false and partition 0. The eval filters the
+exact namespace before dropping its random name, compares all remaining
+nonempty labels and requires histogram buckets and sample counts.
+See pinned Go common/rpc/interceptor/telemetry.go and
+service/matching/pri_matcher.go for request and poll outcome semantics.
+
+## Invalid queues and forwarded dispatch
+
+[Extended run 53027889848](https://github.com/auenkr/temporal-rs/actions/runs/53027889848)
+passed at `bd22152adcb5f869ae65eb5afad624bfe7d958dd` with the same settings
+and Go pin. Two more snapshots per server follow the original phases.
+
+- Phase 2 sends a nonnumeric partition suffix to both poll methods. Both
+  return gRPC InvalidArgument. Each operation reaches three service requests
+  and three samples in each handler latency histogram, with one
+  `service_error_with_type{error_type=serviceerror_InvalidArgument}` and no
+  `service_errors`. Queue counters and histograms remain unchanged. See
+  common/tqid/task_queue_id.go and common/rpc/interceptor/request_error_handler.go.
+- Phase 3 explicitly polls child 1 while writes target root 0. Each operation
+  reaches five requests and five samples in each handler histogram. Each
+  child records one `poll_latency` with `forwarded=true` and
+  `poll_result=dispatch`. Each root records one `forwarded_per_tl`, one
+  `local_to_remote_matches` and a second `poll_success`. The root does not
+  duplicate the child poll latency. Both polls contribute to a single
+  namespace-scoped `forwarded` series with `operation=AddWorkflowTask` and
+  `service_role=matching`, as in service/matching/handler.go.
+
+Both partitions share one Matching process in this scenario.
+
+## Separate Matching owners
+
+[Focused Actions run 53030117979](https://github.com/auenkr/temporal-rs/actions/runs/53030117979)
+passed at `f2f14471e936ea4238b41267206be93f174ac97e` with the same Go pin.
+Select `matching_hosts` with `matching_poll_metrics=true`, one iteration,
+auto services and other modes off. The evals artifact has eight files named
+`poll-metrics-<root implementation>-<child implementation>-<role>.json`.
+Go/Rust, Rust/Go and Rust/Rust each matched Go/Go independently by role.
+
+After Frontend and History saw both processes, both Matching resolvers had
+to agree on a queue with root 0 on 7235 and child 1 on 7335 for both task
+types. Explicit child polls received the expected workflow and activity
+from root writes. Each scrape filters the measured namespace and checks
+the queue name before normalizing it across runs.
+
+- Both hosts recorded one request and one sample in each handler latency
+  histogram per poll method. Neither reported a poll error or timeout.
+- Only the child (9098) recorded `poll_latency`, once per type with
+  `partition=1`, `forwarded=true` and `poll_result=dispatch`.
+- Only the root (9097) recorded `poll_success`, `local_to_remote_matches`
+  and `forwarded_per_tl` once per type on partition 0. Its namespace-scoped
+  `forwarded` counter reached two under `operation=AddWorkflowTask`.
+
+## Forwarded timeout, cancellation and replacement delivery
+
+The [initial extended run](https://github.com/auenkr/temporal-rs/actions/runs/53032571687)
+passed Go/Go. Rust/Rust reached the correct three handler requests and three
+latency samples per method after child CancelOutstandingPoll, but its root
+still showed one poll timeout per type where Go showed two.
+
+Pinned Go service/matching/pri_matcher.go cancels the upstream call with
+the child poll context. The root sees its request context end and increments
+`poll_timeouts`. Rust can drop the RPC future before the matcher resumes.
+The waiter now reports an abandoned forwarded poll after withdrawal when
+there is no match and the queue is still running. Normal wait completion
+already handles explicit cancellation and skips this drop path.
+
+[Verification run 53035368546](https://github.com/auenkr/temporal-rs/actions/runs/53035368546)
+passed at `31f071e525170d0fbadf94e5d176e191a48e3a8e` using the same
+`matching_hosts` settings. The artifact now contains 32 snapshots, with
+phase 0 through 3 appended to each role filename. All four pairings check
+the following sequence independently for workflow and activity polls.
+
+1. Confirm a unique worker on both hosts and the root forwarding count.
+   Require an empty OK reply within the buffered five-second deadline.
+2. Deliver work to a replacement poll.
+3. Confirm a new outstanding poll on both hosts and the third forwarding
+   receipt. Cancel by ID on the child and require an empty OK within 3s.
+4. Deliver fresh work to a replacement poll. Both deliveries require matching
+   workflow IDs, a shared run ID within each round, nonempty tokens, attempt
+   one, workflow start event 3 and the scheduled activity ID.
+
+Each owner ended with four requests and four samples per handler histogram
+per type, including two poll timeouts. The child recorded two timeout
+samples with `forwarded=false` and two dispatch samples with `forwarded=true`.
+The root recorded exactly two successes and two local-to-remote matches per
+type. No service errors or additional dispatches appeared.
+
+These are separate processes on one runner with stable ownership during
+each round. The check does not cover process loss during a poll, unexpected
+failures, histogram boundaries, duration equality or OpenTelemetry export.
