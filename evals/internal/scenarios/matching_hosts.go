@@ -239,13 +239,26 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 				}
 			}
 		}
-		var early *reconnectProbe
+		var early, direct *reconnectProbe
 		if drainingPollRoot() {
 			early, err = e.prepareReconnect(ctx, routeFor, rootAddr, childAddr)
 			if err != nil {
 				return err
 			}
 			defer early.env.Close()
+			if err := early.preload(ctx, hosts[rootAddr], hosts[childAddr]); err != nil {
+				return fmt.Errorf("early queue preload: %w", err)
+			}
+			if os.Getenv("MATCHING_RECONNECT_DIRECT") == "true" {
+				direct, err = e.prepareReconnect(ctx, routeFor, rootAddr, childAddr)
+				if err != nil {
+					return err
+				}
+				defer direct.env.Close()
+				if err := direct.preload(ctx, hosts[rootAddr], hosts[childAddr]); err != nil {
+					return fmt.Errorf("direct queue preload: %w", err)
+				}
+			}
 		}
 		// The primary's counters span the entire handover.
 		previous := peer.PIDs()["matching"]
@@ -289,7 +302,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			return err
 		}
 		if drainingPollRoot() {
-			if err := early.measure(ctx, client, hosts[childAddr], pollPair, drainStart); err != nil {
+			if err := early.compareRoutes(ctx, direct, client, hosts[rootAddr], hosts[childAddr], pollPair, drainStart); err != nil {
 				return err
 			}
 		}

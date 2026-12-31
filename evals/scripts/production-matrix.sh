@@ -262,6 +262,20 @@ if [[ ( ${EVALS_SCENARIO:-} == history_handoff || ${EVALS_SCENARIO:-} == history
   python3 scripts/history-baseline.py report
   exit 0
 fi
+if [[ ${EVALS_SCENARIO:-} == matching_eviction && ${MATCHING_POLL_METRICS:-} == true && ${MATCHING_RECONNECT_TRIAL:-} == 1 ]]; then
+  [[ $GITHUB_ACTIONS == true && $SQL_HOST == 127.0.0.1 && ( $ITERATIONS == 4 || ( $ITERATIONS == 3 && ${MATCHING_RECONNECT_DIRECT:-} == true ) ) ]]
+  # The workflow already ran the first Go/Go control. Each additional trial
+  # starts fresh processes and storage, and compares against its own Go pair.
+  for ((trial=1; trial<=ITERATIONS; trial++)); do
+    export MATCHING_RECONNECT_TRIAL="$trial" MATCHING_PEER=go
+    if [[ $trial != 1 ]]; then run_candidate "go_go_$trial"; fi
+    run_candidate "rust_go_$trial" matching
+    export MATCHING_PEER=rust
+    run_candidate "go_rust_$trial"
+    run_candidate "rust_rust_$trial" matching
+  done
+  exit 0
+fi
 if [[ ${EVALS_SCENARIO:-} == matching_hosts || ${EVALS_SCENARIO:-} == matching_eviction || ${EVALS_SCENARIO:-} == matching_nexus_hosts ]]; then
   export MATCHING_PEER=rust
   run_candidate rust_matching matching

@@ -257,6 +257,9 @@ func (c *pollClient) comparePollMetrics(ctx context.Context, impl, baseline, rol
 	}
 	path := func(service string) string {
 		if role != "" {
+			if trial := os.Getenv("MATCHING_RECONNECT_TRIAL"); trial != "" {
+				service += "-trial" + trial
+			}
 			return filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("poll-metrics-%s-%s-%d.json", service, role, phase))
 		}
 		return filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("poll-metrics-%s-%d.json", service, phase))
