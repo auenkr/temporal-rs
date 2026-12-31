@@ -1,0 +1,77 @@
+name: Live Worker and batch coordinator recovery
+on:
+  push:
+    branches: [wip/dec31-worker-recovery-ed6d5d944]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/bin/temporal-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: evals/go.sum
+      - name: Build Go peers with a disposable fourth-call gate
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          mkdir -p ../bin
+          src="$PWD/service/frontend/workflow_handler.go"
+          sed '/_, err = wh.historyClient.RequestCancelWorkflowExecution(ctx,/i\ if err := recoveryGate(ctx, request); err != nil { return nil, err }' "$src" > "$RUNNER_TEMP/frontend.go"
+          test "$(grep -c 'recoveryGate(ctx, request)' "$RUNNER_TEMP/frontend.go")" = 1
+          printf '{"Replace":{"%s":"%s","%s":"%s"}}' "$src" "$RUNNER_TEMP/frontend.go" \
+            "$PWD/service/frontend/recovery_gate.go" "$GITHUB_WORKSPACE/evals/worker/testdata/recovery_gate.go" > "$RUNNER_TEMP/overlay.json"
+          go build -overlay "$RUNNER_TEMP/overlay.json" -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          cd ../evals
+          cp worker/testdata/worker_recovery_test.go cmd/evals/
+          gofmt -w cmd/evals/worker_recovery_test.go
+          git diff --no-index worker/testdata/worker_recovery_test.go cmd/evals/worker_recovery_test.go || true
+          go test -mod=mod -c -o ../bin/recovery.test ./cmd/evals
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: false
+      - uses: ./.github/actions/rust-release
+        with:
+          variant: worker-batch
+      - name: Crash the system Worker and the coordinator in both directions
+        working-directory: evals
+        run: |
+          set -euo pipefail
+          failed=0
+          for first in go rust; do
+            export FIRST="$first" DBNAME="recovery_$first" VISIBILITY_DBNAME="recovery_visibility_$first"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            ../bin/recovery.test -test.v -test.timeout=7m -test.run='^TestWorkerRecovery$' | tee "$RUNNER_TEMP/$first.log" || failed=1
+            grep -F -- '--- PASS: TestWorkerRecovery (' "$RUNNER_TEMP/$first.log" || failed=1
+            grep -F "first=$first attempt=2 raw=" "$RUNNER_TEMP/$first.log" || failed=1
+          done
+          exit "$failed"
