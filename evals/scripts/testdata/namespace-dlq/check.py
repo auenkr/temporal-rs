@@ -47,3 +47,40 @@ for bad in (True, 1.5, "1", 2**63, -2):
 for bad in ('{"ack":1,"ack":2}', '{', '[]', dict(base, cursors=[None]), dict(base, extra=True)):
     check(bad, "indeterminate")
 print("Offline namespace DLQ metadata checks passed")
+
+
+def check_frozen_windows():
+    # Exact summary lines from job 164175054693. Owners identify readers.
+    remaining = {
+        f"dlq-{operation}-{first}-{second}-{index}": owner
+        for operation in ("merge", "purge")
+        for first, second in (("go", "go"), ("go", "rust"), ("rust", "go"))
+        for index, owner in enumerate((first, second, first))
+    }
+    totals = {"blocked": 0, "indeterminate": 0}
+    for line in (HERE / "53021322015.txt").read_text().splitlines():
+        prefix, name, *fields = line.split()
+        row = dict(field.split("=", 1) for field in fields)
+        assert prefix == "Admin" and len(fields) == len(row) == 6
+        assert remaining.pop(name) == row["owner"] and row["unchanged"] == "true"
+        ids = [int(value) for value in row["stored"].split(",")]
+        ack = int(row["ack"])
+        hidden = [value for value in ids if value <= ack]
+        assert ids == [0, 1, 2] and int(row["visible"]) == len(ids) - len(hidden)
+        version, bound, count, size, low, high = row["diagnostic"].split("|")
+        assert int(version) >= 0 and int(bound) == ack and int(count) == len(ids)
+        assert int(size) == len(hidden)
+        assert (low, high) == ((str(min(hidden)), str(max(hidden))) if hidden else ("", ""))
+
+        evidence = dict(ack=ack, max_stored=max(ids), hidden_count=len(hidden))
+        expected = "indeterminate" if name.startswith("dlq-merge-rust-go-") else "blocked"
+        report = check(evidence, expected)
+        assert set(report["indeterminate"]) == set(base) - set(evidence), report
+        assert report["blockers"] == (["hidden rows require reconciliation"] if hidden else [])
+        totals[report["status"]] += 1
+        print(name, json.dumps(report, sort_keys=True))
+    assert not remaining and totals == {"blocked": 15, "indeterminate": 3}, totals
+    print("Frozen DLQ windows", totals)
+
+
+check_frozen_windows()

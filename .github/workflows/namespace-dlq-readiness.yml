@@ -2,7 +2,7 @@ name: Offline namespace DLQ readiness
 on:
   workflow_dispatch:
   push:
-    branches: [wip/dec31-dlq-offline-readiness]
+    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness]
     paths:
       - .github/workflows/namespace-dlq-readiness.yml
       - evals/scripts/namespace-dlq-readiness.py
