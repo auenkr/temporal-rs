@@ -134,6 +134,26 @@ async fn mixed_s3_pages() {
         temporal_common::archival::decode_archive(&data).unwrap();
     provider.archive(uri, record.clone()).await.unwrap();
     provider.archive(uri, record.clone()).await.unwrap();
+    let puts = |run: &str| fs::read_to_string(root.join(format!("{run}.puts"))).unwrap();
+    assert_eq!(puts("go-first"), "11");
+    record.run_id = "hash-go".into();
+    for (length, expected) in [(42, "5"), (43, "9")] {
+        record.history_length = length;
+        for _ in 0..2 {
+            provider
+                .archive_with_deduplication(uri, record.clone(), true)
+                .await
+                .unwrap();
+            assert_eq!(puts("hash-go"), expected);
+        }
+    }
+    record.history_length = 42;
+    record.run_id = "hash-rust".into();
+    let failed = provider
+        .archive_with_deduplication(uri, record.clone(), true)
+        .await;
+    assert!(failed.is_err());
+    assert_eq!(puts("hash-rust"), "3");
     record.run_id = "rust-first".into();
     let error = provider.archive(uri, record).await.unwrap_err();
     assert!(matches!(error.kind(), ErrorKind::Unavailable));

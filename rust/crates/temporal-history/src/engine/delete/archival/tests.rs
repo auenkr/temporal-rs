@@ -72,6 +72,7 @@ async fn archive_task_guards() {
     let plan = ArchivePlan {
         history_uri: Some(format!("file://{}", output.display())),
         visibility: None,
+        deduplicate: false,
         branch,
         version: 10,
         next_event_id: 5,

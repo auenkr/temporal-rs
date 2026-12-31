@@ -4,7 +4,9 @@ use aws_sdk_s3::{
     Client, Config,
     config::{Credentials, Region, timeout::TimeoutConfig},
 };
+use prost::Message;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use temporal_common::{
     archival::{HistoryPage, HistoryRequest, VisibilityPage, decode_archive, visibility_prefix},
     error::ServiceError,
@@ -12,6 +14,7 @@ use temporal_common::{
 use temporal_config::S3Archiver;
 use temporal_proto::temporal::server::api::archiver::v1::{HistoryBlob, VisibilityRecord};
 
+const RECORD_HASH: &str = "temporal-visibility-record-sha256";
 const MISSING: &str = "requested workflow history does not exist";
 const BUCKET: &str = "requested bucket does not exist";
 const CORRUPT: &str = "next page token is corrupted";
@@ -78,6 +81,7 @@ impl<'a> Bucket<'a> {
     pub(super) async fn archive_visibility(
         &self,
         record: &VisibilityRecord,
+        deduplicate: bool,
     ) -> Result<(), ServiceError> {
         let invalid = || ServiceError::invalid_argument("invalid visibility archive request");
         if record.namespace_id.is_empty()
@@ -99,7 +103,8 @@ impl<'a> Bucket<'a> {
         let close = stamp(record.close_time)?;
         let start = stamp(record.start_time)?;
         let data = temporal_common::archival::encode_visibility(record)?;
-        // Replay all four deterministic keys on retry, including any earlier successful writes.
+        // Generated protobuf maps are ordered, matching Go deterministic marshaling.
+        let hash = deduplicate.then(|| format!("{:x}", Sha256::digest(record.encode_to_vec())));
         for (primary, value) in [
             ("workflowTypeName", &record.workflow_type_name),
             ("workflowID", &record.workflow_id),
@@ -109,10 +114,26 @@ impl<'a> Bucket<'a> {
                     "{}/{}/visibility/{primary}/{value}/{secondary}/{time}/{}",
                     self.path, record.namespace_id, record.run_id
                 );
-                self.client
-                    .put_object()
-                    .bucket(&self.name)
-                    .key(key.trim_start_matches('/'))
+                let key = key.trim_start_matches('/');
+                let mut upload = self.client.put_object().bucket(&self.name).key(key);
+                if let Some(hash) = &hash {
+                    let head = self.client.head_object().bucket(&self.name).key(key);
+                    match head.send().await {
+                        Ok(object) => {
+                            if object.metadata().and_then(|m| m.get(RECORD_HASH)) == Some(hash) {
+                                continue;
+                            }
+                        }
+                        Err(error) => {
+                            let missing = error.as_service_error().is_some_and(|e| e.is_not_found());
+                            if !missing {
+                                return Err(ServiceError::unavailable("S3 metadata lookup failed"));
+                            }
+                        }
+                    }
+                    upload = upload.metadata(RECORD_HASH, hash);
+                }
+                upload
                     .body(data.clone().into())
                     .send()
                     .await

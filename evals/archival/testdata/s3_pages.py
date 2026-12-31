@@ -8,6 +8,9 @@ from xml.etree import ElementTree as xml
 
 objects = {}
 attempts = {}
+hashes = {}
+metadata = "x-amz-meta-temporal-visibility-record-sha256"
+root = Path(os.environ["ARCHIVE_DIR"])
 for run, stamp in [('a', '2023-11-14T23:59:59'), ('b', '2023-11-15T00:00:00'),
                    ('c', '2023-11-15T00:00:00'), ('d', '2023-11-15T00:00:01')]:
     for index in ('closeTimeout', 'startTimeout'):
@@ -18,6 +21,18 @@ for run, stamp in [('a', '2023-11-14T23:59:59'), ('b', '2023-11-15T00:00:00'),
 
 
 class Storage(BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        key = unquote(urlsplit(self.path).path)[8:]
+        run = key.split('/')[-1]
+        if run not in ('hash-go', 'hash-rust'):
+            self.send_error(403)
+            return
+        self.send_response(200 if key in objects else 404)
+        if key in hashes:
+            self.send_header(metadata, hashes[key])
+        self.send_header('Content-Length', str(len(objects.get(key, b''))))
+        self.end_headers()
+
     def do_PUT(self):
         path = unquote(urlsplit(self.path).path)
         if not path.startswith('/bucket/archive/retry/visibility/'):
@@ -26,16 +41,19 @@ class Storage(BaseHTTPRequestHandler):
         key = path[8:]
         run = key.split('/')[-1]
         body = self.rfile.read(int(self.headers['Content-Length']))
-        if run not in ('go-first', 'rust-first') or not body:
+        if run not in ('go-first', 'rust-first', 'hash-go', 'hash-rust') or not body:
             self.send_error(400)
             return
         writes = attempts.setdefault(run, [])
         writes.append(key)
+        (root / (run + '.puts')).write_text(str(len(writes)))
         # Reject exactly the third PUT. A non-retryable HTTP response keeps
         # SDK retries from masking the partial publication under test.
         if len(writes) == 3:
             self.send_error(400, 'injected third index failure')
             return
+        if run.startswith('hash-'):
+            hashes[key] = self.headers[metadata]
         objects[key] = body
         self.send_response(200)
         self.send_header('Content-Length', '0')

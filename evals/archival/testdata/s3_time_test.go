@@ -113,6 +113,7 @@ func checkWriterRetry(t *testing.T, store *visibilityArchiver, uri archiver.URI,
 		NamespaceId: "retry", Namespace: "fixture", WorkflowId: "wf/雪", WorkflowTypeName: "sample",
 		StartTime: timestamppb.New(time.Unix(1699999999, 123456789)), CloseTime: timestamppb.New(time.Unix(1700000001, 987654321)),
 		RunId: "go-first", HistoryLength: 42,
+		SearchAttributes: map[string]string{"Zeta": "雪", "Alpha": "first"},
 	}
 	check := func(count int) {
 		prefix := "archive/retry/visibility/"
@@ -135,7 +136,51 @@ func checkWriterRetry(t *testing.T, store *visibilityArchiver, uri archiver.URI,
 			got, err := decodeVisibilityRecord(data)
 			require.NoError(t, err)
 			require.True(t, proto.Equal(record, got), key)
+			if strings.HasPrefix(record.RunId, "hash-") {
+				head, err := store.s3cli.HeadObject(t.Context(), &s3.HeadObjectInput{Bucket: aws.String("bucket"), Key: &key})
+				require.NoError(t, err)
+				want, err := archiver.VisibilityArchivalRecordHash(record)
+				require.NoError(t, err)
+				require.Equal(t, want, head.Metadata[archiver.VisibilityArchivalRecordHashMetadataKey])
+			}
 		}
+	}
+	option := archiver.GetVisibilityArchivalRecordDeduplicationOption()
+	puts := func(want string) {
+		data, err := os.ReadFile(filepath.Join(dir, record.RunId+".puts"))
+		require.NoError(t, err)
+		require.Equal(t, want, string(data), record.RunId)
+	}
+	if os.Getenv("READ_RUST") == "" {
+		record.RunId = "hash-go"
+		require.Error(t, store.Archive(t.Context(), uri, record, option))
+		check(2)
+		puts("3")
+		record.RunId = "go-first"
+	} else {
+		record.RunId = "hash-go"
+		record.HistoryLength = 43
+		check(4)
+		require.NoError(t, store.Archive(t.Context(), uri, record, option))
+		puts("9")
+		record.RunId = "hash-rust"
+		record.HistoryLength = 42
+		check(2)
+		puts("3")
+		for _, length := range []int64{42, 43} {
+			record.HistoryLength = length
+			for range 2 {
+				require.NoError(t, store.Archive(t.Context(), uri, record, option))
+				check(4)
+				if length == 42 {
+					puts("5")
+				} else {
+					puts("9")
+				}
+			}
+		}
+		record.RunId = "go-first"
+		record.HistoryLength = 42
 	}
 	if os.Getenv("READ_RUST") == "" {
 		data, err := Encode(record)
