@@ -72,3 +72,24 @@ of their IDs. The ordinary workflow sharing target-0 had a third distinct
 run ID and was the sole workflow match. No producer gap was observed for
 these open records. This exercise does not cover terminal projections,
 other database engines, or a History handoff during a pending write.
+
+## Terminated standalone executions on PostgreSQL
+
+[Focused Actions run 52952376138](https://github.com/auenkr/temporal-rs/actions/runs/52952376138)
+passed both History variants at e6490934b with terminal_business_ids=true.
+Each job used fresh storage and kept its History producer in place while
+replacing pinned Go Frontend with production Rust Frontend. Rust History
+PID 6137 served both reads in the Rust job.
+
+The Go client terminated the activity and Nexus operation sharing target-0.
+Each frontend listed and counted one closed run per division, including
+when filtering by Terminated and the prefixed business ID. Each division
+retained two open controls and zero open target-0 runs. The ordinary
+workflow query still returned only its original open run. Both terminal
+records had the expected run ID, status, close time and duration equal
+to close time minus schedule time.
+
+Full terminal list protobufs matched across frontends within each job.
+The producers used independent IDs and timestamps and were checked against
+the same assertions. Coverage is limited to termination on PostgreSQL.
+No production, schema or guard changes were needed.
