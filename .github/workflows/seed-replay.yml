@@ -1,10 +1,12 @@
 name: Seed replication consumer replay
 on:
+  push:
+    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
     inputs:
       scope:
         type: choice
-        options: [open, boundaries]
+        options: [update, open, boundaries]
         default: open
 permissions:
   contents: read
@@ -21,7 +23,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      SEED_SCOPE: ${{ inputs.scope || 'open' }}
+      SEED_SCOPE: ${{ inputs.scope || 'update' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -91,7 +93,7 @@ jobs:
         shell: bash
         run: |
           root="$RESULTS"
-          modes=(open)
+          modes=("$SEED_SCOPE")
           if [[ "$SEED_SCOPE" == boundaries ]]; then modes=(pre post); fi
           cases=$((4 * ${#modes[@]}))
           for kind in go rust; do
@@ -112,9 +114,13 @@ jobs:
             test "$(find "$RESULTS" -name '*.ready' | wc -l)" = "$((3 * cases))"
             test "$(grep -c 'redelivered durable ack=5' "$RESULTS/live.log")" = "$cases"
             test "$(grep -c 'final durable ack=10' "$RESULTS/live.log")" = "$cases"
-            if [[ "$SEED_SCOPE" == open ]]; then
+            if [[ "$SEED_SCOPE" != boundaries ]]; then
               test "$(grep -c 'open durable ack=5' "$RESULTS/live.log")" = "$cases"
               test "$(grep -c 'status=aborted visible=ABC' "$RESULTS/live.log")" = "$cases"
+            fi
+            if [[ "$SEED_SCOPE" == update ]]; then
+              test "$(grep -c 'D prior version=2 clock=92/8/2 SQL bytes unchanged' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'migration-seed-d sql=3 cache=3 clock=103/4/1' "$RESULTS/trace")" = "$cases"
             fi
             for mode in "${modes[@]}"; do
               for starter in go rust; do

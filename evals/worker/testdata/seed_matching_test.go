@@ -100,8 +100,8 @@ func TestSeedMatchingReplay(t *testing.T) {
 	runs := []scenario{{order: "abcde", first: 6}, {order: "abcdde", first: 21}}
 	owner := kind
 	modes := []string{"pre", "post"}
-	if os.Getenv("SEED_SCOPE") == "open" {
-		modes = []string{"open"}
+	if scope:=os.Getenv("SEED_SCOPE");scope=="open" || scope=="update" {
+        modes=[]string{scope}
 	}
 	for _, source := range []string{"go", "rust"} {
 		for _, mode := range modes {
@@ -123,6 +123,8 @@ func TestSeedMatchingReplay(t *testing.T) {
 			return err == nil
 		}, 45*time.Second, 200*time.Millisecond)
 		versions := map[string]int64{}
+        var prior *p.TaskQueueUserData
+        if run.mode=="update"{prior=priorSeedD(t,ctx,matching,id);versions["migration-seed-d"]=2}
 		label := run.source + "-" + run.mode + "-" + run.starter
 		live := run.mode != ""
 		caseDir := filepath.Join(dir, "source-"+run.source)
@@ -171,9 +173,10 @@ func TestSeedMatchingReplay(t *testing.T) {
 					t.Fatal("first Worker did not disconnect")
 				}
 			}
-			if live && step == 3 && run.mode == "open" {
-				owner = crashSeedWriter(t, ctx, c, db, matching, req, driverEnv, owner, interrupt)
-				_, err = fmt.Fprintf(trace, "%s D transaction aborted, ABC recovered\n", label)
+			if live && step == 3 && (run.mode == "open" || run.mode=="update") {
+				owner = crashSeedWriter(t, ctx, c, db, matching, req, driverEnv, owner, prior,interrupt)
+				recovered:="ABC";if prior!=nil{recovered="ABC and prior D v2 clock=92/8/2"}
+                _, err = fmt.Fprintf(trace, "%s D transaction aborted, %s recovered\n", label,recovered)
 				require.NoError(t, err)
 				require.NoError(t, os.WriteFile(filepath.Join(caseDir, run.mode+"-"+run.starter+".replaced"), []byte(owner), 0600))
 				continue
@@ -237,6 +240,11 @@ func TestSeedMatchingReplay(t *testing.T) {
 		}
 		require.NoError(t, rows.Err())
 		require.Equal(t, versions, final)
+        if prior!=nil{
+            got,err:=matching.GetTaskQueueUserData(ctx,&m.GetTaskQueueUserDataRequest{NamespaceId:id,TaskQueue:"migration-seed-d",TaskQueueType:enums.TASK_QUEUE_TYPE_WORKFLOW});require.NoError(t,err)
+            require.EqualValues(t,3,final["migration-seed-d"]);require.Equal(t,final["migration-seed-d"],got.GetUserData().GetVersion())
+            require.True(t,proto.Equal(&p.TaskQueueUserData{Clock:&clock.HybridLogicalClock{WallClock:103,Version:4,ClusterId:1}},got.GetUserData().GetData()))
+        }
 	}
 	var n int
 	require.NoError(t, db.QueryRow(ctx, "SELECT count(*) FROM queue WHERE queue_type=1").Scan(&n))

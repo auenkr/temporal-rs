@@ -13,26 +13,54 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	enums "go.temporal.io/api/enums/v1"
-	m "go.temporal.io/server/api/matchingservice/v1"
+	clock "go.temporal.io/server/api/clock/v1"
+ m "go.temporal.io/server/api/matchingservice/v1"
+ p "go.temporal.io/server/api/persistence/v1"
+ "google.golang.org/protobuf/proto"
 	"google.golang.org/grpc"
 )
 
-// Hold the AFTER INSERT trigger until the Matching process has been reaped.
+// Two distinct successful writes make a reset to version one observable.
+func priorSeedD(t *testing.T,ctx context.Context,matching m.MatchingServiceClient,id string)*p.TaskQueueUserData{
+ t.Helper()
+ var prior *p.TaskQueueUserData
+ for version:=int64(1);version<=2;version++{
+ prior=&p.TaskQueueUserData{Clock:&clock.HybridLogicalClock{WallClock:90+version,Version:int32(6+version),ClusterId:2}}
+ _,err:=matching.ApplyTaskQueueUserDataReplicationEvent(ctx,&m.ApplyTaskQueueUserDataReplicationEventRequest{NamespaceId:id,TaskQueue:"migration-seed-d",UserData:prior});require.NoError(t,err)
+ got,err:=matching.GetTaskQueueUserData(ctx,&m.GetTaskQueueUserDataRequest{NamespaceId:id,TaskQueue:"migration-seed-d",TaskQueueType:enums.TASK_QUEUE_TYPE_WORKFLOW});require.NoError(t,err)
+ require.Equal(t,version,got.GetUserData().GetVersion());require.True(t,proto.Equal(prior,got.GetUserData().GetData()))
+ }
+ return prior
+}
+
+// Hold the AFTER trigger until the Matching process has been reaped.
 // The writer must roll back on disconnect without any forced database error.
-func crashSeedWriter(t *testing.T, ctx context.Context, c *cluster.Cluster, db *pgx.Conn, matching m.MatchingServiceClient, req *m.ApplyTaskQueueUserDataReplicationEventRequest, env []string, owner string, interrupt func()) string {
+func crashSeedWriter(t *testing.T, ctx context.Context, c *cluster.Cluster, db *pgx.Conn, matching m.MatchingServiceClient, req *m.ApplyTaskQueueUserDataReplicationEventRequest, env []string, owner string, prior *p.TaskQueueUserData, interrupt func()) string {
 	t.Helper()
 	key := uuid.MustParse(req.NamespaceId)
 	require.Equal(t, "migration-seed-d", req.TaskQueue)
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	require.Equal(t, "temporal_glive_"+os.Getenv("GLOBAL_KIND"), db.Config().Database)
-	_, err := db.Exec(ctx, fmt.Sprintf(`CREATE FUNCTION seed_pause_d() RETURNS trigger LANGUAGE plpgsql AS $$
+	event,condition,visible:="INSERT","","ABC"
+ readD:=func()[]byte{
+ var raw []byte;var version int64
+ require.NoError(t,db.QueryRow(ctx,"SELECT data,version FROM task_queue_user_data WHERE namespace_id=$1 AND task_queue_name=$2",key[:],req.TaskQueue).Scan(&raw,&version))
+ require.EqualValues(t,2,version);var stored p.TaskQueueUserData;require.NoError(t,proto.Unmarshal(raw,&stored));require.True(t,proto.Equal(prior,&stored));return raw
+ }
+ var original []byte
+ if prior!=nil{
+ original=readD();require.False(t,proto.Equal(prior,req.UserData))
+ event,visible="UPDATE","ABCD"
+ condition=fmt.Sprintf(" AND OLD.version=2 AND NEW.version=3 AND OLD.data=decode('%x','hex') AND NEW.data<>OLD.data",original)
+ }
+ _, err := db.Exec(ctx, fmt.Sprintf(`CREATE FUNCTION seed_pause_d() RETURNS trigger LANGUAGE plpgsql AS $$
  BEGIN
    PERFORM pg_advisory_xact_lock(8273, 4417);
    RETURN NEW;
  END $$;
- CREATE TRIGGER seed_pause_d AFTER INSERT ON task_queue_user_data FOR EACH ROW
- WHEN (NEW.namespace_id = decode('%x','hex') AND NEW.task_queue_name='migration-seed-d')
- EXECUTE FUNCTION seed_pause_d();`, key[:]))
+ CREATE TRIGGER seed_pause_d AFTER %s ON task_queue_user_data FOR EACH ROW
+ WHEN (NEW.namespace_id = decode('%x','hex') AND NEW.task_queue_name='migration-seed-d'%s)
+ EXECUTE FUNCTION seed_pause_d();`, event,key[:],condition))
 	require.NoError(t, err)
 	_, err = db.Exec(ctx, "SELECT pg_advisory_lock(8273,4417)")
 	require.NoError(t, err)
@@ -53,9 +81,10 @@ func crashSeedWriter(t *testing.T, ctx context.Context, c *cluster.Cluster, db *
 		var prefix int
 		require.NoError(t, db.QueryRow(ctx, `SELECT pg_xact_status($1::text::xid8),count(*),count(*) FILTER (WHERE version=1 AND task_queue_name IN ('migration-seed-a','migration-seed-b','migration-seed-c')) FROM task_queue_user_data WHERE namespace_id=$2`, xid, key[:]).Scan(&status, &rows, &prefix))
 		require.Equal(t, want, status)
-		require.Equal(t, 3, rows)
+		require.Equal(t,len(visible),rows)
+        if prior!=nil {require.Equal(t,original,readD())}
 		require.Equal(t, 3, prefix)
-		t.Logf("Matching=%s backend=%d xid=%s status=%s visible=ABC", owner, pid, xid, status)
+		t.Logf("Matching=%s backend=%d xid=%s status=%s visible=%s", owner, pid, xid, status,visible)
 	}
 	probe := exec.CommandContext(ctx, os.Getenv("ADMIN_TEST"), "-test.v", "-test.run=^TestSeedAdminPostgres$")
 	probe.Env = append(env, "FETCH=open")
@@ -89,7 +118,11 @@ func crashSeedWriter(t *testing.T, ctx context.Context, c *cluster.Cluster, db *
 		got, err := matching.GetTaskQueueUserData(read, &m.GetTaskQueueUserDataRequest{NamespaceId: req.NamespaceId, TaskQueue: "migration-seed-" + string(ch), TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW}, grpc.WaitForReady(true))
 		cancel()
 		require.NoError(t, err)
-		if ch == 'd' {
+		if ch=='d' && prior!=nil{
+            require.EqualValues(t,2,got.GetUserData().GetVersion());require.True(t,proto.Equal(prior,got.GetUserData().GetData()));require.Equal(t,original,readD())
+            t.Logf("replacement=%s D prior version=2 clock=92/8/2 SQL bytes unchanged",next);continue
+        }
+        if ch == 'd' {
 			require.Nil(t, got.GetUserData().GetData())
 			require.Zero(t, got.GetUserData().GetVersion())
 			continue

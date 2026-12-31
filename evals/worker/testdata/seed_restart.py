@@ -49,8 +49,8 @@ def worker(env, phase, kind):
 def exercise(env, first, second):
     worker(env, "first", first)
     source(env, "before")
-    if env["MODE"] == "open":
-        replaced = results / f"open-{first}.replaced"
+    if env["MODE"] in ("open", "update"):
+        replaced = results / f"{env['MODE']}-{first}.replaced"
         deadline = time.monotonic() + 100
         while not replaced.exists():
             if time.monotonic() > deadline:
