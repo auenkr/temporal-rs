@@ -110,3 +110,28 @@ previously recorded reset IDs after disable. Enabling did not repair missing
 IDs. An older untagged successor was superseded once, then the next retry
 reused the new tagged successor. Fresh disabled resets produced another
 successor on each retry. No server change was needed.
+
+## Original reset across two History replacements
+
+Set `EVALS_RESET_CHAIN=true` alongside `EVALS_RESET_CONFIG_SWAP=true` and
+`EVALS_MIXED_HELD_UPDATE=true`, starting with `config/dynamicconfig.yaml`.
+The isolated fixture keeps the same four workflows per job through both
+swaps. Each starts with a recorded reset ID under the enabled default.
+The first replacement uses `reset-ns-off.yaml`, the second `reset-ns-on.yaml`.
+An independent fresh reset checks the applied setting after each swap.
+
+Each original request is retried through the opposite Frontend and then
+its original Frontend at each stage. Both explicit base and current-run
+targets are covered. The eval compares complete histories, checks the reset
+fork and current pointer, and requires the original reset ID in the current
+row, serialized state and event 1 request map. The only terminal event
+expected is termination of the base at event 5. The successor must remain
+running and the database must contain exactly two runs for that workflow.
+
+[Focused Actions run 53051747157](https://github.com/auenkr/temporal-rs/actions/runs/53051747157)
+passed Go → Rust → Go and Rust → Go → Rust on `6e5cf6af4` with driver
+`0b361af83`. All 32 retries across eight original workflows returned the
+original successor. Four fresh controls confirmed the settings. No extra
+runs or terminal events appeared. This protection depends on the tagged
+successor remaining current. The fixture does not establish deduplication
+against a historical run once a distinct reset has superseded it.
