@@ -42,6 +42,9 @@ func namespaceSmoke() (err error) {
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go
 	}
+	if os.Getenv("CHASM_BUSINESS_IDS") == "true" && os.Getenv("CHASM_RUST_HISTORY") == "true" {
+		impl["history"] = cluster.Rust
+	}
 	logDir := filepath.Join(os.Getenv("RESULTS"), "namespace-logs")
 	if os.Getenv("OPENAPI_QUOTA") == "true" {
 		logDir = filepath.Join(logDir, "openapi-quota")
@@ -54,6 +57,9 @@ func namespaceSmoke() (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, c.Stop()) }()
+	if os.Getenv("CHASM_BUSINESS_IDS") == "true" {
+		return liveBusinessIDs(ctx, c)
+	}
 	if os.Getenv("SHARD_CONTROL") == "true" {
 		return shardControl(ctx, c)
 	}

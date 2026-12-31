@@ -16,8 +16,9 @@ use temporal_persistence_visibility::query::ChasmMapper;
 use temporal_persistence_visibility::store::{ChasmRegistry, Namespaces, SearchAttributeSources};
 use temporal_persistence_visibility::{ManagerConfig, ManagerParams, new_manager};
 use temporal_persistence_visibility_manager::*;
-use temporal_searchattribute::NoopMapper;
+use temporal_proto::temporal::api::enums::v1::IndexedValueType;
 use temporal_searchattribute::testing::{TestMapperProvider, TestProvider};
+use temporal_searchattribute::{NoopMapper, TypeMap};
 use tokio::sync::OnceCell;
 
 use crate::dispatch::done;
@@ -42,11 +43,41 @@ impl Namespaces for TestNamespaces {
     }
 }
 
-struct NoChasm;
+// Registered by the Go SQL visibility overlay as visibilitytest.record.
+struct TestRegistry;
 
-impl ChasmRegistry for NoChasm {
-    fn mapper(&self, _: u32) -> Option<Arc<dyn ChasmMapper>> {
-        None
+impl ChasmRegistry for TestRegistry {
+    fn mapper(&self, id: u32) -> Option<Arc<dyn ChasmMapper>> {
+        if id != temporal_common::farm::fingerprint32(b"visibilitytest.record") {
+            return None;
+        }
+        Some(Arc::new(RecordMapper {
+            types: [("TemporalKeyword01".into(), IndexedValueType::Keyword)].into(),
+            system: TypeMap::new(),
+        }))
+    }
+}
+
+struct RecordMapper {
+    types: TypeMap,
+    system: TypeMap,
+}
+
+impl ChasmMapper for RecordMapper {
+    fn field(&self, alias: &str) -> Option<String> {
+        (alias == "RecordLabel").then(|| "TemporalKeyword01".into())
+    }
+
+    fn alias(&self, field: &str) -> Option<String> {
+        (field == "TemporalKeyword01").then(|| "RecordLabel".into())
+    }
+
+    fn type_map(&self) -> &TypeMap {
+        &self.types
+    }
+
+    fn overridden_system_fields(&self) -> &TypeMap {
+        &self.system
     }
 }
 
@@ -124,7 +155,7 @@ impl Visibility {
                 mappers: Arc::new(TestMapperProvider::new(NoopMapper)),
             },
             namespaces: Arc::new(TestNamespaces),
-            chasm: Arc::new(NoChasm),
+            chasm: Arc::new(TestRegistry),
             custom_store: None,
             metrics: Handler::noop(),
         };
@@ -220,6 +251,14 @@ impl Visibility {
                 };
                 let execution = manager.get_workflow_execution(&request).await?;
                 Ok(json!({ "Execution": encoded(&execution) }))
+            }
+            "ListChasmExecutions" => {
+                let response = manager.list_chasm_executions(&message(a)).await?;
+                Ok(encoded(&response))
+            }
+            "CountChasmExecutions" => {
+                let response = manager.count_chasm_executions(&message(a)).await?;
+                Ok(encoded(&response))
             }
             "AdminListExecutions" => {
                 let response = manager.admin_list_executions(&message(a)).await?;

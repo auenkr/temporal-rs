@@ -1,0 +1,210 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+type terminalProjection struct {
+	activity *wf.ListActivityExecutionsResponse
+	nexus    *wf.ListNexusOperationExecutionsResponse
+}
+
+func (p *terminalProjection) compare(other *terminalProjection) error {
+	if !proto.Equal(p.activity, other.activity) || !proto.Equal(p.nexus, other.nexus) {
+		return fmt.Errorf("terminal list mismatch: first %v %v, second %v %v", p.activity, p.nexus, other.activity, other.nexus)
+	}
+	return nil
+}
+
+func (s *standaloneTargets) terminatePair(ctx context.Context, api wf.WorkflowServiceClient, ns string) error {
+	if _, err := api.TerminateActivityExecution(ctx, &wf.TerminateActivityExecutionRequest{
+		Namespace: ns, ActivityId: "target-0", RunId: s.activity[0], Reason: "visibility eval",
+	}); err != nil {
+		return fmt.Errorf("terminate activity: %w", err)
+	}
+	if _, err := api.TerminateNexusOperationExecution(ctx, &wf.TerminateNexusOperationExecutionRequest{
+		Namespace: ns, OperationId: "target-0", RunId: s.nexus[0], Reason: "visibility eval",
+	}); err != nil {
+		return fmt.Errorf("terminate Nexus: %w", err)
+	}
+	return nil
+}
+
+// Only target-0 uses this queue. Complete real worker tasks using Matching's
+// tokens so both History implementations must publish the final state.
+func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowServiceClient, ns string, writer string, handoff func() (wf.WorkflowServiceClient, error)) error {
+	const worker = "visibility-completion"
+	queue := &taskqueuepb.TaskQueue{Name: s.completionQueue}
+	result := &commonpb.Payload{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte(`"done"`)}
+	a, err := api.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{
+		Namespace: ns, TaskQueue: queue, Identity: worker,
+	})
+	if err != nil || a.GetActivityId() != "target-0" || len(a.GetTaskToken()) == 0 {
+		return fmt.Errorf("poll standalone activity: id=%q err=%v", a.GetActivityId(), err)
+	}
+	completeActivity := func() error {
+		if _, err := api.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
+			Namespace: ns, Identity: worker, TaskToken: a.TaskToken,
+			Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{result}},
+		}); err != nil {
+			return fmt.Errorf("complete standalone activity: %w", err)
+		}
+		return nil
+	}
+	if writer == "" {
+		if err := completeActivity(); err != nil {
+			return err
+		}
+	}
+	n, err := api.PollNexusTaskQueue(ctx, &wf.PollNexusTaskQueueRequest{
+		Namespace: ns, TaskQueue: queue, Identity: worker,
+	})
+	start := n.GetRequest().GetStartOperation()
+	if err != nil || start.GetService() != "Eval" || start.GetOperation() != "Standalone" || len(n.GetTaskToken()) == 0 {
+		return fmt.Errorf("poll standalone Nexus: service=%q operation=%q err=%v", start.GetService(), start.GetOperation(), err)
+	}
+	success := &nexuspb.StartOperationResponse{Variant: &nexuspb.StartOperationResponse_SyncSuccess{
+		SyncSuccess: &nexuspb.StartOperationResponse_Sync{Payload: result},
+	}}
+	const operationToken = "async-token"
+	if writer != "" {
+		success.Variant = &nexuspb.StartOperationResponse_AsyncSuccess{
+			AsyncSuccess: &nexuspb.StartOperationResponse_Async{OperationToken: operationToken},
+		}
+	}
+	if _, err := api.RespondNexusTaskCompleted(ctx, &wf.RespondNexusTaskCompletedRequest{
+		Namespace: ns, Identity: worker, TaskToken: n.TaskToken, PollerGroupId: n.PollerGroupId,
+		Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: success}},
+	}); err != nil {
+		return fmt.Errorf("complete standalone Nexus: %w", err)
+	}
+	if writer == "" {
+		return nil
+	}
+	started, err := api.PollNexusOperationExecution(ctx, &wf.PollNexusOperationExecutionRequest{
+		Namespace: ns, OperationId: "target-0", RunId: s.nexus[0], WaitStage: enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED,
+	})
+	if err != nil || started.GetRunId() != s.nexus[0] || started.GetWaitStage() != enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED || started.GetOperationToken() != operationToken {
+		return fmt.Errorf("async start not persisted: %v %v", started, err)
+	}
+	var token string
+	for key, value := range start.GetCallbackHeader() {
+		if strings.EqualFold(key, "Temporal-Callback-Token") {
+			token = value
+		}
+	}
+	if token == "" {
+		return fmt.Errorf("missing standalone callback token")
+	}
+	if writer == "rust" {
+		api, err = handoff()
+		if err != nil {
+			return err
+		}
+	}
+	if err := completeActivity(); err != nil {
+		return err
+	}
+	fmt.Printf("Activity result accepted by %s frontend\n", writer)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:7243/namespaces/"+ns+"/nexus/callback", strings.NewReader(`"done"`))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Nexus-Operation-State", "succeeded")
+	req.Header.Set("Nexus-Operation-Token", operationToken)
+	req.Header.Set("Temporal-Callback-Token", token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("async Nexus callback: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("async Nexus callback through %s: %s", writer, resp.Status)
+	}
+	fmt.Printf("Activity and async Nexus completed through %s frontend\n", writer)
+	return nil
+}
+
+func (s *standaloneTargets) closedPair(ctx context.Context, api wf.WorkflowServiceClient, ns, workflowRun string, completed bool) (*terminalProjection, error) {
+	// Both divisions contain a closed target-0 and two open controls.
+	// An unscoped query would see both terminal runs, or the ordinary workflow.
+	status := "Terminated"
+	activityStatus := enumspb.ACTIVITY_EXECUTION_STATUS_TERMINATED
+	nexusStatus := enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TERMINATED
+	if completed {
+		status = "Completed"
+		activityStatus = enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED
+		nexusStatus = enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED
+	}
+	out := &terminalProjection{}
+	for _, tc := range []struct {
+		filter string
+		byID   bool
+		want   int
+	}{
+		{"CloseTime is not null", false, 1},
+		{fmt.Sprintf("CloseTime is not null and ExecutionStatus = '%s'", status), true, 1},
+		{"CloseTime is null", true, 0},
+		{"CloseTime is null", false, 2},
+	} {
+		aq, nq := tc.filter, tc.filter
+		if tc.byID {
+			aq += " and TemporalActivityId = 'target-0'"
+			nq += " and TemporalOperationId = 'target-0'"
+		}
+		a, err := api.ListActivityExecutions(ctx, &wf.ListActivityExecutionsRequest{Namespace: ns, Query: aq, PageSize: 5})
+		if err != nil || len(a.GetExecutions()) != tc.want {
+			return nil, fmt.Errorf("activity list %s: %v %v", aq, a, err)
+		}
+		ac, err := api.CountActivityExecutions(ctx, &wf.CountActivityExecutionsRequest{Namespace: ns, Query: aq})
+		if err != nil || ac.GetCount() != int64(tc.want) {
+			return nil, fmt.Errorf("activity count %s: %v %v", aq, ac, err)
+		}
+		n, err := api.ListNexusOperationExecutions(ctx, &wf.ListNexusOperationExecutionsRequest{Namespace: ns, Query: nq, PageSize: 5})
+		if err != nil || len(n.GetOperations()) != tc.want {
+			return nil, fmt.Errorf("Nexus list %s: %v %v", nq, n, err)
+		}
+		nc, err := api.CountNexusOperationExecutions(ctx, &wf.CountNexusOperationExecutionsRequest{Namespace: ns, Query: nq})
+		if err != nil || nc.GetCount() != int64(tc.want) {
+			return nil, fmt.Errorf("Nexus count %s: %v %v", nq, nc, err)
+		}
+		if tc.want == 1 {
+			ar, nr := a.Executions[0], n.Operations[0]
+			if ar.ActivityId != "target-0" || ar.RunId != s.activity[0] || ar.Status != activityStatus ||
+				ar.CloseTime == nil || ar.ScheduleTime == nil || ar.CloseTime.AsTime().Before(ar.ScheduleTime.AsTime()) ||
+				ar.ExecutionDuration == nil || ar.ExecutionDuration.AsDuration() != ar.CloseTime.AsTime().Sub(ar.ScheduleTime.AsTime()) {
+				return nil, fmt.Errorf("wrong terminal activity: %v", ar)
+			}
+			if nr.OperationId != "target-0" || nr.RunId != s.nexus[0] || nr.Status != nexusStatus ||
+				nr.CloseTime == nil || nr.ScheduleTime == nil || nr.CloseTime.AsTime().Before(nr.ScheduleTime.AsTime()) ||
+				nr.ExecutionDuration == nil || nr.ExecutionDuration.AsDuration() != nr.CloseTime.AsTime().Sub(nr.ScheduleTime.AsTime()) {
+				return nil, fmt.Errorf("wrong terminal Nexus: %v", nr)
+			}
+			if out.activity != nil && (!proto.Equal(out.activity, a) || !proto.Equal(out.nexus, n)) {
+				return nil, fmt.Errorf("terminal filters returned different executions")
+			}
+			out.activity, out.nexus = a, n
+		}
+	}
+	const open = "WorkflowId = 'target-0' and CloseTime is null"
+	w, err := api.ListWorkflowExecutions(ctx, &wf.ListWorkflowExecutionsRequest{Namespace: ns, Query: open, PageSize: 5})
+	if err != nil || len(w.GetExecutions()) != 1 || w.Executions[0].GetExecution().GetRunId() != workflowRun {
+		return nil, fmt.Errorf("open workflow control: %v %v", w, err)
+	}
+	wc, err := api.CountWorkflowExecutions(ctx, &wf.CountWorkflowExecutionsRequest{Namespace: ns, Query: open})
+	if err != nil || wc.GetCount() != 1 {
+		return nil, fmt.Errorf("open workflow count: %v %v", wc, err)
+	}
+	return out, nil
+}

@@ -1,0 +1,143 @@
+# Production CHASM visibility routing
+
+At 4c07ec5db the interop visibility registry recognized only the synthetic
+visibilitytest.record component. Its manager comparison could not establish
+production alias behavior. In temporal-server the production frontend passes
+Unsupported to workflow_handler as the fallback. The handler wraps it in
+StandaloneRegistry before constructing the SQL visibility manager. That
+wrapper already handles activity.activity, nexusoperation.operation and
+scheduler.scheduler. Worker schedule invariants reuse it. History background
+and Matching supply empty registries to their workflow managers. The current
+CHASM list/count callers are the frontend and Worker schedule invariants.
+Do not replace every empty registry with the test registry.
+
+The first missing dependency on the standalone read path was Go's system
+alias lookup. WithBusinessIDAlias registers a WorkflowId alias and
+chasm/visibility.go accepts that alias with or without Temporal. Rust's
+production mapper required exact strings. TemporalActivityId and
+TemporalOperationId therefore failed before SQL. TemporalScheduleId had a
+separate converter fallback. The production mapper now accepts the prefixed
+form only for registered WorkflowId aliases. Ordinary component fields keep
+exact spelling. Unknown archetypes still delegate to the existing fallback.
+No change to feature checks, namespace replication transport, service
+registration, namespace filters, or default division selection.
+
+[Focused run 52947152846](https://github.com/auenkr/temporal-rs/actions/runs/52947152846)
+passed at 10e772b32. Dispatch Persistence with only chasm_business_ids
+enabled. The Go oracle uses each pinned library's NewNilLibrary registration.
+The Rust test checks 36 mapper results including cross-component names and
+unregistered prefixed fields. For all six business ID spellings on MySQL,
+PostgreSQL and SQLite it checks the generated filter for both the archetype
+division and workflow_id. This verifies production mapper and SQL conversion
+without starting services or executing SQL. The separate MySQL manager eval
+still uses a synthetic registry. Namespace mutation visibility and enabling
+non-legacy replication remain outside this change.
+
+## Live frontend handoff
+
+[Focused run 52950206154](https://github.com/auenkr/temporal-rs/actions/runs/52950206154)
+passed at fc926f435. Dispatch Persistence with only live_business_ids enabled.
+The pinned Go cluster created three activities and three Nexus operations
+with paired business IDs on unpolled queues, plus an ordinary workflow
+sharing target-0. The harness verified distinct run IDs and replaced only
+the frontend with the production Rust temporal-server binary. History,
+Matching and Worker stayed on Go with the same PostgreSQL databases.
+
+Each frontend returned one matching run and count one for ActivityId,
+TemporalActivityId, OperationId and TemporalOperationId on all three IDs.
+WorkflowId list and count returned only the ordinary workflow for target-0.
+That gives 26 checked responses per frontend. This verifies live gRPC
+routing and division isolation for Go-created rows on PostgreSQL.
+
+[Initial run 52948836259](https://github.com/auenkr/temporal-rs/actions/runs/52948836259)
+exhausted Go's default namespace visibility quota of 10 requests per second.
+Retrying the entire sequence kept consuming the quota. The focused client
+now paces unary calls at five per second on both frontends. Server limits
+and feature guards remain unchanged.
+
+## Rust History producer with both frontends
+
+[Focused run 52951377106](https://github.com/auenkr/temporal-rs/actions/runs/52951377106)
+passed at c98854e44. Dispatch Persistence with only rust_history_business_ids
+enabled. This starts the production Rust binary as the sole History service
+on fresh PostgreSQL storage before creating the namespace. The Linux harness
+checks the History executable against the Rust server binary via /proc
+before creating records and after both read passes. History PID 6751 stayed
+in place across frontend replacement from Go PID 6752 to Rust PID 6997.
+Matching and Worker remained Go. No service feature or rate limits changed.
+
+Both frontends passed the same 26 list/count checks as the Go producer
+fixture. The three pairs of standalone executions matched by both spellings
+of their IDs. The ordinary workflow sharing target-0 had a third distinct
+run ID and was the sole workflow match. No producer gap was observed for
+these open records. This exercise does not cover terminal projections,
+other database engines, or a History handoff during a pending write.
+
+## Terminated standalone executions on PostgreSQL
+
+[Focused Actions run 52952376138](https://github.com/auenkr/temporal-rs/actions/runs/52952376138)
+passed both History variants at e6490934b with terminal_business_ids=true.
+Each job used fresh storage and kept its History producer in place while
+replacing pinned Go Frontend with production Rust Frontend. Rust History
+PID 6137 served both reads in the Rust job.
+
+The Go client terminated the activity and Nexus operation sharing target-0.
+Each frontend listed and counted one closed run per division, including
+when filtering by Terminated and the prefixed business ID. Each division
+retained two open controls and zero open target-0 runs. The ordinary
+workflow query still returned only its original open run. Both terminal
+records had the expected run ID, status, close time and duration equal
+to close time minus schedule time.
+
+Full terminal list protobufs matched across frontends within each job.
+The producers used independent IDs and timestamps and were checked against
+the same assertions. Coverage is limited to termination on PostgreSQL.
+No production, schema or guard changes were needed.
+
+## Successful standalone worker completions on PostgreSQL
+
+[Focused Actions run 52953455692](https://github.com/auenkr/temporal-rs/actions/runs/52953455692)
+passed at 9827b2223 with completed_business_ids=true. The Go and Rust
+History jobs each used fresh PostgreSQL storage. The eval gave target-0
+a dedicated queue and worker endpoint so neither poll could consume an
+open control. Through pinned Go Frontend it polled both tasks, returned
+an activity result and answered Nexus StartOperation with synchronous
+success using the matching task tokens. No termination RPC was used.
+
+For each producer, pinned Go and production Rust Frontends returned equal
+terminal list protobufs. Each division listed and counted one closed run
+with the original ID and Completed status, two open controls and zero
+open target-0 matches. Close time and duration checks passed. The ordinary
+workflow with the same ID remained open with its own run ID. Rust History
+PID 7301 stayed in place across frontend replacement from 7302 to 7610.
+
+Both completion paths were supported. This fixture covers visibility reads
+through both frontends. It does not exercise completion RPCs through Rust
+Frontend, asynchronous Nexus callbacks, or result retrieval. Producer jobs
+compare the same invariants on independent runs. No production or schema
+change was required.
+
+## Live completion handoff and asynchronous Nexus callbacks
+
+[Focused PostgreSQL run 52954537809](https://github.com/auenkr/temporal-rs/actions/runs/52954537809)
+passed at 6e8961c4a with async_business_ids=true. The matrix order is
+completion frontend, History. All four Go/Rust combinations passed on
+independent databases, including the pinned Go/Go control.
+
+Go Frontend polled the isolated activity and Nexus tasks and accepted an
+asynchronous start. PollNexusOperationExecution confirmed the original run,
+STARTED stage and operation token before any frontend swap. For Rust writes
+the harness then replaced Go Frontend and opened a fresh gRPC connection.
+The selected frontend accepted RespondActivityTaskCompleted and returned
+HTTP 200 for the namespace-scoped Nexus success callback carrying the
+original callback header. The harness checked Rust executable identity
+and kept History, Matching and Worker running across frontend changes.
+
+The writer read visibility first, then the other frontend read the same
+rows. Full completed list responses matched within each job. Each division
+had one Completed target-0 with its original run ID, close time and duration,
+two open controls and zero open target-0 matches. The ordinary target-0
+workflow remained open and isolated. No blocker or production change was
+needed. This covers successful late callbacks after durable start. Early,
+duplicate and failure callbacks, result retrieval and Rust task polling
+were outside this matrix.
