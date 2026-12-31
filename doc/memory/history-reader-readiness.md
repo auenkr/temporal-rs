@@ -660,3 +660,35 @@ services. Reader tests also cover missing files, mixed settings, ambiguous
 exports, unchanged stdout and lag.
 
 [Actions 53039533558](https://github.com/auenkr/temporal-rs/actions/runs/53039533558) passed both Go tests and the Rust fixture test at e26384689. Both live jobs were skipped.
+
+## Reader check before sequential activity handoff
+
+At eb188ee03, [Actions 53040448258](https://github.com/auenkr/temporal-rs/actions/runs/53040448258)
+passed all three sequential jobs. Use history-tiered-ack.yml with
+reader_queued_swap=true and initial_sender=both for the negative control
+and both mixed directions. Selecting one sender skips the control.
+
+The fixture passes the caught-up snapshot to the same --retry-stamps
+command before continuity verification and activity setup. It uses each
+cluster's last DYNAMIC_CONFIG_FILE_PATH assignment so a standby override
+takes precedence. This check runs once outside the reader wait. The
+Go control enabled only the source and omitted the destination key.
+It exited with the expected unsafe default-false diagnostic before
+beginHandoff or namespace promotion. No unsafe swap was attempted.
+
+Both mixed jobs accepted separate enabled exports. That establishes file
+contents only. Independent runtime evidence came from the promoted owner
+handling failure with a durable stamp-0 Matching task already present.
+
+| Handoff | Retry timer minus due | Attempt 2 start minus due | Delivery minus due |
+| --- | ---: | ---: | ---: |
+| Go → Rust | +913 µs | +7.398 ms | +17.214 ms |
+| Rust → Go | +479 µs | +2.924 ms | +9.942 ms |
+
+Each promoted implementation persisted stamp 1 and one retry timer for
+the 35-second deadline. Both rejected stale tokens and retained one
+committed completion and one keyed effect across two worker calls.
+This observes the failure-handling owner in each direction. It cannot
+attest to later config reloads or replace continuity and fencing checks.
+The fixture cutoff of 1 only tests reader presence and progress. Supply
+independent cutover boundaries when using the offline command.
