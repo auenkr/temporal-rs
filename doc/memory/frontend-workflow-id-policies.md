@@ -214,3 +214,25 @@ Go History 164116935406 and Rust History 164116935685 both passed with
 one run, four separate acceptances and completions, four isolated outcomes
 and eight matching replays per job. Go Frontend won both unrestricted
 races. No production divergence was observed.
+
+## Controlled Rust creator with distinct update IDs
+
+Combine `EVALS_MIXED_HELD_UPDATE=true`, `EVALS_DISTINCT_UPDATE_CREATE=true`
+and `EVALS_UPDATE_RUST_FIRST=true`. The distinct case uses the same
+creation gate directly, so `EVALS_RACE_UPDATE_CREATE` is unnecessary.
+One Rust request creates the workflow while polling is disabled. Both
+listeners must see the same initial two events before two Go callers and
+one Rust caller may send. All four share one start request ID and have
+independent update IDs and tokens. Require the original Rust caller to
+report Started and all four RPCs to overlap worker startup. The prior
+distinct-update assertions still apply, including reverse-order replay
+of each ID through the opposite listener while running and after close.
+This deliberately orders creation only. Update processing order is free.
+
+[Focused run 53004974807](https://github.com/auenkr/temporal-rs/actions/runs/53004974807)
+used verification commit `8548ef19e` targeting `840d4062b`. Pinned Go
+History 164120276594 and Rust History 164120276220 both passed. In each,
+port 9233 created the only run, three callers joined it, all four updates
+were accepted and completed with isolated outcomes, and four running plus
+four closed replays matched. This controlled result does not change the
+two Go wins in unrestricted run 53003976252.
