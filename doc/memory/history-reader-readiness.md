@@ -482,3 +482,27 @@ import preserved the checked records.
 This verifies one lost covering ACK followed by reconnect and a separate
 restart. It does not measure repeated loss or external worker effects.
 The offline diagnostic and service implementations were unchanged.
+
+## Two lost reverse ACKs and observable Worker effects
+
+[Actions 53029951630](https://github.com/auenkr/temporal-rs/actions/runs/53029951630)
+at `2c763ac1e` passed all four Go/Rust History pairings with
+`reader_effect=true`. The relay dropped ACK 1048594 on streams 1 and 2.
+The same task ID, priority and History attributes appeared on three streams.
+Stream 3 restored durable progress without rewriting receiver rows.
+Both later pending tasks survived restart. The former owner rejected
+local writes and both histories matched through all seven signals.
+
+After recovery and Admin replay, an isolated Go SDK Worker consumed the
+seven signals on the promoted cluster. Each local activity appended to a
+synced file and atomically claimed a file keyed by run ID and operation.
+The control appended once and produced one claim. A second activity failed
+deliberately after writing on attempt 1, then succeeded on attempt 2.
+It appended twice while the claim retained the first value. Both clusters
+recorded two local activity markers and one workflow completion. SDK replay
+left the exact three-line log and both original claims intact.
+
+The retry caused the additional append. Transport retransmission alone
+produced no duplicate published events. The Worker started after recovery,
+so this does not cover in-flight activity handoff or remote side effects.
+The fixture uses disposable runner storage. No service changes were needed.
