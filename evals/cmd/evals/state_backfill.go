@@ -164,6 +164,48 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
+	if tail == "signal-outgoing" {
+		destination, err := start()
+		if err != nil {
+			return err
+		}
+		sender, state, events, err := outgoingSignalProbe(local, active, source, name, ns, destination)
+		if err != nil {
+			return err
+		}
+		before := relay.stateReads.Load()
+		for range 2 {
+			err := send(state)
+			if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+				if status.Code(err) != codes.Unimplemented || status.Convert(err).Message() != "unsupported remote snapshot close" || relay.stateReads.Load() != before {
+					return fmt.Errorf("expected guarded outgoing snapshot without a fetch: %v", err)
+				}
+				if rows, err := snapshotStorage(ctx, ns, sender); err != nil || rows != "" {
+					return fmt.Errorf("guarded outgoing snapshot wrote rows %q: %v", rows, err)
+				}
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := verify(sender, events, 1); err != nil {
+				return err
+			}
+			stored, err := read(ctx, target, sender)
+			if err != nil || len(stored.GetSignalInfos()) != 1 || !proto.Equal(stored.SignalInfos[5], state.SignalInfos[5]) || relay.stateReads.Load() != before+1 {
+				return fmt.Errorf("outgoing signal changed on replay: %v %v", stored.GetSignalInfos(), err)
+			}
+		}
+		if _, err := read(ctx, target, destination); status.Code(err) != codes.NotFound {
+			return fmt.Errorf("sender recovery published the destination: %v", err)
+		}
+		delivered, err := fullLocalHistory(local, active.workflow, name, destination)
+		if err != nil || len(delivered.GetEvents()) != 3 || delivered.Events[2].GetWorkflowExecutionSignaledEventAttributes() == nil {
+			return fmt.Errorf("sender replay changed destination history: %v %v", delivered, err)
+		}
+		fmt.Println("verified closed outgoing signal snapshot and replay boundary")
+		return nil
+	}
 	if tail == "buffered" {
 		var pending *pb.WorkflowMutableState
 		reject := func(run *common.WorkflowExecution) error {
@@ -1734,8 +1776,72 @@ func matchesWorkflowSignal(signal *history.WorkflowExecutionSignaledEventAttribu
 		proto.Equal(signal.Header, &common.Header{Fields: map[string]*common.Payload{"origin": payload}})
 }
 
-func snapshotWorkflowSignal(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns string, target *common.WorkflowExecution, count int64, clients int) (*common.WorkflowExecution, error) {
+func outgoingSignalProbe(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns string, target *common.WorkflowExecution) (*common.WorkflowExecution, *pb.WorkflowMutableState, *history.History, error) {
+	db := &workerCluster{restoreCluster: active}
+	if _, err := db.sql(ctx, `CREATE TABLE signal_inserts(run_id bytea, initiated_id bigint, data bytea);
+CREATE FUNCTION observe_signal() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO signal_inserts VALUES (NEW.run_id, NEW.initiated_id, NEW.data); RETURN NEW; END $$;
+CREATE TRIGGER observe_signal AFTER INSERT ON signal_info_maps FOR EACH ROW EXECUTE FUNCTION observe_signal();`); err != nil {
+		return nil, nil, nil, err
+	}
+	closed, err := issueSnapshotSignal(ctx, active, name, ns, target, true)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	acked, err := snapshotWorkflowSignal(ctx, active, source, name, ns, target, 1, 0)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	delivered, err := fullLocalHistory(ctx, active.workflow, name, target)
+	if err != nil || len(delivered.GetEvents()) != 3 {
+		return nil, nil, nil, fmt.Errorf("expected one workflow signal: %v %v", delivered, err)
+	}
+	signal := delivered.Events[2].GetWorkflowExecutionSignaledEventAttributes()
+	for _, run := range []*common.WorkflowExecution{acked, closed} {
+		runID := uuid.MustParse(run.RunId)
+		row, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM signal_inserts WHERE run_id=decode('%x','hex') AND initiated_id=5`, runID[:]))
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		data, err := hex.DecodeString(row)
+		var initial pb.SignalInfo
+		if err != nil || proto.Unmarshal(data, &initial) != nil || initial.InitiatedEventId != 5 || initial.InitiatedEventBatchId != 4 || uuid.Validate(initial.RequestId) != nil {
+			return nil, nil, nil, fmt.Errorf("invalid durable signal info: %v %v", &initial, err)
+		}
+		resp, err := source.DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: ns, Execution: run})
+		state := resp.GetDatabaseMutableState()
+		if err != nil || state.GetExecutionInfo().GetSignalExternalCount() != 1 {
+			return nil, nil, nil, fmt.Errorf("outgoing signal count: %d %v", state.GetExecutionInfo().GetSignalExternalCount(), err)
+		}
+		events, err := fullLocalHistory(ctx, active.workflow, name, run)
+		if err != nil || len(events.GetEvents()) < 6 {
+			return nil, nil, nil, fmt.Errorf("missing sender history: %v", err)
+		}
+		init := events.Events[4].GetSignalExternalWorkflowExecutionInitiatedEventAttributes()
+		if init.GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(init.WorkflowExecution, target) || events.Events[4].Version != initial.Version {
+			return nil, nil, nil, fmt.Errorf("invalid outgoing initiation: %v", init)
+		}
+		if run == acked {
+			if len(state.SignalInfos) != 0 || !matchesWorkflowSignal(signal, run) || signal.RequestId != initial.RequestId {
+				return nil, nil, nil, fmt.Errorf("ack mismatch: %v %v", signal, state.SignalInfos)
+			}
+			fmt.Println("sender ack 6 removed SignalInfo 5; delivered UUID matches committed initiation")
+			continue
+		}
+		if len(events.Events) != 6 || events.Events[5].GetWorkflowExecutionCompletedEventAttributes() == nil || len(state.SignalInfos) != 1 || !proto.Equal(state.SignalInfos[5], &initial) || initial.RequestId == signal.RequestId {
+			return nil, nil, nil, fmt.Errorf("closed sender history or pending map: %v %v", events, state.SignalInfos)
+		}
+		fmt.Println("sender close 6 retained SignalInfo 5 without a second delivery")
+		return run, state, events, nil
+	}
+	return nil, nil, nil, fmt.Errorf("missing closed sender")
+}
+
+func issueSnapshotSignal(ctx context.Context, active *restoreCluster, name, ns string, target *common.WorkflowExecution, closeSender bool) (*common.WorkflowExecution, error) {
 	req := smokeStartRequest(name)
+	if closeSender {
+		req.WorkflowId = shardOnePrefixed(ns, "outgoing-")
+	}
 	started, err := active.workflow.StartWorkflowExecution(ctx, req)
 	if err != nil {
 		return nil, err
@@ -1751,11 +1857,20 @@ func snapshotWorkflowSignal(ctx context.Context, active *restoreCluster, source 
 		Input:  &common.Payloads{Payloads: []*common.Payload{payload}},
 		Header: &common.Header{Fields: map[string]*common.Payload{"origin": payload}},
 	}
+	commands := []*command.Command{{CommandType: enums.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION,
+		Attributes: &command.Command_SignalExternalWorkflowExecutionCommandAttributes{SignalExternalWorkflowExecutionCommandAttributes: attrs}}}
+	if closeSender {
+		commands = append(commands, &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+			Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}})
+	}
 	_, err = active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
-		Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity,
-		Commands: []*command.Command{{CommandType: enums.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION,
-			Attributes: &command.Command_SignalExternalWorkflowExecutionCommandAttributes{SignalExternalWorkflowExecutionCommandAttributes: attrs}}},
+		Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands,
 	})
+	return sender, err
+}
+
+func snapshotWorkflowSignal(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns string, target *common.WorkflowExecution, count int64, clients int) (*common.WorkflowExecution, error) {
+	sender, err := issueSnapshotSignal(ctx, active, name, ns, target, false)
 	if err != nil {
 		return nil, err
 	}
