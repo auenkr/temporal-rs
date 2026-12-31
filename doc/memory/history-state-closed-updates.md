@@ -145,10 +145,35 @@ delivery with one successful fetch. Rust rejected swapped acceptances across
 tasks, stale completion batches and swapped completions. Replay rejected
 changed completion pointers and standby writes remained blocked.
 
+## Completions distributed across two tasks
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-completions`.
+The first task accepts all IDs and completes the third with an application
+failure. Both senders persist that completion before the second poll. The
+second task completes the first ID successfully and closes the workflow.
+Pinned Go retains a separate event and batch pointer for each completion.
+
+| IDs | Failure event / batch | Success event / batch | Interrupted acceptance events |
+| --- | --- | --- | --- |
+| 3 | 8 / 4 | 12 / 11 | 6 |
+| 4 | 9 / 4 | 13 / 12 | 6, 8 |
+
+Count both acceptances and completions when locating the second task.
+Validate both batches in history order against one set of pending acceptance
+IDs. A completion consumes its matching acceptance exactly once. The bound
+remains four distinct IDs, two tasks and at most two update events per ID.
+
+[Focused run 52935671812](https://github.com/auenkr/temporal-rs/actions/runs/52935671812)
+at `91305f471` passed 27 Rust tests and all eight Go/Rust comparisons.
+Active and standby polls matched per ID. Duplicate delivery preserved
+ownership, branch, history and pointers with one successful fetch. Rust
+rejected incorrect batch references in both directions, swapped completion
+pointers before publication and on replay, a fifth ID and standby writes.
+
 ## Remaining recovery priorities
 
-1. Completions distributed across tasks and linked runs. Test reused IDs
-   and stale predecessors without changing the current owner.
+1. Linked runs. Test reused update IDs and stale predecessors without
+   changing the current owner.
 2. Reset admissions, callbacks and Nexus context. Go can omit the accepted
    request after an admission event. Require that durable evidence before
    accepting a missing request or restoring callback state.
