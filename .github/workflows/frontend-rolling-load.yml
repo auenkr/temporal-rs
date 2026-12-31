@@ -1,0 +1,119 @@
+name: Frontend rolling load
+on:
+  workflow_dispatch:
+    inputs:
+      repeated:
+        description: Four paired trials at eight workflow starts per second
+        type: boolean
+        default: false
+  push:
+    branches: [wip/dec31-frontend-load-repeat-e3ae3b539]
+    paths:
+      - .github/workflows/frontend-rolling-load.yml
+      - evals/cmd/evals/frontend_rolling_load_test.go
+permissions:
+  contents: read
+jobs:
+  rolling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      EVALS_UNMODIFIED_GO: '1'
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/bin/temporal-server
+      ROLLING_LOAD: '1'
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
+      RESULTS: ${{ github.workspace }}/results/rolling
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Install pinned Go server and SQL tool
+        id: go_tools
+        uses: ./.github/actions/go-server-tools
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build Rust dev server
+        working-directory: rust
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          cargo build --locked -p temporal-server
+          install -Dm755 target/debug/temporal-server "$RUST_SERVER"
+      - name: Exercise both rollout directions with in-flight workflow signals
+        working-directory: evals
+        env:
+          CGO_ENABLED: '0'
+          REPEATED: ${{ github.event_name == 'push' || inputs.repeated }}
+        shell: bash
+        run: |
+          source scripts/frontend-databases.sh
+          root="$RESULTS"
+          failed=0
+          trials=(go rust)
+          if [[ "$REPEATED" == true ]]; then
+            trials=(a/go a/rust b/rust b/go c/go c/rust d/rust d/go)
+          fi
+          for trial in "${trials[@]}"; do
+            arm=${trial##*/}
+            export ROLLING_PAIR=""
+            if [[ "$REPEATED" == true ]]; then export ROLLING_PAIR="${trial%/*}"; fi
+            export ROLLING_CANDIDATE="$arm" RESULTS="$root/$trial"
+            mkdir -p "$RESULTS"
+            frontend_databases "frontend_rolling${ROLLING_PAIR:+_$ROLLING_PAIR}" "$arm"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            if ! go test ./cmd/evals -count=1 -v -timeout 8m -run '^TestFrontendRollingLoad$' 2>&1 | tee "$RESULTS/test.log"; then
+              failed=1
+              continue
+            fi
+            grep -F 'rolling completed=' "$RESULTS/test.log"
+            grep -F -- '--- PASS: TestFrontendRollingLoad' "$RESULTS/test.log"
+            jq -e 'length >= 36 and all(.[]; .Signals == 1)' "$RESULTS/ledger.json"
+            if [[ "$REPEATED" == true ]]; then
+              grep -F 'matched signals=224' "$RESULTS/test.log"
+              jq -e 'length == 480 and (map(.Run) | unique | length) == 480 and all(.[72:296][]; .Phase[1] == 1)' "$RESULTS/ledger.json"
+            fi
+          done
+          test "$failed" = 0
+          if [[ "$REPEATED" == true ]]; then
+            for pair in a b c d; do
+              jq -ns --arg pair "$pair" --slurpfile go "$root/$pair/go/ledger.json" --slurpfile rust "$root/$pair/rust/ledger.json" '
+                def p95: .[0][72:296] | map(.LatencyUS[1]) | sort | .[212];
+                {pair: $pair, go_us: ($go | p95), rust_us: ($rust | p95)}
+                | .delta_us = (.rust_us - .go_us)' | tee "$root/$pair/p95.json"
+            done
+          fi
+      - name: Check formatting
+        if: always()
+        run: |
+          gofmt -d evals/cmd/evals/frontend_rolling_load_test.go | tee "$RUNNER_TEMP/rolling.diff"
+          test ! -s "$RUNNER_TEMP/rolling.diff"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: frontend-rolling-load
+          path: results/rolling

@@ -1,0 +1,154 @@
+name: Frontend rolling network
+on:
+  workflow_dispatch:
+    inputs:
+      interrupt:
+        description: Drop traffic during both cutovers
+        type: boolean
+        default: false
+      reset:
+        description: Reset the SDK socket before selected signal replies
+        type: boolean
+        default: false
+      commit_loss:
+        description: Confirm signal through replacement before resetting old connection
+        type: boolean
+        default: false
+      history_restart:
+        description: Restart pinned History between response loss and retry
+        type: boolean
+        default: false
+      history_crash:
+        description: Kill Rust History and recover with Go and Rust before retry
+        type: boolean
+        default: false
+  push:
+    branches: [wip/frontend-crash-f9328ba2e]
+    paths:
+      - .github/workflows/frontend-rolling-network.yml
+      - evals/scripts/rolling-network.py
+      - evals/cmd/evals/frontend_rolling_load_test.go
+permissions:
+  contents: read
+jobs:
+  rolling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      ROLLING_VETH: '1'
+      ROLLING_INTERRUPT: ${{ inputs.interrupt && '1' || '0' }}
+      ROLLING_RESET: ${{ inputs.reset && '1' || '0' }}
+      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart || inputs.history_crash) && '1' || '0' }}
+      ROLLING_HISTORY: ${{ (github.event_name == 'push' || inputs.history_restart || inputs.history_crash) && '1' || '0' }}
+      ROLLING_CRASH: ${{ (github.event_name == 'push' || inputs.history_crash) && '1' || '0' }}
+      EVALS_UNMODIFIED_GO: '1'
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/bin/temporal-server
+      ROLLING_LOAD: '1'
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
+      RESULTS: ${{ github.workspace }}/results/rolling
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: ./.github/actions/go-server-tools
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: ./.github/actions/rust-release
+      - name: Route both SDK endpoints across an isolated veth pair
+        working-directory: evals
+        env:
+          CGO_ENABLED: '0'
+        shell: bash
+        run: |
+          source scripts/frontend-databases.sh
+          if (( ROLLING_RESET + ROLLING_INTERRUPT + ROLLING_COMMIT > 1 )); then exit 1; fi
+          root="$RESULTS"
+          mkdir -p "$root"
+          sudo ip netns add rolling
+          cleanup() {
+            sudo ip netns pids rolling | xargs -r sudo kill
+            sudo ip netns del rolling
+            if [[ -n ${host_pid:-} ]]; then kill "$host_pid"; fi
+          }
+          trap cleanup EXIT
+          sudo ip link add rolling-host type veth peer name rolling-peer netns rolling
+          sudo ip addr add 192.0.2.1/30 dev rolling-host
+          sudo ip link set rolling-host up
+          sudo ip -n rolling addr add 192.0.2.2/30 dev rolling-peer
+          sudo ip -n rolling link set rolling-peer up
+          # Each direction exits the relay namespace once.
+          mode=netem
+          if ! sudo ip netns exec rolling tc qdisc add dev rolling-peer root netem delay 5ms; then
+            if (( ROLLING_INTERRUPT + ROLLING_RESET + ROLLING_COMMIT )); then exit 1; fi
+            mode=sleep
+          fi
+          echo "delay mode=$mode" | tee "$root/network.log"
+          python3 scripts/rolling-network.py host none > "$root/host.log" 2>&1 &
+          host_pid=$!
+          sudo ip netns exec rolling python3 scripts/rolling-network.py namespace "$mode" "$((ROLLING_RESET + ROLLING_COMMIT))" "$root" > "$root/relay.log" 2>&1 &
+          for log in host relay; do
+            for attempt in {1..50}; do
+              if grep -q ready "$root/$log.log"; then break; fi
+              sleep .1
+            done
+            grep ready "$root/$log.log"
+          done
+          for trial in a/go a/rust b/rust b/go c/go c/rust d/rust d/go; do
+            arm=${trial##*/}
+            export ROLLING_PAIR="${trial%/*}"
+            export ROLLING_CANDIDATE="$arm" RESULTS="$root/$trial"
+            mkdir -p "$RESULTS"
+            frontend_databases "frontend_rolling${ROLLING_PAIR:+_$ROLLING_PAIR}" "$arm"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            if [[ "$ROLLING_HISTORY" == 1 ]]; then
+              go test ./cmd/evals -count=1 -v -timeout 8m -run '^TestFrontendCommittedHistoryRestart$' 2>&1 | tee "$RESULTS/test.log"
+              grep -F 'history-restart old=' "$RESULTS/test.log"
+              if [[ "$ROLLING_CRASH" == 1 ]]; then
+                replacement=go
+                if [[ "$ROLLING_PAIR" == c || "$ROLLING_PAIR" == d ]]; then replacement=rust; fi
+                grep -F "SIGKILL history=rust replacement=$replacement" "$RESULTS/test.log"
+              fi
+              python3 scripts/rolling-network.py restart "$RESULTS" | tee "$RESULTS/timing.txt"
+              continue
+            fi
+            go test ./cmd/evals -count=1 -v -timeout 8m -run '^TestFrontendRollingLoad$' 2>&1 | tee "$RESULTS/test.log"
+            grep -F 'matched signals=224' "$RESULTS/test.log"
+            jq -e 'length == 480 and (map(.Run) | unique | length) == 480 and all(.[]; .Signals == 1)' "$RESULTS/ledger.json"
+            python3 scripts/rolling-network.py report "$RESULTS" | tee "$RESULTS/timing.txt"
+          done
+          sudo ip netns exec rolling tc -s qdisc show dev rolling-peer | tee -a "$root/network.log"
+          if [[ "$ROLLING_INTERRUPT" == 1 ]]; then
+            grep -E 'dropped [1-9][0-9]*,' "$root/network.log"
+          fi
+      - name: Check formatting
+        if: always()
+        run: |
+          gofmt -d evals/cmd/evals/frontend_rolling_load_test.go | tee "$RUNNER_TEMP/rolling.diff"
+          test ! -s "$RUNNER_TEMP/rolling.diff"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: frontend-rolling-network
+          path: results/rolling
