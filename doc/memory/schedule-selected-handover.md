@@ -408,3 +408,23 @@ run and deferred request across takeover with event 3 already recorded,
 one execution and one action left. The replacement started after canceled
 close by 16.04, 12.68 and 10.85 ms respectively. Tick 3 confirmed a single
 cancel request, exactly two distinct runs and no remaining actions.
+
+## TERMINATE_OTHER mixed History takeover
+
+`scheduler_timer_terminate` changes History after tick 1 with the target
+worker stopped. Unlike cancellation, termination closes the leader without
+worker participation. The instrumented `chain-timers-terminate-` path targets
+the first run through History and maps its close to a terminated failure.
+The callback releases the deferred start; RPC acknowledgment alone does not.
+
+Run 52903818316 exposed a mistaken eval assumption: Go's
+`applyCompletedRetention` puts the live replacement before the closed leader.
+Assert this order before worker release, then compare in nominal order.
+Check termination identity and reason, no cancel request, desired time equal
+to close, and actual replacement start no earlier than close.
+
+[Focused run 52905731702](https://github.com/auenkr/temporal-rs/actions/runs/52905731702)
+passed at `3d87e8c81`. Replacement started 18.59 ms after termination
+on Go→Go, 21.07 ms on Go→Rust and 17.78 ms on Rust→Go. All three retained
+exactly two distinct executions and zero remaining actions through tick 3.
+The new termination path is limited to the instrumented scheduler chain.
