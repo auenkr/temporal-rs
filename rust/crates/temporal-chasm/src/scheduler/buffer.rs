@@ -39,12 +39,21 @@ pub(super) fn fifo_append(starts: &[BufferedStart], fire: chrono::DateTime<chron
         return true;
     };
     starts.len() < FIFO_CAPACITY
-        && leader.attempt == 1 && leader.has_callback && leader.completed.is_none()
-        && !leader.run_id.is_empty() && leader.start_time.is_some()
-        && waiting.iter().all(|entry| entry.attempt == -1 && entry.run_id.is_empty()
-            && entry.start_time.is_none() && !entry.has_callback && entry.completed.is_none())
+        && leader.attempt == 1
+        && leader.has_callback
+        && leader.completed.is_none()
+        && !leader.run_id.is_empty()
+        && leader.start_time.is_some()
+        && waiting.iter().all(|entry| {
+            entry.attempt == -1
+                && entry.run_id.is_empty()
+                && entry.start_time.is_none()
+                && !entry.has_callback
+                && entry.completed.is_none()
+        })
         && from_proto_timestamp(leader.actual_time.as_ref())
-            + chrono::Duration::seconds(TIMER_SECONDS * starts.len() as i64) == fire
+            + chrono::Duration::seconds(TIMER_SECONDS * starts.len() as i64)
+            == fire
 }
 
 pub(super) fn full_slot(starts: &[BufferedStart], fire: chrono::DateTime<chrono::Utc>) -> bool {
@@ -81,7 +90,10 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     };
     if state.paused
         || !state.limited_actions
-        || !schedule.policies.as_ref().is_some_and(|p| p.overlap_policy == policy)
+        || !schedule
+            .policies
+            .as_ref()
+            .is_some_and(|p| p.overlap_policy == policy)
     {
         return false;
     }
@@ -97,8 +109,14 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
             }
             let mut times: Vec<_> = entries.iter().map(time).collect();
             times.sort_unstable();
-            if times.windows(2).any(|pair| pair[1] - pair[0] != chrono::Duration::seconds(period))
-                || !entries.iter().filter(|entry| entry.completed.is_none()).map(time).is_sorted()
+            if times
+                .windows(2)
+                .any(|pair| pair[1] - pair[0] != chrono::Duration::seconds(period))
+                || !entries
+                    .iter()
+                    .filter(|entry| entry.completed.is_none())
+                    .map(time)
+                    .is_sorted()
             {
                 return false;
             }
@@ -125,7 +143,8 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     let Some(token) = s.conflict_token.checked_sub(selected) else {
         return false;
     };
-    selected <= budget && state.remaining_actions == budget - selected
+    selected <= budget
+        && state.remaining_actions == budget - selected
         && starts.iter().all(|start| {
             let fire = time(start);
             let Some(generation) = token.checked_add(i64::from(timers && fire > first)) else {
@@ -237,8 +256,12 @@ impl PureTaskHandler for Process {
             return Err(invalid());
         }
         let scheduler = ctx.data(root)?;
-        let exhausted = charge && fifo(scheduler)
-            && scheduler.schedule.as_ref().and_then(|schedule| schedule.state.as_ref())
+        let exhausted = charge
+            && fifo(scheduler)
+            && scheduler
+                .schedule
+                .as_ref()
+                .and_then(|schedule| schedule.state.as_ref())
                 .is_some_and(|state| state.remaining_actions == 0);
         let now = to_proto_timestamp(ctx.now());
         let i = ctx.data_mut(h)?;

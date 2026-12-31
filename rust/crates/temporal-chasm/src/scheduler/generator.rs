@@ -146,10 +146,13 @@ impl PureTaskHandler for Generate {
                     } else {
                         (timers && buffer::full_slot(retained, fire))
                             || (retained.len() + count == 2
-                                && (running || retained.iter().all(|entry| entry.completed.is_some())))
+                                && (running
+                                    || retained.iter().all(|entry| entry.completed.is_some())))
                     };
                     if last > end || last + period <= end || !admissible {
-                        return Err(ServiceError::failed_precondition("unexpected automatic time range"));
+                        return Err(ServiceError::failed_precondition(
+                            "unexpected automatic time range",
+                        ));
                     }
                     let mut starts = Vec::with_capacity(2);
                     for at in [fire, fire + period]
@@ -157,7 +160,9 @@ impl PureTaskHandler for Generate {
                         .take(if timers { 1 } else { 2 })
                     {
                         let mut action = active::start(s, s.conflict_token, at)?;
-                        action.overlap_policy = schedule.policies.as_ref()
+                        action.overlap_policy = schedule
+                            .policies
+                            .as_ref()
                             .ok_or_else(|| ServiceError::internal("missing overlap policy"))?
                             .overlap_policy;
                         action.attempt = 0;

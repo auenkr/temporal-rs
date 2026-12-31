@@ -53,7 +53,8 @@ pub(super) fn supported(s: &SchedulerState, period: i64) -> bool {
             .is_some_and(|t| t.name == "completeWorkflow")
         && schedule.policies.as_ref().is_some_and(|p| {
             p.overlap_policy == ScheduleOverlapPolicy::Skip as i32
-                || (buffer::fifo(s) && period == buffer::TIMER_SECONDS
+                || (buffer::fifo(s)
+                    && period == buffer::TIMER_SECONDS
                     && p.overlap_policy == ScheduleOverlapPolicy::BufferAll as i32)
                 || ((s.schedule_id.starts_with("chain-buffer-")
                     || s.schedule_id.starts_with("chain-hourly-")
