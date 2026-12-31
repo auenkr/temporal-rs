@@ -315,6 +315,14 @@ impl ShardImpl {
         Ok(result?)
     }
 
+    fn check_write_owner(&self) -> PersistenceResult<()> {
+        if super::ShardContext::is_valid(self) {
+            Ok(())
+        } else {
+            Err(self.closed_error())
+        }
+    }
+
     pub(super) async fn create(
         &self,
         mut request: CreateWorkflowExecutionRequest<Task>,
@@ -337,7 +345,10 @@ impl ShardImpl {
             request.shard_id = shard.id;
             request.range_id = write.range_id;
             let manager = &shard.services.execution_manager;
-            let result = with_timeout(manager.create_workflow_execution(&mut request)).await;
+            let check_owner = || shard.check_write_owner();
+            let create =
+                manager.create_workflow_execution_guarded(&mut request, Some(&check_owner));
+            let result = with_timeout(create).await;
             let stats = write
                 .finish(result, &[&request.new_workflow_snapshot.tasks])
                 .await?;
@@ -387,7 +398,12 @@ impl ShardImpl {
             request.shard_id = shard.id;
             request.range_id = write.range_id;
             let manager = &shard.services.execution_manager;
-            let result = with_timeout(manager.update_workflow_execution(&mut request)).await;
+            // Detached writes outlive their stream. Fence retries and check
+            // ownership again before committing an in-flight SQL append.
+            let check_owner = || shard.check_write_owner();
+            let update =
+                manager.update_workflow_execution_guarded(&mut request, Some(&check_owner));
+            let result = with_timeout(update).await;
             let mut tasks = vec![&request.update_workflow_mutation.tasks];
             tasks.extend(request.new_workflow_snapshot.iter().map(|new| &new.tasks));
             let response = write.finish(result, &tasks).await?;

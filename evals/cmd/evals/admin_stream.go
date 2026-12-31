@@ -37,6 +37,9 @@ type adminRound struct {
 	timerClose  int64
 	checkpoint  bool
 	scheduleRun atomic.Pointer[common.WorkflowExecution]
+	branchStart bool
+	continueRun atomic.Pointer[common.WorkflowExecution]
+	successor   string
 	lag         *heartbeatLag
 	tip         atomic.Int64
 	stopAtStart bool
@@ -239,6 +242,37 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 				}
 				for _, event := range events.Events {
 					fmt.Printf("Admin stream task=%d event=%d type=%v\n", task.SourceTaskId, event.EventId, event.EventType)
+					if run := r.continueRun.Load(); run != nil && event.EventId == 5 {
+						next := event.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+						if a.GetRunId() != run.RunId || event.Version != 1 || next == "" || next != a.GetNewRunId() || a.GetNewRunEvents() == nil {
+							return fmt.Errorf("unexpected continuation task=%d next=%s linked=%s", task.SourceTaskId, next, a.GetNewRunId())
+						}
+						if r.successor == "" {
+							r.last.Store(task.SourceTaskId)
+						} else if next != r.successor || !r.startID.CompareAndSwap(0, task.SourceTaskId) {
+							return fmt.Errorf("unexpected replayed continuation %s", next)
+						}
+					}
+					if r.successor != "" && a.GetRunId() == r.successor && event.EventId == 2 {
+						if event.GetWorkflowTaskScheduledEventAttributes() == nil || event.Version != 1 || r.startID.Load() <= 0 || task.SourceTaskId <= r.startID.Load() {
+							return fmt.Errorf("unexpected successor schedule %v", event)
+						}
+						r.last.Store(task.SourceTaskId)
+					}
+					if r.branchStart && event.EventId == 1 {
+						if r.lag != nil {
+							select {
+							case <-r.lag.release:
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						}
+						run := r.scheduleRun.Load()
+						if run == nil || run.RunId != a.GetRunId() || event.Version != 1 || event.GetWorkflowExecutionStartedEventAttributes() == nil {
+							return fmt.Errorf("unexpected branch start: %v", event)
+						}
+						r.last.Store(task.SourceTaskId)
+					}
 					if run := r.scheduleRun.Load(); run != nil && event.EventId == 5 {
 						if a.GetRunId() != run.RunId || event.Version != 1 || event.GetActivityTaskScheduledEventAttributes().GetActivityId() != "checkpoint" {
 							return fmt.Errorf("unexpected schedule history: %v", event)

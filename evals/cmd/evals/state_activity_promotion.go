@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -32,24 +33,57 @@ func standbyHeartbeatSQL(ctx context.Context, query string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+func continuationGate() bool {
+	return os.Getenv("SNAPSHOT_TOKEN_CASE") == "continue-commit" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "continue-rollback"
+}
+
+func commitGate() bool {
+	return os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "branch-commit" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "continue-commit"
+}
+
 func installWriteGate(ctx context.Context, trigger string) error {
+	afterSleep := "RAISE EXCEPTION 'fixture rolled back checkpoint';"
+	create := "CREATE TRIGGER block_checkpoint BEFORE "
+	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "continue-rollback" {
+		create = "CREATE TRIGGER block_checkpoint AFTER "
+	}
+	if commitGate() {
+		create = "CREATE CONSTRAINT TRIGGER block_checkpoint AFTER "
+		trigger = strings.Replace(trigger, "FOR EACH ROW", "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW", 1)
+		afterSleep = ""
+	}
+	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-inflight" {
+		afterSleep = ""
+		fmt.Println("history insert gate sleeps without injecting failure")
+	}
 	_, err := standbyHeartbeatSQL(ctx, fmt.Sprintf(`
 CREATE SEQUENCE heartbeat_gate;
 CREATE FUNCTION block_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF nextval('heartbeat_gate') = 1 THEN
     PERFORM pg_sleep(5);
-    RAISE EXCEPTION 'fixture rolled back checkpoint';
+    %s
   END IF;
   RETURN NEW;
 END $$;
-CREATE TRIGGER block_checkpoint BEFORE %s
-EXECUTE FUNCTION block_checkpoint();`, trigger))
+%s%s
+EXECUTE FUNCTION block_checkpoint();`, afterSleep, create, trigger))
 	return err
 }
 
-func disconnectBlockedWrite(ctx context.Context, out *adminRound, disconnect context.CancelFunc, table string) error {
+func standbyRange(ctx context.Context) (int64, error) {
+	value, err := standbyHeartbeatSQL(ctx, "SELECT range_id FROM shards WHERE shard_id=1")
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(value, 10, 64)
+}
+
+func disconnectBlockedWrite(ctx context.Context, out *adminRound, disconnect context.CancelFunc, table string, evict hs.HistoryServiceClient) error {
 	waiting := `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND query ILIKE '%` + table + `%'`
+	if commitGate() {
+		waiting = `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND (query ILIKE '%history_node%' OR query ILIKE 'COMMIT%')`
+	}
 	if err := awaitRestoreFor(ctx, 6*time.Second, "blocked standby write", func(context.Context) error {
 		if n, err := standbyHeartbeatSQL(ctx, waiting); err != nil || n != "1" {
 			return fmt.Errorf("sleeping writes=%s: %v", n, err)
@@ -64,16 +98,71 @@ func disconnectBlockedWrite(ctx context.Context, out *adminRound, disconnect con
 	if err != nil || n != "1" || out.lag.idle.Load()-before < 2 || out.ack.Load() != 0 {
 		return fmt.Errorf("blocked writes=%s statuses=%d ack=%d: %v", n, out.lag.idle.Load()-before, out.ack.Load(), err)
 	}
-	disconnect()
+	if evict != nil {
+		if _, err := evict.CloseShard(ctx, &hs.CloseShardRequest{ShardId: 1}); err != nil {
+			return fmt.Errorf("close blocked receiver shard: %w", err)
+		}
+		fmt.Printf("closed standby shard during task %d\n", out.last.Load())
+	} else {
+		disconnect()
+	}
 	select {
 	case err := <-out.done:
-		if err == nil || out.ack.Load() != 0 {
+		if (err == nil && evict == nil) || out.ack.Load() != 0 {
 			return fmt.Errorf("unexpected blocked close ack=%d: %v", out.ack.Load(), err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(25 * time.Second):
 		return fmt.Errorf("blocked stream did not disconnect")
 	}
 	fmt.Printf("disconnected during blocked apply task=%d statuses=%d\n", out.last.Load(), out.lag.idle.Load()-before)
+	return nil
+}
+
+func drainHistoryWrite(ctx context.Context, oldRange int64, owner hs.HistoryServiceClient, run *common.WorkflowExecution,
+	read func(context.Context, hs.HistoryServiceClient, *common.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
+	commit := commitGate()
+	if commit {
+		// Request acquisition before the deferred trigger returns.
+		probe, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		finished := make(chan error, 1)
+		go func() {
+			_, err := read(probe, owner, run)
+			finished <- err
+		}()
+		time.Sleep(500 * time.Millisecond)
+		evidence, err := standbyHeartbeatSQL(ctx, `SELECT range_id,
+ (SELECT count(*) FROM pg_stat_activity s WHERE s.datname=current_database() AND s.wait_event='PgSleep'),
+ (SELECT count(*) FROM pg_stat_activity w JOIN pg_stat_activity s ON s.pid=ANY(pg_blocking_pids(w.pid))
+ WHERE w.datname=current_database() AND s.wait_event='PgSleep' AND w.query ILIKE '%shards%')
+FROM shards WHERE shard_id=1`)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("commit gate range|sleepers|blocked shard queries=%s\n", evidence)
+		if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+			if !strings.HasPrefix(evidence, fmt.Sprintf("%d|1|", oldRange)) || strings.HasSuffix(evidence, "|0") {
+				return fmt.Errorf("missing shard lock during deferred commit: %s", evidence)
+			}
+		} else if !strings.HasSuffix(evidence, "|0|0") {
+			return fmt.Errorf("Go insert did not drain on eviction: %s", evidence)
+		}
+		select {
+		case err := <-finished:
+			fmt.Printf("takeover read during commit: %v\n", err)
+		case <-probe.Done():
+			return fmt.Errorf("takeover read stalled: %w", probe.Err())
+		}
+	}
+	if err := awaitRestoreFor(ctx, 10*time.Second, "retired history write drained", func(call context.Context) error {
+		sleepers, err := standbyHeartbeatSQL(call, "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND (query ILIKE '%history_node%' OR query ILIKE 'COMMIT%')")
+		if err != nil || sleepers != "0" {
+			return fmt.Errorf("retired writes=%s: %v", sleepers, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -109,8 +198,13 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		}
 	}
 	out := &adminRound{ctx: ctx, workflow: req.WorkflowId, checkpoint: true, ready: make(chan struct{}), done: make(chan error, 1)}
+	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "branch-commit" {
+		out.branchStart = true
+		out.lag = &heartbeatLag{release: make(chan struct{})}
+	}
 	blocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-blocked"
-	historyBlocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-blocked"
+	evicted := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-evicted" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-inflight" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit" || continuationGate()
+	historyBlocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-blocked" || evicted
 	streamCtx, disconnect := context.WithCancel(ctx)
 	defer disconnect()
 	if blocked || historyBlocked {
@@ -130,8 +224,76 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		return err
 	}
 	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
-	if historyBlocked {
+	if out.branchStart {
 		out.scheduleRun.Store(run)
+		if err := installWriteGate(ctx, fmt.Sprintf("INSERT ON history_tree FOR EACH ROW WHEN (NEW.tree_id = decode(replace('%s','-',''),'hex'))", run.RunId)); err != nil {
+			return err
+		}
+		oldRange, err := standbyRange(ctx)
+		if err != nil || oldRange <= 0 {
+			return fmt.Errorf("initial branch range=%d: %v", oldRange, err)
+		}
+		close(out.lag.release)
+		if err := disconnectBlockedWrite(ctx, out, disconnect, "history_tree", clients[1]); err != nil {
+			return err
+		}
+		if err := drainHistoryWrite(ctx, oldRange, clients[1], run, read); err != nil {
+			return err
+		}
+		query := fmt.Sprintf(`WITH ident AS (SELECT decode(replace('%s','-',''),'hex') AS id)
+SELECT (SELECT count(*) FROM history_tree WHERE tree_id=id),
+ (SELECT count(*) FROM history_node WHERE tree_id=id),
+ (SELECT count(*) FROM executions WHERE run_id=id AND next_event_id=3),
+ (SELECT count(*) FROM current_executions WHERE workflow_id='%s' AND run_id=id),
+ (SELECT deadlocks FROM pg_stat_database WHERE datname=current_database())
+FROM ident`, run.RunId, run.WorkflowId)
+		rows, err := standbyHeartbeatSQL(ctx, query)
+		if err != nil || out.ack.Load() != 0 {
+			return fmt.Errorf("branch gate rows=%s ack=%d: %v", rows, out.ack.Load(), err)
+		}
+		current, err := standbyRange(ctx)
+		fmt.Printf("branch takeover range %d -> %d tree|node|execution|current|deadlocks=%s\n", oldRange, current, rows)
+		if err != nil || current <= oldRange {
+			return fmt.Errorf("missing branch takeover: %v", err)
+		}
+		replay := &adminRound{ctx: ctx, workflow: req.WorkflowId, branchStart: true, ready: make(chan struct{}), done: make(chan error, 1)}
+		replay.scheduleRun.Store(run)
+		if err := open(relay.adminRounds, replay); err != nil {
+			return err
+		}
+		select {
+		case err := <-replay.done:
+			if out.last.Load() <= 0 || replay.last.Load() != out.last.Load() || replay.ack.Load() <= replay.last.Load() {
+				return fmt.Errorf("start replay task=%d ack=%d: %v", replay.last.Load(), replay.ack.Load(), err)
+			}
+		case <-time.After(15 * time.Second):
+			return fmt.Errorf("missing branch ACK")
+		}
+		after, err := standbyHeartbeatSQL(ctx, query)
+		fmt.Printf("branch replay task=%d ack=%d rows=%s\n", replay.last.Load(), replay.ack.Load(), after)
+		before := "0|0|0|0|0"
+		if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+			before = "1|1|1|1|0"
+		}
+		if err != nil || after != "1|1|1|1|0" || rows != before {
+			return fmt.Errorf("partial or duplicate branch before=%s after=%s: %v", rows, after, err)
+		}
+		want, err := fullLocalHistory(ctx, active.workflow, name, run)
+		if err != nil || len(want.GetEvents()) != 2 {
+			return fmt.Errorf("source branch: %v %v", want, err)
+		}
+		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
+		if err != nil || !proto.Equal(got, want) {
+			return fmt.Errorf("replayed branch: %v %v", got, err)
+		}
+		return nil
+	}
+	if historyBlocked {
+		if continuationGate() {
+			out.continueRun.Store(run)
+		} else {
+			out.scheduleRun.Store(run)
+		}
 		if err := installWriteGate(ctx, fmt.Sprintf("INSERT ON history_node FOR EACH ROW WHEN (NEW.node_id = 4 AND NEW.tree_id = decode(replace('%s','-',''),'hex'))", run.RunId)); err != nil {
 			return err
 		}
@@ -141,8 +303,10 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 	}
 	back := &adminRound{ctx: ctx, workflow: req.WorkflowId, forward: run.RunId, version: 2, timerClose: 11, ready: make(chan struct{}), done: make(chan error, 1)}
 	back.tip.Store(5)
-	if err := open(standby.adminRounds, back); err != nil {
-		return err
+	if !evicted {
+		if err := open(standby.adminRounds, back); err != nil {
+			return err
+		}
 	}
 	taskPoll := &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity}
 	task, err := active.workflow.PollWorkflowTaskQueue(ctx, taskPoll)
@@ -161,12 +325,136 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		attrs.HeartbeatTimeout = durationpb.New(40 * time.Second)
 	}
 	schedule := &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs}}
+	if continuationGate() {
+		schedule = &command.Command{CommandType: enums.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION, Attributes: &command.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+			ContinueAsNewWorkflowExecutionCommandAttributes: &command.ContinueAsNewWorkflowExecutionCommandAttributes{WorkflowType: req.WorkflowType, TaskQueue: req.TaskQueue, Input: successorInput(), WorkflowTaskTimeout: req.WorkflowTaskTimeout},
+		}}
+	}
 	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: []*command.Command{schedule}}); err != nil {
 		return err
 	}
 	if historyBlocked {
-		if err := disconnectBlockedWrite(ctx, out, disconnect, "history_node"); err != nil {
+		var owner hs.HistoryServiceClient
+		var oldRange int64
+		if evicted {
+			owner = clients[1]
+			oldRange, err = standbyRange(ctx)
+			if err != nil || oldRange <= 0 {
+				return fmt.Errorf("initial standby range=%d: %v", oldRange, err)
+			}
+		}
+		if err := disconnectBlockedWrite(ctx, out, disconnect, "history_node", owner); err != nil {
 			return err
+		}
+		if evicted {
+			commit := commitGate()
+			if err := drainHistoryWrite(ctx, oldRange, owner, run, read); err != nil {
+				return err
+			}
+			if continuationGate() {
+				first, err := fullLocalHistory(ctx, active.workflow, name, run)
+				if err != nil || len(first.GetEvents()) != 5 {
+					return fmt.Errorf("source predecessor: %v %v", first, err)
+				}
+				nextID := first.Events[4].GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+				if nextID == "" || nextID == run.RunId {
+					return fmt.Errorf("invalid successor %q", nextID)
+				}
+				next := &common.WorkflowExecution{WorkflowId: run.WorkflowId, RunId: nextID}
+				second, err := fullLocalHistory(ctx, active.workflow, name, next)
+				if err != nil || len(second.GetEvents()) != 2 || second.Events[0].GetWorkflowExecutionStartedEventAttributes().GetContinuedExecutionRunId() != run.RunId {
+					return fmt.Errorf("source successor: %v %v", second, err)
+				}
+				query := fmt.Sprintf(`WITH ids AS (SELECT decode(replace('%s','-',''),'hex') AS prev, decode(replace('%s','-',''),'hex') AS succ)
+SELECT (SELECT count(*) FROM history_node WHERE tree_id=prev AND node_id=4),
+ (SELECT count(*) FROM history_tree WHERE tree_id=succ),
+ (SELECT coalesce(string_agg(node_id::text, ',' ORDER BY node_id),'none') FROM history_node WHERE tree_id=succ),
+ (SELECT next_event_id FROM executions WHERE run_id=prev),
+ coalesce((SELECT next_event_id FROM executions WHERE run_id=succ),0),
+ (SELECT CASE run_id WHEN prev THEN 'old' WHEN succ THEN 'new' ELSE 'other' END FROM current_executions WHERE workflow_id='%s'),
+ (SELECT deadlocks FROM pg_stat_database WHERE datname=current_database())
+FROM ids`, run.RunId, nextID, run.WorkflowId)
+				// The linked batch contains only the start. The next task
+				// schedules the successor's workflow task in its own node.
+				const published = "1|1|1,2|6|3|new|0"
+				before := "0|0|none|4|0|old|0"
+				if commit && os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+					before = "1|1|1|6|2|new|0"
+				}
+				if err := awaitRestoreFor(ctx, 20*time.Second, "continuation takeover", func(call context.Context) error {
+					if _, err := read(call, owner, run); err != nil {
+						return err
+					}
+					current, err := standbyRange(call)
+					if err != nil || current <= oldRange {
+						return fmt.Errorf("range %d -> %d: %v", oldRange, current, err)
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+				rows, err := standbyHeartbeatSQL(ctx, query)
+				fmt.Printf("continuation before replay rows=%s task=%d ack=%d\n", rows, out.last.Load(), out.ack.Load())
+				if err != nil || rows != before || out.ack.Load() != 0 {
+					return fmt.Errorf("unexpected continuation state %s: %v", rows, err)
+				}
+				replay := &adminRound{ctx: ctx, workflow: run.WorkflowId, successor: nextID, ready: make(chan struct{}), done: make(chan error, 1)}
+				replay.continueRun.Store(run)
+				if err := open(relay.adminRounds, replay); err != nil {
+					return err
+				}
+				select {
+				case err := <-replay.done:
+					if out.last.Load() <= 0 || replay.startID.Load() != out.last.Load() || replay.last.Load() <= replay.startID.Load() || replay.ack.Load() <= replay.last.Load() {
+						return fmt.Errorf("continuation replay task=%d ack=%d: %v", replay.last.Load(), replay.ack.Load(), err)
+					}
+				case <-time.After(15 * time.Second):
+					return fmt.Errorf("missing continuation ACK")
+				}
+				after, err := standbyHeartbeatSQL(ctx, query)
+				fmt.Printf("continuation replay rows=%s task=%d ack=%d\n", after, replay.last.Load(), replay.ack.Load())
+				if err != nil || after != published {
+					return fmt.Errorf("partial or duplicate continuation: %s %v", after, err)
+				}
+				got, err := fullLocalHistory(ctx, standby.workflow, name, run)
+				if err != nil || !proto.Equal(got, first) {
+					return fmt.Errorf("replayed predecessor: %v %v", got, err)
+				}
+				got, err = fullLocalHistory(ctx, standby.workflow, name, next)
+				if err != nil || !proto.Equal(got, second) {
+					return fmt.Errorf("replayed successor: %v %v", got, err)
+				}
+				return nil
+			}
+			nodes, err := standbyHeartbeatSQL(ctx, fmt.Sprintf("SELECT count(*) FROM history_node WHERE node_id=4 AND tree_id=decode(replace('%s','-',''),'hex')", run.RunId))
+			wantNodes := "0"
+			if commit && os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+				wantNodes = "1"
+			}
+			if err != nil || nodes != wantNodes || out.ack.Load() != 0 {
+				return fmt.Errorf("retired shard nodes=%s ack=%d: %v", nodes, out.ack.Load(), err)
+			}
+			if err := awaitRestoreFor(ctx, 25*time.Second, "standby shard takeover", func(call context.Context) error {
+				state, err := read(call, owner, run)
+				next, activities := int64(4), 0
+				if nodes == "1" {
+					next, activities = 6, 1
+				}
+				if err != nil || state.GetNextEventId() != next || len(state.GetActivityInfos()) != activities {
+					return fmt.Errorf("pre-replay next=%d: %v", state.GetNextEventId(), err)
+				}
+				current, err := standbyRange(call)
+				if err != nil || current <= oldRange {
+					return fmt.Errorf("standby range %d -> %d: %v", oldRange, current, err)
+				}
+				fmt.Printf("standby range %d -> %d before replay, next=%d nodes=%s\n", oldRange, current, next, nodes)
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := open(standby.adminRounds, back); err != nil {
+				return err
+			}
 		}
 		taskID := out.last.Load()
 		out = &adminRound{ctx: ctx, workflow: req.WorkflowId, checkpoint: true, ready: make(chan struct{}), done: make(chan error, 1)}
@@ -195,6 +483,12 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 			return fmt.Errorf("replayed schedule nodes=%s: %v", rows, err)
 		}
 		fmt.Printf("recovered schedule task=%d ack=%d with one durable node\n", taskID, out.startAck.Load())
+		if os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit" {
+			deadlocks, err := standbyHeartbeatSQL(ctx, "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()")
+			if err != nil || deadlocks != "0" {
+				return fmt.Errorf("takeover deadlocks=%s: %v", deadlocks, err)
+			}
+		}
 	}
 	poll := &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: "original"}
 	first, err := active.workflow.PollActivityTaskQueue(ctx, poll)
@@ -282,7 +576,7 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 			return err
 		}
 		close(out.lag.release)
-		if err := disconnectBlockedWrite(ctx, out, disconnect, "activity_info_maps"); err != nil {
+		if err := disconnectBlockedWrite(ctx, out, disconnect, "activity_info_maps", nil); err != nil {
 			return err
 		}
 		replay := &adminRound{ctx: ctx, workflow: req.WorkflowId, checkpoint: true, ready: make(chan struct{}), done: make(chan error, 1)}
@@ -328,6 +622,10 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 	}
 	poll.Identity = "replacement"
 	second, err := standby.workflow.PollActivityTaskQueue(ctx, poll)
+	for retry := 0; evicted && retry < 2 && err == nil && proto.Equal(second, &wf.PollActivityTaskQueueResponse{}) && time.Now().Before(due); retry++ {
+		fmt.Printf("empty poll before retry due after shard takeover, remaining=%v\n", time.Until(due))
+		second, err = standby.workflow.PollActivityTaskQueue(ctx, poll)
+	}
 	if err != nil || second.GetAttempt() != 2 || second.ActivityId != attrs.ActivityId || !proto.Equal(second.WorkflowExecution, run) ||
 		!proto.Equal(second.HeartbeatDetails, activityBeat(run, resume)) || second.StartedTime.AsTime().Before(due) {
 		return fmt.Errorf("replacement due=%v got=%v: %v", due, second, err)

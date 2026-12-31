@@ -204,39 +204,76 @@ pub(super) async fn append_existing_tx(
     Ok(())
 }
 
+fn tree_values(
+    request: &AppendHistoryNodesRequest,
+    tree_id: Vec<u8>,
+    branch_id: Vec<u8>,
+) -> Result<Vec<Value>> {
+    let Some(tree_info) = &request.tree_info else {
+        return Err(PersistenceError::InvalidPersistenceRequest(
+            "AppendHistoryNodes: a new branch needs its tree info".into(),
+        ));
+    };
+    Ok(args![
+        request.shard_id,
+        tree_id,
+        branch_id,
+        &tree_info.data,
+        tree_info.encoding_type.as_str()
+    ])
+}
+
+pub(super) async fn append_in_tx(
+    tx: &mut Tx<'_>,
+    batch: &AppendHistoryNodesRequest,
+) -> Result<()> {
+    let (tree, branch, args) = node_values(batch)?;
+    if batch.is_new_branch {
+        return insert_new_branch(tx, args, tree_values(batch, tree, branch)?).await;
+    }
+    let sql = upsert_node_sql(tx.dialect());
+    existing_node_result(tx.exec(&sql, args).await)
+}
+
+fn existing_node_result(write: std::result::Result<i64, DbError>) -> Result<()> {
+    match write {
+        Ok(_) => Ok(()),
+        Err(e @ DbError::Dup(_)) => Err(PersistenceError::ConditionFailed(format!(
+            "AppendHistoryNodes: row already exist: {e}"
+        ))),
+        Err(e) => Err(append_error(e)),
+    }
+}
+
 impl SqlExecutionStore {
     pub(super) async fn append_nodes(&self, request: &AppendHistoryNodesRequest) -> Result<()> {
+        self.append_nodes_checked(request, None).await
+    }
+
+    pub(super) async fn append_nodes_checked(
+        &self,
+        request: &AppendHistoryNodesRequest,
+        check_owner: Option<&(dyn Fn() -> Result<()> + Sync)>,
+    ) -> Result<()> {
         const OP: &str = "AppendHistoryNodes";
         let (tree_id, branch_id, node_args) = node_values(request)?;
         if !request.is_new_branch {
-            return match self
-                .db
-                .exec(&upsert_node_sql(self.db.dialect()), node_args)
-                .await
-            {
-                Ok(_) => Ok(()),
-                Err(e @ DbError::Dup(_)) => Err(PersistenceError::ConditionFailed(format!(
-                    "AppendHistoryNodes: row already exist: {e}"
-                ))),
-                Err(e) => Err(append_error(e)),
-            };
+            // Autocommit cannot retract a statement that was already running
+            // when CloseShard invalidated the owner.
+            let sql = upsert_node_sql(self.db.dialect());
+            if let Some(check) = check_owner {
+                let mut tx = self.db.begin(OP).await?;
+                let written = existing_node_result(tx.exec(&sql, node_args).await);
+                return tx.finish(OP, written.and_then(|_| check())).await;
+            }
+            return existing_node_result(self.db.exec(&sql, node_args).await);
         }
 
-        let Some(tree_info) = &request.tree_info else {
-            return Err(PersistenceError::InvalidPersistenceRequest(
-                "AppendHistoryNodes: a new branch needs its tree info".into(),
-            ));
-        };
-        let tree_args = args![
-            request.shard_id,
-            tree_id,
-            branch_id,
-            &tree_info.data,
-            tree_info.encoding_type.as_str()
-        ];
+        let tree_args = tree_values(request, tree_id, branch_id)?;
         let mut tx = self.db.begin(OP).await?;
         let result = insert_new_branch(&mut tx, node_args, tree_args).await;
-        tx.finish(OP, result).await
+        let checked = result.and_then(|_| check_owner.map_or(Ok(()), |check| check()));
+        tx.finish(OP, checked).await
     }
 
     pub(super) async fn delete_nodes(&self, request: &DeleteHistoryNodesRequest) -> Result<()> {

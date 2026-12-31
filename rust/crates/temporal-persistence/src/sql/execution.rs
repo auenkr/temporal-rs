@@ -630,12 +630,85 @@ impl ExecutionStore for SqlExecutionStore {
         ))
     }
 
+    async fn create_workflow_execution_guarded(
+        &self,
+        request: &CreateWorkflowExecutionRequest,
+        check_owner: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        check_owner()?;
+        let batches = &request.new_workflow_new_events;
+        if !matches!(self.db.dialect(), super::db::Dialect::Postgres)
+            || !batches.iter().any(|batch| batch.is_new_branch)
+        {
+            return self.create_workflow_execution(request).await;
+        }
+        // Keep the first node, tree metadata, current pointer and execution
+        // under the same range lock until PostgreSQL finishes COMMIT.
+        const OP: &str = "CreateWorkflowExecution";
+        let mut tx = self.db.begin(OP).await?;
+        let result = async {
+            read_lock_shard(&mut tx, request.shard_id, request.range_id).await?;
+            for batch in batches {
+                check_owner()?;
+                super::history::append_in_tx(&mut tx, batch).await?;
+            }
+            check_owner()?;
+            create_tx(&mut tx, request).await?;
+            check_owner()
+        }
+        .await;
+        tx.finish(OP, result).await
+    }
+
     async fn update_workflow_execution(
         &self,
         request: &UpdateWorkflowExecutionRequest,
     ) -> Result<()> {
         self.append_all(&request.update_workflow_new_events).await?;
         self.append_all(&request.new_workflow_new_events).await?;
+        shard_locked!(self, "UpdateWorkflowExecution", request, |tx| update_tx(
+            tx, request
+        ))
+    }
+
+    async fn update_workflow_execution_guarded(
+        &self,
+        request: &UpdateWorkflowExecutionRequest,
+        check_owner: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        check_owner()?;
+        // PostgreSQL may still be executing COMMIT when CloseShard returns.
+        // Hold the shared range lock through publication of both the history
+        // and its mutable-state pointer so a successor sees a coherent prefix.
+        // Continue-As-New publishes both histories and switches the current
+        // run in this same transaction. Append the predecessor first.
+        let batches = request
+            .update_workflow_new_events
+            .iter()
+            .chain(&request.new_workflow_new_events);
+        if matches!(self.db.dialect(), super::db::Dialect::Postgres)
+            && (!request.update_workflow_new_events.is_empty()
+                || !request.new_workflow_new_events.is_empty())
+        {
+            const OP: &str = "UpdateWorkflowExecution";
+            let mut tx = self.db.begin(OP).await?;
+            let result = async {
+                read_lock_shard(&mut tx, request.shard_id, request.range_id).await?;
+                for batch in batches {
+                    check_owner()?;
+                    super::history::append_in_tx(&mut tx, batch).await?;
+                }
+                check_owner()?;
+                update_tx(&mut tx, request).await?;
+                check_owner()
+            }
+            .await;
+            return tx.finish(OP, result).await;
+        }
+        for batch in batches {
+            self.append_nodes_checked(batch, Some(check_owner)).await?;
+        }
+        check_owner()?;
         shard_locked!(self, "UpdateWorkflowExecution", request, |tx| update_tx(
             tx, request
         ))

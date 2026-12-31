@@ -110,10 +110,26 @@ pub trait ExecutionStore: Send + Sync {
         &self,
         request: &CreateWorkflowExecutionRequest,
     ) -> Result<()>;
+    async fn create_workflow_execution_guarded(
+        &self,
+        request: &CreateWorkflowExecutionRequest,
+        check_owner: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        check_owner()?;
+        self.create_workflow_execution(request).await
+    }
     async fn update_workflow_execution(
         &self,
         request: &UpdateWorkflowExecutionRequest,
     ) -> Result<()>;
+    async fn update_workflow_execution_guarded(
+        &self,
+        request: &UpdateWorkflowExecutionRequest,
+        check_owner: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        check_owner()?;
+        self.update_workflow_execution(request).await
+    }
     async fn conflict_resolve_workflow_execution(
         &self,
         request: &ConflictResolveWorkflowExecutionRequest,
