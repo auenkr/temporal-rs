@@ -1,0 +1,48 @@
+name: Concurrent Worker heartbeat reconnect experiment
+on:
+  push:
+    branches: [wip/dec31-heartbeat-burst-6d4e662cb]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  burst:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: false
+      - name: Build the disposable SDK Workers with natural retry jitter
+        run: |
+          set -euo pipefail
+          python3 evals/worker/testdata/burst/overlay.py
+          go -C go build -o "$RUNNER_TEMP/go-probe" ../evals/worker/testdata/activityheartbeat/main.go
+          cd rust
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-workflow --test activity_heartbeat --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "activity_heartbeat") | .executable' > "$RUNNER_TEMP/probe-path"
+          test -x "$(cat "$RUNNER_TEMP/probe-path")"
+          echo "RUST_PROBE=$(cat "$RUNNER_TEMP/probe-path")" >> "$GITHUB_ENV"
+      - name: Interrupt simultaneous Worker connections and measure the final heartbeat
+        env:
+          GOMAXPROCS: '2'
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/burst"
+          RUNNER_TEMP="$RUNNER_TEMP/burst" GO_PROBE="$RUNNER_TEMP/go-probe" python3 evals/worker/testdata/burst/run.py | tee "$RUNNER_TEMP/burst/summary.txt"
+          test "$(grep -c 'workers 12' "$RUNNER_TEMP/burst/summary.txt")" -eq 9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: burst
+          path: ${{ runner.temp }}/burst
+          retention-days: 7
