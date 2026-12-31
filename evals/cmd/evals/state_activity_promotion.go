@@ -199,6 +199,19 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		if evicted {
 			// Keep the replacement stream gated until the new shard has
 			// acquired a higher range and observed only the old prefix.
+			if err := awaitRestoreFor(ctx, 10*time.Second, "retired history write drained", func(call context.Context) error {
+				sleepers, err := standbyHeartbeatSQL(call, "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND query ILIKE '%history_node%'")
+				if err != nil || sleepers != "0" {
+					return fmt.Errorf("retired writes=%s: %v", sleepers, err)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			nodes, err := standbyHeartbeatSQL(ctx, fmt.Sprintf("SELECT count(*) FROM history_node WHERE node_id=4 AND tree_id=decode(replace('%s','-',''),'hex')", run.RunId))
+			if err != nil || nodes != "0" || out.ack.Load() != 0 {
+				return fmt.Errorf("retired shard nodes=%s ack=%d: %v", nodes, out.ack.Load(), err)
+			}
 			if err := awaitRestoreFor(ctx, 25*time.Second, "standby shard takeover", func(call context.Context) error {
 				state, err := read(call, owner, run)
 				if err != nil || state.GetNextEventId() != 4 || len(state.GetActivityInfos()) != 0 {
@@ -377,6 +390,10 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 	}
 	poll.Identity = "replacement"
 	second, err := standby.workflow.PollActivityTaskQueue(ctx, poll)
+	for retry := 0; evicted && retry < 2 && err == nil && proto.Equal(second, &wf.PollActivityTaskQueueResponse{}) && time.Now().Before(due); retry++ {
+		fmt.Printf("empty poll before retry due after shard takeover, remaining=%v\n", time.Until(due))
+		second, err = standby.workflow.PollActivityTaskQueue(ctx, poll)
+	}
 	if err != nil || second.GetAttempt() != 2 || second.ActivityId != attrs.ActivityId || !proto.Equal(second.WorkflowExecution, run) ||
 		!proto.Equal(second.HeartbeatDetails, activityBeat(run, resume)) || second.StartedTime.AsTime().Before(due) {
 		return fmt.Errorf("replacement due=%v got=%v: %v", due, second, err)
