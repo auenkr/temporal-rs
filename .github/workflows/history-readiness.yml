@@ -6,17 +6,47 @@ on:
       - rust/crates/temporal-server/src/services/history.rs
       - evals/cmd/evals/history_readiness_test.go
   workflow_dispatch:
+    inputs:
+      offline_stamps:
+        description: Compare offline retry stamp readiness with both configuration loaders only
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
 jobs:
+  offline-stamps:
+    if: inputs.offline_stamps
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: evals/go.sum
+      - working-directory: evals
+        run: |
+          gofmt -d cmd/evals/reader_readiness*.go > "$RUNNER_TEMP/stamps.diff"
+          cat "$RUNNER_TEMP/stamps.diff"
+          test ! -s "$RUNNER_TEMP/stamps.diff"
+          go test -count=1 -v -run '^TestReader(Readiness|RetryStamps)$' ./cmd/evals
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-dynamicconfig --test retry_stamp
   replication:
+    if: ${{ !inputs.offline_stamps }}
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       fixture: history-readiness
       global_restore: true
       history_case: native_standby
   paired:
+    if: ${{ !inputs.offline_stamps }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:

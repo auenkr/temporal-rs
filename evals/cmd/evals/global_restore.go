@@ -304,7 +304,7 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if offset == 0 && os.Getenv("FAILBACK_REVERSE_RECEIVER") != "" {
 		isolateHistory = true
 	}
-	if offset == 1000 && (os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" || os.Getenv("READER_RESUME") == "true" || os.Getenv("READER_OWNER") == "true") {
+	if os.Getenv("READER_REVERSE") == "true" || offset == 1000 && (os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" || os.Getenv("READER_RESUME") == "true" || os.Getenv("READER_OWNER") == "true") {
 		isolateHistory = true
 	}
 	if offset == 0 && os.Getenv("PICKUP_DELIVERY") != "" {
@@ -597,6 +597,19 @@ func globalRestore() (err error) {
 		}
 	}
 	var outboundAddress string
+	if os.Getenv("READER_ACK_LOSS") == "true" {
+		if continuity.stall == nil || len(continuity.runs) != 2 || os.Getenv("READER_REVERSE") != "true" {
+			return fmt.Errorf("expected disposable reverse reader fixture")
+		}
+		continuity.loss = &reverseLoss{run: continuity.runs[0].RunId, disconnect: make(chan struct{}), repeat: os.Getenv("READER_EFFECT") == "true"}
+		observer := &gapRelay{source: standby.conn, loss: continuity.loss}
+		address, stop, err := observer.listen()
+		if err != nil {
+			return err
+		}
+		defer stop()
+		outboundAddress = address
+	}
 	if os.Getenv("FAILBACK_OUTBOUND") == "true" {
 		standby.outbound = &outboundActivityTrace{}
 		observer := &gapRelay{source: standby.conn, outbound: standby.outbound}

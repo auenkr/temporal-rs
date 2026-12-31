@@ -5,10 +5,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"os"
+	"strings"
 	"testing"
 
 	enums "go.temporal.io/server/api/enums/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -42,6 +46,9 @@ func TestReaderReadiness(t *testing.T) {
 		}
 		var output bytes.Buffer
 		err = readerReadiness(bytes.NewReader(raw), &output)
+		if want == "caught-up" || want == "behind" {
+			checkStampCommand(t, raw, output.Bytes(), want == "caught-up")
+		}
 		var got []readerResult
 		if (err == nil) != (want == "caught-up") || json.Unmarshal(output.Bytes(), &got) != nil || len(got) != 2 ||
 			got[0].Status != "caught-up" || got[1].Status != want || got[1].Reader != 2<<32|2 {
@@ -65,5 +72,56 @@ func TestReaderReadiness(t *testing.T) {
 	input.RequiredNext = nil
 	if _, err := classifyReaders(input); err == nil {
 		t.Fatal("missing cutoff accepted")
+	}
+}
+
+func checkStampCommand(t *testing.T, snapshot, expected []byte, caughtUp bool) {
+	t.Helper()
+	for _, tc := range []struct {
+		source, destination, diagnostic string
+		ready                           bool
+	}{
+		{"enabled", "global", "destination History " + retryStampKey + ": enabled", true},
+		{"missing", "enabled", "source History " + retryStampKey + ": unknown", false},
+		{"enabled", "absent", "destination History " + retryStampKey + ": unsafe", false},
+		{"disabled", "missing", "source History " + retryStampKey + ": unsafe", false},
+	} {
+		var out, diag bytes.Buffer
+		args := []string{"--retry-stamps", "testdata/stamps/" + tc.source + ".yaml", "testdata/stamps/" + tc.destination + ".yaml"}
+		err := readerReadinessCommand(args, bytes.NewReader(snapshot), &out, &diag)
+		if (err == nil) != (caughtUp && tc.ready) || !bytes.Equal(out.Bytes(), expected) || !strings.Contains(diag.String(), tc.diagnostic) {
+			t.Fatalf("%v: %s %s %v", args, out.String(), diag.String(), err)
+		}
+	}
+}
+
+func TestReaderRetryStamps(t *testing.T) {
+	for name, expected := range map[string]bool{"absent": false, "disabled": false, "enabled": true, "global": true} {
+		data, err := os.ReadFile("testdata/stamps/" + name + ".yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		loaded := dynamicconfig.LoadYamlFile(data)
+		client := dynamicconfig.StaticClient{}
+		for key, values := range loaded.Map {
+			client[key] = values
+		}
+		collection := dynamicconfig.NewCollection(client, log.NewNoopLogger())
+		got := dynamicconfig.EnableActivityRetryStampIncrement.Get(collection)()
+		status := retryStampStatus(data)
+		if loaded.Err() != nil || got != expected || (status == "enabled") != got || (!got && !strings.HasPrefix(status, "unsafe")) {
+			t.Fatalf("%s: Go=%v status=%s error=%v", name, got, status, loaded.Err())
+		}
+	}
+	for _, raw := range []string{
+		"", "[", "{}\n---\n{}",
+		retryStampKey + ": [{value: 'true'}]",
+		retryStampKey + ": [{value: true, constraints: {namespace: ns}}]",
+		retryStampKey + ": [{value: true}, {value: false}]",
+		retryStampKey + ": [{value: true}]\n" + strings.ToLower(retryStampKey) + ": [{value: false}]",
+	} {
+		if status := retryStampStatus([]byte(raw)); !strings.HasPrefix(status, "unknown") {
+			t.Fatalf("ambiguous config %q: %s", raw, status)
+		}
 	}
 }

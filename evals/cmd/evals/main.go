@@ -38,10 +38,7 @@ func main() {
 		}
 		err = historyContinuity(os.Stdin, os.Stdout)
 	case "reader-readiness":
-		if len(args) != 0 {
-			fatal(errors.New("reader-readiness takes one JSON snapshot on stdin"))
-		}
-		err = readerReadiness(os.Stdin, os.Stdout)
+		err = readerReadinessCommand(args, os.Stdin, os.Stdout, os.Stderr)
 	case "timer-effect-worker":
 		err = runTimerEffectWorker(args)
 	case "global-restore":
