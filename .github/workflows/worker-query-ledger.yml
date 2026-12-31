@@ -2,6 +2,10 @@ name: Query ledger via Temporal service APIs
 on:
   workflow_dispatch:
     inputs:
+      redeliver:
+        description: Kill History after target success before cancellation acknowledgment
+        type: boolean
+        default: false
       receipt:
         description: Compare workflow cancellation origins across Go and Rust History restarts
         type: boolean
@@ -40,6 +44,16 @@ jobs:
           go-version-file: go/go.mod
           cache-dependency-path: evals/go.sum
       - uses: ./.github/actions/go-server-tools
+        if: ${{ !inputs.redeliver }}
+      - name: Instrument both transfer executors in the disposable checkout
+        if: inputs.redeliver
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          python3 evals/worker/testdata/receipt_transfer.py
+          mkdir -p bin
+          go -C go build -o "$GO_SERVER" ./cmd/server
+          go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: rust
         run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -49,10 +63,12 @@ jobs:
       - uses: ./.github/actions/rust-release
       - name: Check frozen queries and service attribution across History swaps
         working-directory: evals
+        env:
+          REDELIVER: ${{ inputs.redeliver }}
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          if [[ "${{ inputs.receipt }}" == true ]]; then
+          if [[ "${{ inputs.receipt }}" == true || "$REDELIVER" == true ]]; then
             cp worker/testdata/history_receipt_test.go cmd/evals/
             gofmt -w cmd/evals/history_receipt_test.go
             CGO_ENABLED=0 go test -mod=mod -c -o ../bin/receipt.test ./cmd/evals

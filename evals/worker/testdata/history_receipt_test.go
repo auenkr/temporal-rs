@@ -40,6 +40,11 @@ func TestHistoryReceipt(t *testing.T) {
 	}
 	serverEnv, err := serverEnvironment()
 	must(err)
+	dir := t.TempDir()
+	redeliver := os.Getenv("REDELIVER") == "true"
+	if redeliver {
+		serverEnv = append(serverEnv, "RECEIPT_DIR="+dir)
+	}
 	impl := map[string]string{}
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go
@@ -60,8 +65,15 @@ func TestHistoryReceipt(t *testing.T) {
 		t.Logf("History pid=%d executable=%s", pid, actual)
 	}
 	verify(cluster.Go)
-	for _, next := range []string{cluster.Rust, cluster.Go} {
+	sides := []string{cluster.Rust, cluster.Go}
+	if redeliver {
+		sides = append(sides, cluster.Rust, cluster.Go)
+	}
+	for index, next := range sides {
 		ns := "receipt-to-" + next
+		if index >= 2 {
+			ns += "-compete"
+		}
 		env, err := scenarios.SetupNamespace(ctx, servers, ns)
 		must(err)
 		defer env.Close()
@@ -69,6 +81,7 @@ func TestHistoryReceipt(t *testing.T) {
 		p := worker.New(c, ns, worker.Options{})
 		p.RegisterWorkflow(receiptWait)
 		p.RegisterWorkflow(receiptSource)
+		p.RegisterWorkflow(receiptSingle)
 		must(p.Start())
 		defer p.Stop()
 		start := func(id string, fn any, args ...any) client.WorkflowRun {
@@ -76,8 +89,6 @@ func TestHistoryReceipt(t *testing.T) {
 			must(err)
 			return r
 		}
-		win := start("winner", receiptWait)
-		other := start("other", receiptWait)
 		exact := func(r client.WorkflowRun) *commonpb.WorkflowExecution {
 			return &commonpb.WorkflowExecution{WorkflowId: r.GetID(), RunId: r.GetRunID()}
 		}
@@ -92,6 +103,102 @@ func TestHistoryReceipt(t *testing.T) {
 				t.Fatalf("expected canceled %s: %v", r.GetID(), err)
 			}
 		}
+		win := start("winner", receiptWait)
+		if redeliver {
+			compete := index >= 2
+			if compete {
+				direct(win)
+				closed(win)
+			}
+			old := servers.PIDs()["history"]
+			hold := filepath.Join(dir, "hold")
+			must(os.WriteFile(hold, nil, 0600))
+			source := start("source", receiptSingle, win.GetRunID())
+			marker := func(pid int) string {
+				return filepath.Join(dir, fmt.Sprintf("%s-%d", source.GetRunID(), pid))
+			}
+			deadline := time.Now().Add(time.Minute)
+			for {
+				if _, err := os.Stat(marker(old)); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("no successful transfer before acknowledgment")
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			before, err := os.ReadFile(marker(old))
+			must(err)
+			var task, initiated int64
+			var request, target string
+			_, err = fmt.Sscan(string(before), &task, &initiated, &request, &target)
+			must(err)
+			if task <= 0 || initiated <= 0 || request == "" || target != win.GetRunID() {
+				t.Fatalf("invalid transfer %s", before)
+			}
+			check := func(acks int) *historypb.HistoryEvent {
+				it := c.GetWorkflowHistory(ctx, source.GetID(), source.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				var commands, replies int
+				for it.HasNext() {
+					e, err := it.Next()
+					must(err)
+					if a := e.GetRequestCancelExternalWorkflowExecutionInitiatedEventAttributes(); a != nil {
+						commands++
+						if e.EventId != initiated || !proto.Equal(a.WorkflowExecution, exact(win)) {
+							t.Fatalf("wrong initiation %v", e)
+						}
+					}
+					if a := e.GetExternalWorkflowExecutionCancelRequestedEventAttributes(); a != nil {
+						replies++
+						if a.InitiatedEventId != initiated {
+							t.Fatal("wrong acknowledgment")
+						}
+					}
+				}
+				if commands != 1 || replies != acks {
+					t.Fatalf("commands=%d replies=%d want=%d", commands, replies, acks)
+				}
+				it = c.GetWorkflowHistory(ctx, win.GetID(), win.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				var found *historypb.HistoryEvent
+				for it.HasNext() {
+					e, err := it.Next()
+					must(err)
+					if a := e.GetWorkflowExecutionCancelRequestedEventAttributes(); a != nil {
+						if found != nil {
+							t.Fatal("duplicate target request")
+						}
+						found = e
+						if compete {
+							if a.Identity != "competitor" || a.ExternalWorkflowExecution != nil || a.ExternalInitiatedEventId != 0 {
+								t.Fatalf("competing caller overwritten %v", a)
+							}
+						} else if !proto.Equal(a.ExternalWorkflowExecution, exact(source)) || a.ExternalInitiatedEventId != initiated {
+							t.Fatalf("incorrect winner %v", a)
+						}
+					}
+				}
+				if found == nil {
+					t.Fatal("target not committed")
+				}
+				return found
+			}
+			original := check(0)
+			must(servers.CrashService("history"))
+			must(os.Remove(hold))
+			must(servers.StartStoppedHistory(ctx, next))
+			verify(next)
+			pid := servers.PIDs()["history"]
+			must(source.Get(ctx, nil))
+			closed(win)
+			after, err := os.ReadFile(marker(pid))
+			must(err)
+			if pid == old || string(before) != string(after) || !proto.Equal(original, check(1)) {
+				t.Fatalf("transfer or winner changed %s -> %s", before, after)
+			}
+			t.Logf("redelivered to=%s compete=%t pid=%d->%d source=%s task/initiation/request/target=%s commands=1 ack=0->1 credit=%t", next, compete, old, pid, source.GetRunID(), before, !compete)
+			continue
+		}
+		other := start("other", receiptWait)
 		direct(other)
 		closed(other)
 		source := start("source", receiptSource, win.GetRunID(), other.GetRunID())
@@ -183,6 +290,10 @@ func TestHistoryReceipt(t *testing.T) {
 		}
 		t.Logf("to=%s source=%s initiated=%d target=%s acknowledged=4 credits=1 competing=0 preserved=true", next, source.GetRunID(), first, win.GetRunID())
 	}
+}
+
+func receiptSingle(ctx workflow.Context, run string) error {
+	return workflow.RequestCancelExternalWorkflow(ctx, "winner", run).Get(ctx, nil)
 }
 
 func receiptSource(ctx workflow.Context, win, other string) error {
