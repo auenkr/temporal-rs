@@ -835,3 +835,31 @@ The complete history replicated before shutdown and matched after restart.
 Stale completion returned NotFound before and after restarting History.
 Only the original worker call and keyed claim remained. This case restarts
 after the worker acknowledgment, not while cancellation is pending.
+
+### Restart between cancellation heartbeat and worker acknowledgment
+
+Use `probe=rollback`, `rollback_matching=rust` and `pending_cancel_restart=true`
+in `history-activity-failover-start.yml`. This selects one restart of the
+promoted History process after the first heartbeat reports cancellation.
+Both directions kept Matching running and retained the original task token.
+
+In [Actions 53051720416](https://github.com/auenkr/temporal-rs/actions/runs/53051720416)
+both restarted owners returned CancelRequested on the repeat heartbeat.
+Both accepted the immediate worker acknowledgment and recorded the correct
+13 events locally, but both passive histories still ended at request 10
+after 90 seconds. This affected pinned Go and Rust alike.
+
+[Actions 53052882410](https://github.com/auenkr/temporal-rs/actions/runs/53052882410)
+passed at `85e77a2c5` after adding a fresh reverse replication acknowledgment
+check on all four shards between the repeat heartbeat and terminal write.
+Both pre-restart shard-1 cursor probes reported unsupported scope layout,
+so neither established a durable cursor. The exact cause of the earlier
+replication miss remains unproven. Local heartbeat readiness alone did
+not guarantee replication readiness in these runs.
+
+The ten pending events were identical across restart and repeat heartbeat.
+Both clusters then agreed on one cancellation linked to request 10 and
+start 11, including the worker identity and run-specific payload. The stale
+completion returned NotFound without changing history or the keyed claim.
+Immediate acknowledgment without the replication wait remains uncovered
+by the passing case. No service or configuration defaults changed.
