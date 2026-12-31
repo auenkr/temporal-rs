@@ -2892,7 +2892,7 @@ func mixedOutgoingProbe(ctx context.Context, active *restoreCluster, source hs.H
 
 func issueSnapshotSignal(ctx context.Context, active *restoreCluster, name, ns string, target *common.WorkflowExecution, closeSender bool) (*common.WorkflowExecution, error) {
 	req := smokeStartRequest(name)
-	if mode := os.Getenv("SNAPSHOT_TOKEN_CASE"); closeSender || mode == "signal-mixed" || mode == "signal-failed" {
+	if mode := os.Getenv("SNAPSHOT_TOKEN_CASE"); closeSender || mode == "signal-mixed" || mode == "signal-failed" || strings.HasPrefix(mode, "signal-work-") {
 		req.WorkflowId = shardOnePrefixed(ns, "outgoing-")
 	}
 	started, err := active.workflow.StartWorkflowExecution(ctx, req)
