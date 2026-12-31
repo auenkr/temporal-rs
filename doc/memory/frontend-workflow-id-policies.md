@@ -729,3 +729,37 @@ Frontends. All four cases reported two concurrent waits, one cancellation,
 one completion and zero pending waits. Count each marker once because
 the driver also prints grep matches. No runtime divergence was observed
 against Go `6f1263af4`. Production code is unchanged.
+
+## Update-with-Start conflicts with missing start IDs
+
+Two different omissions matter. For an empty public StartWorkflow
+request ID inside ExecuteMultiOperation, pinned Go calls
+prepareStartWorkflowRequest and generates a UUID. The direct History
+missing-ID validation result does not describe this public API.
+With EVALS_MIXED_HELD_UPDATE and EVALS_LEGACY_START_CONFLICT enabled,
+create a held update under FAIL through each Frontend. While accepted,
+send a new update ID through each listener with both an empty and a fresh
+start request ID. Require matching complete gRPC statuses for the same
+run, AlreadyExists with the original start UUID, run and first run IDs,
+and a typed Aborted sibling. Check the returned create ID against the
+completed current row. Concurrent retries with the original update ID
+and no start ID attach to the held update. Require one acceptance, one
+linked completion, result 1 and matching closed replay on both listeners.
+
+[Public empty-ID control](https://github.com/auenkr/temporal-rs/actions/runs/53038662932)
+passed candidate `10ec1613a` with driver `d65870efc`. Both live History
+owners and both Frontend creators passed all 16 conflict calls across
+four workflows. No Frontend change was needed.
+
+For an older serialized execution state, enable EVALS_LEGACY_START_MAP
+as well and run evals/scripts/legacy-start-map.py before building on
+Actions. Both serializers omit only the start entry from a copy for
+fixture IDs prefixed with eval-legacy-. Readers are unchanged. The
+fixture decodes the current row before the calls to require the original
+create ID and absent map key. This simulates legacy bytes on the pinned
+schema, without running an older server or changing SQL.
+
+[Legacy map control](https://github.com/auenkr/temporal-rs/actions/runs/53038958522)
+passed candidate `46a33f748` with driver `ed3ecbe35`. Four live workflows
+had the verified missing entry, 16 matching conflict calls and one
+completion each. The original History owner remained up in this control.
