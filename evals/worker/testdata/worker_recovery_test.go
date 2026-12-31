@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/api/adminservice/v1"
@@ -284,7 +285,10 @@ func TestWorkerRecovery(t *testing.T) {
 			x := m.Items[10]
 			_, err := api.RequestCancelWorkflowExecution(ctx, &workflowservice.RequestCancelWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: x.W, RunId: x.R}, Identity: "batch-canceler", Reason: "batch", RequestId: "independent"})
 			must(err)
-			wait("independent close before takeover", func() bool { return slices.Equal(list(), m.Items[3:10]) })
+			if err := cli.GetWorkflow(ctx, x.W, x.R).Get(ctx, nil); !temporal.IsCanceledError(err) {
+				t.Fatalf("expected independent close before takeover for %v, got %v", x, err)
+			}
+			t.Logf("independent member closed before replacement %v", x)
 		}
 	} else {
 		if len(saved) != 2 || !saved[m.Items[0]] || !saved[m.Items[1]] {

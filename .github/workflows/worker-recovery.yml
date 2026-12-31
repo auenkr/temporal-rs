@@ -77,17 +77,17 @@ jobs:
           modes=(query)
           if [[ "$CONVERSION" == true ]]; then modes=(explicit race); fi
           for mode in "${modes[@]}"; do
-          export BATCH_INPUT="$mode"
-          for first in go rust; do
-            export FIRST="$first" DBNAME="recovery_${mode}_$first" VISIBILITY_DBNAME="recovery_visibility_${mode}_$first"
-            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-            ../bin/recovery.test -test.v -test.timeout=7m -test.run='^TestWorkerRecovery$' | tee "$RUNNER_TEMP/$first.log" || failed=1
-            grep -F -- '--- PASS: TestWorkerRecovery (' "$RUNNER_TEMP/$first.log" || failed=1
-            if [[ "$mode" == query ]]; then
-              grep -F "first=$first attempt=2 raw=" "$RUNNER_TEMP/$first.log" || failed=1
-            else
-              grep -F "first=$first mode=$mode attempt=2 worker=11 public=11 errors=0" "$RUNNER_TEMP/$first.log" || failed=1
-            fi
-          done
+            export BATCH_INPUT="$mode"
+            for first in go rust; do
+              export FIRST="$first" DBNAME="recovery_${mode}_$first" VISIBILITY_DBNAME="recovery_visibility_${mode}_$first"
+              bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+              ../bin/recovery.test -test.v -test.timeout=7m -test.run='^TestWorkerRecovery$' | tee "$RUNNER_TEMP/$first.log" || failed=1
+              grep -F -- '--- PASS: TestWorkerRecovery (' "$RUNNER_TEMP/$first.log" || failed=1
+              if [[ "$mode" == query ]]; then
+                grep -F "first=$first attempt=2 raw=" "$RUNNER_TEMP/$first.log" || failed=1
+              else
+                grep -F "first=$first mode=$mode attempt=2 worker=11 public=11 errors=0" "$RUNNER_TEMP/$first.log" || failed=1
+              fi
+            done
           done
           exit "$failed"
