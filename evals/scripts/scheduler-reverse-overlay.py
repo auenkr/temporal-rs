@@ -44,6 +44,12 @@ text = text.replace(before, r'''
 ''' + before)
 rpc = 'result, err := h.frontendClient.StartWorkflowExecution(ctx, request)'
 assert text.count(rpc) == 1
+if os.environ.get('SCHEDULER_FIRST_GRANT') == '1':
+    text = text.replace(rpc, '''
+        if start.Attempt == 1 && strings.HasPrefix(request.WorkflowId, "chain-reverse-retry-grant-") {
+            return serviceerror.NewUnavailable("handover before target creation")
+        }
+    ''' + rpc)
 if os.environ.get('EVALS_SCENARIO') == 'scheduler_transfer_limit':
     # Seed a pending retry on Go without creating a target. The next
     # owner reaches the real Frontend, which rejects the start below.

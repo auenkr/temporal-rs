@@ -711,6 +711,17 @@ impl WorkflowApi {
                 let Some(bound) = bound else {
                     return Err(Error::unavailable("scheduler transfer no longer bound"));
                 };
+                if key.workflow_id.starts_with(super::scheduler_grant::PREFIX) && number == 2 {
+                    self.issue_scheduler_grant(key, bound.clone())?;
+                    let mut altered = bound.clone();
+                    altered.input = None;
+                    match frontend.start_workflow_execution(tonic::Request::new(altered)).await {
+                        Err(err) if err.code() == tonic::Code::InvalidArgument
+                            && err.message() == "scheduler grant mismatch" => {}
+                        _ => return Err(Error::internal("scheduler grant negative control failed")),
+                    }
+                    scheduler_marker!("scheduler grant rejected altered input {}", bound.request_id);
+                }
                 scheduler_marker!(
                     "scheduler source bound {} {} {} {}",
                     key.run_id, request.request_id, number, version

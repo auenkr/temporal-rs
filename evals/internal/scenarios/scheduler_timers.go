@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"time"
 
@@ -95,7 +96,12 @@ func replayTimerRegistration(ctx context.Context, env *Env, id string, target *w
 			return fmt.Errorf("expected stale scheduler run rejection: %v", err)
 		}
 		_, err = send(start.WorkflowId+"-missing", start.RequestId, raw)
-		if serviceerror.ToStatus(err).Code() != codes.NotFound {
+		rejection := serviceerror.ToStatus(err)
+		if os.Getenv("SCHEDULER_FIRST_GRANT") == "1" {
+			if rejection.Code() != codes.InvalidArgument || rejection.Message() != "scheduler grant mismatch" {
+				return fmt.Errorf("expected unrelated target grant rejection: %v", err)
+			}
+		} else if rejection.Code() != codes.NotFound {
 			return fmt.Errorf("expected missing replay target rejection: %v", err)
 		}
 		fmt.Printf("scheduler replay rejected stale generation and missing target for %s\n", start.RequestId)

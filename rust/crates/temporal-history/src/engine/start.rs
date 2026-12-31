@@ -540,10 +540,13 @@ impl WorkflowApi {
             status: Status::Running as i32,
             ..Default::default()
         };
-        // Go creates the retry fixture's target. Rust may only replay that
-        // durable decision, even when the source transfer has been retired.
+        // The replay fixture requires a Go-created target. Only the grant
+        // fixture can create one, after claiming an exact source decision.
         #[cfg(feature = "eval-scheduler-chain")]
-        if workflow_id.starts_with("chain-reverse-retry-replay-") {
+        if workflow_id.starts_with("chain-reverse-retry-replay-")
+            || workflow_id.starts_with(super::scheduler_grant::PREFIX)
+        {
+            let grant = workflow_id.starts_with(super::scheduler_grant::PREFIX);
             let current = match shard
                 .get_current_execution(temporal_persistence::types::WorkflowKeyRequest {
                     namespace_id: input.namespace_id.clone(),
@@ -555,6 +558,18 @@ impl WorkflowApi {
                 .await
             {
                 Ok(current) => current,
+                Err(Error::Persistence(PersistenceError::NotFound(_))) if grant => {
+                    shard.assert_ownership().await?;
+                    super::scheduler_grant::claim(&input)?;
+                    let run_id = Uuid::new_v4().to_string();
+                    let state = self.new_run(&shard, &namespace, &input, &run_id, None)?;
+                    self.create_run(&shard, state, None).await?;
+                    pointer.release()?;
+                    eprintln!("scheduler grant created {request_id} {run_id}");
+                    let mut response = started(run_id);
+                    response.clock = Some(shard.new_vector_clock()?);
+                    return Ok(response);
+                }
                 Err(Error::Persistence(PersistenceError::NotFound(_))) => {
                     return Err(Error::not_found("missing scheduler replay target"));
                 }
@@ -572,6 +587,10 @@ impl WorkflowApi {
             pointer.release()?;
             if !matches {
                 return Err(Error::invalid_argument("scheduler registration mismatch"));
+            }
+            if grant {
+                super::scheduler_grant::verify_claim(&input.namespace_id, &workflow_id, &request_id)?;
+                eprintln!("scheduler grant replay {request_id} {}", current.run_id);
             }
             shard.assert_ownership().await?;
             let mut response = started(current.run_id);

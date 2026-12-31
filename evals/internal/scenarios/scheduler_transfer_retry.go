@@ -30,8 +30,12 @@ func SchedulerTransferRetry(original string) Scenario {
 // placement from the persisted rows once the target exists.
 func crossShardRetryID(ns string, interval time.Duration) string {
 	first := time.Now().UTC().Truncate(interval)
+	prefix := "chain-reverse-retry-replay-"
+	if os.Getenv("SCHEDULER_FIRST_GRANT") == "1" {
+		prefix = "chain-reverse-retry-grant-"
+	}
 	for {
-		id := "chain-reverse-retry-replay-" + uuid.NewString()
+		id := prefix + uuid.NewString()
 		source := common.WorkflowIDToHistoryShard(ns, id, 4)
 		for i := 0; i <= 8; i++ {
 			target := id + "-target-" + first.Add(time.Duration(i)*interval).Format(time.RFC3339)
@@ -79,6 +83,18 @@ func checkTransferRetryTimer(ctx context.Context, ns, id string, start *schedule
 // the result. Each owner must reload the exact backoff set by its predecessor.
 func checkTransferRetry(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest) (*schedulespb.BufferedStart, error) {
 	ns, id := seed.NamespaceId, seed.State.SchedulerState.ScheduleId
+	grant := strings.HasPrefix(id, "chain-reverse-retry-grant-")
+	if grant && original == cluster.Rust {
+		dir, err := os.MkdirTemp("", "scheduler-grant-")
+		if err != nil {
+			return nil, err
+		}
+		env.Cluster.SchedulerGrantDir = dir
+		defer func() {
+			env.Cluster.SchedulerGrantDir = ""
+			os.RemoveAll(dir)
+		}()
+	}
 	var previous *schedulespb.BufferedStart
 	var root, target string
 	var transfer int64
@@ -140,6 +156,17 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 				if err := proto.Unmarshal(ref, &key); err != nil {
 					return err
 				}
+				if grant && phase == 0 {
+					if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {
+						return err
+					}
+					_, err := c.PatchSchedule(ctx, &schedulerpb.PatchScheduleRequest{NamespaceId: ns, FrontendRequest: &workflowservice.PatchScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: uuid.NewString(), Patch: &schedulepb.SchedulePatch{Pause: "handover before creation"}}})
+					if err == nil {
+						root, previous = key.RunId, b
+						fmt.Printf("scheduler grant waiting root=%s request=%s targets=0\n", root, b.RequestId)
+					}
+					return err
+				}
 				desc, err := env.Client.DescribeWorkflowExecution(ctx, b.WorkflowId, "")
 				if err != nil {
 					return err
@@ -147,6 +174,9 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 				actual := desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
 				if phase == 0 {
 					root, target = key.RunId, actual
+				}
+				if grant && phase == 1 {
+					target = actual
 				}
 				if actual == "" || actual != target || key.RunId != root {
 					return fmt.Errorf("changed run: schedule=%s target=%s", key.RunId, actual)
