@@ -70,18 +70,18 @@ pub fn start_request(
 }
 
 #[cfg(feature = "eval-scheduler-dispatch")]
+pub fn isolated_target(request: &StartWorkflowExecutionRequest) -> bool {
+    request.namespace.starts_with("evals-")
+        && request.task_queue.as_ref().is_some_and(|q| q.name == "sentinel-test")
+}
+
+#[cfg(feature = "eval-scheduler-dispatch")]
 pub async fn dispatch(
     address: &str,
     request: &StartWorkflowExecutionRequest,
 ) -> Result<BufferedStart, Box<dyn std::error::Error + Send + Sync>> {
     use temporalio_client::{Connection, ConnectionOptions, Url};
-    if address != "http://127.0.0.1:7233"
-        || !request.namespace.starts_with("evals-")
-        || request
-            .task_queue
-            .as_ref()
-            .is_none_or(|q| q.name != "sentinel-test")
-    {
+    if address != "http://127.0.0.1:7233" || !isolated_target(request) {
         return Err("requires isolated scheduler fixture".into());
     }
     let options = ConnectionOptions::new(Url::parse(address)?)

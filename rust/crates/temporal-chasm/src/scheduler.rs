@@ -18,7 +18,7 @@ pub mod active;
 pub mod reverse;
 mod start;
 #[cfg(feature = "eval-scheduler-dispatch")]
-pub use start::dispatch;
+pub use start::{dispatch, isolated_target};
 pub use start::start_request;
 #[cfg(feature = "eval-scheduler-chain")]
 mod buffer;
