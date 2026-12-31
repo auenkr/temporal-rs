@@ -112,7 +112,11 @@ impl Store for WriteStore {
     }
 
     async fn list(&self, query: &Query, size: i32, token: &[u8]) -> Result<Page> {
-        self.list.as_ref().ok_or_else(unsupported)?.list(&self.index,query,size,token).await
+        self.list
+            .as_ref()
+            .ok_or_else(unsupported)?
+            .list(&self.index, query, size, token)
+            .await
     }
 
     async fn count(&self, _: &Query) -> Result<Count> {
