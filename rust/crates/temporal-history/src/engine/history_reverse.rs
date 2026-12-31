@@ -16,7 +16,7 @@ fn is_same_branch(a: &[u8], b: &[u8]) -> bool {
 
 impl WorkflowApi {
     /// `ValidateBranchTokenForExecution`: the branch to read for the token of a page.
-    fn page_branch(&self, current: Vec<u8>, requested: &[u8]) -> Result<Vec<u8>> {
+    pub(super) fn page_branch(&self, current: Vec<u8>, requested: &[u8]) -> Result<Vec<u8>> {
         if current == requested {
             return Ok(current);
         }

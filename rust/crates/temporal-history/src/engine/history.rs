@@ -50,11 +50,23 @@ impl WorkflowApi {
         let mut token = HistoryContinuation::decode(&req.next_page_token[..])
             .map_err(|_| Error::invalid_argument("Invalid NextPageToken."))?;
         let continuation = !req.next_page_token.is_empty();
+        // An exhausted long poll refreshes mutable state separately in Go.
+        let refresh = req.wait_new_event
+            && token.is_workflow_running
+            && token.persistence_token.is_empty();
+        let validate_branch = continuation
+            && !refresh
+            && keys::ENABLE_PAGINATION_TOKEN_BRANCH_VALIDATION
+                .get(&self.dynamic)
+                .get();
         if continuation {
             if !key.run_id.is_empty() && token.run_id != key.run_id {
                 return Err(Error::invalid_argument(
                     "RunId in the request does not match the NextPageToken.",
                 ));
+            }
+            if validate_branch && token.branch_token.is_empty() {
+                return Err(Error::invalid_argument("Invalid NextPageToken."));
             }
             if token.run_id.is_empty() {
                 return Err(Error::invalid_argument("Invalid history run"));
@@ -77,7 +89,11 @@ impl WorkflowApi {
                 .await?;
             let state = lease.state().expect("loaded");
             key.run_id = state.workflow_key().run_id;
-            let branch = state.current_branch_token()?.to_vec();
+            let mut branch = state.current_branch_token()?.to_vec();
+            if validate_branch && token.branch_token[..] != branch[..] {
+                branch = self.page_branch(branch, &token.branch_token)?;
+                token.branch_token = branch.clone().into();
+            }
             let next = state.next_event_id();
             let running = state.is_running();
             let info = state.execution_info();

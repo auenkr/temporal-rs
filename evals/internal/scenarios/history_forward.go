@@ -49,7 +49,7 @@ func HistoryForward(original string) Scenario {
 			return fmt.Errorf("expected four settled events: %v, %v", open, err)
 		}
 		ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(os.Stdout))
-		read := func(ctx context.Context, runID string, token []byte, size int32) (*historypb.History, []byte, error) {
+		forward := func(ctx context.Context, workflowID, runID string, token []byte, size int32, wait bool) (*historypb.History, []byte, error) {
 			conn, err := historyConn(ctx)
 			if err != nil {
 				return nil, nil, err
@@ -58,8 +58,8 @@ func HistoryForward(original string) Scenario {
 			reply, err := historyservice.NewHistoryServiceClient(conn).GetWorkflowExecutionHistory(ctx, &historyservice.GetWorkflowExecutionHistoryRequest{
 				NamespaceId: ns.GetNamespaceInfo().GetId(),
 				Request: &workflowservice.GetWorkflowExecutionHistoryRequest{
-					Namespace: env.Namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: runID},
-					MaximumPageSize: size, NextPageToken: token, WaitNewEvent: true,
+					Namespace: env.Namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID},
+					MaximumPageSize: size, NextPageToken: token, WaitNewEvent: wait,
 				},
 			})
 			history := reply.GetHistory()
@@ -67,6 +67,9 @@ func HistoryForward(original string) Scenario {
 				history = reply.GetResponse().GetHistory()
 			}
 			return history, reply.GetResponse().GetNextPageToken(), err
+		}
+		read := func(ctx context.Context, runID string, token []byte, size int32) (*historypb.History, []byte, error) {
+			return forward(ctx, run.GetID(), runID, token, size, true)
 		}
 		page := func(ctx context.Context, saved []byte, size int32, expected []*historypb.HistoryEvent, first int64) ([]byte, error) {
 			history, next, err := read(ctx, "", saved, size)
@@ -80,6 +83,7 @@ func HistoryForward(original string) Scenario {
 			return next, nil
 		}
 		var saved, poll []byte
+		var verifyReset func() error
 		for phase, side := range []string{original, original, cluster.Go, original} {
 			if phase > 0 {
 				if err := env.Cluster.SwapHistory(ctx, side); err != nil {
@@ -103,6 +107,18 @@ func HistoryForward(original string) Scenario {
 					if err != nil || elapsed < want-500*time.Millisecond || elapsed > want+1500*time.Millisecond {
 						return fmt.Errorf("%s expected empty poll after %s, got %s: %v", side, want, elapsed, err)
 					}
+				}
+			}
+			if verifyReset != nil {
+				if err := verifyReset(); err != nil {
+					return fmt.Errorf("forward reset phase %d: %w", phase, err)
+				}
+				fmt.Printf("forward reset phase=%d history=%s metadata=replaced replay=ok\n", phase, side)
+			}
+			if phase == 1 || phase == 2 {
+				verifyReset, err = prepareForwardReset(ctx, env, forward)
+				if err != nil {
+					return err
 				}
 			}
 			saved, err = page(ctx, nil, 1, open[:2], 1)
