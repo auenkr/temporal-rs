@@ -67,6 +67,19 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	if run == "" || run == targets.activity[0] || run == targets.nexus[0] || targets.activity[0] == targets.nexus[0] {
 		return fmt.Errorf("expected three distinct run IDs")
 	}
+	var terminal *terminalProjection
+	if os.Getenv("CHASM_TERMINAL") == "true" {
+		if err := targets.terminatePair(ctx, goAPI, ns); err != nil {
+			return err
+		}
+		if err := retryStandalone(ctx, func() error {
+			var err error
+			terminal, err = targets.closedPair(ctx, goAPI, ns, run)
+			return err
+		}); err != nil {
+			return fmt.Errorf("pinned Go terminal visibility: %w", err)
+		}
+	}
 	if err := retryStandalone(ctx, func() error {
 		return checkBusinessIDs(ctx, goAPI, ns, run, targets)
 	}); err != nil {
@@ -88,8 +101,19 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 		return err
 	}
 	defer rustConn.Close()
-	if err := checkBusinessIDs(ctx, wf.NewWorkflowServiceClient(rustConn), ns, run, targets); err != nil {
+	rustAPI := wf.NewWorkflowServiceClient(rustConn)
+	if err := checkBusinessIDs(ctx, rustAPI, ns, run, targets); err != nil {
 		return fmt.Errorf("production Rust frontend: %w", err)
+	}
+	if terminal != nil {
+		got, err := targets.closedPair(ctx, rustAPI, ns, run)
+		if err != nil {
+			return fmt.Errorf("Rust terminal visibility: %w", err)
+		}
+		if err := terminal.compare(got); err != nil {
+			return err
+		}
+		fmt.Println("Terminal projections match through both frontends")
 	}
 	if rustHistory {
 		if historyPID != after["history"] {

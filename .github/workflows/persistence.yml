@@ -6,6 +6,10 @@ on:
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
     inputs:
+      terminal_business_ids:
+        description: Compare terminated CHASM visibility with Go and Rust History through both frontends
+        type: boolean
+        default: false
       rust_history_business_ids:
         description: Verify live Rust History visibility records through Go and Rust frontends
         type: boolean
@@ -93,7 +97,11 @@ concurrency:
 
 jobs:
   live-business-ids:
-    if: inputs.live_business_ids || inputs.rust_history_business_ids
+    if: inputs.live_business_ids || inputs.rust_history_business_ids || inputs.terminal_business_ids
+    strategy:
+      fail-fast: false
+      matrix:
+        history: ${{ fromJSON(inputs.terminal_business_ids && '["go","rust"]' || inputs.rust_history_business_ids && '["rust"]' || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -118,7 +126,8 @@ jobs:
       NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       CHASM_BUSINESS_IDS: 'true'
-      CHASM_RUST_HISTORY: ${{ inputs.rust_history_business_ids }}
+      CHASM_RUST_HISTORY: ${{ matrix.history == 'rust' }}
+      CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -155,10 +164,13 @@ jobs:
           if [[ "$CHASM_RUST_HISTORY" == true ]]; then
             grep -F 'Rust History producer verified across frontend replacement' "$RUNNER_TEMP/business-ids.log"
           fi
+          if [[ "$CHASM_TERMINAL" == true ]]; then
+            grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
+          fi
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: live-business-id-logs
+          name: live-business-id-logs-${{ matrix.history }}
           path: results/namespace-logs
 
   chasm-business-ids:
@@ -249,7 +261,8 @@ jobs:
           !inputs.visibility_cursor_year && !inputs.visibility_cursor_pgx && !inputs.visibility_close_tie &&
           !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter && !inputs.visibility_keyword_lists &&
           !inputs.visibility_write_order && !inputs.mysql_chasm_write_order && !inputs.mysql_chasm_manager &&
-          !inputs.chasm_business_ids && !inputs.live_business_ids && !inputs.rust_history_business_ids }}
+          !inputs.chasm_business_ids && !inputs.live_business_ids && !inputs.rust_history_business_ids &&
+          !inputs.terminal_business_ids }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-persistence temporal-persistence-interop
