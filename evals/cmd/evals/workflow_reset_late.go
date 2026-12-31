@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/google/uuid"
 	command "go.temporal.io/api/command/v1"
@@ -126,7 +127,8 @@ func prepareLateReset(ctx context.Context, ns string, clients []wf.WorkflowServi
 	if err := check(first); err != nil {
 		return nil, err
 	}
-	if mode != "stock" {
+	attribute := os.Getenv("EVALS_RESET_ATTRIBUTE") == "true"
+	if mode != "stock" && !attribute {
 		want := "recorded"
 		if mode == "lost" {
 			want = "unresolved"
@@ -195,6 +197,11 @@ func prepareLateReset(ctx context.Context, ns string, clients []wf.WorkflowServi
 				want = "unresolved"
 			}
 			for _, reader := range []wf.WorkflowServiceClient{other, first} {
+				if attribute {
+					if err := checkResetAttribution(ctx, reader, original, observed, continued); err != nil {
+						return err
+					}
+				}
 				decision, current, err := reconcileReset(ctx, reader, ns, base.WorkflowId, receipt)
 				if err != nil || decision != want || current != runs[2] {
 					return fmt.Errorf("late recovery %s current=%s: %v", decision, current, err)

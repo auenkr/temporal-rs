@@ -48,6 +48,9 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 		if os.Getenv("EVALS_RESET_WITHHOLD") == "true" {
 			modes = append(modes, "receipt", "lost")
 		}
+		if os.Getenv("EVALS_RESET_ATTRIBUTE") == "true" {
+			modes = []string{"lost"}
+		}
 		for _, mixed := range []bool{false, true} {
 			for _, mode := range modes {
 				for _, continueRun := range []bool{false, true} {
