@@ -16,9 +16,9 @@ impl Run {
         let db = SqlFactory::new(&sql, ACTIVE).await.unwrap();
         // Reuse the host's test clock, namespaces and engine notifications only.
         let host = Host::with(FakeStore::new(), |services| {
-            services.config.shard_update_min_tasks_completed=Property::fixed(1);
-            services.config.shard_update_min_interval=Property::fixed(Duration::ZERO);
-            services.config.shard_first_update_interval=Property::fixed(Duration::ZERO);
+            services.config.shard_update_min_tasks_completed = Property::fixed(1);
+            services.config.shard_update_min_interval = Property::fixed(Duration::ZERO);
+            services.config.shard_first_update_interval = Property::fixed(Duration::ZERO);
             let calls = Calls::new(RetryPolicy::NEVER, None);
             services.shard_manager =
                 ShardManager::new(db.new_shard_store().unwrap(), calls.clone());
@@ -72,7 +72,10 @@ impl Run {
             }
         }
         let tasks = run.persisted(Category::VISIBILITY).await;
-        if settled {assert!(tasks.is_empty());return run;}
+        if settled {
+            assert!(tasks.is_empty());
+            return run;
+        }
         assert_eq!(tasks.len(), 2);
         let wf = tasks
             .iter()
@@ -110,5 +113,7 @@ impl Run {
             .map(|row| crate::tasks::serialization::deserialize(category, &row.blob).unwrap())
             .collect()
     }
-    pub(super) fn visibility_shard(&self)->Arc<dyn ShardContext>{self._shard.clone()}
+    pub(super) fn visibility_shard(&self) -> Arc<dyn ShardContext> {
+        self._shard.clone()
+    }
 }
