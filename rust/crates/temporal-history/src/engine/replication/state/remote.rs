@@ -1159,16 +1159,6 @@ impl WorkflowApi {
                 external_ids.insert(signal.request_id.as_str());
             }
         }
-        if chain
-            && snapshot
-                .signal_requested_ids
-                .iter()
-                .any(|id| external_ids.contains(id.as_str()))
-        {
-            return Err(Error::NotPorted(
-                "pending workflow signal in snapshot chain",
-            ));
-        }
         if signaled
             && (signal_count != info.signal_count
                 || snapshot
