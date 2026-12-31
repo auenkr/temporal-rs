@@ -510,16 +510,29 @@ impl AdminService for SeedAdmin {
         &self,
         request: Request<GetNamespaceReplicationMessagesRequest>,
     ) -> Result<Response<GetNamespaceReplicationMessagesResponse>, Status> {
-        use temporal_proto::temporal::server::api::adminservice::v1::admin_service_client::AdminServiceClient;
         use prost::Message;
         use std::env;
-        let step=self.step.load(Ordering::SeqCst);
-        let base=format!("{}/{}-{}-{step}",env::var("RESULTS").unwrap(),env::var("MODE").unwrap(),env::var("STARTER").unwrap());
-        std::fs::write(format!("{base}-request.pb"),request.get_ref().encode_to_vec()).unwrap();
+        use temporal_proto::temporal::server::api::adminservice::v1::admin_service_client::AdminServiceClient;
+        let step = self.step.load(Ordering::SeqCst);
+        let base = format!(
+            "{}/{}-{}-{step}",
+            env::var("RESULTS").unwrap(),
+            env::var("MODE").unwrap(),
+            env::var("STARTER").unwrap()
+        );
+        std::fs::write(
+            format!("{base}-request.pb"),
+            request.get_ref().encode_to_vec(),
+        )
+        .unwrap();
         let response = AdminServiceClient::new(self.channel.clone())
             .get_namespace_replication_messages(request)
             .await?;
-        std::fs::write(format!("{base}-response.pb"),response.get_ref().encode_to_vec()).unwrap();
+        std::fs::write(
+            format!("{base}-response.pb"),
+            response.get_ref().encode_to_vec(),
+        )
+        .unwrap();
         self.step.fetch_add(1, Ordering::SeqCst);
         Ok(response)
     }
@@ -544,7 +557,11 @@ async fn seed_batch_replay() {
     standby.source.push_namespace(ID, "one");
     let mut setup = standby.processor(deps);
     setup.poll().await;
-    let addr=match env::var("SOURCE_ADMIN").unwrap().as_str(){"go"=>"http://127.0.0.1:17439","rust"=>"http://127.0.0.1:7233",_=>panic!("unexpected source")};
+    let addr = match env::var("SOURCE_ADMIN").unwrap().as_str() {
+        "go" => "http://127.0.0.1:17439",
+        "rust" => "http://127.0.0.1:7233",
+        _ => panic!("unexpected source"),
+    };
     let channel = tonic::transport::Endpoint::from_static(addr)
         .connect()
         .await
@@ -564,7 +581,11 @@ async fn seed_batch_replay() {
         processor.poll().await;
         if phase == "restart" {
             assert_eq!(standby.matching.requests.lock().unwrap().len(), 5);
-            let status=std::process::Command::new(env::var_os("ADMIN_TEST").unwrap()).args(["-test.v","-test.run=^TestSeedAdminPostgres$"]).env("FETCH","redelivered").status().unwrap();
+            let status = std::process::Command::new(env::var_os("ADMIN_TEST").unwrap())
+                .args(["-test.v", "-test.run=^TestSeedAdminPostgres$"])
+                .env("FETCH", "redelivered")
+                .status()
+                .unwrap();
             assert!(status.success());
             processor.poll().await;
         }
