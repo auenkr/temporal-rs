@@ -675,6 +675,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_patch" {
 		selected = scenarios.SchedulerPatch(impl["history"])
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_timer_all_mixed" {
+		selected = []scenarios.Scenario{scenarios.SchedulerTimerAllMixed(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_timer_all_limited" {
 		selected = []scenarios.Scenario{scenarios.SchedulerTimerAllLimited(impl["history"])}
 	}
@@ -1094,7 +1097,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Scenario, iterations int) report.Scenario {
 	var latencies []time.Duration
 	timeout := scenarioTimeout
-	if scenario.Name == "scheduler_timer_queued" || scenario.Name == "scheduler_timer_all" {
+	if scenario.Name == "scheduler_timer_queued" || scenario.Name == "scheduler_timer_all" || scenario.Name == "scheduler_timer_all_mixed" {
 		timeout = 5 * time.Minute
 	}
 	for range iterations {
