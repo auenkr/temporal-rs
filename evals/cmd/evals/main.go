@@ -675,6 +675,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_patch" {
 		selected = scenarios.SchedulerPatch(impl["history"])
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_timer_queued" {
+		selected = []scenarios.Scenario{scenarios.SchedulerTimerQueued(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_timer_full" {
 		selected = []scenarios.Scenario{scenarios.SchedulerTimerFull(impl["history"])}
 	}
@@ -1084,8 +1087,12 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 
 func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Scenario, iterations int) report.Scenario {
 	var latencies []time.Duration
+	timeout := scenarioTimeout
+	if scenario.Name == "scheduler_timer_queued" {
+		timeout = 5 * time.Minute
+	}
 	for range iterations {
-		iterationCtx, cancel := context.WithTimeout(ctx, scenarioTimeout)
+		iterationCtx, cancel := context.WithTimeout(ctx, timeout)
 		started := time.Now()
 		err := scenario.Run(iterationCtx, env)
 		cancel()

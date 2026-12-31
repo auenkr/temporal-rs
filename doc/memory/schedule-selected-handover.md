@@ -288,3 +288,12 @@ three and four. Skips progressed 0, 1, 2 while executions and remaining
 budget both stayed at one. Release selected the original waiter exactly
 once. Tick five retained both completed run IDs, zero budget and two skips
 without another token increment.
+
+## Queued waiter before cross-owner takeover
+
+`scheduler_timer_queued` delays the History replacement until tick two
+has durably deferred the waiter and armed tick three. Compare the complete
+waiter protobuf immediately after takeover and again after each competing
+arrival. Only this selector gets a five-minute timeout: its candidate runs
+two five-tick sequences at 20-second intervals. Production guards and the
+instrumented Rust scheduler are unchanged.
