@@ -22,6 +22,10 @@ import (
 // The Actions overlay observes the History outcome wait independently of
 // client cancellation. No completion is possible until the release signal.
 func observeUpdateWait(ctx context.Context, id string, expected int, canceled bool) error {
+	return observeUpdateWaitAfterLoss(ctx, id, expected, canceled, 0)
+}
+
+func observeUpdateWaitAfterLoss(ctx context.Context, id string, expected int, canceled bool, reaped int) error {
 	deadline, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
 	path := filepath.Join(os.Getenv("RUNNER_TEMP"), "update-waits.log")
@@ -33,7 +37,7 @@ func observeUpdateWait(ctx context.Context, id string, expected int, canceled bo
 			return err
 		}
 		trace := string(data)
-		entries := strings.Count(trace, id+" enter\n")
+		entries := strings.Count(trace, id+" enter\n") - reaped
 		exits := strings.Count(trace, id+" cancel\n")
 		returns := strings.Count(trace, id+" return\n")
 		if returns != 0 || entries > expected || exits > expected {

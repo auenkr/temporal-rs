@@ -42,9 +42,9 @@ func heldUpdateRetries(ctx context.Context, api wf.WorkflowServiceClient, ns, im
 	return runHeldUpdate(ctx, api, ns, impl, false, nil, nil)
 }
 
-func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, mixed bool, replace func(context.Context) error, loss *frontendLoss) error {
+func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, mixed bool, replace func(context.Context) error, loss *admissionLoss) error {
 	timeout := 90 * time.Second
-	if replace != nil {
+	if replace != nil || (loss != nil && loss.history) {
 		timeout = 150 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)

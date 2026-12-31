@@ -21,14 +21,15 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-type frontendLoss struct {
+type admissionLoss struct {
+	history bool
 	crash   func(string) error
 	restart func(string) error
 }
 
 // With process loss enabled, stop after the pre-acceptance barrier.
 // The worker starts after the first cancellation and stays up for the second.
-func cancelUpdateStart(ctx context.Context, c client.Client, first, second wf.WorkflowServiceClient, template *wf.ExecuteMultiOperationRequest, impl string, startWorker func() error, loss *frontendLoss) error {
+func cancelUpdateStart(ctx context.Context, c client.Client, first, second wf.WorkflowServiceClient, template *wf.ExecuteMultiOperationRequest, impl string, startWorker func() error, loss *admissionLoss) error {
 	for _, accepted := range []bool{false, true} {
 		req := proto.CloneOf(template)
 		start := req.Operations[0].GetStartWorkflow()
@@ -41,6 +42,10 @@ func cancelUpdateStart(ctx context.Context, c client.Client, first, second wf.Wo
 			return fmt.Errorf("cancel frontend=%s accepted=%t: %w", impl, accepted, err)
 		}
 		if loss != nil {
+			if loss.history {
+				fmt.Printf("History loss frontend=%s retry_waiters=0 outcomes=1,2 replay=true\n", impl)
+				return nil
+			}
 			fmt.Printf("Admitted loss frontend=%s unavailable=1 pending=0 outcomes=1,2 replay=true\n", impl)
 			return nil
 		}
@@ -53,17 +58,27 @@ func cancelUpdateStart(ctx context.Context, c client.Client, first, second wf.Wo
 	return nil
 }
 
-func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.WorkflowServiceClient, req *wf.ExecuteMultiOperationRequest, accepted bool, startWorker func() error, impl string, loss *frontendLoss) error {
+func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.WorkflowServiceClient, req *wf.ExecuteMultiOperationRequest, accepted bool, startWorker func() error, impl string, loss *admissionLoss) error {
 	timeout := 35 * time.Second
 	if loss != nil {
 		timeout = 85 * time.Second
+		if loss.history {
+			timeout = 140 * time.Second
+		}
 	}
 	ctx, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	start := req.Operations[0].GetStartWorkflow()
 	update := req.Operations[1].GetUpdateWorkflow()
 	id := update.Request.Meta.UpdateId
-	call, cancel := context.WithCancel(ctx)
+	historyLoss := loss != nil && loss.history
+	callParent := ctx
+	if historyLoss {
+		var expire context.CancelFunc
+		callParent, expire = context.WithTimeout(ctx, 12*time.Second)
+		defer expire()
+	}
+	call, cancel := context.WithCancel(callParent)
 	defer cancel()
 	type reply struct {
 		resp *wf.ExecuteMultiOperationResponse
@@ -132,6 +147,12 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 			return err
 		}
 	}
+	if historyLoss {
+		got, err := first.PollWorkflowExecutionUpdate(ctx, poll)
+		if err != nil || !proto.Equal(observed, got) {
+			return fmt.Errorf("initiator admission: %v %v", got, err)
+		}
+	}
 	wantCode := codes.Canceled
 	if loss != nil {
 		if err := loss.crash(impl); err != nil {
@@ -142,20 +163,60 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 		cancel()
 	}
 	lost := <-done
+	if historyLoss {
+		fmt.Printf("History interruption frontend=%s status=%v\n", impl, lost.err)
+		if status.Code(lost.err) == codes.DeadlineExceeded {
+			wantCode = codes.DeadlineExceeded
+		}
+	}
 	if lost.resp != nil || status.Code(lost.err) != wantCode {
 		return fmt.Errorf("expected %s RPC: %v %v", wantCode, lost.resp, lost.err)
 	}
-	if probe {
+	if probe && !historyLoss {
 		if err := observeUpdateWait(ctx, id, 1, true); err != nil {
 			return err
 		}
 	}
-	if loss != nil {
+	if loss != nil && !historyLoss {
 		survived, err := second.PollWorkflowExecutionUpdate(ctx, poll)
 		if err != nil || !proto.Equal(observed, survived) {
 			return fmt.Errorf("survivor lost admission: %v %v", survived, err)
 		}
 		if err := loss.restart(impl); err != nil {
+			return err
+		}
+	}
+	if historyLoss {
+		// SIGKILL cannot emit a drop callback. One entry belongs to the
+		// reaped History process. Check the new process independently.
+		if err := loss.restart(impl); err != nil {
+			return err
+		}
+		for _, api := range []wf.WorkflowServiceClient{first, second} {
+			found, err := api.PollWorkflowExecutionUpdate(ctx, poll)
+			if status.Code(err) != codes.NotFound || found != nil {
+				return fmt.Errorf("expected lost volatile admission: %v %v", found, err)
+			}
+		}
+		retryCtx, stopRetry := context.WithCancel(ctx)
+		defer stopRetry()
+		go func() {
+			resp, err := second.ExecuteMultiOperation(retryCtx, proto.CloneOf(req))
+			done <- reply{resp, err}
+		}()
+		if err := observeUpdateWaitAfterLoss(ctx, id, 1, false, 1); err != nil {
+			return err
+		}
+		readmitted, err := first.PollWorkflowExecutionUpdate(ctx, poll)
+		if err != nil || !proto.Equal(observed, readmitted) {
+			return fmt.Errorf("retry did not restore original admission: %v %v", readmitted, err)
+		}
+		stopRetry()
+		retried := <-done
+		if retried.resp != nil || status.Code(retried.err) != codes.Canceled {
+			return fmt.Errorf("cancel readmitted wait: %v %v", retried.resp, retried.err)
+		}
+		if err := observeUpdateWaitAfterLoss(ctx, id, 1, true, 1); err != nil {
 			return err
 		}
 	}
