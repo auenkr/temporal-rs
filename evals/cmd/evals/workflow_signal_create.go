@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,7 +42,12 @@ func signalCreateCase(ctx context.Context, api wf.WorkflowServiceClient, ns, imp
 		SignalName:               "initial",
 		SignalInput:              payload("signal"),
 	}
-	created, err := api.SignalWithStartWorkflowExecution(ctx, req)
+	create := api.SignalWithStartWorkflowExecution
+	concurrent := os.Getenv("EVALS_SWS_CONCURRENT") == "true"
+	if concurrent {
+		create = concurrentSignalCreate
+	}
+	created, err := create(ctx, req)
 	if err != nil || !created.GetStarted() || created.GetRunId() == "" || created.GetFirstExecutionRunId() != created.GetRunId() {
 		return fmt.Errorf("create: %v %v", created, err)
 	}
@@ -87,6 +93,12 @@ func signalCreateCase(ctx context.Context, api wf.WorkflowServiceClient, ns, imp
 	}
 	if err := replay(6); err != nil {
 		return fmt.Errorf("after completion: %w", err)
+	}
+	if concurrent {
+		if err := checkSignalCreateRows(ctx, api, req, run.RunId); err != nil {
+			return err
+		}
+		fmt.Printf("Concurrent creation frontend=%s backoff=%t run=%s rows=1 signals=1\n", impl, ns == backoffNamespace, run.RunId)
 	}
 	fmt.Printf("Delayed creation frontend=%s backoff=%t run=%s replay=open,closed events=6\n", impl, ns == backoffNamespace, run.RunId)
 	return nil

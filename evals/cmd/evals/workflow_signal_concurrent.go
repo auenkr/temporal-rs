@@ -1,0 +1,112 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/jackc/pgx/v5"
+	enumspb "go.temporal.io/api/enums/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+)
+
+// The visibility fixture paces RPCs. Use a separate warmed HTTP/2 connection
+// for creation only and require overlap in client transport observations.
+func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflowExecutionRequest, opts ...grpc.CallOption) (*wf.SignalWithStartWorkflowExecutionResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDisableRetry(), grpc.WithStatsHandler(startTimingHandler{}))
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	api := wf.NewWorkflowServiceClient(conn)
+	if _, err := api.GetSystemInfo(ctx, &wf.GetSystemInfoRequest{}); err != nil {
+		return nil, err
+	}
+
+	const calls = 4
+	var results [calls]struct {
+		timing startTiming
+		resp   *wf.SignalWithStartWorkflowExecutionResponse
+		err    error
+	}
+	var ready, done sync.WaitGroup
+	ready.Add(calls)
+	gate := make(chan struct{})
+	origin := time.Now()
+	for i := range results {
+		r := &results[i]
+		r.timing.origin = origin
+		done.Go(func() {
+			call := context.WithValue(ctx, startTimingKey{}, &r.timing)
+			request := proto.CloneOf(req)
+			ready.Done()
+			<-gate
+			r.resp, r.err = api.SignalWithStartWorkflowExecution(call, request, opts...)
+		})
+	}
+	ready.Wait()
+	close(gate)
+	done.Wait()
+	var lastSend, firstReply int64
+	for i := range results {
+		r := &results[i]
+		sent, reply := r.timing.rpcSent.Load(), r.timing.rpcReply.Load()
+		fmt.Printf("SignalWithStart request=%s call=%d sent_ns=%d reply_ns=%d run=%s started=%t err=%v\n",
+			req.RequestId, i, sent, reply, r.resp.GetRunId(), r.resp.GetStarted(), r.err)
+		lastSend = max(lastSend, sent)
+		if i == 0 || reply < firstReply {
+			firstReply = reply
+		}
+	}
+	for i := range results {
+		r := &results[i]
+		if r.err != nil || r.timing.rpcSent.Load() == 0 || !proto.Equal(results[0].resp, r.resp) {
+			return nil, fmt.Errorf("concurrent call %d: response=%v error=%v first=%v", i, r.resp, r.err, results[0].resp)
+		}
+	}
+	if lastSend >= firstReply {
+		return nil, fmt.Errorf("inconclusive overlap: last send %d first reply %d", lastSend, firstReply)
+	}
+	fmt.Printf("SignalWithStart request=%s calls=%d common_overlap_ns=%d\n", req.RequestId, calls, firstReply-lastSend)
+	return results[0].resp, nil
+}
+
+func checkSignalCreateRows(ctx context.Context, api wf.WorkflowServiceClient, req *wf.SignalWithStartWorkflowExecutionRequest, runID string) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "temporal_business_ids" {
+		return fmt.Errorf("concurrent creation requires disposable Actions persistence")
+	}
+	ns, err := api.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: req.Namespace})
+	if err != nil {
+		return err
+	}
+	cfg, err := pgx.ParseConfig("host=127.0.0.1 port=5432 dbname=temporal_business_ids sslmode=disable")
+	if err != nil {
+		return err
+	}
+	cfg.User, cfg.Password = os.Getenv("SQL_USER"), os.Getenv("SQL_PASSWORD")
+	db, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer db.Close(ctx)
+	var runs, matches int
+	err = db.QueryRow(ctx, `SELECT count(*), count(*) FILTER (
+		WHERE e.run_id=uuid_send($3::text::uuid) AND e.next_event_id=7
+		AND c.run_id=e.run_id AND c.create_request_id=$4 AND c.status=$5)
+		FROM executions e LEFT JOIN current_executions c USING (shard_id, namespace_id, workflow_id)
+		WHERE e.namespace_id=uuid_send($1::text::uuid) AND e.workflow_id=$2`,
+		ns.GetNamespaceInfo().GetId(), req.WorkflowId, runID, req.RequestId, int32(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED)).Scan(&runs, &matches)
+	if err != nil || runs != 1 || matches != 1 {
+		return fmt.Errorf("workflow %s expected only completed run %s: runs=%d matches=%d err=%v", req.WorkflowId, runID, runs, matches, err)
+	}
+	return nil
+}
