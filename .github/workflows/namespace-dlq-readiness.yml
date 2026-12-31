@@ -2,7 +2,7 @@ name: Offline namespace DLQ readiness
 on:
   workflow_dispatch:
   push:
-    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness]
+    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness, wip/dec31-dlq-writer-proof]
     paths:
       - .github/workflows/namespace-dlq-readiness.yml
       - evals/scripts/namespace-dlq-readiness.py
@@ -18,3 +18,21 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -I -B evals/scripts/testdata/namespace-dlq/check.py
+  writer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Compare pinned Go with the temporary SQLite allocator
+        working-directory: go
+        run: |
+          fixture=../evals/scripts/testdata/namespace-dlq/writer_test.go
+          test -z "$(gofmt -l "$fixture")"
+          go test -count=1 -v -run '^TestMixedWriterFloor$' "$fixture"

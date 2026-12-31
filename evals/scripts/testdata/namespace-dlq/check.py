@@ -84,3 +84,13 @@ def check_frozen_windows():
 
 
 check_frozen_windows()
+
+# Even a retained counter and a next ID above both old bounds cannot
+# authenticate old references. With no enforcement proof, fail closed.
+cutover = dict(base, max_issued=4, max_stored=-1, next_id=5, ack=1)
+cutover["writers"] = {"go": "enforced", "rust": "fenced", "rollback": "enforced"}
+stale = check(dict(cutover, cursors=[0], purge_bounds=[1]), "blocked")
+assert stale["blockers"] == ["cursors[0] outstanding", "purge_bounds[0] outstanding"]
+for mode, outcome in (("bypass", "blocked"), (None, "indeterminate")):
+    check(dict(cutover, writers={**cutover["writers"], "rollback": mode}),
+          outcome, "writers.rollback")
