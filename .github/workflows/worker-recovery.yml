@@ -1,7 +1,5 @@
 name: Live Worker and batch coordinator recovery
 on:
-  push:
-    branches: [wip/dec31-explicit-fcaf7bb14]
   workflow_dispatch:
     inputs:
       conversion:
@@ -70,7 +68,7 @@ jobs:
       - name: Crash the system Worker and the coordinator in both directions
         working-directory: evals
         env:
-          CONVERSION: ${{ github.event_name == 'push' || inputs.conversion }}
+          CONVERSION: ${{ inputs.conversion }}
         run: |
           set -euo pipefail
           failed=0
