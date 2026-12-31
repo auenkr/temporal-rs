@@ -1,0 +1,94 @@
+package ecsprobe
+
+import (
+ "context"
+ "encoding/json"
+ "errors"
+ "fmt"
+ "net/http"
+ "net/http/httptest"
+ "os"
+ "path/filepath"
+ "strings"
+ "sync"
+ "testing"
+ "time"
+
+ "github.com/aws/aws-sdk-go-v2/aws"
+ "github.com/aws/aws-sdk-go-v2/config"
+ "github.com/aws/aws-sdk-go-v2/service/ecs"
+ "github.com/stretchr/testify/require"
+ wc "go.temporal.io/auto-scaled-workers/wci/client"
+ cp "go.temporal.io/auto-scaled-workers/wci/workflow/compute_provider"
+ "go.temporal.io/server/common/dynamicconfig"
+ "go.temporal.io/server/common/log"
+)
+
+// No conditional writes. A request can outlive its HTTP connection.
+type service struct{
+ mu sync.Mutex
+ t *testing.T
+ delay bool
+ desired,pending,reads int
+ writes []int
+}
+func (s *service) ServeHTTP(w http.ResponseWriter,r *http.Request){
+ s.mu.Lock();defer s.mu.Unlock()
+ var args map[string]any
+ if r.Method!="POST" || json.NewDecoder(r.Body).Decode(&args)!=nil || args["cluster"]!="fixture" {s.t.Error("invalid ECS request");http.Error(w,"invalid",400);return}
+ w.Header().Set("Content-Type","application/x-amz-json-1.1")
+ switch op:=r.Header.Get("X-Amz-Target");{
+ case strings.HasSuffix(op,".UpdateService"):
+ size,ok:=args["desiredCount"].(float64)
+ if !ok||len(args)!=3||args["service"]!="example"{s.t.Errorf("unexpected write %v",args);http.Error(w,"invalid",400);return}
+ s.writes=append(s.writes,int(size));s.t.Logf("wire write=%d size=%d sdk=%q",len(s.writes),int(size),r.Header.Get("Amz-Sdk-Request"))
+ if len(s.writes)==1 {
+ if s.delay{s.pending=int(size)}else{s.desired=int(size)}
+ conn,_,err:=w.(http.Hijacker).Hijack();if err!=nil{s.t.Error(err);return};conn.Close();return
+ }
+ s.desired=int(size);fmt.Fprintf(w,`{"service":{"status":"ACTIVE","desiredCount":%d}}`,s.desired)
+ case strings.HasSuffix(op,".DescribeServices"):
+ s.reads++;fmt.Fprintf(w,`{"services":[{"serviceName":"example","status":"ACTIVE","desiredCount":%d,"runningCount":%d}]}`,s.desired,s.desired)
+ default:s.t.Errorf("unexpected target %s",op);http.Error(w,"invalid",400)
+ }
+}
+func(s *service) snapshot()([]int,int,int){s.mu.Lock();defer s.mu.Unlock();return append([]int(nil),s.writes...),s.desired,s.reads}
+func(s *service) drain(){s.mu.Lock();defer s.mu.Unlock();if s.pending!=0{s.desired=s.pending;s.pending=0}}
+
+var blocked=errors.New("unresolved external dispatch")
+// A closed file survives reopening the gate in this disposable fixture. Only
+// the intentionally unsafe control releases on adapter success alone.
+func dispatch(path string,update func()error)error{
+ f,err:=os.OpenFile(path,os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600);if errors.Is(err,os.ErrExist){return blocked};if err!=nil{return err};if err=f.Close();err!=nil{return err}
+ if err=update();err!=nil{return err};return os.Remove(path)
+}
+func TestECSLoopback(t *testing.T){
+ for _,tc:=range []struct{name string;single,delay bool}{{"default-delayed",false,true},{"default-applied",false,false},{"single-delayed",true,true},{"single-applied",true,false}}{
+ t.Run(tc.name,func(t *testing.T){
+ ctx,cancel:=context.WithTimeout(t.Context(),18*time.Second);defer cancel()
+ // Both single-attempt cases expose the same readback, including a pending
+ // assignment that would be unsafe to release despite the matching count.
+ s:=&service{t:t,delay:tc.delay,desired:7};server:=httptest.NewServer(s);defer server.Close()
+ t.Setenv("AWS_EC2_METADATA_DISABLED","true");t.Setenv("AWS_ACCESS_KEY_ID","fixture");t.Setenv("AWS_SECRET_ACCESS_KEY","fixture");t.Setenv("AWS_ENDPOINT_URL",server.URL);t.Setenv("AWS_ENDPOINT_URL_ECS",server.URL)
+ if tc.single{t.Setenv("AWS_MAX_ATTEMPTS","1")}
+ dc:=dynamicconfig.NewCollection(dynamicconfig.StaticClient{wc.WorkerControllerAWSRequireRoleAndExternalID.Key():false},log.NewNoopLogger())
+ provider,err:=cp.NewAWSECSComputeProvider(ctx,dc);require.NoError(t,err)
+ cfg:=cp.ComputeProviderConfig{"cluster":"fixture","service":"example","region":"us-east-1"};rc:=cp.RequestContext{DeploymentName:"demo"}
+ gate:=filepath.Join(t.TempDir(),"example.pending")
+ send:=func(n int32)error{return dispatch(gate,func()error{return provider.UpdateWorkerSetSize(ctx,rc,cfg,n)})}
+ err=send(7);writes,_,reads:=s.snapshot();require.Zero(t,reads)
+ if tc.single{require.Error(t,err);require.Equal(t,[]int{7},writes)}else{require.NoError(t,err);require.Equal(t,[]int{7,7},writes)}
+ require.NoError(t,provider.ValidateConfig(ctx,rc,cfg))
+ sdk,err:=config.LoadDefaultConfig(ctx,config.WithRegion("us-east-1"));require.NoError(t,err)
+ result,err:=ecs.NewFromConfig(sdk).DescribeServices(ctx,&ecs.DescribeServicesInput{Cluster:aws.String("fixture"),Services:[]string{"example"}});require.NoError(t,err);require.Len(t,result.Services,1)
+ svc:=result.Services[0];require.Equal(t,"ACTIVE",aws.ToString(svc.Status));require.EqualValues(t,7,svc.DesiredCount);require.EqualValues(t,7,svc.RunningCount)
+ err=send(4)
+ if tc.single{require.ErrorIs(t,err,blocked)}else{require.NoError(t,err)}
+ beforeWrites,before,reads:=s.snapshot();require.Equal(t,2,reads)
+ if tc.single{require.Equal(t,[]int{7},beforeWrites);require.Equal(t,7,before)}else{require.Equal(t,[]int{7,7,4},beforeWrites);require.Equal(t,4,before)}
+ s.drain();_,after,_:=s.snapshot()
+ if tc.single{require.ErrorIs(t,send(4),blocked);require.Equal(t,7,after)}else if tc.delay{require.Equal(t,7,after)}else{require.Equal(t,4,after)}
+ t.Logf("adapter dispatch writes=%v readback=ACTIVE/7/7 blocked=%t beforeDrain=%d afterDrain=%d",writes,tc.single,before,after)
+ })
+ }
+}
