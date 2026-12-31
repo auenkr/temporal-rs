@@ -9,10 +9,16 @@ pub struct CleanupController {
 
 impl CleanupController {
     pub fn new(namespace: String, frontend: Frontend) -> Result<Self, String> {
-        if !namespace.strip_prefix("evals-deployment-").is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok()) {
+        if !namespace
+            .strip_prefix("evals-deployment-")
+            .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+        {
             return Err("expected an isolated controller namespace".into());
         }
-        Ok(Self { namespace, frontend })
+        Ok(Self {
+            namespace,
+            frontend,
+        })
     }
 }
 
@@ -33,16 +39,23 @@ impl NamespaceRuntime for CleanupController {
         plan: WorkerPlan,
         stop: CancellationToken,
     ) -> Result<(), RuntimeError> {
-        if namespace.name() != self.namespace || plan.namespace != self.namespace
+        if namespace.name() != self.namespace
+            || plan.namespace != self.namespace
             || components != [cleanup::QUEUE]
             || plan.task_queue != temporal_common::primitives::PER_NS_WORKER_TASK_QUEUE
         {
-            return Err(RuntimeError::Fatal("unexpected controller worker scope".into()));
+            return Err(RuntimeError::Fatal(
+                "unexpected controller worker scope".into(),
+            ));
         }
         let identity = format!("{}-controller", plan.options.identity);
         let config = WorkerConfig::new(&self.namespace, cleanup::QUEUE, &identity);
         let mut registry = Registry::new();
-        cleanup::register(&mut registry, self.namespace.clone(), namespace.id().to_owned());
+        cleanup::register(
+            &mut registry,
+            self.namespace.clone(),
+            namespace.id().to_owned(),
+        );
         // The invocation owns its registry, sticky cache and polling client.
         worker::run(self.frontend.clone(), config, Arc::new(registry), stop)
             .await

@@ -17,8 +17,8 @@ import (
 	computepb "go.temporal.io/api/compute/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	e "go.temporal.io/api/enums/v1"
-	query "go.temporal.io/api/query/v1"
 	h "go.temporal.io/api/history/v1"
+	query "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
 	tq "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -764,15 +764,21 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 	live := os.Getenv("CONTROLLER_LIFECYCLE") == "1"
 	var cw worker.Worker
 	startController := func(phase string) {
-		cw = worker.New(c, cq, worker.Options{Identity: "go-cleanup-"+phase})
+		cw = worker.New(c, cq, worker.Options{Identity: "go-cleanup-" + phase})
 		handler := spareController
-		if live { handler = cleanupLifecycle }
+		if live {
+			handler = cleanupLifecycle
+		}
 		cw.RegisterWorkflowWithOptions(handler, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
 		require.NoError(t, cw.Start())
 	}
 	if !live || owner == cluster.Go {
 		startController("before")
-		defer func() { if cw != nil { cw.Stop() } }()
+		defer func() {
+			if cw != nil {
+				cw.Stop()
+			}
+		}()
 	}
 	if live {
 		require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "namespace-id"), []byte(nsID), 0600))
@@ -801,7 +807,9 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 		controllerID := wciclient.GenerateWorkerControllerInstanceWorkflowID(v)
 		spec := &wci.WorkerControllerInstanceSpec{ScalingGroupSpecs: map[string]wci.ScalingGroupSpec{"primary": {TaskTypes: []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW}, Compute: wci.ComputeProviderSpec{ProviderType: wci.ComputeProviderTypeTestInvoke}}}}
 		state := &wci.WorkerControllerInstanceLocalState{Spec: spec, ValidationStatus: wci.NewValidationStatusSuccess(time.Now().UTC())}
-		if live { state = nil }
+		if live {
+			state = nil
+		}
 		cr, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: controllerID, TaskQueue: cq}, wci.WorkerControllerInstanceWorkflowType, &wci.WorkerControllerInstanceWorkflowArgs{
 			NamespaceName: ns, NamespaceId: nsID, DeploymentName: name, BuildId: v.BuildId,
 			State: state,
@@ -826,7 +834,10 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 			require.NoError(t, err)
 		}
 		if name == "after" {
-			if live && cw != nil { cw.Stop(); cw = nil }
+			if live && cw != nil {
+				cw.Stop()
+				cw = nil
+			}
 			require.NoError(t, servers.StopService("worker"))
 		}
 		run := start(name, id)
@@ -835,7 +846,9 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 				desc, err := c.DescribeWorkflowExecution(ctx, id, run)
 				return err == nil && len(desc.PendingActivities) == 1 && desc.PendingActivities[0].State == e.PENDING_ACTIVITY_STATE_SCHEDULED
 			}, 15*time.Second, 250*time.Millisecond)
-			if live && owner == cluster.Go { startController("after") }
+			if live && owner == cluster.Go {
+				startController("after")
+			}
 			require.NoError(t, servers.StartService(ctx, "worker"))
 			require.NotEqual(t, initial["worker"], servers.PIDs()["worker"])
 			for _, service := range []string{"history", "matching", "frontend"} {
@@ -889,7 +902,7 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 func cleanupLifecycle(ctx workflow.Context, args *wci.WorkerControllerInstanceWorkflowArgs) error {
 	return controller.Workflow(ctx, func() controller.WorkerControllerInstanceWorkflowVersion {
 		return controller.CheckWorkerControllerEnabledVersion
-	}, func() bool { return false }, func() int { return 100 }, func() time.Duration { return 6*time.Hour }, args, &controller.Activities{})
+	}, func() bool { return false }, func() int { return 100 }, func() time.Duration { return 6 * time.Hour }, args, &controller.Activities{})
 }
 
 func verifyCleanupController(t *testing.T, ctx context.Context, c client.Client, cr client.WorkflowRun, phase, ns, owner string, initial, pid int) {
