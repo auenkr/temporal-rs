@@ -763,3 +763,27 @@ state. These offsets include the intentional wait and ownership checks, so
 they cannot establish timer dispatch latency. Both deliveries carried the
 original heartbeat. Both runs rejected stale completions, converged on one
 version-11 completion and retained one keyed effect across two worker calls.
+
+### Retry and schedule-to-close both expire during rollback
+
+Use `probe=rollback`, `rollback_matching=rust`, `rollback_expired=true`
+in `history-activity-failover-start.yml`. This implies the overdue outage.
+The first attempt fails before the 55-second schedule-to-close budget
+expires, leaving room for a 35-second retry. Compute the outer deadline
+from persisted FirstScheduledTime, not the rescheduled attempt timestamp.
+Keep temporary History stopped through both deadlines and wait two more
+seconds before requesting version 11. Matching stays up on both clusters.
+
+[Actions 53048153780](https://github.com/auenkr/temporal-rs/actions/runs/53048153780)
+passed at `5e3ffa75d`. Returning Go History recorded the terminal timeout
+3.058 seconds after the outer deadline and returning Rust History did so
+2.390 seconds after it. Both histories converged on seven events including
+event 6 ScheduleToClose with retry state Timeout, scheduled ID 5, no started
+ID, the last heartbeat and the original failure cause. Event 7 scheduled
+the workflow task. Both rejected the stale completion with NotFound.
+
+The returning owner delivered no activity token over an eight-second poll
+window. Only the initial worker call and keyed claim existed. The first
+run exposed a fixture issue when an empty poll left too little time for
+another Frontend RPC. Use the existing two-second RPC margin beyond the
+observation window. No service change was needed.
