@@ -106,7 +106,9 @@ impl MutableState {
                     || signal.initiated_event_batch_id != batch_id
                     || signal.version != event.version
                 {
-                    return Err(Error::invalid_argument("snapshot signal initiation mismatch"));
+                    return Err(Error::invalid_argument(
+                        "snapshot signal initiation mismatch",
+                    ));
                 }
                 self.apply_signal_external_initiated(batch_id, event, signal.request_id.clone());
                 continue;
