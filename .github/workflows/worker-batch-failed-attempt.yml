@@ -2,6 +2,10 @@ name: System Worker batch recovery after a failed attempt
 on:
   workflow_dispatch:
     inputs:
+      stagger_loss:
+        description: Run the traced live loss comparison with bounded Rust reserve slots
+        type: boolean
+        default: false
       diagnose_loss:
         description: Trace the 60-second heartbeat during real Frontend loss and Worker replacement
         type: boolean
@@ -14,7 +18,7 @@ permissions:
   contents: read
 jobs:
   runtime:
-    if: ${{ !inputs.diagnose_loss }}
+    if: ${{ !inputs.diagnose_loss && !inputs.stagger_loss }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -54,7 +58,7 @@ jobs:
           diff -u "$RUNNER_TEMP/go.heartbeat" "$RUNNER_TEMP/rust.heartbeat"
           cargo fmt -p temporal-workflow -- --check
   checks:
-    if: ${{ !inputs.heartbeat_only && !inputs.diagnose_loss }}
+    if: ${{ !inputs.heartbeat_only && !inputs.diagnose_loss && !inputs.stagger_loss }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -98,7 +102,9 @@ jobs:
         with:
           workspaces: rust
       - name: Trace heartbeat and failure RPCs in the disposable checkout
-        if: inputs.diagnose_loss
+        if: inputs.diagnose_loss || inputs.stagger_loss
+        env:
+          STAGGER_LOSS: ${{ inputs.stagger_loss }}
         run: python3 evals/worker/testdata/batch_loss_trace.py
       - name: Build the SDK Core workflow worker and SDK activity worker
         working-directory: rust
@@ -182,8 +188,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: ${{ fromJSON(inputs.diagnose_loss && '["loss"]' || '["buffered","inflight","timeout","stop","grace","gracekill","drain","outage","alive","late","refetch","loss","losscrash"]') }}
-        sample: ${{ fromJSON(inputs.diagnose_loss && '[1,2]' || '[1]') }}
+        mode: ${{ fromJSON((inputs.diagnose_loss || inputs.stagger_loss) && '["loss"]' || '["buffered","inflight","timeout","stop","grace","gracekill","drain","outage","alive","late","refetch","loss","losscrash"]') }}
+        sample: ${{ fromJSON(inputs.stagger_loss && '[500,700,900,1050]' || inputs.diagnose_loss && '[1,2]' || '[1]') }}
         worker: [go, rust]
     services:
       postgres:
@@ -230,7 +236,8 @@ jobs:
         working-directory: evals/cmd/evals
         env:
           BATCH_FLUSH_TEST: "1"
-          BATCH_LOSS_TRACE: ${{ inputs.diagnose_loss && '1' || '0' }}
+          BATCH_RESERVE_MS: ${{ inputs.stagger_loss && matrix.sample || 0 }}
+          BATCH_LOSS_TRACE: ${{ (inputs.diagnose_loss || inputs.stagger_loss) && '1' || '0' }}
         run: |
           set -euo pipefail
           mode=${{ matrix.mode }}
@@ -276,7 +283,7 @@ jobs:
             grep -F 'rpc=RespondActivityTaskFailedRequest' "$log" | grep -F 'phase=final'
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always() && inputs.diagnose_loss
+        if: always() && (inputs.diagnose_loss || inputs.stagger_loss)
         with:
           name: batch-loss-${{ matrix.worker }}-${{ matrix.sample }}
           path: ${{ runner.temp }}/flush.log

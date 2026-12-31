@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 
@@ -75,3 +76,24 @@ replace(link, 'match link.dialer.dial(&link.address).await {', '''
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
             std::process::id(), link.address, failures, dial_result.is_ok());
         match dial_result {''')
+
+# Only the optional Actions experiment changes the disposable retry loop.
+if os.environ.get('STAGGER_LOSS') == 'true':
+    replace(rpc, 'let mut attempt = 0;', '''let mut reserved = false;
+    let mut attempt = 0;''')
+    replace(rpc, site, site + '''
+            if !reserved && initial_ms == 400 && cap == Duration::from_millis(4800)
+                && timeout == CALL_TIMEOUT && Code::from(error.status().code) == Code::Unavailable
+                && deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(1200)
+            {
+                let margin = std::env::var("BATCH_RESERVE_MS").unwrap().parse::<u64>().unwrap();
+                assert!(matches!(margin, 500 | 700 | 900 | 1050));
+                reserved = true;
+                tokio::time::sleep_until(deadline - Duration::from_millis(margin)).await;
+                if Instant::now() < deadline {
+                    eprintln!("batch-loss ms={} pid={} reserve_ms={} left_ms={}",
+                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
+                        std::process::id(), margin, deadline.saturating_duration_since(Instant::now()).as_millis());
+                    continue;
+                }
+            }''')

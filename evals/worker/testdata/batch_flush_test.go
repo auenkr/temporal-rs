@@ -259,6 +259,9 @@ func startBatchFixture(t *testing.T, mode, impl string, rps float32, env ...stri
 	serverEnv = append(serverEnv, env...)
 	if mode == "loss" && os.Getenv("BATCH_LOSS_TRACE") == "1" {
 		serverEnv = append(serverEnv, "BATCH_LOSS_TRACE=1")
+		if margin := os.Getenv("BATCH_RESERVE_MS"); margin != "" {
+			serverEnv = append(serverEnv, "BATCH_RESERVE_MS="+margin)
+		}
 		t.Cleanup(func() { logBatchLossTrace(t, dir) })
 	}
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
