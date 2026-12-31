@@ -145,3 +145,20 @@ impl Store for WriteStore {
         }
     }
 }
+
+/// Explicit service wiring for a single Elasticsearch index. The caller supplies
+/// the writer and read transport for the same cluster. No factory defaults change.
+pub async fn new_workflow_manager(
+    index: String,
+    processor: BulkProcessor,
+    ack_timeout: Duration,
+    http: super::HttpBulkTransport,
+    params: &crate::ManagerParams,
+    config: &crate::ManagerConfig,
+) -> Arc<dyn temporal_persistence_visibility_manager::VisibilityManager> {
+    let reader = WorkflowList::new(http, params.attributes.clone(), params.metrics.clone());
+    let store = WriteStore::start(index, params.attributes.types.clone(), processor, ack_timeout)
+        .await
+        .with_workflow_list(reader);
+    Arc::new(crate::Manager::new(Arc::new(store), params, config))
+}

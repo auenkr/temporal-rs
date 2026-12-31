@@ -9,7 +9,7 @@ pub use list::WorkflowList;
 mod processor;
 mod store;
 
-pub use store::WriteStore;
+pub use store::{WriteStore, new_workflow_manager};
 
 pub use processor::{BulkProcessor, BulkTransport, ProcessorConfig};
 

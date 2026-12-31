@@ -59,3 +59,8 @@ cp evals/visibility/list.go.inc "go/$pkg/list_eval_test.go"
 (cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
   -run '^TestESVisibilitySuite$/^TestListNode$' "./$pkg" | tee ../results/list-go.log)
 grep -F 'PASS: TestESVisibilitySuite/TestListNode' results/list-go.log
+
+cp evals/visibility/manager.go.inc go/common/persistence/visibility/es_manager_eval_test.go
+(cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
+  -run '^TestElasticsearchManagerParity$' ./common/persistence/visibility | tee ../results/manager-go.log)
+grep -F 'PASS: TestElasticsearchManagerParity' results/manager-go.log

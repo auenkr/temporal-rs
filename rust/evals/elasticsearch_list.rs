@@ -1,4 +1,33 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
+use temporal_persistence_visibility::{ManagerParams,ManagerConfig,store::{Namespaces,ChasmRegistry},query::ChasmMapper};
+use temporal_common::error::ServiceError;
+use temporal_dynamicconfig::Property;
+use temporal_persistence_visibility_manager::{ListWorkflowExecutionsRequest,CountWorkflowExecutionsRequest};
+use temporal_proto::temporal::api::workflowservice::v1::{ListWorkflowExecutionsResponse,CountWorkflowExecutionsResponse};
+use prost::Message;
+struct Registry;
+#[async_trait::async_trait]
+impl Namespaces for Registry {
+    async fn id(&self,_:&str)->Result<String,ServiceError>{unreachable!()}
+    async fn name(&self,_:&str)->Result<String,ServiceError>{unreachable!()}
+}
+impl ChasmRegistry for Registry {
+    fn mapper(&self,_:u32)->Option<Arc<dyn ChasmMapper>>{None}
+}
+async fn public(input:Input,http:HttpBulkTransport,processor:BulkProcessor,attributes:SearchAttributeSources){
+    let params=ManagerParams{attributes,namespaces:Arc::new(Registry),chasm:Arc::new(Registry),custom_store:None,metrics:Handler::noop()};
+    let config=ManagerConfig{max_read_qps:Property::fixed(1000),max_write_qps:Property::fixed(1000),operator_rps_ratio:Property::fixed(0.2),slow_query_threshold:Property::fixed(Duration::from_secs(5).into()),read_from_secondary:Property::fixed(false),shadow_read:Property::fixed(false),secondary_writing_mode:Property::fixed("off".into())};
+    let manager=temporal_persistence_visibility::elasticsearch::new_workflow_manager("temporal_visibility_v1_eval_list".into(),processor,Duration::from_secs(10).into(),http,&params,&config).await;
+    let namespace_id="bfd5c907-f899-4baf-a7b2-2ab85e623ebd".to_string();
+    let namespace="test-namespace".to_string();
+    let result=if input.operation.as_deref()==Some("public-count"){
+        manager.count_workflow_executions(&CountWorkflowExecutionsRequest{namespace_id,namespace,query:input.query}).await.map(|r|CountWorkflowExecutionsResponse{count:r.count,groups:r.groups,..Default::default()}.encode_to_vec())
+    }else{
+        manager.list_workflow_executions(&ListWorkflowExecutionsRequest{namespace_id,namespace,query:input.query,page_size:input.size,next_page_token:input.token.map(|v|serde_json::to_vec(&v).unwrap()).unwrap_or_default()}).await.map(|r|ListWorkflowExecutionsResponse{executions:r.executions,next_page_token:r.next_page_token.into(),..Default::default()}.encode_to_vec())
+    };
+    manager.close().await;
+    match result {Ok(bytes)=>println!("{}",STANDARD.encode(bytes)),Err(PersistenceError::InvalidArgument(_))=>println!("invalid"),Err(e)=>panic!("{e}")}
+}
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
@@ -44,6 +73,7 @@ async fn main() {
         },
         Arc::new(http.clone()),
     );
+    if matches!(input.operation.as_deref(),Some("public-count"|"public-list")){return public(input,http,processor,attributes).await;}
     let store = WriteStore::start(
         "temporal_visibility_v1_eval_list".into(),
         attributes.types.clone(),

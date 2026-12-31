@@ -32,7 +32,7 @@ jobs:
       - name: Format focused sources and prepare comparison
         run: |
           mkdir results
-          gofmt -w evals/visibility/{bulk,acks,lifecycle,http,node,history,list}.go.inc
+          gofmt -w evals/visibility/{bulk,acks,lifecycle,http,node,history,list,manager}.go.inc
           cd rust
           rustfmt --edition 2024 evals/elasticsearch_{bulk,acks,lifecycle,http,node,history,list}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
           git diff -- . ../evals > ../results/format.patch
