@@ -35,6 +35,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+	terminal              *rawTerminal
 	outbound              *outboundActivityTrace
 	activityRelay         *gapRelay
 	adminRounds           chan *adminRound
@@ -301,10 +302,10 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("DISPLACED_COLD") == "true" || os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "" || os.Getenv("FAILBACK_PREDELIVERY") == "true")
-	if offset == 0 && os.Getenv("FAILBACK_REVERSE_RECEIVER") != "" {
+	if offset == 0 && (os.Getenv("FAILBACK_REVERSE_RECEIVER") != "" || os.Getenv("RAW_SOURCE_RESTART") == "true") {
 		isolateHistory = true
 	}
-	if os.Getenv("READER_REVERSE") == "true" || offset == 1000 && (os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" || os.Getenv("READER_RESUME") == "true" || os.Getenv("READER_OWNER") == "true") {
+	if os.Getenv("READER_REVERSE") == "true" || offset == 1000 && (os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" || os.Getenv("READER_RESUME") == "true" || os.Getenv("READER_OWNER") == "true" || os.Getenv("RAW_RESTART") == "true") {
 		isolateHistory = true
 	}
 	if offset == 0 && os.Getenv("PICKUP_DELIVERY") != "" {
@@ -475,6 +476,16 @@ func globalRestore() (err error) {
 		relay = &gapRelay{source: active.conn, adminRounds: active.adminRounds}
 		if os.Getenv("RAW_TERMINAL") == "true" {
 			relay.terminal = &rawTerminal{}
+			if os.Getenv("RAW_RESTART") == "true" {
+				if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PLUGIN") != "postgres12" {
+					return fmt.Errorf("raw restart requires isolated Actions PostgreSQL")
+				}
+				standby.terminal = relay.terminal
+				standby.terminal.pending = make(chan rawRetry)
+				if os.Getenv("RAW_SOURCE_RESTART") == "true" {
+					standby.terminal.source = active
+				}
+			}
 		}
 		if duplicate {
 			relay.buffered = &bufferedReplay{}
@@ -490,11 +501,30 @@ func globalRestore() (err error) {
 				relay.updateQueue = &updateQueueProbe{ready: make(chan struct{})}
 			}
 		}
-		address, stop, e := relay.listen()
-		if e != nil {
-			return e
+		var address string
+		if os.Getenv("RAW_RELAY_RESTART") == "true" {
+			p := standby.terminal
+			if p == nil || p.source == nil || os.Getenv("RAW_JOINT_RESTART") != "true" {
+				return fmt.Errorf("relay replacement requires joint History downtime")
+			}
+			p.process = &rawProcess{address: "127.0.0.1:0"}
+			defer p.process.stop()
+			if os.Getenv("RAW_BOTH_RELAYS") == "true" {
+				p.reverse = &rawProcess{address: "127.0.0.1:0", reverse: true}
+				defer p.reverse.stop()
+			}
+			if err := p.startRelay(ctx); err != nil {
+				return err
+			}
+			address = p.process.address
+		} else {
+			var stop func()
+			address, stop, err = relay.listen()
+			if err != nil {
+				return err
+			}
+			defer stop()
 		}
-		defer stop()
 		standby.relayAddress = address
 		if os.Getenv("FAILBACK_INCREMENTAL") == "true" {
 			standby.activityRelay = relay
@@ -563,12 +593,16 @@ func globalRestore() (err error) {
 			standby.reverse.committed = make(chan struct{}, 1)
 			standby.reverse.blockAck.Store(true)
 		}
-		address, stop, err := standby.reverse.listen()
-		if err != nil {
-			return err
+		if standby.terminal != nil && standby.terminal.reverse != nil {
+			standby.address = standby.terminal.reverse.address
+		} else {
+			address, stop, err := standby.reverse.listen()
+			if err != nil {
+				return err
+			}
+			defer stop()
+			standby.address = address
 		}
-		defer stop()
-		standby.address = address
 		defer func() {
 			for _, check := range standby.reverse.checks {
 				if e := check(); e != nil {
@@ -813,14 +847,30 @@ func globalRestore() (err error) {
 		if err := compareFailover(ctx, active, standby, nil, true, "retry"); err != nil {
 			return err
 		}
-		if !relay.dropped.Load() || !relay.repaired.Load() {
+		if p := relay.terminal; p != nil && p.reverse != nil {
+			if err := p.reverse.verifyReverse(ctx, standby); err != nil {
+				return err
+			}
+		}
+		if p := relay.terminal; p != nil && p.process != nil {
+			if !p.dropped.Load() || !p.released.Load() || p.attempts.Load() < 6 {
+				return fmt.Errorf("missing independent relay retries: %d", p.attempts.Load())
+			}
+		} else if !relay.dropped.Load() || !relay.repaired.Load() {
 			return fmt.Errorf("stream repair not observed: dropped=%v fetched=%v", relay.dropped.Load(), relay.repaired.Load())
 		}
 		fmt.Println("verified missing stream event 3 recovered through raw history (2,4)")
 		if p := relay.terminal; p != nil {
-			return awaitRestore(ctx, "raw terminal recovery acknowledgement", func(context.Context) error {
+			return awaitRestore(ctx, "raw terminal recovery acknowledgement", func(call context.Context) error {
 				if p.unsafe.Load() || !p.released.Load() || p.attempts.Load() < 2 || p.covered.Load() <= p.blocked.Load() {
 					return fmt.Errorf("raw terminal attempts=%d unsafe=%v blocked=%d ack=%d", p.attempts.Load(), p.unsafe.Load(), p.blocked.Load(), p.covered.Load())
+				}
+				if p.pending != nil {
+					_, cursor, err := pollCheckpoint(call)
+					if err != nil || cursor <= p.blocked.Load() {
+						return fmt.Errorf("waiting for recovered reader cursor=%d: %v", cursor, err)
+					}
+					fmt.Printf("raw terminal recovered persisted=%d\n", cursor)
 				}
 				fmt.Printf("raw terminal verified blocked=%d recovered ack=%d attempts=%d\n", p.blocked.Load(), p.covered.Load(), p.attempts.Load())
 				return nil
@@ -1135,6 +1185,16 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 					}
 				}
 				fmt.Println("reverse release after retry failback v11")
+				if standby.terminal != nil && standby.terminal.reverse != nil {
+					if os.Getenv("RAW_READINESS") == "true" {
+						if err := standby.terminal.reverse.heldTarget(ctx, standby, takeover.RunId); err != nil {
+							return err
+						}
+					}
+					if _, err := standby.terminal.reverse.input.Write([]byte{1}); err != nil {
+						return err
+					}
+				}
 				close(standby.reverse.release)
 				if os.Getenv("GAP_ORDER") == "restart" {
 					r := standby.reverse

@@ -31,3 +31,187 @@ This simulates one missing suffix at the RPC boundary. It checks observed
 wire acknowledgements and standby state before release, not a durable
 checkpoint during a crash, permanent loss or DLQ exhaustion. The separate
 physical deletion eval covers storage. Branch identity checks are unchanged.
+
+## Durable reader across two standby crashes
+
+[Focused Actions 53050358031](https://github.com/auenkr/temporal-rs/actions/runs/53050358031)
+passed at `0b79a7067` from `779ed5ce1`. The manual workflow defaults to the
+restart fixture. Clear the restart option for the original uninterrupted pair.
+
+Hold the retry RPC on each owner after confirming next event 3 and version
+tip 2. Read the Go source's PostgreSQL shard 1 replication queue reader
+`2<<32|1` via `pollCheckpoint`. Require a positive nondecreasing inclusive
+minimum no higher than the blocked task. Kill only the isolated standby
+History process, verify executable and PID replacement, and require the
+old RPC to cancel. Only the third owner receives event 3. The source and
+relay stay up, so acknowledgement observation covers reconnects.
+
+- Go → Go → Go kept 1048593 across all three samples for task 1048647.
+  The recovered wire acknowledgement and persisted reader reached 1048656.
+- Rust → Go → Rust kept 1048576 across all three samples for task 1048597.
+  The recovered wire acknowledgement and persisted reader reached 1048606.
+
+Both lanes made four fetches including the initial empty response. No
+observed acknowledgement covered the blocked task before release. Both
+verified predecessor and successor histories, mutable state and duplicate
+replay. This samples the durable source reader at each receiver boundary
+and after recovery. It does not restart the source or simulate permanent
+loss. The fixture shortens shard write intervals on disposable Actions
+PostgreSQL. No service or branch-validation change was needed.
+
+## Sequential source and receiver crashes with event 3 withheld
+
+[Focused Actions 53051296085](https://github.com/auenkr/temporal-rs/actions/runs/53051296085)
+passed at `a1f851906` from `2074b49bd`. Enable `restart` and `source_restart`
+in the manual workflow for this pair. The fixture holds each receiver's
+retry after checking next event 3 and version tip 2. Kill source History,
+read the durable reader offline, then start only its replacement. Require
+the replacement to return the same complete event 3 page through active
+Frontend and acquire a higher shard range ID before killing the receiver.
+The cached retry is discarded. Each replacement receiver must fetch again.
+The source and receiver are never intentionally down together.
+
+- Pinned Go on both sides kept the inclusive reader at 1048597, equal to
+  the blocked task ID and therefore still eligible for replay.
+- Go → Rust → Go source with Rust → Go → Rust receiver kept the reader at
+  1048612 for blocked task 1048620. Both offline samples and both reopened
+  samples matched the original reader in each lane.
+- Both source ranges advanced 1 → 2 → 3. Neither lane reported a covering
+  wire acknowledgement before release. After four fetches and release,
+  both persisted and wire positions reached 3145728. This is a queue
+  position, not an event count. Both lanes checked predecessor and successor
+  histories and mutable state again after each of two duplicate deliveries.
+
+No Rust correction was indicated. These are boundary samples of the
+source reader with a live relay and isolated PostgreSQL databases. They
+do not establish behavior under simultaneous process loss or permanent gaps.
+
+## Joint History downtime with the resend gated
+
+[Focused Actions 53052111496](https://github.com/auenkr/temporal-rs/actions/runs/53052111496)
+passed at `5df050be7` from `b84ac4c66`. Select `joint_downtime` in the
+manual workflow. Each lane runs two outages. Verify the receiver executable,
+kill it and wait for SIGKILL exit and RPC cancellation. Then verify, kill
+and reap source History. Read the source reader while both are down. Start
+source History in the vacant slot, require a higher range ID and the same
+raw page through Frontend, then start standby History in its vacant slot.
+The logs show both exits before either launch on all four outages.
+
+- Pinned Go kept the inclusive reader at blocked task 1048620 through both
+  outages and the final pre-release sample.
+- Go → Rust → Go source and Rust → Go → Rust receiver recorded 1048576
+  offline and reopened on each outage. The final receiver sampled 1048583,
+  still below blocked task 1048597. Earlier tasks can advance safely.
+- Source range IDs progressed 1 → 2 → 3. All six receiver samples showed
+  next event 3 and version tip 2. Neither wire acknowledgements nor the
+  sampled checkpoints passed the gap before release. Both lanes made four
+  fetches, recovered wire and durable positions to 3145728, and verified
+  linked histories and mutable state after two duplicate deliveries.
+
+No Rust correction was indicated. Only History processes were down together.
+The relay, Frontends and disposable PostgreSQL databases remained available.
+
+## Fresh forward relay during joint downtime
+
+[Focused Actions 53053187034](https://github.com/auenkr/temporal-rs/actions/runs/53053187034)
+passed at `559ab75ce` from `16cda5128`. Select `relay_restart` for this
+isolated two-lane fixture. The eval starts the forward relay as a separate
+process. On each outage it reaps standby History, waits for RPC cancellation,
+reaps active History, then kills and reaps the relay and drains observations.
+It reads the durable checkpoint with all three down. A new relay binds the
+same loopback address before source and standby start in that order.
+
+Each relay opens its own upstream connection, identifies the event 4 task
+from the live stream, drops streamed event 3 and returns an empty terminal
+page on its first (2,4) fetch. Its retry waits for a release byte on stdin.
+Only the last relay gets that byte. The controller collects observations
+on a separate pipe, including early acknowledgements and the expected raw
+page for comparison against a direct source read. It supplies no saved
+page, task ID, queue position or stream state to any replacement. Reusing
+the address is necessary because the cluster registration survives.
+
+- Go relay PIDs 6331, 6616 and 6743 rediscovered task 1048594. The inclusive
+  reader stayed at 1048594. Recovered wire and durable positions were 3145728.
+- Mixed relay PIDs 6692, 6952 and 7084 rediscovered task 1048647. The Go →
+  Rust → Go source recorded offline and reopened checkpoints of 1048576
+  then 1048647. The Rust → Go → Rust receiver recovered with wire position
+  3145748 and persisted position 3145728. Both covered the task after release.
+- Each lane made six fetches. Every receiver expected event 3 with version
+  tip 2 before release. No observed acknowledgement passed the gap early.
+  Both checked linked histories and mutable state after two duplicate replays.
+
+The controller, reverse relay, Frontends, supporting services and disposable
+PostgreSQL databases stay live. This exercises loss of all forward relay and
+History process memory, not a full infrastructure outage. No Rust change
+was indicated.
+
+## Both relays replaced and reverse readiness measured independently
+
+[Focused Actions 53054109850](https://github.com/auenkr/temporal-rs/actions/runs/53054109850)
+passed at `775adbf3e` from `52aa6ae83`. Select `both_relays` on the manual
+workflow. Each lane killed and reaped both History processes and both relay
+processes twice before launching replacements. Both relays bind their
+original addresses with new upstream connections. The controller clears
+reverse task and acknowledgement observations before each new process.
+The relays receive direction, address and a release byte, never prior task
+IDs, pages or watermarks. The controller and Frontends remain live.
+
+Forward recovery does not prove reverse readiness. In this retry and
+termination scenario, with no cancellation test, the first forward retry
+arrived before any reverse acknowledgement on both replacement Go control
+relays and the last mixed relay. Each subsequently sent a positive shard 1
+acknowledgement. At failback both lanes still lagged the reverse termination.
+Require the observed reverse task, a successfully forwarded acknowledgement
+past it, a covering persisted standby reader and exact three-event history.
+A one-shot check at failback can race normal delivery even on pinned Go.
+
+- Go reverse PIDs 6844, 7157 and 7294. At failback 3145728 was below task
+  3145791. Wire and persisted positions later reached 3145792.
+- Mixed reverse PIDs 6721, 6995 and 7121. At failback 3145759 was below
+  task 3145764. Wire and persisted positions later reached 3145773.
+- Both lanes rediscovered forward task 1048620 in all three generations.
+  Go stayed at 1048620. Mixed offline positions were 1048596 and the final
+  gated sample was 1048606. No forward acknowledgement covered the task
+  early. Each lane made six fetches, checked next event 3 and version tip 2
+  on every receiver, and verified linked histories and mutable state after
+  two duplicate deliveries. Recovered forward wire/persisted positions were
+  3145748/3145728 on Go and 3145740/3145739 on mixed.
+
+The timing difference calls for an explicit fixture wait. No Rust service
+change was indicated. The temporary branch push trigger was removed.
+
+## Opt-in read-only reverse failback readiness
+
+[Focused Actions 53055080933](https://github.com/auenkr/temporal-rs/actions/runs/53055080933)
+passed at `a3d7c1be1` from `f5aafe549`. Select `failback_readiness` for the
+two-relay fixture with the extra readiness controls. `both_relays` alone
+retains the original immediate observation and subsequent comparison.
+
+Identify the reverse termination by successor run and source task ID on
+shard 1. Require a positive task ID, an acknowledgement from the current
+stream strictly past it, and a persisted reverse reader strictly past it.
+Read `global_standby.shards` with SELECT for queue 3, reader `1<<32|1`.
+A new stream gets a distinct observation object even if its relay reuses
+stream number 1. Discard late reports from older streams. Check identity
+again after the database read. This is an instantaneous observation and
+does not reserve ownership. Only the fixture controls delivery and relay
+lifetimes. The check never writes state or advances a watermark.
+
+The immediate failback samples still lagged. The fixture held delivery
+until it observed the target, rejected the original pre-outage stream,
+and waited on explicit coverage with the existing bounded condition helper.
+After coverage, stop and reap the reverse relay. The old acknowledgement
+and reader still cover the target numerically but readiness must be false.
+Reconnect with no injected cursor or task, require fresh coverage of the
+original target, and reject the old stream again.
+
+- Go target 3145745. Held ack and reader 3145728. Pre-outage ack 1048586.
+  Live coverage 3145746 was rejected after disconnect and accepted from
+  the new stream at the same position.
+- Mixed target 3145760. Held ack and reader 3145756. Pre-outage ack 1048580.
+  The same live, stale and reconnected checks passed at 3145762.
+
+Both lanes verified reverse history equality, forward gap safety, linked
+histories and mutable state after two duplicate deliveries. This check is
+specific to the isolated single-scope reader and does not alter runtime
+failback behavior. No cancellation suite or arbitrary delay was required.

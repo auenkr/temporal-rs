@@ -40,6 +40,7 @@ type middleOutage struct {
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
 	loss              *reverseLoss
+	reverseReport     func(rawReport)
 	terminal          *rawTerminal
 	stall             *readerStall
 	cleanup           *cleanupGate
@@ -328,7 +329,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		connection = r.outbound.next.Add(1)
 	}
 	var stream int32
-	if (r.disconnect != nil || r.buffered != nil || r.cleanup != nil || r.loss != nil) && firstShard {
+	if r.reverseReport != nil && firstShard {
+		stream = r.streams.Add(1)
+		r.reverseReport(rawReport{Kind: "reverse-open", Stream: stream})
+		defer r.reverseReport(rawReport{Kind: "reverse-close", Stream: stream})
+	} else if (r.disconnect != nil || r.buffered != nil || r.cleanup != nil || r.loss != nil) && firstShard {
 		stream = r.streams.Add(1)
 		fmt.Printf("commit stream opened %d\n", stream)
 	}
@@ -465,6 +470,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 			if up.Send(req) != nil {
 				return
+			}
+			if r.reverseReport != nil && firstShard {
+				state := req.GetSyncReplicationState()
+				r.reverseReport(rawReport{Kind: "reverse-ack", Stream: stream, ID: max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())})
 			}
 		}
 	}()
@@ -668,7 +677,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if !strings.HasPrefix(a.GetWorkflowId(), "gap-") {
 					continue
 				}
-				r.firstID.CompareAndSwap(0, task.SourceTaskId)
+				if r.firstID.CompareAndSwap(0, task.SourceTaskId) && r.reverseReport != nil && firstShard {
+					r.reverseReport(rawReport{Kind: "reverse-task", ID: task.SourceTaskId, Run: a.RunId})
+				}
 				if os.Getenv("GAP_ORDER") != "catchup" {
 					select {
 					case <-r.release:
@@ -935,10 +946,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					h := new(historypb.History)
 					if proto.Unmarshal(blob.GetData(), h) == nil && len(h.Events) == 1 && h.Events[0].EventId == 3 {
 						r.dropped.Store(true)
+						if r.terminal != nil && r.terminal.report != nil {
+							r.terminal.report(rawReport{Kind: "drop"})
+						}
 						continue
 					}
 					if r.terminal != nil && firstShard && len(h.Events) > 0 && h.Events[0].EventId == 4 {
-						r.terminal.blocked.CompareAndSwap(0, task.SourceTaskId)
+						if r.terminal.blocked.CompareAndSwap(0, task.SourceTaskId) && r.terminal.report != nil {
+							r.terminal.report(rawReport{Kind: "blocked", ID: task.SourceTaskId})
+						}
 					}
 				}
 				keep = append(keep, task)

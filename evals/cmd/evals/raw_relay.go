@@ -1,0 +1,290 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"go.temporal.io/server/api/adminservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+)
+
+// The only input after bind is one release byte. Reports go out on fd 3,
+// separate from ordinary logs. Neither a task nor a cursor crosses back in.
+type rawReport struct {
+	Stream  int32
+	Run     string
+	Kind    string
+	Address string
+	ID      int64
+	Request []byte
+	Page    []byte
+}
+
+func runRawRelay(args []string) error {
+	if len(args) != 2 || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RAW_RELAY_RESTART") != "true" {
+		return fmt.Errorf("raw relay requires isolated Actions fixture")
+	}
+	address, err := net.ResolveTCPAddr("tcp4", args[0])
+	if err != nil || !address.IP.IsLoopback() {
+		return fmt.Errorf("expected loopback relay address")
+	}
+	listener, err := net.ListenTCP("tcp4", address)
+	if err != nil {
+		return err
+	}
+	upstream := "127.0.0.1:7233"
+	if args[1] == "reverse" {
+		upstream = "127.0.0.1:8233"
+	}
+	conn, err := grpc.NewClient(upstream, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	out := json.NewEncoder(os.NewFile(3, "observations"))
+	var mu sync.Mutex
+	report := func(event rawReport) {
+		mu.Lock()
+		defer mu.Unlock()
+		if err := out.Encode(event); err != nil {
+			fatal(err)
+		}
+	}
+	p := &rawTerminal{pending: make(chan rawRetry), report: report}
+	relay := &gapRelay{source: conn, terminal: p}
+	releaseEvent := make(chan struct{})
+	if args[1] == "reverse" {
+		relay = &gapRelay{source: conn, release: releaseEvent, reverseReport: report}
+	}
+	server := grpc.NewServer(grpc.UnknownServiceHandler(relay.forward))
+	go func() {
+		var release [1]byte
+		if _, err := io.ReadFull(os.Stdin, release[:]); err != nil || release[0] != 1 {
+			return
+		}
+		close(releaseEvent)
+	}()
+	if args[1] == "reverse" {
+		report(rawReport{Kind: "ready", Address: listener.Addr().String()})
+		return server.Serve(listener)
+	}
+	go func() {
+		for retry := range p.pending {
+			request, err := proto.Marshal(retry.request)
+			if err != nil {
+				fatal(err)
+			}
+			page, err := proto.Marshal(retry.page)
+			if err != nil {
+				fatal(err)
+			}
+			report(rawReport{Kind: "retry", ID: p.blocked.Load(), Request: request, Page: page})
+			select {
+			case <-retry.done:
+				report(rawReport{Kind: "cancel"})
+			case <-releaseEvent:
+				close(retry.release)
+				return
+			}
+		}
+	}()
+	report(rawReport{Kind: "ready", Address: listener.Addr().String()})
+	return server.Serve(listener)
+}
+
+// The controller observes all generations, including acknowledgements sent
+// before the replacement has rediscovered the blocked task.
+type rawProcess struct {
+	prior   *reverseStream
+	live    atomic.Pointer[reverseStream]
+	run     atomic.Pointer[string]
+	reverse bool
+	ack     atomic.Int64
+	task    atomic.Int64
+	cmd     *exec.Cmd
+	input   io.WriteCloser
+	drained chan struct{}
+	address string
+}
+
+func (p *rawTerminal) startRelay(ctx context.Context) error {
+	if p.reverse != nil {
+		if err := p.reverse.start(ctx, p); err != nil {
+			return err
+		}
+	}
+	return p.process.start(ctx, p)
+}
+
+func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
+	if r.cmd != nil {
+		return fmt.Errorf("relay still running")
+	}
+	read, write, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer write.Close()
+	direction := "forward"
+	if r.reverse {
+		direction = "reverse"
+	}
+	r.ack.Store(0)
+	r.task.Store(0)
+	r.run.Store(nil)
+	cmd := exec.CommandContext(ctx, os.Args[0], "raw-relay", r.address, direction)
+	cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = os.Stdout, os.Stderr, []*os.File{write}
+	r.input, err = cmd.StdinPipe()
+	if err != nil {
+		read.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		read.Close()
+		return err
+	}
+	write.Close()
+	r.cmd, r.drained = cmd, make(chan struct{})
+	decoder := json.NewDecoder(read)
+	var ready rawReport
+	if err := decoder.Decode(&ready); err != nil || ready.Kind != "ready" || (r.address != "127.0.0.1:0" && r.address != ready.Address) {
+		read.Close()
+		close(r.drained)
+		return fmt.Errorf("relay failed to bind %s: %v", r.address, err)
+	}
+	r.address = ready.Address
+	fmt.Printf("fresh raw relay direction=%s pid=%d address=%s\n", direction, cmd.Process.Pid, r.address)
+	go func() {
+		defer close(r.drained)
+		defer r.live.Store(nil)
+		defer read.Close()
+		var done chan struct{}
+		var latest int32
+		for {
+			var event rawReport
+			if err := decoder.Decode(&event); err != nil {
+				if err != io.EOF {
+					p.unsafe.Store(true)
+				}
+				return
+			}
+			switch event.Kind {
+			case "reverse-open":
+				if event.Stream > latest {
+					latest = event.Stream
+					r.ack.Store(0)
+					r.live.Store(&reverseStream{id: latest})
+				}
+			case "reverse-close":
+				if event.Stream == latest {
+					r.live.Store(nil)
+					r.ack.Store(0)
+				}
+			case "reverse-ack":
+				if current := r.live.Load(); current != nil && current.id == event.Stream {
+					current.ack.Store(event.ID)
+					r.ack.Store(event.ID)
+				}
+			case "reverse-task":
+				r.run.Store(&event.Run)
+				r.task.CompareAndSwap(0, event.ID)
+			case "ack":
+				p.observe(event.ID)
+			case "blocked":
+				if !p.blocked.CompareAndSwap(0, event.ID) && p.blocked.Load() != event.ID {
+					p.unsafe.Store(true)
+				}
+			case "drop":
+				p.dropped.Store(true)
+			case "attempt":
+				p.attempts.Add(1)
+			case "retry":
+				req := new(adminservice.GetWorkflowExecutionRawHistoryV2Request)
+				page := new(adminservice.GetWorkflowExecutionRawHistoryV2Response)
+				if done != nil || event.ID != p.blocked.Load() || proto.Unmarshal(event.Request, req) != nil || proto.Unmarshal(event.Page, page) != nil {
+					p.unsafe.Store(true)
+					return
+				}
+				done = make(chan struct{})
+				select {
+				case p.pending <- rawRetry{done, nil, req, page}:
+				case <-ctx.Done():
+					return
+				}
+			case "cancel":
+				close(done)
+				done = nil
+			case "released":
+				p.released.Store(true)
+			case "unsafe":
+				p.unsafe.Store(true)
+			}
+		}
+	}()
+	return nil
+}
+
+func (r *rawProcess) stop() error {
+	if r.cmd == nil {
+		return nil
+	}
+	cmd := r.cmd
+	if err := cmd.Process.Kill(); err != nil {
+		return err
+	}
+	if cmd.Wait() == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		return fmt.Errorf("unexpected relay exit %v", cmd.ProcessState)
+	}
+	select {
+	case <-r.drained:
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("relay observations did not drain")
+	}
+	r.cmd = nil
+	fmt.Printf("raw exited relay pid=%d SIGKILL\n", cmd.Process.Pid)
+	return nil
+}
+
+// A forward repair can finish before the failback termination has travelled
+// in reverse. Record the first observation separately from eventual readiness.
+func (r *rawProcess) verifyReverse(ctx context.Context, standby *restoreCluster) error {
+	if len(standby.reverse.checks) != 1 {
+		return fmt.Errorf("expected one reverse history comparison")
+	}
+	fmt.Printf("reverse at failback pid=%d task=%d ack=%d\n", r.cmd.Process.Pid, r.task.Load(), r.ack.Load())
+	if os.Getenv("RAW_READINESS") == "true" {
+		return r.checkReconnect(ctx, standby)
+	}
+	client := adminservice.NewAdminServiceClient(standby.conn)
+	if err := awaitRestore(ctx, "reverse termination acknowledged and persisted", func(call context.Context) error {
+		id, ack := r.task.Load(), r.ack.Load()
+		if id <= 0 || ack <= id {
+			return fmt.Errorf("waiting for reverse termination task=%d ack=%d", id, ack)
+		}
+		shard, err := client.GetShard(call, &adminservice.GetShardRequest{ShardId: 1})
+		if err != nil {
+			return err
+		}
+		scopes := shard.GetShardInfo().GetQueueStates()[3].GetReaderStates()[1<<32|1].GetScopes()
+		if len(scopes) != 1 || scopes[0].GetRange().GetInclusiveMin().GetTaskId() <= id {
+			return fmt.Errorf("reverse reader has not covered %d", id)
+		}
+		standby.reverse.firstID.Store(id)
+		fmt.Printf("reverse covered pid=%d task=%d ack=%d persisted=%d\n", r.cmd.Process.Pid, id, ack, scopes[0].GetRange().GetInclusiveMin().GetTaskId())
+		return nil
+	}); err != nil {
+		return err
+	}
+	return standby.reverse.checks[0]()
+}
