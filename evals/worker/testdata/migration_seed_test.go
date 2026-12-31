@@ -38,7 +38,7 @@ func checkMigrationSeed(t *testing.T, ctx context.Context, db *pgx.Conn, ns, id 
 	names := []string{"migration-seed-a", "migration-seed-b", "migration-seed-c"}
 	var expected []*persist.TaskQueueUserData
 	for i, name := range append(names, "migration-seed-foreign") {
-		data := &persist.TaskQueueUserData{Clock: &clockpb.HybridLogicalClock{WallClock: 100 + int64(i), Version: int32(i+1), ClusterId: 1}}
+		data := &persist.TaskQueueUserData{Clock: &clockpb.HybridLogicalClock{WallClock: 100 + int64(i), Version: int32(i + 1), ClusterId: 1}}
 		raw, err := proto.Marshal(data)
 		require.NoError(t, err)
 		key := nsID

@@ -8,10 +8,14 @@ use temporal_persistence::{
     types::ListTaskQueueUserDataEntriesRequest,
 };
 use temporal_proto::temporal::{
-    api::workflowservice::v1::{DescribeNamespaceRequest, workflow_service_server::WorkflowService},
+    api::workflowservice::v1::{
+        DescribeNamespaceRequest, workflow_service_server::WorkflowService,
+    },
     server::api::{
         enums::v1::ReplicationTaskType,
-        replication::v1::{ReplicationTask, TaskQueueUserDataAttributes, replication_task::Attributes},
+        replication::v1::{
+            ReplicationTask, TaskQueueUserDataAttributes, replication_task::Attributes,
+        },
     },
 };
 use temporal_workflow::value;
@@ -54,16 +58,24 @@ impl Activities for Seed {
         ctx: ActivityContext,
         input: Option<Payloads>,
     ) -> Result<Option<Payloads>, Error> {
-        let invalid = || Error::application("invalid migration seed scope", "InvalidArgument", true);
+        let invalid =
+            || Error::application("invalid migration seed scope", "InvalidArgument", true);
         let [arg] = input.as_ref().map_or(&[][..], |p| p.payloads.as_slice()) else {
             return Err(invalid());
         };
         let mut params: Params = value::from_json(Some(arg)).map_err(|_| invalid())?;
         if params.namespace.is_empty() {
-            return Err(Error::application("namespace is required", "InvalidArgument", true));
+            return Err(Error::application(
+                "namespace is required",
+                "InvalidArgument",
+                true,
+            ));
         }
-        if name != SEED || ctx.info.is_local || params.namespace != ctx.info.namespace
-            || !(0..=1000).contains(&params.page_size) || !(0.0..=1000.0).contains(&params.rps)
+        if name != SEED
+            || ctx.info.is_local
+            || params.namespace != ctx.info.namespace
+            || !(0..=1000).contains(&params.page_size)
+            || !(0.0..=1000.0).contains(&params.rps)
         {
             return Err(invalid());
         }
@@ -87,28 +99,59 @@ impl Seed {
             namespace: params.namespace.clone(),
             ..Default::default()
         });
-        CallerInfo::background(&params.namespace, caller_type::PREEMPTABLE).apply(request.metadata_mut());
-        let namespace_id = self.frontend.describe_namespace(request).await
+        CallerInfo::background(&params.namespace, caller_type::PREEMPTABLE)
+            .apply(request.metadata_mut());
+        let namespace_id = self
+            .frontend
+            .describe_namespace(request)
+            .await
             .map_err(|e| crate::service_error(&e.into()))?
-            .into_inner().namespace_info
+            .into_inner()
+            .namespace_info
             .filter(|ns| ns.name == params.namespace && !ns.id.is_empty())
-            .ok_or_else(|| Error::application("invalid migration namespace identity", "InvalidArgument", true))?.id;
-        let bad_progress = || Error::application("failed to load previous heartbeat details", "TypeError", true);
+            .ok_or_else(|| {
+                Error::application(
+                    "invalid migration namespace identity",
+                    "InvalidArgument",
+                    true,
+                )
+            })?
+            .id;
+        let bad_progress = || {
+            Error::application(
+                "failed to load previous heartbeat details",
+                "TypeError",
+                true,
+            )
+        };
         let mut progress: Progress = match value::first(ctx.info.heartbeat_details.as_ref()) {
             Some(arg) => value::from_json(Some(arg)).map_err(|_| bad_progress())?,
             None => Progress::default(),
         };
-        let mut token = STANDARD.decode(progress.next_page_token.as_deref().unwrap_or_default())
+        let mut token = STANDARD
+            .decode(progress.next_page_token.as_deref().unwrap_or_default())
             .map_err(|_| bad_progress())?;
         let limiter = SimpleRateLimiter::new(params.rps, params.rps.ceil() as i64);
         loop {
-            limiter.wait_n(1, None).await.map_err(|e| Error::application(e.to_string(), "", false))?;
-            let page = self.tasks.list_task_queue_user_data_entries(&ListTaskQueueUserDataEntriesRequest {
-                namespace_id: namespace_id.clone(),
-                page_size: params.page_size,
-                next_page_token: token,
-            }).await.map_err(|e| crate::service_error(&e.into()))?;
-            for (index, (task_queue_name, entry)) in page.entries.into_iter().enumerate().skip(progress.index_in_page) {
+            limiter
+                .wait_n(1, None)
+                .await
+                .map_err(|e| Error::application(e.to_string(), "", false))?;
+            let page = self
+                .tasks
+                .list_task_queue_user_data_entries(&ListTaskQueueUserDataEntriesRequest {
+                    namespace_id: namespace_id.clone(),
+                    page_size: params.page_size,
+                    next_page_token: token,
+                })
+                .await
+                .map_err(|e| crate::service_error(&e.into()))?;
+            for (index, (task_queue_name, entry)) in page
+                .entries
+                .into_iter()
+                .enumerate()
+                .skip(progress.index_in_page)
+            {
                 // Go checkpoints the current index before publishing. A retry
                 // may repeat this entry, but must never skip an unpublished one.
                 progress.index_in_page = index;
@@ -123,7 +166,10 @@ impl Seed {
                     attributes: Some(Attributes::TaskQueueUserDataAttributes(attributes)),
                     ..Default::default()
                 };
-                self.queue.publish(&mut task.into()).await.map_err(|e| crate::service_error(&e.into()))?;
+                self.queue
+                    .publish(&mut task.into())
+                    .await
+                    .map_err(|e| crate::service_error(&e.into()))?;
             }
             token = page.next_page_token;
             if token.is_empty() {

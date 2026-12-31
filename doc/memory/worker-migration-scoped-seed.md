@@ -35,3 +35,10 @@ local activity dispatch for metadata, child completion signals, ShardedReplicate
 with History injection, remote Admin verification, shard release signals,
 and tests for worker loss and resumption mid-publish. This comparison does
 not exercise remote delivery, queue consumption or production authorization.
+
+[Actions 53039828033](https://github.com/auenkr/temporal-rs/actions/runs/53039828033)
+passed at 8436d1521. [Artifact 18359579309](https://github.com/auenkr/temporal-rs/actions/runs/53039828033/artifacts/18359579309)
+contains matching 43-row traces, histories and six verified queue messages
+per owner. Both routes returned InvalidArgument with "namespace is required"
+for empty input. The two additional Rust cross-namespace checks passed.
+The manual trigger is restored and the runner formatting patch is retained.
