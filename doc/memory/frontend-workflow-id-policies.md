@@ -67,3 +67,37 @@ Frontend. All four combinations recorded two signals and two updates on
 their respective workflows. No further production mismatch was observed.
 These are sequential retries with default deduplication and termination,
 not concurrent calls or replays of an incomplete update.
+
+## Concurrent Update-with-Start after acceptance
+
+Use `EVALS_HELD_UPDATE=true` with the PostgreSQL terminal business-ID
+matrix and default dynamic config. The opt-in eval uses a dedicated queue
+and a Go SDK worker for each Frontend. Start uses FAIL so a missed
+deduplication path cannot silently fall back to USE_EXISTING.
+
+1. Wait for ACCEPTED on the initial ExecuteMultiOperation. The increment
+   handler blocks on a release signal. Keep the start request ID, workflow
+   ID and update ID fixed and change only the wait stage to COMPLETED.
+2. Send four calls on a separate gRPC connection with automatic retries
+   disabled. After all four outbound payloads, read history and require
+   one acceptance for that update and no completion. Require the first
+   inbound header or payload of every retry after the release signal call
+   begins. This proves overlap at the client transport and leaves server
+   scheduling and lock acquisition order unmeasured.
+3. Each retry must report the same running execution, Started=false,
+   the initial update reference and a completed counter value of one.
+   Finish the workflow separately, check its result and replay against
+   the closed execution. Compare all update outcomes to the single
+   persisted completion and its accepted event ID. Check one execution
+   row with matching current run, creator request ID, completed status
+   and next event ID in disposable PostgreSQL.
+
+The two Frontends run in sequence on each History implementation. Each
+burst targets one Frontend. The creator is already accepted before the
+burst and the workflow stays open until all four retries return.
+
+[Focused run 52998572067](https://github.com/auenkr/temporal-rs/actions/runs/52998572067)
+used verification commit `f136f5921` and candidate `335c45a5d`.
+Go History job 164098745577 and Rust History job 164098745931 passed
+through both Frontends. All four combinations passed the overlap, SQL,
+single outcome and closed replay checks. No production fix was indicated.
