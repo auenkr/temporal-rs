@@ -51,18 +51,33 @@ mod heartbeat_boundary {
                 _ if extra => 6,
                 _ => 5,
             };
-            let retained = available_ms <= 6077 || (extra && available_ms <= 9000 && case != "slow_reply");
+            let retained =
+                available_ms <= 6077 || (extra && available_ms <= 9000 && case != "slow_reply");
             let expected = [0, 467, 1113, 2638, 6077, 9000];
             assert_eq!(times, expected[..count], "{case}");
             assert_eq!(saved.get(), if retained { 6 } else { 2 }, "{case}");
             assert_eq!(result.is_ok(), retained, "{case}");
             if let Err(error) = result {
-                let code = if case == "terminal" { Code::NotFound } else { Code::DeadlineExceeded };
+                let code = if case == "terminal" {
+                    Code::NotFound
+                } else {
+                    Code::DeadlineExceeded
+                };
                 assert_eq!(Code::from(error.status().code), code);
             }
             let elapsed = start.elapsed().as_millis();
-            assert_eq!(elapsed, if retained || case == "terminal" { times[count - 1] } else { 10000 });
-            println!("boundary candidate={candidate} case={case} sends={count} saved={} elapsed_ms={elapsed} times={times:?}", saved.get());
+            assert_eq!(
+                elapsed,
+                if retained || case == "terminal" {
+                    times[count - 1]
+                } else {
+                    10000
+                }
+            );
+            println!(
+                "boundary candidate={candidate} case={case} sends={count} saved={} elapsed_ms={elapsed} times={times:?}",
+                saved.get()
+            );
         }
     }
 }

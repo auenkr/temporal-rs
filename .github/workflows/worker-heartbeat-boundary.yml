@@ -1,7 +1,5 @@
 name: Worker heartbeat deadline experiment
 on:
-  push:
-    branches: [wip/dec31-heartbeat-boundary-ae77c060f]
   workflow_dispatch:
 permissions:
   contents: read
