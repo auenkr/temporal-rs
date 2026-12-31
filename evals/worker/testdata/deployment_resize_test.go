@@ -3,11 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
- "encoding/json"
- "encoding/hex"
- "go.temporal.io/sdk/activity"
 	"fmt"
+	"go.temporal.io/sdk/activity"
 	"io"
 	"net"
 	"os"
@@ -78,33 +78,70 @@ func (p *launchProvider) resize(c net.Conn, owner, size string) error {
 // The single loopback provider serializes requests. Capacity and committed
 // receipts move together in one rename, even when the reply is lost.
 func (p *launchProvider) guardResize(c net.Conn, owner, frame string) error {
- path:=p.root+".guard"
- state:=struct{Size string; Receipts map[string]string}{Receipts:make(map[string]string)}
- data,err:=os.ReadFile(path)
- if err==nil {if err=json.Unmarshal(data,&state);err!=nil{return err}} else if !os.IsNotExist(err){return err}
- if owner=="guard-status" {_,err=fmt.Fprintln(c,state.Size);return err}
- before:=state.Size
- result:="commit"
- var fields []string
- if owner=="guard-newer" && frame=="4" {state.Size=frame} else {
- raw,err:=hex.DecodeString(frame)
- if err!=nil || json.Unmarshal(raw,&fields)!=nil || len(fields)!=6 || fields[0]=="" || fields[1]!="eval-resize" || fields[2]=="" || fields[3]=="" || (fields[4]!="7" && fields[4]!="2"){return errors.New("invalid guarded resize")}
- key,_:=json.Marshal(fields[:4])
- if size,ok:=state.Receipts[string(key)];ok {
- if size!=fields[4]{return errors.New("conflicting receipt")}
- result="duplicate"
- } else {state.Receipts[string(key)]=fields[4];state.Size=fields[4]}
- }
- if result=="commit" {
- data,err=json.Marshal(state);if err!=nil{return err}
- if err=os.WriteFile(path+".tmp",data,0600);err!=nil{return err}
- if err=os.Rename(path+".tmp",path);err!=nil{return err}
- }
- f,err:=os.OpenFile(filepath.Join(os.Getenv("RESULTS"),"resize-guard.tsv"),os.O_CREATE|os.O_APPEND|os.O_WRONLY,0600);if err!=nil{return err};defer f.Close()
- if _,err=fmt.Fprintf(f,"%s\t%v\t%s\t%s\t%s\n",owner,fields,before,state.Size,result);err!=nil{return err}
- // Fault selection only. Neither attempt nor the label controls deduplication.
- if len(fields)==6 && fields[3]==fields[4] && fields[5]=="1" {return nil}
- _,err=fmt.Fprintln(c,"ok");return err
+	path := p.root + ".guard"
+	state := struct {
+		Size     string
+		Receipts map[string]string
+	}{Receipts: make(map[string]string)}
+	data, err := os.ReadFile(path)
+	if err == nil {
+		if err = json.Unmarshal(data, &state); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if owner == "guard-status" {
+		_, err = fmt.Fprintln(c, state.Size)
+		return err
+	}
+	before := state.Size
+	result := "commit"
+	var fields []string
+	if owner == "guard-newer" && frame == "4" {
+		state.Size = frame
+	} else {
+		raw, err := hex.DecodeString(frame)
+		if err != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 6 || fields[0] == "" || fields[1] != "eval-resize" || fields[2] == "" || fields[3] == "" || (fields[4] != "7" && fields[4] != "2") {
+			return errors.New("invalid guarded resize")
+		}
+		key, _ := json.Marshal(fields[:4])
+		if size, ok := state.Receipts[string(key)]; ok {
+			if size != fields[4] {
+				return errors.New("conflicting receipt")
+			}
+			result = "duplicate"
+		} else {
+			state.Receipts[string(key)] = fields[4]
+			state.Size = fields[4]
+		}
+	}
+	if result == "commit" {
+		data, err = json.Marshal(state)
+		if err != nil {
+			return err
+		}
+		if err = os.WriteFile(path+".tmp", data, 0600); err != nil {
+			return err
+		}
+		if err = os.Rename(path+".tmp", path); err != nil {
+			return err
+		}
+	}
+	f, err := os.OpenFile(filepath.Join(os.Getenv("RESULTS"), "resize-guard.tsv"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err = fmt.Fprintf(f, "%s\t%v\t%s\t%s\t%s\n", owner, fields, before, state.Size, result); err != nil {
+		return err
+	}
+	// Fault selection only. Neither attempt nor the label controls deduplication.
+	if len(fields) == 6 && fields[3] == fields[4] && fields[5] == "1" {
+		return nil
+	}
+	_, err = fmt.Fprintln(c, "ok")
+	return err
 }
 
 type fixtureSet string
@@ -120,13 +157,16 @@ func (f fixtureSet) UpdateWorkerSetSize(ctx context.Context, rc cp.RequestContex
 	if cfg["service"] != "fixture" || rc.DeploymentName != "demo" {
 		return errors.New("bad scope")
 	}
-	request:=fmt.Sprintf("go-set %d", size)
- if cfg["receipts"]=="enabled" {
- info:=activity.GetInfo(ctx)
- raw,err:=json.Marshal([]string{info.WorkflowNamespace,info.WorkflowExecution.ID,info.WorkflowExecution.RunID,info.ActivityID,fmt.Sprint(size),fmt.Sprint(info.Attempt)})
- if err!=nil{return err};request="go-guard "+hex.EncodeToString(raw)
- }
- reply, err := setRequest(string(f),request)
+	request := fmt.Sprintf("go-set %d", size)
+	if cfg["receipts"] == "enabled" {
+		info := activity.GetInfo(ctx)
+		raw, err := json.Marshal([]string{info.WorkflowNamespace, info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.ActivityID, fmt.Sprint(size), fmt.Sprint(info.Attempt)})
+		if err != nil {
+			return err
+		}
+		request = "go-guard " + hex.EncodeToString(raw)
+	}
+	reply, err := setRequest(string(f), request)
 	if errors.Is(err, io.EOF) {
 		return errors.New("ambiguous resize")
 	}
@@ -151,9 +191,12 @@ func setRequest(endpoint, request string) (string, error) {
 	return bufio.NewReader(c).ReadString('\n')
 }
 func resizeDriver(ctx workflow.Context, stale bool) error {
-	guard:=workflow.GetInfo(ctx).WorkflowType.Name=="EvalReceiptDriver"
- config:=map[string]string{"service":"fixture"};if guard{config["receipts"]="enabled"}
- cfg, err := sdk.PreferProtoDataConverter.ToPayload(config)
+	guard := workflow.GetInfo(ctx).WorkflowType.Name == "EvalReceiptDriver"
+	config := map[string]string{"service": "fixture"}
+	if guard {
+		config["receipts"] = "enabled"
+	}
+	cfg, err := sdk.PreferProtoDataConverter.ToPayload(config)
 	if err != nil {
 		return err
 	}
@@ -167,29 +210,31 @@ func resizeDriver(ctx workflow.Context, stale bool) error {
 		if err = workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, opts), "UpdateWorkerSetSize", &req).Get(ctx, nil); err != nil {
 			return err
 		}
- if guard {
- opts.ActivityID="later-"+fmt.Sprint(size)
- if err=workflow.ExecuteActivity(workflow.WithActivityOptions(ctx,opts),"UpdateWorkerSetSize",&req).Get(ctx,nil);err!=nil{return err}
- }
- }
- return nil
+		if guard {
+			opts.ActivityID = "later-" + fmt.Sprint(size)
+			if err = workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, opts), "UpdateWorkerSetSize", &req).Get(ctx, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
-func receiptDriver(ctx workflow.Context, stale bool) error {return resizeDriver(ctx,stale)}
+func receiptDriver(ctx workflow.Context, stale bool) error { return resizeDriver(ctx, stale) }
 func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string, p *launchProvider) {
 	driver := worker.New(c, "eval-resize-driver", worker.Options{LocalActivityWorkerOnly: true})
 	opts := workflow.RegisterOptions{Name: "EvalResizeDriver"}
 	driver.RegisterWorkflowWithOptions(resizeDriver, opts)
-	guardOpts:=workflow.RegisterOptions{Name:"EvalReceiptDriver"}
- driver.RegisterWorkflowWithOptions(receiptDriver,guardOpts)
- require.NoError(t, driver.Start())
+	guardOpts := workflow.RegisterOptions{Name: "EvalReceiptDriver"}
+	driver.RegisterWorkflowWithOptions(receiptDriver, guardOpts)
+	require.NoError(t, driver.Start())
 	defer driver.Stop()
 	cp.RegisterComputeProvider("eval-set", func(context.Context, *dynamicconfig.Collection) (cp.ComputeProvider, error) {
 		return fixtureSet(p.endpoint), nil
 	})
 	for _, stale := range []bool{false, true} {
 		resizeCase(t, ctx, c, servers, ns, p, opts, stale)
- }
- resizeCase(t,ctx,c,servers,ns,p,guardOpts,true)
+	}
+	resizeCase(t, ctx, c, servers, ns, p, guardOpts, true)
 }
 
 func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string, p *launchProvider, opts workflow.RegisterOptions, stale bool) {
@@ -197,10 +242,13 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 	if stale {
 		name = "resize-stale"
 	}
-	guard:=opts.Name=="EvalReceiptDriver"
- read,write:="status fixture","newer 4"
- if guard{name="resize-guard";read,write="guard-status fixture","guard-newer 4"}
- run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize", WorkflowIDReusePolicy: e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: 2 * time.Minute}, opts.Name, stale)
+	guard := opts.Name == "EvalReceiptDriver"
+	read, write := "status fixture", "newer 4"
+	if guard {
+		name = "resize-guard"
+		read, write = "guard-status fixture", "guard-newer 4"
+	}
+	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize", WorkflowIDReusePolicy: e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: 2 * time.Minute}, opts.Name, stale)
 	require.NoError(t, err)
 	status := func(size string) {
 		reply, err := setRequest(p.endpoint, read)
@@ -260,10 +308,11 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 		expected += "rust-set\t7\ttrue\nnewer\t4\ttrue\ngo-set\t7\ttrue\ngo-set\t2\ttrue\nnewer\t4\ttrue\nrust-set\t2\ttrue\n"
 	}
 	require.Equal(t, expected, string(trace))
- if guard {
- got,err:=os.ReadFile(filepath.Join(os.Getenv("RESULTS"),"resize-guard.tsv"));require.NoError(t,err)
- prefix:=ns+" "+run.GetID()+" "+run.GetRunID()
- require.Equal(t,fmt.Sprintf(`rust-guard	[%[1]s 7 7 1]		7	commit
+	if guard {
+		got, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "resize-guard.tsv"))
+		require.NoError(t, err)
+		prefix := ns + " " + run.GetID() + " " + run.GetRunID()
+		require.Equal(t, fmt.Sprintf(`rust-guard	[%[1]s 7 7 1]		7	commit
 guard-newer	[]	7	4	commit
 go-guard	[%[1]s 7 7 2]	4	4	duplicate
 go-guard	[%[1]s later-7 7 1]	4	7	commit
@@ -271,8 +320,8 @@ go-guard	[%[1]s 2 2 1]	7	2	commit
 guard-newer	[]	2	4	commit
 rust-guard	[%[1]s 2 2 2]	4	4	duplicate
 rust-guard	[%[1]s later-2 2 1]	4	2	commit
-`,prefix),string(got))
- }
+`, prefix), string(got))
+	}
 	hist := &h.History{}
 	it := c.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	var owners []string
@@ -282,25 +331,38 @@ rust-guard	[%[1]s later-2 2 1]	4	2	commit
 		hist.Events = append(hist.Events, ev)
 		require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
 		if a := ev.GetActivityTaskStartedEventAttributes(); a != nil {
-			if guard && len(owners)%2==1 {require.EqualValues(t,1,a.Attempt);require.Nil(t,a.LastFailure)} else {
- require.EqualValues(t, 2, a.Attempt)
-			require.Equal(t, "UpdateWorkerSetSizeFailed", a.GetLastFailure().GetApplicationFailureInfo().GetType())
-			require.False(t, a.GetLastFailure().GetApplicationFailureInfo().GetNonRetryable())
+			if guard && len(owners)%2 == 1 {
+				require.EqualValues(t, 1, a.Attempt)
+				require.Nil(t, a.LastFailure)
+			} else {
+				require.EqualValues(t, 2, a.Attempt)
+				require.Equal(t, "UpdateWorkerSetSizeFailed", a.GetLastFailure().GetApplicationFailureInfo().GetType())
+				require.False(t, a.GetLastFailure().GetApplicationFailureInfo().GetNonRetryable())
 			}
- owners = append(owners, a.Identity)
+			owners = append(owners, a.Identity)
 		}
 	}
-	rustOwner:=fmt.Sprintf("temporal-system@rust-worker-%d@%s-controller", servers.PIDs()["worker"], ns)
- want:=[]string{"go-resize",rustOwner};if guard{want=[]string{"go-resize","go-resize",rustOwner,rustOwner}}
- require.Equal(t,want,owners)
+	rustOwner := fmt.Sprintf("temporal-system@rust-worker-%d@%s-controller", servers.PIDs()["worker"], ns)
+	want := []string{"go-resize", rustOwner}
+	if guard {
+		want = []string{"go-resize", "go-resize", rustOwner, rustOwner}
+	}
+	require.Equal(t, want, owners)
 	data, err := proto.Marshal(hist)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), name+".pb"), data, 0600))
 	replay := worker.NewWorkflowReplayer()
-	if guard{replay.RegisterWorkflowWithOptions(receiptDriver,opts)}else{replay.RegisterWorkflowWithOptions(resizeDriver, opts)}
+	if guard {
+		replay.RegisterWorkflowWithOptions(receiptDriver, opts)
+	} else {
+		replay.RegisterWorkflowWithOptions(resizeDriver, opts)
+	}
 	require.NoError(t, replay.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), hist))
-	if guard{t.Logf("guarded resize owners=%v retained=4,4 later=7,2 replay=passed",owners);return}
- if stale {
+	if guard {
+		t.Logf("guarded resize owners=%v retained=4,4 later=7,2 replay=passed", owners)
+		return
+	}
+	if stale {
 		t.Logf("stale resize owners=%v observed=7,4,7,2,4,2 replay=passed", owners)
 		return
 	}
