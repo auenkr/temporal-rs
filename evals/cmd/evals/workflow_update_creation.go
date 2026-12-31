@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -32,6 +34,8 @@ func raceUpdateCreation(ctx context.Context, clients []wf.WorkflowServiceClient,
 		err   error
 	}
 	results := make(chan result, calls)
+	rustFirst := os.Getenv("EVALS_UPDATE_RUST_FIRST") == "true"
+	const leader = 1 // Odd callers use the Rust listener.
 	gate := make(chan struct{})
 	var timings [calls]startTiming
 	origin := time.Now()
@@ -42,7 +46,13 @@ func raceUpdateCreation(ctx context.Context, clients []wf.WorkflowServiceClient,
 			request := proto.CloneOf(req)
 			index := i % 2
 			var remote peer.Peer
-			<-gate
+			if !rustFirst || i != leader {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return
+				}
+			}
 			resp, err := clients[index].ExecuteMultiOperation(call, request, grpc.Peer(&remote))
 			if err == nil && (remote.Addr == nil || remote.Addr.String() != addresses[index]) {
 				err = fmt.Errorf("unexpected peer %v", remote.Addr)
@@ -50,7 +60,13 @@ func raceUpdateCreation(ctx context.Context, clients []wf.WorkflowServiceClient,
 			results <- result{i, resp, err}
 		}()
 	}
-	close(gate)
+	expected := calls
+	if rustFirst {
+		expected = 1
+	} else {
+		close(gate)
+	}
+	var prefix *historypb.History
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	exec := &commonpb.WorkflowExecution{WorkflowId: req.Operations[0].GetStartWorkflow().WorkflowId}
@@ -68,7 +84,7 @@ func raceUpdateCreation(ctx context.Context, clients []wf.WorkflowServiceClient,
 				sent++
 			}
 		}
-		if sent != calls {
+		if sent != expected {
 			continue
 		}
 		h, err := fullLocalHistory(ctx, clients[0], req.Namespace, exec)
@@ -85,6 +101,19 @@ func raceUpdateCreation(ctx context.Context, clients []wf.WorkflowServiceClient,
 		exec.RunId = h.Events[0].GetWorkflowExecutionStartedEventAttributes().GetFirstExecutionRunId()
 		if exec.RunId == "" {
 			return nil, fmt.Errorf("missing initial run: %v", h)
+		}
+		if expected == 1 {
+			// Creation is ordered, but Rust is still waiting for acceptance.
+			// Both Frontends must see its run before any follower can send.
+			prefix = h
+			expected = calls
+			fmt.Printf("Rust first observed by both Frontends before followers events=2 run=%s\n", exec.RunId)
+			exec.RunId = "" // Resolve current independently again after all sends.
+			close(gate)
+			continue
+		}
+		if prefix != nil && !proto.Equal(prefix, h) {
+			return nil, fmt.Errorf("followers changed unpolled history: %v -> %v", prefix, h)
 		}
 		break
 	}
@@ -108,6 +137,9 @@ func raceUpdateCreation(ctx context.Context, clients []wf.WorkflowServiceClient,
 			return nil, fmt.Errorf("initial run mismatch: %v", r.resp)
 		}
 		if s.GetStarted() {
+			if rustFirst && r.index != leader {
+				return nil, fmt.Errorf("caller %d created instead of the gated Rust leader", r.index)
+			}
 			if winner != nil || s.GetFirstExecutionRunId() != exec.RunId {
 				return nil, fmt.Errorf("unexpected creator: %v %v", winner, r.resp)
 			}
@@ -124,6 +156,6 @@ func raceUpdateCreation(ctx context.Context, clients []wf.WorkflowServiceClient,
 		!proto.Equal(winner.Responses[0].GetStartWorkflow().GetLink(), duplicate.Responses[0].GetStartWorkflow().GetLink()) {
 		return nil, fmt.Errorf("creator and attached update differ: %v %v", winner, duplicate)
 	}
-	fmt.Printf("Initial Update-with-Start go=2 rust=2 overlap=4 pre_accept_events=2 started=1 attached=3 creator=%s run=%s\n", creator, exec.RunId)
+	fmt.Printf("Initial Update-with-Start go=2 rust=2 overlap=4 pre_accept_events=2 started=1 attached=3 creator=%s run=%s rust_first=%t\n", creator, exec.RunId, rustFirst)
 	return winner, nil
 }
