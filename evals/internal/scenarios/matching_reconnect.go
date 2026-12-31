@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -53,6 +54,20 @@ func (e *Env) prepareReconnect(ctx context.Context, route func(string, string, s
 		return nil, err
 	}
 	return p, nil
+}
+
+// Alternate an untouched queue with one that already forwarded a poll before
+// drain. The latter must have a root receipt and a clean empty cancellation.
+func (p *reconnectProbe) preload(ctx context.Context, root, child matching.MatchingServiceClient) error {
+	trial := os.Getenv("MATCHING_RECONNECT_TRIAL")
+	if trial != "2" && trial != "4" {
+		return nil
+	}
+	probe := pollProbe{root, p.env.Namespace, p.ns, &tq.TaskQueue{Name: p.queue, Kind: enums.TASK_QUEUE_KIND_NORMAL}, enums.TASK_QUEUE_TYPE_WORKFLOW}
+	from := probe
+	from.service = child
+	from.queue = &tq.TaskQueue{Name: "/_sys/" + p.queue + "/1", Kind: enums.TASK_QUEUE_KIND_NORMAL}
+	return endForwardedPoll(ctx, probe, from, 1, true)
 }
 
 func (p *reconnectProbe) measure(ctx context.Context, control *pollClient, child matching.MatchingServiceClient, pair string, drain time.Time) error {
@@ -130,8 +145,8 @@ func (p *reconnectProbe) measure(ctx context.Context, control *pollClient, child
 		if obs.err != nil {
 			return obs.err
 		}
-		fmt.Printf("reconnect pair=%s submit_ms=%d accepted_ms=%d poll_ms=%d observed_ms=%d first_within_5s=%t polls=%d receipt_ms=%d since_join_ms=%d interruption_ms=%d starts=1\n",
-			pair, submitted.Sub(joined).Milliseconds(), accepted.Sub(joined).Milliseconds(), firstPoll.Sub(joined).Milliseconds(), obs.at.Sub(joined).Milliseconds(),
+		fmt.Printf("reconnect pair=%s trial=%s marker_at_acceptance=%t submit_ms=%d accepted_ms=%d poll_ms=%d observed_ms=%d first_within_5s=%t polls=%d receipt_ms=%d since_join_ms=%d interruption_ms=%d starts=1\n",
+			pair, os.Getenv("MATCHING_RECONNECT_TRIAL"), marker == nil, submitted.Sub(joined).Milliseconds(), accepted.Sub(joined).Milliseconds(), firstPoll.Sub(joined).Milliseconds(), obs.at.Sub(joined).Milliseconds(),
 			attempt == 1 && received.Sub(accepted) <= livePollLimit, attempt, received.Sub(start).Milliseconds(), received.Sub(joined).Milliseconds(), received.Sub(drain).Milliseconds())
 		return nil
 	}

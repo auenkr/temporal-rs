@@ -305,6 +305,9 @@ jobs:
           test "${{ inputs.matching_scale_crash }}" != true
           test "${{ inputs.matching_trace }}" != true
           echo MATCHING_POLL_METRICS=true >> "$GITHUB_ENV"
+          if [[ "$EVALS_SCENARIO" == matching_eviction && "$ITERATIONS" == 4 ]]; then
+            echo MATCHING_RECONNECT_TRIAL=1 >> "$GITHUB_ENV"
+          fi
           echo DYNAMIC_CONFIG=config/matching-poll-metrics.yaml >> "$GITHUB_ENV"
       - name: Select managed partition drain
         if: inputs.matching_scale_down || inputs.matching_scale_crash

@@ -240,6 +240,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 				return err
 			}
 			defer early.env.Close()
+			if err := early.preload(ctx, hosts[rootAddr], hosts[childAddr]); err != nil {
+				return fmt.Errorf("early queue preload: %w", err)
+			}
 		}
 		// The primary's counters span the entire handover.
 		previous := peer.PIDs()["matching"]
