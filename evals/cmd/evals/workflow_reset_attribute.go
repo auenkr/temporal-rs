@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
@@ -39,6 +40,12 @@ func resetPublicEvidence(ctx context.Context, reader resetEvidenceReader, req *w
 	base := req.WorkflowExecution
 	if base == nil || uuid.Validate(base.WorkflowId) != nil || base.RunId == "" || req.RequestId == "" {
 		return evidence, fmt.Errorf("expected explicit fixture IDs")
+	}
+	// Space sequential visibility reads across the controls and fault cases.
+	select {
+	case <-ctx.Done():
+		return evidence, ctx.Err()
+	case <-time.After(400 * time.Millisecond):
 	}
 	// The isolated fixture has three runs and short histories. Fail closed
 	// on a partial result instead of treating it as a unique observation.
