@@ -202,12 +202,23 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 			return err
 		}
 		defer client.conn.Close()
-		if err := client.forwardedRound(ctx, hosts[second], id); err != nil {
-			return err
-		}
-		for _, role := range []string{"root", "child"} {
-			if err := client.comparePollMetrics(ctx, pollPair, "go-go", role, 0); err != nil {
-				return fmt.Errorf("%s %s: %w", pollPair, role, err)
+		for phase := range 4 {
+			if phase%2 == 0 {
+				for _, kind := range polledTypes {
+					root := pollProbe{hosts[primary], e.Namespace, id, client.queue(), kind}
+					child := pollProbe{hosts[second], e.Namespace, id, client.queue(), kind}
+					child.queue.Name = "/_sys/" + name + "/1"
+					if err := endForwardedPoll(ctx, root, child, phase+1, phase == 2); err != nil {
+						return fmt.Errorf("%s phase %d %s: %w", pollPair, phase, kind, err)
+					}
+				}
+			} else if err := client.forwardedRound(ctx, hosts[second], id); err != nil {
+				return fmt.Errorf("%s replacement phase %d: %w", pollPair, phase, err)
+			}
+			for _, role := range []string{"root", "child"} {
+				if err := client.comparePollMetrics(ctx, pollPair, "go-go", role, phase); err != nil {
+					return fmt.Errorf("%s %s phase %d: %w", pollPair, role, phase, err)
+				}
 			}
 		}
 		return nil
