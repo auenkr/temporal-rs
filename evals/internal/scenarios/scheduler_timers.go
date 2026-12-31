@@ -72,7 +72,8 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 	if cancelOther {
 		policy = enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER
 	}
-	terminateOther := name == "scheduler_timer_terminate"
+	restartTermination := name == "scheduler_timer_terminate_restart"
+	terminateOther := name == "scheduler_timer_terminate" || restartTermination
 	if terminateOther {
 		policy = enumspb.SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER
 	}
@@ -238,6 +239,8 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
 					return err
 				}
+			} else if restartTermination {
+				fmt.Printf("scheduler termination recovery owner=%s pid=%d leader=%s\n", owner, env.Cluster.PIDs()["history"], runs[0])
 			} else if err := check(handoffTick); err != nil {
 				return err
 			} else if len(waiters) > 0 {
@@ -254,13 +257,15 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 			}
 			for tick := index*handoffTick + 1; tick <= releaseTick+1; tick++ {
 				at := first.Add(time.Duration(tick-1) * timerInterval)
-				if err := eventually(ctx, 4*time.Second, func() error { return armed(at) }); err != nil {
-					return err
-				}
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(time.Until(at)):
+				if !restartTermination || tick != 2 {
+					if err := eventually(ctx, 4*time.Second, func() error { return armed(at) }); err != nil {
+						return err
+					}
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(time.Until(at)):
+					}
 				}
 				if err := eventually(ctx, 15*time.Second, func() error { return check(tick) }); err != nil {
 					return err
@@ -288,6 +293,17 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				}
 				fmt.Printf("scheduler timers from=%s to=%s owner=%s tick=%d at=%s remaining=%d runs=%v\n", owners[0], owners[1], owner, tick, at.Format(time.RFC3339), max(budget-tick, 0), runs)
 				if index == 0 && tick == handoffTick {
+					if restartTermination {
+						if err := armed(at.Add(timerInterval)); err != nil {
+							return err
+						}
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-time.After(time.Until(at.Add(timerInterval - 3*time.Second))):
+						}
+						return crashPendingTermination(ctx, env, ns, id, runs[0])
+					}
 					return armed(at.Add(timerInterval))
 				}
 			}

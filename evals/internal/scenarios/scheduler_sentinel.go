@@ -62,7 +62,11 @@ func schedulerScenario(original, name string) Scenario {
 			}, &schedulepb.ScheduleInfo{CreateTime: timestamppb.New(now)}, &schedulespb.InternalState{Namespace: env.Namespace, NamespaceId: namespaceID, ScheduleId: id, LastProcessedTime: timestamppb.New(now)}, nil, nil, now)
 		}
 		run := func(owner string, check func(schedulerpb.SchedulerServiceClient) error) error {
-			if name != "scheduler_update_times" && name != "scheduler_public_trace" && name != "scheduler_delete_guards" && name != "scheduler_id_reuse" && name != "scheduler_public_id_reuse" {
+			if name == "scheduler_timer_terminate_restart" && env.Cluster.PIDs()["history"] == 0 {
+				if err := env.Cluster.RecoverHistory(ctx, owner); err != nil {
+					return err
+				}
+			} else if name != "scheduler_update_times" && name != "scheduler_public_trace" && name != "scheduler_delete_guards" && name != "scheduler_id_reuse" && name != "scheduler_public_id_reuse" {
 				if err := env.Cluster.SwapHistory(ctx, owner); err != nil {
 					return err
 				}
@@ -83,14 +87,14 @@ func schedulerScenario(original, name string) Scenario {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
 		switch name {
-		case "scheduler_pending_timers", "scheduler_timer_restart", "scheduler_timer_overlap", "scheduler_timer_full", "scheduler_timer_queued", "scheduler_timer_all", "scheduler_timer_all_limited", "scheduler_timer_all_mixed", "scheduler_timer_cancel", "scheduler_timer_cancel_restart", "scheduler_timer_cancel_pending", "scheduler_timer_terminate":
+		case "scheduler_pending_timers", "scheduler_timer_restart", "scheduler_timer_overlap", "scheduler_timer_full", "scheduler_timer_queued", "scheduler_timer_all", "scheduler_timer_all_limited", "scheduler_timer_all_mixed", "scheduler_timer_cancel", "scheduler_timer_cancel_restart", "scheduler_timer_cancel_pending", "scheduler_timer_terminate", "scheduler_timer_terminate_restart":
 			interval = timerInterval
 			pairs := [][2]string{{original, original}}
-			if name != "scheduler_timer_restart" && name != "scheduler_timer_cancel_restart" && name != "scheduler_timer_full" && name != "scheduler_timer_all_limited" && original == cluster.Rust {
+			if name != "scheduler_timer_restart" && name != "scheduler_timer_cancel_restart" && name != "scheduler_timer_terminate_restart" && name != "scheduler_timer_full" && name != "scheduler_timer_all_limited" && original == cluster.Rust {
 				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}}
 			}
 			prefix := "chain-timers-"
-			if name == "scheduler_timer_terminate" {
+			if name == "scheduler_timer_terminate" || name == "scheduler_timer_terminate_restart" {
 				prefix += "terminate-"
 			} else if name == "scheduler_timer_cancel" || name == "scheduler_timer_cancel_restart" || name == "scheduler_timer_cancel_pending" {
 				prefix += "cancel-"
