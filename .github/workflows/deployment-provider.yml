@@ -129,11 +129,28 @@ jobs:
           for phase in first restart distinct; do
             export PHASE="$phase" INTENT=launch-a
             if [[ $phase == distinct ]]; then export INTENT=launch-b; fi
-            "$RUNNER_TEMP/activity" -test.v
+            "$RUNNER_TEMP/activity" -test.v -test.run ^TestRestart$
             "$RUNNER_TEMP/consumer" | tee -a ../contract/identity.txt
           done
           "$RUNNER_TEMP/consumer" | tee -a ../contract/identity.txt
           tail -1 ../contract/identity.txt | grep -F 'new_keyed_effects=0 total_keyed_effects=2'
+          export SCHEDULE="$PWD/../contract/schedule" TRACE="$PWD/../contract/envelopes.tsv"
+          unset INTENT
+          mkdir "$SCHEDULE" launch-effects
+          "$RUNNER_TEMP/activity" -test.v -test.run ^TestLaunchSchedule$
+          cmp "$SCHEDULE/first" "$SCHEDULE/restart"
+          jq -e -s '.[0][0:3] == .[1][0:3] and .[0][3] != .[1][3]' "$SCHEDULE/first" "$SCHEDULE/distinct"
+          # Only the disposable provider opts into the event envelope.
+          sed -i '/InvocationType:.*types.InvocationTypeEvent/a\        Payload: launchPayload(),' "$provider/aws_lambda.go"
+          go test -c -o "$RUNNER_TEMP/keyed" ./identity
+          for phase in first restart distinct; do
+            PHASE="$phase" "$RUNNER_TEMP/keyed" -test.v -test.run ^TestRestart$
+          done
+          rustfmt +stable --edition 2024 ../rust/evals/controller_launch.rs
+          (cd .. && git diff -- rust/evals/controller_launch.rs >> contract/format.patch)
+          rustc +stable --edition 2024 ../rust/evals/controller_launch.rs -o "$RUNNER_TEMP/launch"
+          "$RUNNER_TEMP/launch" | tee ../contract/launch.txt | grep -F 'new_effects=2'
+          "$RUNNER_TEMP/launch" | tee -a ../contract/launch.txt | grep -F 'new_effects=0'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

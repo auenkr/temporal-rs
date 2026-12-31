@@ -1,6 +1,13 @@
 package identity
 
 import (
+ "context"
+ "encoding/json"
+ "errors"
+ "time"
+ "go.temporal.io/sdk/activity"
+ "go.temporal.io/sdk/temporal"
+ "go.temporal.io/sdk/workflow"
 	"os"
 	"testing"
 
@@ -47,4 +54,34 @@ func TestRestart(t *testing.T) {
 	require.NoError(t, dcvt.FromPayload(&input, &req))
 	_, err = env.ExecuteActivity(activities.InvokeWorker, &req)
 	require.NoError(t, err)
+}
+
+// Capture real SDK retry metadata before handing the input to fresh processes.
+func TestLaunchSchedule(t *testing.T) {
+ var suite testsuite.WorkflowTestSuite
+ env:=suite.NewTestWorkflowEnvironment()
+ capture:=func(ctx context.Context) error {
+  info:=activity.GetInfo(ctx)
+  phase:="distinct"
+  if info.ActivityID=="launch-1" {
+   phase="first"
+   if info.Attempt==2 {phase="restart"}
+  }
+  fields:=[4]string{info.WorkflowNamespace,info.WorkflowExecution.ID,info.WorkflowExecution.RunID,info.ActivityID}
+  for _,v:=range fields {if v=="" {return errors.New("missing identity")}}
+  raw,err:=json.Marshal(fields)
+  if err!=nil{return err}
+  if err=os.WriteFile(os.Getenv("SCHEDULE")+"/"+phase,raw,0600);err!=nil{return err}
+  if phase=="first" {return errors.New("simulate lost completion")}
+  return nil
+ }
+ env.RegisterActivity(capture)
+ env.ExecuteWorkflow(func(ctx workflow.Context)error{
+  for _,id:=range []string{"launch-1","launch-2"} {
+   opts:=workflow.ActivityOptions{ActivityID:id,StartToCloseTimeout:time.Minute,RetryPolicy:&temporal.RetryPolicy{MaximumAttempts:2}}
+   if err:=workflow.ExecuteActivity(workflow.WithActivityOptions(ctx,opts),capture).Get(ctx,nil);err!=nil{return err}
+  }
+  return nil
+ })
+ require.NoError(t,env.GetWorkflowError())
 }
