@@ -1,0 +1,8 @@
+matching.numTaskqueueReadPartitions:
+  - value: 2
+matching.numTaskqueueWritePartitions:
+  - value: 1
+history.sendRawHistoryBetweenInternalServices:
+  - value: true
+history.sendRawHistoryBytesToMatchingService:
+  - value: true

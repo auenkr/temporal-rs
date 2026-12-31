@@ -77,6 +77,10 @@ on:
         description: Force History health threshold violations during history_handoff
         type: boolean
         default: false
+      matching_dispatch_raw:
+        description: Compare persisted workflow dispatch with legacy and byte-batch raw history in matching_dispatch
+        type: boolean
+        default: false
       matching_query_raw:
         description: Check namespace aliases in matching_query with raw internal history
         type: boolean
@@ -278,6 +282,12 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Select raw workflow dispatch controls
+        if: inputs.matching_dispatch_raw
+        run: |
+          test "$EVALS_SCENARIO" = matching_dispatch
+          test "${{ inputs.matching_trace }}" != true
+          echo MATCHING_DISPATCH_RAW=legacy >> "$GITHUB_ENV"
       - name: Enable raw internal history for the query comparison
         if: inputs.matching_query_raw || inputs.matching_query_pages
         run: |

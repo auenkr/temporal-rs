@@ -116,6 +116,17 @@ if [[ ${1:-} == application-worker ]]; then
 fi
 
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == matching_dispatch && ${MATCHING_DISPATCH_RAW:-} == legacy ]]; then
+  failed=0
+  bash "$0" lane rust_matching matching || failed=1
+  export MATCHING_DISPATCH_RAW=bytes
+  run_candidate go_bytes
+  bash "$0" lane rust_bytes matching || failed=1
+  if ((failed == 0)); then
+    ../bin/evals compare "$RESULTS/go_bytes.json" "$RESULTS/rust_bytes.json" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  exit "$failed"
+fi
 if [[ ${EVALS_SCENARIO:-} == matching_query && ${MATCHING_QUERY_PAGES:-} == true &&
       ${frontend:-auto} == rust && ${history:-auto} == rust && ${matching:-auto} == rust && ${worker:-auto} == go ]]; then
   # Isolate each continuation service before testing the complete path. Run
