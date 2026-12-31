@@ -1,8 +1,11 @@
 name: History early terminal resend
 on:
-  push:
-    branches: [t3/appointy-history-reverse-pagination]
   workflow_dispatch:
+    inputs:
+      restart:
+        description: Crash and replace the standby twice before releasing event 3
+        type: boolean
+        default: true
 permissions:
   contents: read
   actions: read
@@ -11,4 +14,4 @@ jobs:
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
-      fixture: raw-terminal-restart
+      fixture: ${{ inputs.restart && 'raw-terminal-restart' || 'raw-terminal' }}
