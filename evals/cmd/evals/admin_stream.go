@@ -27,6 +27,9 @@ type adminRound struct {
 	last     atomic.Int64
 	ack      atomic.Int64
 	winning  chan *history.History
+	split    bool
+	startID  atomic.Int64
+	startAck atomic.Int64
 }
 
 func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc.ClientConn) error {
@@ -48,6 +51,9 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 				return
 			}
 			ack := req.GetSyncReplicationState().GetInclusiveLowWatermark()
+			if id := r.startID.Load(); id > 0 && ack > id {
+				r.startAck.CompareAndSwap(0, ack)
+			}
 			if first && received.Load() && ack > 0 {
 				fmt.Printf("Admin stream initial ack=%d\n", ack)
 				close(r.ready)
@@ -99,13 +105,34 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 							return err
 						}
 						if held == nil && proto.Equal(&events, &history.History{Events: winning.Events[6:7]}) {
+							if r.split {
+								if len(blobs) != 1 || len(batch.ReplicationTasks) != 1 {
+									return fmt.Errorf("expected isolated start")
+								}
+								r.startID.Store(task.SourceTaskId)
+								continue
+							}
 							held = blob
 							continue
 						}
-						if held == nil || !proto.Equal(&events, &history.History{Events: winning.Events[7:]}) {
+						if (!r.split && held == nil) || !proto.Equal(&events, &history.History{Events: winning.Events[7:]}) {
 							return fmt.Errorf("unexpected reverse task: %v", events)
 						}
-						a.Events, a.EventsBatches = nil, []*common.DataBlob{held, blob}
+						if r.split {
+							if r.startID.Load() == 0 || task.SourceTaskId <= r.startID.Load() {
+								return fmt.Errorf("missing separate start")
+							}
+							if err := awaitRestoreFor(ctx, 20*time.Second, "separate start acknowledged", func(context.Context) error {
+								if r.startAck.Load() <= r.startID.Load() {
+									return fmt.Errorf("no start ACK")
+								}
+								return nil
+							}); err != nil {
+								return err
+							}
+						} else {
+							a.Events, a.EventsBatches = nil, []*common.DataBlob{held, blob}
+						}
 						held = nil
 						r.last.Store(task.SourceTaskId)
 					}
