@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"slices"
 	"sync"
@@ -29,9 +30,62 @@ import (
 type drainReceipts struct {
 	mu     sync.Mutex
 	starts map[string][]int64
+	tasks  map[[32]byte]*drainTiming
+	gate   *drainGate
+}
+
+type drainTiming struct {
+	run                  string
+	event                int64
+	poll, received       time.Time
+	submitted, completed time.Time
+}
+
+type drainGate struct {
+	held    chan string
+	release chan struct{}
+}
+
+func (d *drainReceipts) record(token []byte, id string, event int64, start time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tasks == nil {
+		d.tasks = make(map[[32]byte]*drainTiming)
+	}
+	d.starts[id] = append(d.starts[id], event)
+	d.tasks[sha256.Sum256(token)] = &drainTiming{run: id, event: event, poll: start, received: time.Now()}
 }
 
 func (d *drainReceipts) intercept(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	if completion, ok := req.(*wf.RespondWorkflowTaskCompletedRequest); ok {
+		d.mu.Lock()
+		t := d.tasks[sha256.Sum256(completion.TaskToken)]
+		gate := d.gate
+		if t != nil && gate != nil {
+			d.gate = nil
+		}
+		d.mu.Unlock()
+		if t != nil {
+			if gate != nil {
+				gate.held <- t.run
+				select {
+				case <-gate.release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			start := time.Now()
+			err := invoke(ctx, method, req, reply, conn, opts...)
+			d.mu.Lock()
+			if err == nil {
+				t.submitted, t.completed = start, time.Now()
+			}
+			d.mu.Unlock()
+			fmt.Println("completion RPC", dispatchKey(t.run), t.event, start.UnixNano(), time.Now().UnixNano(), status.Code(err))
+			return err
+		}
+	}
+	start := time.Now()
 	err := invoke(ctx, method, req, reply, conn, opts...)
 	poll, ok := req.(*wf.PollWorkflowTaskQueueRequest)
 	if !ok {
@@ -40,12 +94,31 @@ func (d *drainReceipts) intercept(ctx context.Context, method string, req, reply
 	task := reply.(*wf.PollWorkflowTaskQueueResponse)
 	if err == nil && len(task.GetTaskToken()) != 0 {
 		id := task.GetWorkflowExecution().GetRunId()
-		d.mu.Lock()
-		d.starts[id] = append(d.starts[id], task.StartedEventId)
-		d.mu.Unlock()
+		d.record(task.TaskToken, id, task.StartedEventId, start)
 		fmt.Println("SDK poll receipt", dispatchKey(id), task.StartedEventId, task.Attempt, poll.GetTaskQueue().GetKind(), dispatchKey(poll.WorkerInstanceKey))
 	}
 	return err
+}
+
+func (d *drainReceipts) timing(run client.WorkflowRun, started, completed time.Time) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, t := range d.tasks {
+		if t.run != run.GetRunID() || t.event != 3 {
+			continue
+		}
+		if t.completed.IsZero() {
+			return fmt.Errorf("waiting for completion RPC for %s", dispatchKey(t.run))
+		}
+		fmt.Printf("recovery timing %s poll=%d start=%d receipt=%d submit=%d complete=%d ack=%d\n",
+			dispatchKey(t.run), t.poll.UnixNano(), started.UnixNano(), t.received.UnixNano(), t.submitted.UnixNano(), completed.UnixNano(), t.completed.UnixNano())
+		if started.Before(t.poll) || t.received.Before(started) || t.submitted.Before(t.received) ||
+			completed.Before(t.submitted) || t.completed.Before(completed) {
+			return fmt.Errorf("out of order recovery timing for %s", dispatchKey(t.run))
+		}
+		return nil
+	}
+	return fmt.Errorf("no first poll receipt for %s", dispatchKey(run.GetRunID()))
 }
 
 func (d *drainReceipts) check(run client.WorkflowRun, want ...int64) error {
@@ -158,7 +231,11 @@ func (e *Env) scaleDown(ctx context.Context, ns, name string, hosts map[string]m
 		}
 		return nil
 	}
-	if err := deliver(runs); err != nil {
+	if retry != nil {
+		if err := e.recoveryOverlap(ctx, name, runs); err != nil {
+			return err
+		}
+	} else if err := deliver(runs); err != nil {
 		return err
 	}
 	empty := func() error { return snapshot(1, 0) }
@@ -189,6 +266,59 @@ func (e *Env) scaleDown(ctx context.Context, ns, name string, hosts map[string]m
 	return eventually(ctx, 20*time.Second, empty)
 }
 
+func (e *Env) recoveryOverlap(ctx context.Context, name string, runs []client.WorkflowRun) error {
+	d := e.drainPolls
+	gate := &drainGate{held: make(chan string, 1), release: make(chan struct{})}
+	d.mu.Lock()
+	d.gate = gate
+	d.mu.Unlock()
+	start := func() ([]client.WorkflowRun, error) {
+		defer close(gate.release)
+		bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		select {
+		case id := <-gate.held:
+			fmt.Println("holding recovered completion", dispatchKey(id), time.Now().UnixNano())
+		case <-bounded.Done():
+			return nil, fmt.Errorf("no recovered completion: %w", bounded.Err())
+		}
+		var overlap []client.WorkflowRun
+		for range 12 {
+			wid := uuid.NewString()
+			run, err := e.Client.ExecuteWorkflow(bounded, client.StartWorkflowOptions{ID: wid, TaskQueue: name, WorkflowExecutionTimeout: time.Minute}, completeWorkflow, wid)
+			if err != nil {
+				return nil, err
+			}
+			overlap = append(overlap, run)
+			fmt.Println("overlapping start", dispatchKey(run.GetRunID()), time.Now().UnixNano())
+		}
+		runs = append(slices.Clone(runs), overlap...)
+		return overlap, nil
+	}
+	if err := e.deliverWithOverlap(ctx, name, runs, start); err != nil {
+		return err
+	}
+	for _, run := range runs {
+		if err := d.check(run, 3); err != nil {
+			return err
+		}
+		events, err := (resetWorkflow{env: e, id: run.GetID()}).history(ctx, run.GetRunID())
+		if err != nil {
+			return err
+		}
+		if len(events) != 5 || events[1].GetWorkflowTaskScheduledEventAttributes().GetAttempt() != 1 ||
+			events[2].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 ||
+			events[3].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != 3 ||
+			events[4].GetWorkflowExecutionCompletedEventAttributes() == nil {
+			return fmt.Errorf("unexpected recovery history for %s", dispatchKey(run.GetRunID()))
+		}
+		if err := d.timing(run, events[2].EventTime.AsTime(), events[3].EventTime.AsTime()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (e *Env) freshDrainWave(ctx context.Context, name string, snapshot func(int32, int64) error, deliver func([]client.WorkflowRun) error) error {
 	var fresh []client.WorkflowRun
 	for range 12 {
@@ -207,6 +337,18 @@ func (e *Env) freshDrainWave(ctx context.Context, name string, snapshot func(int
 		for _, run := range fresh {
 			if receiptErr := e.drainPolls.check(run, 3); receiptErr != nil {
 				return fmt.Errorf("%w (delivery check: %v)", receiptErr, err)
+			}
+			if err == nil {
+				events, historyErr := (resetWorkflow{env: e, id: run.GetID()}).history(ctx, run.GetRunID())
+				if historyErr != nil {
+					return historyErr
+				}
+				if len(events) != 5 {
+					return fmt.Errorf("fresh run %s has %d events", dispatchKey(run.GetRunID()), len(events))
+				}
+				if timingErr := e.drainPolls.timing(run, events[2].EventTime.AsTime(), events[3].EventTime.AsTime()); timingErr != nil {
+					return timingErr
+				}
 			}
 		}
 	}
@@ -247,6 +389,7 @@ func (e *Env) sequentialDrainPolls(ctx context.Context, name string) error {
 func (e *Env) retryDrainPoll(ctx context.Context, svc matching.MatchingServiceClient, req *matching.PollWorkflowTaskQueueRequest, runs []client.WorkflowRun) error {
 	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	start := time.Now()
 	task, err := svc.PollWorkflowTaskQueue(bounded, req)
 	if err != nil {
 		return fmt.Errorf("retry on surviving owner: %w", err)
@@ -259,6 +402,7 @@ func (e *Env) retryDrainPoll(ctx context.Context, svc matching.MatchingServiceCl
 		if task.GetAttempt() != 1 || len(task.GetTaskToken()) == 0 {
 			return fmt.Errorf("invalid retry delivery for %v attempt %d", exec, task.GetAttempt())
 		}
+		e.drainPolls.record(task.TaskToken, run.GetRunID(), task.StartedEventId, start)
 		if err := e.finishDrainTask(ctx, run, task.TaskToken, req.PollRequest.Identity); err != nil {
 			return err
 		}

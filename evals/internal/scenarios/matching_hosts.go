@@ -478,12 +478,23 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 }
 
 func (e *Env) deliverMatchingRuns(ctx context.Context, name string, runs []client.WorkflowRun) error {
+	return e.deliverWithOverlap(ctx, name, runs, nil)
+}
+
+func (e *Env) deliverWithOverlap(ctx context.Context, name string, runs []client.WorkflowRun, overlap func() ([]client.WorkflowRun, error)) error {
 	w := worker.New(e.Client, name, worker.Options{})
 	w.RegisterWorkflow(completeWorkflow)
 	if err := w.Start(); err != nil {
 		return err
 	}
 	defer w.Stop()
+	if overlap != nil {
+		extra, err := overlap()
+		if err != nil {
+			return err
+		}
+		runs = append(runs, extra...)
+	}
 	for _, run := range runs {
 		if err := wantResult(ctx, run, "completed:"+run.GetID()); err != nil {
 			return err
