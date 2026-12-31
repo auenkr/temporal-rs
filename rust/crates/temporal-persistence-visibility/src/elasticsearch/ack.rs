@@ -74,7 +74,9 @@ pub struct PendingWrites {
 
 impl PendingWrites {
     pub(super) fn subscribe(&self, key: &str) -> Option<Acknowledgement> {
-        self.pending.get(key).map(|tx| Acknowledgement(tx.subscribe()))
+        self.pending
+            .get(key)
+            .map(|tx| Acknowledgement(tx.subscribe()))
     }
 
     /// Only enqueue the returned request. Duplicate keys share the first result.

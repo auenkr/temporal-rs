@@ -54,7 +54,9 @@ pub struct BulkProcessor {
 }
 
 fn shutdown() -> PersistenceError {
-    PersistenceError::Internal("visibility task received error: visibility processor was shut down".into())
+    PersistenceError::Internal(
+        "visibility task received error: visibility processor was shut down".into(),
+    )
 }
 
 impl BulkProcessor {
@@ -72,12 +74,19 @@ impl BulkProcessor {
         if !matches!(*state, State::Initialized) {
             return;
         }
-        let mut running = Running { senders: vec![], workers: vec![], next: 0 };
+        let mut running = Running {
+            senders: vec![],
+            workers: vec![],
+            next: 0,
+        };
         for _ in 0..self.config.workers.get() {
             let (tx, rx) = mpsc::channel(1);
             running.senders.push(tx);
             running.workers.push(tokio::spawn(worker(
-                self.config, self.transport.clone(), self.pending.clone(), rx,
+                self.config,
+                self.transport.clone(),
+                self.pending.clone(),
+                rx,
             )));
         }
         *state = State::Running(running);
@@ -89,7 +98,12 @@ impl BulkProcessor {
         let State::Running(running) = &mut *state else {
             return Err(shutdown());
         };
-        if let Some(waiter) = self.pending.lock().await.subscribe(&request.acknowledgement_key) {
+        if let Some(waiter) = self
+            .pending
+            .lock()
+            .await
+            .subscribe(&request.acknowledgement_key)
+        {
             return Ok(waiter);
         }
         let sender = running.senders[running.next].clone();
@@ -119,7 +133,10 @@ impl BulkProcessor {
             drop(state);
             for sender in senders {
                 let (tx, rx) = oneshot::channel();
-                sender.send(Command::Flush(tx)).await.map_err(|_| shutdown())?;
+                sender
+                    .send(Command::Flush(tx))
+                    .await
+                    .map_err(|_| shutdown())?;
                 barriers.push(rx);
             }
         }
@@ -145,10 +162,14 @@ impl BulkProcessor {
         drop(running.senders);
         time::timeout(Duration::from_secs(5), async {
             for worker in running.workers {
-                worker.await.map_err(|e| PersistenceError::Internal(e.to_string()))?;
+                worker
+                    .await
+                    .map_err(|e| PersistenceError::Internal(e.to_string()))?;
             }
             Ok(())
-        }).await.map_err(|_| PersistenceError::Timeout("esBulkProcessor Flush/Stop timed out".into()))?
+        })
+        .await
+        .map_err(|_| PersistenceError::Timeout("esBulkProcessor Flush/Stop timed out".into()))?
     }
 }
 
@@ -183,7 +204,8 @@ async fn worker(
                 }
                 batch.push(request);
                 if !config.actions.is_some_and(|n| batch.len() >= n.get())
-                    && !config.bytes.is_some_and(|n| bytes >= n.get()) {
+                    && !config.bytes.is_some_and(|n| bytes >= n.get())
+                {
                     continue;
                 }
             }
@@ -207,10 +229,19 @@ async fn worker(
 }
 
 fn estimated_size(request: &BulkRequest) -> usize {
-    let operation = if request.document.is_some() { "index" } else { "delete" };
+    let operation = if request.document.is_some() {
+        "index"
+    } else {
+        "delete"
+    };
     let header = json!({(operation): {
         "_index": request.index, "_id": request.id,
         "version": request.version, "version_type": "external"
     }});
-    header.to_string().len() + 1 + request.document.as_ref().map_or(0, |doc| json!(doc).to_string().len() + 1)
+    header.to_string().len()
+        + 1
+        + request
+            .document
+            .as_ref()
+            .map_or(0, |doc| json!(doc).to_string().len() + 1)
 }
