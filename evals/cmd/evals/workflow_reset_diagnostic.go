@@ -13,10 +13,10 @@ import (
 // about how the current successor was created. Never probe by issuing a reset.
 type resetWarnings struct {
 	missingEvidence bool
-	writesDisabled  bool
+	replacement     resetSetting
 }
 
-func diagnoseReset(ctx context.Context, workflowID, successor, requestID string, writesEnabled bool) (resetWarnings, error) {
+func diagnoseReset(ctx context.Context, workflowID, successor, requestID string, replacement resetSetting) (resetWarnings, error) {
 	if workflowID == "" || successor == "" || requestID == "" {
 		return resetWarnings{}, fmt.Errorf("reset diagnostic requires workflow, successor and request IDs")
 	}
@@ -47,6 +47,6 @@ func diagnoseReset(ctx context.Context, workflowID, successor, requestID string,
 	}
 	return resetWarnings{
 		missingEvidence: createID != requestID || state.RequestIds[requestID].GetEventId() != 1,
-		writesDisabled:  !writesEnabled,
+		replacement:     replacement,
 	}, nil
 }

@@ -27,8 +27,17 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 		clients = append(clients, wf.NewWorkflowServiceClient(conn))
 	}
 	enabled := false
-	for _, nextEnabled := range []bool{true, true, false, false} {
-		var retries []func(bool) error
+	for _, export := range []string{
+		"config/dynamicconfig.yaml", "config/dynamicconfig.yaml",
+		"config/reset-ns-off.yaml", "config/reset-ns-on.yaml",
+		"config/reset-retry-disabled.yaml", "config/reset-retry-disabled.yaml",
+	} {
+		setting, err := readResetExport(export, ns)
+		if err != nil {
+			return fmt.Errorf("replacement=%s export=%s: %w", setting, export, err)
+		}
+		nextEnabled := setting == resetEnabled
+		var retries []func(resetSetting) error
 		for i := range clients {
 			for _, explicit := range []bool{false, true} {
 				retry, err := prepareResetConfig(ctx, ns, clients[i], clients[1-i], explicit, enabled)
@@ -42,7 +51,7 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 		if owner == cluster.Rust {
 			next = cluster.Go
 		}
-		if err := c.SwapResetHistory(ctx, next, nextEnabled); err != nil {
+		if err := c.SwapResetHistory(ctx, next, export); err != nil {
 			return err
 		}
 		after := c.PIDs()
@@ -56,17 +65,17 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 			return err
 		}
 		for i, retry := range retries {
-			if err := retry(nextEnabled); err != nil {
+			if err := retry(setting); err != nil {
 				return fmt.Errorf("reset %s/%t -> %s/%t case=%d: %w", owner, enabled, next, nextEnabled, i, err)
 			}
 		}
-		fmt.Printf("Reset config %s/%t -> %s/%t workflows=4 retries=8\n", owner, enabled, next, nextEnabled)
+		fmt.Printf("Reset config %s/%t -> %s/%t workflows=4 retries=8 export=%s\n", owner, enabled, next, nextEnabled, export)
 		owner, enabled = next, nextEnabled
 	}
 	return nil
 }
 
-func prepareResetConfig(ctx context.Context, ns string, first, other wf.WorkflowServiceClient, explicit, enabled bool) (func(bool) error, error) {
+func prepareResetConfig(ctx context.Context, ns string, first, other wf.WorkflowServiceClient, explicit, enabled bool) (func(resetSetting) error, error) {
 	start := smokeStartRequest(ns)
 	base, _, err := runningResetBase(ctx, &restoreCluster{workflow: first}, start)
 	if err != nil {
@@ -139,15 +148,16 @@ func prepareResetConfig(ctx context.Context, ns string, first, other wf.Workflow
 	if err := attempt(first, enabled); err != nil {
 		return nil, err
 	}
-	return func(next bool) error {
-		warnings, err := diagnoseReset(ctx, start.WorkflowId, previous, req.RequestId, next)
+	return func(setting resetSetting) error {
+		next := setting == resetEnabled
+		warnings, err := diagnoseReset(ctx, start.WorkflowId, previous, req.RequestId, setting)
 		if err != nil {
 			return err
 		}
-		if warnings.missingEvidence != !enabled || warnings.writesDisabled != !next {
+		if warnings.missingEvidence != !enabled {
 			return fmt.Errorf("unexpected reset warnings: %+v", warnings)
 		}
-		fmt.Printf("Reset diagnostic missing_evidence=%t writes_disabled=%t\n", warnings.missingEvidence, warnings.writesDisabled)
+		fmt.Printf("Reset diagnostic missing_evidence=%t writes_disabled=%t replacement=%s\n", warnings.missingEvidence, warnings.replacement == resetDisabled, warnings.replacement)
 		if err := attempt(other, next); err != nil {
 			return err
 		}

@@ -1,0 +1,4 @@
+history.enableResetWorkflowRequestIdDeduplication:
+  - value: true
+  - constraints: {namespace: reset-export}
+    value: false
