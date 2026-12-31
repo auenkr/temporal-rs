@@ -117,3 +117,73 @@ type. No service errors or additional dispatches appeared.
 These are separate processes on one runner with stable ownership during
 each round. The check does not cover process loss during a poll, unexpected
 failures, histogram boundaries, duration equality or OpenTelemetry export.
+
+## Graceful child drain and planned replacement
+
+[Focused run 53038004491](https://github.com/auenkr/temporal-rs/actions/runs/53038004491)
+passed at `7196de537b87d4497d440d57df3046d7caa70b49` with the same pinned
+Go and `matching_hosts` settings. The four starting pairs now produce 44
+snapshots. Filenames identify the original root and child even after rejoin.
+
+| Surviving root | Departing child | Replacement |
+| --- | --- | --- |
+| Go | Go | Go |
+| Go | Rust | Go |
+| Rust | Go | Rust |
+| Rust | Rust | Go |
+
+Phase 4 starts one empty workflow poll and one empty activity poll on child
+1. Both must still be pending after distinct worker registrations and a
+fifth forwarding receipt per type at root 0. SIGTERM must exit cleanly and
+both RPCs must return empty OK with at least five seconds left on their
+45-second deadline. Frontend and History must see one owner. Only the root
+is scraped after exit. Each type gained one timeout, reaching three, and
+remained at two successes. CancelOutstandingWorkerPolls found zero residual
+waiters for each identity before replacement.
+
+Phase 5 verifies a changed PID and the expected executable on the same
+ports. Frontend and History must see two hosts and both Matching resolvers
+must agree on the original queue's split for both task types. The new child
+also reported zero old waiters. Strict first-attempt workflow and activity
+receipts passed. Each root ended with six requests, six observations per
+handler histogram, three timeouts and three successes per type. The fresh
+child recorded one request and one forwarded dispatch per type.
+
+No runtime change was needed. This covers a planned child drain with a
+surviving root. It does not measure the departed child's final counters,
+root replacement, crashes or sticky polls.
+
+## Graceful root drain with a surviving child
+
+[Focused run 53043431651](https://github.com/auenkr/temporal-rs/actions/runs/53043431651)
+passed at `af6b9fbab5de2ef8b4586ed43d6113aeaf640543` against the same Go pin.
+Select `matching_eviction` with `matching_poll_metrics=true`, auto services,
+one iteration and other modes off. Default eviction remains unchanged.
+The 44 snapshots use the starting **child then root** implementations in
+their names because the primary now owns child 1. Go/Go restarts the Go
+root, Go/Rust and Rust/Rust replace Rust with Go, and Rust/Go replaces Go
+with Rust.
+
+The first four phases retain the timeout, cancellation and delivery checks.
+In phase 4 both pending polls reached the root before SIGTERM. Pinned Go
+pri_matcher.go requeues a child poll locally when the parent returns empty.
+Each child poll remained pending after clean root exit. Worker cancellation
+on child 1 counted exactly one waiter per identity and returned an empty OK
+poll. Repeated cancellation counted zero and poller history was clear.
+Each surviving child recorded three cumulative timeouts per type.
+
+The [initial Go control](https://github.com/auenkr/temporal-rs/actions/runs/53040950481)
+missed the five-second workflow delivery limit immediately after resolver
+agreement. The child logged connection refusals to 7335 after membership
+returned. Phase 5 now also waits up to 30 seconds for the fresh root to
+record a GetTaskQueueUserData request in the isolated namespace. This
+establishes child connectivity before submitting work. Immediate delivery
+at membership convergence remains unproven.
+
+After PID, executable, routing and connectivity checks the new root had
+zero old waiters. A single fresh poll per type delivered the expected work
+within the original five-second limit, with matching IDs, nonempty tokens
+and first attempts. The child ended with six handler samples per type and
+three forwarded dispatch samples. The new root recorded one handler sample,
+one forwarding receipt and one success per type. No production difference
+was confirmed. The check excludes crashes and sticky queues.

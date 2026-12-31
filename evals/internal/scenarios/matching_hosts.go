@@ -91,7 +91,7 @@ func MatchingRawHosts(peer *cluster.Cluster) Scenario {
 }
 
 func MatchingPollHosts(peer *cluster.Cluster, pair string) Scenario {
-	return Scenario{Name: "matching_hosts", Once: true, Run: func(ctx context.Context, e *Env) error {
+	return Scenario{Name: os.Getenv("EVALS_SCENARIO"), Once: true, Run: func(ctx context.Context, e *Env) error {
 		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" {
 			return errors.New("poll metrics require isolated Actions storage")
 		}
@@ -185,11 +185,16 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 		return dispatchRawTasks(ctx, e, id, rawAlias, "Keyword01", hosts[primary], hosts[second], route)
 	}
 	if pollPair != "" {
+		rootAddr, childAddr := primary, second
+		survivor := "root"
+		if drainingPollRoot() {
+			rootAddr, childAddr = second, primary
+			survivor = "child"
+		}
 		var name string
-		if err := eventually(ctx, 45*time.Second, func() error {
-			name = "pollmetrics" + strings.ReplaceAll(uuid.NewString(), "-", "")
+		checkOwners := func() error {
 			for _, kind := range polledTypes {
-				for part, want := range []string{primary, second} {
+				for part, want := range []string{rootAddr, childAddr} {
 					got, err := route(name, part, kind)
 					if err != nil {
 						return err
@@ -200,6 +205,10 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 				}
 			}
 			return nil
+		}
+		if err := eventually(ctx, 45*time.Second, func() error {
+			name = "pollmetrics" + strings.ReplaceAll(uuid.NewString(), "-", "")
+			return checkOwners()
 		}); err != nil {
 			return err
 		}
@@ -211,20 +220,82 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 		for phase := range 4 {
 			if phase%2 == 0 {
 				for _, kind := range polledTypes {
-					root := pollProbe{hosts[primary], e.Namespace, id, client.queue(), kind}
-					child := pollProbe{hosts[second], e.Namespace, id, client.queue(), kind}
+					root := pollProbe{hosts[rootAddr], e.Namespace, id, client.queue(), kind}
+					child := pollProbe{hosts[childAddr], e.Namespace, id, client.queue(), kind}
 					child.queue.Name = "/_sys/" + name + "/1"
 					if err := endForwardedPoll(ctx, root, child, phase+1, phase == 2); err != nil {
 						return fmt.Errorf("%s phase %d %s: %w", pollPair, phase, kind, err)
 					}
 				}
-			} else if err := client.forwardedRound(ctx, hosts[second], id); err != nil {
+			} else if err := client.forwardedRound(ctx, hosts[childAddr], id); err != nil {
 				return fmt.Errorf("%s replacement phase %d: %w", pollPair, phase, err)
 			}
 			for _, role := range []string{"root", "child"} {
 				if err := client.comparePollMetrics(ctx, pollPair, "go-go", role, phase); err != nil {
 					return fmt.Errorf("%s %s phase %d: %w", pollPair, role, phase, err)
 				}
+			}
+		}
+		// The primary's counters span the entire handover.
+		previous := peer.PIDs()["matching"]
+		workers, err := client.drainPollPeer(ctx, peer, hosts[rootAddr], hosts[childAddr], id)
+		if err != nil {
+			return fmt.Errorf("%s graceful drain: %w", pollPair, err)
+		}
+		if err := membership(1); err != nil {
+			return err
+		}
+		if err := e.Cluster.WaitHistoryMatching(ctx, 1); err != nil {
+			return err
+		}
+		if err := client.comparePollMetrics(ctx, pollPair, "go-go", survivor, 4); err != nil {
+			return fmt.Errorf("%s after drain: %w", pollPair, err)
+		}
+		for _, worker := range workers {
+			probe := worker.root
+			if drainingPollRoot() {
+				probe = worker.child
+			}
+			if err := probe.shutdown(ctx, worker.identity, 0); err != nil {
+				return fmt.Errorf("surviving %s retained %s poll: %w", survivor, probe.kind, err)
+			}
+		}
+		next := cluster.Go
+		if pollPair == "rust-go" {
+			next = cluster.Rust
+		}
+		if err := peer.ReplaceMatchingPeer(next, previous); err != nil {
+			return err
+		}
+		if err := membership(2); err != nil {
+			return err
+		}
+		if err := e.Cluster.WaitHistoryMatching(ctx, 2); err != nil {
+			return err
+		}
+		if err := eventually(ctx, 45*time.Second, checkOwners); err != nil {
+			return err
+		}
+		if drainingPollRoot() {
+			if err := client.waitForRootConnection(ctx); err != nil {
+				return err
+			}
+		}
+		for _, worker := range workers {
+			probe := worker.child
+			if drainingPollRoot() {
+				probe = worker.root
+			}
+			if err := probe.shutdown(ctx, worker.identity, 0); err != nil {
+				return fmt.Errorf("replacement retained %s poll: %w", probe.kind, err)
+			}
+		}
+		if err := client.forwardedRound(ctx, hosts[childAddr], id); err != nil {
+			return fmt.Errorf("%s after rejoin: %w", pollPair, err)
+		}
+		for _, role := range []string{"root", "child"} {
+			if err := client.comparePollMetrics(ctx, pollPair, "go-go", role, 5); err != nil {
+				return fmt.Errorf("%s %s after rejoin: %w", pollPair, role, err)
 			}
 		}
 		return nil

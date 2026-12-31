@@ -201,7 +201,7 @@ func (c *Cluster) launch(service string) error {
 	}
 	if service == "matching" && (os.Getenv("EVALS_SCENARIO") == "matching_nexus_hosts" ||
 		(os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("MATCHING_POLL_METRICS") == "true" &&
-			(os.Getenv("EVALS_SCENARIO") == "matching_polls" || os.Getenv("EVALS_SCENARIO") == "matching_hosts")) ||
+			(os.Getenv("EVALS_SCENARIO") == "matching_polls" || os.Getenv("EVALS_SCENARIO") == "matching_hosts" || os.Getenv("EVALS_SCENARIO") == "matching_eviction")) ||
 		os.Getenv("EVALS_SCENARIO") == "matching_describe" ||
 		(os.Getenv("EVALS_SCENARIO") == "matching_cancel_fanout" && os.Getenv("MATCHING_CANCEL_FORWARD") == "true")) {
 		address := "127.0.0.1:9097"
@@ -758,6 +758,10 @@ func (c *Cluster) StartMatchingReplacement(ctx context.Context, impl string, pre
 	if err := c.StartService(ctx, "matching"); err != nil {
 		return err
 	}
+	return c.verifyMatchingReplacement(impl, previous)
+}
+
+func (c *Cluster) verifyMatchingReplacement(impl string, previous int) error {
 	pid := c.PIDs()["matching"]
 	actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
 	if err != nil {

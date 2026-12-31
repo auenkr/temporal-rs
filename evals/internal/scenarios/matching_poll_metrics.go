@@ -13,7 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	wf "go.temporal.io/api/workflowservice/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
@@ -86,6 +88,77 @@ func MatchingPollMetrics(impl string) Scenario {
 		}
 		return client.checkPollMetrics(ctx, impl, 3)
 	}}
+}
+
+func drainingPollRoot() bool {
+	return os.Getenv("EVALS_SCENARIO") == "matching_eviction" && os.Getenv("MATCHING_POLL_METRICS") == "true"
+}
+
+func pollMetricsEndpoint(role string) string {
+	if (role == "child") != drainingPollRoot() {
+		return "http://127.0.0.1:9098/metrics"
+	}
+	return "http://127.0.0.1:9097/metrics"
+}
+
+type drainingPoll struct {
+	root, child pollProbe
+	identity    string
+	result      <-chan error
+}
+
+func (c *pollClient) drainPollPeer(ctx context.Context, peer *cluster.Cluster, root, child matching.MatchingServiceClient, ns string) ([]drainingPoll, error) {
+	bounded, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	var polls []drainingPoll
+	for _, kind := range polledTypes {
+		p := drainingPoll{
+			root:     pollProbe{root, c.namespace, ns, c.queue(), kind},
+			child:    pollProbe{child, c.namespace, ns, c.queue(), kind},
+			identity: uuid.NewString(),
+		}
+		p.child.queue.Name = "/_sys/" + c.name + "/1"
+		var err error
+		p.result, err = p.child.start(bounded, uuid.NewString(), p.identity)
+		if err != nil {
+			return nil, err
+		}
+		if err := forwardedRegistration(bounded, p.root, p.identity, 5); err != nil {
+			return nil, err
+		}
+		polls = append(polls, p)
+	}
+	for _, p := range polls {
+		select {
+		case err := <-p.result:
+			return nil, fmt.Errorf("%s ended before SIGTERM: %v", p.root.kind, err)
+		default:
+		}
+	}
+	if err := peer.StopService("matching"); err != nil {
+		return nil, err
+	}
+	for _, p := range polls {
+		if drainingPollRoot() {
+			// An empty parent response leaves the original child poll waiting
+			// locally. Require exactly one live waiter before releasing it.
+			select {
+			case err := <-p.result:
+				return nil, fmt.Errorf("%s child ended on root drain: %v", p.root.kind, err)
+			default:
+			}
+			if err := p.child.shutdown(bounded, p.identity, 1); err != nil {
+				return nil, fmt.Errorf("%s surviving child: %w", p.root.kind, err)
+			}
+		}
+		if err := awaitEmptyPoll(p.result); err != nil {
+			return nil, fmt.Errorf("%s SIGTERM receipt: %w", p.root.kind, err)
+		}
+	}
+	if deadline, _ := bounded.Deadline(); time.Until(deadline) < 5*time.Second {
+		return nil, fmt.Errorf("peer drain overlapped the natural poll deadline")
+	}
+	return polls, nil
 }
 
 // Confirm both registrations before ending the poll. A locally empty child
@@ -203,13 +276,8 @@ func (c *pollClient) comparePollMetrics(ctx context.Context, impl, baseline, rol
 	return nil
 }
 
-// Require positive observations on the baseline too. Compare timer sample counts
-// and labels across implementations, leaving elapsed time out of the comparison.
-func (c *pollClient) pollSeries(ctx context.Context, phase int, role string) (map[string]float64, error) {
-	endpoint := "http://127.0.0.1:9097/metrics"
-	if role == "child" {
-		endpoint = "http://127.0.0.1:9098/metrics"
-	}
+func scrapePollMetrics(ctx context.Context, role string) (map[string]*dto.MetricFamily, error) {
+	endpoint := pollMetricsEndpoint(role)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -223,16 +291,52 @@ func (c *pollClient) pollSeries(ctx context.Context, phase int, role string) (ma
 		return nil, fmt.Errorf("Matching metrics status %d", resp.StatusCode)
 	}
 	var parser expfmt.TextParser
-	families, err := parser.TextToMetricFamilies(resp.Body)
+	return parser.TextToMetricFamilies(resp.Body)
+}
+
+// The resolver can report the new root while the child's cached connection
+// is still backing off. Only the child fetches user data in this namespace.
+func (c *pollClient) waitForRootConnection(ctx context.Context) error {
+	return eventually(ctx, 30*time.Second, func() error {
+		families, err := scrapePollMetrics(ctx, "root")
+		if err != nil {
+			return err
+		}
+		for _, sample := range families["service_requests"].GetMetric() {
+			var namespace, operation string
+			for _, label := range sample.GetLabel() {
+				switch label.GetName() {
+				case "namespace":
+					namespace = label.GetValue()
+				case "operation":
+					operation = label.GetValue()
+				}
+			}
+			if namespace == strings.ReplaceAll(c.namespace, "-", "_") && operation == "GetTaskQueueUserData" && sample.GetCounter().GetValue() > 0 {
+				fmt.Println("replacement root received child user data request", namespace)
+				return nil
+			}
+		}
+		return fmt.Errorf("no child user data request reached the replacement root for %s", c.namespace)
+	})
+}
+
+// Require positive observations on the baseline too. Compare timer sample counts
+// and labels across implementations, leaving elapsed time out of the comparison.
+func (c *pollClient) pollSeries(ctx context.Context, phase int, role string) (map[string]float64, error) {
+	families, err := scrapePollMetrics(ctx, role)
 	if err != nil {
 		return nil, err
 	}
 	series := make(map[string]float64)
 	totals, want := make(map[string]float64), make(map[string]float64)
 	// Empty, successful, invalid, then child and parent RPCs.
-	requests := []float64{1, 2, 3, 5}[phase]
-	if role != "" {
-		requests = float64(phase + 1)
+	requests := float64(phase + 1)
+	replaced := role != "" && phase == 5 && (role == "root") == drainingPollRoot()
+	if role == "" {
+		requests = []float64{1, 2, 3, 5}[phase]
+	} else if replaced {
+		requests = 1
 	}
 	for _, kind := range polledTypes {
 		prefix := kind.String() + "/"
@@ -240,8 +344,19 @@ func (c *pollClient) pollSeries(ctx context.Context, phase int, role string) (ma
 			want[prefix+name] = requests
 		}
 		if role != "" {
-			// Timeout, delivery, cancellation, delivery. Both owners wait
-			// on the poll context but only the child records poll latency.
+			// Timeout, cancellation and graceful drain each precede a delivery.
+			// The replacement process starts with fresh counters.
+			if replaced {
+				if role == "child" {
+					want[prefix+"poll_latency/dispatch/true"] = 1
+				} else {
+					want[prefix+"forwarded_per_tl"] = 1
+					want["forwarded"]++
+					want[prefix+"poll_success"] = 1
+					want[prefix+"local_to_remote_matches"] = 1
+				}
+				continue
+			}
 			ended, delivered := float64(phase/2+1), float64((phase+1)/2)
 			want[prefix+"poll_timeouts"] = ended
 			if role == "child" {
