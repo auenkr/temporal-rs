@@ -279,3 +279,39 @@ state or attempt. The second attempts with Rust Frontend and Go History
 remain unexplained. A controlled comparison would need to track dispatch
 attempts before the race and distinguish acknowledgment delivery from its
 persistence. No production or schema changes were made.
+
+## Controlled cancellation metadata and attempt 2
+
+[Focused PostgreSQL run 52960747376](https://github.com/auenkr/temporal-rs/actions/runs/52960747376)
+passed at 3fc2135a1. Dispatch persistence.yml with concurrent_cancel_ids=ordered
+for this control. The existing true value selects the free race. Both orders
+crossed success and failure callbacks with all four frontend and History
+pairs, for 16 distinct executions.
+
+The eval held the polled cancellation task and read the cancellation child
+directly from History on port 7234. For acknowledgment first, it waited
+for History to report Running with a Succeeded child and a completion time
+before posting the callback. All eight children remained Succeeded. For
+callback first, History had to report the expected terminal outcome and
+Scheduled child before the worker acknowledged. All eight children stayed
+Scheduled. The same-ID cancellation replay and duplicate callback did not
+advance the held attempt. Go Describe, both visibility readers and the
+isolation checks agreed. The ordering is established by server state reads,
+independent of client response timing.
+
+Rust Frontend with Go History reproduced attempt 2 twice, once per callback
+outcome in the acknowledgment-first cases. Both were already Scheduled at
+attempt 2 before either action, with a prior completion timestamp and
+server failure "Unavailable: no frontend host to route request to".
+The other 14 held tasks were at attempt 1. At pinned Go 6f1263af4,
+common/rpc/rpc.go roundTripper.RoundTrip emits this error when the
+membership resolver returns zero available frontend hosts. The CHASM
+task_handler_helpers_test.go transient service error test covers this exact
+wrapped error. cancellation_statemachine.go records failure and completion
+time on backoff and increments the attempt on rescheduling.
+
+This establishes a legitimate dispatch retry during frontend replacement
+in the reproduced cases. The earlier race did not capture prior failures,
+so its specific attempts cannot be attributed retroactively. The underlying
+reason for the temporary membership gap was not measured. No persistence
+or state transition divergence was confirmed. Production guards are unchanged.
