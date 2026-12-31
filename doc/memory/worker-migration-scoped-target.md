@@ -1,0 +1,17 @@
+# Scoped migration target lookup
+
+On b9de5c6df the target provider was reachable through migration_fixture only.
+The earlier [cache comparison](worker-migration-target-cluster.md) supplied
+the activity implementation. The remaining gap was service composition.
+
+Set TEMPORAL_WORKER_MIGRATION_TARGET=1 alongside TEMPORAL_WORKER_MIGRATION_METADATA=1
+in an isolated evals-migration- namespace. Missing scoped metadata or duplicate
+target configuration fails setup. The default compatibility queue and sharded
+activity queue share the service cluster cache. The classic queue stays unchanged.
+No migration workflows, remote clients, writes or shared polling are enabled.
+
+The manual worker-global-live comparison uses Go 6f1263af4e13f70502187053004d4680d582e043
+and a non-mock Rust build. Both disposable databases get disabled, addressless
+targets with 32, zero and negative shard counts. A missing target covers the
+other non-retryable error. Eight new traces per owner require linked history
+events, exact inputs, identity, attempt and result or failure on both routes.

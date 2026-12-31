@@ -88,6 +88,9 @@ pub(super) fn validate(
                 }
             }
         }
+        if binding.target.is_some() {
+            sharded.activities.insert("ShardedDescribeTargetCluster");
+        }
         if binding.metadata.is_some() {
             classic.activities.insert("GetMetadata");
             sharded.activities.insert("ShardedGetMetadata");

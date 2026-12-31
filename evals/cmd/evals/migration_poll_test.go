@@ -58,7 +58,7 @@ func TestMigrationPoll(t *testing.T) {
 	lag, statusClient, port := startLagReader(t)
 	env = append(env, "TEMPORAL_WORKER_MIGRATION_STATUS_PORT="+port)
 	impl := map[string]string{"frontend": cluster.Go, "matching": cluster.Go, "history": cluster.Go, "worker": cluster.Rust}
-	seedTargetClusters(t, ctx)
+	seedTargetClusters(t, ctx, "temporal_migration_poll")
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}})
 	must(err)
 	t.Cleanup(c.Kill)

@@ -35,6 +35,8 @@ func globalLiveDriver(ctx workflow.Context, in globalLiveInput) error {
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: in.Queue, StartToCloseTimeout: 15 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1}})
 	var args []any
 	switch strings.TrimPrefix(in.Method, "Sharded") {
+	case "DescribeTargetCluster":
+		args = []any{migration.DescribeTargetClusterRequest{TargetClusterName: in.Namespace}}
 	case "GetMetadata":
 		args = []any{migration.MetadataRequest{Namespace: in.Namespace}}
 	case "CountWorkflow":
@@ -67,8 +69,9 @@ func TestRegisteredGlobalLive(t *testing.T) {
 
 	if kind == cluster.Rust {
 		ns = "evals-migration-" + uuid.NewString()
-		env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_METADATA=1", "TEMPORAL_WORKER_MIGRATION_COUNTS=1", "TEMPORAL_WORKER_MIGRATION_LIST=1", "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1")
+		env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_METADATA=1", "TEMPORAL_WORKER_MIGRATION_TARGET=1", "TEMPORAL_WORKER_MIGRATION_COUNTS=1", "TEMPORAL_WORKER_MIGRATION_LIST=1", "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1")
 	}
+	seedTargetClusters(t, ctx, "temporal_glive_"+kind)
 	bins := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	impl := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": kind}
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: bins})
@@ -158,7 +161,16 @@ func TestRegisteredGlobalLive(t *testing.T) {
 		run := start(driverQueue, globalLiveDriver, globalLiveInput{q, method, target, query})
 		err := run.Get(ctx, nil)
 		failure := ""
-		if target != ns {
+		message := ""
+		if method == targetMethod {
+			if count, ok := targetCounts[target]; !ok {
+				failure = "TargetClusterNotRegistered"
+				message = fmt.Sprintf("target cluster %q not registered in cluster metadata", target)
+			} else if count <= 0 {
+				failure = "InvalidTargetShardCount"
+				message = fmt.Sprintf("target cluster %q has non-positive ShardCount (%d) in cluster metadata", target, count)
+			}
+		} else if target != ns {
 			failure = "InvalidArgument"
 		} else if method == "dlq-read-tasks-activity" {
 			failure = "dlq-error-type-invalid-request"
@@ -178,6 +190,10 @@ func TestRegisteredGlobalLive(t *testing.T) {
 				scheduled = e.EventId
 				require.Equal(t, q, a.TaskQueue.Name)
 				require.Equal(t, method, a.ActivityType.Name)
+				if method == targetMethod {
+					require.Len(t, a.Input.GetPayloads(), 1)
+					require.JSONEq(t, fmt.Sprintf(`{"TargetClusterName":%q}`, target), string(a.Input.Payloads[0].Data))
+				}
 				require.EqualValues(t, 1, a.RetryPolicy.MaximumAttempts)
 			}
 			if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
@@ -198,6 +214,8 @@ func TestRegisteredGlobalLive(t *testing.T) {
 				require.Len(t, a.Result.GetPayloads(), 1)
 				body := a.Result.Payloads[0].Data
 				switch strings.TrimPrefix(method, "Sharded") {
+				case "DescribeTargetCluster":
+					require.JSONEq(t, fmt.Sprintf(`{"ShardCount":%d}`, targetCounts[target]), string(body))
 				case "GetMetadata":
 					require.JSONEq(t, fmt.Sprintf(`{"NamespaceID":%q,"ShardCount":4}`, nsID), string(body))
 				case "CountWorkflow":
@@ -228,7 +246,9 @@ func TestRegisteredGlobalLive(t *testing.T) {
 				require.Equal(t, owner, a.Identity)
 				require.Equal(t, failure, a.Failure.GetApplicationFailureInfo().GetType())
 				require.True(t, a.Failure.GetApplicationFailureInfo().GetNonRetryable())
-				if target == ns {
+				if method == targetMethod {
+					require.Equal(t, message, a.Failure.Message)
+				} else if target == ns {
 					require.Equal(t, "GetDLQTasks failed", a.Failure.Message)
 					require.Contains(t, a.Failure.GetCause().GetMessage(), "Invalid task category id: -1")
 				} else {
@@ -239,7 +259,9 @@ func TestRegisteredGlobalLive(t *testing.T) {
 		require.Positive(t, scheduled)
 		require.Greater(t, started, scheduled)
 		require.Greater(t, terminal, started)
-		if target == ns {
+		if method == targetMethod {
+			rows = append(rows, fmt.Sprintf("%s|%s|%s|%q|%d|%s", q, method, owner, target, targetCounts[target], failure))
+		} else if target == ns {
 			rows = append(rows, strings.Join([]string{q, method, owner, failure}, "|"))
 		}
 		t.Logf("verified %s %s run=%s failure=%s", q, method, run.GetRunID(), failure)
@@ -261,7 +283,12 @@ func TestRegisteredGlobalLive(t *testing.T) {
 			}
 		}
 	}
-	require.Len(t, rows, 15)
+	for _, queue := range []string{def, primitives.MigrationShardedActivityTQ} {
+		for _, name := range []string{"evals-migration-west", "evals-migration-missing", "evals-migration-zero", "evals-migration-negative"} {
+			probe(queue, targetMethod, name)
+		}
+	}
+	require.Len(t, rows, 23)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "trace"), []byte(strings.Join(rows, "\n")+"\n"), 0600))
 	require.NoError(t, c.StopService("worker"))
 }

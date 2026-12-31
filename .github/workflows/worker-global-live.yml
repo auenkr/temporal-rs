@@ -77,7 +77,7 @@ jobs:
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/live.test -test.v -test.timeout=5m -test.run '^TestRegisteredGlobalLive$' 2>&1 | tee "$RESULTS/live.log"
             grep -F -- '--- PASS: TestRegisteredGlobalLive' "$RESULTS/live.log"
-            test "$(wc -l < "$RESULTS/trace")" = 15
+            test "$(wc -l < "$RESULTS/trace")" = 23
             test "$(PGUSER=temporal PGPASSWORD=temporal PGOPTIONS='-c default_transaction_read_only=on' psql -h 127.0.0.1 -d "$DBNAME" -XAtq -v ON_ERROR_STOP=1 -c 'SELECT (SELECT count(*) FROM activity_info_maps),(SELECT count(*) FROM replication_tasks),(SELECT count(*) FROM replication_tasks_dlq)')" = '0|0|0'
           done
           test "$(grep -c 'failure=InvalidArgument' "$root/rust/live.log")" = 4

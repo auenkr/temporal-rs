@@ -99,10 +99,13 @@ impl Activities for TargetCluster {
     async fn execute(
         &self,
         name: &str,
-        _: ActivityContext,
+        ctx: ActivityContext,
         input: Option<Payloads>,
     ) -> Result<Option<Payloads>, Error> {
-        if name != "ShardedDescribeTargetCluster" {
+        if name != "ShardedDescribeTargetCluster"
+            || ctx.info.is_local
+            || input.as_ref().is_none_or(|p| p.payloads.len() != 1)
+        {
             return Err(Error::application(
                 "unsupported target operation",
                 "InvalidArgument",
