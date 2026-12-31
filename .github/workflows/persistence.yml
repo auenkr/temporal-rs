@@ -171,7 +171,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 755cb4e06091bcd6876cbfb8617d00488498064f
+          ref: 731ef258cf4de36016b058aa197612bc22e6ec0d
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -192,7 +192,7 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
-          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_reset_config,workflow_reset_diagnostic,workflow_reset_export,workflow_reset_export_test,workflow_reset_late,workflow_reset_withhold,workflow_reset_withhold_test,workflow_reset_attribute}.go internal/cluster/frontend_pair.go
+          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_reset_config,workflow_reset_diagnostic,workflow_reset_export,workflow_reset_export_test,workflow_reset_late,workflow_reset_withhold,workflow_reset_withhold_test,workflow_reset_attribute,workflow_reset_negative}.go internal/cluster/frontend_pair.go
           go test ./cmd/evals -run "^(TestResetExport|TestResetGuardSurface)$" -count=1 -v
           go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
@@ -210,6 +210,11 @@ jobs:
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
           test "$(grep -c "^Withheld reset .* mode=lost decision=unresolved runs=3$" "$RUNNER_TEMP/business-ids.log")" = 4
+          for fault in page omitted missing parent duplicate; do
+            expected=8
+            if [[ "$fault" == parent || "$fault" == duplicate ]]; then expected=4; fi
+            test "$(grep -c "^Reset negative fault=$fault decision=unresolved " "$RUNNER_TEMP/business-ids.log")" = "$expected"
+          done
           test "$(grep -c "^Reset attribution .*same_reason=2 history_id=false describe_matches=1 unrelated_matches=0$" "$RUNNER_TEMP/business-ids.log")" = 4
           test "$(grep -c "^Reset attribution .*same_reason=1 history_id=false describe_matches=1 unrelated_matches=0$" "$RUNNER_TEMP/business-ids.log")" = 4
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
