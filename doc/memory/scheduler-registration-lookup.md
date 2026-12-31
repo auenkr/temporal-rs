@@ -211,7 +211,7 @@ rejected recovery despite an unchanged transfer ID, transition and offset.
 It did not record the version pair, so the exact mismatch remains unknown.
 Recovery now permits a newer row only with the same live transfer and
 decision. The passing run observed version 9 on both sides of restart.
-The advancing-version case remains unverified.
+The next fixture exercises the advancing-version case.
 
 This is one controlled recovery on a single host. Source and target
 shards share a process-local authorization and private files. Recovery
@@ -219,6 +219,30 @@ assumes the prior process exited and the harness confirmed no target
 commit. A second crash after the resume link fails closed. Independent
 hosts still need a shared fenced decision, atomic commit or durable
 reconciliation and Go participation. Production registration stays off.
+
+## Recovery after a Go owner advances the source
+
+[Focused scheduler_claim_advance 53034252519](https://github.com/auenkr/temporal-rs/actions/runs/53034252519)
+passed at `f3207945f`. The Go baseline ran the normal retry and replay
+sequence. In the mixed case Rust issued the claim at source version 8.
+After the crash PostgreSQL showed zero targets. An interim Go owner
+blocked dispatch of the pending start and changed the pause note through
+PatchSchedule. The source was already at 9 immediately before the patch
+and reached 10 afterward. The test checked the persisted note, unchanged
+live transfer protobuf for task 3145735 and zero targets before recovery.
+
+On restart Rust rejected the inactive claim, a different transfer ID and
+a snapshot below the issuance version with the correct task ID. It then
+accepted the same eligible transfer and prepared request at version 10.
+`scheduler-claim-versions.txt` records 8 and 10. The matrix requires a
+strict increase. Backoff retired the two Rust transfers at 11 and 18.
+
+Scheduler shard 3 and target shard 4 retained one reserved target run
+`25e4cbcd-e3ba-4808-93f9-fbba601844f0` through two Rust replays and Go
+takeover. Altered input, a stale scheduler generation and a missing target
+were rejected. This covers a paused schedule whose transfer stays live
+across the write. The interim Go process never claimed or created the
+target. The single-host limits above and disabled production guards remain.
 
 ## Owner-side shadow comparison
 
