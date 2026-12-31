@@ -378,6 +378,24 @@ impl WorkflowApi {
         abandoned.map_or(Ok(()), |err| Err(err.into()))
     }
 
+    async fn send_scheduler_start(
+        shard: &Arc<dyn ShardContext>,
+        request: &public::StartWorkflowExecutionRequest,
+        frontend: &dyn WorkflowService,
+    ) -> Result<BufferedStart, ServiceError> {
+        let response = frontend
+            .start_workflow_execution(tonic::Request::new(request.clone()))
+            .await
+            .map_err(ServiceError::from)?;
+        Ok(BufferedStart {
+            request_id: request.request_id.clone(),
+            workflow_id: request.workflow_id.clone(),
+            run_id: response.into_inner().run_id,
+            start_time: Some(temporal_common::timestamp::to_proto_timestamp(shard.now())),
+            ..Default::default()
+        })
+    }
+
     async fn start_scheduled_workflow(
         shard: &Arc<dyn ShardContext>,
         attempt: Attempt,
@@ -387,18 +405,8 @@ impl WorkflowApi {
         let result = if attempt.exhausted() {
             Err(None)
         } else {
-            match frontend
-                .start_workflow_execution(tonic::Request::new(request.clone()))
-                .await
-                .map_err(ServiceError::from)
-            {
-                Ok(run) => Ok(BufferedStart {
-                    request_id: request.request_id.clone(),
-                    workflow_id: request.workflow_id.clone(),
-                    run_id: run.into_inner().run_id,
-                    start_time: Some(temporal_common::timestamp::to_proto_timestamp(shard.now())),
-                    ..Default::default()
-                }),
+            match Self::send_scheduler_start(shard, &request, frontend).await {
+                Ok(run) => Ok(run),
                 // The call was abandoned here, which says nothing about the start.
                 Err(err) if matches!(err.kind(), ErrorKind::Cancelled) => return Err(err),
                 Err(err) => Err(attempt.retry_at(&err)),
@@ -482,7 +490,7 @@ impl WorkflowApi {
                 return Err(Error::NotPorted("tracked scheduler transfer"));
             }
             #[cfg(feature = "eval-scheduler-chain")]
-            return self.dispatch_tracked_start(&shard, task, c, tracked).await;
+            return self.dispatch_tracked_start(&shard, task, c, tracked, frontend).await;
         }
         let attempts = pending
             .into_iter()
@@ -504,8 +512,9 @@ impl WorkflowApi {
         task: &Task,
         c: &crate::tasks::Chasm,
         request: public::StartWorkflowExecutionRequest,
+        frontend: Option<&dyn WorkflowService>,
     ) -> Result<()> {
-        use temporal_chasm::scheduler::{dispatch, outbound::DESTINATION};
+        use temporal_chasm::scheduler::{dispatch, isolated_target, outbound::DESTINATION};
         if std::env::var("EVALS_BLOCK_SCHEDULER_DISPATCH").as_deref() == Ok("1") {
             eprintln!(
                 "scheduler blocked dispatch {} {}",
@@ -516,9 +525,24 @@ impl WorkflowApi {
         // The lease is released across the RPC. Check the current owner on
         // each side, retaining the range-conditional write as the final fence.
         shard.assert_ownership().await?;
-        let result = dispatch(DESTINATION, &request)
-            .await
-            .map_err(|err| Error::unavailable(err.to_string()))?;
+        let result = if c.destination.is_empty() {
+            let frontend = frontend.ok_or(Error::NotPorted("scheduler transfer requires Frontend"))?;
+            if !isolated_target(&request) {
+                return Err(Error::NotPorted("tracked start outside scheduler fixture"));
+            }
+            let started = Self::send_scheduler_start(shard, &request, frontend)
+                .await
+                .map_err(|err| Error::unavailable(err.to_string()))?;
+            if started.run_id.is_empty() {
+                return Err(Error::unavailable("empty scheduler start run"));
+            }
+            eprintln!("scheduler configured Frontend start {} {}", started.request_id, started.run_id);
+            started
+        } else {
+            dispatch(DESTINATION, &request)
+                .await
+                .map_err(|err| Error::unavailable(err.to_string()))?
+        };
         if let Some(path) = std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY") {
             eprintln!(
                 "scheduler held reply {} {} {}",
