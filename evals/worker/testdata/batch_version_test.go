@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -97,6 +98,9 @@ func checkBatchVersion(t *testing.T, ctx context.Context, c client.Client, id, r
 			err := rep.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), proto.Clone(h).(*historypb.History))
 			if (err != nil) != (!aware && label == "marked") {
 				t.Fatalf("Go replay %s aware=%t error=%v", label, aware, err)
+			}
+			if err != nil && !strings.Contains(err.Error(), "[TMPRL1100] During replay, a matching Cancellation command was expected in history event position 7.") {
+				t.Fatalf("unexpected replay rejection: %v", err)
 			}
 			t.Logf("Go replay %s aware=%t error=%v", label, aware, err)
 		}

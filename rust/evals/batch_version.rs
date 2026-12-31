@@ -41,7 +41,10 @@ async fn batch_version_boundary() {
                 ).await;
                 println!("Rust replay first={first} history={label} aware={aware} result={result:?}");
                 if !aware && label == "marked" {
-                    assert!(matches!(result, Err(temporal_workflow::TaskError::Mismatch(_))));
+                    let error = result.unwrap_err();
+                    assert!(error.to_string().contains(
+                        "[TMPRL1100] During replay, a matching Cancellation command was expected in history event position 7."
+                    ), "{error}");
                 } else {
                     result.unwrap();
                 }
