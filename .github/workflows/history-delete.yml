@@ -9,6 +9,9 @@ on:
         description: Both heartbeat owner traces and both Rust regressions passed
         value: ${{ jobs.paired.outputs.heartbeat_verified }}
     inputs:
+      reverse_mysql:
+        type: boolean
+        default: false
       partition_three:
         type: boolean
         default: false
@@ -78,17 +81,25 @@ jobs:
     timeout-minutes: ${{ inputs.scenario == 'history_heartbeat_dispatch' && 120 || (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures' || github.ref_name == 'wip/m2-history-ten' || github.ref_name == 'wip/m2-history-thirteen') && !inputs.scenario && 120 || 50 }}
     services:
       postgres:
-        image: postgres:17.5
+        image: ${{ !inputs.reverse_mysql && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+      mysql:
+        image: ${{ inputs.reverse_mysql && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: temporal
+          MYSQL_ROOT_HOST: "%"
+        ports: ['33306:3306']
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal" --health-interval 3s --health-timeout 5s --health-retries 40
     env:
       RETEST: ${{ (github.ref_name == 't3/history-fixture-retest' || github.ref_name == 'wip/m2-history-fixtures' || github.ref_name == 'wip/m2-history-ten' || github.ref_name == 'wip/m2-history-thirteen') && !inputs.scenario }}
       SQL_HOST: 127.0.0.1
-      SQL_PORT: 5432
-      SQL_USER: temporal
+      REVERSE_MYSQL: ${{ inputs.reverse_mysql && '1' || '0' }}
+      SQL_PORT: ${{ inputs.reverse_mysql && '33306' || '5432' }}
+      SQL_USER: ${{ inputs.reverse_mysql && 'root' || 'temporal' }}
       SQL_PASSWORD: temporal
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
@@ -357,6 +368,10 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          if [[ "$EVALS_SCENARIO" == history_reverse ]]; then
+            rustfmt --edition 2024 --check crates/temporal-history/src/engine/history_reverse.rs
+            test -z "$(gofmt -l ../evals/internal/scenarios/history_reverse*.go)"
+          fi
           if [[ "$MATCHING_IMPL" == rust ]]; then rustfmt --edition 2024 --check fixtures/standalone_lost_ack.rs; fi
           cargo build --locked -p temporal-server
       - name: Instrument only the independent Rust callback sender
@@ -386,7 +401,7 @@ jobs:
           DBNAME: temporal_baseline
           VISIBILITY_DBNAME: temporal_visibility_baseline
         run: |
-          bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          bash scripts/setup-evals.sh "$DBNAME" "$VISIBILITY_DBNAME"
           if [[ $NEXUS_AUTOMATIC == true ]]; then source nexus/automatic-sender.sh; fi
           set -o pipefail
           ../bin/evals run -label go -iterations 1 -out ../results/go.json -logs ../results/go | tee ../results/go.trace
@@ -408,7 +423,7 @@ jobs:
           DBNAME: temporal_rust_history
           VISIBILITY_DBNAME: temporal_visibility_rust_history
         run: |
-          bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          bash scripts/setup-evals.sh "$DBNAME" "$VISIBILITY_DBNAME"
           if [[ $NEXUS_AUTOMATIC == true ]]; then source nexus/automatic-sender.sh; fi
           set -o pipefail
           ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust | tee ../results/rust.trace
