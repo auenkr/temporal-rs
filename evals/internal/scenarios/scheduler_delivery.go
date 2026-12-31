@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -68,6 +69,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	ns, id := seed.NamespaceId, s.ScheduleId
 	outage := strings.HasPrefix(id, "retry-delivery-")
 	lostAck := outage && os.Getenv("EVALS_SCENARIO") == "scheduler_delivery_lost_ack"
+	terminal := outage && os.Getenv("EVALS_SCENARIO") == "scheduler_delivery_terminal"
 	chain := recovery != "" && !outage
 	reverse := strings.HasPrefix(id, "chain-reverse-")
 	due := strings.HasPrefix(id, "chain-due-concurrent-")
@@ -427,6 +429,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	if early || concurrent {
 		owners = []string{recovery, recovery, cluster.Go}
 	}
+	var failed *callbackpb.CallbackState
 	for phase, owner := range owners {
 		if outage && phase == 0 {
 			env.Cluster.UnavailableCompletion = start.RequestId
@@ -438,6 +441,16 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return err
 					}
 				}
+				if terminal {
+					return eventually(ctx, 30*time.Second, func() error {
+						state, err := terminalSchedulerDelivery(ctx, env, ns, id, start)
+						if err == nil {
+							failed = state
+							fmt.Printf("scheduler terminal owner=%s run=%s failed=%v message=%s\n", owner, start.RunId, failed.LastAttemptCompleteTime.AsTime(), failed.LastAttemptFailure.Message)
+						}
+						return err
+					})
+				}
 				if outage {
 					backoff, err = awaitSchedulerBackoff(ctx, env, ns, start, pending)
 					if err == nil && lostAck {
@@ -445,6 +458,33 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					}
 					return err
 				}
+			}
+			if terminal {
+				stable := func() error {
+					state, err := terminalSchedulerDelivery(ctx, env, ns, id, start)
+					if err != nil {
+						return err
+					}
+					if !proto.Equal(state, failed) {
+						return fmt.Errorf("terminal delivery changed across takeover: %v", state)
+					}
+					return nil
+				}
+				if err := stable(); err != nil {
+					return err
+				}
+				if phase == 1 {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(time.Until(failed.LastAttemptCompleteTime.AsTime().Add(25 * time.Second))):
+					}
+					if err := stable(); err != nil {
+						return err
+					}
+				}
+				fmt.Printf("scheduler terminal preserved owner=%s phase=%d run=%s attempts=1 tasks=0 effects=0 at=%v\n", owner, phase, start.RunId, time.Now().UTC())
+				return nil
 			}
 			if outage && phase == 1 {
 				if err := pending(backoff); err != nil {
@@ -507,6 +547,45 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		}
 	}
 	return nil
+}
+
+func terminalSchedulerDelivery(ctx context.Context, env *Env, ns, id string, start *schedulespb.BufferedStart) (*callbackpb.CallbackState, error) {
+	cb, err := drainCallback(ctx, ns, env.Client.GetWorkflow(ctx, start.WorkflowId, start.RunId))
+	if err != nil {
+		return nil, err
+	}
+	failure := cb.GetLastAttemptFailure()
+	ref, err := uuid.Parse(strings.TrimPrefix(failure.GetMessage(), "internal error, reference-id: "))
+	if cb.RequestId != start.RequestId || cb.GetStatus() != callbackpb.CALLBACK_STATUS_FAILED || cb.Attempt != 1 ||
+		cb.LastAttemptCompleteTime == nil || cb.NextAttemptScheduleTime != nil || !failure.GetApplicationFailureInfo().GetNonRetryable() ||
+		err != nil || failure.GetMessage() != "internal error, reference-id: "+ref.String() {
+		return nil, fmt.Errorf("expected opaque terminal callback failure: %v", cb)
+	}
+	row, err := chainSQL(ctx, start.RunId, `SELECT encode(metadata,'hex') FROM chasm_node_maps
+WHERE run_id=uuid_send(:'wid'::uuid) AND starts_with(convert_from(chasm_path,'UTF8'),'Callbacks#');`)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := hex.DecodeString(row)
+	if err != nil {
+		return nil, err
+	}
+	var node persistencepb.ChasmNodeMetadata
+	if err := proto.Unmarshal(raw, &node); err != nil {
+		return nil, err
+	}
+	attrs := node.GetComponentAttributes()
+	if attrs == nil || len(attrs.GetPureTasks()) != 0 || len(attrs.GetSideEffectTasks()) != 0 {
+		return nil, fmt.Errorf("unexpected terminal callback tasks: %v", attrs)
+	}
+	_, inv, last, err := schedulerCallbackRows(ctx, ns, id)
+	if err != nil {
+		return nil, err
+	}
+	if len(inv.BufferedStarts) != 1 || !proto.Equal(inv.BufferedStarts[0], start) || last.Success != nil || last.Failure != nil {
+		return nil, fmt.Errorf("rejected callback changed receiver: %v %v", inv, last)
+	}
+	return cb, singleSchedulerTarget(ctx, ns, id)
 }
 
 func pendingSchedulerDelivery(ctx context.Context, env *Env, ns, id string, start *schedulespb.BufferedStart, saved *callbackpb.CallbackState) error {
