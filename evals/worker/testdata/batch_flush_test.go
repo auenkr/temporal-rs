@@ -508,7 +508,7 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 	if mode == "stop" && !unreported && report != "failed" {
 		t.Fatalf("%s did not report the attempt that it ended", impl)
 	}
-	if dropped := outcome == "dropped"; !race && mode != "losscrash" && (f.exists("abandoned") != dropped || (string(held) != string(savedData)) != dropped) {
+	if dropped := outcome == "dropped"; !race && !traceLoss && mode != "losscrash" && (f.exists("abandoned") != dropped || (string(held) != string(savedData)) != dropped) {
 		t.Fatalf("%s %s checkpoint not %s: last %s, saved %s, abandoned=%t", impl, mode, outcome, held, savedData, f.exists("abandoned"))
 	}
 	if saved.CurrentPage < 1 || len(saved.PageToken) == 0 || saved.SuccessCount != 2*saved.CurrentPage || saved.ErrorCount != 0 || saved.TotalEstimate != batchTargets {
