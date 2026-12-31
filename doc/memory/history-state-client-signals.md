@@ -151,7 +151,8 @@ checks that the target is running before deleting its ID. If close wins,
 cleanup returns NotFound. `api/signalworkflow/api.go:46` checks the request
 set *before* checking running state, so a duplicate still succeeds but a
 fresh ID fails. These are target-side deduplication records, not outgoing
-work to resume. The `signal_infos` guard for outgoing work remains in place.
+work to resume. See [outgoing signals](history-state-outgoing-signals.md)
+for the separate six-event closed sender recovery path.
 
 Use `cancellation=signal-pending` to exercise the target RPC sequence
 deterministically. Start a sender workflow and call History directly with
