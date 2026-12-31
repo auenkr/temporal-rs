@@ -135,3 +135,40 @@ Rust History PID 19036. Each job replaced both Frontends in turn. Across
 four replacements, 24 withheld replies and 48 separate retries left eight
 runs with 24 signals and zero duplicates. All response comparisons passed.
 The driver echoes result markers with grep. No production fix was required.
+
+## Cancellation and reset after Frontend replacement
+
+Enable EVALS_MIXED_HELD_UPDATE and EVALS_RESET_REPLACEMENT in the
+Actions-only mixed fixture. Complete the first workflow task at event 4
+on a fresh open run for each case. Exercise RequestCancelWorkflowExecution
+and ResetWorkflowExecution with an explicit base run and with only the
+workflow ID. The observer withholds the decoded success and returns
+Unavailable. Reap and restart the initiating Frontend. Send independent
+requests with the original caller IDs through the opposite listener and
+then the restarted listener. Keep History up throughout.
+
+A successful cancellation response alone cannot prove ID preservation.
+Pinned Go checks the run's cancel-requested flag and treats repeated
+requests as no-ops. Check one cancellation event, one execution and the
+persisted CancelRequestId before and after each retry. For reset, check
+the successor's CreateRequestId, the base and new run IDs in the reset
+failure event, exactly two executions and the same current run. Compare
+full current histories and public replies for both operations.
+
+Reuse the same nonempty ID for each retry and a fresh ID for a new
+operation. Pin the target run if the intended operation is run-specific.
+These checks keep the current run unchanged between attempts except for
+the intended reset. They do not cover a subsequent independent reset,
+worker completion of cancellation, or disabling the default
+history.enableResetWorkflowRequestIdDeduplication setting. In rollback
+mode a successor can inherit the original start ID instead of the reset
+ID, so the default deduplication guarantee does not apply.
+
+[Focused Actions 53045820190](https://github.com/auenkr/temporal-rs/actions/runs/53045820190)
+passed candidate `6d8575eb8` with driver `c541ae2a7` on
+`wip/dec31-check-reset-replace` using only terminal_business_ids. Jobs
+164256067225 and 164256067638 kept Go and Rust History respectively.
+Four Frontend replacements, 16 withheld successes and 32 separate retries
+produced exactly eight cancellation-request events and eight successor
+runs. No request ID, response or current history changed on replay.
+No production difference was observed against pinned Go `6f1263af4`.
