@@ -233,6 +233,122 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		fmt.Println("verified closed replay without activity transfer, activity timer or user timer")
 		return nil
 	}
+	if tail == "child-pending-terminate" || tail == "child-pending-cancel" {
+		policy := enums.PARENT_CLOSE_POLICY_TERMINATE
+		if tail == "child-pending-cancel" {
+			policy = enums.PARENT_CLOSE_POLICY_REQUEST_CANCEL
+		}
+		req := smokeStartRequest(name)
+		req.WorkflowId = shardOnePrefixed(ns, "pending-parent-")
+		child := smokeStartRequest(name)
+		child.WorkflowId = shardOnePrefixed(ns, "pending-child-")
+		started, err := active.workflow.StartWorkflowExecution(local, req)
+		if err != nil {
+			return err
+		}
+		run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+		task, err := active.workflow.PollWorkflowTaskQueue(local, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+		if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) {
+			return fmt.Errorf("pending parent poll: %v", err)
+		}
+		attrs := &command.StartChildWorkflowExecutionCommandAttributes{
+			WorkflowId: child.WorkflowId, WorkflowType: child.WorkflowType, TaskQueue: child.TaskQueue, ParentClosePolicy: policy,
+			WorkflowExecutionTimeout: child.WorkflowExecutionTimeout, WorkflowTaskTimeout: child.WorkflowTaskTimeout,
+		}
+		commands := []*command.Command{
+			{CommandType: enums.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION, Attributes: &command.Command_StartChildWorkflowExecutionCommandAttributes{StartChildWorkflowExecutionCommandAttributes: attrs}},
+			{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}},
+		}
+		if _, err := active.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands}); err != nil {
+			return err
+		}
+		events, err := fullLocalHistory(local, active.workflow, name, run)
+		if err != nil || len(events.GetEvents()) != 6 || events.Events[5].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 {
+			return fmt.Errorf("pending parent history: %v %v", events, err)
+		}
+		init := events.Events[4].GetStartChildWorkflowExecutionInitiatedEventAttributes()
+		state, err := read(ctx, source, run)
+		row := state.GetChildExecutionInfos()[5]
+		request := fmt.Sprintf("%s:5:%d", run.RunId, events.Events[4].Version)
+		if err != nil || init.GetWorkflowTaskCompletedEventId() != 4 || init.WorkflowId != child.WorkflowId || init.ParentClosePolicy != policy ||
+			state.GetExecutionInfo().GetChildExecutionCount() != 1 || len(state.ChildExecutionInfos) != 1 || row.GetCreateRequestId() != request ||
+			row.InitiatedEventId != 5 || row.InitiatedEventBatchId != 4 || row.Version != events.Events[4].Version || row.StartedWorkflowId != child.WorkflowId ||
+			row.StartedEventId != 0 || row.StartedRunId != "" || row.Clock != nil || row.Namespace != name || row.NamespaceId != ns || row.ParentClosePolicy != policy || row.WorkflowTypeName != child.WorkflowType.Name {
+			return fmt.Errorf("unexpected pending child: %v %v", row, err)
+		}
+		if err := observeWork(); err != nil {
+			return err
+		}
+		peers := os.Getenv("RESTORE_RUST_PEERS")
+		rust := peers == "receiver" || peers == "sender-rust"
+		if rust {
+			for label, mutate := range map[string]func(*pb.WorkflowMutableState){
+				"request": func(bad *pb.WorkflowMutableState) { bad.ChildExecutionInfos[5].CreateRequestId = uuid.NewString() },
+				"started": func(bad *pb.WorkflowMutableState) { bad.ChildExecutionInfos[5].StartedRunId = uuid.NewString() },
+				"target":  func(bad *pb.WorkflowMutableState) { bad.ChildExecutionInfos[5].StartedWorkflowId = uuid.NewString() },
+				"batch":   func(bad *pb.WorkflowMutableState) { bad.ChildExecutionInfos[5].InitiatedEventBatchId++ },
+				"count":   func(bad *pb.WorkflowMutableState) { bad.ExecutionInfo.ChildExecutionCount++ },
+			} {
+				bad := proto.Clone(state).(*pb.WorkflowMutableState)
+				mutate(bad)
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected child %s rejection: %v", label, err)
+				}
+				if rows, err := snapshotStorage(ctx, ns, run); err != nil || rows != "" {
+					return fmt.Errorf("child %s published rows %q: %v", label, rows, err)
+				}
+			}
+		}
+		before := relay.stateReads.Load()
+		db := &workerCluster{restoreCluster: standby}
+		for replay := range 2 {
+			if replay == 1 && rust {
+				bad := proto.Clone(state).(*pb.WorkflowMutableState)
+				bad.ChildExecutionInfos[5].CreateRequestId = uuid.NewString()
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected changed child replay rejection: %v", err)
+				}
+			}
+			if err := send(state); err != nil {
+				return err
+			}
+			if err := verify(run, events, 1); err != nil {
+				return err
+			}
+			stored, err := read(ctx, target, run)
+			if err != nil || stored.GetExecutionInfo().GetChildExecutionCount() != 1 || len(stored.ChildExecutionInfos) != 1 || !proto.Equal(stored.ChildExecutionInfos[5], row) || relay.stateReads.Load() != before+1 {
+				return fmt.Errorf("pending child replay mismatch: %v %v", stored.GetChildExecutionInfos(), err)
+			}
+			for _, client := range clients {
+				if _, err := client.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: child.WorkflowId}}); status.Code(err) != codes.NotFound {
+					return fmt.Errorf("unexpected child execution: %v", err)
+				}
+			}
+			rows, err := db.sql(ctx, "SELECT encode(data,'hex') FROM activity_work WHERE kind='transfer_tasks'")
+			if err != nil {
+				return err
+			}
+			transfers := 0
+			for _, encoded := range strings.Fields(rows) {
+				data, err := hex.DecodeString(encoded)
+				var transfer pb.TransferTaskInfo
+				if err != nil || proto.Unmarshal(data, &transfer) != nil {
+					return fmt.Errorf("invalid transfer: %v", err)
+				}
+				if transfer.TaskType == serverenums.TASK_TYPE_TRANSFER_START_CHILD_EXECUTION {
+					transfers++
+					if transfer.RunId != run.RunId || transfer.TargetWorkflowId != child.WorkflowId || transfer.TargetNamespaceId != ns || transfer.ScheduledEventId != 5 || transfer.Version != row.Version {
+						return fmt.Errorf("unexpected start transfer: %v", &transfer)
+					}
+				}
+			}
+			if transfers != 1 {
+				return fmt.Errorf("expected one child transfer, got %d", transfers)
+			}
+		}
+		fmt.Println("verified pending child request, one transfer and no child execution")
+		return nil
+	}
 	mixedTimers := tail == "timer-mixed-armed" || tail == "timer-mixed-later"
 	if tail == "timer-completed" || tail == "timer-terminated" || mixedTimers {
 		terminated := tail == "timer-terminated"

@@ -118,6 +118,17 @@ impl WorkflowApi {
                 )
                 .into());
             }
+            let children = state.pending().children().items();
+            if state.execution_state().state() == State::Completed
+                && (!children.is_empty() || !snapshot.child_execution_infos.is_empty())
+                && (info.child_execution_count != state.execution_info().child_execution_count
+                    || snapshot.child_execution_infos.len() != children.len()
+                    || children
+                        .iter()
+                        .any(|(id, row)| snapshot.child_execution_infos.get(id) != Some(&**row)))
+            {
+                return Err(Error::invalid_argument("pending child replay mismatch"));
+            }
             let timers = state.pending().timers().items();
             if state.execution_state().state() == State::Completed
                 && (!timers.is_empty() || !snapshot.timer_infos.is_empty())

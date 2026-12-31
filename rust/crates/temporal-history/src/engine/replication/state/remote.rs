@@ -1,15 +1,17 @@
 use super::*;
 use crate::workflow::retry::{is_retryable, retry_start_to_close};
 use temporal_proto::temporal::api::enums::v1::{
-    ContinueAsNewInitiator, RetryState, SignalExternalWorkflowExecutionFailedCause as SignalCause,
-    TimeoutType, WorkflowExecutionStatus, WorkflowTaskFailedCause,
+    ContinueAsNewInitiator, ParentClosePolicy, RetryState,
+    SignalExternalWorkflowExecutionFailedCause as SignalCause, TimeoutType, WorkflowExecutionStatus,
+    WorkflowTaskFailedCause,
 };
 use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::{
     ActivityTaskCancelRequestedEventAttributes, ActivityTaskScheduledEventAttributes,
     ExternalWorkflowExecutionSignaledEventAttributes,
     SignalExternalWorkflowExecutionFailedEventAttributes,
-    SignalExternalWorkflowExecutionInitiatedEventAttributes, TimerCanceledEventAttributes,
+    SignalExternalWorkflowExecutionInitiatedEventAttributes,
+    StartChildWorkflowExecutionInitiatedEventAttributes, TimerCanceledEventAttributes,
     TimerFiredEventAttributes, TimerStartedEventAttributes,
     WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionCanceledEventAttributes,
     WorkflowExecutionSignaledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
@@ -991,7 +993,8 @@ impl WorkflowApi {
             && last.event_id == 6;
         let activity = !snapshot.activity_infos.is_empty();
         let timers = !snapshot.timer_infos.is_empty();
-        let pending_work = activity || timers;
+        let pending_child = !snapshot.child_execution_infos.is_empty();
+        let pending_work = activity || timers || pending_child;
         let timer_policy = timers
             && info.has_retry_policy
             && !info.cron_schedule.is_empty()
@@ -1143,7 +1146,56 @@ impl WorkflowApi {
         if mixed_work && (chain || scheduled || info.has_retry_policy) {
             return Err(Error::NotPorted("unsupported linked mixed pending work"));
         }
-        let schedule_count = snapshot.activity_infos.len() + snapshot.timer_infos.len();
+        if pending_child {
+            if fork
+                || chain
+                || child
+                || scheduled
+                || info.has_retry_policy
+                || info.cancel_requested
+                || info.attempt != 1
+                || info.signal_count != 0
+                || !snapshot.signal_requested_ids.is_empty()
+                || outgoing.is_some()
+                || activity
+                || timers
+                || info.activity_count != 0
+                || info.user_timer_count != 0
+                || status != WorkflowExecutionStatus::Completed
+                || last.event_id != 6
+            {
+                return Err(Error::NotPorted("unsupported pending child snapshot"));
+            }
+            let invalid = || Error::invalid_argument("invalid child initiation");
+            let row = snapshot.child_execution_infos.get(&5).ok_or_else(invalid)?;
+            if snapshot.child_execution_infos.len() != 1
+                || info.child_execution_count != 1
+                || info.root_workflow_id != info.workflow_id
+                || info.root_run_id != execution.run_id
+                || !info.parent_run_id.is_empty()
+                || !info.parent_namespace_id.is_empty()
+                || row.initiated_event_id != 5
+                || row.initiated_event_batch_id != 4
+                || row.version != last.version
+                || row.started_event_id != 0
+                || !row.started_run_id.is_empty()
+                || row.clock.is_some()
+                || row.namespace_id != info.namespace_id
+                || row.namespace != namespace.name()
+                || row.started_workflow_id.is_empty()
+                || row.started_workflow_id == info.workflow_id
+                || row.workflow_type_name.is_empty()
+                || !matches!(
+                    row.parent_close_policy(),
+                    ParentClosePolicy::Terminate | ParentClosePolicy::RequestCancel
+                )
+            {
+                return Err(invalid());
+            }
+        }
+        let schedule_count = snapshot.activity_infos.len()
+            + snapshot.timer_infos.len()
+            + snapshot.child_execution_infos.len();
         let first_schedule = if mixed_signal { 6 } else { 5 };
         let pending_close_id = schedule_count as i64 + first_schedule;
         let mixed_timers = timers
@@ -1428,7 +1480,6 @@ impl WorkflowApi {
             || !info.sub_state_machines_by_type.is_empty()
             || !info.update_infos.is_empty()
             || !snapshot.buffered_events.is_empty()
-            || !snapshot.child_execution_infos.is_empty()
             || !snapshot.request_cancel_infos.is_empty()
             || snapshot.chasm_nodes.keys().any(|path| !path.is_empty())
             || last.event_id.checked_add(1) != Some(snapshot.next_event_id)
@@ -1614,6 +1665,17 @@ impl WorkflowApi {
                     let (schedules, tail) = rest.split_at_checked(count).ok_or_else(invalid)?;
                     let mut timer_ids = std::collections::HashSet::new();
                     for schedule in schedules {
+                        if pending_child {
+                            let attrs =
+                                StartChildWorkflowExecutionInitiatedEventAttributes::of(schedule)?;
+                            if schedule.event_type()
+                                != EventType::StartChildWorkflowExecutionInitiated
+                                || attrs.workflow_task_completed_event_id != done.event_id
+                            {
+                                return Err(invalid());
+                            }
+                            continue;
+                        }
                         if timers && schedule.event_type() == EventType::TimerStarted {
                             let attrs = TimerStartedEventAttributes::of(schedule)?;
                             let timeout = attrs.start_to_fire_timeout.as_ref();
@@ -2316,6 +2378,12 @@ impl WorkflowApi {
             if signaled {
                 for id in &snapshot.signal_requested_ids {
                     rebuilt.add_signal_requested(id);
+                }
+            }
+            if pending_child {
+                let actual = rebuilt.pending().child(5);
+                if actual != snapshot.child_execution_infos.get(&5) {
+                    return Err(Error::invalid_argument("snapshot child mismatch"));
                 }
             }
             rebuilt.apply_rebuilt_snapshot(snapshot)?;
