@@ -18,7 +18,7 @@ import (
 const ackParent = "temporal-sys-worker-deployment:provider"
 
 type ackBarrier struct {
-	once sync.Once
+	once  sync.Once
 	ready chan struct{}
 }
 
@@ -36,8 +36,8 @@ func (b *ackBarrier) wait(ctx context.Context, phase string) {
 
 var (
 	activation = ackBarrier{ready: make(chan struct{})}
-	closing = ackBarrier{ready: make(chan struct{})}
-	delivered = ackBarrier{ready: make(chan struct{})}
+	closing    = ackBarrier{ready: make(chan struct{})}
+	delivered  = ackBarrier{ready: make(chan struct{})}
 )
 
 // Deferred by the signal handler, so the parent can only resume after the
