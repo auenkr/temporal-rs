@@ -1,0 +1,23 @@
+name: Elasticsearch visibility keys
+on:
+  push:
+    branches: [t3/appointy-visibility-indexing]
+    paths: ['evals/visibility/keys.*', 'rust/evals/elasticsearch_keys.rs', 'rust/crates/temporal-persistence-visibility/src/elasticsearch.rs', '.github/workflows/elasticsearch-keys.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - run: cd rust && rustup toolchain install --no-self-update
+      - run: bash evals/visibility/keys.sh
