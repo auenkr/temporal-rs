@@ -29,6 +29,19 @@ func (c *Cluster) NexusHTTPS(ctx context.Context) (string, error) {
 		_, err := NexusClientTLS()
 		return dir, err
 	}
+	return c.replaceTLSFrontend(ctx, dir, c.cfg.Impl["frontend"])
+}
+
+func (c *Cluster) HeaderTLSFrontend(ctx context.Context, impl string) (string, error) {
+	dir := os.Getenv("RUNNER_TEMP")
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || !filepath.IsAbs(dir) ||
+		os.Getenv("DBNAME") != "temporal_business_ids" || (impl != Go && impl != Rust) {
+		return "", fmt.Errorf("requires disposable Actions header database")
+	}
+	return c.replaceTLSFrontend(ctx, filepath.Join(dir, "nexus-header-tls"), impl)
+}
+
+func (c *Cluster) replaceTLSFrontend(ctx context.Context, dir, impl string) (string, error) {
 	creds, err := credentials.NewClientTLSFromFile(filepath.Join(dir, "local.pem"), "127.0.0.1")
 	if err != nil {
 		return "", err
@@ -36,6 +49,7 @@ func (c *Cluster) NexusHTTPS(ctx context.Context) (string, error) {
 	if err := c.StopService("frontend"); err != nil {
 		return "", err
 	}
+	c.cfg.Impl["frontend"] = impl
 	previous := c.cfg.Env
 	c.cfg.Env = append(append([]string{}, previous...), "TEMPORAL_TLS_FRONTEND_CERT="+dir+"/frontend.pem", "TEMPORAL_TLS_FRONTEND_KEY="+dir+"/frontend.key")
 	err = c.launch("frontend")

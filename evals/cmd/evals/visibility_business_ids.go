@@ -79,6 +79,13 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	}
 	defer conn.Close()
 	goAPI := wf.NewWorkflowServiceClient(conn)
+	if os.Getenv("EVALS_SWS_BACKOFF") == "true" || os.Getenv("EVALS_SWS_CREATE") == "true" {
+		if _, err := goAPI.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+			Namespace: backoffNamespace, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
+		}); err != nil {
+			return err
+		}
+	}
 	if _, err := goAPI.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
 		Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
 	}); err != nil {
@@ -182,6 +189,9 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 		}); err != nil {
 			return fmt.Errorf("%s terminal visibility: %w", first, err)
 		}
+		if err := terminal.checkSignedDuration(ctx, firstAPI, ns, first); err != nil {
+			return err
+		}
 		if writer != "" {
 			if targets.raceCallbacks {
 				loser := targets
@@ -250,6 +260,26 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 			return err
 		}
 	}
+	if os.Getenv("EVALS_DELAYED_REQUESTS") == "true" {
+		if err := delayedRequests(ctx, firstAPI, ns, first); err != nil {
+			return err
+		}
+	}
+	if os.Getenv("EVALS_SWS_CREATE") == "true" {
+		if err := createDelayedWithSignal(ctx, firstAPI, ns, first); err != nil {
+			return err
+		}
+	}
+	var delayed *commonpb.WorkflowExecution
+	if os.Getenv("EVALS_WORKFLOW_DURATION") == "true" {
+		delayed, err = closeBeforeExecution(ctx, firstAPI, ns)
+		if err != nil {
+			return err
+		}
+		if err := checkWorkflowDuration(ctx, firstAPI, ns, first, delayed, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED); err != nil {
+			return err
+		}
+	}
 	before := c.PIDs()
 	fmt.Printf("%s frontend verified shared ID target-0: workflow=%s activity=%s nexus=%s\n", first, run, targets.activity[0], targets.nexus[0])
 	secondConn, err := swap(second)
@@ -259,6 +289,21 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	defer secondConn.Close()
 	after := c.PIDs()
 	secondAPI := wf.NewWorkflowServiceClient(secondConn)
+	if os.Getenv("EVALS_SWS_CREATE") == "true" {
+		if err := createDelayedWithSignal(ctx, secondAPI, ns, second); err != nil {
+			return err
+		}
+	}
+	if os.Getenv("EVALS_DELAYED_REQUESTS") == "true" {
+		if err := delayedRequests(ctx, secondAPI, ns, second); err != nil {
+			return err
+		}
+	}
+	if delayed != nil {
+		if err := checkWorkflowDuration(ctx, secondAPI, ns, second, delayed, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED); err != nil {
+			return err
+		}
+	}
 	if err := checkBusinessIDs(ctx, secondAPI, ns, run, targets); err != nil {
 		return fmt.Errorf("%s frontend: %w", second, err)
 	}
@@ -278,6 +323,9 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 			return fmt.Errorf("%s terminal visibility: %w", second, err)
 		}
 		if err := terminal.compare(got); err != nil {
+			return err
+		}
+		if err := got.checkSignedDuration(ctx, secondAPI, ns, second); err != nil {
 			return err
 		}
 		if targets.raceCallbacks {
@@ -300,6 +348,9 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 		fmt.Printf("Rust History producer verified across frontend replacement, pid %d\n", historyPID)
 	}
 	fmt.Printf("Rust frontend verified same run IDs and division isolation, frontend pid %d -> %d\n", before["frontend"], after["frontend"])
+	if os.Getenv("EVALS_NEXUS_H2") == "true" {
+		return checkNexusH2(ctx, c, ns)
+	}
 	return nil
 }
 

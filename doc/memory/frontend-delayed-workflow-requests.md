@@ -1,0 +1,137 @@
+# Signals and cancellation during first workflow task backoff
+
+The live fixture uses a five-minute WorkflowStartDelay and an isolated
+workflow and task queue per case. Run the focused terminal_business_ids
+matrix with EVALS_DELAYED_REQUESTS=true. Each History implementation
+stays up as the public Frontend changes from Go to Rust. Each Frontend
+writes and reads its own cases against the same History. Go Matching
+delivers the task. All interactions use public WorkflowService calls.
+
+## Pinned semantics
+
+In service/history/api/signalworkflow/api.go a plain signal suppresses
+task creation while IsWorkflowPendingOnWorkflowTaskBackoff is true.
+RequestCancelWorkflowExecution takes the new-workflow-task path in
+service/history/api/requestcancelworkflow/api.go. SignalWithStart on an
+existing run separately checks history.enableSignalWithStartWorkflowTaskBackoff
+in service/history/api/signalwithstartworkflow/signal_with_start_workflow.go.
+The default is false. Changing that setting changes the expected order.
+
+The eval checks the open run and its future execution time. It sends
+the same signal twice, checks the response links and recorded request ID,
+rejects a mismatched first execution run ID with NotFound, then sends
+the same valid cancellation twice. A worker receives one task and
+explicitly completes it with CancelWorkflowExecution. Requesting
+cancellation alone does not close the run. The worker's history must
+match the public read including signal and cancellation attributes.
+
+The two expected event sequences differ at positions three and four.
+
+| Event ID | Plain signal | SignalWithStart on an existing run |
+| --- | --- | --- |
+| 1 | WorkflowExecutionStarted | WorkflowExecutionStarted |
+| 2 | WorkflowExecutionSignaled | WorkflowExecutionSignaled |
+| 3 | WorkflowExecutionCancelRequested | WorkflowTaskScheduled |
+| 4 | WorkflowTaskScheduled | WorkflowExecutionCancelRequested |
+| 5 | WorkflowTaskStarted | WorkflowTaskStarted |
+| 6 | WorkflowTaskCompleted | WorkflowTaskCompleted |
+| 7 | WorkflowExecutionCanceled | WorkflowExecutionCanceled |
+
+After closure another cancellation succeeds and a fresh signal returns
+NotFound. Neither may append an event. Describe, List with ExecutionDuration
+below zero, and ListClosed must return the same run, Canceled status and
+exact signed difference between close time and scheduled execution time.
+
+## Evidence
+
+[Focused run 52985656749](https://github.com/auenkr/temporal-rs/actions/runs/52985656749)
+checked out 2e9b44476 via a84b3031f. Both signal paths passed with
+each of the four Go/Rust Frontend and History combinations. All eight
+histories contained exactly seven events in the expected order. Each
+run's three duration values agreed to the nanosecond and were negative
+by about four minutes and 58 seconds. Formatting and Go vet passed.
+The initial run 52985213252 stopped on a duplicate eval import and did
+not execute the cases.
+
+No production change was indicated. This checks default SignalWithStart
+behavior on an existing run. It does not cover starting a new run via
+SignalWithStart, enabling the backoff setting, or waiting for the
+original five-minute timer to fire.
+
+## Namespace override and timer delivery
+
+Use terminal_business_ids=true with EVALS_DELAYED_REQUESTS=true,
+EVALS_SWS_BACKOFF=true and DYNAMIC_CONFIG=config/signal-with-start-backoff.yaml
+in the focused evals job. The fixture enables
+history.enableSignalWithStartWorkflowTaskBackoff only for the
+delayed-sws-backoff namespace. The randomly named namespace in the same
+server processes retains the false default. This exercises configuration
+selection without restarting History or changing production defaults.
+
+Each case starts an existing delayed run and reads its entire history
+immediately after the first signal and again after replaying the same
+request ID. Both signal responses must link to that run and request.
+The histories must be protobuf-equal, including timestamps and event IDs.
+The configured SignalWithStart cases must still have just Started and
+Signaled after replay.
+
+* For five-minute backoff, cancellation requests the first task.
+  CancelRequested must be event 3 and TaskScheduled event 4, as in the
+  plain signal column above. The default SignalWithStart control must
+  retain the opposite order.
+* For ten-second backoff, a worker polls without any intervening
+  cancellation or other mutation. The first task must carry the original
+  two events followed by TaskScheduled and TaskStarted. The eval compares
+  the server's schedule and start event times with a one-millisecond
+  tolerance for persisted timer precision. Completing that task must
+  append exactly TaskCompleted and ExecutionCompleted, with matching
+  event references. This case checks timer delivery without assuming
+  the runner's wall clock matches the server's clock.
+
+[Focused run 52986971661](https://github.com/auenkr/temporal-rs/actions/runs/52986971661)
+used verification commit 6d01f0e1b to check out 2a2948a0c. All four
+Frontend/History pairs passed the two default controls and two configured
+cases, including replay and exact event ordering. On Go History, task
+scheduling followed start by 10.002911572s with Go Frontend and
+10.002231432s with Rust Frontend. On Rust History the corresponding
+intervals were 10.002725889s and 10.003629742s. All four timer histories
+closed with six events. All twelve cancellation histories closed with
+seven. Go formatting and vet passed. No production change was needed.
+These cases apply to existing delayed runs, not creation via SignalWithStart.
+
+## SignalWithStart creates the delayed run
+
+Set EVALS_SWS_CREATE=true and DYNAMIC_CONFIG=config/signal-with-start-backoff.yaml
+in the terminal_business_ids job. Leave EVALS_DELAYED_REQUESTS and
+EVALS_SWS_BACKOFF unset to skip the earlier existing-run cases.
+The new case uses a unique workflow ID and queue. Its first write is
+SignalWithStartWorkflowExecution with a ten-second WorkflowStartDelay.
+No StartWorkflowExecution request precedes it.
+
+Pinned Go converts the delay to FirstWorkflowTaskBackoff in
+ConvertToStartRequest. NewWorkflowWithSignal records the start followed
+by the signal and registers the request ID before GenerateFirstWorkflowTask.
+The namespace override affects signaling existing runs. It does not
+suppress the delay when creating a run. Request ID deduplication is a
+separate setting and remains enabled at its default.
+
+The eval verifies Started=true, identical run and first execution run
+IDs, a signal link to that run and request, distinct start and signal
+payloads, and event IDs 1 and 2. It replays the same request before
+timer delivery and after worker completion. Both responses must be
+protobuf-equal to the creation response. Each replay compares explicit
+run history before the request with current-run history afterward.
+The expected lengths are two and six. The timer check measures server
+event times, checks the task's original prefix and event references,
+and requires exactly one task ending in workflow completion.
+
+[Focused run 52988413346](https://github.com/auenkr/temporal-rs/actions/runs/52988413346)
+used verification commit 024bcbc9a to check out 2a560f410. All eight
+new runs passed. Each history contained Started, Signaled, TaskScheduled,
+TaskStarted, TaskCompleted and ExecutionCompleted in that order. All
+sixteen sequential retries preserved both response and history. Task
+scheduling followed the start event by 10.002269391s to 10.003790473s
+across both settings and all four Frontend/History pairs. These timings
+are observations, not a latency guarantee. Go formatting and vet passed.
+No production change was indicated. Concurrent retries and disabling
+request ID deduplication were outside this run.

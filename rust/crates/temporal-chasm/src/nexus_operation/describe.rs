@@ -109,9 +109,7 @@ pub fn describe(
             .as_ref()
             .map(|t| from_proto_timestamp(Some(t)))
             .unwrap_or_else(|| ctx.now());
-        info.execution_duration = Some(to_proto_duration(Duration(
-            (end - start).num_nanoseconds().unwrap_or(i64::MAX),
-        )));
+        info.execution_duration = Some(to_proto_duration(temporal_common::clock::sub(end, start)));
     }
     let mut response = Response {
         run_id: reference.key.run_id.clone(),

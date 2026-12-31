@@ -3,7 +3,7 @@ use super::{ActivityService, Context, NexusOperationService, WorkflowHandler};
 use crate::errors;
 use prost::Message;
 use std::sync::Arc;
-use temporal_common::{enums::GoEnum, error::ServiceError, farm, payload, timestamp};
+use temporal_common::{clock, enums::GoEnum, error::ServiceError, farm, payload, timestamp};
 use temporal_proto::temporal::{
     api::{
         activity::v1::ActivityExecutionListInfo,
@@ -131,10 +131,10 @@ fn times(
     let close = info.close_time.filter(nonzero);
     let duration = close
         .zip(info.start_time.filter(nonzero))
-        .and_then(|(end, start)| {
-            let delta = timestamp::from_proto_timestamp(Some(&end))
-                - timestamp::from_proto_timestamp(Some(&start));
-            delta.to_std().ok()?.try_into().ok()
+        .map(|(end, start)| {
+            let end = timestamp::from_proto_timestamp(Some(&end));
+            let start = timestamp::from_proto_timestamp(Some(&start));
+            timestamp::to_proto_duration(clock::sub(end, start))
         });
     (close, duration)
 }
@@ -605,6 +605,30 @@ impl WorkflowHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use temporal_common::go;
+
+    #[test]
+    fn signed_visibility_duration() {
+        let at = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let mut info = VisibilityExecutionInfo {
+            start_time: at(10),
+            ..Default::default()
+        };
+        assert_eq!(times(&info).1, None);
+        for (end, nanos) in [
+            (9, -1_000_000_000),
+            (10, 0),
+            (11, 1_000_000_000),
+            (-10_000_000_000, i64::MIN),
+            (10_000_000_000, i64::MAX),
+        ] {
+            info.close_time = at(end);
+            let want = timestamp::to_proto_duration(go::Duration(nanos));
+            assert_eq!(times(&info).1, Some(want));
+        }
+        info.start_time = at(-62_135_596_800);
+        assert_eq!(times(&info).1, None);
+    }
 
     #[test]
     fn validation_matches_standalone_go_handlers() {

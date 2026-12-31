@@ -1,0 +1,4 @@
+history.enableSignalWithStartWorkflowTaskBackoff:
+  - constraints:
+      namespace: delayed-sws-backoff
+    value: true

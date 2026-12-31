@@ -273,9 +273,14 @@ impl WorkflowApi {
                 close_time: close.map(to_proto_timestamp),
                 execution_time: info.execution_time,
                 execution_duration: close.map(|time| {
-                    to_proto_duration(
-                        sub(time, time_value(info.execution_time.as_ref())).max(Duration::ZERO),
-                    )
+                    // A delayed workflow can close before its first scheduled execution.
+                    let duration = match info.execution_time.as_ref() {
+                        Some(start) if !crate::time::is_zero(time) => {
+                            sub(time, time_value(Some(start)))
+                        }
+                        _ => Duration::ZERO,
+                    };
+                    to_proto_duration(duration)
                 }),
                 status: execution.status,
                 history_length: state.next_event_id() - 1,
