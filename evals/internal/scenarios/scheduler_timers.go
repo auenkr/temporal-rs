@@ -7,7 +7,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	workflowpb "go.temporal.io/api/workflow/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
@@ -16,6 +20,7 @@ import (
 	"go.temporal.io/server/chasm"
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -54,6 +59,45 @@ func checkTimerRegistration(ctx context.Context, env *Env, ref []byte, start *sc
 		return err
 	}
 	fmt.Printf("scheduler registration target=%s root=%s request=%s registered=%v attempts=%d count=1\n", start.RunId, root.RunId, request, cb.RegistrationTime.AsTime(), cb.Attempt)
+	return nil
+}
+
+func replayTimerRegistration(ctx context.Context, env *Env, id string, target *workflowpb.NewWorkflowExecutionInfo, start *schedulespb.BufferedStart, saved *callbackpb.CallbackState) error {
+	raw, key, err := chasm.UnpackNexusCallbackToken(saved.GetCallback().GetNexus().GetHeader()["temporal-callback-token"])
+	if err != nil || key != start.RequestId {
+		return fmt.Errorf("invalid saved scheduler token: %v", err)
+	}
+	send := func(workflowID, requestID string, ref []byte) (*workflowservice.StartWorkflowExecutionResponse, error) {
+		callback, err := chasm.GenerateNexusCallback(ref, requestID, true)
+		if err != nil {
+			return nil, err
+		}
+		return env.Client.WorkflowService().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+			Namespace: env.Namespace, WorkflowId: workflowID, RequestId: requestID,
+			Identity: "temporal-scheduler-" + env.Namespace + "-" + id,
+			WorkflowType: target.WorkflowType, TaskQueue: target.TaskQueue, Input: target.Input,
+			WorkflowIdReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
+			CompletionCallbacks: []*commonpb.Callback{callback},
+		})
+	}
+	var unrelated persistencepb.ChasmComponentRef
+	if err := proto.Unmarshal(raw, &unrelated); err != nil {
+		return err
+	}
+	unrelated.NamespaceId = uuid.NewString()
+	foreign, err := proto.Marshal(&unrelated)
+	if err != nil {
+		return err
+	}
+	_, err = send(start.WorkflowId+"-foreign", "sched-auto-"+uuid.NewString(), foreign)
+	if rejection := serviceerror.ToStatus(err); rejection.Code() != codes.InvalidArgument || rejection.Message() != "internal callback must target the same namespace" {
+		return fmt.Errorf("expected cross-namespace callback rejection: %v", err)
+	}
+	replay, err := send(start.WorkflowId, start.RequestId, raw)
+	if err != nil || replay.GetRunId() != start.RunId {
+		return fmt.Errorf("expected registration replay on %s: %v %v", start.RunId, replay, err)
+	}
+	fmt.Printf("scheduler registration replay run=%s request=%s foreign=InvalidArgument\n", start.RunId, start.RequestId)
 	return nil
 }
 
@@ -184,6 +228,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 		return fmt.Errorf("expected pending generator wake %v: %v", at, generator)
 	}
 	var registration *callbackpb.CallbackState
+	var leader *schedulespb.BufferedStart
 	check := func(tick int) error {
 		generated := selected(tick)
 		count := generated
@@ -270,6 +315,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 			if err := checkTimerRegistration(ctx, env, ref, inv.BufferedStarts[0], &registration); err != nil {
 				return err
 			}
+			leader = inv.BufferedStarts[0]
 		}
 		if terminateOther && tick >= 2 {
 			if err := checkTimerTermination(ctx, env, id, inv); err != nil {
@@ -311,6 +357,13 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				fmt.Printf("scheduler termination recovery owner=%s pid=%d leader=%s\n", owner, env.Cluster.PIDs()["history"], runs[0])
 			} else if err := check(handoffTick); err != nil {
 				return err
+			} else if skipOverlap {
+				if err := replayTimerRegistration(ctx, env, id, target, leader, registration); err != nil {
+					return err
+				}
+				if err := check(handoffTick); err != nil {
+					return fmt.Errorf("after registration replay: %w", err)
+				}
 			} else if len(waiters) > 0 {
 				fmt.Printf("scheduler queued takeover owner=%s active=%s deferred=%d first=%s\n", owner, runs[0], len(waiters), waiters[0].RequestId)
 				if handoffTick == releaseTick {
