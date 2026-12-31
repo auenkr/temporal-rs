@@ -81,38 +81,45 @@ func MatchingPollMetrics(impl string) Scenario {
 		if err := client.checkPollMetrics(ctx, impl, 2); err != nil {
 			return err
 		}
-		// Writes still go to the root. Address child 1 explicitly so the
-		// matcher must forward each poll to receive the task.
-		child := client.queue()
-		child.Name = "/_sys/" + client.name + "/1"
-		bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		err = client.roundWithPolls(bounded, uuid.NewString(),
-			func() (*wf.PollWorkflowTaskQueueResponse, error) {
-				task, err := host.PollWorkflowTaskQueue(bounded, &matching.PollWorkflowTaskQueueRequest{
-					NamespaceId: nsID, PollerId: uuid.NewString(),
-					PollRequest: &wf.PollWorkflowTaskQueueRequest{Namespace: client.namespace, TaskQueue: child, Identity: "forward"},
-				})
-				return &wf.PollWorkflowTaskQueueResponse{TaskToken: task.GetTaskToken(), WorkflowExecution: task.GetWorkflowExecution()}, err
-			},
-			func() (*wf.PollActivityTaskQueueResponse, error) {
-				task, err := host.PollActivityTaskQueue(bounded, &matching.PollActivityTaskQueueRequest{
-					NamespaceId: nsID, PollerId: uuid.NewString(),
-					PollRequest: &wf.PollActivityTaskQueueRequest{Namespace: client.namespace, TaskQueue: child, Identity: "forward"},
-				})
-				return &wf.PollActivityTaskQueueResponse{WorkflowExecution: task.GetWorkflowExecution()}, err
-			})
-		if err != nil {
+		if err := client.forwardedRound(ctx, host, nsID); err != nil {
 			return err
 		}
 		return client.checkPollMetrics(ctx, impl, 3)
 	}}
 }
 
+func (client *pollClient) forwardedRound(ctx context.Context, host matching.MatchingServiceClient, nsID string) error {
+	// Writes still go to the root. Address child 1 explicitly so the
+	// matcher must forward each poll to receive the task.
+	child := client.queue()
+	child.Name = "/_sys/" + client.name + "/1"
+	bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return client.roundWithPolls(bounded, uuid.NewString(),
+		func() (*wf.PollWorkflowTaskQueueResponse, error) {
+			task, err := host.PollWorkflowTaskQueue(bounded, &matching.PollWorkflowTaskQueueRequest{
+				NamespaceId: nsID, PollerId: uuid.NewString(),
+				PollRequest: &wf.PollWorkflowTaskQueueRequest{Namespace: client.namespace, TaskQueue: child, Identity: "forward"},
+			})
+			return &wf.PollWorkflowTaskQueueResponse{TaskToken: task.GetTaskToken(), WorkflowExecution: task.GetWorkflowExecution()}, err
+		},
+		func() (*wf.PollActivityTaskQueueResponse, error) {
+			task, err := host.PollActivityTaskQueue(bounded, &matching.PollActivityTaskQueueRequest{
+				NamespaceId: nsID, PollerId: uuid.NewString(),
+				PollRequest: &wf.PollActivityTaskQueueRequest{Namespace: client.namespace, TaskQueue: child, Identity: "forward"},
+			})
+			return &wf.PollActivityTaskQueueResponse{WorkflowExecution: task.GetWorkflowExecution()}, err
+		})
+}
+
 func (c *pollClient) checkPollMetrics(ctx context.Context, impl string, phase int) error {
+	return c.comparePollMetrics(ctx, impl, "go", "", phase)
+}
+
+func (c *pollClient) comparePollMetrics(ctx context.Context, impl, baseline, role string, phase int) error {
 	var snapshot []byte
 	err := eventually(ctx, 15*time.Second, func() error {
-		series, err := c.pollSeries(ctx, phase)
+		series, err := c.pollSeries(ctx, phase, role)
 		if err != nil {
 			return err
 		}
@@ -123,15 +130,18 @@ func (c *pollClient) checkPollMetrics(ctx context.Context, impl string, phase in
 		return err
 	}
 	path := func(service string) string {
+		if role != "" {
+			return filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("poll-metrics-%s-%s.json", service, role))
+		}
 		return filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("poll-metrics-%s-%d.json", service, phase))
 	}
 	if err := os.WriteFile(path(impl), snapshot, 0644); err != nil {
 		return err
 	}
-	if impl == "go" {
+	if impl == baseline {
 		return nil
 	}
-	want, err := os.ReadFile(path("go"))
+	want, err := os.ReadFile(path(baseline))
 	if err != nil {
 		return err
 	}
@@ -143,8 +153,12 @@ func (c *pollClient) checkPollMetrics(ctx context.Context, impl string, phase in
 
 // Require positive observations on the baseline too. Compare timer sample counts
 // and labels across implementations, leaving elapsed time out of the comparison.
-func (c *pollClient) pollSeries(ctx context.Context, phase int) (map[string]float64, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9097/metrics", nil)
+func (c *pollClient) pollSeries(ctx context.Context, phase int, role string) (map[string]float64, error) {
+	endpoint := "http://127.0.0.1:9097/metrics"
+	if role == "child" {
+		endpoint = "http://127.0.0.1:9098/metrics"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -169,6 +183,19 @@ func (c *pollClient) pollSeries(ctx context.Context, phase int) (map[string]floa
 		prefix := kind.String() + "/"
 		for _, name := range []string{"service_requests", "service_latency", "service_latency_nouserlatency"} {
 			want[prefix+name] = requests
+		}
+		// Split owners each handle one RPC. Only the child records poll
+		// latency and only the root starts the task.
+		switch role {
+		case "child":
+			want[prefix+"poll_latency/dispatch/true"] = 1
+			continue
+		case "root":
+			want[prefix+"poll_success"] = 1
+			want[prefix+"forwarded_per_tl"] = 1
+			want[prefix+"local_to_remote_matches"] = 1
+			want["forwarded"]++
+			continue
 		}
 		want[prefix+"poll_timeouts"] = 1
 		want[prefix+"poll_latency/timeout/false"] = 1
@@ -197,6 +224,9 @@ func (c *pollClient) pollSeries(ctx context.Context, phase int) (map[string]floa
 			for _, label := range sample.GetLabel() {
 				key, value := label.GetName(), label.GetValue()
 				tags[key] = value
+				if key == "taskqueue" && value == c.name && role != "" {
+					value = "pollmetrics"
+				}
 				if key != "namespace" && value != "" {
 					labels = append(labels, key+"="+value)
 				}

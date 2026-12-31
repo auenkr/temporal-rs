@@ -78,7 +78,7 @@ on:
         type: boolean
         default: false
       matching_poll_metrics:
-        description: Compare Matching poll counters and latency samples in matching_polls
+        description: Compare poll metrics in matching_polls or across matching_hosts owners
         type: boolean
         default: false
       matching_scale_crash:
@@ -298,7 +298,10 @@ jobs:
       - name: Select isolated Matching poll metrics
         if: inputs.matching_poll_metrics
         run: |
-          test "$EVALS_SCENARIO" = matching_polls
+          [[ "$EVALS_SCENARIO" == matching_polls || "$EVALS_SCENARIO" == matching_hosts ]]
+          test "${{ inputs.matching_dispatch_raw }}" != true
+          test "${{ inputs.matching_scale_down }}" != true
+          test "${{ inputs.matching_scale_crash }}" != true
           test "${{ inputs.matching_trace }}" != true
           echo MATCHING_POLL_METRICS=true >> "$GITHUB_ENV"
           echo DYNAMIC_CONFIG=config/matching-poll-metrics.yaml >> "$GITHUB_ENV"

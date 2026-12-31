@@ -31,14 +31,14 @@ import (
 func MatchingHosts(peer *cluster.Cluster, scenario string) Scenario {
 	return Scenario{Name: scenario, Once: true, Run: func(ctx context.Context, e *Env) error {
 		if scenario == "matching_cancel_fanout" || os.Getenv("MATCHING_SCALE_DOWN") == "true" {
-			return e.matchingHosts(ctx, peer, false, "")
+			return e.matchingHosts(ctx, peer, false, "", "")
 		}
 		if scenario == "matching_eviction" {
-			return e.matchingHosts(ctx, peer, true, "")
+			return e.matchingHosts(ctx, peer, true, "", "")
 		}
 		for cycle := 1; cycle <= 2; cycle++ {
 			fmt.Println("Matching membership cycle", cycle, "peer", peer.PIDs())
-			if err := e.matchingHosts(ctx, peer, false, ""); err != nil {
+			if err := e.matchingHosts(ctx, peer, false, "", ""); err != nil {
 				return fmt.Errorf("cycle %d: %w", cycle, err)
 			}
 		}
@@ -79,12 +79,26 @@ func (e *Env) matchingScheduleControl(ctx context.Context) error {
 func MatchingRawHosts(peer *cluster.Cluster) Scenario {
 	return Scenario{Name: "matching_raw_hosts", Once: true, Run: func(ctx context.Context, e *Env) error {
 		return pairedKeywordNamespaces(ctx, e, func(other *Env, alias string) error {
-			return other.matchingHosts(ctx, peer, false, alias)
+			return other.matchingHosts(ctx, peer, false, alias, "")
 		})
 	}}
 }
 
-func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful bool, rawAlias string) error {
+func MatchingPollHosts(peer *cluster.Cluster, pair string) Scenario {
+	return Scenario{Name: "matching_hosts", Once: true, Run: func(ctx context.Context, e *Env) error {
+		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" {
+			return errors.New("poll metrics require isolated Actions storage")
+		}
+		measured, err := setupNamespace(ctx, e.Cluster, "metrics-"+uuid.NewString(), false)
+		if err != nil {
+			return err
+		}
+		defer measured.Close()
+		return measured.matchingHosts(ctx, peer, false, "", pair)
+	}}
+}
+
+func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful bool, rawAlias, pollPair string) error {
 	const primary, second = "127.0.0.1:7235", "127.0.0.1:7335"
 	ns, err := e.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: e.Namespace})
 	if err != nil {
@@ -148,7 +162,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 				fmt.Println("resolver view", time.Now().UTC(), addr, key, parts[0].OwnerHostName)
 			}
 			writes := 4
-			if os.Getenv("MATCHING_CANCEL_ARRIVAL") == "true" || rawAlias != "" {
+			if os.Getenv("MATCHING_CANCEL_ARRIVAL") == "true" || rawAlias != "" || pollPair != "" {
 				writes = 1
 			}
 			if len(parts) != writes || parts[0].Key != key || hosts[parts[0].OwnerHostName] == nil || owner != "" && owner != parts[0].OwnerHostName {
@@ -163,6 +177,40 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 	}
 	if rawAlias != "" {
 		return dispatchRawTasks(ctx, e, id, rawAlias, "Keyword01", hosts[primary], hosts[second], route)
+	}
+	if pollPair != "" {
+		var name string
+		if err := eventually(ctx, 45*time.Second, func() error {
+			name = "pollmetrics" + strings.ReplaceAll(uuid.NewString(), "-", "")
+			for _, kind := range polledTypes {
+				for part, want := range []string{primary, second} {
+					got, err := route(name, part, kind)
+					if err != nil {
+						return err
+					}
+					if got != want {
+						return fmt.Errorf("%s partition %d owner %s, want %s", kind, part, got, want)
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		client, err := newPollClient(e.Namespace, name)
+		if err != nil {
+			return err
+		}
+		defer client.conn.Close()
+		if err := client.forwardedRound(ctx, hosts[second], id); err != nil {
+			return err
+		}
+		for _, role := range []string{"root", "child"} {
+			if err := client.comparePollMetrics(ctx, pollPair, "go-go", role, 0); err != nil {
+				return fmt.Errorf("%s %s: %w", pollPair, role, err)
+			}
+		}
+		return nil
 	}
 	var name string
 	var owners [4]string
