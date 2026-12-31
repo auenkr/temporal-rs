@@ -163,5 +163,12 @@ func (f *continuityFixture) restartReverse(ctx context.Context, old, owner *rest
 	if err != nil || !strings.HasPrefix(got, prefix+",8:") || len(strings.Split(got, ",")) != 8 || !strings.Contains(got, ",9:") {
 		return fmt.Errorf("reverse nodes %q -> %q: %v", prefix, got, err)
 	}
+	// A durable checkpoint can precede Frontend reconnecting to restarted History.
+	if err := awaitRestore(ctx, "former owner History readable", func(call context.Context) error {
+		_, err := fullLocalHistory(call, old.workflow, f.name, f.runs[0])
+		return err
+	}); err != nil {
+		return err
+	}
 	return f.rejectFormerOwner(ctx, old, owner, f.runs[0])
 }
