@@ -311,7 +311,11 @@ func committedHistoryRestart(t *testing.T, ctx context.Context, c *cluster.Clust
 				}
 				killed = time.Now().UnixMicro()
 				if early {
-					if err := c.StartHistoryOffline(ctx, owner, heartbeats); err != nil {
+					hold := heartbeats
+					if os.Getenv("ROLLING_TIMEOUT") == "1" {
+						hold = 35 * time.Second
+					}
+					if err := c.StartHistoryOffline(ctx, owner, hold); err != nil {
 						t.Fatal(err)
 					}
 				}

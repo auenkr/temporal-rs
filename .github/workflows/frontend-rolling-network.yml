@@ -38,8 +38,12 @@ on:
         description: Launch replacement History during PostgreSQL outage
         type: boolean
         default: false
+      startup_timeout:
+        description: Hold PostgreSQL down beyond the SQLx acquisition deadline
+        type: boolean
+        default: false
   push:
-    branches: [wip/rollout-early-e30dd7b16]
+    branches: [wip/rollout-timeout-5394e73d8]
     paths:
       - .github/workflows/frontend-rolling-network.yml
       - evals/scripts/rolling-network.py
@@ -63,13 +67,14 @@ jobs:
       ROLLING_VETH: '1'
       ROLLING_INTERRUPT: ${{ inputs.interrupt && '1' || '0' }}
       ROLLING_RESET: ${{ inputs.reset && '1' || '0' }}
-      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart || inputs.history_crash || inputs.postgres_restart || inputs.postgres_crash || inputs.overlapping_crash || inputs.early_history) && '1' || '0' }}
+      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart || inputs.history_crash || inputs.postgres_restart || inputs.postgres_crash || inputs.overlapping_crash || inputs.early_history || inputs.startup_timeout) && '1' || '0' }}
       ROLLING_HISTORY: ${{ (inputs.history_restart || inputs.history_crash) && '1' || '0' }}
       ROLLING_CRASH: ${{ inputs.history_crash && '1' || '0' }}
-      ROLLING_POSTGRES: ${{ (github.event_name == 'push' || inputs.postgres_restart || inputs.postgres_crash || inputs.overlapping_crash || inputs.early_history) && '1' || '0' }}
-      ROLLING_PG_CRASH: ${{ (github.event_name == 'push' || inputs.postgres_crash || inputs.overlapping_crash || inputs.early_history) && '1' || '0' }}
-      ROLLING_OVERLAP: ${{ (github.event_name == 'push' || inputs.overlapping_crash || inputs.early_history) && '1' || '0' }}
-      ROLLING_EARLY: ${{ (github.event_name == 'push' || inputs.early_history) && '1' || '0' }}
+      ROLLING_POSTGRES: ${{ (github.event_name == 'push' || inputs.postgres_restart || inputs.postgres_crash || inputs.overlapping_crash || inputs.early_history || inputs.startup_timeout) && '1' || '0' }}
+      ROLLING_PG_CRASH: ${{ (github.event_name == 'push' || inputs.postgres_crash || inputs.overlapping_crash || inputs.early_history || inputs.startup_timeout) && '1' || '0' }}
+      ROLLING_OVERLAP: ${{ (github.event_name == 'push' || inputs.overlapping_crash || inputs.early_history || inputs.startup_timeout) && '1' || '0' }}
+      ROLLING_EARLY: ${{ (github.event_name == 'push' || inputs.early_history || inputs.startup_timeout) && '1' || '0' }}
+      ROLLING_TIMEOUT: ${{ (github.event_name == 'push' || inputs.startup_timeout) && '1' || '0' }}
       EVALS_UNMODIFIED_GO: '1'
       SQL_HOST: 127.0.0.1
       SQL_PORT: 5432
@@ -159,6 +164,11 @@ jobs:
                 if [[ "$ROLLING_EARLY" == 1 ]]; then
                   grep -F "offline history=$arm" "$RESULTS/test.log"
                   grep -F "ready history=$arm" "$RESULTS/test.log"
+                  if [[ "$ROLLING_TIMEOUT" == 1 ]]; then
+                    grep -F 'early exit code=' "$RESULTS/test.log"
+                    grep -F 'restarted=true' "$RESULTS/test.log"
+                    grep -Fi 'schema version compatibility check failed' "$RESULTS/05-history-$arm.log"
+                  fi
                 fi
               fi
               if [[ "$ROLLING_PG_CRASH" == 1 ]]; then
