@@ -520,3 +520,28 @@ matched the Go→Rust tick-3 run `8bb2eeb9-1c48-4a22-960a-251c88307334`;
 07-history-rust.log matched the Rust→Go leader
 `a4b61bf7-7d02-45e1-8980-f9ca261d91a0`. Both matched Go→Go: one skip,
 one action left at tick 2, exactly two runs and zero budget through tick 4.
+
+## Tracked callback registration across owners
+
+Go's `common/callbacks/validator.go` checks the internal token's namespace
+and nonempty business ID. Rust's existing ComponentRef decoder already
+requires both IDs. On the sending side, after CHASM validates the persisted
+task, reconstruct the sole expected Nexus callback from the task namespace,
+scheduler business ID, exact run, root archetype and selected request ID.
+Require equality before either tracked RPC. This checks the owner binding
+without treating a workflow identity, schedule prefix or header as authority.
+
+This does **not** authenticate arbitrary public starts. At the receiving
+side `StartCallbacks::for_run` has event data and a request ID, not the
+originating task. The new-registration feature gate remains. Production
+activation still needs a trusted internal start path or an independently
+verified pending-start lookup, along with the delivery and retry support
+above. Do not infer trust solely from a well-formed internal URL or token.
+
+[Focused run 52922908942](https://github.com/auenkr/temporal-rs/actions/runs/52922908942)
+passed at `ce1aaf312` for Go→Go, Go→Rust and Rust→Go. The SKIP probe
+uses the persisted workflow callback row independently of the invoker.
+Before and after takeover it found exactly one request-keyed standby entry
+with zero attempts. The same callback and registration timestamp survived
+through tick 4 with one successful attempt, no duplicate and no backoff.
+The mixed registrations were at 07:51:20.014422820 and 07:52:40.012857894 UTC.
