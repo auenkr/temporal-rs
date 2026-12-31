@@ -204,6 +204,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
+	if tail == "timer-worker" {
+		return timerWorkerRace(local, active, standby, clients, name, ns)
+	}
 	if tail == "timer-promotion" || tail == "timer-overdue" {
 		return timerPromotion(local, active, standby, clients, name, ns, tail == "timer-overdue")
 	}
