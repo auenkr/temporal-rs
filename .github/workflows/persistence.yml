@@ -166,6 +166,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: b50ab51d693305e479cc09803043a5ecfa7bb79d
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -198,7 +199,15 @@ jobs:
       - working-directory: evals
         run: |
           set -o pipefail
+          source scripts/nexus-header-h2.sh
+          trap 'rm -rf "${RUNNER_TEMP:?}/nexus-header-tls"' EXIT
+          test -z "$(gofmt -l cmd/evals/nexus_header*.go internal/cluster/nexus_https.go cmd/evals/visibility_business_ids.go)"
+          go vet ./cmd/evals
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
+          for side in go rust; do
+            grep "Nexus h2 writer=$side " "$RUNNER_TEMP/business-ids.log"
+            grep "Nexus configured prefix writer=$side " "$RUNNER_TEMP/business-ids.log"
+          done
           if [[ "$CHASM_STARTUP" == true ]]; then
             test "$(grep -Fc 'Frontend startup verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
             exit 0
