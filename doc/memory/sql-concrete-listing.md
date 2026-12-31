@@ -58,3 +58,26 @@ passed at 406e76031. The focused selector logged 80 variable-size cases
 across PostgreSQL default and pgx, MySQL and SQLite (five queries, two size
 sequences and two starting directions per configuration). Fixed sizes 1, 2
 and 4 also passed. No production change was needed.
+
+## Live migration-shaped Frontend handoff
+
+[Actions 53049133862](https://github.com/auenkr/temporal-rs/actions/runs/53049133862)
+passed at 207dc8ccf. Dispatch Persistence with only
+`reset_fences=migration_frontend`. The live job uses disposable PostgreSQL
+17.5 and the pinned Go services. Only Frontend changes, from Go PID 13367
+to Rust PID 13549 to Go PID 13601 in this run. The probe checks executable
+identity and unchanged peer PIDs, and opens a fresh gRPC connection each time.
+The migration-frontend-probe artifact includes the formatted source built on
+the runner and the result log.
+
+Seven starts through Go Frontend supply the expected identities. Three
+matching runs are terminated, three remain open and a seventh has a different
+workflow type. Wait for visibility counts before querying. Send
+ListWorkflowExecutions with the namespace, workflow type query, preemptable
+caller metadata, redirection disabled and unmodified response cursors.
+Go to Go, Go to Rust, Rust to Rust and Rust to Go all returned 2, 1, 3 and
+0 rows for sizes 2, 1, 3 and 1000. Each traversal matched all six expected
+workflow/run pairs exactly once, in the same order and with matching start
+and close times at microsecond precision. Each process also returned no rows
+and no cursor for a missing type. The test exercises the Frontend RPC and SQL
+visibility directly. It does not run replication activities or migrate data.
