@@ -46,7 +46,7 @@ type snapshotStartOverride struct {
 
 func coldUpdateReplay() bool {
 	mode := os.Getenv("SNAPSHOT_TOKEN_CASE")
-	return mode == "update-cold-start" || mode == "update-cold-close"
+	return mode == "update-cold-start" || mode == "update-cold-close" || mode == "update-crash-start" || mode == "update-crash-close"
 }
 
 func stateBackfill(ctx context.Context, active, standby *restoreCluster, name string, relay *gapRelay) error {
@@ -615,7 +615,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 						forward.replayID = previous.last.Load()
 						forward.startEvent = previous.startEvent
 					}
-					forward.stopAtStart = tail == "update-cold-start" && tip == 7
+					forward.stopAtStart = cold && strings.HasSuffix(tail, "-start") && tip == 7
 					forward.tip.Store(tip)
 					select {
 					case relay.adminRounds <- forward:
@@ -688,7 +688,12 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 							return fmt.Errorf("reverse History receiver not isolated")
 						}
 						old := active.peers[0]
-						if err := stopRestoreServer(old); err != nil {
+						if strings.HasPrefix(tail, "update-crash-") {
+							if err := killUpdateReceiver(old); err != nil {
+								return err
+							}
+							fmt.Printf("reverse receiver SIGKILL pid=%d at %d pending task=%d\n", old.Process.Pid, tip, round.last.Load())
+						} else if err := stopRestoreServer(old); err != nil {
 							return err
 						}
 						active.peers[0], err = active.launch(ctx, old.Path, "update-receiver-restart", "history")
@@ -757,7 +762,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					if err != nil || task.GetStartedEventId() != 10 || task.Version != 11 || len(task.Messages) != 0 {
 						return fmt.Errorf("returned task: %v %v", task, err)
 					}
-					if tail == "update-late-start" || tail == "update-cold-start" {
+					if late && strings.HasSuffix(tail, "-start") {
 						if err := replayAt(10); err != nil {
 							return err
 						}
@@ -779,7 +784,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					if _, err := source.RespondWorkflowTaskCompleted(local, complete); status.Code(err) != codes.NotFound {
 						return fmt.Errorf("returned duplicate: %v", err)
 					}
-					if tail == "update-late-close" || tail == "update-cold-close" {
+					if late && strings.HasSuffix(tail, "-close") {
 						if err := replayAt(13); err != nil {
 							return err
 						}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -12,6 +13,16 @@ import (
 	enums "go.temporal.io/server/api/enums/v1"
 	hs "go.temporal.io/server/api/historyservice/v1"
 )
+
+func killUpdateReceiver(cmd *exec.Cmd) error {
+	if err := cmd.Process.Kill(); err != nil {
+		return err
+	}
+	if err := cmd.Wait(); err == nil || cmd.ProcessState == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		return fmt.Errorf("expected receiver SIGKILL: %v", err)
+	}
+	return nil
+}
 
 type updateQueueProbe struct {
 	ready      chan struct{}
@@ -151,11 +162,8 @@ count(DISTINCT xmin::text) FROM queued_update_publications;`)
 				default:
 				}
 			}
-			if err := cmd.Process.Kill(); err != nil {
+			if err := killUpdateReceiver(cmd); err != nil {
 				return 0, err
-			}
-			if err := cmd.Wait(); err == nil || cmd.ProcessState == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
-				return 0, fmt.Errorf("expected receiver SIGKILL: %v", err)
 			}
 			if pending {
 				select {
