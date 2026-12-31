@@ -105,26 +105,37 @@ func TestBatchChild(t *testing.T) {
 	must(err)
 	defer servers.Kill()
 	must(servers.StopService("worker"))
-	for _, side := range []string{cluster.Go, cluster.Rust} {
-		if side == cluster.Rust {
-			must(servers.SwapQuotaFrontend(ctx, side))
+	for _, historySide := range []string{cluster.Go, cluster.Rust} {
+		modes := []string{"stop-first", "heartbeat-first"}
+		if historySide == cluster.Rust {
+			must(servers.SwapQuotaFrontend(ctx, cluster.Go))
+			must(servers.SwapHistory(ctx, historySide))
+		} else {
+			modes = append(modes, "complete", "stop", "unpolled", "early", "early-unpolled")
 		}
-		got, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", servers.PIDs()["frontend"]))
-		must(err)
-		want, err := filepath.EvalSymlinks(bins[side])
-		must(err)
-		if got != want {
-			t.Fatalf("wrong frontend %s", got)
-		}
-		for _, mode := range []string{"complete", "stop", "unpolled", "early", "early-unpolled", "stop-first", "heartbeat-first"} {
-			t.Run(side+"-"+mode, func(t *testing.T) {
-				testChildArm(t, ctx, servers, side, mode)
-			})
+		for _, side := range []string{cluster.Go, cluster.Rust} {
+			if side == cluster.Rust {
+				must(servers.SwapQuotaFrontend(ctx, side))
+			}
+			for role, owner := range map[string]string{"frontend": side, "history": historySide} {
+				got, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", servers.PIDs()[role]))
+				must(err)
+				want, err := filepath.EvalSymlinks(bins[owner])
+				must(err)
+				if got != want {
+					t.Fatalf("wrong %s %s", role, got)
+				}
+			}
+			for _, mode := range modes {
+				t.Run(historySide+"-"+side+"-"+mode, func(t *testing.T) {
+					testChildArm(t, ctx, servers, historySide, side, mode)
+				})
+			}
 		}
 	}
 }
 
-func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, side, mode string) {
+func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, historySide, side, mode string) {
 	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
 	defer cancel()
 	must := func(err error) {
@@ -136,7 +147,7 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 	inflight := mode == "stop-first" || mode == "heartbeat-first"
 	early := mode == "early" || mode == "early-unpolled"
 	unpolled := mode == "unpolled" || mode == "early-unpolled"
-	ns := "eval-child-" + side + "-" + mode
+	ns := "eval-child-" + historySide + "-" + side + "-" + mode
 	setup, err := scenarios.SetupNamespace(ctx, servers, ns)
 	must(err)
 	defer setup.Close()
@@ -397,7 +408,7 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			if serviceerror.ToStatus(err).Code() != want {
 				t.Fatalf("heartbeat expected %v, got %v", want, err)
 			}
-			t.Logf("frontend=%s mode=%s heartbeat=%v", side, mode, want)
+			t.Logf("history=%s frontend=%s mode=%s heartbeat=%v", historySide, side, mode, want)
 		case <-ctx.Done():
 			t.Fatal("heartbeat did not return")
 		}
@@ -430,5 +441,5 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			t.Fatalf("target=%s requests=%d", x.BusinessId, n)
 		}
 	}
-	t.Logf("frontend=%s mode=%s child=%s requests=%d stranded=0", side, mode, childRun, expected)
+	t.Logf("history=%s frontend=%s mode=%s child=%s requests=%d stranded=0", historySide, side, mode, childRun, expected)
 }

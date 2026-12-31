@@ -50,3 +50,10 @@ code = code.replace(after, """if err := hold("heartbeat-first"); err != nil {
 	}
 	""" + after)
 source.write_text(code)
+
+handler = Path('rust/crates/temporal-history/src/handler.rs')
+call = 'api.record_activity_task_heartbeat(token, input).await.map(Response::new).map_err(|e| self.status(e))'
+code = handler.read_text()
+if code.count(call) != 1:
+    raise SystemExit('unexpected Rust History heartbeat handler')
+handler.write_text(code.replace(call, Path('rust/evals/child_heartbeat_gate.rs').read_text()))
