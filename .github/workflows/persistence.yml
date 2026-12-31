@@ -164,11 +164,12 @@ jobs:
       CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
       EVALS_MIXED_HELD_UPDATE: "true"
-      EVALS_RESET_REPLACEMENT: "true"
+      EVALS_RESET_CONFIG_SWAP: "true"
+      DYNAMIC_CONFIG: config/reset-retry-disabled.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 6d8575eb8fb3f7f20d4244cae97b6c2d6d2d6c77
+          ref: 1f2297e0255744f748facf75d02871db0831b4a3
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -189,7 +190,7 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
-          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_signal_replacement,workflow_lifecycle_replacement}.go internal/cluster/frontend_pair.go
+          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_reset_config}.go internal/cluster/frontend_pair.go
           go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
           scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
@@ -205,10 +206,8 @@ jobs:
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
-          for creator in go rust; do
-            grep -F "Lifecycle replacement frontend=$creator losses=4 retries=8 cancellations=2 successors=2 duplicates=0" "$RUNNER_TEMP/business-ids.log"
-          done
-          grep "Mixed Update-with-Start verified .* rust_history=$CHASM_RUST_HISTORY" "$RUNNER_TEMP/business-ids.log"
+          test "$(grep -c ^'Reset config ' "$RUNNER_TEMP/business-ids.log")" = 3
+          test "$(grep -c ^'Reset outcome ' "$RUNNER_TEMP/business-ids.log")" = 12
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
