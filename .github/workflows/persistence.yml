@@ -165,10 +165,11 @@ jobs:
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
       EVALS_MIXED_HELD_UPDATE: "true"
       EVALS_LEGACY_START_CONFLICT: "true"
+      EVALS_LEGACY_START_MAP: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 10ec1613a5b86dd474f23b0f188fad2cb37e65b4
+          ref: 46a33f7484ad376310bf63d3dcd993af0042a8a3
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -177,6 +178,7 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
+      - run: python3 evals/scripts/legacy-start-map.py
       - if: inputs.concurrent_cancel_ids == 'startup'
         run: python3 evals/scripts/frontend-membership.py startup
       - if: inputs.concurrent_cancel_ids == 'membership'
