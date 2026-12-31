@@ -242,4 +242,18 @@ func TestRustHistoryPage(t *testing.T) {
 	require.True(t, proto.Equal(page.HistoryBatches[1], resumed.HistoryBatches[0]))
 	require.Equal(t, page.NextPageToken, resumed.NextPageToken)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "camel.token"), request.NextPageToken, 0600))
+
+	request.NextPageToken = []byte(`{"CloseFailoverVersion":10,"NextBatchIdx":null}`)
+	restarted, err := store.Get(t.Context(), uri, request)
+	require.NoError(t, err)
+	require.Len(t, restarted.HistoryBatches, len(page.HistoryBatches))
+	for i, want := range page.HistoryBatches {
+		require.True(t, proto.Equal(want, restarted.HistoryBatches[i]))
+	}
+	require.Equal(t, page.NextPageToken, restarted.NextPageToken)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "null-index.token"), request.NextPageToken, 0600))
+	request.NextPageToken = []byte(`{"CloseFailoverVersion":10,"NextBatchIdx":"0"}`)
+	_, err = store.Get(t.Context(), uri, request)
+	require.Equal(t, codes.InvalidArgument, serviceerror.ToStatus(err).Code())
+	require.EqualError(t, err, archiver.ErrNextPageTokenCorrupted.Error())
 }

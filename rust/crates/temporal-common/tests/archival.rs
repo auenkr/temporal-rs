@@ -117,6 +117,16 @@ fn cross_read_history() {
     let resumed = read_history_page(&directory, &request).unwrap();
     assert_eq!(resumed.batches, first.batches[1..]);
     assert_eq!(resumed.next_page_token.as_ref(), Some(&token));
+    let null_index = fs::read(directory.join("null-index.token")).unwrap();
+    request.next_page_token = Some(&null_index);
+    let restarted = read_history_page(&directory, &request).unwrap();
+    assert_eq!(restarted.batches, first.batches);
+    assert_eq!(restarted.next_page_token.as_ref(), Some(&token));
+    request.next_page_token = Some(br#"{"CloseFailoverVersion":10,"NextBatchIdx":"0"}"#);
+    assert_eq!(
+        read_history_page(&directory, &request).unwrap_err(),
+        temporal_common::error::ServiceError::invalid_argument("next page token is corrupted")
+    );
     request.next_page_token = Some(&token);
     let last = read_history_page(&directory, &request).unwrap();
     assert_eq!(last.batches[0].events[0].event_id, 4);

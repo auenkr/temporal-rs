@@ -37,8 +37,14 @@ pub struct HistoryPage {
 struct Token {
     #[serde(alias = "closeFailoverVersion")]
     close_failover_version: i64,
-    #[serde(alias = "nextBatchIdx")]
+    #[serde(alias = "nextBatchIdx", deserialize_with = "batch_index")]
     next_batch_idx: usize,
+}
+
+// Go's encoding/json leaves a zero-initialized integer unchanged on null.
+fn batch_index<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let index = Option::<usize>::deserialize(deserializer)?;
+    Ok(index.unwrap_or_default())
 }
 
 fn internal(error: impl ToString) -> ServiceError {

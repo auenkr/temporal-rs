@@ -11,3 +11,14 @@ and returns the same cursor as reading from the beginning. Rust consumes
 that input with an explicit version 9 override and checks both the resumed
 batch and Go cursor. This covers lower camel case only. Arbitrary mixed
 case and duplicate fields remain outside the fixture.
+
+[Run 53033708025](https://github.com/auenkr/temporal-rs/actions/runs/53033708025)
+passed at 98e10df6a with the lower camel case fixture.
+
+## Null batch index
+
+Pinned Go 6f1263af4 unmarshals JSON null into a zero-initialized integer
+without changing it. The null-index.token fixture selects version 10
+and starts at batch zero. Both readers compare the resulting batches and
+continuation bytes with the original first page. A quoted zero still
+returns InvalidArgument with the corrupted-token message.
