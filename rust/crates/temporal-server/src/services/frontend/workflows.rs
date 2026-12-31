@@ -150,7 +150,7 @@ const NEXUS: &[(&str, &str)] = &[
     ("ExecutionStatus", "TemporalLowCardinalityKeyword01"),
 ];
 
-/// The names have no `Temporal` prefix here; the converter also finds them with it.
+/// Only the business ID has an optional Temporal prefix in Go's CHASM mapper.
 const SCHEDULER: &[(&str, &str)] = &[
     ("ScheduleId", "WorkflowId"),
     ("ExecutionStatus", "TemporalLowCardinalityKeyword01"),
@@ -207,10 +207,13 @@ impl ChasmRegistry for StandaloneRegistry {
 
 impl ChasmMapper for Fields {
     fn field(&self, alias: &str) -> Option<String> {
-        self.mapping
-            .iter()
-            .find(|(a, _)| *a == alias)
-            .map(|(_, f)| (*f).to_owned())
+        // WithBusinessIDAlias registers a system alias. Ordinary component
+        // attributes such as ActivityType still require an exact match.
+        let unprefixed = alias.strip_prefix("Temporal");
+        self.mapping.iter().find_map(|&(name, field)| {
+            (name == alias || (field == "WorkflowId" && unprefixed == Some(name)))
+                .then(|| field.to_owned())
+        })
     }
     fn alias(&self, field: &str) -> Option<String> {
         self.mapping
@@ -223,5 +226,66 @@ impl ChasmMapper for Fields {
     }
     fn overridden_system_fields(&self) -> &TypeMap {
         &self.overrides
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporal_common::metrics::Handler;
+    use temporal_persistence::sql::db::Dialect;
+    use temporal_persistence_visibility::{query::QueryConverter, sql::SqlQueryConverter};
+    use temporal_searchattribute::NameTypeMap;
+
+    struct Empty;
+
+    impl ChasmRegistry for Empty {
+        fn mapper(&self, _: u32) -> Option<Arc<dyn ChasmMapper>> {
+            None
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the pinned Go visibility_aliases.go output"]
+    fn registered_business_ids() {
+        let registry = StandaloneRegistry(Arc::new(Empty));
+        assert!(registry.mapper(0).is_none());
+        let path = std::env::var("CHASM_ALIAS_ORACLE").unwrap();
+        let oracle = std::fs::read_to_string(path).unwrap();
+        let mut business_ids = 0;
+        assert_eq!(oracle.lines().count(), 36);
+        for line in oracle.lines() {
+            let mut parts = line.split_whitespace();
+            let id = parts.next().unwrap().parse().unwrap();
+            let alias = parts.next().unwrap();
+            let field = parts.next().unwrap();
+            let mapper = registry.mapper(id).unwrap();
+            let expected = (field != "-").then_some(field);
+            assert_eq!(mapper.field(alias).as_deref(), expected, "{line}");
+            if field != "WorkflowId" {
+                continue;
+            }
+            business_ids += 1;
+            for dialect in [Dialect::MySql, Dialect::Postgres, Dialect::Sqlite] {
+                let store = SqlQueryConverter::new(dialect);
+                let mut converter = QueryConverter::new(
+                    &store,
+                    "test",
+                    NameTypeMap::default(),
+                    None,
+                    &Handler::noop(),
+                )
+                .with_archetype_id(id)
+                .with_chasm_mapper(Some(mapper.clone()));
+                let query = format!("{alias} = 'sample'");
+                let filter = converter.convert(&query).unwrap().filter.unwrap();
+                assert_eq!(
+                    filter.to_string(),
+                    format!("TemporalNamespaceDivision = '{id}' and workflow_id = 'sample'"),
+                    "{line}"
+                );
+            }
+        }
+        assert_eq!(business_ids, 6);
     }
 }

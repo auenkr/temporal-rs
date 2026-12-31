@@ -6,6 +6,10 @@ on:
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
     inputs:
+      chasm_business_ids:
+        description: Compare production frontend business ID aliases with pinned Go registrations
+        type: boolean
+        default: false
       mysql_chasm_manager:
         description: Verify CHASM list and count routing under stale MySQL writes
         type: boolean
@@ -80,6 +84,36 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  chasm-business-ids:
+    if: inputs.chasm_business_ids
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CHASM_ALIAS_ORACLE: ${{ github.workspace }}/chasm-aliases.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - working-directory: go
+        run: go run ../evals/chasm/visibility_aliases.go > "$CHASM_ALIAS_ORACLE"
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          set -o pipefail
+          cargo test --locked -p temporal-server --lib services::frontend::workflows::tests::registered_business_ids -- --ignored --exact | tee "$RUNNER_TEMP/aliases.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/aliases.log"
+
   reset-fences:
     if: inputs.reset_fences
     runs-on: ubuntu-24.04
@@ -137,7 +171,8 @@ jobs:
           !inputs.queue_ack_contention && !inputs.mysql_queue_ack_ordered && !inputs.queue_ack_rollback &&
           !inputs.visibility_cursor_year && !inputs.visibility_cursor_pgx && !inputs.visibility_close_tie &&
           !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter && !inputs.visibility_keyword_lists &&
-          !inputs.visibility_write_order && !inputs.mysql_chasm_write_order && !inputs.mysql_chasm_manager }}
+          !inputs.visibility_write_order && !inputs.mysql_chasm_write_order && !inputs.mysql_chasm_manager &&
+          !inputs.chasm_business_ids }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-persistence temporal-persistence-interop
