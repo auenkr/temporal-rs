@@ -329,6 +329,9 @@ async fn mysql_continue_as_new_rollback() {
             );
         }
     }
+    for shard in 62..=65 {
+        lost_continue_response(&store, shard).await;
+    }
 }
 
 async fn seed_continue(
@@ -337,6 +340,16 @@ async fn seed_continue(
     range_id: i64,
     index: i32,
 ) -> (WorkflowKeyRequest, UpdateWorkflowExecutionRequest) {
+    let (key, create, request) = continue_fixture(shard_id, range_id, index);
+    store.create_workflow_execution(&create).await.unwrap();
+    (key, request)
+}
+
+fn continue_fixture(
+    shard_id: i32,
+    range_id: i64,
+    index: i32,
+) -> (WorkflowKeyRequest, CreateWorkflowExecutionRequest, UpdateWorkflowExecutionRequest) {
     let id = |value| Uuid::from_u128(100 * index as u128 + value).to_string();
     let key = WorkflowKeyRequest {
         shard_id,
@@ -365,20 +378,17 @@ async fn seed_continue(
         next_event_id: 6,
         ..Default::default()
     };
-    store
-        .create_workflow_execution(&CreateWorkflowExecutionRequest {
-            shard_id,
-            range_id,
-            mode: CreateWorkflowMode::BrandNew,
-            previous_run_id: String::new(),
-            previous_last_write_version: 0,
-            archetype_id: workflow_archetype_id(),
-            check_run_already_exists: false,
-            new_workflow_snapshot: snapshot(&key.run_id),
-            new_workflow_new_events: vec![],
-        })
-        .await
-        .unwrap();
+    let create = CreateWorkflowExecutionRequest {
+        shard_id,
+        range_id,
+        mode: CreateWorkflowMode::BrandNew,
+        previous_run_id: String::new(),
+        previous_last_write_version: 0,
+        archetype_id: workflow_archetype_id(),
+        check_run_already_exists: false,
+        new_workflow_snapshot: snapshot(&key.run_id),
+        new_workflow_new_events: vec![],
+    };
     let node = |node_id| {
         let mut batch = AppendHistoryNodesRequest {
             shard_id,
@@ -417,7 +427,7 @@ async fn seed_continue(
         new_workflow_snapshot: Some(snapshot(&successor)),
         new_workflow_new_events: vec![node(1)],
     };
-    (key, request)
+    (key, create, request)
 }
 
 async fn check_continue(
@@ -564,4 +574,40 @@ async fn load_writer(
     );
     signal("done");
     wait_for_gate(&gate.with_extension("next")).await;
+}
+
+// Restrict fault injection to one update future. History transactions must
+// acknowledge their commits normally, even on the ordinary append-first path.
+tokio::task_local! {
+    pub(super) static LOSE_CONTINUE_ACK: ();
+}
+
+async fn lost_continue_response(store: &SqlExecutionStore, shard: i32) {
+    let gate = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap())
+        .join(shard.to_string());
+    wait_for_gate(&gate.with_extension("start")).await;
+    let retry = shard <= 63;
+    let (_, _, request) = continue_fixture(shard, if retry { 11 } else { 10 }, 0);
+    let update = async {
+        if shard % 2 == 0 {
+            store.update_workflow_execution(&request).await
+        } else {
+            store.update_workflow_execution_guarded(&request, &|| Ok(())).await
+        }
+    };
+    if retry {
+        let error = update.await.unwrap_err();
+        let PersistenceError::CurrentWorkflowConditionFailed(conflict) = error else {
+            panic!("unexpected replay result: {error:?}");
+        };
+        assert_eq!(conflict.run_id, request.new_workflow_snapshot.unwrap().run_id);
+        assert_eq!(conflict.state, workflow_state::RUNNING);
+    } else {
+        let error = LOSE_CONTINUE_ACK.scope((), update).await.unwrap_err();
+        assert!(matches!(
+            error,
+            PersistenceError::Unavailable(ref msg) if msg.contains("lost Continue-As-New reply")
+        ));
+    }
+    std::fs::write(gate.with_extension("done"), []).unwrap();
 }

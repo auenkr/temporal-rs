@@ -82,3 +82,22 @@ passed at 5a93a9ed4. Each path completed 24 workflows across six handoffs,
 including 12 stale requests recovered on their first retry. Final state per
 shard was 48 execution rows, 24 current pointers, 48 nodes and 24 trees.
 No InnoDB deadlocks were recorded during the measured rounds.
+
+## Lost acknowledgement after a successful commit
+
+Earlier cases checked a blocked commit and rejected stale owners. They did
+not retry an already committed Continue-As-New on a different implementation.
+The same focused selector now hides the final successful MySQL commit reply
+at the test transaction boundary. It preserves prior history acknowledgements
+and real commit errors. This models an ambiguous result without disconnecting
+MySQL. The writer must receive the injected Unavailable.
+
+Shard 60 keeps one uninterrupted pinned Go commit as a byte comparison.
+Shard 61 retries Go with Go. Shards 62 and 63 retry Go with ordinary and
+guarded Rust respectively. Shards 64 and 65 retry ordinary and guarded Rust
+with Go. All use identical run, event, transaction and branch IDs. The
+observer compares the four durable tables before advancing range 10 to 11,
+then again after replay. The retry must report CurrentWorkflowConditionFailed
+with the running successor ID, as in Go execution_util.go
+assertRunIDAndUpdateCurrentExecution. The caller can reconcile that conflict
+with the committed successor. The store does not return a second success.

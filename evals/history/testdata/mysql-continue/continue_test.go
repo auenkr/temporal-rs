@@ -92,6 +92,9 @@ func TestMySQLContinue(t *testing.T) {
 		require.NoError(t, err)
 		return gated
 	})
+	lost, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn, loseAck: true}, logger, serializer)
+	require.NoError(t, err)
+	lostResponse(t, db, store, lost, seed)
 	for _, shard := range []int32{21, 23, 41, 43} {
 		_, err := db.ExecContext(ctx, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, X'00', 'Proto3')", shard)
 		require.NoError(t, err)

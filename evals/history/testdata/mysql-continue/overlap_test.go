@@ -18,12 +18,14 @@ import (
 type gatedDB struct {
 	sqlplugin.DB
 	gate int32
+	loseAck bool
 }
 
 type gatedTx struct {
 	sqlplugin.Tx
 	shard int32
 	gate int32
+	loseAck bool
 }
 
 func (db *gatedDB) BeginTx(ctx context.Context) (sqlplugin.Tx, error) {
@@ -31,7 +33,7 @@ func (db *gatedDB) BeginTx(ctx context.Context) (sqlplugin.Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &gatedTx{Tx: tx, gate: db.gate}, nil
+	return &gatedTx{Tx: tx, gate: db.gate, loseAck: db.loseAck}, nil
 }
 
 func (tx *gatedTx) ReadLockShards(ctx context.Context, f sqlplugin.ShardsFilter) (int64, error) {
@@ -43,6 +45,12 @@ func (tx *gatedTx) ReadLockShards(ctx context.Context, f sqlplugin.ShardsFilter)
 }
 
 func (tx *gatedTx) Commit() error {
+	if tx.shard != 0 && tx.loseAck {
+		if err := tx.Tx.Commit(); err != nil {
+			return err
+		}
+		return fmt.Errorf("lost Continue-As-New reply")
+	}
 	if tx.shard != 0 {
 		if err := os.WriteFile(marker(tx.shard, "ready"), nil, 0600); err != nil {
 			_ = tx.Rollback()

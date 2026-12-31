@@ -701,9 +701,16 @@ impl Tx<'_> {
                 if op == "UpdateWorkflowExecution" {
                     super::reset_signal_tests::before_continue_commit().await;
                 }
-                self.commit()
-                    .await
-                    .map_err(|e| convert_sql_error(op, "failed to commit transaction", e))?;
+                let commit = self.commit().await;
+                #[cfg(test)]
+                let commit = if op == "UpdateWorkflowExecution"
+                    && super::reset_signal_tests::LOSE_CONTINUE_ACK.try_with(|_| ()).is_ok()
+                {
+                    commit.and_then(|_| Err(DbError::Other("lost Continue-As-New reply".into())))
+                } else {
+                    commit
+                };
+                commit.map_err(|e| convert_sql_error(op, "failed to commit transaction", e))?;
                 Ok(v)
             }
             Err(e) => {
