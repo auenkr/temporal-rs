@@ -1,8 +1,5 @@
 name: Worker PostgreSQL journal restart
 on:
-  push:
-    branches: [t3/appointy-batch-progress-reporting]
-    paths: [.github/workflows/worker-journal.yml]
   workflow_dispatch:
 permissions:
   contents: read
