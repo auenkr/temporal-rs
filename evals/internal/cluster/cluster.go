@@ -79,6 +79,7 @@ type Cluster struct {
 	// DropSchedulerReply only affects the next opt-in History process.
 	DropSchedulerReply     bool
 	BlockSchedulerDispatch bool
+	UnavailableCompletion  string
 	HoldSchedulerReply     bool
 	cfg                    Config
 	processes              map[string]*process
@@ -209,6 +210,9 @@ func (c *Cluster) launch(service string) error {
 	// Keep the new namespace cold until Matching reloads the list on restart.
 	if service == "matching" && os.Getenv("EVALS_SCENARIO") == "rename_rpc" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "DYNAMIC_CONFIG_FILE_PATH="+os.Getenv("RENAME_CONFIG"))
+	}
+	if service == "history" && c.UnavailableCompletion != "" && os.Getenv("EVALS_SCENARIO") == "scheduler_delivery_retry" {
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_UNAVAILABLE_COMPLETION="+c.UnavailableCompletion)
 	}
 	if service == "history" && c.BlockSchedulerDispatch {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
