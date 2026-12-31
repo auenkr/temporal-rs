@@ -58,18 +58,39 @@ return its existing run without creating or attaching anything. An options
 update request ID cannot establish that start. Preserve the existing
 [replay control](schedule-selected-handover.md#receiver-provenance-and-registration-replay).
 
-## Next independently shippable change
+## Owner-side shadow comparison
 
-Add a read-only owner-side resolver alongside `scheduler_dispatch` under
-the existing chain feature. Exercise it in shadow mode on the sender,
-where the real queue task and expected request are available as an oracle.
-Recover the logical task from persisted nodes independently of that queue
-task. Compare with the validated transfer before releasing the lease.
-Cover a valid pending start after a Go write and Rust takeover, a queued
-waiter behind an active run, backoff, a stale transition, a recreated
-schedule and an acknowledged start. Include a same-namespace altered target
-and altered input with the original token. This isolates durable lookup
-correctness without changing public start acceptance or requiring a new
-RPC on pinned Go. Receiver activation still depends on the contract above.
+At `aa06b5dba`, `resolve_scheduler_transfer` reads the loaded run's Invoker
+node under `eval-scheduler-chain`. It requires a single logical execute
+transfer, reconstructs the CHASM task without queue input, and reuses
+the sender's validation and request builder. It checks for a unique
+pending attempt due at the Invoker watermark. Before lease release, the
+sender compares the owner, task identity and complete request with the
+queue path. A mismatch affects the eval result only. The receiver gate,
+production defaults and outbound fixture path are unchanged.
 
-This was a source review. No runtime behavior or feature defaults changed.
+[Feature Clippy 52951074242](https://github.com/auenkr/temporal-rs/actions/runs/52951074242)
+passed with warnings denied and no formatter diff after removing a
+redundant trigger struct default found by the first check.
+[Focused Evals 52951091886](https://github.com/auenkr/temporal-rs/actions/runs/52951091886)
+passed `scheduler_timer_queued` on PostgreSQL, one iteration. Both mixed
+handover sequences matched the Go baseline's FIFO, budget and start counts.
+The artifact's `scheduler-shadow.txt` and History logs showed:
+
+* After Go→Rust takeover, three timer observations found no eligible
+  transfer while the Go-written waiter was blocked. After release,
+  `06-history-rust.log` matched `sched-auto-f42e8ad9-8581-5e0b-a5af-93e79a851f62`
+  to Frontend run `f8a4d128-3c1b-4929-917d-3dab43463204`.
+* Before Rust→Go takeover, `07-history-rust.log` matched leader
+  `sched-auto-ef52c7b1-4ed2-5883-b261-b49d469af843` to Frontend run
+  `07d609dd-c4d9-44cb-86db-4503ea9ba3d7`. Each request retired exactly
+  once in updated mutable state after acknowledgment, before persistence.
+
+The negative controls use copies. They advance backoff beyond the watermark,
+substitute another owner run ID, change the task transition, and alter
+target or input while keeping the callback. No forged RPC is sent.
+This does not exercise a real deletion/recreation race or a fresh database
+read after acknowledgment. The released waiter's transfer was generated
+under Rust ownership. A follow-up should hold a Go-generated physical
+transfer before dispatch and let Rust validate it after takeover.
+Receiver activation still depends on the cross-owner contract above.
