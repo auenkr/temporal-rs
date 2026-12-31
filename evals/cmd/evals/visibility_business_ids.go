@@ -79,7 +79,7 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	}
 	defer conn.Close()
 	goAPI := wf.NewWorkflowServiceClient(conn)
-	if os.Getenv("EVALS_SWS_BACKOFF") == "true" {
+	if os.Getenv("EVALS_SWS_BACKOFF") == "true" || os.Getenv("EVALS_SWS_CREATE") == "true" {
 		if _, err := goAPI.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
 			Namespace: backoffNamespace, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
 		}); err != nil {
@@ -265,6 +265,11 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 			return err
 		}
 	}
+	if os.Getenv("EVALS_SWS_CREATE") == "true" {
+		if err := createDelayedWithSignal(ctx, firstAPI, ns, first); err != nil {
+			return err
+		}
+	}
 	var delayed *commonpb.WorkflowExecution
 	if os.Getenv("EVALS_WORKFLOW_DURATION") == "true" {
 		delayed, err = closeBeforeExecution(ctx, firstAPI, ns)
@@ -284,6 +289,11 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	defer secondConn.Close()
 	after := c.PIDs()
 	secondAPI := wf.NewWorkflowServiceClient(secondConn)
+	if os.Getenv("EVALS_SWS_CREATE") == "true" {
+		if err := createDelayedWithSignal(ctx, secondAPI, ns, second); err != nil {
+			return err
+		}
+	}
 	if os.Getenv("EVALS_DELAYED_REQUESTS") == "true" {
 		if err := delayedRequests(ctx, secondAPI, ns, second); err != nil {
 			return err
