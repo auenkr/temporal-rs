@@ -4,7 +4,7 @@ on:
     inputs:
       scope:
         type: choice
-        options: [open, boundaries]
+        options: [conflict, durable, recovery, lost, update, open, boundaries]
         default: open
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      SEED_SCOPE: ${{ inputs.scope || 'open' }}
+      SEED_SCOPE: ${{ inputs.scope || 'conflict' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -55,7 +55,7 @@ jobs:
           test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/pin"
-          gofmt -w ../evals/worker/testdata/seed_{admin,processor,matching,transaction}_test.go
+          gofmt -w ../evals/worker/testdata/seed_{admin,processor,matching,transaction}_test.go ../evals/worker/testdata/migration_seed_fault_test.go
           rustfmt --edition 2024 crates/temporal-worker/src/replicator/tests.rs
           git diff -- crates ../evals > "$RESULTS/format.patch"
       - name: Capture pinned Go Worker requests and build peers
@@ -71,7 +71,7 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd ../evals
-          cp worker/testdata/seed_{matching,transaction}_test.go cmd/evals/
+          cp worker/testdata/seed_{matching,transaction}_test.go worker/testdata/migration_seed_fault_test.go cmd/evals/
           go test -mod=readonly -c -o ../bin/replay.test ./cmd/evals
       - name: Capture Rust Worker requests and build Matching
         shell: bash
@@ -91,14 +91,23 @@ jobs:
         shell: bash
         run: |
           root="$RESULTS"
-          modes=(open)
+          modes=("$SEED_SCOPE")
           if [[ "$SEED_SCOPE" == boundaries ]]; then modes=(pre post); fi
+          if [[ "$SEED_SCOPE" == conflict ]]; then modes=(same mixed); fi
           cases=$((4 * ${#modes[@]}))
+          destination=5432
+          if [[ "$SEED_SCOPE" == recovery || "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict ]]; then
+            destination=55432
+            SEED_PG_ID=$(docker run -d --label "evals=seed-recovery-$GITHUB_RUN_ID" -p 127.0.0.1:55432:5432 -e POSTGRES_USER=temporal -e POSTGRES_PASSWORD=temporal postgres:17.5)
+            export SEED_PG_ID
+            trap 'docker logs "$SEED_PG_ID" > "$root/recovery.log" 2>&1; docker rm -fv "$SEED_PG_ID"' EXIT
+            timeout 60 bash -c 'until docker exec "$SEED_PG_ID" pg_isready -h 127.0.0.1 -U temporal; do sleep 1; done'
+          fi
           for kind in go rust; do
             export GLOBAL_KIND="$kind" RESULTS="$root/$kind"
             export DBNAME="temporal_glive_$kind" VISIBILITY_DBNAME="temporal_visibility_glive_$kind"
             mkdir "$RESULTS"
-            scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            SQL_PORT="$destination" scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             for source in go rust; do
               for mode in "${modes[@]}"; do
                 for starter in go rust; do
@@ -112,9 +121,36 @@ jobs:
             test "$(find "$RESULTS" -name '*.ready' | wc -l)" = "$((3 * cases))"
             test "$(grep -c 'redelivered durable ack=5' "$RESULTS/live.log")" = "$cases"
             test "$(grep -c 'final durable ack=10' "$RESULTS/live.log")" = "$cases"
-            if [[ "$SEED_SCOPE" == open ]]; then
+            if [[ "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict ]]; then
+              test "$(grep -c 'PostgreSQL restarted system=' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'D version=3 payload unchanged before redelivery' "$RESULTS/live.log")" = "$cases"
+            fi
+            if [[ "$SEED_SCOPE" == conflict ]]; then
+              test "$(grep -c 'newer durable ack=5' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'newer D sql=4 cache=4 clock=110/1/2 assignment=seed-newer' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'final Matching restart D sql=5 cache=5' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'migration-seed-d sql=5 cache=5 clock=110/1/2' "$RESULTS/trace")" = "$cases"
+            fi
+            if [[ "$SEED_SCOPE" == lost || "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict ]]; then
+              test "$(grep -c 'committed durable ack=5' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'status=committed D version=3 COMMIT reply withheld' "$RESULTS/live.log")" = "$cases"
+            fi
+            if [[ "$SEED_SCOPE" == lost || "$SEED_SCOPE" == durable ]]; then
+              test "$(grep -c 'final Matching restart D sql=4 cache=4' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'migration-seed-d sql=4 cache=4 clock=103/4/1' "$RESULTS/trace")" = "$cases"
+            fi
+            if [[ "$SEED_SCOPE" == open || "$SEED_SCOPE" == update || "$SEED_SCOPE" == recovery ]]; then
               test "$(grep -c 'open durable ack=5' "$RESULTS/live.log")" = "$cases"
               test "$(grep -c 'status=aborted visible=ABC' "$RESULTS/live.log")" = "$cases"
+            fi
+            if [[ "$SEED_SCOPE" == recovery ]]; then
+              test "$(grep -c 'deferred COMMIT blocked' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'outcome=aborted D version=2' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'final Matching restart D sql=3 cache=3' "$RESULTS/live.log")" = "$cases"
+            fi
+            if [[ "$SEED_SCOPE" == update || "$SEED_SCOPE" == recovery ]]; then
+              test "$(grep -c 'D prior version=2 clock=92/8/2 SQL bytes unchanged' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'migration-seed-d sql=3 cache=3 clock=103/4/1' "$RESULTS/trace")" = "$cases"
             fi
             for mode in "${modes[@]}"; do
               for starter in go rust; do

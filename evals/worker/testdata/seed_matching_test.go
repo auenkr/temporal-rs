@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	enums "go.temporal.io/api/enums/v1"
+	tq "go.temporal.io/api/taskqueue/v1"
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	clock "go.temporal.io/server/api/clock/v1"
@@ -63,10 +64,24 @@ func TestSeedMatchingReplay(t *testing.T) {
 	dir := os.Getenv("RESULTS")
 	env, err := serverEnvironment()
 	require.NoError(t, err)
+	port := "5432"
+	scope := os.Getenv("SEED_SCOPE")
+	if scope == "recovery" || scope == "durable" || scope == "conflict" {
+		port = "55432"
+		env = append(env, "DB_PORT="+port)
+	}
 	old := cluster.Services
 	defer func() { cluster.Services = old }()
 	cluster.Services = []string{"matching", "history", "frontend"}
-	c, err := cluster.Start(ctx, cluster.Config{Impl: map[string]string{"matching": kind, "history": cluster.Go, "frontend": cluster.Go}, Env: env, LogDir: dir, Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}})
+	services := map[string][]string{}
+	var held <-chan string
+	if scope == "lost" || scope == "durable" || scope == "conflict" {
+		port, hit, stop := seedSQLFault(t, ctx, true, "evals-matching-d-update", port)
+		defer stop()
+		held = hit
+		services["matching"] = []string{"DB_PORT=" + port}
+	}
+	c, err := cluster.Start(ctx, cluster.Config{ServiceEnv: services, Impl: map[string]string{"matching": kind, "history": cluster.Go, "frontend": cluster.Go}, Env: env, LogDir: dir, Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}})
 	require.NoError(t, err)
 	defer c.Kill()
 	path, err := verifiedExecutable(c.PIDs()["matching"], kind)
@@ -79,9 +94,9 @@ func TestSeedMatchingReplay(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	matching := m.NewMatchingServiceClient(conn)
-	db, err := pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:5432/temporal_glive_"+kind+"?sslmode=disable")
+	db, err := pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:"+port+"/temporal_glive_"+kind+"?sslmode=disable")
 	require.NoError(t, err)
-	defer db.Close(ctx)
+	defer func() { db.Close(ctx) }()
 	trace, err := os.Create(filepath.Join(dir, "trace"))
 	require.NoError(t, err)
 	defer trace.Close()
@@ -100,8 +115,11 @@ func TestSeedMatchingReplay(t *testing.T) {
 	runs := []scenario{{order: "abcde", first: 6}, {order: "abcdde", first: 21}}
 	owner := kind
 	modes := []string{"pre", "post"}
-	if os.Getenv("SEED_SCOPE") == "open" {
-		modes = []string{"open"}
+	if scope == "durable" || scope == "open" || scope == "update" || scope == "lost" || scope == "recovery" {
+		modes = []string{scope}
+	}
+	if scope == "conflict" {
+		modes = []string{"same", "mixed"}
 	}
 	for _, source := range []string{"go", "rust"} {
 		for _, mode := range modes {
@@ -123,6 +141,15 @@ func TestSeedMatchingReplay(t *testing.T) {
 			return err == nil
 		}, 45*time.Second, 200*time.Millisecond)
 		versions := map[string]int64{}
+		var prior *p.TaskQueueUserData
+		conflict := run.mode == "same" || run.mode == "mixed"
+		var winner *p.TaskQueueUserData
+		lostReply := conflict || run.mode == "lost" || run.mode == "durable"
+		restartMatching := lostReply || run.mode == "recovery"
+		if run.mode == "update" || restartMatching {
+			prior = priorSeedD(t, ctx, matching, id)
+			versions["migration-seed-d"] = 2
+		}
 		label := run.source + "-" + run.mode + "-" + run.starter
 		live := run.mode != ""
 		caseDir := filepath.Join(dir, "source-"+run.source)
@@ -171,9 +198,25 @@ func TestSeedMatchingReplay(t *testing.T) {
 					t.Fatal("first Worker did not disconnect")
 				}
 			}
-			if live && step == 3 && run.mode == "open" {
-				owner = crashSeedWriter(t, ctx, c, db, matching, req, driverEnv, owner, interrupt)
-				_, err = fmt.Fprintf(trace, "%s D transaction aborted, ABC recovered\n", label)
+			if step == 3 && lostReply {
+				owner, db = loseSeedCommit(t, ctx, c, db, matching, req, driverEnv, owner, prior, held, run.mode == "same", interrupt)
+				versions[q] = 3
+				_, err = fmt.Fprintf(trace, "%s D committed, reply withheld, replacement sql=3 cache=3 clock=103/4/1\n", label)
+				require.NoError(t, err)
+				if conflict {
+					winner = applyNewerSeedD(t, ctx, db, matching, req, driverEnv)
+					versions[q] = 4
+				}
+				require.NoError(t, os.WriteFile(filepath.Join(caseDir, run.mode+"-"+run.starter+".replaced"), []byte(owner), 0600))
+				continue
+			}
+			if live && step == 3 && (run.mode == "open" || run.mode == "update" || run.mode == "recovery") {
+				owner, db = crashSeedWriter(t, ctx, c, db, matching, req, driverEnv, owner, prior, interrupt)
+				recovered := "ABC"
+				if prior != nil {
+					recovered = "ABC and prior D v2 clock=92/8/2"
+				}
+				_, err = fmt.Fprintf(trace, "%s D transaction aborted, %s recovered\n", label, recovered)
 				require.NoError(t, err)
 				require.NoError(t, os.WriteFile(filepath.Join(caseDir, run.mode+"-"+run.starter+".replaced"), []byte(owner), 0600))
 				continue
@@ -186,6 +229,10 @@ func TestSeedMatchingReplay(t *testing.T) {
 				require.NoError(t, err)
 				interrupt()
 				continue
+			}
+			// Validate the original stale request above before selecting the expected stored value.
+			if ch == 'd' && winner != nil {
+				want = winner
 			}
 			response, err := matching.ApplyTaskQueueUserDataReplicationEvent(ctx, req)
 			require.NoError(t, err)
@@ -221,6 +268,11 @@ func TestSeedMatchingReplay(t *testing.T) {
 				t.Fatal("restart driver timeout")
 			}
 		}
+		if restartMatching {
+			previous := c.PIDs()["matching"]
+			require.NoError(t, c.CrashService("matching"))
+			require.NoError(t, c.StartMatchingReplacement(ctx, owner, previous))
+		}
 		rows, err := db.Query(ctx, "SELECT task_queue_name,version,data FROM task_queue_user_data WHERE namespace_id=$1", key[:])
 		require.NoError(t, err)
 		final := map[string]int64{}
@@ -232,13 +284,73 @@ func TestSeedMatchingReplay(t *testing.T) {
 			var data p.TaskQueueUserData
 			require.NoError(t, proto.Unmarshal(raw, &data))
 			i := int64(q[len(q)-1] - 'a')
-			require.True(t, proto.Equal(&p.TaskQueueUserData{Clock: &clock.HybridLogicalClock{WallClock: 100 + i, Version: int32(i + 1), ClusterId: 1}}, &data))
+			expectedData := &p.TaskQueueUserData{Clock: &clock.HybridLogicalClock{WallClock: 100 + i, Version: int32(i + 1), ClusterId: 1}}
+			if q == "migration-seed-d" && winner != nil {
+				expectedData = winner
+			}
+			require.True(t, proto.Equal(expectedData, &data), data.String())
+			if restartMatching {
+				got, err := matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: id, TaskQueue: q, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW}, grpc.WaitForReady(true))
+				require.NoError(t, err)
+				require.Equal(t, v, got.GetUserData().GetVersion())
+				require.True(t, proto.Equal(&data, got.GetUserData().GetData()))
+			}
 			final[q] = v
 		}
 		require.NoError(t, rows.Err())
 		require.Equal(t, versions, final)
+		if prior != nil {
+			got, err := matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: id, TaskQueue: "migration-seed-d", TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW}, grpc.WaitForReady(true))
+			require.NoError(t, err)
+			expected := int64(3)
+			if lostReply {
+				expected = 4
+			}
+			if conflict {
+				expected = 5
+				require.NotNil(t, winner)
+			}
+			require.Equal(t, expected, final["migration-seed-d"])
+			require.Equal(t, final["migration-seed-d"], got.GetUserData().GetVersion())
+			if restartMatching {
+				t.Logf("%s final Matching restart D sql=%d cache=%d", label, expected, got.GetUserData().GetVersion())
+			}
+			if winner == nil {
+				winner = &p.TaskQueueUserData{Clock: &clock.HybridLogicalClock{WallClock: 103, Version: 4, ClusterId: 1}}
+			}
+			require.True(t, proto.Equal(winner, got.GetUserData().GetData()))
+		}
 	}
 	var n int
 	require.NoError(t, db.QueryRow(ctx, "SELECT count(*) FROM queue WHERE queue_type=1").Scan(&n))
 	require.Zero(t, n)
+}
+
+// The replacement Worker is gated until a distinct, newer replication event
+// has succeeded through Matching and been observed separately in SQL and cache.
+func applyNewerSeedD(t *testing.T, ctx context.Context, db *pgx.Conn, matching m.MatchingServiceClient, stale *m.ApplyTaskQueueUserDataReplicationEventRequest, env []string) *p.TaskQueueUserData {
+	t.Helper()
+	stamp := &clock.HybridLogicalClock{WallClock: 110, Version: 1, ClusterId: 2}
+	winner := &p.TaskQueueUserData{Clock: stamp, VersioningData: &p.VersioningData{AssignmentRules: []*p.AssignmentRule{{Rule: &tq.BuildIdAssignmentRule{TargetBuildId: "seed-newer"}, CreateTimestamp: stamp}}}}
+	_, err := matching.ApplyTaskQueueUserDataReplicationEvent(ctx, &m.ApplyTaskQueueUserDataReplicationEventRequest{NamespaceId: stale.NamespaceId, TaskQueue: stale.TaskQueue, UserData: winner})
+	require.NoError(t, err)
+	key := uuid.MustParse(stale.NamespaceId)
+	var raw []byte
+	var version int64
+	require.NoError(t, db.QueryRow(ctx, `SELECT version,data FROM task_queue_user_data WHERE namespace_id=$1 AND task_queue_name=$2`, key[:], stale.TaskQueue).Scan(&version, &raw))
+	require.EqualValues(t, 4, version)
+	var stored p.TaskQueueUserData
+	require.NoError(t, proto.Unmarshal(raw, &stored))
+	require.True(t, proto.Equal(winner, &stored), stored.String())
+	got, err := matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: stale.NamespaceId, TaskQueue: stale.TaskQueue, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
+	require.NoError(t, err)
+	require.Equal(t, version, got.GetUserData().GetVersion())
+	require.True(t, proto.Equal(winner, got.GetUserData().GetData()))
+	probe := exec.CommandContext(ctx, os.Getenv("ADMIN_TEST"), "-test.v", "-test.run=^TestSeedAdminPostgres$")
+	probe.Env = append(env, "FETCH=newer")
+	probe.Stdout = os.Stdout
+	probe.Stderr = os.Stderr
+	require.NoError(t, probe.Run())
+	t.Log("newer D sql=4 cache=4 clock=110/1/2 assignment=seed-newer")
+	return winner
 }

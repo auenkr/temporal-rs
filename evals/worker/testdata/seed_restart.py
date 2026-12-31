@@ -49,8 +49,8 @@ def worker(env, phase, kind):
 def exercise(env, first, second):
     worker(env, "first", first)
     source(env, "before")
-    if env["MODE"] == "open":
-        replaced = results / f"open-{first}.replaced"
+    if env["MODE"] in ("open", "update", "lost", "recovery", "durable", "same", "mixed"):
+        replaced = results / f"{env['MODE']}-{first}.replaced"
         deadline = time.monotonic() + 100
         while not replaced.exists():
             if time.monotonic() > deadline:
@@ -116,6 +116,8 @@ def go_admin(env, first, second):
 serve = {"go": go_admin, "rust": rust_frontend}[os.environ["SOURCE_ADMIN"]]
 first = os.environ["STARTER"]
 second = {"go": "rust", "rust": "go"}[first]
+if os.environ["MODE"] == "same":
+    second = first
 source(os.environ, "setup")
 serve(os.environ, first, second)
 source(os.environ, "final")
