@@ -251,3 +251,22 @@ ID can appear on multiple forks as demonstrated by the delayed replay test.
 Even a single visible match cannot prove uniqueness across unseen runs.
 Keep the no-replay decision for ambiguous outcomes. No history-only lookup
 or current-run read provides an atomic precondition for a subsequent write.
+
+## Negative public evidence checks
+
+The attribution fixture also exercises `workflow_reset_negative.go`. The
+reader has only List, History and Describe methods. The page case requests
+one real visibility row and requires a continuation token. The other faults
+alter cloned public responses only. They remove the current row or a
+Continue-As-New parent without a token, remove the original request tag,
+or give the other same-reason reset fork an identical event 1 tag. This
+last case simulates two historical matches without issuing another reset or
+changing persisted IDs. The earlier stock replay test separately established
+that real repeated IDs can exist on different forks.
+
+A partial page, missing base, missing current run or missing continuation
+parent discards the observation. Zero or multiple matching forks produce no
+candidate. A single observed candidate is diagnostic only. These consistency
+checks cannot detect every silent omission, especially a historical sibling
+with no visible reference. Public reads have no shared snapshot and the
+no-replay decision remains in force even after a positive control match.
