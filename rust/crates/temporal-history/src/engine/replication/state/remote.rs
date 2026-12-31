@@ -139,11 +139,11 @@ impl RootBatch {
             return Err(invalid());
         }
         Self::TaskCompletion.check_completion(done)?;
-        let second_task = 7 + count as i64;
         if close.event_type() == EventType::WorkflowTaskScheduled {
+            let first_close = 8 + count as i64;
             if done.event_id != 4
-                || events.len() != count
-                || !(second_task + 1..=second_task + 1 + count as i64).contains(&last)
+                || !(1..=count).contains(&events.len())
+                || !(first_close..=first_close + count as i64).contains(&last)
                 || events
                     .iter()
                     .any(|e| e.event_type() != EventType::WorkflowExecutionUpdateAccepted)
@@ -165,9 +165,9 @@ impl RootBatch {
             let [task, requests @ .., schedule] = first.as_slice() else {
                 return Err(invalid());
             };
-            if done.event_id != second_task
+            if done.event_id != 7 + requests.len() as i64
                 || task.event_id != 4
-                || requests.len() != count
+                || !(1..=count).contains(&requests.len())
                 || schedule.event_type() != EventType::WorkflowTaskScheduled
                 || start.len() != 1
                 || start[0].event_type() != EventType::WorkflowTaskStarted
@@ -191,11 +191,16 @@ impl RootBatch {
                     let request = acceptance.accepted_request.as_ref().ok_or_else(invalid)?;
                     let meta = request.meta.as_ref().ok_or_else(invalid)?;
                     let input = request.input.as_ref().ok_or_else(invalid)?;
+                    let sequence = if event.event_id < done.event_id {
+                        2
+                    } else {
+                        done.event_id - 2
+                    };
                     if meta.update_id.is_empty()
                         || meta.update_id != acceptance.protocol_instance_id
                         || !ids.insert(&meta.update_id)
                         || acceptance.accepted_request_message_id.is_empty()
-                        || acceptance.accepted_request_sequencing_event_id != 2
+                        || acceptance.accepted_request_sequencing_event_id != sequence
                         || input.name.is_empty()
                         || !request.completion_callbacks.is_empty()
                         || !request.request_id.is_empty()
