@@ -43,7 +43,7 @@ func (p *launchProvider) resize(c net.Conn, owner, size string) error {
 		_, err = fmt.Fprintln(c, string(current))
 		return err
 	}
-	if (owner != "go-set" && owner != "rust-set") || (size != "7" && size != "2") {
+	if !(owner=="newer" && size=="4") && !((owner=="go-set"||owner=="rust-set") && (size=="7"||size=="2")) {
 		return errors.New("unexpected resize")
 	}
 	changed := string(current) != size
@@ -63,9 +63,9 @@ func (p *launchProvider) resize(c net.Conn, owner, size string) error {
 	if _, err = fmt.Fprintf(f, "%s\t%s\t%t\n", owner, size, changed); err != nil {
 		return err
 	}
-	if changed {
-		return nil
-	} // Commit then close without returning a response.
+ // Lose the original reply only. A newer writer and the stale retry
+ // both receive normal acknowledgements, even if the retry changed state.
+ if changed && owner!="newer" && string(current)!="4" {return nil}
 	_, err = fmt.Fprintln(c, "ok")
 	return err
 }
@@ -107,12 +107,16 @@ func setRequest(endpoint, request string) (string, error) {
 	}
 	return bufio.NewReader(c).ReadString('\n')
 }
-func resizeDriver(ctx workflow.Context) error {
+func resizeDriver(ctx workflow.Context,stale bool) error {
 	cfg, err := sdk.PreferProtoDataConverter.ToPayload(map[string]string{"service": "fixture"})
 	if err != nil {
 		return err
 	}
-	for _, size := range []int32{7, 2} {
+ for _, size := range []int32{7, 2} {
+  if stale && size==2 {
+   var proceed bool
+   workflow.GetSignalChannel(ctx,"observed").Receive(ctx,&proceed)
+  }
 		opts := workflow.ActivityOptions{ActivityID: fmt.Sprint(size), TaskQueue: "eval-cleanup-controller", StartToCloseTimeout: 15 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 2, InitialInterval: 12 * time.Second}}
 		req := controller.UpdateWorkerSetSizeActivityRequest{RequestContext: controller.RequestContext{DeploymentName: "demo"}, ComputeConfig: &iface.ComputeProviderSpec{ProviderType: "eval-set", Config: cfg}, UpdatedSize: size}
 		if err = workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, opts), "UpdateWorkerSetSize", &req).Get(ctx, nil); err != nil {
@@ -127,7 +131,18 @@ func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cl
 	driver.RegisterWorkflowWithOptions(resizeDriver, opts)
 	require.NoError(t, driver.Start())
 	defer driver.Stop()
-	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize", TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: 2 * time.Minute}, "EvalResizeDriver")
+	cp.RegisterComputeProvider("eval-set", func(context.Context, *dynamicconfig.Collection) (cp.ComputeProvider, error) {
+		return fixtureSet(p.endpoint), nil
+	})
+ for _,stale:=range []bool{false,true}{
+  resizeCase(t,ctx,c,servers,ns,p,opts,stale)
+ }
+}
+
+func resizeCase(t *testing.T,ctx context.Context,c client.Client,servers *cluster.Cluster,ns string,p *launchProvider,opts workflow.RegisterOptions,stale bool) {
+ name:="resize"
+ if stale {name="resize-stale"}
+ run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize", WorkflowIDReusePolicy:e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: 2 * time.Minute}, "EvalResizeDriver",stale)
 	require.NoError(t, err)
 	status := func(size string) {
 		reply, err := setRequest(p.endpoint, "status fixture")
@@ -145,25 +160,46 @@ func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cl
 		}, 40*time.Second, 100*time.Millisecond)
 		status(size)
 	}
-	wait("7")
+ newer:=func(){
+  if !stale{return}
+  reply,err:=setRequest(p.endpoint,"newer 4")
+  require.NoError(t,err)
+  require.Equal(t,"ok\n",reply)
+  status("4")
+ }
+ wait("7")
 	require.NoError(t, servers.StopService("worker"))
-	cp.RegisterComputeProvider("eval-set", func(context.Context, *dynamicconfig.Collection) (cp.ComputeProvider, error) {
-		return fixtureSet(p.endpoint), nil
-	})
+ newer()
 	dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{wc.WorkerControllerEnabledComputeProviders.Key(): []string{"eval-set"}}, log.NewNoopLogger())
 	entry := namespace.NewLocalNamespaceForTest(&persistence.NamespaceInfo{Name: ns}, nil, "active")
 	acts := controller.NewActivities(entry, dc, nil, nil)
 	w := worker.New(c, "eval-cleanup-controller", worker.Options{Identity: "go-resize", DisableWorkflowWorker: true})
 	w.RegisterActivity(acts.UpdateWorkerSetSize)
 	require.NoError(t, w.Start())
-	func() { defer w.Stop(); wait("2") }()
+	func() {
+ defer w.Stop()
+ if stale {
+  // Hold the next schedule until we independently observe the first retry.
+  require.Eventually(t,func()bool{
+   reply,err:=setRequest(p.endpoint,"status fixture")
+   return err==nil&&reply=="7\n"
+  },35*time.Second,200*time.Millisecond)
+  require.NoError(t,c.SignalWorkflow(ctx,run.GetID(),run.GetRunID(),"observed",true))
+ }
+ wait("2")
+ }()
+ newer()
 	p.fresh(t)
 	require.NoError(t, servers.StartService(ctx, "worker"))
 	require.NoError(t, run.Get(ctx, nil))
 	status("2")
 	trace, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "resize.tsv"))
 	require.NoError(t, err)
-	require.Equal(t, "rust-set\t7\ttrue\ngo-set\t7\tfalse\ngo-set\t2\ttrue\nrust-set\t2\tfalse\n", string(trace))
+ expected:="rust-set\t7\ttrue\ngo-set\t7\tfalse\ngo-set\t2\ttrue\nrust-set\t2\tfalse\n"
+ if stale {
+  expected+="rust-set\t7\ttrue\nnewer\t4\ttrue\ngo-set\t7\ttrue\ngo-set\t2\ttrue\nnewer\t4\ttrue\nrust-set\t2\ttrue\n"
+ }
+ require.Equal(t,expected,string(trace))
 	hist := &h.History{}
 	it := c.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	var owners []string
@@ -182,9 +218,13 @@ func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cl
 	require.Equal(t, []string{"go-resize", fmt.Sprintf("temporal-system@rust-worker-%d@%s-controller", servers.PIDs()["worker"], ns)}, owners)
 	data, err := proto.Marshal(hist)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "resize.pb"), data, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), name+".pb"), data, 0600))
 	replay := worker.NewWorkflowReplayer()
 	replay.RegisterWorkflowWithOptions(resizeDriver, opts)
 	require.NoError(t, replay.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), hist))
-	t.Logf("verified resize owners=%v observed=7,2,2 requests=4 changes=2 replay=passed", owners)
+ if stale {
+  t.Logf("stale resize owners=%v observed=7,4,7,2,4,2 replay=passed",owners)
+  return
+ }
+ t.Logf("verified resize owners=%v observed=7,2,2 requests=4 changes=2 replay=passed", owners)
 }
