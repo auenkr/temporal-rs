@@ -41,3 +41,90 @@ before task lookup in service/history/api/respondworkflowtaskcompleted/api.go.
 [Verification](https://github.com/auenkr/temporal-rs/actions/runs/52953385180)
 passed all four pairings and 27 focused Rust tests. Failback before reverse
 catch-up and automatic stream redelivery remain outside this comparison.
+
+## Failback before catch-up with an atomic reverse delivery
+
+Select `update-lagged`. [Run 52957061571](https://github.com/auenkr/temporal-rs/actions/runs/52957061571)
+passed all four Go/Rust pairings at c1a0561f9. Open the real reverse Admin
+stream before the v2 start. A late reader can begin beyond both tasks, as
+[run 52955977820](https://github.com/auenkr/temporal-rs/actions/runs/52955977820)
+demonstrated. Hold delivery until a fresh v11 write succeeds and the v2
+and v1 completion tokens are rejected. The relay checks both original blobs
+against v2 history, then groups them under the closing HistoryV2 task ID.
+Require an ACK past that ID, identical ten-event history, one durable
+completion at 9 in batch 8 and identical current-run results on both peers.
+The lagged case sends the grouped history once. Duplicate reverse delivery
+is covered separately by the earlier catch-up-before-failback case.
+
+Rust permits this stream fork only for the linked start, task completion,
+accepted update result and workflow close. The existing fork resolver checks
+the shared prefix, lower local version and discardable suffix. Direct writes
+to an active namespace remain guarded.
+
+Delivery boundaries matter. With separate direct calls in
+[run 52954743478](https://github.com/auenkr/temporal-rs/actions/runs/52954743478),
+Go committed start 7 at v2, then failed that task at v11 with
+FailoverCloseCommand and scheduled task 9. The v2 close did not win.
+Rust rejected the active direct request. The grouped stream result does
+not establish parity for separate deliveries or automatic sender batching.
+
+## Separately delivered failback tasks
+
+Use `update-separate` for both controls or `update-stream` for just the
+real Admin stream. In [the baseline](https://github.com/auenkr/temporal-rs/actions/runs/52958434153)
+all four direct cases passed their implementation-specific assertions.
+Both Rust return owners stalled before the first stream ACK, while both Go
+return owners acknowledged each task.
+
+Direct ReplicateEventsV2 has no source cluster field. Rust derives its
+source from the active namespace on passive receivers. On the active owner
+this would identify the local cluster, so the RPC still returns Unavailable
+for both batches on both replay passes. The v1 task start, failure and
+reschedule remain intact. Go accepts both direct passes and replaces event
+7 with the v2 start, then records failure and reschedule at v11. A caller
+using direct redrive on the active owner cannot rely on Go behavior in Rust.
+
+The stream identifies a peer. Rust now permits the verified intervening
+start fork for a single accepted update immediately preceding the shared
+schedule. After the start commits independently, loading the next transaction
+fails it with FailoverCloseCommand at v11. Retain the v2 close as a sibling
+only after checking the shared prefix, task identifiers, update pointer and
+failover suffix. Direct RPC ownership restrictions are unchanged.
+
+[Stream verification](https://github.com/auenkr/temporal-rs/actions/runs/52959940413)
+at ba71b5c1c passed all four pairings and 27 focused Rust tests. The relay
+requires an ACK covering start 7 before releasing the unmodified closing
+task and another ACK covering that task. Both direct and stream fixtures
+check acceptance 5 survives, then explicitly complete rescheduled task 9
+with the same outcome and reject duplicate completion. Current-run polls
+agree and each cluster stores one result. The returned owner records it
+at 12 in batch 11 and the former owner at 9 in batch 8. This verifies
+application-level agreement after worker completion. Forward replication
+remains held, so cross-cluster history convergence and stream reconnect
+replay of the sibling are outside this check.
+
+## Reconnect and full current-history convergence
+
+Select `update-reconnect`. After separately acknowledging the v2 start,
+the relay observes the reader's ACK for the displaced close but cancels
+the stream before forwarding that ACK. A replacement Admin stream must
+receive the same source task ID and closing events, acknowledge beyond
+that ID and leave the stored version histories unchanged.
+
+[Baseline](https://github.com/auenkr/temporal-rs/actions/runs/52961007528)
+passed reconnect in all four pairings. Both Rust passive receivers rejected
+v11 event 8 because the displaced v2 suffix contained an update response.
+814dc49cb permits a linked task completion, update result and workflow
+close to be superseded by failure and reschedule of the same task. It checks
+the stored completion pointer and requires the rebuilt shared prefix to
+contain the matching update ID and acceptance event before applying failure.
+The active namespace RPC restriction remains intact.
+
+[Verification](https://github.com/auenkr/temporal-rs/actions/runs/52962047933)
+passed all four Go/Rust combinations. The reverse reconnect uses the live
+stream. Forward catch-up uses direct ReplicateEventsV2 on the passive peer
+for v11 batches 8–9, 10 and 11–13, twice. Both passes require exact equality
+with the contiguous 13-event winning history. Both databases point to one
+completion at 12 in batch 11 for acceptance 5. Current-run polls agree,
+stale v1 and demoted v2 completions fail, and the v11 duplicate is rejected.
+Automatic forward stream scheduling was not exercised.

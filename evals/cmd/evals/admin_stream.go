@@ -26,6 +26,12 @@ type adminRound struct {
 	done     chan error
 	last     atomic.Int64
 	ack      atomic.Int64
+	winning  chan *history.History
+	split    bool
+	startID  atomic.Int64
+	startAck atomic.Int64
+	dropAck  bool
+	replayID int64
 }
 
 func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc.ClientConn) error {
@@ -42,11 +48,24 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 		first := true
 		for {
 			req := new(admin.StreamWorkflowReplicationMessagesRequest)
-			if down.RecvMsg(req) != nil || up.Send(req) != nil {
+			if down.RecvMsg(req) != nil {
 				cancel()
 				return
 			}
 			ack := req.GetSyncReplicationState().GetInclusiveLowWatermark()
+			if id := r.last.Load(); r.dropAck && id > 0 && ack > id {
+				fmt.Printf("dropping reverse ACK %d for task %d\n", ack, id)
+				r.ack.Store(ack)
+				cancel()
+				return
+			}
+			if up.Send(req) != nil {
+				cancel()
+				return
+			}
+			if id := r.startID.Load(); id > 0 && ack > id {
+				r.startAck.CompareAndSwap(0, ack)
+			}
 			if first && received.Load() && ack > 0 {
 				fmt.Printf("Admin stream initial ack=%d\n", ack)
 				close(r.ready)
@@ -61,6 +80,8 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 			}
 		}
 	}()
+	var held *common.DataBlob
+	var winning *history.History
 	for {
 		resp, err := up.Recv()
 		if err == io.EOF && r.ack.Load() > r.last.Load() && r.last.Load() > 0 {
@@ -70,6 +91,82 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 			return fmt.Errorf("stream ended task=%d ack=%d: %w", r.last.Load(), r.ack.Load(), err)
 		}
 		received.Store(true)
+		if r.winning != nil {
+			// Hold the watermark with the start. Deliver both original blobs in
+			// one HistoryV2 task so no transaction opens between the batches.
+			batch := resp.GetMessages()
+			keep := batch.ReplicationTasks[:0]
+			for _, task := range batch.ReplicationTasks {
+				a := task.GetHistoryTaskAttributes()
+				if a.GetWorkflowId() == r.workflow {
+					if winning == nil {
+						fmt.Printf("holding reverse task %d\n", task.SourceTaskId)
+						select {
+						case winning = <-r.winning:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					blobs := a.EventsBatches
+					if a.Events != nil {
+						blobs = []*common.DataBlob{a.Events}
+					}
+					for _, blob := range blobs {
+						var events history.History
+						if err := proto.Unmarshal(blob.Data, &events); err != nil {
+							return err
+						}
+						if held == nil && proto.Equal(&events, &history.History{Events: winning.Events[6:7]}) {
+							if r.split {
+								if len(blobs) != 1 || len(batch.ReplicationTasks) != 1 {
+									return fmt.Errorf("expected isolated start")
+								}
+								r.startID.Store(task.SourceTaskId)
+								continue
+							}
+							held = blob
+							continue
+						}
+						if (!r.split && held == nil) || !proto.Equal(&events, &history.History{Events: winning.Events[7:]}) {
+							return fmt.Errorf("unexpected reverse task: %v", events)
+						}
+						if r.replayID != 0 {
+							if task.SourceTaskId != r.replayID || len(blobs) != 1 {
+								return fmt.Errorf("unexpected reconnect task %d", task.SourceTaskId)
+							}
+							fmt.Printf("replayed displaced completion %d\n", task.SourceTaskId)
+						} else if r.split {
+							if r.startID.Load() == 0 || task.SourceTaskId <= r.startID.Load() {
+								return fmt.Errorf("missing separate start")
+							}
+							if err := awaitRestoreFor(ctx, 20*time.Second, "separate start acknowledged", func(context.Context) error {
+								if r.startAck.Load() <= r.startID.Load() {
+									return fmt.Errorf("no start ACK")
+								}
+								return nil
+							}); err != nil {
+								return err
+							}
+						} else {
+							a.Events, a.EventsBatches = nil, []*common.DataBlob{held, blob}
+						}
+						held = nil
+						r.last.Store(task.SourceTaskId)
+					}
+					if held != nil {
+						continue
+					}
+				}
+				keep = append(keep, task)
+			}
+			if held != nil {
+				if len(keep) != 0 {
+					return fmt.Errorf("unrelated reverse tasks during hold")
+				}
+				continue
+			}
+			batch.ReplicationTasks = keep
+		}
 		for _, task := range resp.GetMessages().GetReplicationTasks() {
 			a := task.GetHistoryTaskAttributes()
 			if a.GetWorkflowId() != r.workflow {

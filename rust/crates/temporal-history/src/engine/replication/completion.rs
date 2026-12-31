@@ -3,20 +3,238 @@ use super::*;
 use temporal_persistence::manager::execution::WorkflowEvents;
 use temporal_proto::temporal::api::enums::v1::WorkflowTaskFailedCause;
 use temporal_proto::temporal::api::history::v1::{
-    MarkerRecordedEventAttributes, WorkflowTaskCompletedEventAttributes,
-    WorkflowTaskFailedEventAttributes, WorkflowTaskScheduledEventAttributes,
-    WorkflowTaskStartedEventAttributes,
+    MarkerRecordedEventAttributes, WorkflowExecutionUpdateCompletedEventAttributes,
+    WorkflowTaskCompletedEventAttributes, WorkflowTaskFailedEventAttributes,
+    WorkflowTaskScheduledEventAttributes, WorkflowTaskStartedEventAttributes,
 };
+use temporal_proto::temporal::server::api::persistence::v1::update_info::Value;
+
+// A separately delivered start carries no update result. Require a single
+// acceptance immediately before the shared schedule and no intervening epoch.
+pub(super) fn split_start(
+    state: &MutableState,
+    remote: &VersionHistory,
+    batches: &[Vec<Stored<HistoryEvent>>],
+) -> bool {
+    let info = state.execution_info();
+    let [batch] = batches else {
+        return false;
+    };
+    let [start] = batch.as_slice() else {
+        return false;
+    };
+    let Some(histories) = &info.version_histories else {
+        return false;
+    };
+    let scheduled = start.event_id - 1;
+    scheduled > 1
+        && start.event_id < i64::MAX - 3
+        && start.task_id > 0
+        && start.event_type() == EventType::WorkflowTaskStarted
+        && WorkflowTaskStartedEventAttributes::get(start)
+            .is_some_and(|a| a.scheduled_event_id == scheduled && !a.request_id.is_empty())
+        && state.is_running()
+        && !state.is_paused()
+        && !state.has_started_workflow_task()
+        && state.has_pending_workflow_task()
+        && state.next_event_id() == start.event_id + 3
+        && info.workflow_task_scheduled_event_id == start.event_id + 2
+        && info.reset_run_id.is_empty()
+        && info.base_execution_info.is_none()
+        && info.new_execution_run_id.is_empty()
+        && info.update_count == 1
+        && info.update_infos.len() == 1
+        && info
+            .update_infos
+            .values()
+            .any(|u| matches!(&u.value, Some(Value::Acceptance(a)) if a.event_id == scheduled - 1))
+        && remote.items.len() == 2
+        && remote.items[0].event_id == scheduled
+        && remote.items[0].version < start.version
+        && remote.items[1].version == start.version
+        && remote.items[1].event_id >= start.event_id
+        && histories.histories.len() == 1
+        && histories.histories[0].items
+            == [version_history::item(
+                start.event_id + 2,
+                remote.items[0].version,
+            )]
+}
+
+// Once the start was committed separately, the next transaction fails it
+// at the returned owner's epoch. Only retain the losing result as a sibling.
+pub(super) fn split_close(
+    state: &MutableState,
+    remote: &VersionHistory,
+    batches: &[Vec<Stored<HistoryEvent>>],
+) -> bool {
+    let [batch] = batches else {
+        return false;
+    };
+    let [done, update, close] = batch.as_slice() else {
+        return false;
+    };
+    let Some(attrs) = WorkflowExecutionUpdateCompletedEventAttributes::get(update) else {
+        return false;
+    };
+    let Some(meta) = &attrs.meta else {
+        return false;
+    };
+    let info = state.execution_info();
+    let scheduled = done.event_id - 2;
+    let pointer = info.update_infos.get(&meta.update_id);
+    scheduled > 1
+        && !state.is_paused()
+        && info.update_count == 1
+        && info.update_infos.len() == 1
+        && !meta.update_id.is_empty()
+        && attrs.accepted_event_id == scheduled - 1
+        && attrs.outcome.as_ref().is_some_and(|o| o.value.is_some())
+        && matches!(
+            pointer.and_then(|u| u.value.as_ref()),
+            Some(Value::Acceptance(a)) if a.event_id == attrs.accepted_event_id
+        )
+        && remote.items.len() == 2
+        && remote.items[0].event_id == scheduled
+        && remote.items[0].version < done.version
+        && remote.items[1] == version_history::item(close.event_id, done.version)
+        && batch.iter().all(|e| e.task_id > 0)
+        && done.event_type() == EventType::WorkflowTaskCompleted
+        && WorkflowTaskCompletedEventAttributes::get(done).is_some_and(|a| {
+            a.scheduled_event_id == scheduled && a.started_event_id == done.event_id - 1
+        })
+        && update.event_type() == EventType::WorkflowExecutionUpdateCompleted
+        && close.event_type() == EventType::WorkflowExecutionCompleted
+        && WorkflowExecutionCompletedEventAttributes::get(close).is_some_and(|a| {
+            a.workflow_task_completed_event_id == done.event_id && a.new_execution_run_id.is_empty()
+        })
+}
+
+// After failback, an atomic start + close from the intervening owner can
+// supersede a lower-version task suffix, never a write by the returned owner.
+pub(super) fn winning_update(
+    state: &MutableState,
+    remote: &VersionHistory,
+    batches: &[Vec<Stored<HistoryEvent>>],
+) -> bool {
+    let [start, finish] = batches else {
+        return false;
+    };
+    let ([started], [done, update, close]) = (start.as_slice(), finish.as_slice()) else {
+        return false;
+    };
+    let info = state.execution_info();
+    let Some(attrs) = WorkflowExecutionUpdateCompletedEventAttributes::get(update) else {
+        return false;
+    };
+    let Some(meta) = &attrs.meta else {
+        return false;
+    };
+    let scheduled = started.event_id - 1;
+    let accepted = scheduled - 1;
+    let pointer = info.update_infos.get(&meta.update_id);
+    state.is_running()
+        && !state.is_paused()
+        && !state.has_started_workflow_task()
+        && state.has_pending_workflow_task()
+        && info.workflow_task_scheduled_event_id == done.event_id + 1
+        && state.next_event_id() == done.event_id + 2
+        && info.reset_run_id.is_empty()
+        && info.base_execution_info.is_none()
+        && info.new_execution_run_id.is_empty()
+        && info.update_count == 1
+        && info.update_infos.len() == 1
+        && accepted > 0
+        && attrs.accepted_event_id == accepted
+        && attrs.outcome.as_ref().is_some_and(|o| o.value.is_some())
+        && !meta.update_id.is_empty()
+        && matches!(
+            pointer.and_then(|u| u.value.as_ref()),
+            Some(Value::Acceptance(a)) if a.event_id == accepted
+        )
+        && remote.items.len() == 2
+        && remote.items[0].event_id == scheduled
+        && remote.items[0].version < started.version
+        && remote.items[1] == version_history::item(close.event_id, started.version)
+        && batches.iter().flatten().all(|e| e.task_id > 0)
+        && started.event_type() == EventType::WorkflowTaskStarted
+        && WorkflowTaskStartedEventAttributes::get(started)
+            .is_some_and(|a| a.scheduled_event_id == scheduled)
+        && done.event_type() == EventType::WorkflowTaskCompleted
+        && WorkflowTaskCompletedEventAttributes::get(done).is_some_and(|a| {
+            a.scheduled_event_id == scheduled && a.started_event_id == started.event_id
+        })
+        && update.event_type() == EventType::WorkflowExecutionUpdateCompleted
+        && close.event_type() == EventType::WorkflowExecutionCompleted
+        && WorkflowExecutionCompletedEventAttributes::get(close).is_some_and(|a| {
+            a.workflow_task_completed_event_id == done.event_id && a.new_execution_run_id.is_empty()
+        })
+}
 
 // A marker is internal to its task. Never discard or reapply adjacent external inputs.
 pub(super) fn superseded(events: &[HistoryEvent], batches: &[Vec<Stored<HistoryEvent>>]) -> bool {
     if batches.len() != 1 || !closing_task(events.iter()) {
         return false;
     }
-    let [failed, scheduled] = batches[0].as_slice() else {
+    replaces_task(&events[0], &batches[0])
+}
+
+// The update request belongs to the common prefix. Only the worker response
+// was on the displaced branch. Rebuild the acceptance before applying failure.
+pub(super) fn displaced_update<'a>(
+    state: &MutableState,
+    events: &'a [HistoryEvent],
+    batches: &[Vec<Stored<HistoryEvent>>],
+) -> Option<(&'a str, i64)> {
+    let [done, update, close] = events else {
+        return None;
+    };
+    let [batch] = batches else {
+        return None;
+    };
+    let info = state.execution_info();
+    let task = WorkflowTaskCompletedEventAttributes::get(done)?;
+    let result = WorkflowExecutionUpdateCompletedEventAttributes::get(update)?;
+    let id = result.meta.as_ref()?.update_id.as_str();
+    let Value::Completion(pointer) = info.update_infos.get(id)?.value.as_ref()? else {
+        return None;
+    };
+    let accepted = result.accepted_event_id;
+    (state.execution_state().state() == State::Completed
+        && info.reset_run_id.is_empty()
+        && info.new_execution_run_id.is_empty()
+        && info.update_count == 1
+        && info.update_infos.len() == 1
+        && !id.is_empty()
+        && accepted > 0
+        && accepted == done.event_id - 3
+        && task.scheduled_event_id == done.event_id - 2
+        && task.started_event_id == done.event_id - 1
+        && pointer.event_id == update.event_id
+        && pointer.event_batch_id == done.event_id
+        && result.outcome.as_ref()?.value.is_some()
+        && done.event_type() == EventType::WorkflowTaskCompleted
+        && update.event_type() == EventType::WorkflowExecutionUpdateCompleted
+        && close.event_type() == EventType::WorkflowExecutionCompleted
+        && events
+            .iter()
+            .all(|e| e.version == done.version && e.task_id > 0)
+        && WorkflowExecutionCompletedEventAttributes::get(close).is_some_and(|a| {
+            a.workflow_task_completed_event_id == done.event_id && a.new_execution_run_id.is_empty()
+        })
+        && replaces_task(done, batch)
+        && batch[0].event_id == done.event_id
+        && batch[0].version == state.namespace().failover_version())
+    .then_some((id, accepted))
+}
+
+fn replaces_task(event: &HistoryEvent, batch: &[Stored<HistoryEvent>]) -> bool {
+    let [failed, scheduled] = batch else {
         return false;
     };
-    let done = WorkflowTaskCompletedEventAttributes::get(&events[0]).unwrap();
+    let Some(done) = WorkflowTaskCompletedEventAttributes::get(event) else {
+        return false;
+    };
     failed.event_type() == EventType::WorkflowTaskFailed
         && scheduled.event_type() == EventType::WorkflowTaskScheduled
         && WorkflowTaskScheduledEventAttributes::get(scheduled).is_some()
@@ -76,6 +294,7 @@ pub(super) async fn validate_flush(
     done: &HistoryEvent,
     last: &HistoryEvent,
     epoch: i64,
+    split: bool,
 ) -> Result<()> {
     let info = state.execution_info();
     let histories = info
@@ -93,9 +312,12 @@ pub(super) async fn validate_flush(
         || !info.reset_run_id.is_empty()
         || !info.new_execution_run_id.is_empty()
         || !info.transition_history.is_empty()
-        || histories.histories.len() != 1
-        || local.items != [version_history::item(task.started_event_id, done.version)]
-        || remote.items != [version_history::item(last.event_id, done.version)]
+        || histories.histories.len() != 1 + usize::from(split)
+        || local.items.len() != 1 + usize::from(split)
+        || (split && local.items[0] != remote.items[0])
+        || local.items[usize::from(split)]
+            != version_history::item(task.started_event_id, done.version)
+        || (!split && remote.items != [version_history::item(last.event_id, done.version)])
         || info.workflow_task_started_event_id != 0
         || info.workflow_task_scheduled_event_id != done.event_id + 1
     {
@@ -146,28 +368,34 @@ pub(super) async fn retain(
     let local = version_history::current(histories)?;
     let done = &batches[0][0];
     let last = batches[0].last().unwrap();
+    let split = split_close(state, &remote, &batches);
+    let offset = usize::from(split);
     if batches.len() != 1
-        || !closing_task(batches[0].iter().map(|event| &**event))
+        || (!split && !closing_task(batches[0].iter().map(|event| &**event)))
         || !state.is_running()
         || info.base_execution_info.is_some()
         || !info.reset_run_id.is_empty()
         || !info.new_execution_run_id.is_empty()
-        || histories.histories.len() > 2
-        || local.items.len() != 2
-        || remote.items.len() != 1
-        || remote.items[0] != version_history::item(last.event_id, last.version)
-        || local.items[0] != version_history::item(done.event_id - 1, done.version)
-        || local.items[1].version != state.namespace().failover_version()
-        || local.items[1].event_id != done.event_id + 1
+        || histories.histories.len() > 2 + offset
+        || local.items.len() != 2 + offset
+        || remote.items.len() != 1 + offset
+        || (split && local.items[0] != remote.items[0])
+        || remote.items[offset] != version_history::item(last.event_id, last.version)
+        || local.items[offset] != version_history::item(done.event_id - 1, done.version)
+        || local.items[offset + 1].version != state.namespace().failover_version()
+        || local.items[offset + 1].event_id != done.event_id + 1
         || state.next_event_id() != done.event_id + 2
     {
         return Err(Error::NotPorted("former-owner branch conflict"));
     }
-    if let Some(existing) = histories
-        .histories
-        .iter()
-        .find(|h| h.branch_token != local.branch_token)
-    {
+    for existing in &histories.histories {
+        if existing.branch_token == local.branch_token {
+            continue;
+        }
+        let old = version_history::item(done.event_id + 1, local.items[0].version);
+        if split && existing.items == [old] {
+            continue;
+        }
         if existing.items != remote.items {
             return Err(Error::NotPorted("unrelated former completion branch"));
         }
@@ -201,7 +429,7 @@ pub(super) async fn retain(
         || WorkflowTaskStartedEventAttributes::of(started)?.scheduled_event_id
             != task.scheduled_event_id
         || failed.event_id != done.event_id
-        || failed.version != local.items[1].version
+        || failed.version != local.items[offset + 1].version
         || failure.cause() != WorkflowTaskFailedCause::FailoverCloseCommand
         || failure.started_event_id != task.started_event_id
         || failure.scheduled_event_id != task.scheduled_event_id

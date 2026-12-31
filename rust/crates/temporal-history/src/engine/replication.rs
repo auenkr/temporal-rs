@@ -364,6 +364,12 @@ impl WorkflowApi {
             .acquire(key.clone(), workflow_archetype_id(), Priority::High)
             .await?;
         let mut loaded = lease.load(shard.clone(), settings.clone()).await;
+        let split_close = former
+            && !direct
+            && task.base_execution_info.is_none()
+            && lease
+                .state()
+                .is_some_and(|s| completion::split_close(s, &history, &batches));
         if matches!(loaded, Ok(Start::FlushBeforeUse))
             && former
             && !initial_flush
@@ -372,7 +378,7 @@ impl WorkflowApi {
             && task.base_execution_info.is_none()
             && successor.history.is_empty()
             && batches.len() == 1
-            && completion::closing_task(batches[0].iter().map(|event| &**event))
+            && (split_close || completion::closing_task(batches[0].iter().map(|event| &**event)))
         {
             // Go LoadMutableState persists the failover failure and reschedule
             // before NDC handles the old completion. Keep the run locked across
@@ -384,6 +390,7 @@ impl WorkflowApi {
                 first,
                 last,
                 active_version,
+                split_close,
             ))
             .await?;
             lease = Box::pin(lease.persist(
@@ -491,6 +498,14 @@ impl WorkflowApi {
                         || (last.event_id >= next && state.last_write_version()? > version)
                     {
                         if !direct
+                            && task.base_execution_info.is_none()
+                            && (completion::winning_update(state, &history, &batches)
+                                || completion::split_start(state, &history, &batches))
+                        {
+                            let fork = self.resolve_replication_fork(lease, history, batches, None);
+                            return Box::pin(fork).await;
+                        }
+                        if !direct
                             && !info.reset_run_id.is_empty()
                             && task.base_execution_info.is_none()
                         {
@@ -510,6 +525,7 @@ impl WorkflowApi {
                             && info.reset_run_id.is_empty()
                             && state.has_pending_workflow_task()
                             && !state.has_started_workflow_task()
+                            && !split_close
                             && (first.event_type() != EventType::WorkflowTaskCompleted
                                 || !completion::closing_task(batches[0].iter().map(|e| &**e)))
                         {
@@ -984,14 +1000,27 @@ impl WorkflowApi {
             page_size: 100,
             next_page_token: Vec::new(),
         };
-        // Only task outcomes and workflow closes can be superseded here.
-        // Signals, updates and other external inputs need Go's reapplication path.
+        // Never drop external inputs. A displaced response requires a matching
+        // acceptance in the shared prefix.
+        let mut acceptance = None;
         let mut expected = first.event_id;
         loop {
             let page = manager.read_history_branch(&read).await?;
+            if expected == first.event_id
+                && page.next_page_token.is_empty()
+                && snapshot.is_none()
+                && local.items.len() == 2
+                && local.items[0].event_id == first.event_id - 2
+                && histories.histories.len() == 1
+                && let Some((id, event)) =
+                    completion::displaced_update(old, &page.history_events, &batches)
+            {
+                acceptance = Some((id.to_owned(), event));
+            }
             let closing = expected == first.event_id
                 && page.next_page_token.is_empty()
-                && (completion::superseded(&page.history_events, &batches)
+                && (acceptance.is_some()
+                    || completion::superseded(&page.history_events, &batches)
                     || (snapshot.is_none()
                         && histories.histories.len() == 1
                         && local.items.len() == 1
@@ -1030,6 +1059,14 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete local replication branch"));
         }
         let mut rebuilt = self.rebuild_fork(old, local, ancestor).await?;
+        if let Some((id, event)) = acceptance {
+            use temporal_proto::temporal::server::api::persistence::v1::update_info::Value;
+            let info = rebuilt.execution_info();
+            let pointer = info.update_infos.get(&id).and_then(|u| u.value.as_ref());
+            if !matches!(pointer, Some(Value::Acceptance(a)) if a.event_id == event) {
+                return Err(Error::invalid_argument("missing shared update acceptance"));
+            }
+        }
         let request_id = old.execution_state().create_request_id.clone();
         rebuilt.apply_events(&request_id, batches, NewRun::default())?;
         if let Some(snapshot) = snapshot {
