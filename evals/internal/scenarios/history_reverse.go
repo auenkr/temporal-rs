@@ -112,6 +112,7 @@ func HistoryReverse(original string) Scenario {
 		var frozen []*historypb.HistoryEvent
 		var liveToken []byte
 		var saved, relayed []byte
+		var verifyChain func() error
 		for phase, side := range []string{original, original, cluster.Go, original} {
 			if phase > 0 {
 				if err := env.Cluster.SwapHistory(ctx, side); err != nil {
@@ -223,6 +224,18 @@ func HistoryReverse(original string) Scenario {
 			}
 			if phase > 0 {
 				fmt.Printf("live reverse phase=%d frozen_tip=%d fresh_tip=%d replay=ok\n", phase, len(frozen)-2, len(frozen))
+			}
+			if verifyChain != nil {
+				if err := verifyChain(); err != nil {
+					return fmt.Errorf("reverse continue phase %d: %w", phase, err)
+				}
+				fmt.Printf("reverse continue phase=%d history=%s original=isolated successor=verified replay=ok\n", phase, side)
+			}
+			if phase == 1 || phase == 2 {
+				verifyChain, err = prepareReverseContinue(ctx, env, reverse)
+				if err != nil {
+					return err
+				}
 			}
 			if phase < 3 {
 				first, err := reverse(id, live.RunId, 1, nil)
