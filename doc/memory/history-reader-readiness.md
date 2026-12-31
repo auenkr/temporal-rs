@@ -536,3 +536,50 @@ The first probe assumed three nodes. Both implementations persisted nodes
 1, 3, 4 and 6. The second probe encountered an empty poll on promotion.
 The final fixture requires the exact four boundaries and permits up to
 three polls within 90 seconds, validating the first actual delivery.
+
+## Why the promoted owner can start attempt 2 early
+
+[Actions 53034914592](https://github.com/auenkr/temporal-rs/actions/runs/53034914592)
+at `632d2b580` isolated dispatch with `reader_timing=true`. All four
+disposable jobs used Go on the original owner and Go Matching on both
+sides. Only promoted History and system.enableActivityRetryStampIncrement
+varied. Matching was left unpolled until an eligible task was persisted.
+
+| Promoted History | Retry stamp | Matching before failure | Eligible creation vs due | Start vs due |
+|---|---:|---|---:|---:|
+| Go | 0 | stamp 0 | −36.898 s | −34.868 s |
+| Rust | 0 | none | +23 ms | +357 ms |
+| Go | 1 | stamp 0 | +3 ms | +438 ms |
+| Rust | 1 | none | +271 ms | +872 ms |
+
+The runner bracketed PostgreSQL clock samples and the failure RPC. In
+every job the stored schedule minus 35 seconds fell inside the RPC window.
+Exactly one attempt-2 retry timer matched the activity and stamp, with
+visibility 74–541 microseconds after the schedule. Poll responses carried
+the same schedule. The roughly 35-second difference came from dispatch.
+
+With default stamps Go Matching already had the same queue entry about
+1.90 seconds before failure, while attempt 1 was started. Once failure
+cleared the started state, the entry still matched scheduled event 5
+and stamp 0. It could start attempt 2 before the timer fired. The Go
+increment control also had that old entry, but attempt 2 required stamp
+1 and started only after a new entry appeared. Task IDs are partition
+local. Compare creation time and stamp as well as the ID.
+
+Pinned Go transfer_queue_active_task_executor.go processActivityTask
+checks stamp, pause, session binding and version without requiring an
+empty started ID. Its pushActivity passes scheduled event and stamp to
+Matching. recordactivitytaskstarted checks started state and stamp when
+the poll is served. Rust engine/activity.rs prepare_activity_transfer
+also requires an empty started ID before dispatch. Both Rust trials
+showed no prior matching entry. This explains the observed path without
+establishing which transfer queue pass ran. Earlier races documented in
+history-activity-inactive.md can still produce early starts on either side.
+
+Keep the Rust started-state guard and timer checks. Do not manufacture
+an early retry to match one scheduling race. Mixed deployments cannot
+assume default backoff prevents every early start around promotion.
+Incrementing stamps on the failure-handling owner invalidated the old
+task in this control. No production setting or service code changed.
+All four jobs preserved stale completion rejection, single committed
+completion and the keyed effect across repeated reverse ACK loss.
