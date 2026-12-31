@@ -123,6 +123,9 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	if mixed && impl == cluster.Rust {
 		creator = 1
 	}
+	if mixed && os.Getenv("EVALS_UPDATE_WAITS") == "true" {
+		return ordinaryUpdateWaits(ctx, c, clients[creator], clients[1-creator], start, update, impl, startWorker)
+	}
 	if mixed && os.Getenv("EVALS_CANCEL_UPDATE_START") == "true" {
 		return cancelUpdateStart(ctx, c, clients[creator], clients[1-creator], req, impl, startWorker)
 	}
