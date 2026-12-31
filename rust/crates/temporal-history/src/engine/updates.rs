@@ -5,7 +5,7 @@ use crate::workflow::event_loader::EventLoader;
 use crate::workflow::update::{Limits, Registry, StoredUpdates, Update, WithEffects};
 use temporal_common::error::ErrorKind;
 use temporal_proto::temporal::api::enums::v1::{
-    ResourceExhaustedCause, ResourceExhaustedScope, TaskQueueKind,
+    EventType, ResourceExhaustedCause, ResourceExhaustedScope, TaskQueueKind,
     UpdateWorkflowExecutionLifecycleStage as Stage,
 };
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
@@ -39,6 +39,7 @@ fn update_identity(
 
 struct PendingUpdate {
     update: Arc<Update>,
+    event_namespace: Option<String>,
     reference: UpdateRef,
     stage: Stage,
     timeout: std::time::Duration,
@@ -339,6 +340,10 @@ impl WorkflowApi {
             lease,
             PendingUpdate {
                 update,
+                event_namespace: request
+                    .completion_callbacks
+                    .is_empty()
+                    .then(|| input.namespace.clone()),
                 reference,
                 stage,
                 timeout,
@@ -373,6 +378,7 @@ impl WorkflowApi {
     ) -> Result<api::UpdateWorkflowExecutionResponse> {
         let PendingUpdate {
             update,
+            event_namespace,
             reference,
             stage,
             timeout,
@@ -385,13 +391,33 @@ impl WorkflowApi {
                 .await;
         }
         let status = update.wait_lifecycle_stage(stage, timeout, None).await?;
+        // Go links ordinary updates to the committed acceptance, including
+        // after registry reconstruction. Callback attachments have separate
+        // request-ID link semantics. Never invent a missing legacy event ID.
+        let link = event_namespace.and_then(|namespace| {
+            let execution = reference.workflow_execution.as_ref()?;
+            let id = update.accepted_event_id();
+            if id == EMPTY_EVENT_ID {
+                return None;
+            }
+            if !matches!(status.stage, Stage::Accepted | Stage::Completed) {
+                return None;
+            }
+            Some(start::history_link(
+                &namespace,
+                &execution.workflow_id,
+                &execution.run_id,
+                id,
+                EventType::WorkflowExecutionUpdateAccepted,
+            ))
+        });
         Ok(api::UpdateWorkflowExecutionResponse {
             response: Some(public::UpdateWorkflowExecutionResponse {
                 update_ref: Some(reference),
                 stage: status.stage as i32,
                 outcome: status.outcome,
                 propagated_nexus_serialization_context: update.nexus_context(),
-                ..Default::default()
+                link,
             }),
         })
     }

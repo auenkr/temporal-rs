@@ -37,10 +37,26 @@ pub(super) enum Duplicate {
 }
 
 pub(super) fn event_link(namespace: &str, workflow_id: &str, run_id: &str) -> Link {
+    history_link(
+        namespace,
+        workflow_id,
+        run_id,
+        1,
+        EventType::WorkflowExecutionStarted,
+    )
+}
+
+pub(super) fn history_link(
+    namespace: &str,
+    workflow_id: &str,
+    run_id: &str,
+    event_id: i64,
+    event_type: EventType,
+) -> Link {
     let reference =
         link::workflow_event::Reference::EventRef(link::workflow_event::EventReference {
-            event_id: 1,
-            event_type: EventType::WorkflowExecutionStarted as i32,
+            event_id,
+            event_type: event_type as i32,
         });
     workflow_link(namespace, workflow_id, run_id, reference)
 }

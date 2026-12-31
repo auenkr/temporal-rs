@@ -156,6 +156,7 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 		b := resp.Responses[1].GetUpdateWorkflow()
 		var count int
 		if a.GetStarted() || a.GetRunId() != run.RunId || a.GetStatus() != state || b.GetStage() != completed ||
+			!proto.Equal(b.GetLink(), u.GetLink()) ||
 			!proto.Equal(b.GetUpdateRef(), u.GetUpdateRef()) ||
 			converter.GetDefaultDataConverter().FromPayloads(b.GetOutcome().GetSuccess(), &count) != nil || count != 1 {
 			return fmt.Errorf("inconsistent retry: %v", resp)

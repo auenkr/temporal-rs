@@ -114,6 +114,11 @@ func loseUpdateAcceptance(ctx context.Context, clients []wf.WorkflowServiceClien
 	if accepted == 0 {
 		return nil, fmt.Errorf("no persisted acceptance before fault: %v", before)
 	}
+	link := u.GetLink().GetWorkflowEvent()
+	if link.GetNamespace() != req.Namespace || link.GetWorkflowId() != run.WorkflowId || link.GetRunId() != run.RunId ||
+		link.GetEventRef().GetEventId() != accepted || link.GetEventRef().GetEventType() != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED {
+		return nil, fmt.Errorf("wrong acceptance link for event %d: %v", accepted, link)
+	}
 
 	// Stop only the proxy. No status or payload has been sent downstream.
 	server.Stop()
