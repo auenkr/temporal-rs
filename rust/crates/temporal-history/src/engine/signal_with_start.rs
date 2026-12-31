@@ -228,8 +228,8 @@ impl WorkflowApi {
         let request = input.start_request.as_ref().expect("just set");
         let name = namespace.name();
         let workflow_id = &request.workflow_id;
-        let reuse = request.workflow_id_reuse_policy();
-        let conflict = request.workflow_id_conflict_policy();
+        let reuse = request.workflow_id_reuse_policy;
+        let conflict = request.workflow_id_conflict_policy;
 
         // A repeated request gets the same answer, whatever the policies say about the run.
         if let Some(state) = current.as_mut().and_then(Lease::state)

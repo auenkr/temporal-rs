@@ -1,0 +1,3 @@
+# Isolated eval cluster only. Compare History's exact policy diagnostics.
+frontend.maskInternalErrorDetails:
+  - value: false
