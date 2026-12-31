@@ -709,6 +709,11 @@ fn conflict_details(error: PersistenceError) -> serde_json::Value {
 #[tokio::test]
 #[ignore = "requires the disposable SQL schema and pinned Go writer"]
 async fn sql_stale_writes() {
+    let (store, dir) = disposable_store().await;
+    stale_writes(&store, dir).await;
+}
+
+async fn disposable_store() -> (SqlExecutionStore, std::path::PathBuf) {
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
     let plugin = std::env::var("RESET_FENCE_STORE").unwrap();
     let (port, user) = match plugin.as_str() {
@@ -727,6 +732,10 @@ async fn sql_stale_writes() {
     };
     let store = SqlExecutionStore::new(connect(DbKind::Main, &cfg).await.unwrap());
     let dir = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap());
+    (store, dir)
+}
+
+async fn stale_writes(store: &SqlExecutionStore, dir: std::path::PathBuf) {
     std::fs::write(dir.join("stale.ready"), []).unwrap();
     for shard in 90..=98 {
         let gate = dir.join(shard.to_string());
@@ -807,6 +816,79 @@ async fn sql_stale_writes() {
             results.push(outcome(error));
         }
         std::fs::write(gate.with_extension("json"), serde_json::to_vec(&results).unwrap()).unwrap();
+        std::fs::write(gate.with_extension("done"), []).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable SQL fixtures and pinned Go"]
+async fn sql_conflict_rollback() {
+    let (store, dir) = disposable_store().await;
+    let (_, _, fixture) = continue_fixture(100, 10, 0);
+    let template = fixture.new_workflow_snapshot.unwrap();
+    let snapshot = |id: u128, state| {
+        let mut run = template.clone();
+        run.run_id = Uuid::from_u128(id).to_string();
+        run.execution_state = DataBlob::proto3(
+            WorkflowExecutionState {
+                run_id: run.run_id.clone(),
+                state,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        run
+    };
+    let task = |id: i64| {
+        HistoryTasks::from([(
+            Category::REPLICATION,
+            vec![HistoryTask {
+                key: Key::immediate(id),
+                blob: DataBlob::proto3([id as u8]),
+            }],
+        )])
+    };
+    let mut base = snapshot(3, workflow_state::COMPLETED);
+    base.db_record_version = 2;
+    base.next_event_id = 8;
+    base.signal_requested_ids.insert("after".into());
+    base.tasks = task(41);
+    std::fs::write(dir.join("rollback.ready"), []).unwrap();
+    for (step, version) in [i64::MIN, 0, 3, 2, 2, 2].into_iter().enumerate() {
+        let gate = dir.join((100 + step).to_string());
+        wait_for_gate(&gate.with_extension("start")).await;
+        let mut current = fixture.update_workflow_mutation.clone();
+        current.db_record_version = version;
+        current.condition = 5;
+        current.tasks = task(if step == 3 { 41 } else { 42 });
+        let next = snapshot(if step == 4 { 4 } else { 5 }, workflow_state::RUNNING);
+        let request = ConflictResolveWorkflowExecutionRequest {
+            shard_id: 100,
+            range_id: 10,
+            mode: ConflictResolveWorkflowMode::UpdateCurrent,
+            archetype_id: workflow_archetype_id(),
+            reset_workflow_snapshot: base.clone(),
+            reset_workflow_new_events: vec![],
+            new_workflow_snapshot: Some(next),
+            new_workflow_new_events: vec![],
+            current_workflow_mutation: Some(current),
+            current_workflow_new_events: vec![],
+        };
+        let result = store.conflict_resolve_workflow_execution(&request).await;
+        let outcome = match result {
+            Ok(()) if step == 5 => serde_json::json!("committed"),
+            Err(PersistenceError::WorkflowConditionFailed {
+                msg,
+                next_event_id,
+                db_record_version,
+            }) => serde_json::json!([msg, next_event_id, db_record_version]),
+            Err(PersistenceError::Unavailable(msg)) if step == 0 || step == 3 => {
+                println!("rollback step {step}: {msg}");
+                serde_json::json!("Unavailable")
+            }
+            other => panic!("unexpected rollback step {step}: {other:?}"),
+        };
+        std::fs::write(gate.with_extension("json"), outcome.to_string()).unwrap();
         std::fs::write(gate.with_extension("done"), []).unwrap();
     }
 }

@@ -19,6 +19,11 @@ if [[ ${STALE_WRITES:-false} == true ]]; then
   go_test=TestSQLStaleWrites
   ready=stale.ready
 fi
+if [[ ${SQL_ROLLBACK:-false} == true ]]; then
+  rust_test=sql_conflict_rollback
+  go_test=TestSQLRollback
+  ready=rollback.ready
+fi
 repo=$PWD
 export CONTINUE_GATE
 CONTINUE_GATE=$(mktemp -d)

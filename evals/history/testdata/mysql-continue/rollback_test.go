@@ -1,0 +1,141 @@
+package mysqlcontinue
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	enums "go.temporal.io/server/api/enums/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	p "go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/service/history/tasks"
+)
+
+// The pointer check succeeds. Fail later in the current mutation or successor
+// insert, after replacing the reset run's task, signal set and buffered events.
+func conflictRollback(t *testing.T, db *sql.DB, store p.ExecutionStore,
+	seed func(int32, int64, int64) *p.InternalUpdateWorkflowExecutionRequest,
+) {
+	ctx := t.Context()
+	serializer := serialization.NewSerializer()
+	task := func(id int64) map[tasks.Category][]p.InternalHistoryTask {
+		return map[tasks.Category][]p.InternalHistoryTask{tasks.CategoryReplication: {{
+			Key: tasks.NewImmediateKey(id), Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{byte(id)}},
+		}}}
+	}
+	prepare := func(shard int32) *p.InternalConflictResolveWorkflowExecutionRequest {
+		_, err := db.ExecContext(ctx, storeQuery(db, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')"), shard, []byte{0})
+		require.NoError(t, err)
+		fixture := seed(shard, 10, 0)
+		snapshot := func(id int, state enums.WorkflowExecutionState) p.InternalWorkflowSnapshot {
+			s := *fixture.NewWorkflowSnapshot
+			s.RunID = fmt.Sprintf("00000000-0000-0000-0000-%012x", id)
+			s.ExecutionState = &pb.WorkflowExecutionState{RunId: s.RunID, State: state}
+			s.ExecutionStateBlob, err = serializer.WorkflowExecutionStateToBlob(s.ExecutionState)
+			require.NoError(t, err)
+			return s
+		}
+		base := snapshot(3, enums.WORKFLOW_EXECUTION_STATE_COMPLETED)
+		base.SignalRequestedIDs = map[string]struct{}{"before": {}}
+		for _, run := range []p.InternalWorkflowSnapshot{base, snapshot(4, enums.WORKFLOW_EXECUTION_STATE_COMPLETED)} {
+			_, err = store.CreateWorkflowExecution(ctx, &p.InternalCreateWorkflowExecutionRequest{
+				ShardID: shard, RangeID: 10, Mode: p.CreateWorkflowModeBypassCurrent,
+				ArchetypeID: chasm.WorkflowArchetypeID, NewWorkflowSnapshot: run,
+			})
+			require.NoError(t, err)
+		}
+		_, err = db.ExecContext(ctx, storeQuery(db, `INSERT INTO buffered_events (shard_id,namespace_id,workflow_id,run_id,data,data_encoding)
+			SELECT shard_id,namespace_id,workflow_id,run_id,data,data_encoding FROM executions WHERE shard_id=? AND run_id=?`),
+			shard, append(make([]byte, 15), 3))
+		require.NoError(t, err)
+		base.DBRecordVersion, base.NextEventID = 2, 8
+		base.SignalRequestedIDs = map[string]struct{}{"after": {}}
+		base.Tasks = task(41)
+		current := fixture.UpdateWorkflowMutation
+		current.Tasks = task(42)
+		next := snapshot(5, enums.WORKFLOW_EXECUTION_STATE_RUNNING)
+		return &p.InternalConflictResolveWorkflowExecutionRequest{
+			ShardID: shard, RangeID: 10, Mode: p.ConflictResolveWorkflowModeUpdateCurrent,
+			ArchetypeID: chasm.WorkflowArchetypeID, ResetWorkflowSnapshot: base,
+			CurrentWorkflowMutation: &current, NewWorkflowSnapshot: &next,
+		}
+	}
+	tables := []string{"executions", "current_executions", "signals_requested_sets", "buffered_events", "replication_tasks"}
+	rows := func(shard int32) map[string][][][]byte {
+		r := make(map[string][][][]byte)
+		for _, table := range tables {
+			r[table] = readRows(t, db, table, shard)
+		}
+		return r
+	}
+	req := prepare(100)
+	before := rows(100)
+	require.Len(t, before["buffered_events"], 1)
+	require.Len(t, before["signals_requested_sets"], 1)
+	for step, version := range []int64{math.MinInt64, 0, 3, 2, 2, 2} {
+		gate := int32(100 + step)
+		req.CurrentWorkflowMutation.DBRecordVersion = version
+		req.CurrentWorkflowMutation.Condition = 5
+		var expected any
+		if step == 5 {
+			req = prepare(101)
+			req.CurrentWorkflowMutation.DBRecordVersion = 2
+			require.NoError(t, store.ConflictResolveWorkflowExecution(ctx, req))
+			expected = "committed"
+		} else {
+			attempt := *req
+			current := *req.CurrentWorkflowMutation
+			next := *req.NewWorkflowSnapshot
+			if step == 3 {
+				current.Tasks = task(41)
+			}
+			if step == 4 {
+				next.RunID = "00000000-0000-0000-0000-000000000004"
+				next.ExecutionState = &pb.WorkflowExecutionState{RunId: next.RunID, State: enums.WORKFLOW_EXECUTION_STATE_RUNNING}
+				var err error
+				next.ExecutionStateBlob, err = serializer.WorkflowExecutionStateToBlob(next.ExecutionState)
+				require.NoError(t, err)
+			}
+			attempt.CurrentWorkflowMutation, attempt.NewWorkflowSnapshot = &current, &next
+			err := store.ConflictResolveWorkflowExecution(ctx, &attempt)
+			switch e := err.(type) {
+			case *serviceerror.Unavailable:
+				require.Contains(t, []int{0, 3}, step)
+				expected = "Unavailable"
+			case *p.WorkflowConditionFailedError:
+				expected = []any{e.Msg, e.NextEventID, e.DBRecordVersion}
+			default:
+				t.Fatalf("step %d unexpected Go response: %v", step, err)
+			}
+			require.Equal(t, before, rows(100))
+		}
+		require.NoError(t, os.WriteFile(marker(gate, "start"), nil, 0600))
+		awaitFile(t, gate, "done")
+		actual, err := os.ReadFile(marker(gate, "json"))
+		require.NoError(t, err)
+		want, err := json.Marshal(expected)
+		require.NoError(t, err)
+		require.JSONEq(t, string(want), string(actual))
+		if step < 5 {
+			require.Equal(t, before, rows(100))
+		} else {
+			after := rows(100)
+			require.Equal(t, rows(101), after)
+			require.Len(t, after["executions"], 4)
+			require.Len(t, after["replication_tasks"], 2)
+			require.Empty(t, after["buffered_events"])
+			require.Equal(t, []byte("after"), after["signals_requested_sets"][0][3])
+			require.Equal(t, append(make([]byte, 15), 5), after["current_executions"][0][2])
+		}
+		t.Logf("late conflict step=%d Go and Rust matched %s with identical rows", step, want)
+	}
+}
