@@ -7,6 +7,10 @@ on:
         type: choice
         options: [matching, history, rollback]
         default: matching
+      pending_cancel_restart:
+        description: Restart promoted History between cancellation heartbeat and worker acknowledgment
+        type: boolean
+        default: false
       running_cancel:
         description: With the rollback probe, hand off a running activity after a cancellation request
         type: boolean
@@ -122,7 +126,8 @@ jobs:
       ACTIVITY_MATCHING_START: ${{ inputs.probe == 'matching' }}
       ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
-      RUNNING_CANCEL: ${{ inputs.probe == 'rollback' && inputs.running_cancel }}
+      RUNNING_CANCEL: ${{ inputs.probe == 'rollback' && (inputs.running_cancel || inputs.pending_cancel_restart) }}
+      PENDING_CANCEL_RESTART: ${{ inputs.probe == 'rollback' && inputs.pending_cancel_restart }}
       ROLLBACK_CANCEL: ${{ inputs.probe == 'rollback' && inputs.rollback_cancel }}
       ROLLBACK_OVERDUE: ${{ inputs.probe == 'rollback' && (inputs.rollback_overdue || inputs.rollback_expired) }}
       ROLLBACK_EXPIRED: ${{ inputs.probe == 'rollback' && inputs.rollback_expired }}
@@ -172,6 +177,9 @@ jobs:
           if [[ "$ACTIVITY_RETRY_ROLLBACK" == true ]]; then
             if [[ "$RUNNING_CANCEL" == true ]]; then
               grep -F 'running cancellation verified after restart' "$RESULTS/control.log"
+              if [[ "$PENDING_CANCEL_RESTART" == true ]]; then
+                grep -F 'repeat heartbeat saw cancellation before acknowledgment' "$RESULTS/control.log"
+              fi
             elif [[ "$ROLLBACK_CANCEL" == true ]]; then
               grep -F 'rollback cancellation verified' "$RESULTS/control.log"
             elif [[ "$ROLLBACK_EXPIRED" == true ]]; then

@@ -193,13 +193,33 @@ func (f *continuityFixture) checkCanceledHistory(ctx context.Context, cell *rest
 
 func (f *continuityFixture) finishRunningCancel(ctx context.Context, passive, owner *restoreCluster) error {
 	a := f.inflight
-	beat, err := owner.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{
+	heartbeat := &wf.RecordActivityTaskHeartbeatRequest{
 		Namespace: f.name, TaskToken: a.first.TaskToken, Identity: a.poll.Identity, Details: a.beat,
-	})
+	}
+	beat, err := owner.workflow.RecordActivityTaskHeartbeat(ctx, heartbeat)
 	if err != nil || !beat.GetCancelRequested() {
 		return fmt.Errorf("first promoted heartbeat missing cancellation: %v %v", beat, err)
 	}
 	fmt.Println("first promoted heartbeat saw cancellation")
+	pendingRestart := os.Getenv("PENDING_CANCEL_RESTART") == "true"
+	if pendingRestart {
+		pending, err := fullLocalHistory(ctx, owner.workflow, f.name, a.execution)
+		if err != nil || len(pending.GetEvents()) != 10 || pending.Events[9].GetActivityTaskCancelRequestedEventAttributes().GetScheduledEventId() != 5 {
+			return fmt.Errorf("expected pending cancellation before restart: %v %v", pending, err)
+		}
+		f.canceledHistory = pending
+		if err := f.restartCancelOwner(ctx, owner); err != nil {
+			return err
+		}
+		repeat, err := owner.workflow.RecordActivityTaskHeartbeat(ctx, heartbeat)
+		if err != nil || !repeat.GetCancelRequested() {
+			return fmt.Errorf("repeat heartbeat missing cancellation: %v %v", repeat, err)
+		}
+		if err := f.checkCanceledHistory(ctx, owner); err != nil {
+			return err
+		}
+		fmt.Println("repeat heartbeat saw cancellation before acknowledgment")
+	}
 	details := payloads.EncodeString("worker-canceled-" + a.execution.RunId)
 	if _, err := owner.workflow.RespondActivityTaskCanceled(ctx, &wf.RespondActivityTaskCanceledRequest{
 		Namespace: f.name, TaskToken: a.first.TaskToken, Identity: a.poll.Identity, Details: details,
@@ -227,6 +247,22 @@ func (f *continuityFixture) finishRunningCancel(ctx context.Context, passive, ow
 	}); err != nil {
 		return err
 	}
+	if !pendingRestart {
+		if err := f.restartCancelOwner(ctx, owner); err != nil {
+			return err
+		}
+		if err := f.checkTerminalAttempt(ctx, owner); err != nil {
+			return err
+		}
+	}
+	if err := f.checkCanceledHistory(ctx, owner); err != nil {
+		return err
+	}
+	fmt.Println("running cancellation verified after restart")
+	return nil
+}
+
+func (f *continuityFixture) restartCancelOwner(ctx context.Context, owner *restoreCluster) error {
 	index, prior := owner.standaloneHistory()
 	if prior == nil {
 		return fmt.Errorf("expected isolated History owner")
@@ -241,19 +277,9 @@ func (f *continuityFixture) finishRunningCancel(ctx context.Context, passive, ow
 	}
 	owner.peers[index] = next
 	fmt.Printf("canceled History restarted pid=%d->%d\n", prior.Process.Pid, next.Process.Pid)
-	if err := awaitRestore(ctx, "worker cancellation recovered", func(call context.Context) error {
+	return awaitRestore(ctx, "worker cancellation recovered", func(call context.Context) error {
 		return f.checkCanceledHistory(call, owner)
-	}); err != nil {
-		return err
-	}
-	if err := f.checkTerminalAttempt(ctx, owner); err != nil {
-		return err
-	}
-	if err := f.checkCanceledHistory(ctx, owner); err != nil {
-		return err
-	}
-	fmt.Println("running cancellation verified after restart")
-	return nil
+	})
 }
 
 func (f *continuityFixture) verifyCanceledRetry(ctx context.Context, old, owner *restoreCluster, due time.Time) error {
