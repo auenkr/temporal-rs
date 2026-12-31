@@ -54,7 +54,7 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 			u, err := c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
 				WorkflowID: parent, UpdateName: wd.RegisterWorkerInWorkerDeployment, WaitForStage: client.WorkflowUpdateStageCompleted,
 				Args: []any{&d.RegisterWorkerInWorkerDeploymentArgs{
-					Version: &d.WorkerDeploymentVersion{DeploymentName: "provider", BuildId: "build"},
+					Version:       &d.WorkerDeploymentVersion{DeploymentName: "provider", BuildId: "build"},
 					TaskQueueName: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 100,
 				}},
 			})
