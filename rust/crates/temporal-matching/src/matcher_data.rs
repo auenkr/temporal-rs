@@ -404,6 +404,16 @@ impl MatcherData {
         poller: Poller,
         canceled: impl Future<Output = C>,
     ) -> Result<PollMatch, WaitError<C>> {
+        self.wait_for_poll(poller, canceled, None).await
+    }
+
+    /// A dropped RPC may withdraw an unmatched poll without polling `canceled` again.
+    pub(crate) async fn wait_for_poll<C>(
+        &self,
+        poller: Poller,
+        canceled: impl Future<Output = C>,
+        on_abandon: Option<&(dyn Fn() + Sync)>,
+    ) -> Result<PollMatch, WaitError<C>> {
         let waiter = {
             let mut state = lock(&self.state);
             if state.is_stopped {
@@ -414,7 +424,9 @@ impl MatcherData {
             }
             let (key, receiver) = state.add_poller(poller);
             self.match_all(&mut state);
-            Waiter::new(self, Place::Poller(key), receiver)
+            let mut waiter = Waiter::new(self, Place::Poller(key), receiver);
+            waiter.on_abandon = on_abandon;
+            waiter
         };
         waiter.wait(canceled).await
     }
@@ -682,6 +694,7 @@ enum Place {
 /// Waits for a match, and takes the entry out of the matcher when it stops waiting.
 struct Waiter<'a, T> {
     data: &'a MatcherData,
+    on_abandon: Option<&'a (dyn Fn() + Sync)>,
     place: Place,
     receiver: oneshot::Receiver<T>,
     is_done: bool,
@@ -694,6 +707,7 @@ impl<'a, T> Waiter<'a, T> {
             place,
             receiver,
             is_done: false,
+            on_abandon: None,
         }
     }
 
@@ -726,8 +740,11 @@ impl<'a, T> Waiter<'a, T> {
 
 impl<T> Drop for Waiter<'_, T> {
     fn drop(&mut self) {
-        if !self.is_done {
-            drop(self.withdraw());
+        if !self.is_done
+            && self.withdraw().is_none()
+            && let Some(on_abandon) = self.on_abandon
+        {
+            on_abandon();
         }
     }
 }
