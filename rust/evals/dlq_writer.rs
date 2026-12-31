@@ -67,8 +67,10 @@ async fn main() {
         assert!(result.unwrap_err().to_string().contains("fixture failure"));
         return;
     }
-    let (rows, _) = queue.read_messages_from_dlq(-1, i64::MAX, 100, &[]).await.unwrap();
-    let last = rows.last().unwrap();
-    assert_eq!(last.data, label.as_bytes());
-    println!("reported={} stored={}", result.unwrap(), last.id);
+    let (rows, _) = queue
+        .read_messages_from_dlq(-1, i64::MAX, 100, &[])
+        .await
+        .unwrap();
+    let stored = rows.iter().find(|row| row.data == label.as_bytes()).unwrap();
+    println!("reported={} stored={}", result.unwrap(), stored.id);
 }

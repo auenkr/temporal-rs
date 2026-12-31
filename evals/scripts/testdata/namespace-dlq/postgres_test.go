@@ -1,12 +1,14 @@
 package fixture
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
@@ -106,6 +108,62 @@ func TestMixedWriterFloorPostgres(t *testing.T) {
 		drain(high)
 	}
 	require.Positive(t, overlaps)
+	// Hold the allocator row on an empty queue. Confirm both inserts are
+	// waiting in PostgreSQL, including indirect blockers in the lock queue.
+	gate, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer gate.Rollback()
+	var pid int
+	require.NoError(t, gate.QueryRow("UPDATE floor SET id=id RETURNING pg_backend_pid()").Scan(&pid))
+	waitFor := func(n int) {
+		require.Eventually(t, func() bool {
+			var blocked int
+			err := db.QueryRow(`WITH RECURSIVE waiting(pid) AS (
+				SELECT $1::integer UNION
+				SELECT a.pid FROM pg_stat_activity a JOIN waiting w ON w.pid=ANY(pg_blocking_pids(a.pid))
+				WHERE a.datname=current_database() AND a.wait_event_type='Lock'
+				AND a.query ILIKE '%INSERT INTO queue%')
+				SELECT count(*) FROM waiting WHERE pid<>$1`, pid).Scan(&blocked)
+			return err == nil && blocked == n
+		}, 10*time.Second, 20*time.Millisecond)
+	}
+	guard, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(guard, os.Getenv("DLQ_WRITER"), "contending-rust")
+	cmd.Dir = filepath.Dir(path)
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	require.NoError(t, cmd.Start())
+	defer func() {
+		if cmd.ProcessState == nil {
+			cancel()
+			_ = cmd.Wait()
+		}
+	}()
+	waitFor(1)
+	done := make(chan error, 1)
+	go func() {
+		_, writeErr := put("contending-go")
+		done <- writeErr
+	}()
+	waitFor(2)
+	var visible int
+	require.NoError(t, db.QueryRow("SELECT count(*) FROM queue WHERE queue_type=-1").Scan(&visible))
+	require.Zero(t, visible)
+	require.NoError(t, gate.Rollback())
+	require.NoError(t, <-done)
+	waitErr := cmd.Wait()
+	require.NoError(t, waitErr, "%s", output.String())
+	page, _, err = q.ReadMessagesFromDLQ(ctx, high, high+2, 10, nil)
+	require.NoError(t, err)
+	require.Len(t, page, 2)
+	require.Equal(t, high+1, page[0].ID)
+	require.Equal(t, high+2, page[1].ID)
+	labels := []string{string(page[0].Data), string(page[1].Data)}
+	require.ElementsMatch(t, []string{"contending-rust", "contending-go"}, labels)
+	t.Logf("pg blocked=2 before=0 committed=%v rust=%s", labels, output.String())
+	high += 2
+	drain(high)
 	f.Close()
 	require.NoError(t, db.Close())
 	db, err = sql.Open("postgres", dsn)
