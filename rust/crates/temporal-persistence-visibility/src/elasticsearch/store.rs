@@ -28,20 +28,33 @@ impl WriteStore {
         ack_timeout: Duration,
     ) -> Self {
         processor.start().await;
-        Self { index, types, processor, ack_timeout }
+        Self {
+            index,
+            types,
+            processor,
+            ack_timeout,
+        }
     }
 
     async fn write(&self, record: &Record, closed: Option<Closed>) -> Result<()> {
-        let types = self.types.search_attributes(&self.index, false).await.map_err(|e| {
-            PersistenceError::Unavailable(format!("unable to read search attribute types: {e}"))
-        })?;
+        let types = self
+            .types
+            .search_attributes(&self.index, false)
+            .await
+            .map_err(|e| {
+                PersistenceError::Unavailable(format!("unable to read search attribute types: {e}"))
+            })?;
         let request = BulkRequest::index(&self.index, record, closed, &types)?;
         self.submit(request).await
     }
 
     async fn submit(&self, request: BulkRequest) -> Result<()> {
         // Preserve Unavailable on NACK. Only History may retry an individual task.
-        self.processor.add(request).await?.wait(self.ack_timeout).await
+        self.processor
+            .add(request)
+            .await?
+            .wait(self.ack_timeout)
+            .await
     }
 }
 
@@ -51,7 +64,8 @@ impl VisibilityStore for WriteStore {
     }
 
     fn validate_custom_search_attributes(
-        &self, values: &BTreeMap<String, Option<Value>>,
+        &self,
+        values: &BTreeMap<String, Option<Value>>,
     ) -> Result<(), ServiceError> {
         for (name, value) in values {
             if value.as_ref().is_some_and(|v| !valid_attribute(v)) {
@@ -70,7 +84,9 @@ fn write_only() -> PersistenceError {
 
 #[async_trait]
 impl Store for WriteStore {
-    fn name(&self) -> &str { "elasticsearch" }
+    fn name(&self) -> &str {
+        "elasticsearch"
+    }
 
     async fn record_started(&self, record: &Record) -> Result<()> {
         self.write(record, None).await
