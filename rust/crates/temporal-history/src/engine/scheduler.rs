@@ -712,7 +712,23 @@ impl WorkflowApi {
                     return Err(Error::unavailable("scheduler transfer no longer bound"));
                 };
                 if key.workflow_id.starts_with(super::scheduler_grant::PREFIX) && number == 2 {
-                    self.issue_scheduler_grant(key, bound.clone())?;
+                    if super::scheduler_grant::recovering() {
+                        // The old claim alone must not permit creation. A stale
+                        // transfer must also fail to rearm it.
+                        let probe = tonic::Request::new(bound.clone());
+                        match frontend.start_workflow_execution(probe).await {
+                            Err(err) if err.code() == tonic::Code::InvalidArgument
+                                && err.message() == "inactive scheduler claim" => {}
+                            _ => return Err(Error::internal("inactive claim accepted")),
+                        }
+                        if self.issue_scheduler_grant(
+                            key, bound.clone(), version, task.task_id.saturating_sub(1),
+                        ).is_ok() {
+                            return Err(Error::internal("stale scheduler transfer accepted"));
+                        }
+                        scheduler_marker!("scheduler recovery fenced {} {}", bound.request_id, task.task_id);
+                    }
+                    self.issue_scheduler_grant(key, bound.clone(), version, task.task_id)?;
                     let mut altered = bound.clone();
                     altered.input = None;
                     match frontend.start_workflow_execution(tonic::Request::new(altered)).await {
@@ -720,12 +736,16 @@ impl WorkflowApi {
                             && err.message() == "scheduler grant mismatch" => {}
                         _ => return Err(Error::internal("scheduler grant negative control failed")),
                     }
-                    scheduler_marker!("scheduler grant rejected altered input {}", bound.request_id);
+                    if !super::scheduler_grant::recovering() {
+                        scheduler_marker!("scheduler grant rejected altered input {}", bound.request_id);
+                    }
                 }
-                scheduler_marker!(
-                    "scheduler source bound {} {} {} {}",
-                    key.run_id, request.request_id, number, version
-                );
+                if std::env::var("EVALS_CLAIM_PHASE").as_deref() != Ok("hold") {
+                    scheduler_marker!(
+                        "scheduler source bound {} {} {} {}",
+                        key.run_id, request.request_id, number, version
+                    );
+                }
                 let outcome =
                     Self::start_scheduled_workflow(shard, attempt, bound, frontend).await?;
                 match outcome.result {

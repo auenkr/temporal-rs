@@ -10,6 +10,31 @@ use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRe
 
 pub(super) const PREFIX: &str = "chain-reverse-retry-grant-";
 
+#[derive(Clone, PartialEq, Message)]
+struct Grant {
+    #[prost(message, optional, tag = "1")]
+    decision: Option<api::StartWorkflowExecutionRequest>,
+    #[prost(int64, tag = "2")]
+    source_version: i64,
+    #[prost(int64, tag = "3")]
+    transfer_id: i64,
+    #[prost(string, tag = "4")]
+    target_run: String,
+}
+
+// One source and target process per fixture. A file alone cannot authorize
+// a restart. Only a freshly validated source transfer can arm the receiver.
+static ACTIVE: std::sync::Mutex<Option<Grant>> = std::sync::Mutex::new(None);
+
+fn read(name: &str) -> Result<Grant> {
+    let bytes = fs::read(directory()?.join(name)).map_err(storage)?;
+    Grant::decode(bytes.as_slice()).map_err(|_| Error::internal("invalid scheduler decision"))
+}
+
+pub(super) fn recovering() -> bool {
+    std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("recover")
+}
+
 fn directory() -> Result<PathBuf> {
     std::env::var_os("EVALS_SCHEDULER_GRANT_DIR")
         .map(PathBuf::from)
@@ -27,6 +52,8 @@ impl WorkflowApi {
         &self,
         key: &WorkflowKey,
         mut request: StartWorkflowExecutionRequest,
+        source_version: i64,
+        transfer_id: i64,
     ) -> Result<()> {
         if !key.workflow_id.starts_with(PREFIX)
             || !temporal_chasm::scheduler::isolated_target(&request)
@@ -45,35 +72,64 @@ impl WorkflowApi {
             ..Default::default()
         };
         let dir = directory()?;
+        let grant = Grant {
+            decision: Some(decision),
+            source_version,
+            transfer_id,
+            target_run: if recovering() {
+                read("claimed")?.target_run
+            } else {
+                uuid::Uuid::new_v4().to_string()
+            },
+        };
+        if recovering() {
+            if grant != read("issued")? || grant != read("claimed")? {
+                return Err(Error::invalid_argument("stale scheduler transfer"));
+            }
+            *ACTIVE.lock().expect("grant lock") = Some(grant);
+            return Ok(());
+        }
         let pending = dir.join("pending");
         let mut file = File::create_new(&pending).map_err(storage)?;
-        file.write_all(&decision.encode_to_vec()).map_err(storage)?;
+        file.write_all(&grant.encode_to_vec()).map_err(storage)?;
         file.sync_all().map_err(storage)?;
         fs::hard_link(pending, dir.join("issued")).map_err(storage)?;
-        File::open(dir).and_then(|d| d.sync_all()).map_err(storage)
+        File::open(dir).and_then(|d| d.sync_all()).map_err(storage)?;
+        *ACTIVE.lock().expect("grant lock") = Some(grant);
+        Ok(())
     }
 }
 
-// Never overwrite or release a claim. A crash before target commit leaves
-// the fixture blocked until reconciliation, rather than authorizing twice.
-pub(super) fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<()> {
+// Reserve a single recovery of the same run, without replacing the claim.
+pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<String> {
     let dir = directory()?;
-    let issued = dir.join("issued");
-    let bytes = fs::read(&issued).map_err(storage)?;
-    let expected = api::StartWorkflowExecutionRequest::decode(bytes.as_slice())
-        .map_err(|_| Error::internal("invalid scheduler decision"))?;
-    if &expected != input {
+    let grant = read("issued")?;
+    if grant.decision.as_ref() != Some(input) {
         return Err(Error::invalid_argument("scheduler grant mismatch"));
     }
-    fs::hard_link(issued, dir.join("claimed")).map_err(storage)?;
-    File::open(dir).and_then(|d| d.sync_all()).map_err(storage)
+    if ACTIVE.lock().expect("grant lock").take() != Some(grant.clone()) {
+        return Err(Error::invalid_argument("inactive scheduler claim"));
+    }
+    if recovering() {
+        if read("claimed")? != grant {
+            return Err(Error::invalid_argument("stale scheduler claim"));
+        }
+        fs::hard_link(dir.join("claimed"), dir.join("resumed")).map_err(storage)?;
+    } else {
+        fs::hard_link(dir.join("issued"), dir.join("claimed")).map_err(storage)?;
+    }
+    File::open(&dir).and_then(|d| d.sync_all()).map_err(storage)?;
+    if std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("hold") {
+        fs::write(dir.join("held"), &grant.target_run).map_err(storage)?;
+        std::future::pending::<()>().await;
+    }
+    Ok(grant.target_run)
 }
 
-pub(super) fn verify_claim(namespace: &str, workflow: &str, request: &str) -> Result<()> {
-    let bytes = fs::read(directory()?.join("claimed")).map_err(storage)?;
-    let decision = api::StartWorkflowExecutionRequest::decode(bytes.as_slice())
-        .map_err(|_| Error::internal("invalid scheduler decision"))?;
-    if decision.namespace_id != namespace
+pub(super) fn verify_claim(namespace: &str, workflow: &str, request: &str, run: &str) -> Result<()> {
+    let grant = read("claimed")?;
+    let decision = grant.decision.ok_or_else(|| Error::internal("empty grant"))?;
+    if grant.target_run != run || decision.namespace_id != namespace
         || !decision.start_request.is_some_and(|start| {
             start.workflow_id == workflow && start.request_id == request
         })

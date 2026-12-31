@@ -134,6 +134,10 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
   run_candidate rust_history history
   if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_retry ]]; then
     if [[ ${SCHEDULER_FIRST_GRANT:-} == 1 ]]; then
+      if [[ ${SCHEDULER_CLAIM_RECOVERY:-} == 1 ]]; then
+        grep -rh '^scheduler recovery fenced ' "$RESULTS/rust_history-logs" |
+          awk 'END { exit (NR != 1) }'
+      fi
       grep -rh '^scheduler grant ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-grant.txt" |
         awk '$3 == "rejected" { rejected++; ids[$6]++ }
              $3 == "created" { created++; ids[$4]++; runs[$5]++ }

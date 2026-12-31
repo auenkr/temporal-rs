@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -84,6 +85,8 @@ func checkTransferRetryTimer(ctx context.Context, ns, id string, start *schedule
 func checkTransferRetry(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest) (*schedulespb.BufferedStart, error) {
 	ns, id := seed.NamespaceId, seed.State.SchedulerState.ScheduleId
 	grant := strings.HasPrefix(id, "chain-reverse-retry-grant-")
+	crash := grant && original == cluster.Rust && os.Getenv("SCHEDULER_CLAIM_RECOVERY") == "1"
+	var reserved string
 	if grant && original == cluster.Rust {
 		dir, err := os.MkdirTemp("", "scheduler-grant-")
 		if err != nil {
@@ -92,6 +95,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 		env.Cluster.SchedulerGrantDir = dir
 		defer func() {
 			env.Cluster.SchedulerGrantDir = ""
+			env.Cluster.SchedulerClaimPhase = ""
 			os.RemoveAll(dir)
 		}()
 	}
@@ -102,6 +106,10 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 	for phase, owner := range []string{cluster.Go, original, original, cluster.Go} {
 		final := phase == 3
 		env.Cluster.LoseStartResponse = !final
+		env.Cluster.SchedulerClaimPhase = ""
+		if crash && phase == 1 {
+			env.Cluster.SchedulerClaimPhase = "hold"
+		}
 		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 			if phase == 0 {
 				if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
@@ -117,6 +125,31 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 				}
 				if err := checkTransferRetryTimer(ctx, ns, id, previous); err != nil {
 					return err
+				}
+				if crash && phase == 1 {
+					dir := env.Cluster.SchedulerGrantDir
+					if err := eventually(ctx, 35*time.Second, func() error {
+						data, err := os.ReadFile(filepath.Join(dir, "held"))
+						if err != nil {
+							return err
+						}
+						reserved = string(data)
+						return uuid.Validate(reserved)
+					}); err != nil {
+						return fmt.Errorf("waiting for synced claim: %w", err)
+					}
+					pid := env.Cluster.PIDs()["history"]
+					if err := env.Cluster.CrashService("history"); err != nil {
+						return err
+					}
+					if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {
+						return err
+					}
+					fmt.Printf("scheduler claim crashed pid=%d reserved=%s targets=0\n", pid, reserved)
+					env.Cluster.SchedulerClaimPhase = "recover"
+					if err := env.Cluster.RecoverHistory(ctx, original); err != nil {
+						return err
+					}
 				}
 			}
 			return eventually(ctx, 42*time.Second, func() error {
@@ -177,6 +210,9 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 				}
 				if grant && phase == 1 {
 					target = actual
+					if crash && actual != reserved {
+						return fmt.Errorf("reserved run %s changed to %s", reserved, actual)
+					}
 				}
 				if actual == "" || actual != target || key.RunId != root {
 					return fmt.Errorf("changed run: schedule=%s target=%s", key.RunId, actual)
