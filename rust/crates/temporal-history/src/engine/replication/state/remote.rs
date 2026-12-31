@@ -163,6 +163,16 @@ impl RootBatch {
         for signal in signals {
             Self::outgoing_signal(done, signal, info, namespace)?;
         }
+        if !info.new_execution_run_id.is_empty() {
+            let end = WorkflowExecutionContinuedAsNewEventAttributes::of(close)?;
+            if close.event_type() != EventType::WorkflowExecutionContinuedAsNew
+                || end.workflow_task_completed_event_id != done.event_id
+                || end.new_execution_run_id != info.new_execution_run_id
+            {
+                return Err(invalid());
+            }
+            return Ok(Self::OutgoingClosed);
+        }
         let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
         if close.event_type() != EventType::WorkflowExecutionCompleted
             || end.workflow_task_completed_event_id != done.event_id
@@ -1012,8 +1022,10 @@ impl WorkflowApi {
             && successor == (info.attempt > 1);
         let retry_cancel = child_retry && successor && info.cancel_requested;
         let outgoing = if info.signal_external_count != 0 || !snapshot.signal_infos.is_empty() {
+            let continued = linked && status == WorkflowExecutionStatus::ContinuedAsNew;
+            let completed = !linked && status == WorkflowExecutionStatus::Completed;
             if fork
-                || chain
+                || (chain && last.event_id != 6)
                 || child
                 || scheduled
                 || info.has_retry_policy
@@ -1021,7 +1033,7 @@ impl WorkflowApi {
                 || info.attempt != 1
                 || info.signal_count != 0
                 || !snapshot.signal_requested_ids.is_empty()
-                || status != WorkflowExecutionStatus::Completed
+                || !(continued || completed)
                 || !matches!(last.event_id, 6 | 12 | 17)
             {
                 return Err(Error::NotPorted("unsupported outgoing signal snapshot"));
@@ -1418,7 +1430,7 @@ impl WorkflowApi {
             return Err(Error::invalid_argument("invalid child retry ancestry"));
         }
         let plain_cancel = cancellation && !retry_cancel && !cron_cancel;
-        if signaled && successor && !workflow_initiated {
+        if (signaled || outgoing.is_some()) && successor && !workflow_initiated {
             return Err(Error::invalid_argument("invalid signal run ancestry"));
         }
         if (termination || plain_cancel || continued_child || signaled || outgoing.is_some())

@@ -165,24 +165,58 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
-	if tail == "signal-outgoing" || tail == "signal-mixed" || tail == "signal-failed" {
-		destination, err := start()
+	outgoingChain := tail == "signal-continued"
+	standalone := tail == "signal-outgoing" || tail == "signal-mixed" || tail == "signal-failed"
+	var destination *common.WorkflowExecution
+	var initialDestination *history.History
+	activeDB := &workerCluster{restoreCluster: active}
+	db := &workerCluster{restoreCluster: standby}
+	if standalone || outgoingChain {
+		destination, err = start()
 		if err != nil {
 			return err
 		}
+		initialDestination, err = fullLocalHistory(local, active.workflow, name, destination)
+		if err != nil || len(initialDestination.GetEvents()) != 2 {
+			return fmt.Errorf("unexpected initial destination: %v %v", initialDestination, err)
+		}
+		if _, err := activeDB.sql(ctx, `CREATE TABLE signal_inserts(run_id bytea, initiated_id bigint, data bytea);
+CREATE FUNCTION observe_signal() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO signal_inserts VALUES (NEW.run_id, NEW.initiated_id, NEW.data); RETURN NEW; END $$;
+CREATE TRIGGER observe_signal AFTER INSERT ON signal_info_maps FOR EACH ROW EXECUTE FUNCTION observe_signal();`); err != nil {
+			return err
+		}
+		if _, err := db.sql(ctx, `CREATE TABLE outgoing_tasks(data bytea);
+CREATE FUNCTION observe_outgoing_task() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO outgoing_tasks VALUES (NEW.data); RETURN NEW; END $$;
+CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW EXECUTE FUNCTION observe_outgoing_task();`); err != nil {
+			return err
+		}
+	}
+	checkTransfers := func() error {
+		rows, err := db.sql(ctx, `SELECT encode(data,'hex') FROM outgoing_tasks`)
+		if err != nil {
+			return err
+		}
+		for _, row := range strings.Fields(rows) {
+			data, err := hex.DecodeString(row)
+			var task pb.TransferTaskInfo
+			if err != nil || proto.Unmarshal(data, &task) != nil || task.TaskType == serverenums.TASK_TYPE_TRANSFER_SIGNAL_EXECUTION {
+				return fmt.Errorf("unexpected standby transfer: %v %v", &task, err)
+			}
+		}
+		if _, err := read(ctx, target, destination); status.Code(err) != codes.NotFound {
+			return fmt.Errorf("sender recovery published the destination: %v", err)
+		}
+		return nil
+	}
+	if standalone {
 		sender, state, events, err := outgoingSignalProbe(local, active, source, name, ns, destination)
 		if err != nil {
 			return err
 		}
 		original, err := fullLocalHistory(local, active.workflow, name, destination)
 		if err != nil {
-			return err
-		}
-		db := &workerCluster{restoreCluster: standby}
-		if _, err := db.sql(ctx, `CREATE TABLE outgoing_tasks(data bytea);
-CREATE FUNCTION observe_outgoing_task() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN INSERT INTO outgoing_tasks VALUES (NEW.data); RETURN NEW; END $$;
-CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW EXECUTE FUNCTION observe_outgoing_task();`); err != nil {
 			return err
 		}
 		before := relay.stateReads.Load()
@@ -256,19 +290,8 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 				}
 			}
 		}
-		rows, err := db.sql(ctx, `SELECT encode(data,'hex') FROM outgoing_tasks`)
-		if err != nil {
+		if err := checkTransfers(); err != nil {
 			return err
-		}
-		for _, row := range strings.Fields(rows) {
-			data, err := hex.DecodeString(row)
-			var task pb.TransferTaskInfo
-			if err != nil || proto.Unmarshal(data, &task) != nil || (task.RunId == sender.RunId && task.TaskType == serverenums.TASK_TYPE_TRANSFER_SIGNAL_EXECUTION) {
-				return fmt.Errorf("unexpected standby transfer: %v %v", &task, err)
-			}
-		}
-		if _, err := read(ctx, target, destination); status.Code(err) != codes.NotFound {
-			return fmt.Errorf("sender recovery published the destination: %v", err)
 		}
 		if tail == "signal-failed" {
 			missing := events.Events[10].GetSignalExternalWorkflowExecutionFailedEventAttributes().WorkflowExecution
@@ -325,7 +348,7 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 			}
 			return nil
 		}
-		chain, err := snapshotSuccessor(local, active, source, name, ns, "continue-requested-canceled", 1, probe)
+		chain, err := snapshotSuccessor(local, active, source, name, ns, "continue-requested-canceled", 1, probe, nil)
 		if err != nil {
 			return err
 		}
@@ -380,7 +403,7 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 	cancellation := parentClose || tail == "external-canceled-tail" || tail == "requested-canceled-tail" || tail == "canceled-tail"
 	includeRoot := (cancellation && !retryChild && !cronChild) || tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
 	signalChain := tail == "signal-tail" || tail == "signal-workflow-tail" || tail == "signal-pending-tail"
-	focusedTail := cron || expiry || includeRoot || retryChild || signalChain || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
+	focusedTail := outgoingChain || cron || expiry || includeRoot || retryChild || signalChain || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
 	signaled := tail == "signal"
@@ -514,6 +537,7 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 	if includeRoot {
 		scenarios = append(scenarios, delivery{"continue", []int{0}})
 	}
+	outgoingIDs := map[uuid.UUID]string{}
 	for _, scenario := range scenarios {
 		kind := scenario.kind
 		if focusedTail {
@@ -534,12 +558,19 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 			}
 		}
 		fmt.Printf("delivering %s order=%v\n", kind, scenario.order)
-		chain, err := snapshotSuccessor(local, active, source, name, ns, kind, len(scenario.order), nil)
+		chain, err := snapshotSuccessor(local, active, source, name, ns, kind, len(scenario.order), nil, destination)
 		if err != nil {
 			return err
 		}
 		last := chain[len(chain)-1].run
 		checkSignals := func(item *snapshotRun, state *pb.WorkflowMutableState) error {
+			if outgoingChain {
+				pending := state.GetSignalInfos()[5]
+				if state.GetExecutionInfo().GetSignalExternalCount() != 1 || len(state.SignalInfos) != 1 || !proto.Equal(pending, item.state.SignalInfos[5]) || pending.GetInitiatedEventId() != 5 || pending.GetInitiatedEventBatchId() != 4 {
+					return fmt.Errorf("incorrect pending signal for %s: %v", item.run.RunId, pending)
+				}
+				return nil
+			}
 			if !signalChain {
 				return nil
 			}
@@ -581,6 +612,23 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 			}
 			if err := checkSignals(item, item.state); err != nil {
 				return err
+			}
+			if outgoingChain {
+				runID := uuid.MustParse(item.run.RunId)
+				row, err := activeDB.sql(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM signal_inserts WHERE run_id=decode('%x','hex') AND initiated_id=5`, runID[:]))
+				if err != nil {
+					return err
+				}
+				data, err := hex.DecodeString(row)
+				var initial pb.SignalInfo
+				if err != nil || proto.Unmarshal(data, &initial) != nil || !proto.Equal(&initial, item.state.SignalInfos[5]) {
+					return fmt.Errorf("original signal mismatch for %s", item.run.RunId)
+				}
+				id, err := uuid.Parse(initial.RequestId)
+				if err != nil || id == uuid.Nil || outgoingIDs[id] != "" {
+					return fmt.Errorf("invalid or reused outgoing ID for %s", item.run.RunId)
+				}
+				outgoingIDs[id] = item.run.RunId
 			}
 			if _, err := read(ctx, target, item.run); status.Code(err) != codes.NotFound {
 				return fmt.Errorf("unexpected preexisting %s run: %v", kind, err)
@@ -725,6 +773,16 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 		if relay.stateReads.Load() != baseReads+wantReads {
 			return fmt.Errorf("unexpected %s history reads %d", tail, relay.stateReads.Load()-baseReads)
 		}
+		if outgoingChain {
+			if err := checkTransfers(); err != nil {
+				return err
+			}
+			got, err := fullLocalHistory(local, active.workflow, name, destination)
+			if err != nil || !proto.Equal(initialDestination, got) || len(outgoingIDs) != int(wantReads) {
+				return fmt.Errorf("unexpected pending IDs or destination delivery: %d %v %v", len(outgoingIDs), got, err)
+			}
+			fmt.Printf("verified %d run-specific outgoing UUIDs without standby transfer or destination delivery\n", len(outgoingIDs))
+		}
 		return nil
 	}
 	if relay.stateReads.Load() != baseReads+chainReads {
@@ -738,7 +796,7 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 		var chain []*snapshotRun
 		var root, owner *snapshotRun
 		prepare := func() error {
-			runs, err := snapshotSuccessor(local, active, source, name, ns, "continue", 3, nil)
+			runs, err := snapshotSuccessor(local, active, source, name, ns, "continue", 3, nil, nil)
 			if err != nil {
 				return err
 			}
@@ -1165,7 +1223,7 @@ func spawnSnapshotChild(ctx context.Context, active *restoreCluster, req *wf.Sta
 	return parent, run, err
 }
 
-func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns, kind string, size int, beforeFlush func(*common.WorkflowExecution) error) ([]*snapshotRun, error) {
+func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns, kind string, size int, beforeFlush func(*common.WorkflowExecution) error, destination *common.WorkflowExecution) ([]*snapshotRun, error) {
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "snapshot-"+kind+"-")
 	cronChild := kind == "cron-parent-canceled-tail" || kind == "cron-failed-parent-canceled-tail" || strings.HasPrefix(kind, "child-cron-")
@@ -1607,7 +1665,13 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 				next.WorkflowTaskTimeout = next.WorkflowRunTimeout
 			}
 		}
-		if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken, Commands: []*command.Command{outcome}}); err != nil {
+		commands := []*command.Command{outcome}
+		if destination != nil {
+			attrs := &command.SignalExternalWorkflowExecutionCommandAttributes{Namespace: name, Execution: destination, SignalName: item.run.RunId}
+			commands = []*command.Command{{CommandType: enums.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION,
+				Attributes: &command.Command_SignalExternalWorkflowExecutionCommandAttributes{SignalExternalWorkflowExecutionCommandAttributes: attrs}}, outcome}
+		}
+		if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken, Commands: commands}); err != nil {
 			return nil, err
 		}
 		if pending != nil {
@@ -1629,6 +1693,16 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 		item.events, err = fullLocalHistory(ctx, active.workflow, name, item.run)
 		count := 5 + len(signals)
+		if destination != nil {
+			count++
+			if err != nil || len(item.events.GetEvents()) != count {
+				return nil, fmt.Errorf("outgoing chain history: %v %v", item.events, err)
+			}
+			init := item.events.Events[4].GetSignalExternalWorkflowExecutionInitiatedEventAttributes()
+			if init.GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(init.WorkflowExecution, destination) || init.SignalName != item.run.RunId {
+				return nil, fmt.Errorf("outgoing chain initiation: %v", init)
+			}
+		}
 		if kind == "continue-signal-workflow" || pending != nil {
 			count++
 		}
@@ -1855,12 +1929,6 @@ func matchesWorkflowSignal(signal *history.WorkflowExecutionSignaledEventAttribu
 
 func outgoingSignalProbe(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns string, target *common.WorkflowExecution) (*common.WorkflowExecution, *pb.WorkflowMutableState, *history.History, error) {
 	db := &workerCluster{restoreCluster: active}
-	if _, err := db.sql(ctx, `CREATE TABLE signal_inserts(run_id bytea, initiated_id bigint, data bytea);
-CREATE FUNCTION observe_signal() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN INSERT INTO signal_inserts VALUES (NEW.run_id, NEW.initiated_id, NEW.data); RETURN NEW; END $$;
-CREATE TRIGGER observe_signal AFTER INSERT ON signal_info_maps FOR EACH ROW EXECUTE FUNCTION observe_signal();`); err != nil {
-		return nil, nil, nil, err
-	}
 	if mode := os.Getenv("SNAPSHOT_TOKEN_CASE"); mode == "signal-mixed" || mode == "signal-failed" {
 		return mixedOutgoingProbe(ctx, active, source, name, ns, target, db)
 	}
