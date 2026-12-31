@@ -203,7 +203,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	distributed := tail == "update-distributed-three" || tail == "update-distributed-four"
 	splitCompletions := tail == "update-completions-three" || tail == "update-completions-four"
 	splitBatch := splitCompletions || distributed || tail == "update-batch-split-three" || tail == "update-batch-split-four"
-	failover := tail == "update-failover" || tail == "update-failback"
+	failover := tail == "update-failover" || tail == "update-failback" || tail == "update-lagged"
 	splitUpdate := failover || splitBatch || tail == "update-split-success" || tail == "update-split-failure" || tail == "update-split-interrupted"
 	threeUpdateRuns := strings.HasPrefix(tail, "update-three-runs-")
 	ownUpdates := threeUpdateRuns || tail == "update-successor-forward" || tail == "update-successor-reverse"
@@ -474,27 +474,35 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 			}
 			fmt.Println("verified update-failover accepted prefix, stale rejection and single completion")
-			if tail == "update-failback" {
+			if tail == "update-failback" || tail == "update-lagged" {
 				lagged, err := read(ctx, source, run)
 				if err != nil || lagged.GetNextEventId() != 8 || lagged.GetExecutionInfo().GetUpdateInfos()[id].GetAcceptance().GetEventId() != 5 {
 					return fmt.Errorf("expected lagging v1 owner: %v %v", lagged.GetNextEventId(), err)
 				}
-				for pass := 0; pass < 2; pass++ {
-					for _, batch := range [][]*history.HistoryEvent{final.Events[6:7], final.Events[7:]} {
-						data, err := proto.Marshal(&history.History{Events: batch})
-						if err != nil {
-							return err
+				deliverReverse := func() error {
+					for pass := 0; pass < 2; pass++ {
+						for _, batch := range [][]*history.HistoryEvent{final.Events[6:7], final.Events[7:]} {
+							data, err := proto.Marshal(&history.History{Events: batch})
+							if err != nil {
+								return err
+							}
+							_, err = source.ReplicateEventsV2(ctx, &hs.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: run,
+								VersionHistoryItems: []*versions.VersionHistoryItem{{EventId: 6, Version: 1}, {EventId: batch[len(batch)-1].EventId, Version: 2}},
+								Events:              &common.DataBlob{EncodingType: enums.ENCODING_TYPE_PROTO3, Data: data}})
+							if err != nil {
+								return fmt.Errorf("reverse pass %d event %d: %w", pass, batch[0].EventId, err)
+							}
 						}
-						_, err = source.ReplicateEventsV2(ctx, &hs.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: run,
-							VersionHistoryItems: []*versions.VersionHistoryItem{{EventId: 6, Version: 1}, {EventId: batch[len(batch)-1].EventId, Version: 2}},
-							Events:              &common.DataBlob{EncodingType: enums.ENCODING_TYPE_PROTO3, Data: data}})
-						if err != nil {
-							return fmt.Errorf("reverse pass %d event %d: %w", pass, batch[0].EventId, err)
+						got, err := fullLocalHistory(local, active.workflow, name, run)
+						if err != nil || !proto.Equal(got, final) {
+							return fmt.Errorf("reverse pass %d history: %v %v", pass, got, err)
 						}
 					}
-					got, err := fullLocalHistory(local, active.workflow, name, run)
-					if err != nil || !proto.Equal(got, final) {
-						return fmt.Errorf("reverse pass %d history: %v %v", pass, got, err)
+					return nil
+				}
+				if tail == "update-failback" {
+					if err := deliverReverse(); err != nil {
+						return err
 					}
 				}
 				_, err = standby.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &replication.NamespaceReplicationConfig{ActiveClusterName: active.name}})
@@ -532,6 +540,12 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 				if _, err := source.RespondWorkflowTaskCompleted(local, stale); status.Code(err) != codes.NotFound {
 					return fmt.Errorf("returned v1 completion: %v", err)
+				}
+				if tail == "update-lagged" {
+					if err := deliverReverse(); err != nil {
+						return err
+					}
+					fmt.Println("verified delayed reverse delivery after v11 promotion")
 				}
 				for _, client := range clients {
 					state, err := read(ctx, client, run)
