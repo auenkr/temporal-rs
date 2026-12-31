@@ -38,7 +38,7 @@ Each client request is sent twice. Compare the complete source and target
 history, count, request set, empty buffer, current owner and physical
 history rows after both initial delivery and replay. One successful
 remote read is allowed per run. This path excludes unflushed buffers,
-child runs, forks, pending workflow transfers in continuations,
+child runs, forks, pending outgoing workflow transfers,
 retry policies, cron and non-root CHASM nodes.
 
 [Focused run 52857694476](https://github.com/auenkr/temporal-rs/actions/runs/52857694476)
@@ -133,8 +133,7 @@ Start 6 and completion 7 must agree on that schedule. At close 8 each run
 has three signal events and exactly two persisted client request IDs.
 
 The receiver validates the workflow sender and transfer UUID before
-allowing the ID to be absent. A transfer ID still present in a chain
-snapshot remains unsupported. No pending transfer is inferred from history.
+allowing the ID to be absent. No pending transfer is inferred from history.
 
 [Focused run 52865993655](https://github.com/auenkr/temporal-rs/actions/runs/52865993655)
 on `c444affe5` passed 24 Rust tests and Go→Go, Go→Rust, Rust→Go and
@@ -143,3 +142,30 @@ delivery orders, including duplicate and stale replay. Schedules appeared
 at 2, 4 or 5 across fixtures. Compare each receiver to its own source:
 task backoff and asynchronous sender acknowledgment can change the
 schedule position without changing signal order or ownership.
+
+## Incoming transfer ID retained at close
+
+Go `transfer_queue_active_task_executor.go:879` requests cleanup only
+after delivery and sender acknowledgment. `api/removesignalmutablestate/api.go`
+checks that the target is running before deleting its ID. If close wins,
+cleanup returns NotFound. `api/signalworkflow/api.go:46` checks the request
+set *before* checking running state, so a duplicate still succeeds but a
+fresh ID fails. These are target-side deduplication records, not outgoing
+work to resume. The `signal_infos` guard for outgoing work remains in place.
+
+Use `cancellation=signal-pending` to exercise the target RPC sequence
+deterministically. Start a sender workflow and call History directly with
+its identity and a transfer UUID twice, then close the target before the
+cleanup RPC. This models the receiver boundary; it does not interrupt or
+reconstruct a sender queue task. Retry the same ID and a fresh ID after
+close. Read `DatabaseMutableState` on both sides and require the exact
+three IDs (two clients and the transfer) and three ordered events per run.
+The history must contain a validated sender, matching request UUID and
+unique signal IDs. Never seed an ID from history alone: a missing external
+ID may already have been cleaned up.
+
+[Focused run 52867452538](https://github.com/auenkr/temporal-rs/actions/runs/52867452538)
+on `da0a9c68f` passed 24 Rust tests and all four Go/Rust pairings. Each
+pairing confirmed 22 closed-run duplicate checks across eight orders.
+Replay retained the run-specific IDs and durable history without another
+fetch, and stale predecessors did not displace the current run.
