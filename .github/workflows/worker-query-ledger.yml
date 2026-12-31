@@ -2,6 +2,10 @@ name: Query ledger via Temporal service APIs
 on:
   workflow_dispatch:
     inputs:
+      pinned_parent:
+        description: Pin only eval-job at admission and keep stock pollers on the same queue
+        type: boolean
+        default: false
       parent_replay:
         description: Force unchanged Go and Rust Workers to replay a child-based batch parent
         type: boolean
@@ -61,6 +65,24 @@ jobs:
           cache-dependency-path: evals/go.sum
       - uses: ./.github/actions/go-server-tools
         if: ${{ !inputs.redeliver }}
+      - name: Build disposable pinned batch admission
+        if: inputs.pinned_parent
+        working-directory: go
+        run: |
+          set -euo pipefail
+          file="$PWD/service/frontend/workflow_handler.go"
+          sed '/^func (wh \*WorkflowHandler) StartBatchOperation(/,/^}/ {
+            /_, err = wh.historyClient.StartWorkflowExecution(/i\
+            if request.GetJobId() == "eval-job" {\
+              startReq.VersioningOverride = \&workflowpb.VersioningOverride{Override: \&workflowpb.VersioningOverride_Pinned{Pinned: \&workflowpb.VersioningOverride_PinnedOverride{\
+                Behavior: workflowpb.VersioningOverride_PINNED_OVERRIDE_BEHAVIOR_PINNED, Version: \&deploymentpb.WorkerDeploymentVersion{DeploymentName: "batchprobe", BuildId: "v1"},\
+              }}}\
+            }
+          }' "$file" > "$RUNNER_TEMP/pinned.go"
+          grep -F 'startReq.VersioningOverride =' "$RUNNER_TEMP/pinned.go"
+          printf '{"Replace":{"%s":"%s"}}' "$file" "$RUNNER_TEMP/pinned.go" > "$RUNNER_TEMP/pin.json"
+          CGO_ENABLED=0 go build -overlay="$RUNNER_TEMP/pin.json" -o "$RUNNER_TEMP/pinned-server" ./cmd/server
+          echo "PIN_SERVER=$RUNNER_TEMP/pinned-server" >> "$GITHUB_ENV"
       - name: Instrument both transfer executors in the disposable checkout
         if: inputs.redeliver
         env:
@@ -78,7 +100,7 @@ jobs:
           save-if: false
       - uses: ./.github/actions/rust-release
         with:
-          variant: ${{ inputs.parent_replay && 'worker-batch' || 'production' }}
+          variant: ${{ (inputs.parent_replay || inputs.pinned_parent) && 'worker-batch' || 'production' }}
       - name: Build the isolated Rust source Worker
         if: inputs.rust_source
         working-directory: rust
@@ -94,6 +116,17 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          if [[ "${{ inputs.pinned_parent }}" == true ]]; then
+            cp worker/testdata/{history_receipt,batch_child}_test.go cmd/evals/
+            gofmt -w cmd/evals/batch_child_test.go
+            CGO_ENABLED=0 go test -mod=mod -c -o ../bin/pin.test ./cmd/evals
+            ../bin/pin.test -test.v -test.timeout=12m -test.run='^TestBatchChild$' | tee "$RUNNER_TEMP/pin.log"
+            for side in go rust; do
+              grep -F "pinned=$side excluded=true drained=2 rollback=2" "$RUNNER_TEMP/pin.log"
+            done
+            grep -F 'pinned stop=terminated requests=1' "$RUNNER_TEMP/pin.log"
+            exit 0
+          fi
           if [[ "${{ inputs.parent_replay }}" == true ]]; then
             cp worker/testdata/{history_receipt,batch_child}_test.go cmd/evals/
             gofmt -w cmd/evals/batch_child_test.go

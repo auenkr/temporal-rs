@@ -83,6 +83,11 @@ func TestBatchChild(t *testing.T) {
 	env, err := serverEnvironment()
 	must(err)
 	replay := os.Getenv("PARENT_REPLAY") == "true"
+	pin := os.Getenv("PIN_SERVER")
+	if pin != "" {
+		worker.SetStickyWorkflowCacheSize(0)
+		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE=eval-child-rust-pin")
+	}
 	if replay {
 		worker.SetStickyWorkflowCacheSize(0)
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE=eval-child-rust-replay")
@@ -92,6 +97,23 @@ func TestBatchChild(t *testing.T) {
 	servers, err := cluster.Start(ctx, cluster.Config{Binaries: bins, Impl: impl, Env: env, LogDir: t.TempDir()})
 	must(err)
 	defer servers.Kill()
+	if pin != "" {
+		must(servers.StopService("frontend"))
+		bins[cluster.Go] = pin
+		must(servers.StartService(ctx, "frontend"))
+		bins[cluster.Go] = os.Getenv("GO_SERVER")
+		t.Run("pinned-stop", func(t *testing.T) {
+			testChildArm(t, ctx, servers, cluster.Go, "pinstop")
+		})
+		for _, side := range []string{cluster.Go, cluster.Rust} {
+			// Keep Go registration services until the first child cancellation.
+			impl["worker"] = side
+			t.Run("pinned-"+side, func(t *testing.T) {
+				testChildArm(t, ctx, servers, side, "pin")
+			})
+		}
+		return
+	}
 	must(servers.StopService("worker"))
 	for _, side := range []string{cluster.Go, cluster.Rust} {
 		if replay {
@@ -134,8 +156,16 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 	defer setup.Close()
 	c := setup.Client
 	api := c.WorkflowService()
+	pinned := mode == "pin" || mode == "pinstop"
 	launch := func(identity string) worker.Worker {
-		w := worker.New(c, primitives.PerNSWorkerTaskQueue, worker.Options{Identity: identity})
+		opts := worker.Options{Identity: identity}
+		if pinned {
+			opts.DeploymentOptions = worker.DeploymentOptions{
+				UseVersioning: true, DefaultVersioningBehavior: workflow.VersioningBehaviorPinned,
+				Version: worker.WorkerDeploymentVersion{DeploymentName: "batchprobe", BuildID: "v1"},
+			}
+		}
+		w := worker.New(c, primitives.PerNSWorkerTaskQueue, opts)
 		w.RegisterWorkflowWithOptions(childCoordinator, workflow.RegisterOptions{Name: batcher.BatchWFTypeProtobufName})
 		must(w.Start())
 		return w
@@ -203,8 +233,23 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		must(err)
 		req.TargetExecutions = append(req.TargetExecutions, &commonpb.Execution{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: id, RunId: r.GetRunID()})
 	}
-	_, err = api.StartBatchOperation(ctx, req)
-	must(err)
+	for deadline := time.Now().Add(time.Minute); ; {
+		_, err = api.StartBatchOperation(ctx, req)
+		if !pinned || err == nil || !strings.Contains(err.Error(), "Pinned version 'batchprobe:v1'") || time.Now().After(deadline) {
+			must(err)
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if pinned {
+		d, err := c.DescribeWorkflowExecution(ctx, req.JobId, "")
+		must(err)
+		v := d.WorkflowExecutionInfo.GetVersioningInfo().GetVersioningOverride().GetPinned().GetVersion()
+		if v.GetDeploymentName() != "batchprobe" || v.GetBuildId() != "v1" {
+			t.Fatalf("missing admission pin %v", v)
+		}
+		t.Logf("admitted %v on %s", v, d.ExecutionConfig.TaskQueue.Name)
+	}
 	wait := func(label string, ok func() bool) {
 		end := time.Now().Add(35 * time.Second)
 		for !ok() {
@@ -261,12 +306,36 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		}
 		t.Logf("stock=%s binary=%s", side, actual)
 	}
-	if mode == "complete" || mode == "replay" {
+	if pinned {
+		parent.Stop()
+		parent = nil
+		if mode == "pin" {
+			must(servers.StopService("worker"))
+			startStock()
+		}
+	}
+	if mode == "complete" || mode == "replay" || mode == "pin" {
 		if mode == "replay" {
 			parent.Stop()
 			parent = nil
 		}
 		must(c.SignalWorkflow(ctx, childKey.ID, childRun, "continue", true))
+		if mode == "pin" {
+			must(c.GetWorkflow(ctx, childKey.ID, childRun).Get(ctx, nil))
+			wait("pending parent", func() bool {
+				h, err := history(ctx, childMember{ID: req.JobId})
+				must(err)
+				return h[len(h)-1].GetWorkflowTaskScheduledEventAttributes() != nil
+			})
+			time.Sleep(10 * time.Second)
+			h, err := history(ctx, childMember{ID: req.JobId})
+			must(err)
+			if h[len(h)-1].GetWorkflowTaskScheduledEventAttributes() == nil {
+				t.Fatalf("stock took pinned task %v", h[len(h)-1])
+			}
+			describe(enumspb.BATCH_OPERATION_STATE_RUNNING)
+			parent = launch("eval-drain")
+		}
 		if mode == "replay" {
 			must(c.GetWorkflow(ctx, childKey.ID, childRun).Get(ctx, nil))
 			startStock()
@@ -336,13 +405,29 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			t.Fatalf("target=%s requests=%d", x.BusinessId, n)
 		}
 	}
-	if mode == "replay" {
+	if mode == "pinstop" {
+		t.Log("pinned stop=terminated requests=1")
+		return
+	}
+	if mode == "replay" || mode == "pin" {
 		parent.Stop()
 		parent = nil
 		h, err := history(ctx, childMember{ID: req.JobId})
 		must(err)
 		children := 0
+		drained := false
 		for _, e := range h {
+			if mode == "pin" {
+				if a := e.GetWorkflowTaskStartedEventAttributes(); a != nil {
+					if a.Identity != "eval-coordinator" && a.Identity != "eval-drain" {
+						t.Fatalf("unexpected poller %v", a)
+					}
+					drained = drained || a.Identity == "eval-drain"
+				}
+				if e.GetWorkflowTaskFailedEventAttributes() != nil || e.GetWorkflowTaskTimedOutEventAttributes() != nil {
+					t.Fatalf("pinned task failure %v", e)
+				}
+			}
 			if e.GetChildWorkflowExecutionStartedEventAttributes() != nil {
 				children++
 			}
@@ -353,7 +438,11 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		if children != 1 {
 			t.Fatalf("started %d children", children)
 		}
-		startStock()
+		if mode == "replay" {
+			startStock()
+		} else if !drained {
+			t.Fatal("replacement did not drain pinned run")
+		}
 		req.JobId = "rollback-job"
 		req.TargetExecutions = nil
 		for _, id := range []string{"rollback-first", "rollback-second"} {
@@ -385,7 +474,11 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		if legacy != 1 || result.SuccessCount != 2 || result.ErrorCount != 0 {
 			t.Fatalf("rollback activities=%d result=%+v", legacy, result)
 		}
-		t.Logf("takeover=%s rejected=true drained=2 rollback=2", side)
+		if mode == "pin" {
+			t.Logf("pinned=%s excluded=true drained=2 rollback=2", side)
+		} else {
+			t.Logf("takeover=%s rejected=true drained=2 rollback=2", side)
+		}
 		return
 	}
 	t.Logf("frontend=%s mode=%s child=%s requests=%d stranded=0", side, mode, childRun, expected)
