@@ -19,7 +19,7 @@ use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
 use temporal_searchattribute::{self as sa, NameTypeMap};
 
 use super::{HttpBulkTransport, query::Converter};
-use crate::store::{Division, ExecutionInfo, Page, Query, SearchAttributeSources};
+use crate::store::{Count, Division, ExecutionInfo, Page, Query, SearchAttributeSources};
 
 pub struct WorkflowList {
     http: HttpBulkTransport,
@@ -57,6 +57,58 @@ struct Hit {
 }
 
 impl WorkflowList {
+    async fn search(&self,index:&str,body:&Value)->Result<Vec<u8>> {
+        self.http.read(index,&["_search"],Some(body)).await
+    }
+
+    pub(super) async fn get(&self,index:&str,workflow:&str,run:&str)->Result<ExecutionInfo>{
+        #[derive(Deserialize)]
+        struct Document {found:bool, #[serde(rename="_source")] source:Option<Source>}
+        let id=super::document_id(workflow,run);
+        let data=self.http.read(index,&["_doc",&id],None).await?;
+        let types=self.attributes.types(index).await?;
+        let doc:Document=serde_json::from_slice(&data).map_err(internal)?;
+        if !doc.found {return Err(Error::NotFound(format!("Workflow execution with RunId {run} not found")));}
+        doc.source.ok_or_else(|| internal("missing _source"))?.execution(&types)
+    }
+
+    pub(super) async fn count(&self,index:&str,query:&Query)->Result<Count>{
+        if !matches!(query.division,Division::Workflows){return Err(Error::Unimplemented("only workflow counts are enabled".into()));}
+        let (mut converter,types)=self.attributes.converter(&Converter,index,query,&self.metrics).await?;
+        let params=converter.convert(&query.query)?;
+        let mut filters:Vec<_>=params.filter.into_iter().collect();
+        if !query.namespace_id.is_empty(){filters.push(json!({"term":{"NamespaceId":query.namespace_id}}));}
+        let mut body=json!({"query":{"bool":{"filter":filters}}});
+        // The shared converter permits one GROUP BY field per query.
+        let Some(column)=params.group_by.first() else {
+            #[derive(Deserialize)] struct Total {count:i64}
+            let data=self.http.read(index,&["_count"],Some(&body)).await?;
+            let total:Total=serde_json::from_slice(&data).map_err(internal)?;
+            return Ok(Count{count:total.count,..Count::default()});
+        };
+        let field=column.field_name.as_str();
+        let mut terms=json!({"field":field});
+        if field==sa::sadefs::TEMPORAL_NAMESPACE_DIVISION {terms["missing"]=json!("");}
+        body["size"]=json!(0);
+        body["track_total_hits"]=json!(false);
+        body["aggs"]=json!({(field):{"terms":terms}});
+        let data=self.search(index,&body).await?;
+        #[derive(Deserialize)] struct Aggregations {aggregations:BTreeMap<String,Buckets>}
+        #[derive(Deserialize)] struct Buckets {buckets:Vec<Bucket>}
+        #[derive(Deserialize)] struct Bucket {key:Value,doc_count:i64}
+        let mut response:Aggregations=serde_json::from_slice(&data).map_err(internal)?;
+        let buckets=response.aggregations.remove(field).ok_or_else(||internal("missing aggregation"))?;
+        let ty=types.get_type(field).map_err(internal)?;
+        let mut result=Count::default();
+        for bucket in buckets.buckets {
+            let encoded=payload::encode(&bucket.key).map_err(internal)?;
+            let value=sa::decode_value(&encoded,ty,false).map_err(internal)?;
+            let group=sa::encode_value(value.as_ref(),ty).map_err(internal)?;
+            result.groups.push((vec![group],bucket.doc_count));
+            result.count+=bucket.doc_count;
+        }
+        Ok(result)
+    }
     pub fn new(
         http: HttpBulkTransport,
         attributes: SearchAttributeSources,
@@ -136,7 +188,7 @@ impl WorkflowList {
             }
         }
         body["query"] = json!({"bool":{"filter":filters}});
-        let data = self.http.search(index, &body).await?;
+        let data = self.search(index, &body).await?;
         let response: Response = serde_json::from_slice(&data).map_err(internal)?;
         let hits = response.hits.hits;
         let mut page = Page::default();

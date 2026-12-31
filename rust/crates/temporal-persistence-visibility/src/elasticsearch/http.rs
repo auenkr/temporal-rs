@@ -141,11 +141,7 @@ impl BulkTransport for HttpBulkTransport {
 }
 
 impl HttpBulkTransport {
-    pub(super) async fn search(
-        &self,
-        index: &str,
-        body: &serde_json::Value,
-    ) -> temporal_persistence::Result<Vec<u8>> {
+    pub(super) async fn read(&self,index:&str,path:&[&str],body:Option<&serde_json::Value>) -> temporal_persistence::Result<Vec<u8>> {
         use temporal_persistence::PersistenceError as E;
         use temporal_proto::temporal::api::enums::v1::{
             ResourceExhaustedCause, ResourceExhaustedScope,
@@ -155,13 +151,9 @@ impl HttpBulkTransport {
             .map_err(|_| E::InvalidArgument("invalid Elasticsearch endpoint".into()))?
             .pop()
             .push(index)
-            .push("_search");
-        url.set_query(Some("allow_partial_search_results=false"));
-        let mut request = self
-            .client
-            .post(url)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(go::json::to_vec(body).map_err(|e| E::Internal(e.to_string()))?);
+            .extend(path.iter().copied());
+        if path == ["_search"] { url.set_query(Some("allow_partial_search_results=false")); }
+        let mut request = if let Some(body)=body {self.client.post(url).header(header::CONTENT_TYPE,"application/json").body(go::json::to_vec(body).map_err(|e| E::Internal(e.to_string()))?)} else {self.client.get(url)};
         if let Some((user, password)) = &self.auth {
             request = request.basic_auth(user, Some(password));
         }
@@ -171,6 +163,7 @@ impl HttpBulkTransport {
         let response = request.send().await.map_err(failed)?;
         let status = response.status();
         let bytes = response.bytes().await.map_err(failed)?;
+        if body.is_none() && status.as_u16()==404 && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v|v["found"]==false) {return Ok(bytes.to_vec());}
         if !status.is_success() {
             let msg = format!("Elasticsearch search failed: {status}");
             return Err(match status.as_u16() {

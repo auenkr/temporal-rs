@@ -1,4 +1,4 @@
-//! Explicitly constructed visibility store with optional workflow listing.
+//! Explicitly constructed visibility store with optional workflow reads.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -11,7 +11,7 @@ use temporal_searchattribute::{Provider, TypeMap, Value, VisibilityStore};
 use super::{BulkProcessor, BulkRequest, WorkflowList, valid_attribute};
 use crate::store::{Closed, Count, ExecutionInfo, Page, Query, Record, Store};
 
-/// A write target with optional workflow listing. This does not enable the
+/// A write target with optional workflow reads. This does not enable the
 /// Elasticsearch factory or route reads to another database.
 pub struct WriteStore {
     index: String,
@@ -119,12 +119,12 @@ impl Store for WriteStore {
             .await
     }
 
-    async fn count(&self, _: &Query) -> Result<Count> {
-        Err(unsupported())
+    async fn count(&self, query: &Query) -> Result<Count> {
+        self.list.as_ref().ok_or_else(unsupported)?.count(&self.index, query).await
     }
 
-    async fn get(&self, _: &str, _: &str, _: &str) -> Result<ExecutionInfo> {
-        Err(unsupported())
+    async fn get(&self, _: &str, run: &str, workflow: &str) -> Result<ExecutionInfo> {
+        self.list.as_ref().ok_or_else(unsupported)?.get(&self.index, workflow, run).await
     }
 
     async fn add_search_attributes(&self, _: &TypeMap) -> Result<()> {
