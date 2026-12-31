@@ -152,8 +152,16 @@ func (c *pollClient) pollActivity(ctx context.Context, identity string) (*workfl
 
 // round runs one workflow task and one activity task, each with a single poller that waits for it.
 func (c *pollClient) round(ctx context.Context, id string) error {
-	workflowTask, err := receive(
+	return c.roundWithPolls(ctx, id,
 		func() (*workflowservice.PollWorkflowTaskQueueResponse, error) { return c.pollWorkflow(ctx, "live") },
+		func() (*workflowservice.PollActivityTaskQueueResponse, error) { return c.pollActivity(ctx, "live") })
+}
+
+func (c *pollClient) roundWithPolls(ctx context.Context, id string,
+	workflowPoll func() (*workflowservice.PollWorkflowTaskQueueResponse, error),
+	activityPoll func() (*workflowservice.PollActivityTaskQueueResponse, error),
+) error {
+	workflowTask, err := receive(workflowPoll,
 		func() error {
 			_, err := c.service.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
 				Namespace:                c.namespace,
@@ -173,8 +181,7 @@ func (c *pollClient) round(ctx context.Context, id string) error {
 		return err
 	}
 
-	activityTask, err := receive(
-		func() (*workflowservice.PollActivityTaskQueueResponse, error) { return c.pollActivity(ctx, "live") },
+	activityTask, err := receive(activityPoll,
 		func() error {
 			_, err := c.service.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
 				Namespace: c.namespace,

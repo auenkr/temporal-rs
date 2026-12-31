@@ -18,7 +18,9 @@ import (
 	wf "go.temporal.io/api/workflowservice/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 func MatchingPollMetrics(impl string) Scenario {
@@ -60,14 +62,57 @@ func MatchingPollMetrics(impl string) Scenario {
 		if err := client.round(ctx, uuid.NewString()); err != nil {
 			return err
 		}
-		return client.checkPollMetrics(ctx, impl, 1)
+		if err := client.checkPollMetrics(ctx, impl, 1); err != nil {
+			return err
+		}
+		host := matching.NewMatchingServiceClient(conn)
+		nsID := ns.GetNamespaceInfo().GetId()
+		for _, kind := range polledTypes {
+			bad := client.queue()
+			bad.Name = "/_sys/" + client.name + "/invalid"
+			probe := pollProbe{host, client.namespace, nsID, bad, kind}
+			bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := probe.poll(bounded, uuid.NewString(), "invalid")
+			cancel()
+			if status.Code(err) != codes.InvalidArgument {
+				return fmt.Errorf("invalid %s queue returned %v", kind, err)
+			}
+		}
+		if err := client.checkPollMetrics(ctx, impl, 2); err != nil {
+			return err
+		}
+		// Writes still go to the root. Address child 1 explicitly so the
+		// matcher must forward each poll to receive the task.
+		child := client.queue()
+		child.Name = "/_sys/" + client.name + "/1"
+		bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		err = client.roundWithPolls(bounded, uuid.NewString(),
+			func() (*wf.PollWorkflowTaskQueueResponse, error) {
+				task, err := host.PollWorkflowTaskQueue(bounded, &matching.PollWorkflowTaskQueueRequest{
+					NamespaceId: nsID, PollerId: uuid.NewString(),
+					PollRequest: &wf.PollWorkflowTaskQueueRequest{Namespace: client.namespace, TaskQueue: child, Identity: "forward"},
+				})
+				return &wf.PollWorkflowTaskQueueResponse{TaskToken: task.GetTaskToken(), WorkflowExecution: task.GetWorkflowExecution()}, err
+			},
+			func() (*wf.PollActivityTaskQueueResponse, error) {
+				task, err := host.PollActivityTaskQueue(bounded, &matching.PollActivityTaskQueueRequest{
+					NamespaceId: nsID, PollerId: uuid.NewString(),
+					PollRequest: &wf.PollActivityTaskQueueRequest{Namespace: client.namespace, TaskQueue: child, Identity: "forward"},
+				})
+				return &wf.PollActivityTaskQueueResponse{WorkflowExecution: task.GetWorkflowExecution()}, err
+			})
+		if err != nil {
+			return err
+		}
+		return client.checkPollMetrics(ctx, impl, 3)
 	}}
 }
 
-func (c *pollClient) checkPollMetrics(ctx context.Context, impl string, delivered int) error {
+func (c *pollClient) checkPollMetrics(ctx context.Context, impl string, phase int) error {
 	var snapshot []byte
 	err := eventually(ctx, 15*time.Second, func() error {
-		series, err := c.pollSeries(ctx, delivered)
+		series, err := c.pollSeries(ctx, phase)
 		if err != nil {
 			return err
 		}
@@ -78,7 +123,7 @@ func (c *pollClient) checkPollMetrics(ctx context.Context, impl string, delivere
 		return err
 	}
 	path := func(service string) string {
-		return filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("poll-metrics-%s-%d.json", service, delivered))
+		return filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("poll-metrics-%s-%d.json", service, phase))
 	}
 	if err := os.WriteFile(path(impl), snapshot, 0644); err != nil {
 		return err
@@ -91,14 +136,14 @@ func (c *pollClient) checkPollMetrics(ctx context.Context, impl string, delivere
 		return err
 	}
 	if !bytes.Equal(want, snapshot) {
-		return fmt.Errorf("poll metrics after %d deliveries per type: Go %s, %s %s", delivered, want, impl, snapshot)
+		return fmt.Errorf("poll metrics phase %d: Go %s, %s %s", phase, want, impl, snapshot)
 	}
 	return nil
 }
 
 // Require positive observations on the baseline too. Compare timer sample counts
 // and labels across implementations, leaving elapsed time out of the comparison.
-func (c *pollClient) pollSeries(ctx context.Context, delivered int) (map[string]float64, error) {
+func (c *pollClient) pollSeries(ctx context.Context, phase int) (map[string]float64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9097/metrics", nil)
 	if err != nil {
 		return nil, err
@@ -118,19 +163,34 @@ func (c *pollClient) pollSeries(ctx context.Context, delivered int) (map[string]
 	}
 	series := make(map[string]float64)
 	totals, want := make(map[string]float64), make(map[string]float64)
+	// Empty, successful, invalid, then child and parent RPCs.
+	requests := []float64{1, 2, 3, 5}[phase]
 	for _, kind := range polledTypes {
 		prefix := kind.String() + "/"
 		for _, name := range []string{"service_requests", "service_latency", "service_latency_nouserlatency"} {
-			want[prefix+name] = float64(1 + delivered)
+			want[prefix+name] = requests
 		}
 		want[prefix+"poll_timeouts"] = 1
-		want[prefix+"poll_latency/timeout"] = 1
-		if delivered > 0 {
+		want[prefix+"poll_latency/timeout/false"] = 1
+		if phase >= 1 {
 			want[prefix+"poll_success"] = 1
-			want[prefix+"poll_latency/dispatch"] = 1
+			want[prefix+"poll_latency/dispatch/false"] = 1
+		}
+		if phase >= 2 {
+			want[prefix+"service_error_with_type"] = 1
+		}
+		if phase >= 3 {
+			want[prefix+"poll_success"]++
+			want[prefix+"poll_latency/dispatch/true"] = 1
+			want[prefix+"forwarded_per_tl"] = 1
+			want[prefix+"local_to_remote_matches"] = 1
+			want["forwarded"]++
 		}
 	}
-	for _, name := range []string{"service_requests", "service_latency", "service_latency_nouserlatency", "service_errors", "poll_timeouts", "poll_success", "poll_latency"} {
+	for _, name := range []string{
+		"service_requests", "service_latency", "service_latency_nouserlatency", "service_errors", "service_error_with_type",
+		"poll_timeouts", "poll_success", "poll_latency", "forwarded", "forwarded_per_tl", "local_to_remote_matches",
+	} {
 		for _, sample := range families[name].GetMetric() {
 			tags := make(map[string]string)
 			var labels []string
@@ -154,12 +214,15 @@ func (c *pollClient) pollSeries(ctx context.Context, delivered int) (map[string]
 				default:
 					continue
 				}
-			} else if tags["taskqueue"] != c.name {
+			} else if name != "forwarded" && tags["taskqueue"] != c.name {
 				continue
 			}
 			key := kind + "/" + name
+			if name == "forwarded" {
+				key = name
+			}
 			if name == "poll_latency" {
-				key += "/" + tags["poll_result"]
+				key += "/" + tags["poll_result"] + "/" + tags["forwarded"]
 			}
 			value := sample.GetCounter().GetValue()
 			if strings.Contains(name, "latency") {
