@@ -33,7 +33,7 @@ requests. Rejected calls must append nothing.
 Remaining dependencies include the sharded parent and child workflow pollers,
 local activity dispatch for metadata, child completion signals, ShardedReplicateBatch
 with History injection, remote Admin verification, shard release signals,
-and tests for worker loss and resumption mid-publish. This comparison does
+and remote delivery verification. The initial comparison does
 not exercise remote delivery, queue consumption or production authorization.
 
 [Actions 53039828033](https://github.com/auenkr/temporal-rs/actions/runs/53039828033)
@@ -60,3 +60,26 @@ B and index 1 for attempt one, then kill and reap that Worker. Inspect
 committed rows before admitting any retry. Start the replacement only once
 History schedules attempt two for heartbeat timeout. Decode each message
 and verify IDs, namespace, type, queue, clock and visibility timestamp.
+
+[Actions 53041265763](https://github.com/auenkr/temporal-rs/actions/runs/53041265763)
+passed at e2c553547 against 6f1263af4e13f70502187053004d4680d582e043.
+[Artifact 18360379416](https://github.com/auenkr/temporal-rs/actions/runs/53041265763/artifacts/18360379416)
+contains the overlay, process logs, saved heartbeat details, histories,
+queue protobufs, runner formatting and rust/recovery.trace.
+
+| First and replacement Workers | Before commit | Lost COMMIT acknowledgement |
+| --- | --- | --- |
+| Go to Go | ABC → ABCDE | ABCD → ABCDDE |
+| Go to Rust | ABC → ABCDE | ABCD → ABCDDE |
+| Rust to Go | ABC → ABCDE | ABCD → ABCDDE |
+
+Every recovery resumed at D with no omissions. Each lost reply produced a
+second D with a distinct, consecutive queue message ID. The persisted index
+is inclusive. Advancing it past D before publish could lose the uncommitted
+entry. No scoped provider correction was indicated.
+
+This establishes at-least-once behavior at this checkpoint with a fixed
+source set. One duplicate is not a general upper bound. Older throttled
+heartbeats or repeated crashes may replay more entries. Concurrent source
+changes, remote consumption, deduplication and end-to-end effects remain
+unverified. The fixture never enables shared Rust polling.
