@@ -20,6 +20,7 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	apierror "go.temporal.io/api/serviceerror"
@@ -27,6 +28,8 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
+	"go.temporal.io/server/api/adminservice/v1"
+	serverenum "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
@@ -153,6 +156,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		return
 	}
 	staging := os.Getenv("STAGING_SCANNER") != ""
+	imported := staging && os.Getenv("IMPORT_HISTORY") != ""
 	fixture := cli
 	if staging {
 		if scenario != "history-store" || os.Getenv("GITHUB_ACTIONS") != "true" || plugin != "postgres12" || address != "127.0.0.1:5432" || side != os.Getenv("STAGING_SCANNER") {
@@ -162,6 +166,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		ns = "evals-retention-" + uuid.NewString()
 		_, err = cli.WorkflowService().RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{
 			Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(30 * time.Second),
+			IsGlobalNamespace: imported,
 		})
 		must(err)
 		fixture, err = client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
@@ -179,6 +184,9 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	must(err)
 	nsid := desc.NamespaceInfo.Id
 	start := func(id string) client.WorkflowRun {
+		if imported {
+			id = "source-" + id
+		}
 		r, err := fixture.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "eval-unpolled"}, "fixture")
 		must(err)
 		return r
@@ -201,6 +209,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	}
 	before := map[string]*historypb.History{}
 	published := map[uuid.UUID]uuid.UUID{}
+	var clusterDB *dbsql.DB
 	if staging {
 		if desc.Config.WorkflowExecutionRetentionTtl.AsDuration() != 30*time.Second {
 			t.Fatal("unexpected staging retention")
@@ -209,8 +218,68 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		source, err := dbsql.Open(driver, strings.TrimSuffix(dsn, inventory)+"temporal_scanner_eval")
 		must(err)
 		defer source.Close()
+		if imported {
+			clusterDB = source
+			copyRun := func(original client.WorkflowRun) client.WorkflowRun {
+				execution := &commonpb.WorkflowExecution{WorkflowId: original.GetID(), RunId: original.GetRunID()}
+				raw, err := history.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{
+					NamespaceId: nsid, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{
+						NamespaceId: nsid, Execution: execution, StartEventId: 1, MaximumPageSize: 100,
+					},
+				})
+				must(err)
+				page := raw.GetResponse()
+				if len(page.GetHistoryBatches()) == 0 || len(page.NextPageToken) != 0 || page.VersionHistory == nil {
+					t.Fatal("expected complete source history")
+				}
+				target := &commonpb.WorkflowExecution{WorkflowId: strings.TrimPrefix(original.GetID(), "source-"), RunId: uuid.NewString()}
+				req := &historyservice.ImportWorkflowExecutionRequest{
+					NamespaceId: nsid, Execution: target, HistoryBatches: page.HistoryBatches, VersionHistory: page.VersionHistory,
+				}
+				stage, err := history.ImportWorkflowExecution(ctx, req)
+				must(err)
+				if len(stage.Token) == 0 {
+					t.Fatal("missing import token")
+				}
+				req.Token, req.HistoryBatches = stage.Token, nil
+				commit, err := history.ImportWorkflowExecution(ctx, req)
+				must(err)
+				copy := fixture.GetWorkflow(ctx, target.WorkflowId, target.RunId)
+				if len(commit.Token) != 0 || !proto.Equal(read(original), read(copy)) {
+					t.Fatal("import changed history", target.WorkflowId)
+				}
+				return copy
+			}
+			live, closed = copyRun(live), copyRun(closed)
+		}
 		for _, r := range []client.WorkflowRun{live, closed} {
 			before[r.GetID()] = read(r)
+			if imported {
+				rows, err := source.QueryContext(ctx, "SELECT data FROM timer_tasks WHERE position(convert_to($1,'UTF8') IN data)>0", r.GetRunID())
+				must(err)
+				deletes := 0
+				for rows.Next() {
+					var data []byte
+					must(rows.Scan(&data))
+					var task pb.TimerTaskInfo
+					must(proto.Unmarshal(data, &task))
+					if task.TaskType != serverenum.TASK_TYPE_DELETE_HISTORY_EVENT {
+						continue
+					}
+					deletes++
+					events := before[r.GetID()].Events
+					delay := task.VisibilityTime.AsTime().Sub(events[len(events)-1].EventTime.AsTime())
+					if task.NamespaceId != nsid || task.WorkflowId != r.GetID() || task.RunId != r.GetRunID() || delay < 30*time.Second || delay > 31*time.Second+time.Millisecond {
+						t.Fatalf("unexpected imported retention timer %s delay=%s", r.GetID(), delay)
+					}
+					t.Logf("%s imported retention timer delay=%s", os.Getenv("IMPORT_HISTORY"), delay)
+				}
+				must(rows.Err())
+				must(rows.Close())
+				if (r.GetID() == "closed" && deletes != 1) || (r.GetID() == "live" && deletes != 0) {
+					t.Fatalf("%s imported delete timers=%d", r.GetID(), deletes)
+				}
+			}
 			tree := uuid.MustParse(r.GetRunID())
 			var raw []byte
 			must(source.QueryRowContext(ctx, "SELECT branch_id FROM history_tree WHERE tree_id=$1", tree[:]).Scan(&raw))
@@ -693,6 +762,25 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 			}
 		}
 		t.Logf("retention removed terminated run after %s", time.Since(terminated))
+		if imported {
+			for _, r := range []client.WorkflowRun{live, closed} {
+				tree := uuid.MustParse(r.GetRunID())
+				branch := published[tree]
+				var executions, current, trees, nodes int
+				must(clusterDB.QueryRowContext(ctx, `SELECT
+ (SELECT count(*) FROM executions WHERE run_id=$1),
+ (SELECT count(*) FROM current_executions WHERE run_id=$1),
+ (SELECT count(*) FROM history_tree WHERE tree_id=$1 AND branch_id=$2),
+ (SELECT count(*) FROM history_node WHERE tree_id=$1 AND branch_id=$2)`, tree[:], branch[:]).Scan(&executions, &current, &trees, &nodes))
+				expected := 0
+				if r.GetID() == "live" {
+					expected = 1
+				}
+				if executions != expected || current != expected || trees != expected || nodes != expected {
+					t.Fatalf("after retention %s execution=%d current=%d trees=%d nodes=%d", r.GetID(), executions, current, trees, nodes)
+				}
+			}
+		}
 		for _, table := range tables {
 			var n int
 			tree := uuid.MustParse(closed.GetRunID())
