@@ -155,7 +155,7 @@ func TestWorkerRecovery(t *testing.T) {
 			if len(page.NextPageToken) == 0 {
 				return found
 			}
-			req.NextPageToken = page.NextPageToken
+			req.NextPageToken  = page.NextPageToken
 		}
 	}
 	credit := func(x pair) {
@@ -174,7 +174,7 @@ func TestWorkerRecovery(t *testing.T) {
 		a := d.PendingActivities[0]
 		var p struct {
 			SuccessCount, ErrorCount, CurrentPage, TotalEstimate int
-			PageToken                                           []byte
+			PageToken                                            []byte
 		}
 		must(dc.FromPayloads(a.HeartbeatDetails, &p))
 		return a.Attempt == 1 && p.SuccessCount == 2 && p.ErrorCount == 0 && p.CurrentPage == 1 && p.TotalEstimate == 11 && len(p.PageToken) > 0

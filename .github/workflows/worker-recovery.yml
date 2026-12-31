@@ -1,7 +1,5 @@
 name: Live Worker and batch coordinator recovery
 on:
-  push:
-    branches: [wip/dec31-worker-recovery-ed6d5d944]
   workflow_dispatch:
 permissions:
   contents: read
