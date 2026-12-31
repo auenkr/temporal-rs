@@ -148,6 +148,35 @@ func (e *Env) scaleDown(ctx context.Context, ns, name string, hosts map[string]m
 	if err := deliver(fresh); err != nil {
 		return err
 	}
+	if retry != nil {
+		// Exercise the public poll path separately from the SDK's concurrent
+		// pollers. A lost response must not be hidden by a later SDK retry.
+		for range 12 {
+			wid := uuid.NewString()
+			run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: wid, TaskQueue: name, WorkflowExecutionTimeout: time.Minute}, completeWorkflow, wid)
+			if err != nil {
+				return err
+			}
+			bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+			task, err := e.pollWorkflow(bounded, name)
+			cancel()
+			if err != nil {
+				return err
+			}
+			if err := e.isFirstDelivery(run, task.WorkflowExecution, task.Attempt); err != nil {
+				return err
+			}
+			if err := e.finishDrainTask(ctx, run, task.TaskToken, "transfer-eval"); err != nil {
+				return err
+			}
+			for _, event := range []enums.EventType{enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED} {
+				if err := e.wantEvents(ctx, run, event, 1); err != nil {
+					return err
+				}
+			}
+		}
+		fmt.Println("verified 12 sequential public polls after SDK drain")
+	}
 	return eventually(ctx, 20*time.Second, empty)
 }
 
@@ -166,26 +195,33 @@ func (e *Env) retryDrainPoll(ctx context.Context, svc matching.MatchingServiceCl
 		if task.GetAttempt() != 1 || len(task.GetTaskToken()) == 0 {
 			return fmt.Errorf("invalid retry delivery for %v attempt %d", exec, task.GetAttempt())
 		}
-		result, err := converter.GetDefaultDataConverter().ToPayloads("completed:" + run.GetID())
-		if err != nil {
-			return err
-		}
-		_, err = e.Client.WorkflowService().RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
-			Namespace: e.Namespace, TaskToken: task.TaskToken, Identity: req.PollRequest.Identity,
-			Commands: []*command.Command{{
-				CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
-				Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
-					CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: result},
-				},
-			}},
-		})
-		if err != nil {
+		if err := e.finishDrainTask(ctx, run, task.TaskToken, req.PollRequest.Identity); err != nil {
 			return err
 		}
 		fmt.Println("survivor poll retry", req.PollerId, "first attempt", run.GetRunID())
 		return nil
 	}
 	return fmt.Errorf("retry returned unknown workflow %v", exec)
+}
+
+func (e *Env) finishDrainTask(ctx context.Context, run client.WorkflowRun, token []byte, identity string) error {
+	result, err := converter.GetDefaultDataConverter().ToPayloads("completed:" + run.GetID())
+	if err != nil {
+		return err
+	}
+	_, err = e.Client.WorkflowService().RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+		Namespace: e.Namespace, TaskToken: token, Identity: identity,
+		Commands: []*command.Command{{
+			CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+			Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
+				CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: result},
+			},
+		}},
+	})
+	if err != nil {
+		return err
+	}
+	return wantResult(ctx, run, "completed:"+run.GetID())
 }
 
 func (e *Env) staleScalePoll(ctx context.Context, svc matching.MatchingServiceClient, ns, name string, read int32, reason string) error {
