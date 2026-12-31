@@ -345,3 +345,53 @@ and stored 235. Bound 1 preserved the row. Removing enforcement recycled 0
 with the floor still at 235. The old cursor skipped it and the old purge
 bound deleted it. The offline checker blocked each reference at modeled
 next ID 236. No production changes or replay authorization.
+
+### PostgreSQL mixed writers and rollback
+
+From `2c2b445ec`, the [PostgreSQL fixture](../../evals/scripts/testdata/namespace-dlq/postgres_test.go)
+targets only an Actions PostgreSQL 17.5 service on loopback port 55432.
+It creates a fresh table matching the pinned queue columns and primary
+key before starting writers. The test-only BEFORE INSERT trigger for type
+-1 serializes allocation by updating one counter row, then records the
+assigned ID and label before completing the insert. This row lock lasts
+until transaction end. The journal sequence orders allocations under
+that lock. Sequence gaps after failures are allowed. The counter and
+journal rows themselves must roll back with the insert.
+
+The test drains two pinned Go messages, retains the cursor after ID 0
+and seeds the counter at the known historical maximum 1. Both clients
+encounter an injected exception after the journal insert. A controlled
+Rust then Go pair must store 2 and 3. The eight subsequent trials reuse
+the SQLite experiment's two-process timing and label checks with separate
+PostgreSQL connections. The old cursor and purge bound are negative
+controls confined to disposable data. The test exercises persistence
+methods directly with opaque labels and a single queue type. It does not
+exercise namespace task application, concurrent administration, recovery
+from a backup, permissions on a deployed database or cluster failover.
+
+[Initial PostgreSQL run 53026426581](https://github.com/auenkr/temporal-rs/actions/runs/53026426581)
+passed at `4f97ed9e6`. All eight bursts had 12 overlapping call pairs
+but just one writer switch each. Go committed all 12 rows before Rust
+in every burst. The 192 distinct labels matched IDs 4–195. Rust reported
+0 for stored ID 2 in the controlled pair. After reopen, pinned Go reported
+1 for stored ID 196. Removing enforcement recycled 0 while the counter
+remained 196. These timings alone cannot prove database lock contention.
+
+[Contention run 53027193181](https://github.com/auenkr/temporal-rs/actions/runs/53027193181)
+passed at `8c596503f`. Across the same eight free trials, Go again
+committed first each time. Switch counts were 1, 1, 15, 1 unpaced
+and 5, 11, 5, 9 paced. All 192 ordered IDs and labels matched.
+In a separate controlled case, a third transaction held the floor.
+The test waited for Rust first and then Go in the PostgreSQL blocking
+chain via `pg_blocking_pids`. Both INSERTs waited with zero visible rows.
+Rolling back the holder released them. Rust committed 196 and Go 197.
+Rust returned 0. This Rust-first result used forced arrival order.
+
+After reopening, Go reported 1 and stored 198. The old bound 1 spared
+that row. Removing the trigger let Go store 0 despite floor 198. The old
+token skipped it and the old bound deleted it. **Storage ordering held
+with enforcement, but full pinned Go compatibility remains unresolved.**
+Neither writer reliably returns the assigned ID under rewriting. Keep
+the rollout gate closed pending reliable stored-ID reporting, durable
+enforcement through rollback and retirement of old references. No live
+queues, production migrations or replay authorization were involved.
