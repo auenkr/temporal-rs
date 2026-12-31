@@ -129,9 +129,22 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW:
 			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
-			activityClose := len(want.Events) >= 6 && int64(len(want.Events)-5) == state.ExecutionInfo.ActivityCount && want.Events[4].GetActivityTaskScheduledEventAttributes() != nil
-			timerClose := len(want.Events) == 7 && state.ExecutionInfo.UserTimerCount == 2 && want.Events[4].GetTimerStartedEventAttributes() != nil
-			if !activityClose && !timerClose && len(want.Events) != 2 && len(want.Events) != 3 && len(want.Events) != 5 {
+			if len(want.Events) >= 6 {
+				var activities, timers int64
+				for _, event := range want.Events[4 : len(want.Events)-1] {
+					switch event.EventType {
+					case enums.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
+						activities++
+					case enums.EVENT_TYPE_TIMER_STARTED:
+						timers++
+					default:
+						return fmt.Errorf("unexpected pending work event %v", event)
+					}
+				}
+				if activities != state.ExecutionInfo.ActivityCount || timers != state.ExecutionInfo.UserTimerCount {
+					return fmt.Errorf("expected %d activities and %d timers", activities, timers)
+				}
+			} else if len(want.Events) != 2 && len(want.Events) != 3 && len(want.Events) != 5 {
 				return fmt.Errorf("unexpected termination length %d", len(want.Events))
 			}
 		default:
