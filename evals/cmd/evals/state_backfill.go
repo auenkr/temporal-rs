@@ -203,7 +203,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	distributed := tail == "update-distributed-three" || tail == "update-distributed-four"
 	splitCompletions := tail == "update-completions-three" || tail == "update-completions-four"
 	splitBatch := splitCompletions || distributed || tail == "update-batch-split-three" || tail == "update-batch-split-four"
-	failover := tail == "update-failover"
+	failover := tail == "update-failover" || tail == "update-failback"
 	splitUpdate := failover || splitBatch || tail == "update-split-success" || tail == "update-split-failure" || tail == "update-split-interrupted"
 	threeUpdateRuns := strings.HasPrefix(tail, "update-three-runs-")
 	ownUpdates := threeUpdateRuns || tail == "update-successor-forward" || tail == "update-successor-reverse"
@@ -437,6 +437,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			if err != nil || old.GetNextEventId() != 8 || old.GetExecutionInfo().GetUpdateInfos()[id].GetAcceptance().GetEventId() != 5 {
 				return fmt.Errorf("demoted acceptance changed: %v %v", old.GetNextEventId(), err)
 			}
+			stale := proto.Clone(complete).(*hs.RespondWorkflowTaskCompletedRequest)
 			reply.TaskToken, err = tasktoken.NewSerializer().Serialize(tasktoken.NewWorkflowTaskToken(ns, run.WorkflowId, run.RunId, task.ScheduledEventId, task.StartedEventId, task.StartedTime, task.Attempt, task.Clock, task.Version))
 			if err != nil {
 				return err
@@ -473,6 +474,81 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 			}
 			fmt.Println("verified update-failover accepted prefix, stale rejection and single completion")
+			if tail == "update-failback" {
+				lagged, err := read(ctx, source, run)
+				if err != nil || lagged.GetNextEventId() != 8 || lagged.GetExecutionInfo().GetUpdateInfos()[id].GetAcceptance().GetEventId() != 5 {
+					return fmt.Errorf("expected lagging v1 owner: %v %v", lagged.GetNextEventId(), err)
+				}
+				for pass := 0; pass < 2; pass++ {
+					for _, batch := range [][]*history.HistoryEvent{final.Events[6:7], final.Events[7:]} {
+						data, err := proto.Marshal(&history.History{Events: batch})
+						if err != nil {
+							return err
+						}
+						_, err = source.ReplicateEventsV2(ctx, &hs.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: run,
+							VersionHistoryItems: []*versions.VersionHistoryItem{{EventId: 6, Version: 1}, {EventId: batch[len(batch)-1].EventId, Version: 2}},
+							Events:              &common.DataBlob{EncodingType: enums.ENCODING_TYPE_PROTO3, Data: data}})
+						if err != nil {
+							return fmt.Errorf("reverse pass %d event %d: %w", pass, batch[0].EventId, err)
+						}
+					}
+					got, err := fullLocalHistory(local, active.workflow, name, run)
+					if err != nil || !proto.Equal(got, final) {
+						return fmt.Errorf("reverse pass %d history: %v %v", pass, got, err)
+					}
+				}
+				_, err = standby.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &replication.NamespaceReplicationConfig{ActiveClusterName: active.name}})
+				if err != nil {
+					return err
+				}
+				for _, cell := range []*restoreCluster{active, standby} {
+					if err := awaitRestore(local, cell.name+" sees failback", func(call context.Context) error {
+						desc, err := cell.workflow.DescribeNamespace(call, &wf.DescribeNamespaceRequest{Namespace: name})
+						if err != nil || desc.GetFailoverVersion() != 11 || desc.GetReplicationConfig().GetActiveClusterName() != active.name {
+							return fmt.Errorf("failback pending: %v", err)
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
+				}
+				proof := smokeStartRequest(name)
+				proof.WorkflowId = shardOnePrefixed(ns, "returned-owner-")
+				if err := awaitRestore(local, "returned owner write", func(call context.Context) error {
+					started, err := active.workflow.StartWorkflowExecution(call, proof)
+					if err != nil {
+						return err
+					}
+					got, err := fullLocalHistory(call, active.workflow, name, &common.WorkflowExecution{WorkflowId: proof.WorkflowId, RunId: started.RunId})
+					if err != nil || len(got.GetEvents()) == 0 || got.Events[0].Version != 11 {
+						return fmt.Errorf("expected v11 write: %v", err)
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+				if _, err := target.RespondWorkflowTaskCompleted(local, complete); status.Code(err) != codes.FailedPrecondition {
+					return fmt.Errorf("demoted v2 completion: %v", err)
+				}
+				if _, err := source.RespondWorkflowTaskCompleted(local, stale); status.Code(err) != codes.NotFound {
+					return fmt.Errorf("returned v1 completion: %v", err)
+				}
+				for _, client := range clients {
+					state, err := read(ctx, client, run)
+					info := state.GetExecutionInfo()
+					ptr := info.GetUpdateInfos()[id].GetCompletion()
+					if err != nil || state.GetNextEventId() != 11 || info.GetUpdateCount() != 1 || len(info.GetUpdateInfos()) != 1 || ptr.GetEventId() != 9 || ptr.GetEventBatchId() != 8 {
+						return fmt.Errorf("failback pointer: %v %v", ptr, err)
+					}
+					ref := &update.UpdateRef{WorkflowExecution: &common.WorkflowExecution{WorkflowId: run.WorkflowId}, UpdateId: id}
+					poll, err := client.PollWorkflowExecutionUpdate(local, &hs.PollWorkflowExecutionUpdateRequest{NamespaceId: ns, Request: &wf.PollWorkflowExecutionUpdateRequest{Namespace: name, UpdateRef: ref}})
+					result := poll.GetResponse()
+					if err != nil || !proto.Equal(result.GetUpdateRef().GetWorkflowExecution(), run) || result.GetStage() != enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED || !proto.Equal(result.GetOutcome(), outcome) {
+						return fmt.Errorf("failback outcome: %v %v", result, err)
+					}
+				}
+				fmt.Println("verified update-failback duplicate history, stale tokens and single outcome")
+			}
 			return nil
 		}
 		if _, err := active.workflow.RespondWorkflowTaskCompleted(local, reply); err != nil {
