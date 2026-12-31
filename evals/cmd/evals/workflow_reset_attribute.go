@@ -49,6 +49,7 @@ func resetPublicEvidence(ctx context.Context, reader resetEvidenceReader, req *w
 		return evidence, fmt.Errorf("incomplete reset visibility: %v", err)
 	}
 	seen := map[string]bool{}
+	var parents []string
 	for _, row := range list.Executions {
 		exec := row.GetExecution()
 		if exec.GetWorkflowId() != base.WorkflowId || exec.RunId == "" || seen[exec.RunId] {
@@ -59,6 +60,9 @@ func resetPublicEvidence(ctx context.Context, reader resetEvidenceReader, req *w
 		page, err := reader.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: req.Namespace, Execution: exec})
 		if err != nil || len(page.GetNextPageToken()) != 0 || len(page.GetHistory().GetEvents()) == 0 {
 			return resetEvidence{}, fmt.Errorf("incomplete candidate history: %v", err)
+		}
+		if parent := page.History.Events[0].GetWorkflowExecutionStartedEventAttributes().GetContinuedExecutionRunId(); parent != "" {
+			parents = append(parents, parent)
 		}
 		wire, err := proto.Marshal(page.History)
 		if err != nil || bytes.Contains(wire, []byte(req.RequestId)) {
@@ -81,6 +85,11 @@ func resetPublicEvidence(ctx context.Context, reader resetEvidenceReader, req *w
 			if entry.GetEventId() == 1 && entry.GetEventType() == enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED && !entry.GetBuffered() {
 				evidence.matches = append(evidence.matches, exec.RunId)
 			}
+		}
+	}
+	for _, parent := range parents {
+		if !seen[parent] {
+			return resetEvidence{}, fmt.Errorf("missing continuation parent in visibility")
 		}
 	}
 	current, err := reader.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{

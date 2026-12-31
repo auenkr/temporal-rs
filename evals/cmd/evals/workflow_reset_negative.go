@@ -30,10 +30,11 @@ func (f *resetReadFault) ListWorkflowExecutions(ctx context.Context, req *wf.Lis
 	if f.kind == "page" {
 		f.applied = len(list.Executions) == 1 && len(list.NextPageToken) > 0
 	}
-	if f.kind == "omitted" {
+	if f.kind == "omitted" || f.kind == "parent" {
 		list = proto.CloneOf(list)
 		for i, row := range list.Executions {
-			if row.Status == enums.WORKFLOW_EXECUTION_STATUS_RUNNING {
+			if (f.kind == "omitted" && row.Status == enums.WORKFLOW_EXECUTION_STATUS_RUNNING) ||
+				(f.kind == "parent" && row.Status == enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW) {
 				list.Executions = append(list.Executions[:i], list.Executions[i+1:]...)
 				f.applied = len(list.NextPageToken) == 0
 				break
@@ -72,7 +73,9 @@ func (f *resetReadFault) DescribeWorkflowExecution(ctx context.Context, req *wf.
 
 func checkResetReadFaults(ctx context.Context, reader resetEvidenceReader, req *wf.ResetWorkflowExecutionRequest, continued bool) error {
 	faults := []string{"page", "omitted", "missing"}
-	if !continued {
+	if continued {
+		faults = append(faults, "parent")
+	} else {
 		// Only the second-reset case has two genuine forks at the same point.
 		faults = append(faults, "duplicate")
 	}
@@ -83,7 +86,7 @@ func checkResetReadFaults(ctx context.Context, reader resetEvidenceReader, req *
 			return fmt.Errorf("fault=%s applied=%t evidence=%+v: %v", kind, fault.applied, evidence, err)
 		}
 		switch kind {
-		case "page", "omitted":
+		case "page", "omitted", "parent":
 			if err == nil || len(evidence.matches) != 0 {
 				return fmt.Errorf("accepted incomplete visibility: %s", kind)
 			}
