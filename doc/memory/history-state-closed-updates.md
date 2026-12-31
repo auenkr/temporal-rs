@@ -121,9 +121,33 @@ the owner, branch, full history and pointer map with one successful fetch.
 Rust rejected stale batch 4 pointers before publication, swapped completions
 before publication and on replay, a fifth ID before fetch and standby writes.
 
+## Acceptances distributed across two tasks
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-distributed`.
+Pinned Go's update registry sequences each message at the task's started
+event ID minus one. The first task accepts one or two requests, then the
+source admits two more before the next poll. Only those new requests arrive.
+
+| IDs | Acceptance events by task | Sequencing IDs | Failure then success | Completion batch |
+| --- | --- | --- | --- | --- |
+| 3 | 5 then 9, 10 | 2 then 6 | 11, 12 | 8 |
+| 4 | 5, 6 then 10, 11 | 2 then 7 | 12, 13 | 9 |
+
+The third ID fails and the first succeeds. Interrupted IDs retain their own
+acceptance pointers even when both polls return identical failures. Derive
+the second task's position from the first batch's acceptance count. The
+total count bounds the close range and stays capped at four over two tasks.
+
+[Focused run 52934493497](https://github.com/auenkr/temporal-rs/actions/runs/52934493497)
+at `6b8f99619` passed 27 Rust tests and all eight Go/Rust comparisons.
+Per-ID polling, owner, history, branch and pointers survived duplicate
+delivery with one successful fetch. Rust rejected swapped acceptances across
+tasks, stale completion batches and swapped completions. Replay rejected
+changed completion pointers and standby writes remained blocked.
+
 ## Remaining recovery priorities
 
-1. Acceptances distributed across tasks and linked runs. Test reused IDs
+1. Completions distributed across tasks and linked runs. Test reused IDs
    and stale predecessors without changing the current owner.
 2. Reset admissions, callbacks and Nexus context. Go can omit the accepted
    request after an admission event. Require that durable evidence before
