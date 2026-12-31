@@ -245,3 +245,37 @@ replay and frontend replacement. Each reader found one matching status,
 zero opposite-status matches, two open controls per division, a completed
 same-ID activity and an isolated open workflow. No production changes
 were needed.
+
+## Dispatched cancellation acknowledgment versus terminal completion
+
+[Focused PostgreSQL run 52959689071](https://github.com/auenkr/temporal-rs/actions/runs/52959689071)
+passed at 59e560cd3 with concurrent_cancel_ids=true. After durable async
+start, the selected frontend requested cancellation and polled a real
+CancelOperation task matching the service, operation and token. The race
+paired the worker's gRPC cancellation acknowledgment with an HTTP success
+or failure callback. The initial cancellation request preceded both.
+
+All eight client intervals overlapped using the timing method above.
+The gRPC response arrived first each time. Neither observation establishes
+History commit order or PostgreSQL transaction overlap. Same-ID cancellation
+replay succeeded and identical callback replay returned HTTP 400. Pinned
+Go Describe retained the cancellation reason and the callback's exact
+terminal result or failure. Both readers returned one expected terminal
+row, zero opposite or Canceled matches, equal projections after replay,
+two open controls per division and the isolated ordinary workflow.
+
+Cancellation metadata in Go Describe varied independently of the terminal
+operation outcome. Cells show cancellation state and attempt.
+
+| Frontend | History | Success callback | Failure callback |
+| --- | --- | --- | --- |
+| Go | Go | Scheduled 1 | Scheduled 1 |
+| Go | Rust | Scheduled 1 | Succeeded 1 |
+| Rust | Go | Scheduled 2 | Scheduled 2 |
+| Rust | Rust | Succeeded 1 | Succeeded 1 |
+
+The eval records these observations without asserting a fixed cancellation
+state or attempt. The second attempts with Rust Frontend and Go History
+remain unexplained. A controlled comparison would need to track dispatch
+attempts before the race and distinguish acknowledgment delivery from its
+persistence. No production or schema changes were made.
