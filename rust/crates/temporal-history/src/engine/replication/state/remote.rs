@@ -1186,7 +1186,9 @@ impl WorkflowApi {
                 || row.workflow_type_name.is_empty()
                 || !matches!(
                     row.parent_close_policy(),
-                    ParentClosePolicy::Terminate | ParentClosePolicy::RequestCancel
+                    ParentClosePolicy::Terminate
+                        | ParentClosePolicy::RequestCancel
+                        | ParentClosePolicy::Abandon
                 )
             {
                 return Err(invalid());

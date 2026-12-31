@@ -233,10 +233,12 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		fmt.Println("verified closed replay without activity transfer, activity timer or user timer")
 		return nil
 	}
-	if tail == "child-pending-terminate" || tail == "child-pending-cancel" {
+	if tail == "child-pending-terminate" || tail == "child-pending-cancel" || tail == "child-pending-abandon" {
 		policy := enums.PARENT_CLOSE_POLICY_TERMINATE
 		if tail == "child-pending-cancel" {
 			policy = enums.PARENT_CLOSE_POLICY_REQUEST_CANCEL
+		} else if tail == "child-pending-abandon" {
+			policy = enums.PARENT_CLOSE_POLICY_ABANDON
 		}
 		req := smokeStartRequest(name)
 		req.WorkflowId = shardOnePrefixed(ns, "pending-parent-")
@@ -281,8 +283,13 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		}
 		peers := os.Getenv("RESTORE_RUST_PEERS")
 		rust := peers == "receiver" || peers == "sender-rust"
+		otherPolicy := enums.PARENT_CLOSE_POLICY_ABANDON
+		if policy == otherPolicy {
+			otherPolicy = enums.PARENT_CLOSE_POLICY_TERMINATE
+		}
 		if rust {
 			for label, mutate := range map[string]func(*pb.WorkflowMutableState){
+				"policy":  func(bad *pb.WorkflowMutableState) { bad.ChildExecutionInfos[5].ParentClosePolicy = otherPolicy },
 				"request": func(bad *pb.WorkflowMutableState) { bad.ChildExecutionInfos[5].CreateRequestId = uuid.NewString() },
 				"started": func(bad *pb.WorkflowMutableState) { bad.ChildExecutionInfos[5].StartedRunId = uuid.NewString() },
 				"target":  func(bad *pb.WorkflowMutableState) { bad.ChildExecutionInfos[5].StartedWorkflowId = uuid.NewString() },
@@ -307,6 +314,11 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				bad.ChildExecutionInfos[5].CreateRequestId = uuid.NewString()
 				if err := send(bad); status.Code(err) != codes.InvalidArgument {
 					return fmt.Errorf("expected changed child replay rejection: %v", err)
+				}
+				bad = proto.Clone(state).(*pb.WorkflowMutableState)
+				bad.ChildExecutionInfos[5].ParentClosePolicy = otherPolicy
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected changed child policy rejection: %v", err)
 				}
 			}
 			if err := send(state); err != nil {
