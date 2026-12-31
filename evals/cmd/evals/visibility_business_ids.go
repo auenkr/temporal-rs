@@ -19,7 +19,19 @@ import (
 // predicate must be observable even if the frontend returns only one page.
 func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	ns := "business-" + uuid.NewString()
-	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// Stay below the default namespace visibility quota on both frontends,
+	// including while waiting for the workflow control to become visible.
+	ticks := time.NewTicker(200 * time.Millisecond)
+	defer ticks.Stop()
+	pace := grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticks.C:
+			return invoke(ctx, method, req, reply, cc, opts...)
+		}
+	})
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), pace)
 	if err != nil {
 		return err
 	}
@@ -63,7 +75,7 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 			return fmt.Errorf("unexpected replacement: before=%v after=%v", before, after)
 		}
 	}
-	rustConn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	rustConn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), pace)
 	if err != nil {
 		return err
 	}
