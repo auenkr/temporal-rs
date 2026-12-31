@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	historypb "go.temporal.io/api/history/v1"
@@ -18,6 +20,7 @@ import (
 // Keep the same blocked task across stream reconnects. The relay drops event
 // 3 from the stream and returns a successful empty terminal page once.
 type rawTerminal struct {
+	source   *restoreCluster
 	pending  chan rawRetry
 	blocked  atomic.Int64
 	attempts atomic.Int32
@@ -64,7 +67,7 @@ func (p *rawTerminal) resend(ctx context.Context, req *adminservice.GetWorkflowE
 	}
 	fmt.Printf("raw terminal retry next=3 version tip=2 blocked=%d\n", p.blocked.Load())
 	if p.pending != nil {
-		retry := rawRetry{ctx.Done(), make(chan struct{})}
+		retry := rawRetry{ctx.Done(), make(chan struct{}), req, page}
 		select {
 		case p.pending <- retry:
 		case <-ctx.Done():
@@ -83,12 +86,16 @@ func (p *rawTerminal) resend(ctx context.Context, req *adminservice.GetWorkflowE
 type rawRetry struct {
 	done    <-chan struct{}
 	release chan struct{}
+	request *adminservice.GetWorkflowExecutionRawHistoryV2Request
+	page    *adminservice.GetWorkflowExecutionRawHistoryV2Response
 }
 
 func (p *rawTerminal) restart(ctx context.Context, peer *restoreCluster) error {
 	owners := []string{"go", "go", "go"}
+	sources := []string{"go", "go", "go"}
 	if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
 		owners = []string{"rust", "go", "rust"}
+		sources = []string{"go", "rust", "go"}
 	}
 	var previous int64
 	for i, owner := range owners {
@@ -100,7 +107,7 @@ func (p *rawTerminal) restart(ctx context.Context, peer *restoreCluster) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		_, cursor, err := pollCheckpoint(ctx)
+		epoch, cursor, err := pollCheckpoint(ctx)
 		if err != nil || cursor <= 0 || cursor < previous || cursor > p.blocked.Load() || p.unsafe.Load() {
 			return fmt.Errorf("owner %d persisted=%d previous=%d blocked=%d unsafe=%t: %v", i, cursor, previous, p.blocked.Load(), p.unsafe.Load(), err)
 		}
@@ -109,6 +116,12 @@ func (p *rawTerminal) restart(ctx context.Context, peer *restoreCluster) error {
 		if i == len(owners)-1 {
 			close(retry.release)
 			return nil
+		}
+		if p.source != nil {
+			previous, err = p.restartSource(ctx, retry, sources[i], sources[i+1], epoch, cursor)
+			if err != nil {
+				return err
+			}
 		}
 		if err := replacePromotedHistory(ctx, peer, owner, owners[i+1], fmt.Sprintf("raw-restart-%d", i)); err != nil {
 			return err
@@ -120,4 +133,51 @@ func (p *rawTerminal) restart(ctx context.Context, peer *restoreCluster) error {
 		}
 	}
 	return fmt.Errorf("missing final owner")
+}
+
+// Probe the replacement directly through the active Frontend. Never release
+// the old RPC's cached page to the receiver after the source has changed.
+func (p *rawTerminal) restartSource(ctx context.Context, retry rawRetry, from, to string, epoch, cursor int64) (int64, error) {
+	active := p.source
+	old := active.peers[0]
+	if _, err := verifiedExecutable(old.Process.Pid, from); err != nil {
+		return 0, err
+	}
+	if err := old.Process.Kill(); err != nil {
+		return 0, err
+	}
+	active.peers[0] = nil
+	if old.Wait() == nil || old.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		return 0, fmt.Errorf("unexpected source exit %v", old.ProcessState)
+	}
+	offlineEpoch, offline, err := pollCheckpoint(ctx)
+	if err != nil || offlineEpoch != epoch || offline < cursor || offline > p.blocked.Load() || p.unsafe.Load() {
+		return 0, fmt.Errorf("source offline epoch=%d cursor=%d blocked=%d: %v", offlineEpoch, offline, p.blocked.Load(), err)
+	}
+	cmd, err := active.launch(ctx, os.Getenv(strings.ToUpper(to)+"_SERVER"), fmt.Sprintf("raw-source-%d", epoch), "history")
+	if err != nil {
+		return 0, err
+	}
+	active.peers[0] = cmd
+	if _, err := verifiedExecutable(cmd.Process.Pid, to); err != nil {
+		return 0, err
+	}
+	client := adminservice.NewAdminServiceClient(active.conn)
+	var page *adminservice.GetWorkflowExecutionRawHistoryV2Response
+	if err := awaitRestore(ctx, "replacement source raw read", func(call context.Context) error {
+		var readErr error
+		page, readErr = client.GetWorkflowExecutionRawHistoryV2(call, retry.request)
+		return readErr
+	}); err != nil {
+		return 0, err
+	}
+	if !proto.Equal(page, retry.page) {
+		return 0, fmt.Errorf("replacement source changed raw event 3 page: %v vs %v", page, retry.page)
+	}
+	newEpoch, next, err := pollCheckpoint(ctx)
+	if err != nil || newEpoch <= epoch || next < offline || next > p.blocked.Load() || p.unsafe.Load() {
+		return 0, fmt.Errorf("replacement epoch=%d cursor=%d offline=%d blocked=%d: %v", newEpoch, next, offline, p.blocked.Load(), err)
+	}
+	fmt.Printf("raw source %s->%s pid=%d->%d epoch=%d->%d cursor=%d offline=%d reopened=%d blocked=%d\n", from, to, old.Process.Pid, cmd.Process.Pid, epoch, newEpoch, cursor, offline, next, p.blocked.Load())
+	return next, nil
 }

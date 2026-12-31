@@ -302,7 +302,7 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("DISPLACED_COLD") == "true" || os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "" || os.Getenv("FAILBACK_PREDELIVERY") == "true")
-	if offset == 0 && os.Getenv("FAILBACK_REVERSE_RECEIVER") != "" {
+	if offset == 0 && (os.Getenv("FAILBACK_REVERSE_RECEIVER") != "" || os.Getenv("RAW_SOURCE_RESTART") == "true") {
 		isolateHistory = true
 	}
 	if offset == 1000 && (os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" || os.Getenv("READER_RESUME") == "true" || os.Getenv("READER_OWNER") == "true" || os.Getenv("RAW_RESTART") == "true") {
@@ -482,6 +482,9 @@ func globalRestore() (err error) {
 				}
 				standby.terminal = relay.terminal
 				standby.terminal.pending = make(chan rawRetry)
+				if os.Getenv("RAW_SOURCE_RESTART") == "true" {
+					standby.terminal.source = active
+				}
 			}
 		}
 		if duplicate {
