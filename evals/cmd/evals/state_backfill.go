@@ -19,6 +19,7 @@ import (
 	replication "go.temporal.io/api/replication/v1"
 	"go.temporal.io/api/serviceerror"
 	wf "go.temporal.io/api/workflowservice/v1"
+	serverenums "go.temporal.io/server/api/enums/v1"
 	versions "go.temporal.io/server/api/history/v1"
 	hs "go.temporal.io/server/api/historyservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
@@ -173,19 +174,45 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		if err != nil {
 			return err
 		}
+		db := &workerCluster{restoreCluster: standby}
+		if _, err := db.sql(ctx, `CREATE TABLE outgoing_tasks(data bytea);
+CREATE FUNCTION observe_outgoing_task() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO outgoing_tasks VALUES (NEW.data); RETURN NEW; END $$;
+CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW EXECUTE FUNCTION observe_outgoing_task();`); err != nil {
+			return err
+		}
 		before := relay.stateReads.Load()
-		for range 2 {
-			err := send(state)
-			if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
-				if status.Code(err) != codes.Unimplemented || status.Convert(err).Message() != "unsupported remote snapshot close" || relay.stateReads.Load() != before {
-					return fmt.Errorf("expected guarded outgoing snapshot without a fetch: %v", err)
+		rustReceiver := os.Getenv("RESTORE_RUST_PEERS") == "receiver"
+		if rustReceiver {
+			for label, mutate := range map[string]func(*pb.WorkflowMutableState){
+				"missing": func(bad *pb.WorkflowMutableState) { delete(bad.SignalInfos, 5) },
+				"empty":   func(bad *pb.WorkflowMutableState) { bad.SignalInfos[5].RequestId = "" },
+				"nil":     func(bad *pb.WorkflowMutableState) { bad.SignalInfos[5].RequestId = uuid.Nil.String() },
+				"batch":   func(bad *pb.WorkflowMutableState) { bad.SignalInfos[5].InitiatedEventBatchId++ },
+				"event":   func(bad *pb.WorkflowMutableState) { bad.SignalInfos[5].InitiatedEventId++ },
+				"version": func(bad *pb.WorkflowMutableState) { bad.SignalInfos[5].Version++ },
+				"extra":   func(bad *pb.WorkflowMutableState) { bad.SignalInfos[6] = bad.SignalInfos[5] },
+				"count":   func(bad *pb.WorkflowMutableState) { bad.ExecutionInfo.SignalExternalCount++ },
+			} {
+				bad := proto.Clone(state).(*pb.WorkflowMutableState)
+				mutate(bad)
+				if err := send(bad); status.Code(err) != codes.InvalidArgument || relay.stateReads.Load() != before {
+					return fmt.Errorf("expected %s evidence rejection without fetch: %v", label, err)
 				}
 				if rows, err := snapshotStorage(ctx, ns, sender); err != nil || rows != "" {
-					return fmt.Errorf("guarded outgoing snapshot wrote rows %q: %v", rows, err)
+					return fmt.Errorf("%s evidence wrote rows %q: %v", label, rows, err)
 				}
-				continue
 			}
-			if err != nil {
+		}
+		for replay := range 2 {
+			if replay == 1 && rustReceiver {
+				bad := proto.Clone(state).(*pb.WorkflowMutableState)
+				bad.SignalInfos[5].RequestId = uuid.NewString()
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected changed outgoing UUID rejection: %v", err)
+				}
+			}
+			if err := send(state); err != nil {
 				return err
 			}
 			if err := verify(sender, events, 1); err != nil {
@@ -194,6 +221,17 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			stored, err := read(ctx, target, sender)
 			if err != nil || len(stored.GetSignalInfos()) != 1 || !proto.Equal(stored.SignalInfos[5], state.SignalInfos[5]) || relay.stateReads.Load() != before+1 {
 				return fmt.Errorf("outgoing signal changed on replay: %v %v", stored.GetSignalInfos(), err)
+			}
+		}
+		rows, err := db.sql(ctx, `SELECT encode(data,'hex') FROM outgoing_tasks`)
+		if err != nil {
+			return err
+		}
+		for _, row := range strings.Fields(rows) {
+			data, err := hex.DecodeString(row)
+			var task pb.TransferTaskInfo
+			if err != nil || proto.Unmarshal(data, &task) != nil || (task.RunId == sender.RunId && task.TaskType == serverenums.TASK_TYPE_TRANSFER_SIGNAL_EXECUTION) {
+				return fmt.Errorf("unexpected standby transfer: %v %v", &task, err)
 			}
 		}
 		if _, err := read(ctx, target, destination); status.Code(err) != codes.NotFound {

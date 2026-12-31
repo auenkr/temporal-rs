@@ -19,6 +19,7 @@ use temporal_proto::temporal::api::history::v1::{
     history_event::Attributes,
 };
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
+use temporal_proto::temporal::server::api::persistence::v1::SignalInfo;
 use uuid::Uuid;
 
 use super::*;
@@ -42,8 +43,18 @@ impl MutableState {
     pub fn apply_events(
         &mut self,
         request_id: &str,
+        history: Vec<Vec<Stored<HistoryEvent>>>,
+        new_run: NewRun,
+    ) -> Result<Option<Self>> {
+        self.apply_events_with_closed_signal(request_id, history, new_run, None)
+    }
+
+    pub(crate) fn apply_events_with_closed_signal(
+        &mut self,
+        request_id: &str,
         mut history: Vec<Vec<Stored<HistoryEvent>>>,
         new_run: NewRun,
+        closed_signal: Option<&SignalInfo>,
     ) -> Result<Option<Self>> {
         let mut new_run_id = String::new();
         let last = history.len().saturating_sub(1);
@@ -51,7 +62,7 @@ impl MutableState {
             if index == last {
                 new_run_id.clone_from(&new_run.run_id);
             }
-            self.apply_batch(request_id, batch, &mut new_run_id)?;
+            self.apply_batch(request_id, batch, &mut new_run_id, closed_signal)?;
         }
         let new_state = if new_run.history.is_empty() {
             None
@@ -69,6 +80,7 @@ impl MutableState {
         request_id: &str,
         batch: &mut [Stored<HistoryEvent>],
         new_run_id: &mut String,
+        closed_signal: Option<&SignalInfo>,
     ) -> Result<()> {
         let [first, ..] = &*batch else {
             return Err(Error::internal("encounter history size being zero"));
@@ -87,6 +99,18 @@ impl MutableState {
         self.execution_info.last_running_clock = last.task_id;
 
         for event in batch {
+            if let Some(signal) = closed_signal
+                && event.event_type() == EventType::SignalExternalWorkflowExecutionInitiated
+            {
+                if signal.initiated_event_id != event.event_id
+                    || signal.initiated_event_batch_id != batch_id
+                    || signal.version != event.version
+                {
+                    return Err(Error::invalid_argument("snapshot signal initiation mismatch"));
+                }
+                self.apply_signal_external_initiated(batch_id, event, signal.request_id.clone());
+                continue;
+            }
             self.apply_event(request_id, batch_id, event, new_run_id)?;
         }
         Ok(())
