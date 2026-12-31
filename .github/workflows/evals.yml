@@ -77,6 +77,14 @@ on:
         description: Force History health threshold violations during history_handoff
         type: boolean
         default: false
+      matching_scale_crash:
+        description: Kill the child owner during matching_hosts managed drain
+        type: boolean
+        default: false
+      matching_scale_down:
+        description: Drain four partitions to one across matching_hosts owners
+        type: boolean
+        default: false
       matching_dispatch_raw:
         description: Compare raw workflow dispatch on matching_dispatch or across two processes on matching_hosts
         type: boolean
@@ -282,6 +290,15 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Select managed partition drain
+        if: inputs.matching_scale_down || inputs.matching_scale_crash
+        run: |
+          test "$EVALS_SCENARIO" = matching_hosts
+          test "${{ inputs.matching_dispatch_raw }}" != true
+          test "${{ inputs.matching_trace }}" != true
+          echo MATCHING_SCALE_DOWN=true >> "$GITHUB_ENV"
+          echo MATCHING_SCALE_CRASH=${{ inputs.matching_scale_crash }} >> "$GITHUB_ENV"
+          echo DYNAMIC_CONFIG=config/matching-scale-down.yaml >> "$GITHUB_ENV"
       - name: Select raw workflow dispatch controls
         if: inputs.matching_dispatch_raw
         run: |

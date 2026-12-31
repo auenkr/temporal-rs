@@ -30,7 +30,7 @@ import (
 
 func MatchingHosts(peer *cluster.Cluster, scenario string) Scenario {
 	return Scenario{Name: scenario, Once: true, Run: func(ctx context.Context, e *Env) error {
-		if scenario == "matching_cancel_fanout" {
+		if scenario == "matching_cancel_fanout" || os.Getenv("MATCHING_SCALE_DOWN") == "true" {
 			return e.matchingHosts(ctx, peer, false, "")
 		}
 		if scenario == "matching_eviction" {
@@ -232,6 +232,41 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 	before, err := awaitMatchingRows(ctx, id, name, runs, seen)
 	if err != nil {
 		return err
+	}
+	if os.Getenv("MATCHING_SCALE_DOWN") == "true" {
+		var failover func(*matching.PollWorkflowTaskQueueRequest) error
+		if os.Getenv("MATCHING_SCALE_CRASH") == "true" {
+			failover = func(req *matching.PollWorkflowTaskQueueRequest) error {
+				pid, err := peer.CrashCanaryService("matching")
+				if err != nil {
+					return err
+				}
+				bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				if _, err := hosts[second].PollWorkflowTaskQueue(bounded, req); status.Code(err) != codes.Unavailable {
+					return fmt.Errorf("poll after SIGKILL of %d expected Unavailable: %v", pid, err)
+				}
+				fmt.Println("SIGKILL during drain", pid, "poll unavailable", req.PollerId)
+				delete(hosts, second)
+				if err := membership(1); err != nil {
+					return err
+				}
+				if err := e.Cluster.WaitHistoryMatching(ctx, 1); err != nil {
+					return err
+				}
+				return eventually(ctx, 30*time.Second, func() error {
+					for i := range owners {
+						addr, err := route(name, i, enums.TASK_QUEUE_TYPE_WORKFLOW)
+						if err != nil || addr != primary {
+							return fmt.Errorf("partition %d expected survivor, got %q: %v", i, addr, err)
+						}
+						owners[i] = addr
+					}
+					return nil
+				})
+			}
+		}
+		return e.scaleDown(ctx, id, name, hosts, &owners, runs, before, failover)
 	}
 	split := owners
 	peerClient := hosts[second]

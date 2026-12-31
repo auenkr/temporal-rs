@@ -32,16 +32,20 @@ import (
 var MatchingDispatch = Scenario{Name: "matching_dispatch", Run: matchingDispatch}
 
 func matchingDispatch(ctx context.Context, env *Env) error {
-	if err := dispatchBacklog(ctx, env, false); err != nil {
+	if err := dispatchBacklog(ctx, env, "weighted"); err != nil {
 		return fmt.Errorf("weighted queue: %w", err)
 	}
-	if err := dispatchBacklog(ctx, env, true); err != nil {
+	if err := dispatchBacklog(ctx, env, "per-key"); err != nil {
 		return fmt.Errorf("per-key limits: %w", err)
+	}
+	if err := dispatchBacklog(ctx, env, "resume"); err != nil {
+		return fmt.Errorf("resume weighted key limits: %w", err)
 	}
 	return nil
 }
 
-func dispatchBacklog(ctx context.Context, env *Env, perKey bool) error {
+func dispatchBacklog(ctx context.Context, env *Env, mode string) error {
+	perKey, resume := mode != "weighted", mode == "resume"
 	const total = 72
 	const pollers = 4
 	service := env.Client.WorkflowService()
@@ -58,6 +62,12 @@ func dispatchBacklog(ctx context.Context, env *Env, perKey bool) error {
 		config.UpdateFairnessKeyRateLimitDefault = &workflowservice.UpdateTaskQueueConfigRequest_RateLimitUpdate{
 			RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: 3}, Reason: "independent key budgets",
 		}
+	}
+	if resume {
+		// A present zero pauses dispatch. Reverse the task-supplied weights
+		// to distinguish override precedence from ordinary weighted ordering.
+		config.UpdateQueueRateLimit.RateLimit.RequestsPerSecond = 0
+		config.SetFairnessWeightOverrides = map[string]float32{"L": 3, "H": 1}
 	}
 	updated, err := service.UpdateTaskQueueConfig(ctx, config)
 	if err != nil {
@@ -108,7 +118,7 @@ func dispatchBacklog(ctx context.Context, env *Env, perKey bool) error {
 		if index%2 == 1 {
 			key, weight = "H", 3
 		}
-		if perKey {
+		if perKey && !resume {
 			weight = 1
 		}
 		activity := fmt.Sprintf("%s-%d", key, index)
@@ -167,6 +177,65 @@ func dispatchBacklog(ctx context.Context, env *Env, perKey bool) error {
 			}
 		}()
 	}
+	if resume {
+		if err := eventually(ctx, 10*time.Second, func() error {
+			r, err := service.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
+				Namespace: env.Namespace, TaskQueue: queue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			})
+			if err != nil {
+				return err
+			}
+			seen := make(map[string]bool)
+			for _, p := range r.GetPollers() {
+				seen[p.Identity] = true
+			}
+			for i := range pollers {
+				if !seen[fmt.Sprintf("dispatch-%d", i)] {
+					return fmt.Errorf("waiting for poller %d at zero RPS", i)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		select {
+		case early := <-results:
+			return fmt.Errorf("poll ended at zero RPS: activity %q error %v", early.task.GetActivityId(), early.err)
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+		if err := checkScale(total); err != nil {
+			return err
+		}
+		change := &workflowservice.UpdateTaskQueueConfigRequest{
+			Namespace: env.Namespace, TaskQueue: queue.Name, TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			Identity: "dispatch-resume", UpdateQueueRateLimit: &workflowservice.UpdateTaskQueueConfigRequest_RateLimitUpdate{
+				RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: 100}, Reason: "release waiting polls",
+			},
+		}
+		start := time.Now()
+		r, err := service.UpdateTaskQueueConfig(ctx, change)
+		if err != nil {
+			return err
+		}
+		c := r.GetConfig()
+		weights := c.GetFairnessWeightOverrides()
+		if c.GetQueueRateLimit().GetRateLimit().GetRequestsPerSecond() != 100 || weights["L"] != 3 || weights["H"] != 1 ||
+			!proto.Equal(c.GetFairnessKeysRateLimitDefault(), keyLimit) {
+			return fmt.Errorf("resume lost rate or key settings: %v", c)
+		}
+		select {
+		case first := <-results:
+			if first.at.Before(start) || first.err != nil {
+				return fmt.Errorf("invalid first delivery after resume: delay %v error %v", first.at.Sub(start), first.err)
+			}
+			fmt.Println("four waiting polls at zero RPS, first delivery after resume", first.at.Sub(start))
+			results <- first
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("waiting polls did not resume after queue rate update")
+		}
+	}
 	var deliveries []delivery
 	for range total {
 		result := <-results
@@ -195,9 +264,19 @@ func dispatchBacklog(ctx context.Context, env *Env, perKey bool) error {
 	prefix := order.String()[:total/2]
 	heavy := strings.Count(prefix, "H")
 	fmt.Printf("dispatch perKey=%t order=%s H=%d/36 span=%s\n", perKey, order.String(), heavy, elapsed)
+	if resume && (heavy < 4 || heavy > 14) {
+		return fmt.Errorf("expected L override to dominate competitive prefix %s", prefix)
+	}
 	if perKey {
 		for key, stamps := range times {
 			span := stamps[len(stamps)-1].Sub(stamps[0])
+			if resume && key == "L" {
+				if span < 2*time.Second || span > 6*time.Second {
+					return fmt.Errorf("36 deliveries for overridden key L at 9 RPS took %s", span)
+				}
+				fmt.Println("36 deliveries at overridden 9 RPS took", span)
+				continue
+			}
 			if span < 9*time.Second || span > 16*time.Second {
 				return fmt.Errorf("36 deliveries for key %s at 3 RPS took %s", key, span)
 			}
