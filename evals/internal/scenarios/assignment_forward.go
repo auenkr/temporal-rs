@@ -87,16 +87,59 @@ func (c *redirectChild) coldSibling(ctx context.Context) (*redirectChild, error)
 		return nil, fmt.Errorf("evict partition 2: %w", err)
 	}
 	fmt.Printf("redirect queue=%s evicted partition 2 previously_loaded=%t\n", c.race.queue, unloaded.WasLoaded)
+	if err := c.requireCold(ctx, 2); err != nil {
+		return nil, err
+	}
+	sibling := *c
+	sibling.name = "/_sys/" + c.race.queue + "/2"
+	return &sibling, nil
+}
+
+func (c *redirectChild) requireCold(ctx context.Context, id int32) error {
+	part := &queue.TaskQueuePartition{
+		TaskQueue: c.race.queue, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW,
+		PartitionId: &queue.TaskQueuePartition_NormalPartitionId{NormalPartitionId: id},
+	}
 	info, err := c.client.DescribeTaskQueuePartition(ctx, &matching.DescribeTaskQueuePartitionRequest{
 		NamespaceId: c.namespaceID, TaskQueuePartition: part, OnlyIfLoaded: true,
 		Versions: &tq.TaskQueueVersionSelection{Unversioned: true},
 	})
 	if info != nil || status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "partition was not loaded" {
-		return nil, fmt.Errorf("expected cold partition 2 before first poll, got %v %v", info, err)
+		return fmt.Errorf("expected cold partition %d before first poll, got %v %v", id, info, err)
 	}
-	sibling := *c
-	sibling.name = "/_sys/" + c.race.queue + "/2"
-	return &sibling, nil
+	return nil
+}
+
+func (c *redirectChild) crashWithRedirect(ctx context.Context, e *Env, next, workflow string) (string, error) {
+	before, version, err := c.race.snapshot(ctx)
+	if err != nil {
+		return "", err
+	}
+	if version != 5 {
+		return "", fmt.Errorf("expected persisted replacement version 5, got %d", version)
+	}
+	if err := c.rootTask(ctx, workflow); err != nil {
+		return "", err
+	}
+	previous := e.Cluster.PIDs()["matching"]
+	if err := e.Cluster.CrashService("matching"); err != nil {
+		return "", err
+	}
+	offline, _, err := c.race.snapshot(ctx)
+	if err != nil {
+		return "", err
+	}
+	if offline != before {
+		return "", fmt.Errorf("redirect state changed during SIGKILL of Matching %d", previous)
+	}
+	if err := c.rootTask(ctx, workflow); err != nil {
+		return "", err
+	}
+	if err := e.Cluster.StartMatchingReplacement(ctx, next, previous); err != nil {
+		return "", err
+	}
+	fmt.Printf("redirect SIGKILL queue=%s workflow=%s receiver=%s persisted version=%d\n", c.race.queue, workflow, next, version)
+	return before, c.rootTask(ctx, workflow)
 }
 
 func (c *redirectChild) checkColdDelivery(ctx context.Context, before string, version int64) error {

@@ -27,6 +27,14 @@ func BuildHandoff(original, focus string) Scenario {
 				return fmt.Errorf("takeover by %s: %w", next, err)
 			}
 		}
+		if focus == "build_forward" {
+			// Repeat the ownership directions on fresh queues without any eviction.
+			for _, next := range []string{original, cluster.Go, original} {
+				if err := buildTakeover(ctx, e, next, "build_forward_crash"); err != nil {
+					return fmt.Errorf("redirect crash takeover by %s: %w", next, err)
+				}
+			}
+		}
 		return nil
 	}}
 }
@@ -119,7 +127,7 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 	}
 	var version int64
 	var staleRedirect []byte
-	if focus == "build_forward" {
+	if focus == "build_forward" || focus == "build_forward_crash" {
 		child, err = openRedirectChild(ctx, e, race)
 		if err != nil {
 			return err
@@ -146,7 +154,13 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 			}
 		}
 	}
-	if focus == "build_ack" {
+	var crashSnapshot string
+	if focus == "build_forward_crash" {
+		crashSnapshot, err = child.crashWithRedirect(ctx, e, next, queued.GetID())
+		if err != nil {
+			return err
+		}
+	} else if focus == "build_ack" {
 		if err := race.loseAcknowledgment(ctx, e, next); err != nil {
 			return err
 		}
@@ -176,6 +190,18 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 	}
 	if err := deliver(queue, "a2", old, true); err != nil {
 		return err
+	}
+	if focus == "build_forward_crash" {
+		if err := child.requireCold(ctx, 1); err != nil {
+			return err
+		}
+		if err := deliver(race.queue, "canary", queued, true); err != nil {
+			return fmt.Errorf("first child poll after crash: %w", err)
+		}
+		if err := child.checkColdDelivery(ctx, crashSnapshot, 5); err != nil {
+			return err
+		}
+		return race.checkEdges(ctx, e, map[string]string{race.winner: "bridge", "bridge": "canary"})
 	}
 	if focus == "build_redirect" || child != nil {
 		if child != nil {
