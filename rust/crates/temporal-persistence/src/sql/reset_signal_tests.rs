@@ -977,4 +977,28 @@ async fn sql_conflict_rollback() {
         }
         std::fs::write(gate.with_extension("done"), []).unwrap();
     }
+    let (mut key, _, fixture) = continue_fixture(201, 10, 0);
+    let predecessor = key.run_id.clone();
+    let successor = fixture.new_workflow_snapshot.unwrap().run_id;
+    for step in 0..8 {
+        let gate = dir.join((200 + step).to_string());
+        wait_for_gate(&gate.with_extension("start")).await;
+        key.run_id = if (1..=3).contains(&step) {
+            predecessor.clone()
+        } else {
+            successor.clone()
+        };
+        key.archetype_id = workflow_archetype_id();
+        match step {
+            0 => {
+                key.archetype_id = UNSPECIFIED_ARCHETYPE_ID;
+                let error = store.delete_current_workflow_execution(&key).await.unwrap_err();
+                assert_eq!(error.go_type_name(), "serviceerror.Internal");
+                assert_eq!(error.to_string(), "ArchetypeID not specified");
+            }
+            1 | 4 | 5 => store.delete_current_workflow_execution(&key).await.unwrap(),
+            _ => store.delete_workflow_execution(&key).await.unwrap(),
+        }
+        std::fs::write(gate.with_extension("done"), []).unwrap();
+    }
 }

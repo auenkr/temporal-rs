@@ -764,7 +764,7 @@ impl ExecutionStore for SqlExecutionStore {
     /// Leaves the record alone if a newer run took it over.
     async fn delete_current_workflow_execution(&self, request: &WorkflowKeyRequest) -> Result<()> {
         let run_id = uuid_bytes::parse(&request.run_id)?;
-        Ok(current_key(request)?.delete(&self.db, run_id).await?)
+        current_key(request)?.delete(&self.db, run_id).await
     }
 
     async fn get_current_execution(

@@ -119,6 +119,7 @@ func runWorkflowStore(t *testing.T, plugin string) {
 		lost, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn, loseAck: true}, logger, serializer)
 		require.NoError(t, err)
 		lostUpdate(t, db, store, lost, seed)
+		deleteRuns(t, db, store, seed)
 		return
 	}
 	if os.Getenv("STALE_WRITES") == "true" {
