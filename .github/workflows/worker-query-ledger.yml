@@ -1,5 +1,8 @@
 name: Query ledger via Temporal service APIs
 on:
+  push:
+    branches: [t3/appointy-batch-progress-reporting]
+    paths: [.github/workflows/worker-query-ledger.yml]
   workflow_dispatch:
     inputs:
       child_progress:
@@ -52,7 +55,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          if [[ "${{ inputs.child_progress }}" == true ]]; then
+          if [[ "${{ github.event_name == 'push' || inputs.child_progress }}" == true ]]; then
             test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
             cp worker/testdata/batch_child_test.go cmd/evals/
             gofmt -d cmd/evals/batch_child_test.go
