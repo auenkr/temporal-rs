@@ -85,7 +85,7 @@ func checkTransferRetryTimer(ctx context.Context, ns, id string, start *schedule
 
 // The original History has exited with a synced claim. Let Go advance the
 // paused schedule without allowing the outstanding transfer to dispatch.
-func advanceClaimSource(ctx context.Context, env *Env, ns, id, root string, pending *schedulespb.BufferedStart) error {
+func advanceClaimSource(ctx context.Context, env *Env, ns, id, root string, pending *schedulespb.BufferedStart, targets int) error {
 	version := func() (int64, error) {
 		row, err := executionRows(ctx, ns, id, root, `SELECT db_record_version FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid);`)
 		if err != nil {
@@ -145,7 +145,7 @@ func advanceClaimSource(ctx context.Context, env *Env, ns, id, root string, pend
 		return fmt.Errorf("Go patch changed transfer %d: %v", task.GetTaskId(), err)
 	}
 	fmt.Printf("scheduler claim advanced source=%s transfer=%d versions=%d->%d\n", root, task.GetTaskId(), before, after)
-	return schedulerTargetCount(ctx, ns, id, 0)
+	return schedulerTargetCount(ctx, ns, id, targets)
 }
 
 // Lose the response inside the start client, before the Invoker classifies
@@ -264,7 +264,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 					}
 					fmt.Printf("scheduler claim crashed pid=%d reserved=%s targets=%d\n", pid, reserved, count)
 					if os.Getenv("SCHEDULER_CLAIM_ADVANCE") == "1" {
-						if err := advanceClaimSource(ctx, env, ns, id, root, previous); err != nil {
+						if err := advanceClaimSource(ctx, env, ns, id, root, previous, count); err != nil {
 							return fmt.Errorf("advance claimed transfer: %w", err)
 						}
 					}
