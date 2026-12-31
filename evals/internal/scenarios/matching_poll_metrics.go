@@ -107,7 +107,7 @@ type drainingPoll struct {
 	result      <-chan error
 }
 
-func (c *pollClient) drainPollPeer(ctx context.Context, peer *cluster.Cluster, root, child matching.MatchingServiceClient, ns string) ([]drainingPoll, error) {
+func (c *pollClient) drainPollPeer(ctx context.Context, peer *cluster.Cluster, root, child matching.MatchingServiceClient, ns string, drainStart *time.Time) ([]drainingPoll, error) {
 	bounded, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	var polls []drainingPoll
@@ -135,6 +135,7 @@ func (c *pollClient) drainPollPeer(ctx context.Context, peer *cluster.Cluster, r
 		default:
 		}
 	}
+	*drainStart = time.Now()
 	if err := peer.StopService("matching"); err != nil {
 		return nil, err
 	}
@@ -296,29 +297,27 @@ func scrapePollMetrics(ctx context.Context, role string) (map[string]*dto.Metric
 
 // The resolver can report the new root while the child's cached connection
 // is still backing off. Only the child fetches user data in this namespace.
-func (c *pollClient) waitForRootConnection(ctx context.Context) error {
-	return eventually(ctx, 30*time.Second, func() error {
-		families, err := scrapePollMetrics(ctx, "root")
-		if err != nil {
-			return err
-		}
-		for _, sample := range families["service_requests"].GetMetric() {
-			var namespace, operation string
-			for _, label := range sample.GetLabel() {
-				switch label.GetName() {
-				case "namespace":
-					namespace = label.GetValue()
-				case "operation":
-					operation = label.GetValue()
-				}
-			}
-			if namespace == strings.ReplaceAll(c.namespace, "-", "_") && operation == "GetTaskQueueUserData" && sample.GetCounter().GetValue() > 0 {
-				fmt.Println("replacement root received child user data request", namespace)
-				return nil
+func (c *pollClient) checkRootConnection(ctx context.Context) error {
+	families, err := scrapePollMetrics(ctx, "root")
+	if err != nil {
+		return err
+	}
+	for _, sample := range families["service_requests"].GetMetric() {
+		var namespace, operation string
+		for _, label := range sample.GetLabel() {
+			switch label.GetName() {
+			case "namespace":
+				namespace = label.GetValue()
+			case "operation":
+				operation = label.GetValue()
 			}
 		}
-		return fmt.Errorf("no child user data request reached the replacement root for %s", c.namespace)
-	})
+		if namespace == strings.ReplaceAll(c.namespace, "-", "_") && operation == "GetTaskQueueUserData" && sample.GetCounter().GetValue() > 0 {
+			fmt.Println("replacement root received child user data request", namespace)
+			return nil
+		}
+	}
+	return fmt.Errorf("no child user data request reached the replacement root for %s", c.namespace)
 }
 
 // Require positive observations on the baseline too. Compare timer sample counts
