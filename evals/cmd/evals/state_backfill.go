@@ -165,8 +165,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
-	outgoingRetry := tail == "signal-retry"
-	outgoingChain := tail == "signal-continued" || outgoingRetry
+	outgoingUnlimited := tail == "signal-unlimited"
+	outgoingTimeout := tail == "signal-timeout"
+	outgoingRetry := tail == "signal-retry" || outgoingUnlimited
+	outgoingChain := tail == "signal-continued" || outgoingRetry || outgoingTimeout
 	standalone := tail == "signal-outgoing" || tail == "signal-mixed" || tail == "signal-failed"
 	var destination *common.WorkflowExecution
 	var initialDestination *history.History
@@ -191,6 +193,23 @@ CREATE TRIGGER observe_signal AFTER INSERT ON signal_info_maps FOR EACH ROW EXEC
 CREATE FUNCTION observe_outgoing_task() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN INSERT INTO outgoing_tasks VALUES (NEW.data); RETURN NEW; END $$;
 CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW EXECUTE FUNCTION observe_outgoing_task();`); err != nil {
+			return err
+		}
+	}
+	if outgoingTimeout {
+		runID, err := uuid.Parse(destination.RunId)
+		if err != nil {
+			return err
+		}
+		if _, err := activeDB.sql(ctx, fmt.Sprintf(`CREATE TABLE held_signals(data bytea);
+CREATE FUNCTION hold_signal() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO held_signals VALUES (NEW.data);
+  DELETE FROM transfer_tasks WHERE shard_id=NEW.shard_id AND task_id=NEW.task_id;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER hold_signal AFTER INSERT ON transfer_tasks FOR EACH ROW
+WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_signal();`, runID.String())); err != nil {
 			return err
 		}
 	}
@@ -497,7 +516,9 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 		{"retry", []int{2, 0, 1}}, {"continue", []int{2, 0, 1}},
 		{"retry", []int{2, 1, 0}}, {"continue", []int{2, 1, 0}},
 	}
-	if cancelRetry {
+	if outgoingTimeout {
+		scenarios = []delivery{{"continue", []int{0}}, {"continue", []int{0, 1}}, {"continue", []int{1, 0}}}
+	} else if cancelRetry {
 		scenarios = append(scenarios, delivery{"continue", []int{3, 1, 2, 0}})
 	} else if finite {
 		scenarios = nil
@@ -548,6 +569,8 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 			kind = "continue-" + strings.TrimSuffix(tail, "-tail")
 			if outgoingRetry {
 				kind = "retry"
+			} else if outgoingTimeout {
+				kind = "timeout-root"
 			} else if cron || tail == "timeout-root" || expiry {
 				kind = tail
 			}
@@ -569,11 +592,15 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 		checkSignals := func(item *snapshotRun, state *pb.WorkflowMutableState) error {
 			if outgoingChain {
 				pending := state.GetSignalInfos()[5]
-				if outgoingRetry {
+				if outgoingRetry || (outgoingTimeout && len(chain) > 1) {
 					info := state.GetExecutionInfo()
 					start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
 					policy := start.GetRetryPolicy()
-					if !info.GetHasRetryPolicy() || info.Attempt != start.Attempt || info.RetryMaximumAttempts != int32(len(chain)) ||
+					limit := int32(len(chain))
+					if outgoingUnlimited {
+						limit = 0
+					}
+					if !info.GetHasRetryPolicy() || info.Attempt != start.Attempt || info.RetryMaximumAttempts != limit ||
 						!proto.Equal(info.RetryInitialInterval, policy.GetInitialInterval()) || info.RetryBackoffCoefficient != policy.GetBackoffCoefficient() {
 						return fmt.Errorf("retry metadata mismatch for %s", item.run.RunId)
 					}
@@ -767,7 +794,9 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 	const chainReads = 2 * (2*2 + 6*3)
 	if focusedTail {
 		wantReads := int32(chainReads / 2)
-		if cancelRetry {
+		if outgoingTimeout {
+			wantReads = 5
+		} else if cancelRetry {
 			wantReads = 2*2 + 6*3 + 4
 		} else if finite {
 			wantReads = 2*2 + 4*5 + 4*7
@@ -786,6 +815,27 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 			return fmt.Errorf("unexpected %s history reads %d", tail, relay.stateReads.Load()-baseReads)
 		}
 		if outgoingChain {
+			if outgoingTimeout {
+				rows, err := activeDB.sql(ctx, `SELECT encode(data,'hex') FROM held_signals`)
+				if err != nil {
+					return err
+				}
+				remaining := map[string]bool{}
+				for _, run := range outgoingIDs {
+					remaining[run] = true
+				}
+				for _, row := range strings.Fields(rows) {
+					data, err := hex.DecodeString(row)
+					var task pb.TransferTaskInfo
+					if err != nil || proto.Unmarshal(data, &task) != nil || !remaining[task.RunId] || task.TargetRunId != destination.RunId || task.TaskType != serverenums.TASK_TYPE_TRANSFER_SIGNAL_EXECUTION || task.ScheduledEventId != 5 {
+						return fmt.Errorf("unexpected held transfer: %v %v", &task, err)
+					}
+					delete(remaining, task.RunId)
+				}
+				if len(remaining) != 0 {
+					return fmt.Errorf("missing held transfers: %v", remaining)
+				}
+			}
 			if err := checkTransfers(); err != nil {
 				return err
 			}
@@ -1314,7 +1364,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 	}
 	if kind == "retry" || retryChild {
 		req.RetryPolicy.MaximumAttempts = int32(size)
-		if unlimitedChild {
+		if unlimitedChild || os.Getenv("SNAPSHOT_TOKEN_CASE") == "signal-unlimited" {
 			req.RetryPolicy.MaximumAttempts = 0
 		}
 	}
@@ -1490,12 +1540,21 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 		if terminate || cronTimer || rootTimeout || (childTimeout && !requested) || (index == size-1 && (kind == "continue-timeout" || expiry || listed)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
 			count := 3
-			if startedTask {
+			if startedTask || destination != nil {
 				task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
 				if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) || len(task.GetTaskToken()) == 0 {
 					return nil, fmt.Errorf("%s poll %v: %v", kind, item.run, err)
 				}
 				count = 5
+				if destination != nil {
+					attrs := &command.SignalExternalWorkflowExecutionCommandAttributes{Namespace: name, Execution: destination, SignalName: item.run.RunId}
+					signal := &command.Command{CommandType: enums.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION,
+						Attributes: &command.Command_SignalExternalWorkflowExecutionCommandAttributes{SignalExternalWorkflowExecutionCommandAttributes: attrs}}
+					if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken, Commands: []*command.Command{signal}}); err != nil {
+						return nil, err
+					}
+					count = 6
+				}
 			}
 			if terminate {
 				if delayed {
@@ -1523,7 +1582,12 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			if err != nil {
 				return nil, err
 			}
-			if startedTask {
+			if destination != nil {
+				init := item.events.Events[4].GetSignalExternalWorkflowExecutionInitiatedEventAttributes()
+				if init.GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(init.WorkflowExecution, destination) || init.SignalName != item.run.RunId || item.events.Events[5].GetWorkflowExecutionTimedOutEventAttributes() == nil {
+					return nil, fmt.Errorf("invalid pending timeout history: %v", item.events)
+				}
+			} else if startedTask {
 				started := item.events.Events[2].GetWorkflowTaskStartedEventAttributes()
 				failed := item.events.Events[3].GetWorkflowTaskFailedEventAttributes()
 				if started.GetScheduledEventId() != 2 || failed.GetScheduledEventId() != 2 || failed.GetStartedEventId() != 3 || failed.GetCause() != enums.WORKFLOW_TASK_FAILED_CAUSE_FORCE_CLOSE_COMMAND {

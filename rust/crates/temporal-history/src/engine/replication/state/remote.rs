@@ -38,6 +38,7 @@ enum RootBatch {
     CronExhausted,
     CronNonRetryable,
     OutgoingResult,
+    OutgoingTimeout,
     OutgoingClosed,
     Closed,
 }
@@ -546,9 +547,9 @@ fn child_retry_start(start: &WorkflowExecutionStartedEventAttributes) -> bool {
     start.parent_workflow_execution.is_some() && retry_start(start)
 }
 
-fn outgoing_retry_start(start: &WorkflowExecutionStartedEventAttributes) -> bool {
+fn outgoing_retry_start(start: &WorkflowExecutionStartedEventAttributes, timeout: bool) -> bool {
     start.parent_workflow_execution.is_none()
-        && application_failure(start.continued_failure.as_ref())
+        && timeout_retry_start(start) == timeout
         && retry_start(start)
 }
 
@@ -1043,13 +1044,22 @@ impl WorkflowApi {
             && successor == (info.attempt > 1);
         let retry_cancel = child_retry && successor && info.cancel_requested;
         let outgoing_retry = info.signal_external_count != 0 && info.has_retry_policy;
+        let outgoing_timeout = info.signal_external_count != 0 && timed_out;
         let outgoing = if info.signal_external_count != 0 || !snapshot.signal_infos.is_empty() {
             let continued = linked && status == WorkflowExecutionStatus::ContinuedAsNew;
             let completed = !linked && status == WorkflowExecutionStatus::Completed;
-            let valid_run = if outgoing_retry {
-                limit > 1
+            let valid_run = if outgoing_timeout {
+                last.event_id == 6
+                    && before_execution_deadline(info)
+                    && ((!info.has_retry_policy && !chain && info.attempt == 1)
+                        || (limit > 1
+                            && info.attempt > 0
+                            && successor == (info.attempt > 1)
+                            && (timeout_retry || exhausted)))
+            } else if outgoing_retry {
+                (limit == 0 || limit > 1)
                     && info.attempt > 0
-                    && info.attempt <= limit
+                    && (limit == 0 || info.attempt <= limit)
                     && successor == (info.attempt > 1)
                     && ((linked && status == WorkflowExecutionStatus::Failed && attempts_left)
                         || (completed && successor))
@@ -1275,7 +1285,25 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if phase == RootBatch::OutgoingResult {
+                phase = if outgoing_timeout && phase == RootBatch::RunTimeout {
+                    RootBatch::TaskStart.validate(&batch, status, last.event_id, "")?
+                } else if phase == RootBatch::OutgoingTimeout {
+                    let result = RootBatch::RunTimeout.validate(
+                        &batch,
+                        status,
+                        last.event_id,
+                        &info.new_execution_run_id,
+                    )?;
+                    let want = if exhausted {
+                        RootBatch::Exhausted
+                    } else {
+                        RootBatch::Closed
+                    };
+                    if result != want {
+                        return Err(Error::invalid_argument("unexpected outgoing timeout"));
+                    }
+                    RootBatch::OutgoingClosed
+                } else if phase == RootBatch::OutgoingResult {
                     let invalid = || Error::invalid_argument("invalid outgoing signal result");
                     let [ack, schedule] = batch.as_slice() else {
                         return Err(invalid());
@@ -1321,7 +1349,13 @@ impl WorkflowApi {
                             return Err(Error::invalid_argument("invalid outgoing initiation"));
                         };
                         RootBatch::outgoing_signal(done, signal, info, namespace.name())?;
-                        RootBatch::OutgoingResult
+                        if outgoing_timeout {
+                            RootBatch::OutgoingTimeout
+                        } else {
+                            RootBatch::OutgoingResult
+                        }
+                    } else if outgoing_timeout {
+                        return Err(Error::invalid_argument("missing outgoing timeout batch"));
                     } else {
                         phase.outgoing_close(&batch, info, namespace.name())?
                     }
@@ -1407,7 +1441,7 @@ impl WorkflowApi {
             }
         }
         let failed_cron = cron && status == WorkflowExecutionStatus::Failed;
-        let failure = if failed_cron || failed_child || (outgoing_retry && linked) {
+        let failure = if failed_cron || failed_child || (outgoing_retry && linked && !timed_out) {
             let batch = batches.last().expect("validated history");
             let close = batch.last().expect("validated close");
             let attrs = WorkflowExecutionFailedEventAttributes::of(close)?;
@@ -1462,7 +1496,7 @@ impl WorkflowApi {
         let plain_cancel = cancellation && !retry_cancel && !cron_cancel;
         if outgoing_retry
             && (!matching_retry_policy(info, start)
-                || (successor && !outgoing_retry_start(start))
+                || (successor && !outgoing_retry_start(start, timed_out))
                 || (!successor && !valid_timeout_root(start, info))
                 || (linked && cron_retry_state(start, failure) != RetryState::InProgress))
         {
@@ -1507,7 +1541,7 @@ impl WorkflowApi {
                 return Err(Error::invalid_argument("snapshot retry types mismatch"));
             }
         }
-        if deadline_timeout || non_retryable || cron_timeout {
+        if deadline_timeout || non_retryable || cron_timeout || outgoing_timeout {
             let close = batches.last().and_then(|batch| batch.last());
             if start.workflow_execution_expiration_time != info.workflow_execution_expiration_time
                 || close.and_then(|event| event.event_time) != info.close_time
@@ -1558,7 +1592,7 @@ impl WorkflowApi {
             }
             let follows_retry = |next: &WorkflowExecutionStartedEventAttributes| {
                 let valid = if outgoing_retry {
-                    outgoing_retry_start(next)
+                    outgoing_retry_start(next, timed_out)
                 } else {
                     child_retry_start(next) && valid_child_parent(info, next)
                 };
@@ -1767,6 +1801,12 @@ impl WorkflowApi {
                     }
                     WorkflowExecutionStatus::TimedOut if child_retry => {
                         valid_child_parent(previous, start)
+                            && matching_retry_policy(previous, start)
+                            && retry_after_timeout(previous, start)
+                    }
+                    WorkflowExecutionStatus::TimedOut if outgoing_retry => {
+                        outgoing_timeout
+                            && previous.parent_workflow_id.is_empty()
                             && matching_retry_policy(previous, start)
                             && retry_after_timeout(previous, start)
                     }
