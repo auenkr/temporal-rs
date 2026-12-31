@@ -597,17 +597,19 @@ impl WorkflowApi {
             let state = lease.state().expect("loaded");
             let matches = state.execution_state().run_id == current.run_id
                 && first_run_id(shard.as_ref(), state).await? == current.run_id
-                && state.scheduler_registration_matches(
-                    &request_id,
-                    &request.completion_callbacks,
-                )?;
+                && state
+                    .scheduler_registration_matches(&request_id, &request.completion_callbacks)?;
             lease.release()?;
             pointer.release()?;
             if !matches {
                 return Err(Error::invalid_argument("scheduler registration mismatch"));
             }
             if grant {
-                super::scheduler_grant::verify_claim(&input.namespace_id, &workflow_id, &request_id)?;
+                super::scheduler_grant::verify_claim(
+                    &input.namespace_id,
+                    &workflow_id,
+                    &request_id,
+                )?;
                 eprintln!("scheduler grant replay {request_id} {}", current.run_id);
             }
             shard.assert_ownership().await?;

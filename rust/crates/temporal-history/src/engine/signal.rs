@@ -234,9 +234,10 @@ impl WorkflowApi {
                     .starts_with("chain-reverse-retry-limit-")
                     && first.is_empty()
                     && cancel.namespace == state.namespace().name()
-                    && cancel.workflow_execution.as_ref().is_some_and(|execution| {
-                        execution.run_id == state.execution_state().run_id
-                    })
+                    && cancel
+                        .workflow_execution
+                        .as_ref()
+                        .is_some_and(|execution| execution.run_id == state.execution_state().run_id)
                     && req.external_workflow_execution.is_none()
                     && !req.child_workflow_only
                 {

@@ -74,9 +74,9 @@ pub(super) fn verify_claim(namespace: &str, workflow: &str, request: &str) -> Re
     let decision = api::StartWorkflowExecutionRequest::decode(bytes.as_slice())
         .map_err(|_| Error::internal("invalid scheduler decision"))?;
     if decision.namespace_id != namespace
-        || !decision.start_request.is_some_and(|start| {
-            start.workflow_id == workflow && start.request_id == request
-        })
+        || !decision
+            .start_request
+            .is_some_and(|start| start.workflow_id == workflow && start.request_id == request)
     {
         return Err(Error::invalid_argument("scheduler claim mismatch"));
     }

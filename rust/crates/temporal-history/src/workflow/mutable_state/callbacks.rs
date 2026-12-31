@@ -90,7 +90,8 @@ impl MutableState {
         let mut root =
             temporal_chasm::component_ref::ComponentRef::deserialize(&token.component_ref)?;
         root.execution_last_update = None;
-        let canonical = temporal_chasm::nexus::generate_callback(root.serialize(), request_id, true);
+        let canonical =
+            temporal_chasm::nexus::generate_callback(root.serialize(), request_id, true);
         Ok(callbacks == [canonical])
     }
 
