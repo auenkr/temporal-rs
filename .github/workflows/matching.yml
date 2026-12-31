@@ -88,9 +88,54 @@ jobs:
           REFERENCE_CASES="$RUNNER_TEMP/cases.jsonl" cargo test -p temporal-matching \
             --test reference -- --ignored --nocapture
 
+  # The Go harness selects BACKLOG_DB only when it launches the test binary.
+  backlog-build:
+    if: ${{ !inputs.telemetry }}
+    name: Build shared Matching backlog node
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      archive: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.pack.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          shared-key: backlog
+      - name: Build the Rust side
+        working-directory: rust
+        run: &build-backlog |
+          rustup toolchain install --no-self-update
+          cargo test -p temporal-matching --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "temporal_matching"
+            and .profile.test) | .executable' "$RUNNER_TEMP/build.json")
+          test -x "$binary"
+          echo "BACKLOG_NODE_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Package the backlog node
+        id: pack
+        continue-on-error: true
+        run: |
+          zstd -1 "$BACKLOG_NODE_BINARY" -o "$RUNNER_TEMP/backlog.zst"
+          echo "digest=$(sha256sum "$BACKLOG_NODE_BINARY" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        if: steps.pack.outcome == 'success'
+        continue-on-error: true
+        with:
+          name: matching-backlog-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/backlog.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
   # Go and Rust backlogs that own the same queue in turn.
   backlog:
-    if: ${{ !inputs.telemetry }}
+    needs: backlog-build
+    if: ${{ !cancelled() && !inputs.telemetry }}
     name: backlog on ${{ matrix.database }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -105,24 +150,57 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - name: Start the database
+      - name: Start the database alongside tool setup
         if: matrix.database != 'sqlite'
-        run: docker compose up --detach --wait ${{ matrix.database }}
+        env:
+          DATABASE: ${{ matrix.database }}
+        run: |
+          (
+            status=0
+            docker compose up --detach --wait "$DATABASE" || status=$?
+            echo "$status" > "$RUNNER_TEMP/compose.exit.tmp"
+            mv "$RUNNER_TEMP/compose.exit.tmp" "$RUNNER_TEMP/compose.exit"
+          ) </dev/null >"$RUNNER_TEMP/compose.log" 2>&1 &
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        id: download
+        if: needs.backlog-build.result == 'success' && needs.backlog-build.outputs.archive != '' && needs.backlog-build.outputs.digest != ''
+        continue-on-error: true
+        with:
+          artifact-ids: ${{ needs.backlog-build.outputs.archive }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/backlog
+      - name: Verify the shared backlog node
+        id: verify
+        if: steps.download.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.backlog-build.outputs.digest }}
+        run: |
+          binary="$RUNNER_TEMP/backlog/node"
+          zstd -d "$RUNNER_TEMP/backlog/backlog.zst" -o "$binary"
+          echo "$EXPECTED  $binary" | sha256sum --check
+          chmod +x "$binary"
+          "$binary" --ignored --list --exact backlog::tests::interop::node | grep -Fx 'backlog::tests::interop::node: test'
+          echo "BACKLOG_NODE_BINARY=$binary" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.verify.outcome != 'success'
         with:
           workspaces: rust
       - name: Build the Rust side
+        if: steps.verify.outcome != 'success'
         working-directory: rust
+        run: *build-backlog
+      - name: Require a healthy database
+        if: matrix.database != 'sqlite'
         run: |
-          rustup toolchain install --no-self-update
-          cargo test -p temporal-matching --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
-          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "temporal_matching"
-            and .profile.test) | .executable' "$RUNNER_TEMP/build.json")
-          echo "BACKLOG_NODE_BINARY=$binary" >> "$GITHUB_ENV"
+          trap 'cat "$RUNNER_TEMP/compose.log"' EXIT
+          timeout 600 bash -c 'until test -f "$RUNNER_TEMP/compose.exit"; do sleep 1; done'
+          test "$(cat "$RUNNER_TEMP/compose.exit")" = 0
       - name: Test
         run: |
           set -o pipefail

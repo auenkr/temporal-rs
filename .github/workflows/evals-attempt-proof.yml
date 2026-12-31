@@ -26,6 +26,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PROOF_SHA: ${{ inputs.reuse_sha }}
         run: python3 .github/scripts/test_reuse_ci.py
+      - name: Check binary uploads follow the lanes and cache producers stay active
+        run: |
+          ruby -ryaml - <<'RUBY'
+          jobs = YAML.load_file('.github/workflows/evals-matrix.yml').fetch('jobs')
+          guard = jobs.fetch('lane').fetch('if')
+          abort 'unexpected lane condition' unless guard == '$' + "{{ !(inputs.cache_only && github.event_name == 'push' && github.ref == 'refs/heads/main') }}"
+          %w[go rust].each do |name|
+            job = jobs.fetch(name)
+            abort "conditional build job: #{name}" if job.key?('if')
+            steps = job.fetch('steps')
+            upload = steps.last
+            abort "missing binary upload: #{name}" unless upload.fetch('uses').start_with?('actions/upload-artifact@') && upload.dig('with', 'name') == "bin-#{name}"
+            abort "upload condition differs: #{name}" unless upload.fetch('if') == guard
+            abort "conditional build step: #{name}" if steps[0...-1].any? { |step| step.key?('if') }
+          end
+          puts 'Both binary uploads follow the lane guard. Build and cache steps remain unconditional.'
+          RUBY
   lane:
     if: inputs.reuse_sha == ''
     name: ${{ matrix.control }}
