@@ -169,7 +169,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 691e59af92cb67ed1c9a1e13fa3ff3fec4828fb7
+          ref: 326d80b1ecfaf0379d69da029b6b57ecf05672f0
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -203,6 +203,8 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo build --locked -p temporal-server --bin temporal-server
+          cargo test --locked -p temporal-history --lib workflow::update::tests::limit_ | tee "$RUNNER_TEMP/update-size.log"
+          grep -F "limit_includes_go_map_entries_in_pending_updates ... ok" "$RUNNER_TEMP/update-size.log"
       - working-directory: evals
         run: |
           set -o pipefail
