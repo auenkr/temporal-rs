@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	enums "go.temporal.io/api/enums/v1"
 	history "go.temporal.io/api/history/v1"
@@ -285,7 +286,11 @@ func TestRegisteredGlobalLive(t *testing.T) {
 		}
 	}
 	// Go startup backfills zero shard counts. Exercise the live cache on both owners.
+	db, err := pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:5432/temporal_glive_"+kind+"?sslmode=disable")
+	require.NoError(t, err)
+	defer db.Close(ctx)
 	seedTargetClusters(t, ctx, "temporal_glive_"+kind)
+	stored := migrationSnapshot(t, ctx, db, "seeded")
 	time.Sleep(3 * time.Second)
 	checkTargets := func() {
 		for _, queue := range []string{def, primitives.MigrationShardedActivityTQ} {
@@ -295,6 +300,7 @@ func TestRegisteredGlobalLive(t *testing.T) {
 		}
 	}
 	checkTargets()
+	require.Equal(t, stored, migrationSnapshot(t, ctx, db, phase))
 	require.NoError(t, c.StopService("worker"))
 	require.NoError(t, c.StartService(ctx, "worker"))
 	restarted := c.PIDs()
@@ -308,7 +314,24 @@ func TestRegisteredGlobalLive(t *testing.T) {
 	phase = "restart"
 	expectedCounts = map[string]int32{"evals-migration-west": 32, "evals-migration-zero": 4, "evals-migration-negative": -3}
 	checkTargets()
-	require.Len(t, rows, 31)
+	require.Equal(t, stored, migrationSnapshot(t, ctx, db, phase))
+	require.NoError(t, c.StopService("worker"))
+	interrupted := interruptMigrationStartup(t, ctx, db, bins[kind], kind, env)
+	require.Equal(t, stored, migrationSnapshot(t, ctx, db, "interrupted"))
+	require.NoError(t, c.StartService(ctx, "worker"))
+	retry := c.PIDs()
+	require.NotEqual(t, interrupted, retry["worker"])
+	require.NotEqual(t, restarted["worker"], retry["worker"])
+	for _, peer := range []string{"frontend", "history", "matching"} {
+		require.Equal(t, pids[peer], retry[peer])
+	}
+	path, err = verifiedExecutable(retry["worker"], kind)
+	require.NoError(t, err)
+	t.Logf("retry worker pid=%d exe=%s", retry["worker"], path)
+	phase = "retry"
+	checkTargets()
+	require.Equal(t, stored, migrationSnapshot(t, ctx, db, phase))
+	require.Len(t, rows, 39)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "trace"), []byte(strings.Join(rows, "\n")+"\n"), 0600))
 	require.NoError(t, c.StopService("worker"))
 }

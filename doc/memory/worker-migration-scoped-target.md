@@ -58,3 +58,20 @@ Missing and negative targets kept their exact non-retryable failures.
 Both second-page failure tests passed, as did Rust's failed-refresh and
 replacement test. The runner passed 13 cluster tests and 13 Worker tests
 with one ignored Worker test. The branch retains the runner's formatting.
+
+## PostgreSQL persistence and interrupted startup
+
+From a06071d12, capture the exact bytes, encoding, version and decoded count
+of the three disposable target registrations at seed, after live dispatch,
+after clean restart, after startup interruption and after retry. Compare within
+each database because the generated cluster IDs differ across owners.
+The remote zero must remain a persisted zero even when the activity returns
+four. West must retain 32 and the negative target must retain -3.
+
+After stopping the Worker, hold an exclusive lock on the disposable cluster
+metadata table. Require a new connection blocked by this transaction on a
+single-cluster GET, excluding the running peers' periodic list queries.
+Check that the Worker listener is closed, verify and reap the exact child
+with SIGKILL, then roll back the lock and start a fresh Worker. Keep the
+original Go peers and driver alive. This tests interruption before the initial
+GET completes, separately from the second-page failure injection above.
