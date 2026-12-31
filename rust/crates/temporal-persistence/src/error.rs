@@ -219,8 +219,17 @@ impl From<PersistenceError> for ServiceError {
                 Self::data_loss(msg)
             }
             E::DeadlineExceeded(_) => Self::deadline_exceeded(msg),
-            E::Joined { .. }
-            | E::InvalidPersistenceRequest(_)
+            // serviceerror.ToStatus uses the first typed cause in errors.Join
+            // order and replaces its message with the complete joined text.
+            E::Joined { primary, secondary } => {
+                let first = Self::from(*primary);
+                if matches!(first.kind(), temporal_common::error::ErrorKind::Unknown) {
+                    Self::from(*secondary).with_message(msg)
+                } else {
+                    first.with_message(msg)
+                }
+            }
+            E::InvalidPersistenceRequest(_)
             | E::AppendHistoryTimeout(_)
             | E::CurrentWorkflowConditionFailed(_)
             | E::WorkflowConditionFailed { .. }

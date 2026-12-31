@@ -51,7 +51,9 @@ fn joined_task_error(error: &PersistenceError) -> Option<ServiceError> {
     use PersistenceError as P;
     fn find(error: &P, matches: fn(&P) -> bool) -> Option<&P> {
         match error {
-            P::Joined { primary, secondary } => find(primary, matches).or_else(|| find(secondary, matches)),
+            P::Joined { primary, secondary } => {
+                find(primary, matches).or_else(|| find(secondary, matches))
+            }
             _ => matches(error).then_some(error),
         }
     }
