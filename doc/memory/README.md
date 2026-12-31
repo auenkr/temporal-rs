@@ -12,6 +12,7 @@ Read this directory before starting work; update it before finishing. One topic 
 - [persistence.md](persistence.md): store status by entity, differences from Go, how the stores are tested
 - [namespace.md](namespace.md): namespace registry and cluster metadata, for all services
 - [m8-namespace-replication.md](m8-namespace-replication.md): consumer and executor of namespace replication tasks, DLQ, differences from Go
+- [Namespace DLQ generation and rollback](namespace-dlq-generation.md) — allocation choices, mixed writers and rollout constraints
 - [searchattribute.md](searchattribute.md): names, types and values of search attributes, mappers, validator
 - [client.md](client.md): clients of the services: how to use them, routing, differences from Go
 - [chasm.md](chasm.md): CHASM persisted format, Rust design of the component tree, steps of the port
