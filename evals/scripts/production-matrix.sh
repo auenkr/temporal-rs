@@ -136,14 +136,14 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_pending_patch || ${EVALS_SCENARIO:-} == s
     # One Rust leader and one Rust replacement across the two owner pairs.
     # A blocked sender may see its transfer more than once.
     grep -rh 'scheduler shadow ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-shadow.txt" |
-      awk '/scheduler shadow/ {
+      awk -v expected="$((2 * ITERATIONS))" '/scheduler shadow/ {
         if ($4 != "true") bad = 1
         if ($3 == "waiting") waiting++
         if ($3 == "transfer") sent[$5]++
         if ($3 == "retired") retired[$5]++
       } END {
         for (id in sent) if (retired[id] != 1) bad = 1
-        exit (bad || !waiting || length(sent) != 2 || length(retired) != 2)
+        exit (bad || !waiting || length(sent) != expected || length(retired) != expected)
       }'
   fi
   for label in baseline rust_history; do

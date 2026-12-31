@@ -331,15 +331,23 @@ impl WorkflowApi {
         super::child::require_active(state, shard.as_ref())?;
         #[cfg(feature = "eval-scheduler-chain")]
         if let Ok(invoker) = state.scheduler_invoker_state()
-            && invoker.buffered_starts.iter().any(|b| {
-                !b.run_id.is_empty() && b.completed.is_none() && b.has_callback
-            })
-            && invoker.buffered_starts.iter().any(|b| {
-                b.run_id.is_empty() && b.attempt == -1 && b.completed.is_none()
-            })
+            && invoker
+                .buffered_starts
+                .iter()
+                .any(|b| !b.run_id.is_empty() && b.completed.is_none() && b.has_callback)
+            && invoker
+                .buffered_starts
+                .iter()
+                .any(|b| b.run_id.is_empty() && b.attempt == -1 && b.completed.is_none())
         {
-            let idle = matches!(state.resolve_scheduler_transfer(&shard.services().metrics), Ok(None));
-            scheduler_marker!("scheduler shadow waiting {idle} {}", task.workflow_key.run_id);
+            let idle = matches!(
+                state.resolve_scheduler_transfer(&shard.services().metrics),
+                Ok(None)
+            );
+            scheduler_marker!(
+                "scheduler shadow waiting {idle} {}",
+                task.workflow_key.run_id
+            );
         }
         if !state.process_scheduler_timer(task.visibility_time, &shard.services().metrics)? {
             return lease.release();
@@ -677,7 +685,7 @@ impl WorkflowApi {
         if c.destination.is_empty() {
             let retired = state
                 .resolve_scheduler_transfer(&shard.services().metrics)
-                .is_ok_and(|next| next.is_none_or(|p| !p.matches(&task.workflow_key, c, &request)));
+                .is_ok_and(|next| next.is_none_or(|p| p.request_id() != request.request_id));
             scheduler_marker!("scheduler shadow retired {retired} {}", request.request_id);
         }
         lease
