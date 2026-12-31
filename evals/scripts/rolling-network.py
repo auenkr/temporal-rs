@@ -45,6 +45,7 @@ async def frames(reader, writer, requests, downstream):
                 if key.startswith("commit-"):
                     print("hold", key, port, peer, time.time_ns() // 1000, flush=True)
                     marker = pathlib.Path(sys.argv[4]) / key
+                    marker.with_suffix(".held").touch()
                     for _ in range(800):
                         if marker.exists():
                             break
@@ -106,6 +107,29 @@ async def serve(namespace, delay):
             accept, address, port if namespace else port + 10000))
     print("ready", address, flush=True)
     await asyncio.gather(*(server.serve_forever() for server in servers))
+
+
+def restart_report(root):
+    proof = json.loads((root / "restart.json").read_text())
+    row = proof["sample"]
+    events = []
+    for line in (root.parents[1] / "relay.log").read_text().splitlines():
+        if line.startswith(("send ", "reset ", "hold ")):
+            action, key, port, peer, stamp, *identity = line.split()
+            if key != row["RequestID"]:
+                continue
+            if action == "send":
+                assert identity == [row["ID"], row["Run"]], line
+            events.append((action, int(port), int(stamp)))
+    old, new = (7233, 9233) if root.parent.name in ("a", "c") else (9233, 7233)
+    assert [e[0] for e in events] == ["send", "hold", "reset", "send"], events
+    assert [e[1] for e in events] == [old, old, old, new], events
+    sent, held, reset, retry = [e[2] for e in events]
+    assert sent <= held < row["ObservedUS"] < reset < proof["stopping"]
+    assert proof["stopping"] < proof["reloaded"] < retry < proof["ack"]
+    assert row["CommittedEvent"] > 0 and row["Signals"] == 1
+    print(root, "durable", old, new, "restart-read-us", proof["reloaded"]-proof["stopping"],
+          "retry-ack-us", proof["ack"]-retry)
 
 
 def report(root):
@@ -210,7 +234,9 @@ def summarize(root, phase, slots, indices=(0, 1, 2)):
     print(root, phase, len(slots), "p95/p99 us", values)
 
 
-if sys.argv[1] == "report":
+if sys.argv[1] == "restart":
+    restart_report(pathlib.Path(sys.argv[2]))
+elif sys.argv[1] == "report":
     report(pathlib.Path(sys.argv[2]))
 else:
     asyncio.run(serve(sys.argv[1] == "namespace", sys.argv[2] == "sleep"))

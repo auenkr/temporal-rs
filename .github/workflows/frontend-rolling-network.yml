@@ -14,8 +14,12 @@ on:
         description: Confirm signal through replacement before resetting old connection
         type: boolean
         default: false
+      history_restart:
+        description: Restart pinned History between response loss and retry
+        type: boolean
+        default: false
   push:
-    branches: [wip/frontend-commit-5898a8888]
+    branches: [wip/frontend-history-5b98e517e]
     paths:
       - .github/workflows/frontend-rolling-network.yml
       - evals/scripts/rolling-network.py
@@ -38,7 +42,8 @@ jobs:
       ROLLING_VETH: '1'
       ROLLING_INTERRUPT: ${{ inputs.interrupt && '1' || '0' }}
       ROLLING_RESET: ${{ inputs.reset && '1' || '0' }}
-      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss) && '1' || '0' }}
+      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart) && '1' || '0' }}
+      ROLLING_HISTORY: ${{ (github.event_name == 'push' || inputs.history_restart) && '1' || '0' }}
       EVALS_UNMODIFIED_GO: '1'
       SQL_HOST: 127.0.0.1
       SQL_PORT: 5432
@@ -112,6 +117,12 @@ jobs:
             mkdir -p "$RESULTS"
             frontend_databases "frontend_rolling${ROLLING_PAIR:+_$ROLLING_PAIR}" "$arm"
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            if [[ "$ROLLING_HISTORY" == 1 ]]; then
+              go test ./cmd/evals -count=1 -v -timeout 8m -run '^TestFrontendCommittedHistoryRestart$' 2>&1 | tee "$RESULTS/test.log"
+              grep -F 'history-restart old=' "$RESULTS/test.log"
+              python3 scripts/rolling-network.py restart "$RESULTS" | tee "$RESULTS/timing.txt"
+              continue
+            fi
             go test ./cmd/evals -count=1 -v -timeout 8m -run '^TestFrontendRollingLoad$' 2>&1 | tee "$RESULTS/test.log"
             grep -F 'matched signals=224' "$RESULTS/test.log"
             jq -e 'length == 480 and (map(.Run) | unique | length) == 480 and all(.[]; .Signals == 1)' "$RESULTS/ledger.json"

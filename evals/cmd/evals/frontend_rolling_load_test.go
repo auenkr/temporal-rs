@@ -80,6 +80,28 @@ func (s *rollingSample) handover(ctx context.Context, ns string, peers []client.
 		}
 	}
 	replacement := peers[old+1]
+	if err := s.observeCommit(ctx, replacement); err != nil {
+		return err
+	}
+	err = <-done
+	var unavailable *serviceerror.Unavailable
+	if !errors.As(err, &unavailable) && status.Code(err) != codes.Unavailable {
+		return fmt.Errorf("expected lost response for %s, got %v", s.ID, err)
+	}
+	s.Retried[1] = true
+	_, err = replacement.WorkflowService().SignalWorkflowExecution(ctx, req, grpc.Peer(socket))
+	return err
+}
+
+func (s *rollingSample) observeCommit(ctx context.Context, replacement client.Client) error {
+	if err := s.readSignal(ctx, replacement); err != nil {
+		return err
+	}
+	marker := filepath.Join(os.Getenv("RESULTS"), "..", "..", s.RequestID)
+	return os.WriteFile(marker, []byte(s.Run), 0600)
+}
+
+func (s *rollingSample) readSignal(ctx context.Context, replacement client.Client) error {
 	it := replacement.GetWorkflowHistory(ctx, s.ID, s.Run, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	for it.HasNext() {
 		event, err := it.Next()
@@ -97,18 +119,91 @@ func (s *rollingSample) handover(ctx context.Context, ns string, peers []client.
 		return fmt.Errorf("missing committed signal on %s", s.ID)
 	}
 	s.ObservedUS = time.Now().UnixMicro()
-	marker := filepath.Join(os.Getenv("RESULTS"), "..", "..", s.RequestID)
-	if err := os.WriteFile(marker, []byte(s.Run), 0600); err != nil {
+	return nil
+}
+
+func committedHistoryRestart(ctx context.Context, c *cluster.Cluster, ns, out string, source, target client.Client) error {
+	s := rollingSample{ID: ns + "-000", RequestID: "commit-" + uuid.NewString()}
+	run, err := source.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: s.ID, TaskQueue: ns, WorkflowExecutionTimeout: 3 * time.Minute,
+		WorkflowIDReusePolicy: enums.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
+	}, rollingWorkflow)
+	if err != nil {
+		return err
+	}
+	s.Run = run.GetRunID()
+	req := &wf.SignalWorkflowExecutionRequest{
+		Namespace: ns, WorkflowExecution: &common.WorkflowExecution{WorkflowId: s.ID, RunId: s.Run},
+		SignalName: "release", RequestId: s.RequestID,
+	}
+	attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := source.WorkflowService().SignalWorkflowExecution(attempt, req)
+		done <- err
+	}()
+	held := filepath.Join(out, "..", "..", s.RequestID+".held")
+	for {
+		if _, err := os.Stat(held); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		select {
+		case <-attempt.Done():
+			return attempt.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := s.observeCommit(attempt, target); err != nil {
 		return err
 	}
 	err = <-done
 	var unavailable *serviceerror.Unavailable
 	if !errors.As(err, &unavailable) && status.Code(err) != codes.Unavailable {
-		return fmt.Errorf("expected lost response for %s, got %v", s.ID, err)
+		return fmt.Errorf("expected lost response, got %v", err)
 	}
-	s.Retried[1] = true
-	_, err = replacement.WorkflowService().SignalWorkflowExecution(ctx, req, grpc.Peer(socket))
-	return err
+	before := c.PIDs()
+	stopping := time.Now().UnixMicro()
+	if err := c.SwapHistory(ctx, cluster.Go); err != nil {
+		return err
+	}
+	after := c.PIDs()
+	for role, pid := range before {
+		if (pid != after[role]) != (role == "history") {
+			return fmt.Errorf("unexpected process transition %v -> %v", before, after)
+		}
+	}
+	reloaded := rollingSample{ID: s.ID, Run: s.Run}
+	if err := reloaded.readSignal(ctx, target); err != nil {
+		return err
+	}
+	if reloaded.CommittedEvent != s.CommittedEvent {
+		return fmt.Errorf("reloaded signal %d, expected %d", reloaded.CommittedEvent, s.CommittedEvent)
+	}
+	retry, finish := context.WithTimeout(ctx, 5*time.Second)
+	defer finish()
+	if _, err := target.WorkflowService().SignalWorkflowExecution(retry, req); err != nil {
+		return err
+	}
+	ack := time.Now().UnixMicro()
+	// Keep the run open until both sends finish, regardless of restart duration.
+	w := worker.New(target, ns, worker.Options{})
+	w.RegisterWorkflow(rollingWorkflow)
+	if err := w.Start(); err != nil {
+		return err
+	}
+	defer w.Stop()
+	if err := s.verifyOutcome(ctx, target, 4000000, 180000000); err != nil {
+		return err
+	}
+	fmt.Printf("history-restart old=%d new=%d event=%d signals=%d\n", before["history"], after["history"], s.CommittedEvent, s.Signals)
+	data, err := json.Marshal(map[string]any{"sample": s, "stopping": stopping, "reloaded": reloaded.ObservedUS, "ack": ack})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(out, "restart.json"), data, 0600)
 }
 
 func (s *rollingSample) drive(ctx context.Context, origin, due time.Time, ns string, peers []client.Client, phase *atomic.Int32) error {
@@ -178,6 +273,10 @@ func (s *rollingSample) drive(ctx context.Context, origin, due time.Time, ns str
 }
 
 func (s *rollingSample) verify(ctx context.Context, sdk client.Client) error {
+	return s.verifyOutcome(ctx, sdk, 7500000, 30000000)
+}
+
+func (s *rollingSample) verifyOutcome(ctx context.Context, sdk client.Client, minUS, maxUS int64) error {
 	var got string
 	if err := sdk.GetWorkflow(ctx, s.ID, s.Run).Get(ctx, &got); err != nil {
 		return err
@@ -216,13 +315,24 @@ func (s *rollingSample) verify(ctx context.Context, sdk client.Client) error {
 			s.LifetimeUS = e.EventTime.AsTime().Sub(started).Microseconds()
 		}
 	}
-	if got != s.ID || starts != 1 || s.Signals != 1 || timers != 1 || fired != 1 || completed != 1 || s.LifetimeUS < 7500000 || s.LifetimeUS > 30000000 {
+	if got != s.ID || starts != 1 || s.Signals != 1 || timers != 1 || fired != 1 || completed != 1 || s.LifetimeUS < minUS || s.LifetimeUS > maxUS {
 		return fmt.Errorf("unexpected history %+v result=%q starts=%d timers=%d/%d completed=%d", s, got, starts, timers, fired, completed)
 	}
 	return nil
 }
 
 func TestFrontendRollingLoad(t *testing.T) {
+	frontendRollingFixture(t, false)
+}
+
+func TestFrontendCommittedHistoryRestart(t *testing.T) {
+	if os.Getenv("ROLLING_HISTORY") != "1" || os.Getenv("ROLLING_COMMIT") != "1" || os.Getenv("ROLLING_VETH") != "1" {
+		t.Skip("dedicated History restart fixture")
+	}
+	frontendRollingFixture(t, true)
+}
+
+func frontendRollingFixture(t *testing.T, restart bool) {
 	if os.Getenv("ROLLING_LOAD") != "1" {
 		t.Skip("dedicated Actions fixture")
 	}
@@ -303,6 +413,19 @@ func TestFrontendRollingLoad(t *testing.T) {
 	defer goSDK.Close()
 	nextSDK := dial(secondary)
 	defer nextSDK.Close()
+	if restart {
+		if !slices.Contains([]string{"a", "b", "c", "d"}, pair) {
+			t.Fatal("History restart requires paired stores")
+		}
+		source, target := goSDK, nextSDK
+		if pair == "b" || pair == "d" {
+			source, target = nextSDK, goSDK
+		}
+		check(committedHistoryRestart(ctx, c, ns, out, source, target))
+		_, err = verifiedExecutable(cmd.Process.Pid, candidate)
+		check(err)
+		return
+	}
 	startWorker := func(sdk client.Client) func() {
 		w := worker.New(sdk, ns, worker.Options{StickyScheduleToStartTimeout: time.Second})
 		w.RegisterWorkflow(rollingWorkflow)
