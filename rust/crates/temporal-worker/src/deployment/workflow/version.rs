@@ -533,7 +533,8 @@ async fn install_registration(ctx: &Context, handle: &Handle) {
                 let routing = args.routing_config.clone();
                 let (legacy, request) = {
                     let mut v = state(&apply);
-                    if routing.is_some() && !v.revisioned
+                    if routing.is_some()
+                        && !v.revisioned
                         && (!v.legacy_registration || v.data.status() != Status::Inactive)
                     {
                         return Err(unsupported("legacy async registration"));

@@ -36,9 +36,13 @@ fn validate_poll(state: &State, name: &str, args: &Poll) -> Result<(), Error> {
     let continuing = state.revision == 1
         && state.scoped.is_some()
         && !state.deleted
-        && state.data.versions.get(&versions::to_string_v31(Some(v))).is_some_and(|summary| {
-            summary.status == Status::Inactive as i32 && summary.compute_config.is_none()
-        });
+        && state
+            .data
+            .versions
+            .get(&versions::to_string_v31(Some(v)))
+            .is_some_and(|summary| {
+                summary.status == Status::Inactive as i32 && summary.compute_config.is_none()
+            });
     if !continuing {
         ready(state)?;
     }
