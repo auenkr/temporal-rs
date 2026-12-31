@@ -16,3 +16,8 @@ the limit, so the whole [2,1] batch must follow in the same response.
 Check complete events against the forward-verified baseline and require
 exhaustion. Look for relayed=true in phases 2 and 3. This covers closed
 single-branch PostgreSQL history only.
+
+[Actions run 53033242228](https://github.com/auenkr/temporal-rs/actions/runs/53033242228)
+passed at 442b420c5. Both lanes logged relayed=true in phases 2 and 3
+and exhausted=true on all three resized reads. No runtime change was needed.
+The temporary push trigger was removed after verification.
