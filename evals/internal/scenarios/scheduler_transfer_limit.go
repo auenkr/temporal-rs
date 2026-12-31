@@ -44,7 +44,7 @@ func checkTransferLimit(ctx context.Context, env *Env, original string, run func
 	switch outcome {
 	case "failure":
 		status = enumspb.WORKFLOW_EXECUTION_STATUS_FAILED
-	case "cancellation":
+	case "cancellation", "external_cancel":
 		status = enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED
 	case "timeout":
 		status = enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT
@@ -231,13 +231,48 @@ func checkTransferLimit(ctx context.Context, env *Env, original string, run func
 	}
 
 	env.Cluster.LoseStartResponse = false
+	w := resetWorkflow{env: env, id: pending.WorkflowId, queue: s.Action.GetStartWorkflow().TaskQueue.Name}
+	if outcome == "external_cancel" {
+		if err := run(original, func(_ schedulerpb.SchedulerServiceClient) error {
+			if err := check(0, true); err != nil {
+				return err
+			}
+			_, err := env.Client.WorkflowService().RequestCancelWorkflowExecution(ctx, &workflowservice.RequestCancelWorkflowExecutionRequest{
+				Namespace: env.Namespace, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: w.id, RunId: target},
+				Identity: "exhausted-client", RequestId: uuid.NewString(), Reason: "after retirement",
+			})
+			if err != nil {
+				return err
+			}
+			return check(0, true)
+		}); err != nil {
+			return fmt.Errorf("external cancellation request: %w", err)
+		}
+	}
 	for phase, owner := range []string{original, original, cluster.Go} {
 		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 			if err := check(0, true); err != nil {
 				return err
 			}
 			if phase == 0 {
-				w := resetWorkflow{env: env, id: pending.WorkflowId, queue: s.Action.GetStartWorkflow().TaskQueue.Name}
+				if outcome == "external_cancel" {
+					events, err := w.history(ctx, target)
+					if err != nil {
+						return err
+					}
+					requests := 0
+					for _, event := range events {
+						if a := event.GetWorkflowExecutionCancelRequestedEventAttributes(); a != nil {
+							if a.GetIdentity() != "exhausted-client" || a.GetCause() != "after retirement" {
+								return fmt.Errorf("unexpected cancellation request: %v", a)
+							}
+							requests++
+						}
+					}
+					if requests != 1 {
+						return fmt.Errorf("target %s has %d cancellation requests after restart", target, requests)
+					}
+				}
 				if err := closeExhaustedTarget(ctx, w, target, id, status); err != nil {
 					return err
 				}

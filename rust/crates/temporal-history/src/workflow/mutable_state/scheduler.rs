@@ -47,6 +47,16 @@ pub(crate) struct ResolvedTransfer {
 
 #[cfg(feature = "eval-scheduler-chain")]
 impl ResolvedTransfer {
+    pub(crate) fn bind(
+        self,
+        owner: &WorkflowKey,
+        queued: &crate::tasks::Chasm,
+        request: &StartWorkflowExecutionRequest,
+    ) -> Option<StartWorkflowExecutionRequest> {
+        (self.matches(owner, queued, request) && self.transfer.info.data == queued.info.data)
+            .then_some(self.request)
+    }
+
     pub(crate) fn request_id(&self) -> &str {
         &self.request.request_id
     }

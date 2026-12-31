@@ -79,6 +79,7 @@ type Cluster struct {
 	// DropSchedulerReply only affects the next opt-in History process.
 	DropSchedulerReply     bool
 	LoseStartResponse      bool
+	SchedulerGrantDir      string
 	BlockSchedulerDispatch bool
 	SchedulerQueueProbe    string
 	UnavailableCompletion  string
@@ -218,6 +219,9 @@ func (c *Cluster) launch(service string) error {
 	}
 	if service == "history" && c.BlockSchedulerDispatch {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
+	}
+	if service == "history" && impl == Rust && c.SchedulerGrantDir != "" {
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_GRANT_DIR="+c.SchedulerGrantDir)
 	}
 	if service == "history" && c.SchedulerQueueProbe != "" && os.Getenv("EVALS_SCENARIO") == "scheduler_predispatch" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_QUEUE="+c.SchedulerQueueProbe)

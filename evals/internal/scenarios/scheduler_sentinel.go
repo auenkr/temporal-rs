@@ -262,7 +262,7 @@ func schedulerScenario(original, name string) Scenario {
 		}
 		if name == "scheduler_transfer_retry" {
 			interval = 5 * time.Second
-			id := "chain-reverse-retry-" + real
+			id := crossShardRetryID(namespaceID, interval)
 			return checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), cluster.Go)
 		}
 		if name == "scheduler_predispatch" {

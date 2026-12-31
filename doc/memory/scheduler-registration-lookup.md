@@ -58,6 +58,130 @@ return its existing run without creating or attaching anything. An options
 update request ID cannot establish that start. Preserve the existing
 [replay control](schedule-selected-handover.md#receiver-provenance-and-registration-replay).
 
+## Binding a retry to the persisted source record
+
+[Focused scheduler_transfer_retry 53007252996](https://github.com/auenkr/temporal-rs/actions/runs/53007252996)
+passed at `1a3c2b077` on PostgreSQL. Under `eval-scheduler-chain`,
+`engine/scheduler.rs::persisted_scheduler_start` reads the exact scheduler
+run from persistence after releasing the queue lease. It reconstructs
+mutable state independently of the cache, requires active ownership,
+checks the current run pointer and compares the eligible Invoker transfer
+with the queued task, including task data, generation, offset, attempt
+and the complete outbound request. Only the reconstructed request goes
+to Frontend. This applies to tracked retry fixtures, including the limit
+variant. The focused run exercised the retry path through attempt four.
+
+After committing backoff the sender reads storage again with the old
+transfer and attempt. The matrix requires a newer version and rejection
+on each Rust owner. In `scheduler-source.txt`, scheduler run
+`01a2cd33-4f1c-7332-9b01-16ef88bb73ba` and request
+`sched-auto-9b3cf4f3-1287-5ccd-a3a4-f70acdef8455` stayed fixed.
+Attempt two bound at DB version 8 and was rejected at 9. After restart
+attempt three bound at 14 and was rejected at 15. Go committed attempt
+four with the original target `01a2cd33-4f29-7038-a8ba-2d237884b070`.
+Pinned Go also recovered on attempt four.
+
+### Remaining production dependencies
+
+The persisted Invoker proves eligibility at read time only. The record,
+current pointer and ownership checks are separate reads. They cannot
+exclude a pause, deletion or ownership change before target creation.
+No independent durable grant was written. A Rust-only field would need
+Go support for issuing, preserving and retiring grants during takeover.
+The receiver still needs a trusted internal route to the active source
+owner, a shared request normalization contract across Frontend and
+History, and a decision bound to the scheduler generation and target
+that survives an ambiguous RPC until reconciliation. Existing target
+replays need independent verification of their original registration.
+This run tested source ownership changes only. It did not establish
+cross-shard receiver authorization. Keep both production gates closed.
+
+## Durable target decision for cross-shard replay
+
+[Focused scheduler_transfer_retry 53015831325](https://github.com/auenkr/temporal-rs/actions/runs/53015831325)
+passed at `68a628d73`. The `chain-reverse-retry-replay-` fixture starts
+on Go. Under `eval-scheduler-chain`, Rust checks the existing target
+before constructing a new run. A missing current pointer returns NotFound.
+The running first execution must carry the original create request ID,
+a workflow-start request entry and one validated standby registration.
+An options update cannot substitute for the start. The replay returns
+the existing run without writing a callback or creating a target.
+
+[First comparison 53012031413](https://github.com/auenkr/temporal-rs/actions/runs/53012031413)
+rejected a legitimate retry on Rust. Go's `Node.structuredRef` includes
+the execution watermark while the Rust sender builds a root reference.
+Accept either the stored callback or the root callback derived from that
+record with only the execution watermark removed. The caller cannot
+choose another watermark or change the scheduler run. Resolve the first
+run using History's existing first-run lookup.
+
+PostgreSQL confirmed scheduler and target shards 3 and 2 on pinned Go,
+and 2 and 4 for mixed History. The mixed source rejected attempts two
+and three after backoff commits at versions 9 and 16 respectively.
+After Go committed attempt four, Rust rejected a callback with another
+scheduler run and a replay for a missing target. These two negative
+controls exercise the Rust fixture only. Valid replay on Rust and then
+Go retained target `01a2cd6b-2a8b-7b9b-a0c4-4dac2d745be2`, one callback
+registered at 18:44:42.251761648 UTC and zero attempts before closure.
+
+This proves replay of a Go-created decision across distinct shards with
+sequential History owners. It does not cover independently running owners,
+closed targets or first creation. Before creation there is no target
+record to consult. The public start RPC carries no trusted dispatch
+decision tied to the normalized payload and scheduler generation. A
+durable source decision plus a server-only way to verify and reconcile
+it across owners is still required. Production registration stays disabled.
+
+## First creation with a single-use decision on one host
+
+[Focused scheduler_first_grant 53020602675](https://github.com/auenkr/temporal-rs/actions/runs/53020602675)
+passed at `9337547ce`. This isolates one automatic start in a private
+directory created by the runner for Rust History processes. The harness
+supplies the directory only. History derives the decision from the fresh
+persisted source check above. Caller identity, workflow prefix and callback
+token cannot mint a decision. The prefix selects the restricted fixture.
+The Rust implementation is confined to `eval-scheduler-chain`.
+
+1. The Go overlay fails the first dispatch before the RPC. Both baseline
+   and candidate verify zero targets, persist backoff and pause the schedule.
+2. On attempt two the active Rust source verifies the current scheduler
+   run, logical transfer and attempt, then constructs the expected History
+   envelope from the reconstructed request. This includes namespace ID,
+   target, request ID, input, queue, callback with the exact scheduler run,
+   search attributes, policies and timeouts. The fixture models pinned Go
+   Frontend defaults for a top-level non-cron start and uses Rust History's
+   normal start preparation. It compares the complete prepared protobuf.
+3. The source exclusively creates and syncs the record, publishes it by
+   hard link and syncs the directory. The target holds the current pointer
+   lease. If no target exists it requires an exact match and links the
+   issued record to a unique claim before calling create with no predecessor.
+   No RPC supplies a path. The claim is never released during the case.
+4. Once a target exists, replay checks the original persisted registration
+   and claimed namespace, target and request. Replay does not create or
+   attach anything. Go takeover uses normal Go start deduplication.
+
+Both comparisons used scheduler shard 4 and target shard 2. The candidate
+rejected a request with its input removed before accepting the original.
+`scheduler-grant.txt` recorded one creation and two Rust replays for
+`ac34a889-1824-440c-b0f3-a8999da3d57b`. The first replay followed a lost
+reply and Rust restart. Go recovered the same run on attempt four after
+the next lost reply. A later Rust owner rejected a different scheduler run
+and a missing target, then replayed the accepted registration. Go replayed
+it again. The source rejected stale transfers at DB versions 9 and 16.
+
+### What still blocks production
+
+The file survives process swaps on this runner only. The fixture removes
+it after the replay checks. It assumes a trusted host, a single decision,
+and no deletion or failover during publication. Source eligibility and
+publication are separate operations. A crash after claim and before target
+commit leaves creation blocked. No crash recovery was exercised there.
+Production needs a shared server-only decision store with source ownership
+and generation fencing, a claim tied transactionally to target creation or
+recoverable by reconciliation, Go support for the same protocol, and
+retention rules covering retries and ID reuse. General request normalization
+also remains open. Production registration and dispatch stay disabled.
+
 ## Owner-side shadow comparison
 
 At `aa06b5dba`, `resolve_scheduler_transfer` reads the loaded run's Invoker
@@ -300,3 +424,27 @@ late success on the original token. PostgreSQL still showed an empty
 Invoker and no last result or failure. Final Go Describe showed zero
 actions, zero remaining budget and no running or recent actions.
 Production code and trusted receiver registration guards were unchanged.
+
+## External cancellation after start retry exhaustion
+
+The focused `scheduler_external_cancel` case sends a run-specific
+`RequestCancelWorkflowExecution` through Go Frontend after retirement.
+[Run 52996606449](https://github.com/auenkr/temporal-rs/actions/runs/52996606449)
+passed pinned Go but Rust rejected the write with `a write requiring the CHASM runtime`.
+Under `eval-scheduler-chain` only, Rust now uses the existing scheduler
+overlap validation for client cancellation of the retry-limit fixture.
+It checks the namespace and exact run and requires a single standby
+scheduler callback. Production defaults and receiver registration stay gated.
+
+[Run 53001787177](https://github.com/auenkr/temporal-rs/actions/runs/53001787177)
+passed at `26e8707de`. The target remained running with zero callback
+attempts until worker acknowledgment. After History restarted, history
+contained exactly one cancellation request with the supplied identity
+and reason. The worker then canceled with the expected details.
+
+Pinned Go and mixed owners each retained ten start calls, one target,
+zero actions and zero budget. The mixed callback succeeded once at
+17:10:33.006603599 UTC on 2026-12-31. Rust restart, Go takeover and
+conflicting success replays preserved its full state and delivery time.
+The retired Invoker stayed empty and final Go Describe showed no running
+or recent actions.

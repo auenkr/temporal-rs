@@ -39,6 +39,61 @@ fn task_blob(data: Option<&common::DataBlob>) -> Result<DataBlob> {
 }
 
 impl MutableState {
+    /// Only an existing start can establish this replay decision. An options
+    /// update or another scheduler generation cannot authorize a registration.
+    #[cfg(feature = "eval-scheduler-chain")]
+    pub(crate) fn scheduler_registration_matches(
+        &self,
+        request_id: &str,
+        callbacks: &[common::Callback],
+    ) -> Result<bool> {
+        let execution = self.execution_state();
+        if !self.is_running()
+            || execution.create_request_id != request_id
+            || !execution.request_ids.get(request_id).is_some_and(|info| {
+                info.event_type
+                    == temporal_proto::temporal::api::enums::v1::EventType::WorkflowExecutionStarted
+                        as i32
+            })
+            || self.chasm_nodes.len() != 3
+        {
+            return Ok(false);
+        }
+        let stored = self.checked_callbacks()?;
+        let Some(cb) = stored.values().next() else {
+            return Ok(false);
+        };
+        let Some(callback) = &cb.callback else {
+            return Ok(false);
+        };
+        if stored.len() != 1
+            || cb.request_id != request_id
+            || cb.status() != CallbackStatus::Standby
+            || destination(cb)? != temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
+        {
+            return Ok(false);
+        }
+        let original = temporal_chasm::callback::to_api(callback)?;
+        if callbacks == std::slice::from_ref(&original) {
+            return Ok(true);
+        }
+        // Go's Node.structuredRef includes the last execution transition.
+        // A Rust sender reconstructs the same root without that watermark.
+        // Derive the only alternate encoding from storage, never the caller.
+        let Some(common::callback::Variant::Nexus(nexus)) = original.variant else {
+            return Ok(false);
+        };
+        if nexus.header.len() != 1 || !original.links.is_empty() {
+            return Ok(false);
+        }
+        let token = scheduler_token(self.namespace().id(), request_id, &nexus.header)?;
+        let mut root =
+            temporal_chasm::component_ref::ComponentRef::deserialize(&token.component_ref)?;
+        root.execution_last_update = None;
+        let canonical = temporal_chasm::nexus::generate_callback(root.serialize(), request_id, true);
+        Ok(callbacks == [canonical])
+    }
+
     /// Describe only workflow-close registrations. Update callbacks have a different
     /// trigger, and scheduler completion credentials must stay internal.
     pub(crate) fn describe_workflow_callbacks(&self) -> Result<Vec<CallbackInfo>> {
