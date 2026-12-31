@@ -36,10 +36,14 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	defer conn.Close()
 	api := wf.NewWorkflowServiceClient(conn)
 	ns := "sws-" + uuid.NewString()
-	if held && os.Getenv("EVALS_RESET_CONFIG_SWAP") == "true" {
+	reload := held && os.Getenv("EVALS_RESET_RELOAD") == "true"
+	if reload || (held && os.Getenv("EVALS_RESET_CONFIG_SWAP") == "true") {
 		ns = "reset-export"
 	}
 	names := []string{ns}
+	if reload {
+		names = append(names, "reset-control")
+	}
 	if !held {
 		names = append(names, backoffNamespace)
 	}
@@ -93,7 +97,7 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	if err := verify(); err != nil {
 		return err
 	}
-	if held && os.Getenv("EVALS_RESET_CONFIG_SWAP") == "true" {
+	if reload || (held && os.Getenv("EVALS_RESET_CONFIG_SWAP") == "true") {
 		return resetConfigSwap(ctx, c, ns, history, pids, func(next string) error {
 			history = next
 			return verify()
