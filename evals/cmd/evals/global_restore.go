@@ -430,6 +430,12 @@ func globalRestore() (err error) {
 	if err := active.start(ctx, 0); err != nil {
 		return err
 	}
+	var continuity continuityFixture
+	if os.Getenv("READER_CONTINUITY") == "true" {
+		if err := continuity.seed(ctx, active); err != nil {
+			return err
+		}
+	}
 	if os.Getenv("READER_READINESS") == "true" {
 		if err := fixtureReaders(ctx, "missing-reader"); err != nil {
 			return err
@@ -630,7 +636,13 @@ func globalRestore() (err error) {
 		return err
 	}
 	if os.Getenv("READER_READINESS") == "true" {
-		return fixtureReaders(ctx, "caught-up")
+		if err := fixtureReaders(ctx, "caught-up"); err != nil {
+			return err
+		}
+		if os.Getenv("READER_CONTINUITY") == "true" {
+			return continuity.verify(ctx, active, standby)
+		}
+		return nil
 	}
 	name := "restore-" + uuid.NewString()
 	members := []*replicationpb.ClusterReplicationConfig{{ClusterName: active.name}, {ClusterName: standby.name}}

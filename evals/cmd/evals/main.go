@@ -32,6 +32,11 @@ func main() {
 	}
 	var err error
 	switch command, args := os.Args[1], os.Args[2:]; command {
+	case "history-continuity":
+		if len(args) != 0 {
+			fatal(errors.New("history-continuity takes one JSON array on stdin"))
+		}
+		err = historyContinuity(os.Stdin, os.Stdout)
 	case "reader-readiness":
 		if len(args) != 0 {
 			fatal(errors.New("reader-readiness takes one JSON snapshot on stdin"))
