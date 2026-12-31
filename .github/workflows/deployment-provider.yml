@@ -128,7 +128,7 @@ jobs:
               fi
               grep -F "verified demotion signal=1 received=1 revision=$revision drained=true" "$RESULTS/provider.log"
               if [[ "$DEPLOYMENT_REPLACE_RAMP" == 1 ]]; then
-                grep -F 'verified replacement ramp=25->50 writes=2 acknowledgements=2 pinned=1->0' "$RESULTS/provider.log"
+                grep -F "verified replacement ramp=25->50 writes=$revision acknowledgements=2 pinned=1->0" "$RESULTS/provider.log"
               fi
               return
             fi

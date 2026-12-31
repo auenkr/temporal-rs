@@ -39,6 +39,7 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	ids := []string{parent, version}
 	nextID := wd.GenerateVersionWorkflowID("provider", "next")
 	families := []string{"provider-a", "provider-z"}
+	oldQueues := append([]string(nil), families...)
 	builds := []string{}
 	if replace {
 		builds = append(builds, "next")
@@ -46,6 +47,21 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	if versioned {
 		builds = append(builds, "current")
 		currentKey, revision = "provider.current", 3
+		// Exercise a second propagation batch on the outgoing version. With
+		// identical batches both acknowledgements can race parent closure.
+		for i := 0; i < 24; i++ {
+			q := fmt.Sprintf("old-only-%02d", i)
+			u, err := c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+				WorkflowID: parent, UpdateName: wd.RegisterWorkerInWorkerDeployment, WaitForStage: client.WorkflowUpdateStageCompleted,
+				Args: []any{&d.RegisterWorkerInWorkerDeploymentArgs{
+					Version: &d.WorkerDeploymentVersion{DeploymentName: "provider", BuildId: "build"},
+					TaskQueueName: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 100,
+				}},
+			})
+			require.NoError(t, err)
+			require.NoError(t, u.Get(ctx, nil))
+			oldQueues = append(oldQueues, q)
+		}
 	}
 	for _, build := range builds {
 		for _, q := range families {
@@ -243,6 +259,9 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	settled(currentKey, e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED, revision)
 	if versioned {
 		visible("current", 1)
+		for _, q := range oldQueues[len(families):] {
+			check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED, revision)
+		}
 		desc, err := c.DescribeWorkflowExecution(ctx, heldCurrent.GetID(), heldCurrent.GetRunID())
 		require.NoError(t, err)
 		require.Equal(t, e.WORKFLOW_EXECUTION_STATUS_RUNNING, desc.WorkflowExecutionInfo.Status)
@@ -254,6 +273,7 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	var sent, received int
 	var writes, acks, checked []string
 	var currentQueues []string
+	var propagated []string
 	var promotions int
 	var signal d.DemoteVersionSignalArgs
 	for index, id := range ids {
@@ -379,7 +399,13 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 							}
 							require.True(t, proto.Equal(signal.RoutingConfig, req.UpdateRoutingConfig))
 							require.Equal(t, owner, tasks[a.WorkflowTaskCompletedEventId])
-							require.Len(t, req.Sync, 2)
+							if id == version {
+								for _, entry := range req.Sync {
+									propagated = append(propagated, entry.Name)
+								}
+							} else {
+								require.Len(t, req.Sync, 2)
+							}
 							write = event.EventId
 						}
 					}
@@ -415,9 +441,10 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 		}
 	}
 	require.Equal(t, []int{1, 1}, []int{sent, received})
+	require.ElementsMatch(t, oldQueues, propagated)
 	targets := ids[1:]
 	if versioned {
-		targets = targets[:2]
+		targets = []string{version, version, nextID}
 		require.ElementsMatch(t, families, currentQueues)
 		require.Equal(t, 1, promotions)
 		require.Equal(t, []string{key, nextKey}, checked)
@@ -430,7 +457,7 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	}
 	require.ElementsMatch(t, want, acks)
 	if replace {
-		t.Log("verified replacement ramp=25->50 writes=2 acknowledgements=2 pinned=1->0")
+		t.Logf("verified replacement ramp=25->50 writes=%d acknowledgements=2 pinned=1->0", len(writes))
 	}
 	t.Logf("verified demotion signal=1 received=1 revision=%d drained=true writer=%s drainer=%s", revision, owner, drainer)
 }
