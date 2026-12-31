@@ -41,3 +41,29 @@ before task lookup in service/history/api/respondworkflowtaskcompleted/api.go.
 [Verification](https://github.com/auenkr/temporal-rs/actions/runs/52953385180)
 passed all four pairings and 27 focused Rust tests. Failback before reverse
 catch-up and automatic stream redelivery remain outside this comparison.
+
+## Failback before catch-up with an atomic reverse delivery
+
+Select `update-lagged`. [Run 52957061571](https://github.com/auenkr/temporal-rs/actions/runs/52957061571)
+passed all four Go/Rust pairings at c1a0561f9. Open the real reverse Admin
+stream before the v2 start. A late reader can begin beyond both tasks, as
+[run 52955977820](https://github.com/auenkr/temporal-rs/actions/runs/52955977820)
+demonstrated. Hold delivery until a fresh v11 write succeeds and the v2
+and v1 completion tokens are rejected. The relay checks both original blobs
+against v2 history, then groups them under the closing HistoryV2 task ID.
+Require an ACK past that ID, identical ten-event history, one durable
+completion at 9 in batch 8 and identical current-run results on both peers.
+The lagged case sends the grouped history once. Duplicate reverse delivery
+is covered separately by the earlier catch-up-before-failback case.
+
+Rust permits this stream fork only for the linked start, task completion,
+accepted update result and workflow close. The existing fork resolver checks
+the shared prefix, lower local version and discardable suffix. Direct writes
+to an active namespace remain guarded.
+
+Delivery boundaries matter. With separate direct calls in
+[run 52954743478](https://github.com/auenkr/temporal-rs/actions/runs/52954743478),
+Go committed start 7 at v2, then failed that task at v11 with
+FailoverCloseCommand and scheduled task 9. The v2 close did not win.
+Rust rejected the active direct request. The grouped stream result does
+not establish parity for separate deliveries or automatic sender batching.
