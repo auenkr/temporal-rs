@@ -204,6 +204,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
+	if tail == "activity-lag" {
+		return activityLagPromotion(local, active, standby, clients, relay, name, ns, read)
+	}
 	if timerWorkerCase(tail) {
 		return timerWorkerRace(local, active, standby, clients, name, ns)
 	}

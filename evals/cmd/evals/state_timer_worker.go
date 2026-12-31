@@ -59,33 +59,7 @@ func recordTimerEffect(ctx context.Context, dir, owner, mode string) (string, er
 			return "", err
 		}
 	}
-	log, err := os.OpenFile(filepath.Join(dir, "calls"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
-		return "", err
-	}
-	_, err = fmt.Fprintln(log, line)
-	closeErr := errors.Join(log.Sync(), log.Close())
-	if err != nil || closeErr != nil {
-		return "", errors.Join(err, closeErr)
-	}
-	// Publish the complete value atomically, even if a worker exits after linking.
-	claim, err := os.CreateTemp(dir, "claim-")
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(claim.Name())
-	_, err = fmt.Fprintln(claim, line)
-	if err := errors.Join(err, claim.Sync(), claim.Close()); err != nil {
-		return "", err
-	}
-	if err := os.Link(claim.Name(), filepath.Join(dir, key)); err != nil && !errors.Is(err, os.ErrExist) {
-		return "", err
-	}
-	parent, err := os.Open(dir)
-	if err != nil {
-		return "", err
-	}
-	if err := errors.Join(parent.Sync(), parent.Close()); err != nil {
+	if err := recordWorkerEffect(dir, key, line); err != nil {
 		return "", err
 	}
 	fmt.Printf("timer effect key=%s %s pid=%d\n", key, line, os.Getpid())
@@ -93,6 +67,39 @@ func recordTimerEffect(ctx context.Context, dir, owner, mode string) (string, er
 		return "", errors.New("retry after effect")
 	}
 	return line, nil
+}
+
+func recordWorkerEffect(dir, key, line string) error {
+	log, err := os.OpenFile(filepath.Join(dir, "calls"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(log, line)
+	closeErr := errors.Join(log.Sync(), log.Close())
+	if err != nil || closeErr != nil {
+		return errors.Join(err, closeErr)
+	}
+	// Publish the complete value atomically, even if a worker exits after linking.
+	claim, err := os.CreateTemp(dir, "claim-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(claim.Name())
+	_, err = fmt.Fprintln(claim, line)
+	if err := errors.Join(err, claim.Sync(), claim.Close()); err != nil {
+		return err
+	}
+	if err := os.Link(claim.Name(), filepath.Join(dir, key)); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	parent, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(parent.Sync(), parent.Close()); err != nil {
+		return err
+	}
+	return nil
 }
 
 func timerWorkerWorkflow(dir, owner, mode string) func(workflow.Context) (string, error) {

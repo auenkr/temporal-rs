@@ -35,6 +35,7 @@ type adminRound struct {
 	forward     string
 	version     int64
 	timerClose  int64
+	checkpoint  bool
 	tip         atomic.Int64
 	stopAtStart bool
 	startEvent  *history.HistoryEvent
@@ -174,6 +175,9 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 			batch.ReplicationTasks = keep
 		}
 		for _, task := range resp.GetMessages().GetReplicationTasks() {
+			if beat := task.GetSyncActivityTaskAttributes(); r.checkpoint && beat.GetWorkflowId() == r.workflow && beat.GetDetails() != nil {
+				r.last.Store(task.SourceTaskId)
+			}
 			a := task.GetHistoryTaskAttributes()
 			if a.GetWorkflowId() != r.workflow {
 				continue
