@@ -163,6 +163,18 @@ impl RootBatch {
         for signal in signals {
             Self::outgoing_signal(done, signal, info, namespace)?;
         }
+        if info.has_retry_policy && !info.new_execution_run_id.is_empty() {
+            let end = WorkflowExecutionFailedEventAttributes::of(close)?;
+            if close.event_type() != EventType::WorkflowExecutionFailed
+                || end.workflow_task_completed_event_id != done.event_id
+                || end.new_execution_run_id != info.new_execution_run_id
+                || end.retry_state() != RetryState::InProgress
+                || !application_failure(end.failure.as_ref())
+            {
+                return Err(invalid());
+            }
+            return Ok(Self::OutgoingClosed);
+        }
         if !info.new_execution_run_id.is_empty() {
             let end = WorkflowExecutionContinuedAsNewEventAttributes::of(close)?;
             if close.event_type() != EventType::WorkflowExecutionContinuedAsNew
@@ -531,9 +543,18 @@ fn application_failure(failure: Option<&Failure>) -> bool {
 }
 
 fn child_retry_start(start: &WorkflowExecutionStartedEventAttributes) -> bool {
+    start.parent_workflow_execution.is_some() && retry_start(start)
+}
+
+fn outgoing_retry_start(start: &WorkflowExecutionStartedEventAttributes) -> bool {
+    start.parent_workflow_execution.is_none()
+        && application_failure(start.continued_failure.as_ref())
+        && retry_start(start)
+}
+
+fn retry_start(start: &WorkflowExecutionStartedEventAttributes) -> bool {
     let follows_first = start.continued_execution_run_id == start.first_execution_run_id;
-    start.parent_workflow_execution.is_some()
-        && start.initiator() == ContinueAsNewInitiator::Retry
+    start.initiator() == ContinueAsNewInitiator::Retry
         && start.attempt >= 2
         && follows_first == (start.attempt == 2)
         && start.cron_schedule.is_empty()
@@ -1021,19 +1042,28 @@ impl WorkflowApi {
             && (limit == 0 || info.attempt <= limit)
             && successor == (info.attempt > 1);
         let retry_cancel = child_retry && successor && info.cancel_requested;
+        let outgoing_retry = info.signal_external_count != 0 && info.has_retry_policy;
         let outgoing = if info.signal_external_count != 0 || !snapshot.signal_infos.is_empty() {
             let continued = linked && status == WorkflowExecutionStatus::ContinuedAsNew;
             let completed = !linked && status == WorkflowExecutionStatus::Completed;
+            let valid_run = if outgoing_retry {
+                limit > 1
+                    && info.attempt > 0
+                    && info.attempt <= limit
+                    && successor == (info.attempt > 1)
+                    && ((linked && status == WorkflowExecutionStatus::Failed && attempts_left)
+                        || (completed && successor))
+            } else {
+                !info.has_retry_policy && info.attempt == 1 && (continued || completed)
+            };
             if fork
                 || (chain && last.event_id != 6)
                 || child
                 || scheduled
-                || info.has_retry_policy
+                || !valid_run
                 || info.cancel_requested
-                || info.attempt != 1
                 || info.signal_count != 0
                 || !snapshot.signal_requested_ids.is_empty()
-                || !(continued || completed)
                 || !matches!(last.event_id, 6 | 12 | 17)
             {
                 return Err(Error::NotPorted("unsupported outgoing signal snapshot"));
@@ -1377,7 +1407,7 @@ impl WorkflowApi {
             }
         }
         let failed_cron = cron && status == WorkflowExecutionStatus::Failed;
-        let failure = if failed_cron || failed_child {
+        let failure = if failed_cron || failed_child || (outgoing_retry && linked) {
             let batch = batches.last().expect("validated history");
             let close = batch.last().expect("validated close");
             let attrs = WorkflowExecutionFailedEventAttributes::of(close)?;
@@ -1430,10 +1460,19 @@ impl WorkflowApi {
             return Err(Error::invalid_argument("invalid child retry ancestry"));
         }
         let plain_cancel = cancellation && !retry_cancel && !cron_cancel;
-        if (signaled || outgoing.is_some()) && successor && !workflow_initiated {
+        if outgoing_retry
+            && (!matching_retry_policy(info, start)
+                || (successor && !outgoing_retry_start(start))
+                || (!successor && !valid_timeout_root(start, info))
+                || (linked && cron_retry_state(start, failure) != RetryState::InProgress))
+        {
+            return Err(Error::invalid_argument("invalid outgoing retry ancestry"));
+        }
+        let plain_signal = signaled || (outgoing.is_some() && !outgoing_retry);
+        if plain_signal && successor && !workflow_initiated {
             return Err(Error::invalid_argument("invalid signal run ancestry"));
         }
-        if (termination || plain_cancel || continued_child || signaled || outgoing.is_some())
+        if (termination || plain_cancel || continued_child || plain_signal)
             && (start.attempt != 1
                 || execution.first_execution_run_id != info.first_execution_run_id
                 || !info.transition_history.is_empty()
@@ -1518,8 +1557,12 @@ impl WorkflowApi {
                 }
             }
             let follows_retry = |next: &WorkflowExecutionStartedEventAttributes| {
-                child_retry_start(next)
-                    && valid_child_parent(info, next)
+                let valid = if outgoing_retry {
+                    outgoing_retry_start(next)
+                } else {
+                    child_retry_start(next) && valid_child_parent(info, next)
+                };
+                valid
                     && next.continued_execution_run_id == execution.run_id
                     && next.retry_policy == start.retry_policy
                     && info.attempt.checked_add(1) == Some(next.attempt)
@@ -1530,7 +1573,7 @@ impl WorkflowApi {
                     }
             };
             let follows_child = |next: &WorkflowExecutionStartedEventAttributes| {
-                if retrying_child {
+                if retrying_child || outgoing_retry {
                     return follows_retry(next);
                 }
                 if cron_timeout {
@@ -1549,7 +1592,7 @@ impl WorkflowApi {
                     .and_then(|batch| batch.last())
                     .is_some_and(|close| follows_child_cron(info, close, next))
             };
-            if linked_child {
+            if linked_child || (outgoing_retry && linked) {
                 let next = WorkflowKeyRequest {
                     shard_id: shard.shard_id(),
                     namespace_id: info.namespace_id.clone(),
@@ -1561,11 +1604,11 @@ impl WorkflowApi {
                     Ok(record) => {
                         let next = &record.state.execution_info;
                         if next.first_execution_run_id != info.first_execution_run_id
-                            || !valid_child_parent(next, start)
+                            || (linked_child && !valid_child_parent(next, start))
                         {
                             return Err(Error::invalid_argument("child successor mismatch"));
                         }
-                        if retrying_child || recurring_child {
+                        if retrying_child || recurring_child || outgoing_retry {
                             let state = MutableState::from_record(
                                 shard.clone(),
                                 (self.settings)(&info.namespace_id),
@@ -1595,7 +1638,7 @@ impl WorkflowApi {
                     last.version,
                     None,
                     |child| {
-                        if retrying_child || recurring_child {
+                        if retrying_child || recurring_child || outgoing_retry {
                             follows_child(child)
                         } else if continued_child {
                             child.initiator() == ContinueAsNewInitiator::Workflow
@@ -1744,11 +1787,16 @@ impl WorkflowApi {
                             && failed.failure == start.continued_failure
                             && follows_cron_failure(prior_start, start)
                     }
-                    WorkflowExecutionStatus::Failed if child_retry => {
+                    WorkflowExecutionStatus::Failed if child_retry || outgoing_retry => {
                         let loader = crate::engine::updates::loader(shard.as_ref());
                         let close = loader.completion_event(&predecessor).await?;
                         let failed = WorkflowExecutionFailedEventAttributes::of(&close)?;
-                        valid_child_parent(previous, start)
+                        let parent = if outgoing_retry {
+                            previous.parent_workflow_id.is_empty()
+                        } else {
+                            valid_child_parent(previous, start)
+                        };
+                        parent
                             && matching_retry_policy(previous, start)
                             && previous.attempt.checked_add(1) == Some(start.attempt)
                             && failed.retry_state() == RetryState::InProgress

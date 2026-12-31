@@ -165,7 +165,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
-	outgoingChain := tail == "signal-continued"
+	outgoingRetry := tail == "signal-retry"
+	outgoingChain := tail == "signal-continued" || outgoingRetry
 	standalone := tail == "signal-outgoing" || tail == "signal-mixed" || tail == "signal-failed"
 	var destination *common.WorkflowExecution
 	var initialDestination *history.History
@@ -545,7 +546,9 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 				continue
 			}
 			kind = "continue-" + strings.TrimSuffix(tail, "-tail")
-			if cron || tail == "timeout-root" || expiry {
+			if outgoingRetry {
+				kind = "retry"
+			} else if cron || tail == "timeout-root" || expiry {
 				kind = tail
 			}
 			if tail == "timeout-exhausted" && len(scenario.order) == 2 {
@@ -566,6 +569,15 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 		checkSignals := func(item *snapshotRun, state *pb.WorkflowMutableState) error {
 			if outgoingChain {
 				pending := state.GetSignalInfos()[5]
+				if outgoingRetry {
+					info := state.GetExecutionInfo()
+					start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
+					policy := start.GetRetryPolicy()
+					if !info.GetHasRetryPolicy() || info.Attempt != start.Attempt || info.RetryMaximumAttempts != int32(len(chain)) ||
+						!proto.Equal(info.RetryInitialInterval, policy.GetInitialInterval()) || info.RetryBackoffCoefficient != policy.GetBackoffCoefficient() {
+						return fmt.Errorf("retry metadata mismatch for %s", item.run.RunId)
+					}
+				}
 				if state.GetExecutionInfo().GetSignalExternalCount() != 1 || len(state.SignalInfos) != 1 || !proto.Equal(pending, item.state.SignalInfos[5]) || pending.GetInitiatedEventId() != 5 || pending.GetInitiatedEventBatchId() != 4 {
 					return fmt.Errorf("incorrect pending signal for %s: %v", item.run.RunId, pending)
 				}
