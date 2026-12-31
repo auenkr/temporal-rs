@@ -85,3 +85,28 @@ The source and receiver are never intentionally down together.
 No Rust correction was indicated. These are boundary samples of the
 source reader with a live relay and isolated PostgreSQL databases. They
 do not establish behavior under simultaneous process loss or permanent gaps.
+
+## Joint History downtime with the resend gated
+
+[Focused Actions 53052111496](https://github.com/auenkr/temporal-rs/actions/runs/53052111496)
+passed at `5df050be7` from `b84ac4c66`. Select `joint_downtime` in the
+manual workflow. Each lane runs two outages. Verify the receiver executable,
+kill it and wait for SIGKILL exit and RPC cancellation. Then verify, kill
+and reap source History. Read the source reader while both are down. Start
+source History in the vacant slot, require a higher range ID and the same
+raw page through Frontend, then start standby History in its vacant slot.
+The logs show both exits before either launch on all four outages.
+
+- Pinned Go kept the inclusive reader at blocked task 1048620 through both
+  outages and the final pre-release sample.
+- Go → Rust → Go source and Rust → Go → Rust receiver recorded 1048576
+  offline and reopened on each outage. The final receiver sampled 1048583,
+  still below blocked task 1048597. Earlier tasks can advance safely.
+- Source range IDs progressed 1 → 2 → 3. All six receiver samples showed
+  next event 3 and version tip 2. Neither wire acknowledgements nor the
+  sampled checkpoints passed the gap before release. Both lanes made four
+  fetches, recovered wire and durable positions to 3145728, and verified
+  linked histories and mutable state after two duplicate deliveries.
+
+No Rust correction was indicated. Only History processes were down together.
+The relay, Frontends and disposable PostgreSQL databases remained available.

@@ -1,9 +1,11 @@
 name: History early terminal resend
 on:
-  push:
-    branches: [t3/appointy-history-reverse-pagination]
   workflow_dispatch:
     inputs:
+      joint_downtime:
+        description: Stop both History owners before either restart (overrides the other options)
+        type: boolean
+        default: false
       source_restart:
         description: Replace the source before each standby replacement when restart is enabled
         type: boolean
@@ -20,4 +22,4 @@ jobs:
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
-      fixture: raw-terminal-restart-source-joint
+      fixture: ${{ inputs.joint_downtime && 'raw-terminal-restart-source-joint' || inputs.restart && inputs.source_restart && 'raw-terminal-restart-source' || inputs.restart && 'raw-terminal-restart' || 'raw-terminal' }}
