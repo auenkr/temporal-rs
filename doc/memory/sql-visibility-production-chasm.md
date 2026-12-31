@@ -93,3 +93,26 @@ Full terminal list protobufs matched across frontends within each job.
 The producers used independent IDs and timestamps and were checked against
 the same assertions. Coverage is limited to termination on PostgreSQL.
 No production, schema or guard changes were needed.
+
+## Successful standalone worker completions on PostgreSQL
+
+[Focused Actions run 52953455692](https://github.com/auenkr/temporal-rs/actions/runs/52953455692)
+passed at 9827b2223 with completed_business_ids=true. The Go and Rust
+History jobs each used fresh PostgreSQL storage. The eval gave target-0
+a dedicated queue and worker endpoint so neither poll could consume an
+open control. Through pinned Go Frontend it polled both tasks, returned
+an activity result and answered Nexus StartOperation with synchronous
+success using the matching task tokens. No termination RPC was used.
+
+For each producer, pinned Go and production Rust Frontends returned equal
+terminal list protobufs. Each division listed and counted one closed run
+with the original ID and Completed status, two open controls and zero
+open target-0 matches. Close time and duration checks passed. The ordinary
+workflow with the same ID remained open with its own run ID. Rust History
+PID 7301 stayed in place across frontend replacement from 7302 to 7610.
+
+Both completion paths were supported. This fixture covers visibility reads
+through both frontends. It does not exercise completion RPCs through Rust
+Frontend, asynchronous Nexus callbacks, or result retrieval. Producer jobs
+compare the same invariants on independent runs. No production or schema
+change was required.
