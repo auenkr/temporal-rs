@@ -165,3 +165,31 @@ with zero schedule nodes and reached range 2 with next event 4. Go replayed
 keyed effect. Rust waited for the statement to finish before rollback.
 Go drained sooner. This PostgreSQL same-host test evicts during the insert,
 outside the interval between the final ownership check and SQL COMMIT.
+
+## Eviction during deferred commit
+
+The history-commit selector adds a PostgreSQL constraint trigger deferred
+until commit. It sleeps on the schedule insert without injecting an error.
+CloseShard runs during the sleep. A bounded DescribeMutableState requests
+takeover while the relay holds back replay. Sample the durable range,
+sleepers and shard queries blocked by the sleeper via pg_blocking_pids.
+
+[Run 52995267471](https://github.com/auenkr/temporal-rs/actions/runs/52995267471)
+observed Rust at range 2 with one sleeper and zero blocked shard queries.
+The shared range lock in the later mutable-state transaction did not cover
+the history commit. For guarded PostgreSQL single-run updates on existing
+branches, a1ccd1bb6 now takes the shared range lock first, appends history
+and updates mutable state in one transaction, and checks owner validity
+before commit. UpdateShard needs the conflicting exclusive lock. This
+keeps the durable range stable even after the last in-process check.
+
+[Run 52996315032](https://github.com/auenkr/temporal-rs/actions/runs/52996315032)
+passed 27 tests and six comparisons including both earlier eviction cases.
+Go canceled its implicit insert and reached range 2 with next event 4 and
+zero nodes for the schedule. Rust showed range 1, one sleeper and one
+blocked shard query, then range 2 with next event 6 and one schedule node.
+Neither retired stream covered the task. Both replayed 1048609, acknowledged
+1048610, retained exactly one schedule node and reported zero standby
+database deadlocks. Both converged on 11 events with one keyed effect.
+This checks same-host takeover under one forced interleaving. New branches,
+multi-run writes and other databases retain their previous paths.
