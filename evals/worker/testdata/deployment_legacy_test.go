@@ -847,7 +847,7 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 	}
 	check(drained)
 	directRuns := map[string]string{}
-	var lostID string
+	var lostID, retryID string
 	if direct {
 		// Wait for both drained snapshots to be carried into fresh Go runs
 		// before changing the revision getter or replacing the Worker.
@@ -919,7 +919,7 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 			require.Equal(t, cursor, run(id))
 		}
 		if public && os.Getenv("DEPLOYMENT_DELETE_LOSS") == "1" {
-			lostID = retryLegacyDelete(t, ctx, c, servers, services, ns, nsID, parent, directRuns[parent], old, directRuns[old])
+			lostID, retryID = retryLegacyDelete(t, ctx, c, servers, services, ns, nsID, parent, directRuns[parent], old, directRuns[old], os.Getenv("DEPLOYMENT_FRESH_RETRY") == "1")
 		} else if public {
 			require.NoError(t, deletePublicVersion(t, ctx, c, ns, "provider", "provider.current"))
 		} else {
@@ -987,23 +987,36 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 			hist, rev, next := readLegacyHistory(t, ctx, c, id, cursor, false, true)
 			isDirect := direct && cursor == directRuns[id]
 			if isDirect && id == parent && lostID != "" {
-				var accepted int64
-				var completed int
+				want := []string{lostID}
+				if retryID != "" {
+					want = append(want, retryID)
+				}
+				accepted := map[string]int64{}
+				var completed []string
 				for _, ev := range hist.Events {
 					if a := ev.GetWorkflowExecutionUpdateAcceptedEventAttributes(); a != nil {
-						require.Zero(t, accepted)
-						require.Equal(t, lostID, a.GetAcceptedRequest().GetMeta().GetUpdateId())
-						accepted = ev.EventId
+						uid := a.GetAcceptedRequest().GetMeta().GetUpdateId()
+						require.Contains(t, want, uid)
+						require.NotContains(t, accepted, uid)
+						require.Empty(t, completed)
+						accepted[uid] = ev.EventId
 					}
 					if a := ev.GetWorkflowExecutionUpdateCompletedEventAttributes(); a != nil {
-						require.NotZero(t, accepted)
-						require.Equal(t, accepted, a.AcceptedEventId)
-						require.Equal(t, lostID, a.GetMeta().GetUpdateId())
-						require.NotNil(t, a.GetOutcome().GetSuccess())
-						completed++
+						uid := a.GetMeta().GetUpdateId()
+						require.Contains(t, accepted, uid)
+						require.Equal(t, accepted[uid], a.AcceptedEventId)
+						if uid == lostID {
+							require.NotNil(t, a.GetOutcome().GetSuccess())
+						} else {
+							failure := a.GetOutcome().GetFailure()
+							require.Equal(t, "Version not found in deployment", failure.GetApplicationFailureInfo().GetType())
+							require.Equal(t, "version not found in deployment", failure.GetMessage())
+							t.Logf("fresh retry internal=%s public=success", failure.GetApplicationFailureInfo().GetType())
+						}
+						completed = append(completed, uid)
 					}
 				}
-				require.Equal(t, 1, completed)
+				require.Equal(t, want, completed)
 			}
 			var activities []string
 			var deletion int64

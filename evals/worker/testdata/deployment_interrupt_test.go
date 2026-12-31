@@ -150,7 +150,7 @@ func (s *deletionSwap) interruptRequest(t *testing.T, ctx context.Context, cli c
 
 // DeleteWorkerDeploymentVersion allocates its own update ID. Reattach through
 // the public update API using the exact request accepted by the parent.
-func retryLegacyDelete(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, services map[string]string, ns, nsID, parent, run, old, oldRun string) string {
+func retryLegacyDelete(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, services map[string]string, ns, nsID, parent, run, old, oldRun string, fresh bool) (string, string) {
 	t.Helper()
 	const queue = "eval-legacy-delete-controller"
 	cw := worker.New(c, queue, worker.Options{Interceptors: []interceptor.WorkerInterceptor{&deletionGate{}}})
@@ -243,6 +243,53 @@ func retryLegacyDelete(t *testing.T, ctx context.Context, c client.Client, serve
 		_, err := c.DescribeWorkflowExecution(ctx, parent, run)
 		return err == nil
 	}, 20*time.Second, 250*time.Millisecond)
+	if fresh {
+		// Submit the same public arguments without supplying the original ID.
+		// Hold the controller until both parent handlers are durably accepted.
+		retryCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		retry := make(chan error, 1)
+		go func() { retry <- requestPublicDelete(retryCtx, c, ns, "provider", "current") }()
+		var second string
+		for deadline := time.Now().Add(20 * time.Second); second == ""; {
+			pending, revision, continued := legacyHistory(t, ctx, c, parent, run)
+			require.Equal(t, 1, revision)
+			require.Empty(t, continued)
+			for _, ev := range pending.Events {
+				require.Nil(t, ev.GetWorkflowExecutionUpdateCompletedEventAttributes())
+				a := ev.GetWorkflowExecutionUpdateAcceptedEventAttributes()
+				if a == nil || a.GetAcceptedRequest().GetMeta().GetUpdateId() == id {
+					continue
+				}
+				require.Empty(t, second)
+				req := a.GetAcceptedRequest()
+				second = req.GetMeta().GetUpdateId()
+				require.NotEmpty(t, second)
+				require.Equal(t, wd.DeleteVersion, req.GetInput().GetName())
+				var repeated d.DeleteVersionArgs
+				require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(req.Input.Args, &repeated))
+				require.Equal(t, args.Identity, repeated.Identity)
+				require.Equal(t, args.Version, repeated.Version)
+				require.False(t, repeated.SkipDrainage)
+				require.False(t, repeated.ServerDelete)
+			}
+			select {
+			case err := <-retry:
+				t.Fatalf("dedicated retry returned before release: %v", err)
+			default:
+			}
+			require.True(t, time.Now().Before(deadline), "second update was not accepted")
+			if second == "" {
+				time.Sleep(150 * time.Millisecond)
+			}
+		}
+		require.NotEqual(t, id, second)
+		require.NoError(t, c.SignalWorkflow(ctx, controller, cr.GetRunID(), "eval-release-delete", true))
+		require.NoError(t, cr.Get(ctx, nil))
+		require.NoError(t, <-retry)
+		t.Logf("verified fresh retry initial=%s opposite=%s original=%s retry=%s parent=%s binary=%s", initial, opposite, id, second, run, path)
+		return id, second
+	}
 	execution := &common.WorkflowExecution{WorkflowId: parent, RunId: run}
 	resp, err := c.WorkflowService().UpdateWorkflowExecution(ctx, &workflowservice.UpdateWorkflowExecutionRequest{
 		Namespace: ns, WorkflowExecution: execution, Request: accepted,
@@ -265,5 +312,5 @@ func retryLegacyDelete(t *testing.T, ctx context.Context, c client.Client, serve
 	require.Equal(t, run, done.UpdateRef.WorkflowExecution.RunId)
 	require.NotNil(t, done.Outcome.GetSuccess())
 	t.Logf("verified lost deletion initial=%s opposite=%s update=%s parent=%s binary=%s", initial, opposite, id, run, path)
-	return id
+	return id, ""
 }
