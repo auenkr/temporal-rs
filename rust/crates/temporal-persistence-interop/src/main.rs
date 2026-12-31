@@ -20,6 +20,7 @@ use anyhow::Context as _;
 use serde_json::{Value, json};
 use temporal_config::{Sql, Tls};
 use temporal_persistence::sql::SqlFactory;
+use temporal_persistence::sql::db::{Db, args};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -29,6 +30,7 @@ use registries::Registries;
 use visibility::Visibility;
 
 struct Server {
+    db: Arc<Db>,
     stores: Stores,
     managers: Managers,
     visibility: Visibility,
@@ -93,6 +95,25 @@ async fn serve(stream: UnixStream, server: Arc<Server>) -> anyhow::Result<()> {
     while let Some(line) = lines.next_line().await? {
         let request: Value = serde_json::from_str(&line)?;
         let method = request["method"].as_str().context("no method")?;
+        // A dedicated eval connection owns this transaction. Disconnecting
+        // also releases the lock if the Go test fails before the rollback.
+        if method == "Queue.HoldAckForRollback" {
+            let mut tx = server.db.begin(method).await?;
+            let rows = tx
+                .exec(
+                    "UPDATE queue_metadata SET data = ?, data_encoding = ?, version = version + 1 \
+                     WHERE queue_type = 1 AND version = 0",
+                    args![&b"discard"[..], "Proto3"],
+                )
+                .await?;
+            anyhow::ensure!(rows == 1, "expected one provisional acknowledgment");
+            write.write_all(b"held\n").await?;
+            let command = lines.next_line().await?;
+            tx.rollback().await?;
+            anyhow::ensure!(command.as_deref() == Some("rollback"), "expected rollback");
+            write.write_all(b"rolled back\n").await?;
+            return Ok(());
+        }
         let result = tokio::select! {
             result = server.call(method, &request["args"]) => result,
             // The client sends nothing until it has the answer, so this is the end of the stream.
@@ -116,6 +137,7 @@ async fn main() -> anyhow::Result<()> {
     let config = sql_config(&serde_json::from_str(config)?);
     let factory = Arc::new(SqlFactory::new(&config, cluster_name).await?);
     let server = Arc::new(Server {
+        db: factory.db().clone(),
         stores: Stores::new(&*factory)?,
         visibility: Visibility::new(config),
         managers: Managers::new(factory.clone(), cluster_name)?,

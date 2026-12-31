@@ -6,6 +6,10 @@ on:
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
     inputs:
+      queue_ack_rollback:
+        description: Roll back a provisional acknowledgment with the other store waiting
+        type: boolean
+        default: false
       mysql_queue_ack_ordered:
         description: Queue Rust ahead of Go on the MySQL acknowledgment row
         type: boolean
@@ -92,14 +96,14 @@ jobs:
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/fences.log"
 
   affected:
-    if: ${{ !inputs.selected && !inputs.reset_fences && !inputs.postgres_queue_ack && !inputs.other_queue_ack && !inputs.queue_ack_contention && !inputs.mysql_queue_ack_ordered }}
+    if: ${{ !inputs.selected && !inputs.reset_fences && !inputs.postgres_queue_ack && !inputs.other_queue_ack && !inputs.queue_ack_contention && !inputs.mysql_queue_ack_ordered && !inputs.queue_ack_rollback }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-persistence temporal-persistence-interop
 
   suites:
     needs: affected
-    if: ${{ !cancelled() && (inputs.mysql_queue_ack_ordered || inputs.queue_ack_contention || inputs.postgres_queue_ack || inputs.other_queue_ack || inputs.selected || needs.affected.outputs.run == 'true') }}
+    if: ${{ !cancelled() && (inputs.queue_ack_rollback || inputs.mysql_queue_ack_ordered || inputs.queue_ack_contention || inputs.postgres_queue_ack || inputs.other_queue_ack || inputs.selected || needs.affected.outputs.run == 'true') }}
     name: Go suites on ${{ matrix.database }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -134,9 +138,9 @@ jobs:
         env:
           RUST_STORE_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-persistence-interop
         run: |
-          if [[ "${{ inputs.mysql_queue_ack_ordered || inputs.queue_ack_contention || inputs.postgres_queue_ack || inputs.other_queue_ack }}" == true ]]; then
+          if [[ "${{ inputs.queue_ack_rollback || inputs.mysql_queue_ack_ordered || inputs.queue_ack_contention || inputs.postgres_queue_ack || inputs.other_queue_ack }}" == true ]]; then
             set -o pipefail
-            test_name=${{ inputs.mysql_queue_ack_ordered && 'TestRustMySQLQueueAckOrdered' || inputs.queue_ack_contention && 'TestRustQueueAckContention' || 'TestRustQueueAckBoundary' }}
+            test_name=${{ inputs.queue_ack_rollback && 'TestRustQueueAckRollback' || inputs.mysql_queue_ack_ordered && 'TestRustMySQLQueueAckOrdered' || inputs.queue_ack_contention && 'TestRustQueueAckContention' || 'TestRustQueueAckBoundary' }}
             bash rust/crates/temporal-persistence-interop/go/run.sh ${{ matrix.database }} -run "^${test_name}$" 2>&1 | tee test.log
             grep -q "^--- PASS: ${test_name} " test.log
           else
