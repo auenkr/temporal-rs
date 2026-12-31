@@ -438,3 +438,26 @@ This exercises one planned ownership change with a bounded stalled stream.
 The conflicting-branch check is Rust-only. Reverse delivery was verified
 by local history equality, without measuring a reverse reader checkpoint.
 No service, forwarding guard or offline diagnostic change was needed.
+
+## Durable reverse progress across cold restart
+
+[Actions 53027381381](https://github.com/auenkr/temporal-rs/actions/runs/53027381381)
+at `1a9d38b82` passed all four History combinations with
+`reader_reverse=true`. Read the promoted cluster's persisted shard 1,
+queue 3, reader `1<<32|1` and validate the durable minimum across scopes.
+Event 7 had task 1048593 and the first persisted next was 1048594.
+
+With the former owner's History process stopped, two more version-2
+signals created tasks 1048596 and 1048599 for events 8 and 9. Restarting
+the sender alone preserved progress without passing the first pending
+task. After receiver restart all four jobs reached next 2097152. The
+check requires passing the last task, independent of the size of the
+task ID jump. Exact history comparisons and unchanged prefix node xmin
+independently ruled out skipped events and duplicate persisted history.
+
+Both clusters ended with nine events and seven ordered signals despite
+each signal request being issued twice. The former owner still rejected
+local writes. Repeat import preserved the checked records and the offline
+diagnostic remained read-only. This covers same-binary History restarts
+with persistent PostgreSQL. It does not count transport retransmissions
+or test simultaneous database loss.
