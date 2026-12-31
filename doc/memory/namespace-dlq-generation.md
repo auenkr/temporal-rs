@@ -10,6 +10,28 @@ For a future coordinated migration, prefer a durable per-queue counter
 serialized with insertion. If old Go must keep writing, enforcement must
 also cover its inserts. Neither option alone makes old merges safe.
 
+## Migration and rollback decision checklist
+
+**Current decision through `6cd928fee` — hold mixed-version cutover.**
+The prototypes below are disposable experiments. No deployed enforcement
+or complete owner inventory has been demonstrated. Use a separate evidence
+record for each queue, cluster, proposed release and rollback target.
+
+| Stage | Required evidence before proceeding | Reason to stop |
+| --- | --- | --- |
+| Establish a baseline | Freeze changes, preserve a consistent snapshot of rows, ack, history and external references. Reconcile hidden rows with application records. | [15 of 18 frozen windows](#frozen-postgresql-windows) hid rows. The other three still lacked evidence. |
+| Verify every writer | Account for workers, direct inserts, repair and rollback paths. Prove ordered allocation survives drain and restore. Verify the stored ID is reported only after commit. | [Legacy Go returned 1 for ID 200](#postgresql-committed-id-reporting). A counter alone cannot prove correct reporting. |
+| Retire old references | Inventory cached tokens, scheduled purges, in-flight requests and saved bounds. Require purpose and generation checks or fence the path. | [Identical token bytes](#generation-bound-handles-and-legacy-bypass) can identify different refills. A fresh listing cannot retire old callers. |
+| Verify invalidation | Demonstrate atomic invalidation on every reusable-ID transition, rollback of failed mutations and durable nonregression after restore. | One untracked drain let obsolete handles target replacement rows. |
+| Rehearse downgrade | Evaluate the exact older binary with the allocator and validation controls retained. Prove independent fencing of every unsupported operation and old connection before changing owners. | An old binary may retain allocation enforcement yet ignore generation checks. Stop if either proof is absent. |
+| Reassess after transfer | Compare the durable floor, ordered labels, ack, hidden inventory, generation and retained references against the baseline before reopening affected paths. | Unexplained divergence, unknown commit outcomes or missing evidence require continued quiescence and investigation. |
+
+If a prerequisite fails mid-transition, retain the snapshot, counter,
+generation records and fences. Reverting a binary does not revert external
+references. Do not remove enforcement, reset an ack, infer a new generation
+from an empty table or replay tasks based on the report. An older binary
+can remain excluded while unaffected owners are assessed independently.
+
 ## Why identity is lost
 
 - [Go SQL](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/common/persistence/sql/queue.go) and
@@ -111,6 +133,10 @@ models an ack of 1 and two hidden rows with incomplete rollout evidence.
 | --- | --- |
 | `quiescent`, `writers_complete`, `references_complete` | Confirm a frozen observation and exhaustive lists, including in-flight operations. |
 | `writers` | Map each of `go`, `rust`, `rollback` and any additional owners to `enforced` for shared allocation, `fenced` for excluded writers or `bypass` for unprotected writers. Pinned Go alone cannot attest enforcement. |
+| `committed_ids_verified` | Confirm every participating writer exposes the actual committed ID and withholds it on abort. |
+| `participants_complete`, `participants` | Inventory `issue`, `read`, `merge`, `purge`, `drain`, `restore`, `rollback` and any additional paths. Mark each `coordinated` for generation-aware handling or `fenced` for proven exclusion. Any unprotected path blocks its role. |
+| `invalidation_atomic`, `generation_restore_verified` | Confirm the generation changes with the mutation, survives recovery and cannot regress behind previously issued references. |
+| `legacy_references_fenced` | Confirm old raw tokens and numeric bounds cannot reach a destructive path or be relabeled with the current generation. |
 | `commit_ordered`, `counter_durable`, `restore_floor_verified` | Confirm publication ordering, survival of drains and reconciliation across restore or rollback. |
 | `guarded_deletes`, `unbounded_purge_disabled` | Confirm destructive paths cannot skip an unapplied prefix or advance the ack without a finite bound. |
 | `ack`, `max_stored`, `max_issued` | Signed 64-bit progress, highest present ID and historical maximum issued ID. Use -1 only for known absence. A drained queue does not prove absence of earlier IDs. |
@@ -484,3 +510,19 @@ accepted the obsolete bound in a transaction deliberately rolled back.
 A direct legacy read skipped 0 and the old numeric purge deleted new rows
 0 and 1. This confirms the blocker even with durable handles if any owner
 can bypass invalidation. No rollout approval or replay authorization.
+
+### Offline cutover and downgrade verification
+
+[Focused Actions 53029409398](https://github.com/auenkr/temporal-rs/actions/runs/53029409398)
+passed at `83856bac1`. Only the offline fixture job ran. The database job
+was skipped. The suite retained 15 blocked and three indeterminate frozen
+windows. Removing all six new fields from an otherwise consistent report
+produced six indeterminate findings. Prior reports need fresh evidence.
+
+For either role map, `legacy` means direct unprotected legacy access and
+`bypass` means a known gap. Both block. A version name by itself establishes
+neither protection nor bypass. Use null when unknown. Allocation enforcement
+cannot stand in for generation coordination. An enforced rollback writer
+with a legacy administration path still blocked. A known bypass and missing
+restore evidence appeared together in separate report fields. No outcome
+authorizes replay or certifies production readiness.
