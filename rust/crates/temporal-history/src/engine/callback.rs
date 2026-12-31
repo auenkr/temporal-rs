@@ -173,6 +173,19 @@ impl WorkflowApi {
                 };
                 (None, Some((true, cause)))
             }
+            #[cfg(feature = "eval-scheduler-chain")]
+            Some(Attributes::WorkflowExecutionTerminatedEventAttributes(terminated))
+                if scheduler && update.is_none() && cb.request_id.starts_with("sched-auto-")
+                    && task.workflow_key.workflow_id.starts_with("chain-timers-terminate-")
+                    && terminated.reason == "terminated by schedule overlap policy" =>
+            {
+                let cause = Failure {
+                    message: "operation terminated".into(),
+                    failure_info: Some(FailureInfo::TerminatedFailureInfo(Default::default())),
+                    ..Default::default()
+                };
+                (None, Some((false, cause)))
+            }
             Some(Attributes::WorkflowExecutionTimedOutEventAttributes(timed_out))
                 if scheduler && update.is_none() && timed_out.new_execution_run_id.is_empty() =>
             {

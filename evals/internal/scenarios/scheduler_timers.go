@@ -72,7 +72,11 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 	if cancelOther {
 		policy = enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER
 	}
-	overlap := cancelOther || name == "scheduler_timer_overlap" || releaseTick > 2
+	terminateOther := name == "scheduler_timer_terminate"
+	if terminateOther {
+		policy = enumspb.SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER
+	}
+	overlap := terminateOther || cancelOther || name == "scheduler_timer_overlap" || releaseTick > 2
 	capacity := budget
 	if policy == enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL {
 		capacity = releaseTick
@@ -122,7 +126,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 	check := func(tick int) error {
 		generated := min(tick, budget)
 		count := generated
-		if blocked {
+		if blocked && !terminateOther {
 			generated = min(tick, capacity)
 			count = 1
 		}
@@ -156,7 +160,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				!start.ActualTime.AsTime().Equal(fire) || !start.NominalTime.AsTime().Equal(fire) || start.OverlapPolicy != policy {
 				return fmt.Errorf("tick %d unexpected action %v", tick, start)
 			}
-			if blocked && index > 0 {
+			if blocked && !terminateOther && index > 0 {
 				if start.Attempt != -1 || start.RunId != "" || start.StartTime != nil || start.HasCallback || start.Completed != nil {
 					return fmt.Errorf("expected deferred timer: %v", start)
 				}
@@ -167,13 +171,17 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				}
 				continue
 			}
-			if overlap && index > 0 && (index > len(waiters) || start.RequestId != waiters[index-1].RequestId) {
+			if overlap && !terminateOther && index > 0 && (index > len(waiters) || start.RequestId != waiters[index-1].RequestId) {
 				return fmt.Errorf("tick %d selected request %s out of FIFO order at position %d", tick, start.RequestId, index)
 			}
 			if start.RunId == "" || runs[index] != "" && runs[index] != start.RunId || slices.Contains(runs[:index], start.RunId) {
 				return fmt.Errorf("tick %d unexpected run %v", tick, start)
 			}
-			if blocked {
+			if terminateOther && tick >= 2 && index == 0 {
+				if start.GetCompleted().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED {
+					return fmt.Errorf("expected terminated leader: %v", start)
+				}
+			} else if blocked {
 				if !start.HasCallback || start.StartTime == nil || start.Completed != nil {
 					return fmt.Errorf("expected active leader: %v", start)
 				}
@@ -187,6 +195,11 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				return fmt.Errorf("timer was not released by leader completion: %v", inv)
 			}
 			runs[index] = start.RunId
+		}
+		if terminateOther && tick >= 2 {
+			if err := checkTimerTermination(ctx, env, id, inv); err != nil {
+				return err
+			}
 		}
 		if cancelOther && tick >= 2 {
 			if err := checkTimerCancellation(ctx, env, id, inv, blocked); err != nil {
@@ -247,7 +260,9 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 					return err
 				}
 				if blocked && tick >= 2 {
-					fmt.Printf("scheduler timer overlap from=%s to=%s active=%s deferred=%d remaining=%d executions=1 tick=%d skipped=%d owner=%s waiter=%s\n", owners[0], owners[1], runs[0], len(waiters), budget-1, tick, skips(tick), owner, waiters[0].RequestId)
+					if !terminateOther {
+						fmt.Printf("scheduler timer overlap from=%s to=%s active=%s deferred=%d remaining=%d executions=1 tick=%d skipped=%d owner=%s waiter=%s\n", owners[0], owners[1], runs[0], len(waiters), budget-1, tick, skips(tick), owner, waiters[0].RequestId)
+					}
 					if index == 0 && tick == handoffTick {
 						return armed(at.Add(timerInterval))
 					}

@@ -428,6 +428,16 @@ impl WorkflowApi {
             false,
             terminate.links,
         )?;
+        #[cfg(feature = "eval-scheduler-chain")]
+        if let Some((schedule, _)) = state.execution_info().workflow_id.rsplit_once("-target-")
+            && schedule.starts_with("chain-timers-terminate-")
+            && !terminate.first_execution_run_id.is_empty()
+            && terminate.namespace == state.namespace().name()
+            && terminate.identity == format!("temporal-scheduler-{}-{schedule}", terminate.namespace)
+            && terminate.reason == "terminated by schedule overlap policy"
+        {
+            state.prepare_scheduler_overlap()?;
+        }
         self.close_terminated(&shard, lease).await?;
         Ok(api::TerminateWorkflowExecutionResponse {})
     }

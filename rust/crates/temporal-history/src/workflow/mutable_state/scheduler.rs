@@ -388,7 +388,7 @@ impl MutableState {
         match self.scheduler_dispatch(task, metrics)? {
             SchedulerDispatch::Starts(starts) => Ok(starts),
             #[cfg(feature = "eval-scheduler-chain")]
-            SchedulerDispatch::Cancel(_) => Ok(Vec::new()),
+            SchedulerDispatch::Overlap(_) => Ok(Vec::new()),
         }
     }
 
@@ -454,8 +454,8 @@ impl MutableState {
                     .and_then(scheduler::active::period)
                     .is_none()
                 {
-                    if transfer && let Some(request) = scheduler::outbound::cancellation(ctx, root)? {
-                        return Ok(SchedulerDispatch::Cancel(request));
+                    if transfer && let Some(request) = scheduler::outbound::overlap_request(ctx, root)? {
+                        return Ok(SchedulerDispatch::Overlap(request));
                     }
                     return Ok(SchedulerDispatch::Starts(vec![scheduler::outbound::request(ctx, root, transfer)?]));
                 }
@@ -510,9 +510,9 @@ impl MutableState {
     }
 
     #[cfg(feature = "eval-scheduler-chain")]
-    pub(crate) fn acknowledge_scheduler_cancel(
+    pub(crate) fn acknowledge_scheduler_overlap(
         &mut self,
-        request: &temporal_proto::temporal::api::workflowservice::v1::RequestCancelWorkflowExecutionRequest,
+        request: &scheduler::outbound::OverlapRequest,
         metrics: &Handler,
     ) -> Result<bool> {
         if !self.is_running() {
@@ -525,7 +525,7 @@ impl MutableState {
             &mut backend,
             &ComponentRef::default(),
             Intent::Progress,
-            |ctx, root| scheduler::outbound::acknowledge_cancel(ctx, root, request),
+            |ctx, root| scheduler::outbound::acknowledge_overlap(ctx, root, request),
         )?;
         if changed {
             Self::commit_tree(tree, &mut backend)?;

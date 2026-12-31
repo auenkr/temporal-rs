@@ -221,7 +221,7 @@ impl WorkflowApi {
                     && cancel.identity == format!("temporal-scheduler-{}-{schedule}", cancel.namespace)
                     && cancel.reason == "cancelled by schedule overlap policy"
                 {
-                    state.prepare_scheduler_cancel()?;
+                    state.prepare_scheduler_overlap()?;
                 }
                 state.add_workflow_execution_cancel_requested(req)?;
                 Self::persist_request(shard.as_ref(), lease, true).await?;

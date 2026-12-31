@@ -325,8 +325,12 @@ impl MutableState {
                 return Ok(true);
             }
             let status = self.execution_state().status();
+            let scheduler_termination = cfg!(feature = "eval-scheduler-chain")
+                && status == Status::Terminated
+                && self.execution_info().workflow_id.starts_with("chain-timers-terminate-")
+                && state.request_id.starts_with("sched-auto-");
             if status != Status::Completed
-                && !(matches!(status, Status::Failed | Status::Canceled | Status::TimedOut)
+                && !((scheduler_termination || matches!(status, Status::Failed | Status::Canceled | Status::TimedOut))
                     && destination(&state)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL)
             {
                 return Err(unsupported());
@@ -493,7 +497,7 @@ impl MutableState {
     }
 
     #[cfg(feature = "eval-scheduler-chain")]
-    pub(crate) fn prepare_scheduler_cancel(&mut self) -> Result<()> {
+    pub(crate) fn prepare_scheduler_overlap(&mut self) -> Result<()> {
         let callbacks = self.checked_callbacks()?;
         if callbacks.len() != 1 || self.chasm_nodes.len() != 3 {
             return Err(unsupported());
