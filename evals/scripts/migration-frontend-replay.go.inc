@@ -131,7 +131,7 @@ func TestMigrationHistoryReplay(t *testing.T) {
 	require.NoError(t, w.Start())
 	defer w.Stop()
 	var runID string
-	history := func() []*historypb.HistoryEvent {
+	history := func(id, runID string) []*historypb.HistoryEvent {
 		it := cli.GetWorkflowHistory(ctx, id, runID, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		var events []*historypb.HistoryEvent
 		for it.HasNext() {
@@ -147,7 +147,7 @@ func TestMigrationHistoryReplay(t *testing.T) {
 		runID = run.GetRunID()
 		require.NoError(t, os.WriteFile(prefix+".run", []byte(runID), 0600))
 		for {
-			events := history()
+			events := history(id, runID)
 			completed := 0
 			for _, e := range events {
 				if e.GetActivityTaskCompletedEventAttributes() != nil {
@@ -171,7 +171,7 @@ func TestMigrationHistoryReplay(t *testing.T) {
 		}
 		require.NoError(t, cli.GetWorkflow(ctx, id, runID).Get(ctx, nil))
 	}
-	events := history()
+	events := history(id, runID)
 	data, err := json.Marshal(events)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(fmt.Sprintf("%s-%t.json", prefix, in.Resume), data, 0600))
@@ -298,6 +298,24 @@ func TestMigrationHistoryReplay(t *testing.T) {
 			require.EqualValues(t, attempt+1, observed.Attempt)
 			require.Equal(t, pageTwoCursor, observed.Cursor)
 			require.Equal(t, &pageTwoResult, observed.Result)
+		}
+		if os.Getenv("MIGRATION_TIES") == "true" {
+			seen := make(map[string]bool)
+			for _, target := range captured {
+				require.NotEmpty(t, target.RunID)
+				require.False(t, seen[target.RunID])
+				seen[target.RunID] = true
+				events := history(target.BusinessID, target.RunID)
+				require.NotEmpty(t, events)
+				start := events[0].GetWorkflowExecutionStartedEventAttributes()
+				require.Equal(t, target.BusinessID, start.GetWorkflowId())
+				require.Equal(t, target.RunID, start.GetOriginalExecutionRunId())
+				require.Equal(t, "MigrationSeed", start.GetWorkflowType().GetName())
+				end := events[len(events)-1].GetWorkflowExecutionTerminatedEventAttributes()
+				require.Equal(t, "migration fixture", end.GetReason())
+				t.Logf("Migration target history verified %s workflow=%s run=%s events=%d", in.Direction, target.BusinessID, target.RunID, len(events))
+			}
+			require.Len(t, seen, 6)
 		}
 		t.Logf("Migration retry verified %s run=%s activity=%s attempts=1,2 timeout=start-to-close owner=%s current=%s targets=%d", in.Direction, runID, pageTwoID, owner, identity, len(captured))
 		return

@@ -230,6 +230,9 @@ jobs:
             test "$(grep -Fc 'Migration gRPC verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
             test "$(grep -Fc 'Migration activity verified' "$RUNNER_TEMP/business-ids.log")" -eq 2
             test "$(grep -Fc 'Migration history verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
+            if [[ "$MIGRATION_TIES" == true ]]; then
+              test "$(grep -Fc 'Migration target history verified' "$RUNNER_TEMP/business-ids.log")" -eq 18
+            fi
             for prefix in history- history-retry-; do
               for direction in go-rust rust-go; do
                 cmp "$RESULTS"/migration-capture/*/"${prefix}go-go.jsonl" "$RESULTS"/migration-capture/*/"${prefix}${direction}.jsonl"

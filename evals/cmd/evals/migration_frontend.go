@@ -97,6 +97,9 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			}
 			for i := 0; i < 7; i++ {
 				id, kind := fmt.Sprintf("migration-%d", i), "MigrationSeed"
+				if ties {
+					id = fmt.Sprintf("migration-%d", [...]int{5, 1, 4, 2, 0, 3, 6}[i])
+				}
 				if i == 6 {
 					kind = "ExcludedSeed"
 				}
@@ -376,8 +379,7 @@ var (
 	tiedClose = tiedStart.Add(987654 * time.Microsecond)
 )
 
-// Rewrite only the six private visibility projections after their close writes.
-// The scheduled listing workflow uses real history and never acts on these IDs.
+// Tie projection timestamps after the close writes, preserving real History keys.
 func tieMigrationRows(ctx context.Context, ns string, expected map[string]string) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("VISIBILITY_DBNAME") != "temporal_visibility_business_ids" {
 		return fmt.Errorf("tied migration rows require disposable visibility")
@@ -388,17 +390,15 @@ func tieMigrationRows(ctx context.Context, ns string, expected map[string]string
 	}
 	var sql strings.Builder
 	sql.WriteString("BEGIN;\n")
-	for i, suffix := range []string{"ff", "09", "b0", "0a", "a9", "10"} {
+	for i := 0; i < 6; i++ {
 		id := fmt.Sprintf("migration-%d", i)
-		old, err := uuid.Parse(expected[id])
+		run, err := uuid.Parse(expected[id])
 		if err != nil {
 			return err
 		}
-		run := "12345678-1234-4123-8123-0000000000" + suffix
-		fmt.Fprintf(&sql, `UPDATE executions_visibility SET start_time='%s', execution_time='%s', close_time='%s', run_id='%s', root_run_id='%s'
+		fmt.Fprintf(&sql, `UPDATE executions_visibility SET start_time='%s', execution_time='%s', close_time='%s'
 WHERE namespace_id='%s' AND workflow_id='%s' AND run_id='%s' AND workflow_type_name='MigrationSeed' AND close_time IS NOT NULL;
-`, tiedStart.Format(time.DateTime+".000000"), tiedStart.Format(time.DateTime+".000000"), tiedClose.Format(time.DateTime+".000000"), run, run, namespace, id, old)
-		expected[id] = run
+`, tiedStart.Format(time.DateTime+".000000"), tiedStart.Format(time.DateTime+".000000"), tiedClose.Format(time.DateTime+".000000"), namespace, id, run)
 	}
 	sql.WriteString("COMMIT;\n")
 	var cmd *exec.Cmd
