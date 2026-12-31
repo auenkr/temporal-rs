@@ -184,3 +184,33 @@ used verification commit `0af15d2ae` and candidate `7816dab52`. Go History
 on 9233, three attachments, one persisted run, one accepted and completed
 update and two matching closed replays. No production changes were needed.
 The earlier unrestricted results still stand.
+
+## Concurrent distinct updates with a shared start request
+
+Use `EVALS_MIXED_HELD_UPDATE=true` and `EVALS_DISTINCT_UPDATE_CREATE=true`
+in the same PostgreSQL matrix with the Rust-first flag unset. Keep one
+start request ID and FAIL conflict policy. Pinned Go
+`service/history/api/multioperation/api.go` checks an existing completed
+update by update ID first. On a running workflow, `canDedup` matches the
+create request ID and applies a new update or attaches to an existing one.
+Deduplicating the start must therefore preserve four distinct updates.
+
+Four calls (two per listener) carry independent update IDs and unique
+input tokens. Each waits for COMPLETED. The worker starts after all sends
+and both listeners see the unpolled run. One caller reports Started and
+three join that run. Each response must identify the requested update and
+return its own token with a result prefix. Replay in reverse order through
+the opposite Frontend while running and after normal workflow completion,
+comparing each entire update response to its original. The handler count
+must equal four. Verify each completion by ID, linked acceptance event ID
+and payload against its own result. Compare full histories across listeners
+and check one durable run and the current record in PostgreSQL. No delivery
+order or creator is prescribed. Different start request IDs are outside
+this case.
+
+[Focused run 53003976252](https://github.com/auenkr/temporal-rs/actions/runs/53003976252)
+used verification commit `f8c79e629` and candidate `ee933b502`.
+Go History 164116935406 and Rust History 164116935685 both passed with
+one run, four separate acceptances and completions, four isolated outcomes
+and eight matching replays per job. Go Frontend won both unrestricted
+races. No production divergence was observed.
