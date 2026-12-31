@@ -632,22 +632,8 @@ func terminalSchedulerDelivery(ctx context.Context, env *Env, ns, id string, sta
 		err != nil || failure.GetMessage() != "internal error, reference-id: "+ref.String() {
 		return nil, fmt.Errorf("expected opaque terminal callback failure: %v", cb)
 	}
-	row, err := chainSQL(ctx, start.RunId, `SELECT encode(metadata,'hex') FROM chasm_node_maps
-WHERE run_id=uuid_send(:'wid'::uuid) AND starts_with(convert_from(chasm_path,'UTF8'),'Callbacks#');`)
-	if err != nil {
+	if err := checkNoCallbackTasks(ctx, start.RunId); err != nil {
 		return nil, err
-	}
-	raw, err := hex.DecodeString(row)
-	if err != nil {
-		return nil, err
-	}
-	var node persistencepb.ChasmNodeMetadata
-	if err := proto.Unmarshal(raw, &node); err != nil {
-		return nil, err
-	}
-	attrs := node.GetComponentAttributes()
-	if attrs == nil || len(attrs.GetPureTasks()) != 0 || len(attrs.GetSideEffectTasks()) != 0 {
-		return nil, fmt.Errorf("unexpected terminal callback tasks: %v", attrs)
 	}
 	_, inv, last, err := schedulerCallbackRows(ctx, ns, id)
 	if err != nil {
@@ -657,6 +643,27 @@ WHERE run_id=uuid_send(:'wid'::uuid) AND starts_with(convert_from(chasm_path,'UT
 		return nil, fmt.Errorf("rejected callback changed receiver: %v %v", inv, last)
 	}
 	return cb, singleSchedulerTarget(ctx, ns, id)
+}
+
+func checkNoCallbackTasks(ctx context.Context, runID string) error {
+	row, err := chainSQL(ctx, runID, `SELECT encode(metadata,'hex') FROM chasm_node_maps
+WHERE run_id=uuid_send(:'wid'::uuid) AND starts_with(convert_from(chasm_path,'UTF8'),'Callbacks#');`)
+	if err != nil {
+		return err
+	}
+	raw, err := hex.DecodeString(row)
+	if err != nil {
+		return err
+	}
+	var node persistencepb.ChasmNodeMetadata
+	if err := proto.Unmarshal(raw, &node); err != nil {
+		return err
+	}
+	attrs := node.GetComponentAttributes()
+	if attrs == nil || len(attrs.GetPureTasks()) != 0 || len(attrs.GetSideEffectTasks()) != 0 {
+		return fmt.Errorf("unexpected terminal callback tasks: %v", attrs)
+	}
+	return nil
 }
 
 func pendingSchedulerDelivery(ctx context.Context, env *Env, ns, id string, start *schedulespb.BufferedStart, saved *callbackpb.CallbackState) error {

@@ -7,13 +7,23 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/server/api/historyservice/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
+	tokenpb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/chasm"
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func SchedulerTransferLimit(original string) Scenario {
@@ -21,18 +31,27 @@ func SchedulerTransferLimit(original string) Scenario {
 }
 
 // A terminal rejection has no target. With lost responses the target is
-// running, but its callback must stay idle even after the Invoker gives up.
+// running and its callback must stay idle until a worker closes the run.
 func checkTransferLimit(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, terminal bool) error {
 	ns, id := seed.NamespaceId, seed.State.SchedulerState.ScheduleId
 	s := seed.State.SchedulerState.Schedule
 	s.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
 	s.Action.GetStartWorkflow().WorkflowType.Name = "completeWorkflow"
+	if !terminal {
+		input, err := converter.GetDefaultDataConverter().ToPayloads(id)
+		if err != nil {
+			return err
+		}
+		s.Action.GetStartWorkflow().Input = input
+	}
 	env.Cluster.LoseStartResponse = !terminal
 	defer func() { env.Cluster.LoseStartResponse = false }()
 
 	var pending *schedulespb.BufferedStart
 	var root, target string
 	var saved *callbackpb.CallbackState
+	var delivered *callbackpb.CallbackState
+	closed := false
 	check := func(attempt int64, takeover bool) error {
 		ref, inv, last, err := schedulerCallbackRows(ctx, ns, id)
 		if err != nil {
@@ -78,7 +97,8 @@ func checkTransferLimit(ctx context.Context, env *Env, original string, run func
 		if err != nil {
 			return err
 		}
-		if state == nil || state.GetInfo().GetActionCount() != 0 || state.GetSchedule().GetState().GetRemainingActions() != 0 {
+		if state == nil || state.GetInfo().GetActionCount() != 0 || state.GetSchedule().GetState().GetRemainingActions() != 0 ||
+			len(state.GetInfo().GetRecentActions()) != 0 || len(state.GetInfo().GetRunningWorkflows()) != 0 {
 			return fmt.Errorf("unexpected action accounting: %v", state)
 		}
 		identity := pending
@@ -117,8 +137,26 @@ func checkTransferLimit(ctx context.Context, env *Env, original string, run func
 			if target == "" || target != actual {
 				return fmt.Errorf("target changed from %s to %s", target, actual)
 			}
-			execution := &schedulespb.BufferedStart{RequestId: identity.RequestId, WorkflowId: identity.WorkflowId, RunId: target}
-			if err := checkTimerRegistration(ctx, env, ref, execution, &saved); err != nil {
+			if closed {
+				if desc.GetWorkflowExecutionInfo().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+					return fmt.Errorf("target %s has not completed", target)
+				}
+				cb, err := drainCallback(ctx, ns, env.Client.GetWorkflow(ctx, identity.WorkflowId, target))
+				if err != nil {
+					return err
+				}
+				if err := verifySuccess(cb, 1); err != nil {
+					return err
+				}
+				if cb.RequestId != identity.RequestId || !proto.Equal(saved.Callback, cb.Callback) || !proto.Equal(saved.RegistrationTime, cb.RegistrationTime) ||
+					delivered != nil && !proto.Equal(delivered, cb) {
+					return fmt.Errorf("changed callback after exhaustion: %v", cb)
+				}
+				if err := checkNoCallbackTasks(ctx, target); err != nil {
+					return err
+				}
+				delivered = cb
+			} else if err := checkTimerRegistration(ctx, env, ref, &schedulespb.BufferedStart{RequestId: identity.RequestId, WorkflowId: identity.WorkflowId, RunId: target}, &saved); err != nil {
 				return err
 			}
 		}
@@ -169,5 +207,74 @@ func checkTransferLimit(ctx context.Context, env *Env, original string, run func
 			return fmt.Errorf("phase %d (%s): %w", phase, owner, err)
 		}
 	}
+	if terminal {
+		return nil
+	}
+
+	env.Cluster.LoseStartResponse = false
+	for phase, owner := range []string{original, original, cluster.Go} {
+		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
+			if err := check(0, true); err != nil {
+				return err
+			}
+			if phase == 0 {
+				w := worker.New(env.Client, s.Action.GetStartWorkflow().TaskQueue.Name, worker.Options{})
+				w.RegisterWorkflow(completeWorkflow)
+				if err := w.Start(); err != nil {
+					return err
+				}
+				defer w.Stop()
+				if err := wantResult(ctx, env.Client.GetWorkflow(ctx, pending.WorkflowId, target), "completed:"+id); err != nil {
+					return err
+				}
+				closed = true
+				if err := eventually(ctx, 35*time.Second, func() error { return check(0, false) }); err != nil {
+					return err
+				}
+			}
+			if err := replayExhaustedCompletion(ctx, saved); err != nil {
+				return err
+			}
+			if err := check(0, true); err != nil {
+				return err
+			}
+			if phase == 2 {
+				desc, err := c.DescribeSchedule(ctx, &schedulerpb.DescribeScheduleRequest{NamespaceId: ns, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}})
+				if err != nil {
+					return err
+				}
+				info := desc.GetFrontendResponse().GetInfo()
+				state := desc.GetFrontendResponse().GetSchedule().GetState()
+				if info == nil || !state.GetPaused() || state.GetRemainingActions() != 0 || info.GetActionCount() != 0 || len(info.GetRecentActions()) != 0 || len(info.GetRunningWorkflows()) != 0 {
+					return fmt.Errorf("exhausted action reappeared on Go takeover: %v", desc)
+				}
+			}
+			fmt.Printf("scheduler exhausted close owner=%s phase=%d target=%s request=%s delivered=%v attempts=1 receiver=empty\n", owner, phase, target, pending.RequestId, delivered.LastAttemptCompleteTime.AsTime())
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("closure phase %d (%s): %w", phase, owner, err)
+		}
+	}
 	return nil
+}
+
+// Use the original registration to replay a conflicting result. An absent
+// buffered request must remain absent even when the token is still valid.
+func replayExhaustedCompletion(ctx context.Context, saved *callbackpb.CallbackState) error {
+	raw, request, err := chasm.UnpackNexusCallbackToken(saved.GetCallback().GetNexus().GetHeader()["temporal-callback-token"])
+	if err != nil || request != saved.RequestId {
+		return fmt.Errorf("invalid exhausted callback token: %v", err)
+	}
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = historyservice.NewHistoryServiceClient(conn).CompleteNexusOperationChasm(ctx, &historyservice.CompleteNexusOperationChasmRequest{
+		Completion: &tokenpb.NexusOperationCompletion{ComponentRef: raw, RequestId: request},
+		CloseTime:  timestamppb.Now(),
+		Outcome:    &historyservice.CompleteNexusOperationChasmRequest_Success{Success: &commonpb.Payload{Data: []byte("late")}},
+	})
+	return err
 }
