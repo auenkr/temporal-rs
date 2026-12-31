@@ -359,7 +359,7 @@ async fn service(settled: bool, outage: bool) {
             "PostgreSQL tasks={:?}",
             starts.iter().map(|t| t.task_id).collect::<Vec<_>>()
         );
-        if outage {
+        if outage && std::env::var_os("BOTH_STORES_DOWN").is_some() {
             db.metadata_manager()
                 .unwrap()
                 .create_namespace(

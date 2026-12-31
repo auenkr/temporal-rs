@@ -107,10 +107,13 @@ impl DualManager {
             (true, true) => {
                 let (primary, secondary) =
                     tokio::join!(call(&*self.primary), call(&*self.secondary));
-                if let (Err(_), Err(e)) = (&primary, &secondary) {
-                    tracing::warn!(error = %e, "write to the secondary visibility store failed too");
+                match (primary, secondary) {
+                    (Err(primary), Err(secondary)) => Err(PersistenceError::Joined {
+                        primary: Box::new(primary),
+                        secondary: Box::new(secondary),
+                    }),
+                    (primary, secondary) => primary.and(secondary),
                 }
-                primary.and(secondary)
             }
             (true, false) => call(&*self.primary).await,
             _ => call(&*self.secondary).await,

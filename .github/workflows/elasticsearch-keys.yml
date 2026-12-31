@@ -2,7 +2,7 @@ name: Elasticsearch visibility writes and workflow lists
 on:
   push:
     branches: [t3/appointy-visibility-indexing]
-    paths: ["rust/crates/temporal-server/src/services/history.rs", "rust/crates/temporal-server/src/services/history/background.rs", "evals/visibility/**", "rust/evals/elasticsearch_*.rs", "rust/crates/temporal-persistence-visibility/src/elasticsearch/**", ".github/workflows/elasticsearch-keys.yml"]
+    paths: ["rust/crates/temporal-persistence/src/error.rs", "rust/crates/temporal-persistence-visibility/src/dual.rs", "rust/crates/temporal-server/src/services/history.rs", "rust/crates/temporal-server/src/services/history/background.rs", "evals/visibility/**", "rust/evals/elasticsearch_*.rs", "rust/crates/temporal-persistence-visibility/src/elasticsearch/**", ".github/workflows/elasticsearch-keys.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -44,9 +44,15 @@ jobs:
           mkdir results
           gofmt -w evals/visibility/{bulk,acks,lifecycle,http,node,history,list,manager,frontend,dual}.go.inc
           cd rust
-          rustfmt --edition 2024 evals/elasticsearch_{bulk,acks,lifecycle,http,node,history,list,frontend,postgres,service}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
+          rustfmt --edition 2024 evals/elasticsearch_{dual,bulk,acks,lifecycle,http,node,history,list,frontend,postgres,service}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-server/src/services/history{.rs,/background.rs}
           git diff -- . ../evals > ../results/format.patch
+      - name: Capture typed dual write errors in both completion orders
+        working-directory: rust
+        run: |
+          sed -i '/^mod tests {$/a\    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../evals/elasticsearch_dual.rs"));' crates/temporal-persistence-visibility/src/dual.rs
+          cargo test --locked -p temporal-persistence-visibility --lib dual::tests:: -- --nocapture --test-threads=1 | tee ../results/dual-rust.log
+          sed -i 's/^test dual::tests::joined_write_errors \.\.\. dual-case /dual-case /' ../results/dual-rust.log
       - name: Build isolated Rust HTTP client for the Go loopback fixture
         working-directory: rust
         env:

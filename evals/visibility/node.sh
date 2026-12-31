@@ -73,8 +73,12 @@ pg_history() {
 }
 cp evals/visibility/dual.go.inc go/common/persistence/visibility/dual_eval_test.go
 (cd go && go test -timeout 60s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
-  -run '^TestHistoryDualReplay$' ./common/persistence/visibility | tee ../results/dual-go.log)
+  -run '^TestHistoryDual(Replay|Errors)$' ./common/persistence/visibility | tee ../results/dual-go.log)
 grep -F 'PASS: TestHistoryDualReplay' results/dual-go.log
+grep '^dual-case ' results/dual-go.log >results/dual-go.txt
+grep '^dual-case ' results/dual-rust.log >results/dual-rust.txt
+test "$(wc -l <results/dual-go.txt)" -eq 8
+diff -u results/dual-go.txt results/dual-rust.txt
 pg_history -c 'CREATE DATABASE visibility_eval'
 pg_primary() {
   PGPASSWORD=disposable psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d visibility_eval "$@"
@@ -93,6 +97,28 @@ seed_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
 curl -fsS "$base/temporal_visibility_v1_eval_history_rust/_count" | jq -e '.count == 0'
 # Real transport failure. Keep the same container and index across the restart.
 docker stop "$node"
+# A PostgreSQL sequence survives rollback, proving rejected inserts reached SQL.
+pg_primary <<'SQL'
+CREATE SEQUENCE rejected_writes;
+CREATE FUNCTION reject_visibility() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM nextval('rejected_writes');
+  RAISE EXCEPTION 'visibility primary unavailable';
+END;
+$$;
+CREATE TRIGGER reject_visibility BEFORE INSERT ON executions_visibility
+FOR EACH ROW EXECUTE FUNCTION reject_visibility();
+SQL
+(cd rust && BOTH_STORES_DOWN=1 RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
+  elasticsearch_service::unavailable -- --exact --nocapture 2>&1 | tee ../results/history-both-down.log)
+grep -F 'both tasks retained' results/history-both-down.log
+test "$(pg_primary -Atc 'SELECT last_value FROM rejected_writes')" -ge 2
+test "$(pg_primary -Atc 'SELECT count(*) FROM executions_visibility')" -eq 0
+pg_history -Atc 'SELECT task_id FROM visibility_tasks WHERE shard_id=1 ORDER BY task_id' | diff -u results/pending.ids -
+both_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
+test "$both_range" -gt "$seed_range"
+pg_primary -c 'DROP TRIGGER reject_visibility ON executions_visibility'
+
 (cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
   elasticsearch_service::unavailable -- --exact --nocapture 2>&1 | tee ../results/history-outage.log)
 grep -F 'both tasks retained' results/history-outage.log
@@ -100,7 +126,7 @@ pg_primary -Atc 'SELECT _version FROM executions_visibility WHERE status=1 ORDER
 diff -u results/pending.ids results/primary.ids
 pg_history -Atc 'SELECT task_id FROM visibility_tasks WHERE shard_id=1 ORDER BY task_id' | diff -u results/pending.ids -
 outage_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
-test "$outage_range" -gt "$seed_range"
+test "$outage_range" -gt "$both_range"
 docker start "$node"
 for attempt in {1..90}; do
   if curl -fs --max-time 3 "$base/_cluster/health?wait_for_status=yellow&timeout=1s" | jq -e '.timed_out == false' >/dev/null; then break; fi
@@ -115,7 +141,7 @@ pg_primary -Atc "SELECT _version FROM executions_visibility WHERE workflow_id='w
 test "$(pg_history -Atc 'SELECT count(*) FROM visibility_tasks WHERE shard_id=1')" -eq 0
 grep -Fx "$(cat results/start.task)" results/pending.ids
 grep -F "tasks=[$(paste -sd, results/pending.ids | sed 's/,/, /g')]" results/history-rust.log
-echo "PostgreSQL shard reacquired range $seed_range -> $outage_range -> $recovered_range, pending visibility tasks 2 -> 0" | tee results/recovery.log
+echo "PostgreSQL shard reacquired range $seed_range -> $both_range -> $outage_range -> $recovered_range, pending visibility tasks 2 -> 0" | tee results/recovery.log
 # A new process must restore the committed checkpoint and advance without redelivery.
 (cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
   elasticsearch_service::settled -- --exact --nocapture | tee ../results/history-settled.log)
