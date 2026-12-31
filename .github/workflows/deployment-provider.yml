@@ -2,6 +2,11 @@ name: Isolated deployment provider
 on:
   workflow_dispatch:
     inputs:
+      controller_lifecycle:
+        description: Inspect the pinned controller contract or compare isolated controller Workers
+        type: choice
+        options: [none, contract, live]
+        default: none
       controller_cleanup:
         description: Verify the parent rollback activity before and after scoped Worker restart
         type: boolean
@@ -54,7 +59,33 @@ on:
 permissions:
   contents: read
 jobs:
+  controller-contract:
+    if: inputs.controller_lifecycle == 'contract'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - working-directory: go
+        run: |
+          set -eo pipefail
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          dir=$(go mod download -json go.temporal.io/auto-scaled-workers | jq -er .Dir)
+          mkdir ../contract
+          cp -r "$dir"/wci/{workercomponent,workflow} ../contract/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: controller-contract
+          path: contract
   lifecycle:
+    if: inputs.controller_lifecycle != 'contract'
     strategy:
       fail-fast: false
       matrix:
