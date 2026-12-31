@@ -32,7 +32,7 @@ import (
 func TestSeedAdminPostgres(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	mode, starter := os.Getenv("MODE"), os.Getenv("STARTER")
-	require.Contains(t, []string{"pre", "post", "open", "update", "lost"}, mode)
+	require.Contains(t, []string{"pre", "post", "open", "update", "lost", "recovery"}, mode)
 	require.Contains(t, []string{"go", "rust"}, starter)
 	source := os.Getenv("SOURCE_ADMIN")
 	require.Contains(t, []string{"go", "rust"}, source)

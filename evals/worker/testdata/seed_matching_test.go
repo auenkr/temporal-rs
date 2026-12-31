@@ -63,7 +63,9 @@ func TestSeedMatchingReplay(t *testing.T) {
 	dir := os.Getenv("RESULTS")
 	env, err := serverEnvironment()
 	require.NoError(t, err)
-	old := cluster.Services
+	port:="5432"
+ if os.Getenv("SEED_SCOPE")=="recovery" {port="55432"; env=append(env,"DB_PORT="+port)}
+ old := cluster.Services
 	defer func() { cluster.Services = old }()
 	cluster.Services = []string{"matching", "history", "frontend"}
 	services := map[string][]string{}
@@ -87,9 +89,9 @@ func TestSeedMatchingReplay(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	matching := m.NewMatchingServiceClient(conn)
-	db, err := pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:5432/temporal_glive_"+kind+"?sslmode=disable")
+	db, err := pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:"+port+"/temporal_glive_"+kind+"?sslmode=disable")
 	require.NoError(t, err)
-	defer db.Close(ctx)
+	defer func(){db.Close(ctx)}()
 	trace, err := os.Create(filepath.Join(dir, "trace"))
 	require.NoError(t, err)
 	defer trace.Close()
@@ -108,7 +110,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 	runs := []scenario{{order: "abcde", first: 6}, {order: "abcdde", first: 21}}
 	owner := kind
 	modes := []string{"pre", "post"}
-	if scope := os.Getenv("SEED_SCOPE"); scope == "open" || scope == "update" || scope == "lost" {
+	if scope := os.Getenv("SEED_SCOPE"); scope == "open" || scope == "update" || scope == "lost" || scope=="recovery" {
 		modes = []string{scope}
 	}
 	for _, source := range []string{"go", "rust"} {
@@ -132,7 +134,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 		}, 45*time.Second, 200*time.Millisecond)
 		versions := map[string]int64{}
 		var prior *p.TaskQueueUserData
-		if run.mode == "update" || run.mode == "lost" {
+		if run.mode == "update" || run.mode == "lost" || run.mode=="recovery" {
 			prior = priorSeedD(t, ctx, matching, id)
 			versions["migration-seed-d"] = 2
 		}
@@ -192,8 +194,8 @@ func TestSeedMatchingReplay(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(caseDir, run.mode+"-"+run.starter+".replaced"), []byte(owner), 0600))
 				continue
 			}
-			if live && step == 3 && (run.mode == "open" || run.mode == "update") {
-				owner = crashSeedWriter(t, ctx, c, db, matching, req, driverEnv, owner, prior, interrupt)
+			if live && step == 3 && (run.mode == "open" || run.mode == "update" || run.mode=="recovery") {
+				owner,db = crashSeedWriter(t, ctx, c, db, matching, req, driverEnv, owner, prior, interrupt)
 				recovered := "ABC"
 				if prior != nil {
 					recovered = "ABC and prior D v2 clock=92/8/2"
@@ -246,7 +248,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 				t.Fatal("restart driver timeout")
 			}
 		}
-		if run.mode == "lost" {
+		if run.mode == "lost" || run.mode=="recovery" {
 			previous := c.PIDs()["matching"]
 			require.NoError(t, c.CrashService("matching"))
 			require.NoError(t, c.StartMatchingReplacement(ctx, owner, previous))
@@ -263,7 +265,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 			require.NoError(t, proto.Unmarshal(raw, &data))
 			i := int64(q[len(q)-1] - 'a')
 			require.True(t, proto.Equal(&p.TaskQueueUserData{Clock: &clock.HybridLogicalClock{WallClock: 100 + i, Version: int32(i + 1), ClusterId: 1}}, &data))
-			if run.mode == "lost" {
+			if run.mode == "lost" || run.mode=="recovery" {
 				got, err := matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: id, TaskQueue: q, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW}, grpc.WaitForReady(true))
 				require.NoError(t, err)
 				require.Equal(t, v, got.GetUserData().GetVersion())
@@ -282,8 +284,8 @@ func TestSeedMatchingReplay(t *testing.T) {
 			}
 			require.Equal(t, expected, final["migration-seed-d"])
 			require.Equal(t, final["migration-seed-d"], got.GetUserData().GetVersion())
-			if run.mode == "lost" {
-				t.Logf("%s final Matching restart D sql=4 cache=4", label)
+			if run.mode == "lost" || run.mode=="recovery" {
+ t.Logf("%s final Matching restart D sql=%d cache=%d",label,expected,got.GetUserData().GetVersion())
 			}
 			require.True(t, proto.Equal(&p.TaskQueueUserData{Clock: &clock.HybridLogicalClock{WallClock: 103, Version: 4, ClusterId: 1}}, got.GetUserData().GetData()))
 		}
