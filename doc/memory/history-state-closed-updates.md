@@ -294,7 +294,31 @@ progress. Both receivers retained the terminal owner, exact history,
 update pointer and failure after restarting standby History. A fresh
 stream acknowledged past the task without another delivery, history
 fetch or change to SQL row identities. Restart was after durable progress.
-Restart during the outage and Rust senders were outside this comparison.
+Rust senders were outside this comparison.
+
+## Receiver restart while LOW is pending
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-queue-outage`.
+[Focused run 52948720277](https://github.com/auenkr/temporal-rs/actions/runs/52948720277)
+at `ef96863ad` passed 27 Rust tests and both receivers with pinned Go as
+sender. The fixture generated one LOW task and never manually redelivered it.
+
+Rust failed the middle-history read twice on task 1048659. The fixture
+stopped standby History with SIGTERM and restarted the same binary while
+the outage remained active. The replacement received the same task on
+stream 3 and failed the read again. The durable checkpoint stayed at
+1048659 with no acknowledgment past it, no execution or history rows and
+zero committed publications. Restoring source access alone allowed stream
+4 to commit and advance the checkpoint. A second restart acknowledged
+progress on stream 5 without another delivery or history fetch.
+
+Go skipped the middle proof and committed on stream 1, so it had no
+pending retry to restart. Its post-commit restart acknowledged on stream 2.
+For both receivers, workflow-filtered PostgreSQL triggers counted exactly
+one committed terminal execution insert and one owner insert. Row identities,
+history and the terminal update result survived the post-commit restart.
+This covers orderly process replacement. A hard crash and sender restart
+remain separate cases. Production ancestry and retry behavior are unchanged.
 
 ## Remaining recovery priorities
 
