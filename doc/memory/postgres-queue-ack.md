@@ -29,3 +29,19 @@ versions because the generic unchecked integer decoder can clamp REAL to
 MaxInt64. Both readers now report Unavailable. The eval restores only a
 REAL counter above MaxInt64 to verify each committed payload. This repair
 is test-only. Production retains pinned Go's unreadable overflow state.
+
+## Concurrent acknowledgment updates
+
+Dispatch Persistence with only queue_ack_contention enabled to run
+TestRustQueueAckContention. Two writers start at a barrier with distinct
+payloads and the same expected version. Each round requires one success.
+The loser and both stale retries must return serviceerror.Unavailable with
+"UpdateAckLevel operation encountered concurrent write." Both readers must
+then see the winning payload and encoding and exactly one version increment.
+
+[Focused Actions run 52931845158](https://github.com/auenkr/temporal-rs/actions/runs/52931845158)
+passed on ac5791b27. Go and Rust won 18 and 6 rounds on PostgreSQL, 24 and
+0 on MySQL, and 23 and 1 on SQLite. The bridge adds a process round trip,
+so winner counts are diagnostic. MySQL covered Rust as a stale contender
+only in this run. The boundary eval separately covers a successful Rust
+write on MySQL. No production or schema change was needed for contention.
