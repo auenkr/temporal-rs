@@ -116,3 +116,28 @@ through both frontends. It does not exercise completion RPCs through Rust
 Frontend, asynchronous Nexus callbacks, or result retrieval. Producer jobs
 compare the same invariants on independent runs. No production or schema
 change was required.
+
+## Live completion handoff and asynchronous Nexus callbacks
+
+[Focused PostgreSQL run 52954537809](https://github.com/auenkr/temporal-rs/actions/runs/52954537809)
+passed at 6e8961c4a with async_business_ids=true. The matrix order is
+completion frontend, History. All four Go/Rust combinations passed on
+independent databases, including the pinned Go/Go control.
+
+Go Frontend polled the isolated activity and Nexus tasks and accepted an
+asynchronous start. PollNexusOperationExecution confirmed the original run,
+STARTED stage and operation token before any frontend swap. For Rust writes
+the harness then replaced Go Frontend and opened a fresh gRPC connection.
+The selected frontend accepted RespondActivityTaskCompleted and returned
+HTTP 200 for the namespace-scoped Nexus success callback carrying the
+original callback header. The harness checked Rust executable identity
+and kept History, Matching and Worker running across frontend changes.
+
+The writer read visibility first, then the other frontend read the same
+rows. Full completed list responses matched within each job. Each division
+had one Completed target-0 with its original run ID, close time and duration,
+two open controls and zero open target-0 matches. The ordinary target-0
+workflow remained open and isolated. No blocker or production change was
+needed. This covers successful late callbacks after durable start. Early,
+duplicate and failure callbacks, result retrieval and Rust task polling
+were outside this matrix.
