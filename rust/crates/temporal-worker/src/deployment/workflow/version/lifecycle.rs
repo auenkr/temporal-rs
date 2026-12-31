@@ -142,7 +142,9 @@ async fn check(ctx: &Context, handle: &Handle, settings: DrainageSettings) -> Re
             } else {
                 Status::Unspecified
             } as i32;
-            v.data.revision_number += 1;
+            if v.revisioned {
+                v.data.revision_number += 1;
+            }
             true
         }
     };
@@ -165,7 +167,7 @@ async fn delete(
         if v.deleted {
             return Ok(None);
         }
-        if !v.revisioned {
+        if !v.revisioned && !(v.scoped_v1 && draining(&v.data) && !args.skip_drainage) {
             return Err(unsupported("legacy deletion"));
         }
         if matches!(v.data.status(), Status::Current | Status::Ramping) {

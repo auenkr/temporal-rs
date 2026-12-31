@@ -247,7 +247,8 @@ pub(super) async fn run(
     if needs_parent && mode != Mode::Legacy {
         return Err(unsupported("legacy deployment startup").into());
     }
-    if version < 2 && (data.compute_config.is_some() || lifecycle::draining(&data)) {
+    let scoped_v1 = version == 1 && mode == Mode::Scoped;
+    if version < 2 && (data.compute_config.is_some() || (!scoped_v1 && lifecycle::draining(&data))) {
         return Err(unsupported("compute controllers and legacy drainage").into());
     }
     data.create_time
@@ -258,7 +259,7 @@ pub(super) async fn run(
     let handle = Arc::new(Mutex::new(Version {
         pending: 0,
         revisioned: version >= 2,
-        scoped_v1: version == 1 && mode == Mode::Scoped,
+        scoped_v1,
         data,
         dirty: false,
         deleted: false,

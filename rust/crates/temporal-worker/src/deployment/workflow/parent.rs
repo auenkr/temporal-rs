@@ -31,8 +31,9 @@ fn ready(state: &State) -> Result<(), Error> {
 }
 fn validate_poll(state: &State, name: &str, args: &Poll) -> Result<(), Error> {
     let v = args.version.as_ref().ok_or_else(unsupported)?;
-    // A Go revision-one run can accept another queue for an existing
-    // version. Keep fresh starts, eviction and other mutations on revision two.
+    // Resume an existing non-compute deployment at capacity during takeover.
+    let at_capacity = scoped_legacy_eviction(state)
+        && !state.data.versions.contains_key(&versions::to_string_v31(Some(v)));
     let continuing = state.revision == 1
         && state.scoped.is_some()
         && !state.deleted
@@ -43,7 +44,7 @@ fn validate_poll(state: &State, name: &str, args: &Poll) -> Result<(), Error> {
             .is_some_and(|summary| {
                 summary.status == Status::Inactive as i32 && summary.compute_config.is_none()
             });
-    if !continuing {
+    if !continuing && !at_capacity {
         ready(state)?;
     }
     if v.deployment_name != name || v.build_id.is_empty() || args.task_queue_name.is_empty() {
@@ -80,7 +81,11 @@ async fn poll(
             None
         } else {
             let limit = s.max_versions(ctx)?;
-            (s.data.versions.len() as i64 >= limit).then_some(limit)
+            let full = s.data.versions.len() as i64 >= limit;
+            if s.revision == 1 && !full {
+                return Err(unsupported());
+            }
+            full.then_some(limit)
         }
     };
     if let Some(limit) = capacity {
@@ -667,7 +672,11 @@ pub(super) async fn install(ctx: &Context, state: &Shared, name: &str) {
     ctx.set_update_handler(
         "delete-version",
         decode,
-        move |args| validate_delete(&read(&check), args),
+        move |args| {
+            let s = read(&check);
+            ready(&s)?;
+            validate_delete(&s, args)
+        },
         move |ctx, args| {
             let state = apply.clone();
             let name = deployment.clone();
@@ -700,8 +709,18 @@ pub(super) async fn install(ctx: &Context, state: &Shared, name: &str) {
     }
 }
 
+fn scoped_legacy_eviction(s: &State) -> bool {
+    s.revision == 1
+        && !s.deleted
+        && s.scoped.as_ref().is_some_and(|settings| settings.eviction)
+        && !s.data.versions.is_empty()
+        && s.data.versions.values().all(|v| v.compute_config.is_none())
+}
+
 fn validate_delete(s: &State, args: &DeleteVersionArgs) -> Result<(), Error> {
-    ready(s)?;
+    if !scoped_legacy_eviction(s) || !args.server_delete {
+        ready(s)?;
+    }
     let d = &s.data;
     if !d.versions.contains_key(&args.version) {
         return Err(Error::application(

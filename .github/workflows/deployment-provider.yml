@@ -5,7 +5,7 @@ on:
       legacy_switch:
         description: Compare Go and Rust revision-one ramp replacement and current reassignment
         type: choice
-        options: [none, both, ramp, current, current-equal]
+        options: [none, both, ramp, current, current-equal, drainage]
         default: none
       legacy_routing:
         description: Resume an existing revision-one ramp and verify the revision-two transition
@@ -54,8 +54,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        schedule: ${{ fromJSON((inputs.equal_acks || inputs.legacy_switch == 'current-equal') && '["serial","collision"]' || '["normal"]') }}
-        role: ${{ fromJSON(inputs.legacy_switch == 'both' && '["ramp","current"]' || (inputs.legacy_switch == 'current' || inputs.legacy_switch == 'current-equal') && '["current"]' || inputs.legacy_switch == 'ramp' && '["ramp"]' || '["none"]') }}
+        schedule: ${{ fromJSON(inputs.legacy_switch == 'drainage' && '["serial"]' || (inputs.equal_acks || inputs.legacy_switch == 'current-equal') && '["serial","collision"]' || '["normal"]') }}
+        role: ${{ fromJSON(inputs.legacy_switch == 'drainage' && '["drain-deny","drain-refresh"]' || inputs.legacy_switch == 'both' && '["ramp","current"]' || (inputs.legacy_switch == 'current' || inputs.legacy_switch == 'current-equal') && '["current"]' || inputs.legacy_switch == 'ramp' && '["ramp"]' || '["none"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -119,7 +119,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{components/deployment,deployment}.rs
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/deployment/workflow/{parent,creation,version,version/routing}.rs
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/deployment/workflow/{parent,creation,version,version/routing,version/lifecycle}.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-server/src/services/worker.rs crates/temporal-worker/src/{components,sdk,deployment/workflow,deployment/workflow/activities,deployment/workflow/pollers,deployment/workflow/version/compute}.rs
           git diff -- crates ../evals/worker/testdata > "$RESULTS/format.patch"
           cargo build -p temporal-server --locked --features worker-batch
@@ -162,6 +162,13 @@ jobs:
             grep -F -- '--- PASS: TestDeploymentProvider' "$RESULTS/provider.log"
             if [[ "$DEPLOYMENT_LEGACY_ROUTING" == 1 ]]; then
               if [[ "$DEPLOYMENT_LEGACY_SWITCH" != none ]]; then
+                if [[ "$DEPLOYMENT_LEGACY_SWITCH" == drain-* ]]; then
+                  grep -F "verified legacy drainage owner=$impl role=$DEPLOYMENT_LEGACY_SWITCH pins=1,0 evicted=current protected=next,build" "$RESULTS/provider.log"
+                  grep -F 'ack-gate passed next' "$RESULTS"/02-history-go.log
+                  grep -F 'ack-gate passed current' "$RESULTS"/02-history-go.log
+                  if grep -F 'ack-gate failed' "$RESULTS"/02-history-go.log; then exit 1; fi
+                  return
+                fi
                 grep -F "verified legacy switch owner=$impl role=$DEPLOYMENT_LEGACY_SWITCH protected=2 drained=true" "$RESULTS/provider.log"
                 if [[ "$DEPLOYMENT_ACK_SCHEDULE" != normal ]]; then
                   grep -F "verified legacy acknowledgements schedule=$DEPLOYMENT_ACK_SCHEDULE" "$RESULTS/provider.log"

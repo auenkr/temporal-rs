@@ -186,6 +186,11 @@ func TestDeploymentProvider(t *testing.T) {
 		require.Equal(t, cluster.Go, frontend)
 		config := filepath.Join(t.TempDir(), "legacy.yaml")
 		must(os.WriteFile(config, []byte(fmt.Sprintf("matching.deploymentWorkflowVersion:\n  - value: 1\n    constraints:\n      namespace: %s\n", target)), 0600))
+		if legacyDrain() {
+			data, err := os.ReadFile(config)
+			must(err)
+			must(os.WriteFile(config, append(data, legacyLimit(target)...), 0600))
+		}
 		t.Setenv("DYNAMIC_CONFIG", config)
 	}
 	if demotion {
