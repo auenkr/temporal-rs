@@ -40,8 +40,7 @@ pub(super) fn activate(
     let data = &mut version.data;
     validate(data, &args)?;
     let status = target(data, &routing)?;
-    if !revisioned
-        && !(scoped_v1 && data.status() == Status::Ramping && status == Status::Ramping)
+    if !revisioned && !(scoped_v1 && data.status() == Status::Ramping && status == Status::Ramping)
     {
         return Err(unsupported("legacy async propagation"));
     }

@@ -175,7 +175,9 @@ impl Route {
             && self.percentage.is_some()
             && self.key == r.ramping_version
             && versions::external_from_string_v31(&self.key).is_some()
-            && d.versions.get(&self.key).is_some_and(|v| v.status == Status::Ramping as i32);
+            && d.versions
+                .get(&self.key)
+                .is_some_and(|v| v.status == Status::Ramping as i32);
         if (!batched && !legacy_percentage) || s.deleted {
             ready(s)?;
         }
