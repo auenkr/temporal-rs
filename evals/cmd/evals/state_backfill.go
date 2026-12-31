@@ -204,6 +204,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
+	if tail == "timer-promotion" {
+		return timerPromotion(local, active, standby, clients, name, ns)
+	}
 	interrupted := tail == "update-interrupted" || tail == "update-split-interrupted"
 	distributed := tail == "update-distributed-three" || tail == "update-distributed-four"
 	splitCompletions := tail == "update-completions-three" || tail == "update-completions-four"
@@ -610,7 +613,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				var forward *adminRound
 				openForward := func(tip int64) error {
 					previous := forward
-					forward = &adminRound{ctx: ctx, workflow: run.WorkflowId, forward: run.RunId, ready: make(chan struct{}), done: make(chan error, 1)}
+					forward = &adminRound{ctx: ctx, workflow: run.WorkflowId, forward: run.RunId, version: 11, ready: make(chan struct{}), done: make(chan error, 1)}
 					if previous != nil {
 						forward.replayID = previous.last.Load()
 						forward.startEvent = previous.startEvent

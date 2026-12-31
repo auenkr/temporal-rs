@@ -33,6 +33,7 @@ type adminRound struct {
 	dropAck     bool
 	replayID    int64
 	forward     string
+	version     int64
 	tip         atomic.Int64
 	stopAtStart bool
 	startEvent  *history.HistoryEvent
@@ -187,7 +188,7 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 				}
 				for _, event := range events.Events {
 					fmt.Printf("Admin stream task=%d event=%d type=%v\n", task.SourceTaskId, event.EventId, event.EventType)
-					if r.forward != "" && event.Version == 11 {
+					if r.forward != "" && event.Version == r.version {
 						if !r.stopAtStart && r.startEvent != nil && r.tip.Load() == 10 && event.EventId == 10 &&
 							a.GetRunId() == r.forward && task.SourceTaskId == r.replayID && proto.Equal(event, r.startEvent) {
 							fmt.Printf("verified repeated forward start task=%d\n", task.SourceTaskId)
