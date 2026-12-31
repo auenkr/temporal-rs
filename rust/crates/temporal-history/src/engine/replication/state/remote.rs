@@ -125,12 +125,38 @@ impl RootBatch {
         Ok(())
     }
 
-    fn completed_update(batch: &[Stored<HistoryEvent>]) -> Result<Self> {
+    fn completed_update(
+        batch: &[Stored<HistoryEvent>],
+        prior: &[Vec<Stored<HistoryEvent>>],
+        last: i64,
+    ) -> Result<Self> {
         let invalid = || Error::invalid_argument("invalid snapshot update chain");
-        let [done, accepted, completed, close] = batch else {
-            return Err(invalid());
+        let (done, accepted, completed, close) = match (last, batch) {
+            (7, [done, accepted, completed, close]) if done.event_id == 4 => {
+                (done, accepted, completed, close)
+            }
+            (10, [done, accepted, schedule]) if done.event_id == 4 => {
+                if done.event_type() != EventType::WorkflowTaskCompleted
+                    || accepted.event_type() != EventType::WorkflowExecutionUpdateAccepted
+                    || schedule.event_type() != EventType::WorkflowTaskScheduled
+                {
+                    return Err(invalid());
+                }
+                Self::TaskCompletion.check_completion(done)?;
+                WorkflowTaskScheduledEventAttributes::of(schedule)?;
+                return Ok(Self::TaskStart);
+            }
+            (10, [done, completed, close]) if done.event_id == 8 => {
+                let accepted = prior
+                    .iter()
+                    .flatten()
+                    .find(|event| event.event_id == 5)
+                    .ok_or_else(invalid)?;
+                (done, accepted, completed, close)
+            }
+            _ => return Err(invalid()),
         };
-        if done.event_id != 4
+        if accepted.event_id != 5
             || done.event_type() != EventType::WorkflowTaskCompleted
             || accepted.event_type() != EventType::WorkflowExecutionUpdateAccepted
             || completed.event_type() != EventType::WorkflowExecutionUpdateCompleted
@@ -1474,7 +1500,7 @@ impl WorkflowApi {
                 || info.child_execution_count != 0
                 || !snapshot.signal_requested_ids.is_empty()
                 || status != WorkflowExecutionStatus::Completed
-                || last.event_id != 7
+                || !matches!(last.event_id, 7 | 10)
             {
                 return Err(Error::NotPorted("unsupported update snapshot"));
             }
@@ -1646,7 +1672,7 @@ impl WorkflowApi {
                     expected += 1;
                 }
                 phase = if update && phase == RootBatch::TaskCompletion {
-                    RootBatch::completed_update(&batch)?
+                    RootBatch::completed_update(&batch, &batches, last.event_id)?
                 } else if phase == RootBatch::ChildStarted {
                     let invalid = || Error::invalid_argument("invalid child start batch");
                     let [started, schedule] = batch.as_slice() else {
