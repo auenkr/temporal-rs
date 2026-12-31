@@ -221,8 +221,8 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy,validation}_test.go
-          cp worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy,validation}_test.go cmd/evals/
+          gofmt -w worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy,validation,launch}_test.go
+          cp worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy,validation,launch}_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provider.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -233,7 +233,12 @@ jobs:
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{components/controller,components/deployment,deployment,deployment/workflow/cleanup,deployment/workflow/validation}.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/deployment/workflow/{parent,creation,version,version/routing,version/lifecycle}.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-server/src/services/worker.rs crates/temporal-worker/src/{components,sdk,deployment/workflow,deployment/workflow/activities,deployment/workflow/pollers,deployment/workflow/version/compute}.rs
-          git diff -- crates ../evals/worker/testdata > "$RESULTS/format.patch"
+          rustfmt --edition 2024 evals/controller_live_launch.rs
+          git diff -- crates evals/controller_live_launch.rs ../evals/worker/testdata > "$RESULTS/format.patch"
+          if [[ "$CONTROLLER_VALIDATION" == 1 ]]; then
+            cat evals/controller_live_launch.rs >> crates/temporal-worker/src/deployment/workflow/validation.rs
+            sed -i '/let mut registry = Registry::new();/a\        crate::deployment::workflow::validation::register_live_launch(\&mut registry);' crates/temporal-worker/src/components/controller.rs
+          fi
           cargo build -p temporal-server --locked --features worker-batch
           cargo test -p temporal-worker --locked --features sdk --lib -- components:: deployment::workflow::validation::
       - working-directory: go

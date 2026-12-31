@@ -240,6 +240,7 @@ func TestDeploymentProvider(t *testing.T) {
 	if os.Getenv("CONTROLLER_LIFECYCLE") == "1" && owner == cluster.Rust {
 		require.Equal(t, "1", os.Getenv("DEPLOYMENT_CONTROLLER_CLEANUP"))
 		env = append(env, "TEMPORAL_WORKER_CONTROLLER_CLEANUP_EVAL="+target)
+		env = append(env, "LAUNCH_EFFECTS="+filepath.Join(os.Getenv("RESULTS"), "launch-effects"))
 	}
 	services := map[string]string{"frontend": frontend, "matching": cluster.Go, "history": cluster.Go, "worker": owner}
 	if legacy {
@@ -911,6 +912,9 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 		require.Equal(t, 2, completions)
 		require.Equal(t, 1, deletes)
 		t.Logf("controller rollback phase=%s pid=%d controller=%s deletes=%d completions=%d", name, pid, cr.GetRunID(), deletes, completions)
+	}
+	if validate && owner == cluster.Rust {
+		checkLiveLaunch(t, ctx, c, servers, ns)
 	}
 	t.Logf("verified controller cleanup worker=%s phases=2 repeats=2", owner)
 }
