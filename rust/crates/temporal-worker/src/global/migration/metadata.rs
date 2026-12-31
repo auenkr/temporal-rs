@@ -120,8 +120,14 @@ impl Activities for TargetCluster {
         let target = request.target_cluster_name;
         let quoted = temporal_common::go::strconv::quote(&target);
         let count = match self.local_shards {
-            Some(local) => self.clusters.shard_count_with_startup_default(&target, local),
-            None => self.clusters.all_cluster_info().get(&target).map(|info| info.shard_count),
+            Some(local) => self
+                .clusters
+                .shard_count_with_startup_default(&target, local),
+            None => self
+                .clusters
+                .all_cluster_info()
+                .get(&target)
+                .map(|info| info.shard_count),
         }
         .ok_or_else(|| {
             Error::application(

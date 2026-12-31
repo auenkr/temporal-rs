@@ -48,3 +48,13 @@ must now return four on both routes. Positive, negative and absent cases
 retain their original results. Separate fake stores fail the second page
 of startup for the pinned Go loader and Rust cache. Rust also tests failed
 refresh followed by replacement. No live database outage is induced.
+
+[Actions 53037123709](https://github.com/auenkr/temporal-rs/actions/runs/53037123709)
+passed at 8d288fd95 against the same Go pin. [Artifact 18359587538](https://github.com/auenkr/temporal-rs/actions/runs/53037123709/artifacts/18359587538)
+retains the histories, two identical 31-row traces, logs and formatting patch.
+Go PID 10071 and Rust PID 10357 after restart both returned four for the
+previously invalid zero and 32 for west on default and sharded queues.
+Missing and negative targets kept their exact non-retryable failures.
+Both second-page failure tests passed, as did Rust's failed-refresh and
+replacement test. The runner passed 13 cluster tests and 13 Worker tests
+with one ignored Worker test. The branch retains the runner's formatting.
