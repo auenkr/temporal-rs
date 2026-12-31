@@ -44,10 +44,60 @@ curl -fsS -X POST "$base/temporal_visibility_v1_eval_*/_refresh" | jq -e '._shar
 curl -fsS "$base/temporal_visibility_v1_eval_*/_count" | jq -e '.count == 0 and ._shards.failed == 0'
 
 for language in go rust; do
-  curl -fsS -X PUT "$base/temporal_visibility_v1_eval_history_$language" | jq -e '.acknowledged'
+  curl -fsS -X PUT "$base/temporal_visibility_v1_eval_history_$language" -H 'Content-Type: application/json' --data-binary '{"mappings":{"properties":{"Keyword01":{"type":"keyword"}}}}' | jq -e '.acknowledged'
 done
+compare_frontends() {
+  local label=$1
+  (cd rust && exec env RUST_MIN_STACK=16777216 timeout 300 cargo test --locked -p temporal-frontend --lib \
+    workflow_handler::tests::elasticsearch_frontend::serve_visibility -- --exact --nocapture) >results/${label}-rust.log 2>&1 &
+  frontend_pid=$!
+  for _ in {1..120}; do
+    if [[ -s results/frontend.addr ]]; then break; fi
+    if ! kill -0 "$frontend_pid"; then cat results/${label}-rust.log; exit 1; fi
+    sleep 1
+  done
+  test -s results/frontend.addr
+  export RUST_FRONTEND="$(cat results/frontend.addr)"
+  (cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
+    -run '^TestVisibilityFrontendParity$' ./service/frontend | tee ../results/${label}-go.log)
+  touch results/frontend.stop
+  wait "$frontend_pid"
+  grep -F 'PASS: TestVisibilityFrontendParity' results/${label}-go.log
+  unset frontend_pid
+  mv results/frontend.addr "results/$label.addr.done"
+  mv results/frontend.stop "results/$label.stop.done"
+}
+# Stop the first History process with unconsumed tasks in the pinned Temporal schema.
+pg_history() {
+  PGPASSWORD=disposable psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d history_eval "$@"
+}
+pg_history -q -f go/schema/postgresql/v12/temporal/schema.sql
 (cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-history --lib \
-  shard::tests::queues::elasticsearch_history::elasticsearch_history_path -- --exact --nocapture)
+  shard::tests::queues::elasticsearch_history::seed_pending_visibility -- --exact --nocapture | tee ../results/history-seed.log)
+pg_history -Atc 'SELECT task_id FROM visibility_tasks WHERE shard_id=1 ORDER BY task_id' >results/pending.ids
+test "$(wc -l <results/pending.ids)" -eq 2
+seed_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
+curl -fsS "$base/temporal_visibility_v1_eval_history_rust/_count" | jq -e '.count == 0'
+HISTORY_FRONTEND=1 compare_frontends history-frontend
+recovered_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
+test "$recovered_range" -gt "$seed_range"
+test "$(pg_history -Atc 'SELECT count(*) FROM visibility_tasks WHERE shard_id=1')" -eq 0
+grep -Fx "$(cat results/start.task)" results/pending.ids
+grep -F "tasks=[$(paste -sd, results/pending.ids | sed 's/,/, /g')]" results/history-rust.log
+echo "PostgreSQL shard reacquired range $seed_range -> $recovered_range, pending visibility tasks 2 -> 0" | tee results/recovery.log
+# A new process must restore the committed checkpoint and advance without redelivery.
+(cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-history --lib \
+  shard::tests::queues::elasticsearch_history::settled_visibility -- --exact --nocapture | tee ../results/history-settled.log)
+last_high=$(sed -n 's/^durable visibility checkpoint .* high=\([0-9]*\) .*/\1/p' results/history-rust.log | tail -1)
+test -n "$last_high"
+grep -E "^settled visibility restored=$last_high advanced=[0-9]+ deliveries=0$" results/history-settled.log
+settled_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
+test "$settled_range" -gt "$recovered_range"
+test "$(pg_history -Atc 'SELECT count(*) FROM visibility_tasks WHERE shard_id=1')" -eq 0
+doc_id=$(jq -r '._id' results/close.json)
+curl -fsS "$base/temporal_visibility_v1_eval_history_rust/_doc/$doc_id" | jq -e --slurpfile close results/close.json '. == $close[0]'
+echo "PostgreSQL second restart range $settled_range restored high $last_high, no pending tasks or deliveries" | tee -a results/recovery.log
+grep -F "History to both Frontends close" results/history-frontend-go.log
 test -s results/close.pb
 cp evals/visibility/history.go.inc "go/$pkg/history_eval_test.go"
 (cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
@@ -67,18 +117,4 @@ cp evals/visibility/manager.go.inc go/common/persistence/visibility/es_manager_e
   -run '^TestElasticsearchManagerParity$' ./common/persistence/visibility | tee ../results/manager-go.log)
 grep -F 'PASS: TestElasticsearchManagerParity' results/manager-go.log
 
-(cd rust && exec env RUST_MIN_STACK=16777216 timeout 300 cargo test --locked -p temporal-frontend --lib \
-  workflow_handler::tests::elasticsearch_frontend::serve_visibility -- --exact --nocapture) >results/frontend-rust.log 2>&1 &
-frontend_pid=$!
-for _ in {1..120}; do
-  if [[ -s results/frontend.addr ]]; then break; fi
-  if ! kill -0 "$frontend_pid"; then cat results/frontend-rust.log; exit 1; fi
-  sleep 1
-done
-test -s results/frontend.addr
-export RUST_FRONTEND="$(cat results/frontend.addr)"
-(cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
-  -run '^TestVisibilityFrontendParity$' ./service/frontend | tee ../results/frontend-go.log)
-touch results/frontend.stop
-wait "$frontend_pid"
-grep -F 'PASS: TestVisibilityFrontendParity' results/frontend-go.log
+compare_frontends frontend

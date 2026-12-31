@@ -1,8 +1,6 @@
 //! Installed as a child of shard::tests::queues only in the disposable CI checkout.
-use super::super::workflow_tasks::{Run, command, queue};
+use super::super::workflow_tasks::{Run, command};
 use super::*;
-use crate::queues::QueuedTask;
-use crate::tasks::TaskState;
 use prost::Message as _;
 use std::{num::NonZeroUsize, path::PathBuf};
 use temporal_common::metrics::Handler;
@@ -18,11 +16,10 @@ use temporal_persistence_visibility::{
 use temporal_persistence_visibility_manager::VisibilityManager;
 use temporal_proto::temporal::api::{
     command::v1::{UpsertWorkflowSearchAttributesCommandAttributes, command::Attributes},
-    common::v1::{SearchAttributes, WorkflowType},
+    common::v1::SearchAttributes,
     enums::v1::CommandType,
     workflowservice::v1 as frontend,
 };
-use temporal_proto::temporal::server::api::historyservice::v1 as api;
 use temporal_searchattribute::{
     encode_keyword,
     testing::{TestMapper, TestMapperProvider, TestProvider},
@@ -131,32 +128,38 @@ async fn snapshot(run: &Run, stage: &str, task: &Task, client: &reqwest::Client)
     }
     std::fs::write(dir.join(format!("{stage}.json")), data).unwrap();
     std::fs::write(dir.join(format!("{stage}.task")), task.task_id.to_string()).unwrap();
+    // An ACK does not make an Elasticsearch write searchable. Refresh only in this fixture.
+    client
+        .post(format!("{NODE}/{INDEX}/_refresh"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let pending = dir.join(format!("{stage}.pending"));
+    std::fs::write(&pending, &run.execution.run_id).unwrap();
+    std::fs::rename(pending, dir.join(format!("{stage}.ready"))).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        while !dir.join(format!("{stage}.verified")).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Frontend did not verify History stage");
 }
 
-async fn submit(
-    workers: &FifoScheduler<dyn Executable>,
-    ctx: &Arc<QueueContext>,
-    tasks: Vec<Task>,
-) {
-    let mut queued = Vec::new();
-    for task in tasks {
-        let item = QueuedTask::new(ctx.clone(), task, 0);
-        workers.submit(item.clone()).await;
-        queued.push(item);
-    }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        eventually("visibility ACK", || {
-            queued.iter().all(|item| item.state() == TaskState::Acked)
-        }),
-    )
-    .await
-    .unwrap();
+#[tokio::test]
+async fn seed_pending_visibility() {
+    Run::postgres_run(true, false).await;
 }
 
 #[tokio::test]
 async fn elasticsearch_history_path() {
-    let mut run = Run::start(None).await;
+    process_visibility_queue(false).await;
+}
+
+async fn process_visibility_queue(settled: bool) {
+    let mut run = Run::postgres_run(false, settled).await;
     let translator = temporal_validation::search_attributes::testing::translator(TestMapper {
         namespace: "local".into(),
         with_custom_schedule_id: false,
@@ -167,25 +170,6 @@ async fn elasticsearch_history_path() {
         Handler::noop(),
     );
     run.api = run.api.with_search_attributes(Arc::new(search));
-    Box::pin(
-        run.api
-            .start_workflow_execution(api::StartWorkflowExecutionRequest {
-                namespace_id: LOCAL_NS.into(),
-                attempt: 1,
-                start_request: Some(frontend::StartWorkflowExecutionRequest {
-                    workflow_id: "peer".into(),
-                    request_id: "peer-start".into(),
-                    task_queue: Some(queue()),
-                    workflow_type: Some(WorkflowType {
-                        name: "type".into(),
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-    )
-    .await
-    .unwrap();
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -233,7 +217,48 @@ async fn elasticsearch_history_path() {
         shadow_read: Property::fixed(false),
         secondary_writing_mode: Property::fixed("off".to_owned()),
     };
-    let starts = run.host.store.tasks(Category::VISIBILITY);
+    let starts = run.persisted(Category::VISIBILITY).await;
+    let shard = run.visibility_shard();
+    let executor = Arc::new(VisibilityExecutor {
+        run: RwLock::new(run),
+        manager: Manager::new(Arc::new(store), &params, &config),
+        attempts: Mutex::default(),
+    });
+    let workers = Arc::new(FifoScheduler::<dyn Executable>::new(8, Property::fixed(2)));
+    workers.start();
+    let ctx = queue_context(&services, executor.clone(), workers.clone()).await;
+    let category = Category::VISIBILITY;
+    let previous = shard.queue_state(category);
+    let factory = QueueEngineFactory(move |_: &Arc<dyn ShardContext>| {
+        [(category, queue_options(ctx.clone()))].into()
+    });
+    let engine = factory.create_engine(shard.clone()).await;
+    // This host acquired the shard before attaching the queue. Send the initial wake only.
+    engine.notify_new_tasks(&[(category, vec![])].into());
+    if settled {
+        let state = previous.expect("missing restored visibility checkpoint");
+        let old =
+            history_queues::convert::key_from_proto(state.exclusive_reader_high_watermark.as_ref());
+        let dir = PathBuf::from(std::env::var_os("NODE_RESULTS").unwrap());
+        let close_id = std::fs::read_to_string(dir.join("close.task"))
+            .unwrap()
+            .parse::<i64>()
+            .unwrap();
+        assert!(old.task_id > close_id);
+        let run = executor.run.read().await;
+        let high = checkpoint(&run, &[]).await;
+        assert!(high > old);
+        engine.stop().await;
+        workers.stop().await;
+        executor.manager.close().await;
+        assert!(lock(&executor.attempts).is_empty());
+        assert!(lock(&transport.batches).is_empty());
+        println!(
+            "settled visibility restored={} advanced={} deliveries=0",
+            old.task_id, high.task_id
+        );
+        return;
+    }
     assert_eq!(starts.len(), 2);
     assert!(
         starts
@@ -250,15 +275,9 @@ async fn elasticsearch_history_path() {
         .find(|t| t.workflow_key.workflow_id == "peer")
         .unwrap()
         .clone();
-    let executor = Arc::new(VisibilityExecutor {
-        run: RwLock::new(run),
-        manager: Manager::new(Arc::new(store), &params, &config),
-        attempts: Mutex::default(),
-    });
-    let workers = Arc::new(FifoScheduler::<dyn Executable>::new(8, Property::fixed(2)));
-    workers.start();
-    let ctx = queue_context(&services, executor.clone(), workers.clone()).await;
-    submit(&workers, &ctx, starts).await;
+    let run = executor.run.read().await;
+    checkpoint(&run, &[&start, &peer]).await;
+    drop(run);
     {
         let mut attempts = lock(&executor.attempts).clone();
         attempts.sort();
@@ -309,31 +328,76 @@ async fn elasticsearch_history_path() {
         )
         .await
         .unwrap();
-        run.host
-            .store
-            .tasks(Category::VISIBILITY)
+        run.persisted(Category::VISIBILITY)
+            .await
             .into_iter()
             .find(|t| matches!(t.kind, TaskKind::UpsertVisibility))
             .unwrap()
     };
-    submit(&workers, &ctx, vec![upsert.clone()]).await;
+    let run = executor.run.read().await;
+    checkpoint(&run, &[&upsert]).await;
+    drop(run);
     let close = {
         let mut run = executor.run.write().await;
         snapshot(&run, "upsert", &upsert, &client).await;
         run.host.time.advance(Duration::from_secs(3));
         run.close().await;
-        run.host
-            .store
-            .tasks(Category::VISIBILITY)
+        run.persisted(Category::VISIBILITY)
+            .await
             .into_iter()
             .find(|t| matches!(t.kind, TaskKind::CloseVisibility { .. }))
             .unwrap()
     };
-    submit(&workers, &ctx, vec![close.clone()]).await;
     let run = executor.run.read().await;
+    checkpoint(&run, &[&close]).await;
     snapshot(&run, "close", &close, &client).await;
     assert_eq!(lock(&executor.attempts).len(), 5);
     assert_eq!(lock(&transport.batches).len(), 4);
+    engine.stop().await;
     workers.stop().await;
     executor.manager.close().await;
+}
+// Observe only persisted progress. The queue owns submission, retries, deletion and checkpointing.
+async fn checkpoint(run: &Run, tasks: &[&Task]) -> Key {
+    let category = Category::VISIBILITY;
+    let shard = run.visibility_shard();
+    let target = shard.queue_exclusive_high_read_watermark(category);
+    tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        loop {
+            let info = run
+                .host
+                .services
+                .shard_manager
+                .get_or_create_shard(SHARD, None)
+                .await
+                .unwrap();
+            if let Some(state) = info.queue_states.get(&category.id) {
+                let high = history_queues::convert::key_from_proto(
+                    state.exclusive_reader_high_watermark.as_ref(),
+                );
+                if high >= target
+                    && tasks
+                        .iter()
+                        .all(|t| history_queues::convert::is_task_acked(t, state).unwrap())
+                    && run.persisted(category).await.is_empty()
+                {
+                    println!(
+                        "durable visibility checkpoint range={} high={} tasks={:?}",
+                        info.range_id,
+                        high.task_id,
+                        tasks.iter().map(|t| t.task_id).collect::<Vec<_>>()
+                    );
+                    return high;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("visibility queue did not persist progress")
+}
+
+#[tokio::test]
+async fn settled_visibility() {
+    process_visibility_queue(true).await;
 }

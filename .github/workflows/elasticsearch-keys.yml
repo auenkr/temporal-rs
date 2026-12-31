@@ -10,6 +10,16 @@ jobs:
   compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_DB: history_eval
+          POSTGRES_PASSWORD: disposable
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d history_eval"
+          --health-interval 5s --health-timeout 5s --health-retries 12
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -34,7 +44,7 @@ jobs:
           mkdir results
           gofmt -w evals/visibility/{bulk,acks,lifecycle,http,node,history,list,manager,frontend}.go.inc
           cd rust
-          rustfmt --edition 2024 evals/elasticsearch_{bulk,acks,lifecycle,http,node,history,list,frontend}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
+          rustfmt --edition 2024 evals/elasticsearch_{bulk,acks,lifecycle,http,node,history,list,frontend,postgres}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
           git diff -- . ../evals > ../results/format.patch
       - name: Build isolated Rust HTTP client for the Go loopback fixture
         working-directory: rust
