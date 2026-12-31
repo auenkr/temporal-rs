@@ -101,7 +101,9 @@ impl MutableState {
         self.execution_info.last_running_clock = last.task_id;
 
         for event in batch {
-            if closed_signal.is_some() && let Some(id) = ended_signal(event) {
+            if closed_signal.is_some()
+                && let Some(id) = ended_signal(event)
+            {
                 match (event.event_type(), id, event.event_id) {
                     (EventType::ExternalWorkflowExecutionSignaled, 5, 6)
                     | (EventType::SignalExternalWorkflowExecutionFailed, 10, 11) => continue,

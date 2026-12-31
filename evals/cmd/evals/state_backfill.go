@@ -202,11 +202,13 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 			}
 			if len(state.SignalInfos) == 2 {
 				mutations = map[string]func(*pb.WorkflowMutableState){
-					"missing":   func(bad *pb.WorkflowMutableState) { delete(bad.SignalInfos, pending+1) },
-					"duplicate": func(bad *pb.WorkflowMutableState) { bad.SignalInfos[pending+1].RequestId = bad.SignalInfos[pending].RequestId },
-					"acked":     func(bad *pb.WorkflowMutableState) { bad.SignalInfos[5] = bad.SignalInfos[pending] },
-					"batch":     func(bad *pb.WorkflowMutableState) { bad.SignalInfos[pending].InitiatedEventBatchId = 4 },
-					"count":     func(bad *pb.WorkflowMutableState) { bad.ExecutionInfo.SignalExternalCount-- },
+					"missing": func(bad *pb.WorkflowMutableState) { delete(bad.SignalInfos, pending+1) },
+					"duplicate": func(bad *pb.WorkflowMutableState) {
+						bad.SignalInfos[pending+1].RequestId = bad.SignalInfos[pending].RequestId
+					},
+					"acked": func(bad *pb.WorkflowMutableState) { bad.SignalInfos[5] = bad.SignalInfos[pending] },
+					"batch": func(bad *pb.WorkflowMutableState) { bad.SignalInfos[pending].InitiatedEventBatchId = 4 },
+					"count": func(bad *pb.WorkflowMutableState) { bad.ExecutionInfo.SignalExternalCount-- },
 				}
 				if tail == "signal-failed" {
 					mutations["failed"] = func(bad *pb.WorkflowMutableState) { bad.SignalInfos[10] = bad.SignalInfos[pending] }
