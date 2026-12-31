@@ -1,4 +1,4 @@
-//! Actions-only helper for the private SQLite file owned by TestMixedWriterFloor.
+//! Actions-only helper for the disposable TestMixedWriterFloor databases.
 use temporal_config::Sql;
 use temporal_persistence::{DataBlob, sql::SqlFactory, store::DataStoreFactory};
 
@@ -8,13 +8,26 @@ async fn main() {
     let dir = std::env::current_dir().unwrap();
     assert!(dir.starts_with(std::env::temp_dir()));
     assert!(dir.to_string_lossy().contains("TestMixedWriterFloor"));
-    let path = dir.join("fixture.db");
-    assert_eq!(path.canonicalize().unwrap(), path);
-    let cfg = Sql {
-        plugin_name: "sqlite".into(),
-        database_name: path.to_str().unwrap().into(),
-        connect_attributes: [("mode".into(), "rw".into())].into(),
-        ..Sql::default()
+    let cfg = if dir.join("fixture.pg").is_file() {
+        assert!(dir.to_string_lossy().contains("TestMixedWriterFloorPostgres"));
+        Sql {
+            plugin_name: "postgres12".into(),
+            database_name: "dlq_fixture".into(),
+            user: "dlq_fixture".into(),
+            password: "disposable".into(),
+            connect_addr: "127.0.0.1:55432".into(),
+            connect_protocol: "tcp".into(),
+            ..Sql::default()
+        }
+    } else {
+        let path = dir.join("fixture.db");
+        assert_eq!(path.canonicalize().unwrap(), path);
+        Sql {
+            plugin_name: "sqlite".into(),
+            database_name: path.to_str().unwrap().into(),
+            connect_attributes: [("mode".into(), "rw".into())].into(),
+            ..Sql::default()
+        }
     };
     let factory = SqlFactory::new(&cfg, "fixture").await.unwrap();
     let queue = factory.new_queue(1).unwrap();
@@ -54,7 +67,7 @@ async fn main() {
         assert!(result.unwrap_err().to_string().contains("fixture failure"));
         return;
     }
-    let (rows, _) = queue.read_messages_from_dlq(-1, 100, 100, &[]).await.unwrap();
+    let (rows, _) = queue.read_messages_from_dlq(-1, i64::MAX, 100, &[]).await.unwrap();
     let last = rows.last().unwrap();
     assert_eq!(last.data, label.as_bytes());
     println!("reported={} stored={}", result.unwrap(), last.id);

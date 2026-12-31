@@ -378,7 +378,11 @@ func freeBurst(t *testing.T, db *sql.DB, q persistence.Queue, path string, trial
 	require.NoError(t, err)
 	require.Empty(t, token)
 	require.Len(t, page, 24)
-	logRows, err := db.QueryContext(ctx, "SELECT id,label FROM commits WHERE id>? ORDER BY seq", floor)
+	query := "SELECT id,label FROM commits WHERE id>? ORDER BY seq"
+	if filepath.Base(path) == "fixture.pg" {
+		query = "SELECT id,label FROM commits WHERE id>$1 ORDER BY seq"
+	}
+	logRows, err := db.QueryContext(ctx, query, floor)
 	require.NoError(t, err)
 	defer logRows.Close()
 	order := ""

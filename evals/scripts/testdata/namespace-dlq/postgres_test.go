@@ -1,0 +1,136 @@
+package fixture
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/serialization"
+	store "go.temporal.io/server/common/persistence/sql"
+	"go.temporal.io/server/common/persistence/sql/sqlplugin/postgresql"
+	"go.temporal.io/server/common/resolver"
+)
+
+func TestMixedWriterFloorPostgres(t *testing.T) {
+	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "fixture.pg")
+	const dsn = "postgres://dlq_fixture:disposable@127.0.0.1:55432/dlq_fixture?sslmode=disable"
+	db, err := sql.Open("postgres", dsn)
+	require.NoError(t, err)
+	defer db.Close()
+	// Creating a fresh table must succeed before either queue writer runs.
+	_, err = db.Exec(`CREATE TABLE queue(queue_type INTEGER NOT NULL, message_id BIGINT NOT NULL,
+		message_payload BYTEA NOT NULL, message_encoding VARCHAR(16) NOT NULL,
+		PRIMARY KEY(queue_type,message_id))`)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	open := func() (*store.Factory, persistence.Queue) {
+		f := store.NewFactory(config.SQL{
+			PluginName: postgresql.PluginName, DatabaseName: "dlq_fixture",
+			ConnectAddr: "127.0.0.1:55432", ConnectProtocol: "tcp", User: "dlq_fixture", Password: "disposable",
+		}, resolver.NewNoopResolver(), "fixture", log.NewNoopLogger(), metrics.NoopMetricsHandler, serialization.NewSerializer())
+		q, err := f.NewQueue(persistence.NamespaceReplicationQueueType)
+		require.NoError(t, err)
+		return f, q
+	}
+	f, q := open()
+	put := func(label string) (int64, error) {
+		return q.EnqueueMessageToDLQ(ctx, &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte(label)})
+	}
+	goWrite := func(label string, want int64) {
+		reported, err := put(label)
+		require.NoError(t, err)
+		var actual int64
+		require.NoError(t, db.QueryRow("SELECT message_id FROM queue WHERE queue_type=-1 AND message_payload=$1", []byte(label)).Scan(&actual))
+		require.Equal(t, want, actual)
+		t.Logf("pg %s reported=%d stored=%d", label, reported, actual)
+	}
+	rust := func(label string) {
+		cmd := exec.CommandContext(ctx, os.Getenv("DLQ_WRITER"), label)
+		cmd.Dir = filepath.Dir(path)
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		t.Logf("pg rust %s %s", label, output)
+	}
+	drain := func(end int64) {
+		require.NoError(t, q.RangeDeleteMessagesFromDLQ(ctx, -1, end))
+	}
+	goWrite("old-a", 0)
+	goWrite("old-b", 1)
+	_, token, err := q.ReadMessagesFromDLQ(ctx, -1, 1, 1, nil)
+	require.NoError(t, err)
+	require.Len(t, token, 8)
+	drain(1)
+	_, err = db.Exec(`CREATE TABLE floor(id BIGINT NOT NULL);
+		INSERT INTO floor VALUES (1);
+		CREATE TABLE commits(seq BIGSERIAL PRIMARY KEY, id BIGINT UNIQUE, label BYTEA UNIQUE);
+		CREATE FUNCTION allocate() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			UPDATE floor SET id=GREATEST(id+1,NEW.message_id) RETURNING id INTO NEW.message_id;
+			INSERT INTO commits(id,label) VALUES(NEW.message_id,NEW.message_payload);
+			IF NEW.message_payload=convert_to('fail','UTF8') THEN
+				RAISE EXCEPTION 'fixture failure';
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER allocate BEFORE INSERT ON queue FOR EACH ROW
+			WHEN (NEW.queue_type=-1) EXECUTE FUNCTION allocate()`)
+	require.NoError(t, err)
+	rust("fail")
+	_, err = put("fail")
+	require.ErrorContains(t, err, "fixture failure")
+	rust("first")
+	goWrite("second", 3)
+	page, _, err := q.ReadMessagesFromDLQ(ctx, 1, 3, 10, nil)
+	require.NoError(t, err)
+	require.Len(t, page, 2)
+	require.Equal(t, int64(2), page[0].ID)
+	require.Equal(t, "first", string(page[0].Data))
+	drain(3)
+	high := int64(3)
+	overlaps := 0
+	for trial := range 8 {
+		overlaps += freeBurst(t, db, q, path, trial, high)
+		high += 24
+		drain(high)
+	}
+	require.Positive(t, overlaps)
+	f.Close()
+	require.NoError(t, db.Close())
+	db, err = sql.Open("postgres", dsn)
+	require.NoError(t, err)
+	defer db.Close()
+	f, q = open()
+	defer f.Close()
+	goWrite("rollback", high+1)
+	drain(1)
+	page, _, err = q.ReadMessagesFromDLQ(ctx, high, high+1, 10, nil)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, "rollback", string(page[0].Data))
+	drain(high + 1)
+	_, err = db.Exec("DROP TRIGGER allocate ON queue")
+	require.NoError(t, err)
+	goWrite("bypass", 0)
+	page, _, err = q.ReadMessagesFromDLQ(ctx, -1, high+1, 10, token)
+	require.NoError(t, err)
+	require.Empty(t, page)
+	drain(1)
+	page, _, err = q.ReadMessagesFromDLQ(ctx, -1, high+1, 10, nil)
+	require.NoError(t, err)
+	require.Empty(t, page)
+	var floor int64
+	require.NoError(t, db.QueryRow("SELECT id FROM floor").Scan(&floor))
+	require.Equal(t, high+1, floor)
+}

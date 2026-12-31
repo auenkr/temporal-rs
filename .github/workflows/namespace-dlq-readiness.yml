@@ -2,7 +2,7 @@ name: Offline namespace DLQ readiness
 on:
   workflow_dispatch:
   push:
-    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness, wip/dec31-dlq-writer-proof, wip/dec31-dlq-concurrent, wip/dec31-dlq-alternating, wip/dec31-dlq-free]
+    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness, wip/dec31-dlq-writer-proof, wip/dec31-dlq-concurrent, wip/dec31-dlq-alternating, wip/dec31-dlq-free, wip/dec31-dlq-pg]
     paths:
       - rust/evals/dlq_writer.rs
       - .github/workflows/namespace-dlq-readiness.yml
@@ -22,6 +22,15 @@ jobs:
   writer:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: dlq_fixture
+          POSTGRES_PASSWORD: disposable
+          POSTGRES_DB: dlq_fixture
+        ports: ["55432:5432"]
+        options: --health-cmd "pg_isready -U dlq_fixture" --health-interval 2s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -50,3 +59,10 @@ jobs:
           gofmt -d "$fixture"
           test -z "$(gofmt -l "$fixture")"
           go test -count=1 -v -run '^TestMixedWriterFloor$' "$fixture"
+      - name: Compare pinned Go and Rust on disposable PostgreSQL
+        working-directory: go
+        run: |
+          fixtures=../evals/scripts/testdata/namespace-dlq
+          gofmt -d "$fixtures/postgres_test.go"
+          test -z "$(gofmt -l "$fixtures/postgres_test.go")"
+          go test -count=1 -v -run '^TestMixedWriterFloorPostgres$' "$fixtures/"{writer,postgres}_test.go
