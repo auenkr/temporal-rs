@@ -660,3 +660,27 @@ transport retries are not durable attempts. Each case recorded exactly one
 failed durable attempt and one success, one target and one unchanged result
 after duplicate delivery. No runtime fix or production guard change was
 needed. This does not exercise a lost acknowledgment after receiver commit.
+
+## Tracked callback acknowledgment lost after commit
+
+`scheduler_delivery_lost_ack` injects Unavailable only on the successful
+return path of CompleteNexusOperationChasm, after the real receiver update.
+The fault matches one request ID on the first History process, including
+its transport retries. No production handler or default setting changes.
+
+Before replacement, read the source callback in BACKING_OFF at attempt 1
+and independently require the receiver's completed action and original
+payload. Save the full completed BufferedStart. Require the same effect
+and backoff on the new owner before the deadline. Wait for actual durable
+attempt 2 to succeed before injecting a conflicting late completion.
+Compare the action, close time, request, run and result again after Go
+takeover. One effect does not imply only one transport invocation.
+
+[Focused run 52935604201](https://github.com/auenkr/temporal-rs/actions/runs/52935604201)
+passed at `f12ac358c`. The receiver logs showed four lost responses on each
+Go source and one on Rust. Attempt 2 reached SUCCEEDED after the original
+deadline by 9.61 ms (Go→Go), 14.67 ms (Go→Rust) and 9.18 ms (Rust→Go).
+Each preserved the completed action already observed before replacement,
+including its close time and payload. No pending retry or failure remained.
+Final Go describe showed one completed recent action and no running target;
+SQL confirmed one execution. No runtime fix was required.
