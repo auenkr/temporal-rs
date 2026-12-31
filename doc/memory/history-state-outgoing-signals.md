@@ -95,3 +95,26 @@ Neither queued a standby signal transfer or created the destination;
 the full active destination history remained identical with one signal.
 Rust also rejected eight malformed snapshots and a substituted replay
 UUID. No production change or broader recovery support was needed.
+
+## Mixed acknowledged and pending signals
+
+`cancellation=signal-mixed` uses one pinned Go sender. The first task
+completes at 4 and initiates 5. Ack 6 matches the initiation's namespace,
+target and event ID, and schedules task 7. After start 8, completion 9
+initiates 10 and 11 and closes at 12. The cumulative count is **three**,
+but only 10 and 11 belong in the pending map. The committed insert for 5
+matches the sole destination signal; its UUID cannot be recovered from
+the sender history. Count and cache 5 without creating a transfer or a
+temporary pending row, then consume 6 without deleting a missing row.
+Use the exact pending UUIDs keyed by event ID, not map iteration order.
+
+[Focused run 52875740058](https://github.com/auenkr/temporal-rs/actions/runs/52875740058)
+at `9e65afb6e` passed 25 Rust tests and Go→Go and Go→Rust. Both receivers
+preserved history, ownership, count and both original pending records over
+two deliveries with one fetch. Neither queued a standby signal transfer
+or changed destination history. Rust rejected missing, duplicate UUID,
+resurrected ack, wrong batch and wrong count evidence before fetching,
+then rejected both a changed UUID and swapped UUIDs on replay. The new
+layout is restricted to this closed standalone sequence; arbitrary signal
+interleavings and open senders are not covered. Initial UUID provenance
+still depends on the source snapshot, not initiation history.
