@@ -34,18 +34,23 @@ func standbyHeartbeatSQL(ctx context.Context, query string) (string, error) {
 }
 
 func installWriteGate(ctx context.Context, trigger string) error {
+	afterSleep := "RAISE EXCEPTION 'fixture rolled back checkpoint';"
+	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-inflight" {
+		afterSleep = ""
+		fmt.Println("history insert gate sleeps without injecting failure")
+	}
 	_, err := standbyHeartbeatSQL(ctx, fmt.Sprintf(`
 CREATE SEQUENCE heartbeat_gate;
 CREATE FUNCTION block_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF nextval('heartbeat_gate') = 1 THEN
     PERFORM pg_sleep(5);
-    RAISE EXCEPTION 'fixture rolled back checkpoint';
+    %s
   END IF;
   RETURN NEW;
 END $$;
 CREATE TRIGGER block_checkpoint BEFORE %s
-EXECUTE FUNCTION block_checkpoint();`, trigger))
+EXECUTE FUNCTION block_checkpoint();`, afterSleep, trigger))
 	return err
 }
 
@@ -126,7 +131,7 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 	}
 	out := &adminRound{ctx: ctx, workflow: req.WorkflowId, checkpoint: true, ready: make(chan struct{}), done: make(chan error, 1)}
 	blocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-blocked"
-	evicted := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-evicted"
+	evicted := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-evicted" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-inflight"
 	historyBlocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-blocked" || evicted
 	streamCtx, disconnect := context.WithCancel(ctx)
 	defer disconnect()
