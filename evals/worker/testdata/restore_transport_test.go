@@ -1545,19 +1545,24 @@ AND substring((row_key->>'task_queue_id')::bytea FROM 1 FOR 16)=uuid_send($1::te
 		must(old.Process.Kill())
 		require.Error(t, old.Wait())
 		c.pendingPartitions(t, ctx, id, fresh, pending)
+		receiver := side
+		if os.Getenv("RESTORE_CROSS_ROLLOVER") == "true" {
+			receiver = map[string]string{"go": "rust", "rust": "go"}[side]
+			require.NotEmpty(t, receiver)
+		}
 		service := *a
 		service.env = old.Env
-		next, err := service.launch(ctx, os.Getenv(strings.ToUpper(side)+"_SERVER"), "matching-rollover", "matching")
+		next, err := service.launch(ctx, os.Getenv(strings.ToUpper(receiver)+"_SERVER"), "matching-rollover", "matching")
 		must(err)
 		a.peers[0] = next
 		require.NotEqual(t, old.Process.Pid, next.Process.Pid)
-		_, err = verifiedExecutable(next.Process.Pid, side)
+		_, err = verifiedExecutable(next.Process.Pid, receiver)
 		must(err)
 		must(awaitRestore(ctx, "rollover Matching ready", func(ctx context.Context) error {
 			_, err := a.workflow.DescribeTaskQueue(ctx, &wf.DescribeTaskQueueRequest{Namespace: target, TaskQueue: &tq.TaskQueue{Name: "unpolled"}, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
 			return err
 		}))
-		t.Logf("rollover %s pid=%d -> %d pending=%d", side, old.Process.Pid, next.Process.Pid, count)
+		t.Logf("rollover %s pid=%d -> %s pid=%d pending=%d", side, old.Process.Pid, receiver, next.Process.Pid, count)
 	}
 	poll := func() (*wf.PollWorkflowTaskQueueResponse, error) {
 		attempt, cancel := context.WithTimeout(ctx, 12*time.Second)
