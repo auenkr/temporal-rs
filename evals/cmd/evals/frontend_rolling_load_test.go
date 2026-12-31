@@ -207,9 +207,13 @@ func TestFrontendRollingLoad(t *testing.T) {
 		check(err)
 		return sdk
 	}
-	goSDK := dial(cluster.FrontendAddress)
+	primary, secondary := cluster.FrontendAddress, address
+	if os.Getenv("ROLLING_VETH") == "1" {
+		primary, secondary = "192.0.2.2:7233", "192.0.2.2:9233"
+	}
+	goSDK := dial(primary)
 	defer goSDK.Close()
-	nextSDK := dial(address)
+	nextSDK := dial(secondary)
 	defer nextSDK.Close()
 	startWorker := func(sdk client.Client) func() {
 		w := worker.New(sdk, ns, worker.Options{StickyScheduleToStartTimeout: time.Second})
