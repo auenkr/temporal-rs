@@ -58,10 +58,10 @@ func TestSeedMatchingReplay(t *testing.T) {
 	require.NoError(t, err)
 	defer trace.Close()
 	for _, run := range []struct {
-		order string
-		first int
-        mode,starter string
-	}{{"abcde", 6,"",""}, {"abcdde", 21,"",""},{"abcdabcde",0,"mid","go"},{"abcdabcde",0,"mid","rust"},{"abcdabcde",0,"boundary","go"},{"abcdabcde",0,"boundary","rust"}} {
+		order         string
+		first         int
+		mode, starter string
+	}{{"abcde", 6, "", ""}, {"abcdde", 21, "", ""}, {"abcdabcde", 0, "mid", "go"}, {"abcdabcde", 0, "mid", "rust"}, {"abcdabcde", 0, "boundary", "go"}, {"abcdabcde", 0, "boundary", "rust"}} {
 		ns := "evals-migration-" + uuid.NewString()
 		_, err = cli.WorkflowService().RegisterNamespace(ctx, &ws.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
 		require.NoError(t, err)
@@ -75,13 +75,15 @@ func TestSeedMatchingReplay(t *testing.T) {
 		}, 45*time.Second, 200*time.Millisecond)
 		versions := map[string]int64{}
 		for step, ch := range run.order {
-			file:=fmt.Sprintf("%s-%d.pb", kind, run.first+step)
-            if run.mode!=""{
-                owner:=run.starter
-                if step>=4{owner=map[string]string{"go":"rust","rust":"go"}[owner]}
-                file=fmt.Sprintf("%s-%s-%d.pb",owner,run.mode,step)
-            }
-            raw,err:=os.ReadFile(filepath.Join(filepath.Dir(dir),file))
+			file := fmt.Sprintf("%s-%d.pb", kind, run.first+step)
+			if run.mode != "" {
+				owner := run.starter
+				if step >= 4 {
+					owner = map[string]string{"go": "rust", "rust": "go"}[owner]
+				}
+				file = fmt.Sprintf("%s-%s-%d.pb", owner, run.mode, step)
+			}
+			raw, err := os.ReadFile(filepath.Join(filepath.Dir(dir), file))
 			require.NoError(t, err)
 			req := new(m.ApplyTaskQueueUserDataReplicationEventRequest)
 			require.NoError(t, proto.Unmarshal(raw, req))

@@ -14,3 +14,20 @@ The live phase starts Matching, Go History and Go Frontend on disposable Postgre
 | ABCDDE | 1, 1, 1, 2, 1 | 103, 4, 1 |
 
 The second D preserved the entire user-data protobuf while moving both PostgreSQL and Matching cache versions from 1 to 2. E still applied at version 1 with clock (104, 5, 1). A duplicate suppression check based on payload equality would diverge from pinned Go. No runtime correction was needed.
+
+## Batch interruption and mixed Worker restart
+
+The follow-up from `74ab362b8` uses the five distinct messages 6–10. `seed_admin_test.go` invokes the pinned Go Frontend `GetNamespaceReplicationMessages` with a mocked namespace queue. It records request and response protobufs for four fetches and checks queue reads and the single acknowledgment write. Both Worker processors must issue those exact request fields in order. A fresh processor always sends −1 for both last retrieved and last processed. The source resolves that sentinel using the stored acknowledgment for `standby`.
+
+| Fetch | Both request cursors | Source reads after | Delivered | Source ack after fetch |
+| --- | --- | --- | --- | --- |
+| Initial | −1 | 5 | ABCD at boundary or ABCDE mid-batch | 5 |
+| First restart | −1 | 5 | ABCDE | 5 |
+| Next poll | 10 | 10 | empty | 10 |
+| Second restart | −1 | 10 | empty | 10 |
+
+At the boundary the processor completes through D and holds 9 in memory. It is discarded before another fetch. Mid-batch the test interrupts at the Matching call for E before accepting it, using a caught test panic in Go and dropping the pending poll in Rust. The incomplete batch leaves the local cursor at −1. Both paths capture exactly four successful requests before restart. The follow-up fetch after processing E carries 10 and advances the source acknowledgment. The final fresh processor sees no more work.
+
+The mixed replay joins the first four captured requests from one Worker with the restarted five from the other. Each direction runs on both live Matching implementations, keeping one owner and namespace throughout each sequence. This exercises processor replacement and live application in separate stages. It does not kill a server process, persist the source ack to SQL, or switch Matching binaries mid-sequence.
+
+[Focused run 53043940239](https://github.com/auenkr/temporal-rs/actions/runs/53043940239) passed on `dff6ed433` with [transcripts and traces](https://github.com/auenkr/temporal-rs/actions/runs/53043940239/artifacts/18361808525). All 18 batch request pairs matched byte for byte. The 47 trace lines per Matching implementation agreed, including the 11 previous control deliveries. Both stop points and both Worker directions yielded `ABCDABCDE` and five final SQL rows with versions `2,2,2,2,1`. Cache versions agreed after each delivery, full clock-only payloads stayed unchanged, and there were zero queue type 1 messages on the local targets. No scoped runtime discrepancy was found. The branch includes the runner formatting patch and the workflow is manual again.
