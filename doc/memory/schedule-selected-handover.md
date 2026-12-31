@@ -428,3 +428,24 @@ passed at `3d87e8c81`. Replacement started 18.59 ms after termination
 on Go→Go, 21.07 ms on Go→Rust and 17.78 ms on Rust→Go. All three retained
 exactly two distinct executions and zero remaining actions through tick 3.
 The new termination path is limited to the instrumented scheduler chain.
+
+## TERMINATE_OTHER restart with a pending transfer
+
+`scheduler_timer_terminate_restart` holds a PostgreSQL row lock on the
+leader execution before tick 2. Stopping the workflow worker alone is
+insufficient because History can terminate the leader without a worker.
+Only the disposable Actions databases are eligible for this barrier.
+
+Before and after killing History, while still holding the lock, verify
+the original run is the sole termination target, the same replacement
+is deferred, only one execution exists and one action remains. Match the
+physical transfer to the live scheduler.execute task by transition and
+offset. Release the lock before recovering History. The barrier proves a
+pending durable transfer, not whether the first RPC reached the target.
+
+[Focused run 52908867321](https://github.com/auenkr/temporal-rs/actions/runs/52908867321)
+passed at `8c1fc742a`. Go preserved task 2097162 (PID 24309 → 24787);
+Rust preserved task 2097168 (PID 31270 → 31882). The sole replacement
+started 707.20 ms after termination on Go and 784.47 ms after termination
+on Rust. Both retained exactly two distinct runs and zero remaining actions
+through tick 3. No runtime or production guard changes were necessary.
