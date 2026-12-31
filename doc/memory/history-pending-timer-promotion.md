@@ -48,3 +48,33 @@ passed all four pairings and 27 focused Rust tests. There is exactly one
 logical firing in the converged ten-event history. Each owner fired on
 its own branch before reconciliation. This does not establish exactly-once
 worker execution or cover a completed task on the displaced branch.
+
+## SDK workers and external effects during the overdue race
+
+Select `timer-worker`. [Actions run 52976922316](https://github.com/auenkr/temporal-rs/actions/runs/52976922316)
+at 4f8c9e69a passed all four Go/Rust History pairings and 27 focused
+Rust tests. Two Go SDK workers use the public frontend and Matching.
+The first worker sleeps five seconds, performs a local activity and
+holds its completion RPC. Only events through TimerStarted at 5 reach
+the standby before promotion. The stale SDK completion and its explicit
+History retry both return FailedPrecondition.
+
+Both clusters automatically converge on 11 events with one winning
+TimerFired, one LocalActivity marker and result `v2 attempt=2`. The
+external append log records three calls in order.
+
+1. v1 attempt 1 writes before losing ownership.
+2. v2 attempt 1 executes on the new branch and deliberately fails after writing.
+3. v2 attempt 2 is the SDK retry after 100 ms.
+
+Workflow replay consumes the marker without another callback. An exclusive
+file create keyed by run ID and the single logical timer succeeds only
+for v1 attempt 1. The first writer can therefore differ from the winning
+workflow result. For real effects use an atomic idempotency key in the
+destination and add ownership fencing if stale writers must be excluded.
+This fixture uses shared files on the Actions runner and local activities.
+It does not measure remote activity retries or process crash durability.
+
+Use a named activity function. [The initial fixture](https://github.com/auenkr/temporal-rs/actions/runs/52975888484)
+produced different compiler-generated closure names in live execution and
+SDK replay, causing TMPRL1100 in every pairing.
