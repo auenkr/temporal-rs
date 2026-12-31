@@ -1,9 +1,11 @@
 name: History early terminal resend
 on:
-  push:
-    branches: [t3/appointy-history-reverse-pagination]
   workflow_dispatch:
     inputs:
+      multi_shard_readiness:
+        description: Require all four reverse shards with one held termination
+        type: boolean
+        default: false
       failback_readiness:
         description: Check held, stale and reconnected reverse progress on both relay replacements
         type: boolean
@@ -36,4 +38,4 @@ jobs:
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
-      fixture: raw-terminal-restart-source-joint-relays-ready-multi
+      fixture: ${{ inputs.multi_shard_readiness && 'raw-terminal-restart-source-joint-relays-ready-multi' || inputs.failback_readiness && 'raw-terminal-restart-source-joint-relays-ready' || inputs.both_relays && 'raw-terminal-restart-source-joint-relays' || inputs.relay_restart && 'raw-terminal-restart-source-joint-relay' || inputs.joint_downtime && 'raw-terminal-restart-source-joint' || inputs.restart && inputs.source_restart && 'raw-terminal-restart-source' || inputs.restart && 'raw-terminal-restart' || 'raw-terminal' }}

@@ -215,3 +215,34 @@ Both lanes verified reverse history equality, forward gap safety, linked
 histories and mutable state after two duplicate deliveries. This check is
 specific to the isolated single-scope reader and does not alter runtime
 failback behavior. No cancellation suite or arbitrary delay was required.
+
+## Four-shard failback with one lagging reader
+
+[Actions 53056047772](https://github.com/auenkr/temporal-rs/actions/runs/53056047772)
+passed at `fc7583427` from `1b60a19f9`. Select `multi_shard_readiness` in
+the focused workflow. Both lanes repeat the sequential History and relay
+handoffs. The fixture holds shard 1's termination and starts independent
+workflows on shards 2–4 while standby owns the namespace. Match each task
+to its run and compare the two-event histories on both clusters with
+redirection disabled before releasing the held termination.
+
+The observer reads all four shard rows in one ordered PostgreSQL SELECT.
+For shard S it requires a live matching stream, acknowledgement and queue
+3 reader `(1<<32)|S` both strictly past that shard's task. Check stream
+identity again after the read. The four results are combined with AND.
+The targets survive in the observer only, never in a replacement relay.
+This assumes four equally mapped shards with one scope per reader.
+
+- Go targets in shard order were 3145769, 3145733, 3145754, 3145780.
+  Held wire and persisted positions were 3145728, 3145736, 3145756,
+  3145782. Even though shard 4 exceeded shard 1's numeric target the
+  overall result was false. Shard 1 reached 3145770 after release.
+- Mixed targets were 3145778, 3145769, 3145733, 3145733. Held positions
+  were 3145774, 3145772, 3145736, 3145736. The result was false with
+  three healthy shards. Shard 1 reached 3145790 after release.
+
+Both lanes returned true only with all four covered, rejected the stale
+covering acknowledgement and verified all four original targets again on
+fresh streams after reconnect. The existing forward gap, linked history,
+mutable state, duplicate and reverse history assertions passed. Only the
+fixture creates workflows. The readiness check is read-only.
