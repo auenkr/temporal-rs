@@ -6,7 +6,8 @@ from pathlib import Path
 
 scenario = os.environ.get("EVALS_SCENARIO")
 if os.environ.get("GITHUB_ACTIONS") != "true" or scenario not in (
-    "scheduler_delivery_retry", "scheduler_delivery_lost_ack", "scheduler_delivery_terminal"
+    "scheduler_delivery_retry", "scheduler_delivery_lost_ack", "scheduler_delivery_terminal",
+    "scheduler_delivery_repeated",
 ):
     raise RuntimeError("requires the isolated scheduler delivery retry job")
 lost_ack = scenario == "scheduler_delivery_lost_ack"
