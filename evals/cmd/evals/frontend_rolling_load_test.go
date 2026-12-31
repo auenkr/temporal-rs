@@ -147,6 +147,54 @@ func signalStore(ctx context.Context, s *rollingSample) (time.Time, error) {
 	return started, nil
 }
 
+func crashSignalStore(t *testing.T, ctx context.Context, id string, stopped func()) func() {
+	t.Helper()
+	docker := func(args ...string) string {
+		t.Helper()
+		output, err := exec.CommandContext(ctx, "docker", append(args, id)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("docker %s: %v: %s", args[0], err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	volume := func() string {
+		return docker("inspect", "--format", `{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}`)
+	}
+	mount := volume()
+	pidOne, err := exec.CommandContext(ctx, "docker", "exec", id, "cat", "/proc/1/comm").Output()
+	if mount == "" || err != nil || strings.TrimSpace(string(pidOne)) != "postgres" {
+		t.Fatalf("expected a mounted PostgreSQL service with postgres as PID 1: %q %v", pidOne, err)
+	}
+	docker("kill", "--signal=KILL")
+	state := docker("inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}")
+	if state != "exited 137 false" {
+		t.Fatalf("unexpected PostgreSQL exit: %s", state)
+	}
+	time.Sleep(heartbeats)
+	stopped()
+	start := time.Now()
+	docker("start")
+	if volume() != mount {
+		t.Fatal("PostgreSQL volume changed")
+	}
+	return func() {
+		elapsed := time.Since(start)
+		since := docker("inspect", "--format", "{{.State.StartedAt}}")
+		logs := docker("logs", "--since", since)
+		var evidence []string
+		for _, line := range strings.Split(logs, "\n") {
+			if strings.Contains(line, "automatic recovery in progress") || strings.Contains(line, "redo starts at") || strings.Contains(line, "redo done at") {
+				evidence = append(evidence, line)
+			}
+		}
+		if len(evidence) != 3 || !strings.Contains(evidence[0], "automatic recovery in progress") ||
+			!strings.Contains(evidence[1], "redo starts at") || !strings.Contains(evidence[2], "redo done at") {
+			t.Fatalf("missing fresh PostgreSQL WAL recovery evidence: %v", evidence)
+		}
+		fmt.Printf("postgres SIGKILL exit=137 restart-sql-us=%d WAL=%v\n", elapsed.Microseconds(), evidence)
+	}
+}
+
 func restartSignalStore(t *testing.T, ctx context.Context, s *rollingSample) (time.Time, error) {
 	id := os.Getenv("STORE_CONTAINER")
 	if !regexp.MustCompile("^[a-f0-9]{64}$").MatchString(id) {
@@ -160,7 +208,7 @@ func restartSignalStore(t *testing.T, ctx context.Context, s *rollingSample) (ti
 	if err != nil {
 		return time.Time{}, err
 	}
-	restartDatabase(t, func() {
+	stopped := func() {
 		conn, err := net.DialTimeout("tcp", "127.0.0.1:5432", time.Second)
 		if err == nil {
 			conn.Close()
@@ -169,7 +217,13 @@ func restartSignalStore(t *testing.T, ctx context.Context, s *rollingSample) (ti
 		if !errors.Is(err, syscall.ECONNREFUSED) {
 			t.Fatalf("expected PostgreSQL connection refusal: %v", err)
 		}
-	})
+	}
+	var verify func()
+	if os.Getenv("ROLLING_PG_CRASH") == "1" {
+		verify = crashSignalStore(t, ctx, id, stopped)
+	} else {
+		restartDatabase(t, stopped)
+	}
 	ready, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	for {
@@ -177,6 +231,9 @@ func restartSignalStore(t *testing.T, ctx context.Context, s *rollingSample) (ti
 		if err == nil {
 			if !after.After(before) {
 				return time.Time{}, fmt.Errorf("postmaster did not restart")
+			}
+			if verify != nil {
+				verify()
 			}
 			return after, nil
 		}
