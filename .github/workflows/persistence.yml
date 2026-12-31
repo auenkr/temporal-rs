@@ -154,6 +154,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       CHASM_BUSINESS_IDS: 'true'
       MIGRATION_FRONTEND: ${{ inputs.reset_fences == 'migration_frontend' }}
+      LIST_ACTIVITY_BIN: ${{ github.workspace }}/bin/migration-list-activity
       CHASM_RUST_HISTORY: ${{ matrix.history == 'rust' }}
       CHASM_CONCURRENT_CANCEL: ${{ inputs.concurrent_cancel_ids == 'true' }}
       CHASM_ORDERED_CANCEL: ${{ inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership' }}
@@ -186,6 +187,14 @@ jobs:
         run: |
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - if: inputs.reset_fences == 'migration_frontend'
+        working-directory: go
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          probe=service/worker/migration/eval_frontend_test.go
+          trap 'rm -f "$probe"' EXIT
+          gofmt ../evals/scripts/migration-frontend-activity.go.inc > "$probe"
+          go test -c -tags disable_grpc_modules,test_dep -vet=off -o "$LIST_ACTIVITY_BIN" ./service/worker/migration
       - working-directory: evals
         run: |
           if [[ "${MIGRATION_FRONTEND:-false}" == true ]]; then gofmt -w cmd/evals/migration_frontend.go; fi
@@ -205,6 +214,7 @@ jobs:
           if [[ "$MIGRATION_FRONTEND" == true ]]; then
             cp "$RUNNER_TEMP/business-ids.log" "$RESULTS/migration-frontend.log"
             test "$(grep -Fc 'Migration gRPC verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
+            test "$(grep -Fc 'Migration activity verified' "$RUNNER_TEMP/business-ids.log")" -eq 2
             exit 0
           fi
           if [[ "$CHASM_STARTUP" == true ]]; then
@@ -249,6 +259,7 @@ jobs:
           path: |
             evals/cmd/evals/migration_frontend.go
             results/migration-frontend.log
+            results/migration-capture/
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
