@@ -16,6 +16,7 @@ type reverseLoss struct {
 	mu             sync.Mutex
 	run            string
 	repeat         bool
+	activity       bool
 	second         int32
 	secondLost     int64
 	disconnect     chan struct{}
@@ -27,11 +28,11 @@ type reverseLoss struct {
 }
 
 func (p *reverseLoss) observe(stream int32, task *rep.ReplicationTask) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if task.GetHistoryTaskAttributes().GetRunId() != p.run {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.first == nil {
 		p.first = proto.Clone(task).(*rep.ReplicationTask)
 		p.stream = stream
@@ -78,14 +79,18 @@ func (p *reverseLoss) snapshot(ctx context.Context, old *restoreCluster) (string
 		return "", err
 	}
 	db := &workerCluster{restoreCluster: old}
+	next, nodes := 8, 6
+	if p.activity {
+		next, nodes = 9, 3
+	}
 	rows, err := db.sql(ctx, fmt.Sprintf(`WITH k AS (SELECT decode('%x','hex') AS id)
-SELECT (SELECT xmin FROM executions WHERE run_id=id AND next_event_id=8),
+SELECT (SELECT xmin FROM executions WHERE run_id=id AND next_event_id=%d),
  (SELECT xmin FROM current_executions WHERE run_id=id),
  (SELECT xmin FROM history_tree WHERE tree_id=id),
  (SELECT string_agg(node_id::text || ':' || xmin::text,',' ORDER BY node_id) FROM history_node WHERE tree_id=id)
-FROM k`, id[:]))
+FROM k`, id[:], next))
 	fields := strings.Split(rows, "|")
-	if err != nil || len(fields) != 4 || fields[0] == "" || fields[1] == "" || fields[2] == "" || len(strings.Split(fields[3], ",")) != 6 {
+	if err != nil || len(fields) != 4 || fields[0] == "" || fields[1] == "" || fields[2] == "" || len(strings.Split(fields[3], ",")) != nodes {
 		return "", fmt.Errorf("invalid reverse receiver rows %q: %v", rows, err)
 	}
 	return rows, nil

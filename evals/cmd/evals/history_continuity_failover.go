@@ -82,6 +82,11 @@ func (f *continuityFixture) promoteDuringImport(ctx context.Context, old, owner 
 }
 
 func (f *continuityFixture) verifyPromotedWrite(ctx context.Context, old, owner *restoreCluster) error {
+	if f.inflight != nil {
+		if err := f.completeHandoff(ctx, old, owner); err != nil {
+			return err
+		}
+	}
 	if err := f.writeSignals(ctx, owner, 5, 5); err != nil {
 		return err
 	}

@@ -22,6 +22,8 @@ import (
 )
 
 type continuityFixture struct {
+	inflight *failoverActivity
+	dir      string
 	loss     *reverseLoss
 	stall    *readerStall
 	name, ns string

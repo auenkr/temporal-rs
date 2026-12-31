@@ -26,6 +26,10 @@ func reverseReaderNext(ctx context.Context) (int64, error) {
 
 func (f *continuityFixture) reverseTask(ctx context.Context, first int64) (int64, error) {
 	run := f.runs[0]
+	end := first + 1
+	if f.inflight != nil && first == 6 {
+		run, end = f.inflight.execution, 9
+	}
 	id, err := uuid.Parse(run.RunId)
 	if err != nil {
 		return 0, err
@@ -42,7 +46,7 @@ func (f *continuityFixture) reverseTask(ctx context.Context, first int64) (int64
 			return 0, fmt.Errorf("invalid reverse task")
 		}
 		if task.FirstEventId == first {
-			if found != 0 || task.Version != 2 || task.NextEventId != first+1 || task.NamespaceId != f.ns || task.WorkflowId != run.WorkflowId || task.RunId != run.RunId {
+			if found != 0 || task.Version != 2 || task.NextEventId != end || task.NamespaceId != f.ns || task.WorkflowId != run.WorkflowId || task.RunId != run.RunId {
 				return 0, fmt.Errorf("unexpected reverse task event=%d", first)
 			}
 			found = task.TaskId
@@ -62,7 +66,7 @@ func (f *continuityFixture) restartReverse(ctx context.Context, old, owner *rest
 	if err != nil {
 		return err
 	}
-	if f.loss != nil {
+	if f.loss != nil && f.inflight == nil {
 		if err := f.loss.interrupt(ctx, old, first); err != nil {
 			return err
 		}
@@ -78,7 +82,7 @@ func (f *continuityFixture) restartReverse(ctx context.Context, old, owner *rest
 	}); err != nil {
 		return err
 	}
-	if f.loss != nil {
+	if f.loss != nil && f.inflight == nil {
 		if err := f.loss.verify(ctx, old, baseline); err != nil {
 			return err
 		}

@@ -34,6 +34,15 @@ func (f *continuityFixture) backfill(ctx context.Context, active, standby *resto
 	if growth && os.Getenv("READER_RESUME") == "true" {
 		return fmt.Errorf("select one backfill interruption")
 	}
+	if os.Getenv("READER_INFLIGHT") == "true" {
+		if f.loss == nil || !f.loss.repeat {
+			return fmt.Errorf("expected repeated reverse ACK fixture")
+		}
+		if err := f.beginHandoff(ctx, active, standby); err != nil {
+			return err
+		}
+		defer os.RemoveAll(f.dir)
+	}
 	for pass := 1; pass <= 2; pass++ {
 		for i, run := range f.runs {
 			pair := &pairs[i]
@@ -137,6 +146,11 @@ FROM k`, id[:], pair.SourceNext, run.WorkflowId))
 		}
 	}
 	fmt.Println("backfill continuity and duplicate import verified")
+	if f.inflight != nil {
+		if err := f.checkHandoff(ctx, active, standby); err != nil {
+			return err
+		}
+	}
 	if f.loss != nil && f.loss.repeat {
 		return f.workerEffects(ctx, active, standby)
 	}
