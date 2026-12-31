@@ -101,18 +101,20 @@ impl MutableState {
         self.execution_info.last_running_clock = last.task_id;
 
         for event in batch {
-            if closed_signal.is_some()
-                && event.event_type() == EventType::ExternalWorkflowExecutionSignaled
-            {
-                if ended_signal(event) != Some(5) || event.event_id != 6 {
-                    return Err(Error::invalid_argument("unexpected signal acknowledgment"));
+            if closed_signal.is_some() && let Some(id) = ended_signal(event) {
+                match (event.event_type(), id, event.event_id) {
+                    (EventType::ExternalWorkflowExecutionSignaled, 5, 6)
+                    | (EventType::SignalExternalWorkflowExecutionFailed, 10, 11) => continue,
+                    _ => return Err(Error::invalid_argument("unexpected signal result")),
                 }
-                continue;
             }
             if let Some(signals) = closed_signal
                 && event.event_type() == EventType::SignalExternalWorkflowExecutionInitiated
             {
-                if event.event_id == 5 && batch_id == 4 && signals.len() == 2 {
+                if matches!((event.event_id, batch_id), (5, 4) | (10, 9))
+                    && !signals.contains_key(&event.event_id)
+                    && signals.len() == 2
+                {
                     self.execution_info.signal_external_count += 1;
                     self.cache_event(event);
                     continue;
