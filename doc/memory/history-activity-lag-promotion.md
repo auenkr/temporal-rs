@@ -47,6 +47,29 @@ at edba46b69 passed all four Go/Rust combinations with a 12-second heartbeat
 timeout. All acknowledged task 1048617 at 1048618 or higher, converged on
 11 events and preserved one keyed effect across two attempts. No production
 change was needed. In [the initial 20-second comparison](https://github.com/auenkr/temporal-rs/actions/runs/52981187202)
-Go → Rust ended with EOF before a covering ACK was observed. The cause
-remains unknown. The shorter run establishes live late-delivery handling,
-not recovery from a disconnected stream.
+Go → Rust ended with EOF before a covering ACK was observed.
+
+## Idle receiver status during delayed delivery
+
+Pinned Go stream_receiver.go sends status every second by default. In
+stream_sender.go and stream.go the first inbound status starts a 10-second
+liveness window (sync interval × 10). One buffered signal can renew that
+window once. Holding a response and all later watermarks for roughly 14
+seconds can therefore succeed even when a 22-second hold loses the stream.
+Rust previously sent status only on batch receipt in this path. The original
+run did not retain a sender shutdown warning, so the precise EOF trigger
+is inferred from the timing and code.
+
+Rust now repeats its last successfully sent committed status while waiting
+for another batch, using ReplicationStreamSyncStatusDuration and checking
+shard validity. No initial status is invented. This covers idle reads only,
+without changing in-flight apply or reconnect behavior.
+
+[Focused activity-lifecycle run 52984827294](https://github.com/auenkr/temporal-rs/actions/runs/52984827294)
+at 156a27677 passed 27 History tests and Go → Go and Go → Rust with both
+12- and 20-second heartbeat timeouts. All streams had the scenario's
+10-minute upstream deadline and no downstream deadline. Both long cases
+still reported 1048616 at seconds 20 and 21 while holding 1048617. After
+release Rust acknowledged 1048618 and Go 1048621. Both preserved checkpoint
+3, rejected stale tokens and converged with one keyed effect. The relay
+requires repeated status during the long hold and a separate covering ACK.
