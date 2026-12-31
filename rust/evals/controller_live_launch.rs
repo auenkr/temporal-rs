@@ -1,5 +1,6 @@
 // Appended to validation.rs only in the focused runner checkout.
 pub(crate) fn register_live_launch(registry: &mut Registry) {
+    register_resize(registry);
     registry.workflow("EvalLaunchDriver", |ctx, _| async move {
         let mut results = Vec::<String>::new();
         for id in ["a", "b"] {
@@ -95,4 +96,33 @@ async fn replay_launch_drivers() {
             .unwrap();
         println!("launch replayed {name}");
     }
+}
+
+// Pinned Activities.UpdateWorkerSetSize passes an absolute desired count.
+// A dropped reply is retryable even when the provider already applied it.
+fn register_resize(registry:&mut Registry){
+ registry.activity("UpdateWorkerSetSize", |ctx,input|async move{
+  use std::io::{BufRead,Write};
+  let req:Value=value::from_json(value::first(input.as_ref())).map_err(invalid)?;
+  let cfg=&req["compute_config"];
+  let size=req["updated_size"].as_i64().ok_or_else(||invalid("missing size"))?;
+  if ctx.info.workflow_execution.workflow_id!="eval-resize" ||ctx.info.task_queue!=cleanup::QUEUE||ctx.info.workflow_type!="EvalResizeDriver"||ctx.info.activity_id!=size.to_string()||!matches!(size,7|2)||req["deployment_name"]!="demo"||cfg["provider_type"]!="eval-set"||cfg["config"]["metadata"]["encoding"]!=STANDARD.encode("json/plain") {
+   return Err(invalid("unexpected resize scope"));
+  }
+  let bytes=STANDARD.decode(cfg["config"]["data"].as_str().unwrap_or_default()).map_err(invalid)?;
+  if serde_json::from_slice::<Value>(&bytes).map_err(invalid)?!=json!({"service":"fixture"}) {return Err(invalid("bad service"))}
+  let endpoint=std::env::var("LAUNCH_ENDPOINT").map_err(invalid)?.parse::<std::net::SocketAddr>().map_err(invalid)?;
+  if !endpoint.ip().is_loopback(){return Err(invalid("expected loopback"))}
+  let failure=|msg:String|Error::application(msg,"UpdateWorkerSetSizeFailed",false);
+  let mut conn=std::net::TcpStream::connect_timeout(&endpoint,std::time::Duration::from_secs(3)).map_err(|e|failure(e.to_string()))?;
+  conn.set_read_timeout(Some(std::time::Duration::from_secs(5))).map_err(|e|failure(e.to_string()))?;
+  writeln!(conn,"rust-set {size}").map_err(|e|failure(e.to_string()))?;
+  let mut reply=String::new();
+  std::io::BufReader::new(conn).read_line(&mut reply).map_err(|e|failure(e.to_string()))?;
+  match reply.as_str(){
+   "ok\n"=>Ok(None),
+   ""=>Err(failure("ambiguous resize".into())),
+   _=>Err(failure("unexpected response".into())),
+  }
+ });
 }
