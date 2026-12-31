@@ -193,3 +193,27 @@ Neither retired stream covered the task. Both replayed 1048609, acknowledged
 database deadlocks. Both converged on 11 events with one keyed effect.
 This checks same-host takeover under one forced interleaving. New branches,
 multi-run writes and other databases retain their previous paths.
+
+## New branch commit and takeover
+
+The branch-commit selector compares initial workflow creation and the
+existing schedule batch. Hold event 1 until the run-specific history_tree
+constraint trigger is installed. Evict during deferred commit, request
+acquisition, and count tree, node, execution with next event 3, current
+pointer and database deadlocks before and after replay of the same task.
+
+[Baseline 52997740621](https://github.com/auenkr/temporal-rs/actions/runs/52997740621)
+showed Rust at range 2 with one sleeping commit and no blocked shard query.
+At acd6cc92d guarded PostgreSQL creates with new branches publish the tree,
+nodes, execution and current pointer in one transaction under a shared
+range lock. Guarded single-run updates use the same branch insertion helper.
+Direct unguarded calls and multi-run updates retain their previous paths.
+
+[Run 52998628356](https://github.com/auenkr/temporal-rs/actions/runs/52998628356)
+passed four comparisons and 27 focused tests. Rust held range 1 with one
+blocked takeover query, then exposed all four rows at range 2. Go canceled
+the create and had none at range 2. Neither retired stream acknowledged
+task 1048596. Replay reached 1048597 on Rust and 1048598 on Go, with one
+of each row, equal two-event histories and zero reported deadlocks.
+This exercises same-host takeover at initial creation. The existing
+branch comparison also passed on both receivers.
