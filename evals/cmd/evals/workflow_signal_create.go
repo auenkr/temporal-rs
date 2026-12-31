@@ -95,6 +95,11 @@ func signalCreateCase(ctx context.Context, api wf.WorkflowServiceClient, ns, imp
 		return fmt.Errorf("after completion: %w", err)
 	}
 	if concurrent {
+		if os.Getenv("EVALS_SWS_MIXED") == "true" {
+			if err := mixedSignalReadback(ctx, api, ns, run); err != nil {
+				return err
+			}
+		}
 		if err := checkSignalCreateRows(ctx, api, req, run.RunId); err != nil {
 			return err
 		}

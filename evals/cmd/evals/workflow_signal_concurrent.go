@@ -13,28 +13,38 @@ import (
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/protobuf/proto"
 )
 
-// The visibility fixture paces RPCs. Use a separate warmed HTTP/2 connection
+// The visibility fixture paces RPCs. Use separate warmed HTTP/2 connections
 // for creation only and require overlap in client transport observations.
 func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflowExecutionRequest, opts ...grpc.CallOption) (*wf.SignalWithStartWorkflowExecutionResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDisableRetry(), grpc.WithStatsHandler(startTimingHandler{}))
-	if err != nil {
-		return nil, err
+	addresses := []string{cluster.FrontendAddress}
+	if os.Getenv("EVALS_SWS_MIXED") == "true" {
+		addresses = append(addresses, signalRustAddress)
 	}
-	defer conn.Close()
-	api := wf.NewWorkflowServiceClient(conn)
-	if _, err := api.GetSystemInfo(ctx, &wf.GetSystemInfoRequest{}); err != nil {
-		return nil, err
+	var clients []wf.WorkflowServiceClient
+	for _, address := range addresses {
+		conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithDisableRetry(), grpc.WithStatsHandler(startTimingHandler{}))
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		api := wf.NewWorkflowServiceClient(conn)
+		if _, err := api.GetSystemInfo(ctx, &wf.GetSystemInfoRequest{}); err != nil {
+			return nil, err
+		}
+		clients = append(clients, api)
 	}
 
 	const calls = 4
 	var results [calls]struct {
 		timing startTiming
+		remote peer.Peer
 		resp   *wf.SignalWithStartWorkflowExecutionResponse
 		err    error
 	}
@@ -50,7 +60,9 @@ func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflow
 			request := proto.CloneOf(req)
 			ready.Done()
 			<-gate
-			r.resp, r.err = api.SignalWithStartWorkflowExecution(call, request, opts...)
+			api := clients[i%len(clients)]
+			options := append(opts[:len(opts):len(opts)], grpc.Peer(&r.remote))
+			r.resp, r.err = api.SignalWithStartWorkflowExecution(call, request, options...)
 		})
 	}
 	ready.Wait()
@@ -60,8 +72,8 @@ func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflow
 	for i := range results {
 		r := &results[i]
 		sent, reply := r.timing.rpcSent.Load(), r.timing.rpcReply.Load()
-		fmt.Printf("SignalWithStart request=%s call=%d sent_ns=%d reply_ns=%d run=%s started=%t err=%v\n",
-			req.RequestId, i, sent, reply, r.resp.GetRunId(), r.resp.GetStarted(), r.err)
+		fmt.Printf("SignalWithStart request=%s call=%d peer=%v sent_ns=%d reply_ns=%d run=%s started=%t err=%v\n",
+			req.RequestId, i, r.remote.Addr, sent, reply, r.resp.GetRunId(), r.resp.GetStarted(), r.err)
 		lastSend = max(lastSend, sent)
 		if i == 0 || reply < firstReply {
 			firstReply = reply
@@ -71,6 +83,9 @@ func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflow
 		r := &results[i]
 		if r.err != nil || r.timing.rpcSent.Load() == 0 || !proto.Equal(results[0].resp, r.resp) {
 			return nil, fmt.Errorf("concurrent call %d: response=%v error=%v first=%v", i, r.resp, r.err, results[0].resp)
+		}
+		if want := addresses[i%len(addresses)]; r.remote.Addr == nil || r.remote.Addr.String() != want {
+			return nil, fmt.Errorf("concurrent call %d reached %v, want %s", i, r.remote.Addr, want)
 		}
 	}
 	if lastSend >= firstReply {
