@@ -50,8 +50,8 @@ func childCoordinator(ctx workflow.Context, input *batchspb.BatchOperationInput)
 	if err := child.GetChildWorkflowExecution().Get(ctx, &execution); err != nil {
 		return result, err
 	}
-	opts := workflow.ActivityOptions{StartToCloseTimeout: time.Minute, HeartbeatTimeout: 2 * time.Second}
-	progress := workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, opts), "reportProgress", members, execution.RunID)
+	reportOptions := workflow.ActivityOptions{StartToCloseTimeout: time.Minute, HeartbeatTimeout: 2 * time.Second}
+	progress := workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, reportOptions), "reportProgress", members, execution.RunID)
 	err := child.Get(ctx, &result.SuccessCount)
 	if err != nil {
 		return result, err

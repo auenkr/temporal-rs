@@ -50,7 +50,7 @@ jobs:
           workspaces: rust
           save-if: false
       - uses: ./.github/actions/rust-release
-      - name: Check frozen queries and service attribution across History swaps
+      - name: Check the selected isolated Worker scenario
         working-directory: evals
         run: |
           set -euo pipefail
