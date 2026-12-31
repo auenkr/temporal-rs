@@ -167,14 +167,15 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
 	mixed := tail == "activity-mixed"
+	cancelActivity := tail == "activity-cancel"
 	backoff := tail == "activity-backoff" || mixed
-	if backoff || tail == "activity-pending" || tail == "activity-started" || tail == "activity-retried" {
-		attempt := map[string]int32{"activity-started": 1, "activity-retried": 2, "activity-backoff": 1, "activity-mixed": 1}[tail]
+	if cancelActivity || backoff || tail == "activity-pending" || tail == "activity-started" || tail == "activity-retried" {
+		attempt := map[string]int32{"activity-started": 1, "activity-retried": 2, "activity-backoff": 1, "activity-mixed": 1, "activity-cancel": 1}[tail]
 		count := 1
 		if mixed {
 			count = 3
 		}
-		run, events, err := closedActivitySnapshot(local, active, name, ns, attempt, backoff, count)
+		run, events, err := closedActivitySnapshot(local, active, name, ns, attempt, backoff, count, cancelActivity)
 		if err != nil {
 			return err
 		}
@@ -182,6 +183,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		pending := state.GetActivityInfos()[5]
 		if err != nil || state.GetExecutionInfo().GetActivityCount() != int64(count) || len(state.ActivityInfos) != count || pending.GetScheduledEventId() != 5 ||
 			pending.ScheduledEventBatchId != 4 || pending.ActivityId != run.RunId || pending.RetryMaximumAttempts != 3 ||
+			pending.CancelRequested != cancelActivity || (cancelActivity && pending.CancelRequestId != 9) ||
 			(attempt == 0 && (pending.Attempt != 1 || pending.StartedEventId != 0 || pending.TimerTaskStatus != 0)) ||
 			(backoff && (pending.Attempt != 2 || pending.StartedEventId != 0 || pending.StartVersion != 0 || pending.StartedTime != nil || pending.StartedClock != nil || pending.RequestId != "" || pending.TimerTaskStatus&^4 != 0 || !pending.ScheduledTime.AsTime().After(events.Events[4+count].EventTime.AsTime()))) ||
 			(attempt > 0 && !backoff && (pending.Attempt != attempt || pending.StartedEventId != server.TransientEventID || pending.StartedTime == nil)) ||
@@ -234,6 +236,10 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 					bad.ActivityInfos[7].LastHeartbeatDetails = pending.LastHeartbeatDetails
 				}
 			}
+			if cancelActivity {
+				mutations["cancel flag"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].CancelRequested = false }
+				mutations["cancel id"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].CancelRequestId-- }
+			}
 			for label, mutate := range mutations {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
 				mutate(bad)
@@ -249,7 +255,10 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		for replay := range 2 {
 			if replay == 1 && rustReceiver {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
-				if mixed {
+				if cancelActivity {
+					bad.ActivityInfos[5].CancelRequested = false
+					bad.ActivityInfos[5].CancelRequestId = 0
+				} else if mixed {
 					bad.ActivityInfos[6].LastHeartbeatDetails = pending.LastHeartbeatDetails
 				} else {
 					bad.ActivityInfos[5].ActivityId = uuid.NewString()
@@ -2119,7 +2128,7 @@ func activityBeat(run *common.WorkflowExecution, attempt int32) *common.Payloads
 	return &common.Payloads{Payloads: []*common.Payload{{Data: []byte(fmt.Sprintf("%s:%d", run.RunId, attempt))}}}
 }
 
-func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, ns string, attempts int32, backoff bool, count int) (*common.WorkflowExecution, *history.History, error) {
+func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, ns string, attempts int32, backoff bool, count int, cancelActivity bool) (*common.WorkflowExecution, *history.History, error) {
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "activity-snapshot-")
 	started, err := active.workflow.StartWorkflowExecution(ctx, req)
@@ -2155,7 +2164,7 @@ func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, n
 			commands = append(commands, extra)
 		}
 	}
-	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands}); err != nil {
+	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands, ForceCreateNewWorkflowTask: cancelActivity}); err != nil {
 		return nil, nil, err
 	}
 	for attempt := int32(1); attempt <= attempts; attempt++ {
@@ -2183,7 +2192,25 @@ func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, n
 			return nil, nil, err
 		}
 	}
-	if attempts > 0 {
+	if cancelActivity {
+		next, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+		if err != nil || !proto.Equal(next.GetWorkflowExecution(), run) {
+			return nil, nil, fmt.Errorf("cancel activity workflow poll: %v", err)
+		}
+		finish := []*command.Command{
+			{CommandType: enums.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK, Attributes: &command.Command_RequestCancelActivityTaskCommandAttributes{RequestCancelActivityTaskCommandAttributes: &command.RequestCancelActivityTaskCommandAttributes{ScheduledEventId: 5}}},
+			{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}},
+		}
+		if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: next.TaskToken, Identity: req.Identity, Commands: finish}); err != nil {
+			return nil, nil, err
+		}
+		events, err := fullLocalHistory(ctx, active.workflow, name, run)
+		if err != nil || len(events.GetEvents()) != 10 || events.Events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != run.RunId ||
+			events.Events[8].GetActivityTaskCancelRequestedEventAttributes().GetScheduledEventId() != 5 || events.Events[8].GetActivityTaskCancelRequestedEventAttributes().GetWorkflowTaskCompletedEventId() != 8 || events.Events[9].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 8 {
+			return nil, nil, fmt.Errorf("unexpected activity cancellation history: %v %v", events, err)
+		}
+		return run, events, nil
+	} else if attempts > 0 {
 		if _, err := active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Identity: req.Identity}); err != nil {
 			return nil, nil, err
 		}

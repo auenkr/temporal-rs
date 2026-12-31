@@ -64,6 +64,16 @@ impl MutableState {
             }
             self.apply_batch(request_id, batch, &mut new_run_id, closed)?;
         }
+        if let Some(snapshot) = closed {
+            let activities = self.pending.activities().items();
+            if activities.len() != snapshot.activity_infos.len()
+                || activities
+                    .iter()
+                    .any(|(id, row)| snapshot.activity_infos.get(id) != Some(&**row))
+            {
+                return Err(Error::invalid_argument("snapshot activity mismatch"));
+            }
+        }
         let new_state = if new_run.history.is_empty() {
             None
         } else {
@@ -128,10 +138,6 @@ impl MutableState {
                             row.retry_last_worker_identity.clone();
                         activity.stamp = row.stamp;
                     })?;
-                }
-                let activity = self.pending.activity(event.event_id);
-                if activity.is_none() || activity != snapshot.activity_infos.get(&event.event_id) {
-                    return Err(Error::invalid_argument("snapshot activity mismatch"));
                 }
                 continue;
             }

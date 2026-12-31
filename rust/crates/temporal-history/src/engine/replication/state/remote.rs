@@ -6,7 +6,8 @@ use temporal_proto::temporal::api::enums::v1::{
 };
 use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::{
-    ActivityTaskScheduledEventAttributes, ExternalWorkflowExecutionSignaledEventAttributes,
+    ActivityTaskCancelRequestedEventAttributes, ActivityTaskScheduledEventAttributes,
+    ExternalWorkflowExecutionSignaledEventAttributes,
     SignalExternalWorkflowExecutionFailedEventAttributes,
     SignalExternalWorkflowExecutionInitiatedEventAttributes,
     WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionCanceledEventAttributes,
@@ -41,6 +42,8 @@ enum RootBatch {
     OutgoingTimeout,
     OutgoingClosed,
     ActivityTermination,
+    ActivityCancelStart,
+    ActivityCancelCompletion,
     ActivityClosed,
     Closed,
 }
@@ -1115,6 +1118,8 @@ impl WorkflowApi {
         };
         let activity = !snapshot.activity_infos.is_empty();
         let terminated_activity = activity && status == WorkflowExecutionStatus::Terminated;
+        let cancel_activity =
+            activity && status == WorkflowExecutionStatus::Completed && last.event_id == 10;
         if activity {
             if fork
                 || chain
@@ -1127,20 +1132,27 @@ impl WorkflowApi {
                 || outgoing.is_some()
                 || !snapshot.signal_requested_ids.is_empty()
                 || (!terminated_activity && status != WorkflowExecutionStatus::Completed)
-                || (!terminated_activity && last.event_id != 6)
+                || (!terminated_activity && !cancel_activity && last.event_id != 6)
             {
                 return Err(Error::NotPorted("unsupported pending activity snapshot"));
             }
             let invalid = || Error::invalid_argument("invalid pending activity evidence");
             let count = snapshot.activity_infos.len() as i64;
-            if info.activity_count != count || last.event_id != count + 5 {
+            let expected_count = if cancel_activity { 1 } else { last.event_id - 5 };
+            if info.activity_count != count || count != expected_count {
                 return Err(invalid());
             }
             let mut ids = std::collections::HashSet::new();
-            for id in 5..last.event_id {
+            for id in 5..5 + count {
                 let pending = snapshot.activity_infos.get(&id).ok_or_else(invalid)?;
                 let queued = count > 1 && pending.attempt == 1 && pending.started_event_id == 0;
-                if terminated_activity && !queued {
+                if cancel_activity
+                    && (pending.started_event_id != crate::constants::TRANSIENT_EVENT_ID
+                        || pending.cancel_request_id != 9)
+                {
+                    return Err(invalid());
+                }
+                if (terminated_activity || cancel_activity) && !queued {
                     let first = pending.first_scheduled_time.ok_or_else(invalid)?;
                     let scheduled = pending.scheduled_time.ok_or_else(invalid)?;
                     let heartbeat = pending.last_heartbeat_update_time.ok_or_else(invalid)?;
@@ -1209,7 +1221,7 @@ impl WorkflowApi {
                     || !ids.insert(&pending.activity_id)
                     || pending.scheduled_event_batch_id != 4
                     || pending.version != last.version
-                    || pending.cancel_requested
+                    || pending.cancel_requested != cancel_activity
                     || pending.activity_id.is_empty()
                     || pending.task_queue.is_empty()
                     || pending.last_update_versioned_transition.is_some()
@@ -1396,7 +1408,33 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if phase == RootBatch::ActivityTermination {
+                phase = if phase == RootBatch::ActivityCancelStart {
+                    let next = RootBatch::TaskStart.validate(&batch, status, last.event_id, "")?;
+                    if next != RootBatch::TaskCompletion {
+                        return Err(Error::invalid_argument("expected cancellation task start"));
+                    }
+                    RootBatch::ActivityCancelCompletion
+                } else if phase == RootBatch::ActivityCancelCompletion {
+                    let invalid = || Error::invalid_argument("invalid activity cancellation");
+                    let [done, cancel, close] = batch.as_slice() else {
+                        return Err(invalid());
+                    };
+                    let request = ActivityTaskCancelRequestedEventAttributes::of(cancel)?;
+                    let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
+                    if done.event_id != 8
+                        || done.event_type() != EventType::WorkflowTaskCompleted
+                        || cancel.event_type() != EventType::ActivityTaskCancelRequested
+                        || request.scheduled_event_id != 5
+                        || request.workflow_task_completed_event_id != done.event_id
+                        || close.event_type() != EventType::WorkflowExecutionCompleted
+                        || end.workflow_task_completed_event_id != done.event_id
+                        || !end.new_execution_run_id.is_empty()
+                    {
+                        return Err(invalid());
+                    }
+                    phase.check_completion(done)?;
+                    RootBatch::ActivityClosed
+                } else if phase == RootBatch::ActivityTermination {
                     RootBatch::Termination.validate(&batch, status, last.event_id, "")?;
                     RootBatch::ActivityClosed
                 } else if activity && phase == RootBatch::TaskCompletion {
@@ -1428,6 +1466,13 @@ impl WorkflowApi {
                     }
                     match tail {
                         [] if terminated_activity => RootBatch::ActivityTermination,
+                        [next] if cancel_activity => {
+                            if next.event_type() != EventType::WorkflowTaskScheduled {
+                                return Err(invalid());
+                            }
+                            WorkflowTaskScheduledEventAttributes::of(next)?;
+                            RootBatch::ActivityCancelStart
+                        }
                         [close] if !terminated_activity => {
                             let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
                             if close.event_type() != EventType::WorkflowExecutionCompleted
