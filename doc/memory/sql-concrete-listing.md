@@ -161,3 +161,29 @@ The three six-line JSONL files in migration-frontend-probe were byte-identical
 (SHA-256 69f872252840ff22eace6fe2d896255ea655532dd51f196888388cfd10b5a24e).
 This covers loss before a read result is reported, not a crash during a
 downstream write. No replication client, shared polling or Rust fix was needed.
+
+## Scheduled replay and retry on MySQL 8.4
+
+[Focused Actions run 53053113810](https://github.com/auenkr/temporal-rs/actions/runs/53053113810)
+passed at `68ca69e88` with `reset_fences=migration_mysql`. The job used
+pinned Go `6f1263af4` for schema setup, History, Matching and the migration
+activity. Only Frontend changed on the same disposable MySQL databases.
+The recorded-page test now also has a Go-to-Go control. Actions compares
+both mixed captures byte for byte with each corresponding control.
+
+| Frontends | Recorded page replay run | Unreported page retry run |
+| --- | --- | --- |
+| Go to Go | 01a2ce5f-5c3d-737e-b57d-956ab6902d28 | 01a2ce5f-5ebd-7758-8000-e83206fcb395 |
+| Go to Rust | 01a2ce5f-8406-7757-952e-df4def234957 | 01a2ce5f-85bc-78e0-aa5b-22e9bd0564f1 |
+| Rust to Go | 01a2ce5f-ac21-7b57-a337-0487120c7da0 | 01a2ce5f-ade2-7ce4-8ba8-ca7c0c17920d |
+
+All three retries kept activity ID 21 and the page-one cursor across the
+start-to-close timeout. Attempt two returned the same page and continuation.
+All six histories completed with four list results, an empty final cursor,
+three captures and no failed or timed-out workflow tasks. Each JSONL held
+the same six targets in order without duplicates (SHA-256
+`6fe0c5d0b9f594beb710bdf1ccfba21dd4ed246d2c24de7347dde25efd0ce927`).
+No Rust divergence surfaced. This exercises SQL visibility through
+ListWorkflowExecutions on stable seed data. SQL ListConcreteExecutions
+remains unimplemented. Private queues and file captures exclude replication
+delivery, downstream write recovery and moving cursors between backends.
