@@ -566,6 +566,11 @@ impl WorkflowApi {
                     self.create_run(&shard, state, None).await?;
                     pointer.release()?;
                     eprintln!("scheduler grant created {request_id} {run_id}");
+                    if super::scheduler_grant::committed_fixture()
+                        && std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("hold")
+                    {
+                        std::future::pending::<()>().await;
+                    }
                     let mut response = started(run_id);
                     response.clock = Some(shard.new_vector_clock()?);
                     return Ok(response);
@@ -590,7 +595,7 @@ impl WorkflowApi {
             }
             if grant {
                 super::scheduler_grant::verify_claim(
-                    &input.namespace_id,
+                    &input,
                     &workflow_id,
                     &request_id,
                     &current.run_id,

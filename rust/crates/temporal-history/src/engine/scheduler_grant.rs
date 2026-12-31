@@ -37,6 +37,10 @@ pub(super) fn recovering() -> bool {
     std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("recover")
 }
 
+pub(super) fn committed_fixture() -> bool {
+    postgres::enabled() && std::env::var("EVALS_CLAIM_COMMITTED").as_deref() == Ok("1")
+}
+
 pub(super) async fn stale_source_version() -> Result<i64> {
     let issued = if postgres::enabled() {
         postgres::load("claimed").await?
@@ -156,14 +160,26 @@ pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<
     Ok(grant.target_run)
 }
 
-pub(super) async fn verify_claim(namespace: &str, workflow: &str, request: &str, run: &str) -> Result<()> {
+pub(super) async fn verify_claim(
+    input: &api::StartWorkflowExecutionRequest,
+    workflow: &str,
+    request: &str,
+    run: &str,
+) -> Result<()> {
+    if committed_fixture() && recovering() {
+        let grant = postgres::load("rearmed").await?;
+        if grant.target_run != run || grant.decision.as_ref() != Some(input) {
+            return Err(Error::invalid_argument("scheduler grant mismatch"));
+        }
+        return postgres::advance(&grant, "rearmed", "resumed").await;
+    }
     let grant = if postgres::enabled() {
         postgres::load("resumed").await?
     } else {
         read("claimed")?
     };
     let decision = grant.decision.ok_or_else(|| Error::internal("empty grant"))?;
-    if grant.target_run != run || decision.namespace_id != namespace
+    if grant.target_run != run || decision.namespace_id != input.namespace_id
         || !decision.start_request.is_some_and(|start| {
             start.workflow_id == workflow && start.request_id == request
         })
