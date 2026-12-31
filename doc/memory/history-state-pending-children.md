@@ -81,6 +81,23 @@ three-event child history. Each case fetched once and recorded one standby
 start transfer total without creating a standby child. Rust rejected policy
 substitution before publication and on replay.
 
+## External parent termination before second task pickup
+
+Dispatch `history-state-backfill.yml` with `cancellation=child-external`.
+Wait for the child's first task schedule but do not poll the parent's
+second task. The parent records initiation 5, child start 6, schedule 7
+and external termination 8 in a separate final batch. Validate the start
+link before accepting termination. A second task already started would
+require a different force-close sequence and remains unsupported here.
+
+[Focused run 52914014873](https://github.com/auenkr/temporal-rs/actions/runs/52914014873)
+at `c9598600d` passed 26 Rust tests and all 12 Go/Rust comparisons.
+ABANDON retained the running child's two events. REQUEST_CANCEL added
+one parent-attributed request and left the child running. TERMINATE
+added one policy termination and closed the child. Duplicate replay
+preserved both owners, ancestry, exact histories and the child row with
+one parent fetch and one standby transfer total. No standby child started.
+
 Multiple children, cross-namespace
 targets, nested or linked parents, cron, workflow retries and mixed pending
 operations remain outside this recovery path.
