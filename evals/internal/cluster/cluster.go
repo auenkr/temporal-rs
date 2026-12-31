@@ -228,7 +228,7 @@ func (c *Cluster) launch(service string) error {
 	if service == "history" && c.DropSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_DROP_SCHEDULER_REPLY=1")
 	}
-	if service == "history" && c.LoseStartResponse && os.Getenv("EVALS_SCENARIO") == "scheduler_transfer_retry" {
+	if scenario := os.Getenv("EVALS_SCENARIO"); service == "history" && c.LoseStartResponse && (scenario == "scheduler_transfer_retry" || scenario == "scheduler_transfer_limit") {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_LOSE_START_RESPONSE=1")
 	}
 	cmd.Env = append(append([]string{}, cmd.Env...), c.cfg.ServiceEnv[service]...)
@@ -678,6 +678,23 @@ func (c *Cluster) SchedulerTransferObserved(identity, request string, taskID int
 		!strings.Contains(log, "scheduler shadow transfer false "+request+"\n") &&
 		strings.Count(log, "scheduler shadow retired true "+request+"\n") == want &&
 		strings.Count(log, fmt.Sprintf("scheduler stale transfer true %s %d\n", request, taskID)) == want
+}
+
+func (c *Cluster) SchedulerStartCalls(request, workflow string, terminal bool) (int, error) {
+	data, err := os.ReadFile(c.processes["frontend"].logPath)
+	if err != nil {
+		return 0, err
+	}
+	prefix := "scheduler limit RPC "
+	if terminal {
+		prefix = "scheduler terminal InvalidArgument "
+	}
+	log := string(data)
+	count := strings.Count(log, prefix+request+" "+workflow+"\n")
+	if strings.Count(log, prefix) != count {
+		return 0, fmt.Errorf("changed request or workflow identity for %s", workflow)
+	}
+	return count, nil
 }
 
 func (c *Cluster) HeldSchedulerTask(run string) (int64, error) {

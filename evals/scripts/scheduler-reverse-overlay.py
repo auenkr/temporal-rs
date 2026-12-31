@@ -1,5 +1,6 @@
 """Actions-only fault injection after a real Go start, before CHASM persistence."""
 import json
+import os
 import pathlib
 import sys
 
@@ -43,6 +44,14 @@ text = text.replace(before, r'''
 ''' + before)
 rpc = 'result, err := h.frontendClient.StartWorkflowExecution(ctx, request)'
 assert text.count(rpc) == 1
+if os.environ.get('EVALS_SCENARIO') == 'scheduler_transfer_limit':
+    # Seed a pending retry on Go without creating a target. The next
+    # owner reaches the real Frontend, which rejects the start below.
+    text = text.replace(rpc, '''
+        if start.Attempt == 1 && strings.HasPrefix(request.WorkflowId, "chain-reverse-retry-terminal-") {
+            return serviceerror.NewUnavailable("seed terminal transfer handover")
+        }
+    ''' + rpc)
 text = text.replace(rpc, rpc + r'''
     if err == nil && os.Getenv("EVALS_LOSE_START_RESPONSE") == "1" && strings.HasPrefix(request.WorkflowId, "chain-reverse-retry-") {
         fmt.Fprintf(os.Stderr, "scheduler lost start response %s %s\n", request.RequestId, result.RunId)
@@ -58,6 +67,24 @@ text = text.replace(record, record + '''
 ''')
 replacement.write_text(text)
 replacements = {str(source): str(replacement)}
+
+if os.environ.get('EVALS_SCENARIO') == 'scheduler_transfer_limit':
+    frontend = pathlib.Path('service/frontend/workflow_handler.go').resolve()
+    handler = frontend.read_text()
+    prepare = 'if request, err = wh.prepareStartWorkflowRequest(ctx, request); err != nil {'
+    assert handler.count(prepare) == 1
+    handler = handler.replace(prepare, r'''
+        if strings.HasPrefix(request.GetWorkflowId(), "chain-reverse-retry-terminal-") {
+            fmt.Printf("scheduler terminal InvalidArgument %s %s\n", request.RequestId, request.WorkflowId)
+            return nil, serviceerror.NewInvalidArgument("injected terminal scheduler start")
+        }
+        if strings.HasPrefix(request.GetWorkflowId(), "chain-reverse-retry-limit-") {
+            fmt.Printf("scheduler limit RPC %s %s\n", request.RequestId, request.WorkflowId)
+        }
+    ''' + prepare)
+    path = out / 'scheduler-start-frontend.go'
+    path.write_text(handler)
+    replacements[str(frontend)] = str(path)
 
 # Lose the queue acknowledgment only after the actual Go handler returns.
 # History converts CHASM NotFound errors to the scheduler display name.

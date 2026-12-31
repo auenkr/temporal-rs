@@ -759,6 +759,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_early" {
 		selected = []scenarios.Scenario{scenarios.SchedulerEarly(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_transfer_limit" {
+		selected = []scenarios.Scenario{scenarios.SchedulerTransferLimit(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_transfer_retry" {
 		selected = []scenarios.Scenario{scenarios.SchedulerTransferRetry(impl["history"])}
 	}
@@ -1138,7 +1141,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Scenario, iterations int) report.Scenario {
 	var latencies []time.Duration
 	timeout := scenarioTimeout
-	if scenario.Name == "scheduler_timer_queued" || scenario.Name == "scheduler_timer_all" || scenario.Name == "scheduler_timer_all_mixed" || scenario.Name == "scheduler_timer_allow_all" || scenario.Name == "scheduler_delivery_retry" || scenario.Name == "scheduler_delivery_lost_ack" || scenario.Name == "scheduler_delivery_terminal" || scenario.Name == "scheduler_delivery_repeated" {
+	if scenario.Name == "scheduler_transfer_limit" || scenario.Name == "scheduler_timer_queued" || scenario.Name == "scheduler_timer_all" || scenario.Name == "scheduler_timer_all_mixed" || scenario.Name == "scheduler_timer_allow_all" || scenario.Name == "scheduler_delivery_retry" || scenario.Name == "scheduler_delivery_lost_ack" || scenario.Name == "scheduler_delivery_terminal" || scenario.Name == "scheduler_delivery_repeated" {
 		timeout = 5 * time.Minute
 	}
 	for range iterations {

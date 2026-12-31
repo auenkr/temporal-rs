@@ -42,6 +42,12 @@ func checkTransferRetryTimer(ctx context.Context, ns, id string, start *schedule
 	}
 	attrs := node.GetComponentAttributes()
 	timers := attrs.GetPureTasks()
+	if start == nil {
+		if attrs == nil || len(attrs.GetSideEffectTasks()) != 0 || len(timers) != 0 {
+			return fmt.Errorf("expected retired Invoker without tasks: %v", attrs)
+		}
+		return nil
+	}
 	if len(attrs.GetSideEffectTasks()) != 0 || len(timers) != 1 || timers[0].TypeId != chasm.GenerateTypeID("scheduler.processBuffer") || !proto.Equal(timers[0].ScheduledTime, start.BackoffTime) {
 		return fmt.Errorf("expected one retry timer at %v: %v", start.BackoffTime, attrs)
 	}
