@@ -35,6 +35,9 @@ type adminRound struct {
 	forward     string
 	version     int64
 	timerClose  int64
+	checkpoint  bool
+	scheduleRun atomic.Pointer[common.WorkflowExecution]
+	lag         *heartbeatLag
 	tip         atomic.Int64
 	stopAtStart bool
 	startEvent  *history.HistoryEvent
@@ -50,24 +53,42 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 		return err
 	}
 	var received atomic.Bool
+	started := time.Now()
+	if r.lag != nil {
+		upDeadline, _ := up.Context().Deadline()
+		downDeadline, _ := down.Context().Deadline()
+		fmt.Printf("heartbeat deadlines upstream=%v downstream=%v\n", upDeadline, downDeadline)
+	}
 	go func() {
 		first := true
 		for {
 			req := new(admin.StreamWorkflowReplicationMessagesRequest)
-			if down.RecvMsg(req) != nil {
+			if err := down.RecvMsg(req); err != nil {
+				if r.lag != nil {
+					fmt.Printf("heartbeat receiver ended: %v\n", err)
+				}
 				cancel()
 				return
 			}
 			ack := req.GetSyncReplicationState().GetInclusiveLowWatermark()
+			if r.lag != nil {
+				fmt.Printf("heartbeat status elapsed=%v ack=%d held=%d\n", time.Since(started), ack, r.last.Load())
+			}
 			if id := r.last.Load(); r.dropAck && id > 0 && ack > id {
 				fmt.Printf("dropping reverse ACK %d for task %d\n", ack, id)
 				r.ack.Store(ack)
 				cancel()
 				return
 			}
-			if up.Send(req) != nil {
+			if err := up.Send(req); err != nil {
+				if r.lag != nil {
+					fmt.Printf("heartbeat ACK %d forwarding failed: %v\n", ack, err)
+				}
 				cancel()
 				return
+			}
+			if id := r.last.Load(); r.lag != nil && id > 0 && ack <= id && ack >= r.startAck.Load() {
+				r.lag.idle.Add(1)
 			}
 			if id := r.startID.Load(); id > 0 && ack > id {
 				r.startAck.CompareAndSwap(0, ack)
@@ -90,6 +111,9 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 	var winning *history.History
 	for {
 		resp, err := up.Recv()
+		if err != nil && r.lag != nil {
+			fmt.Printf("heartbeat upstream ended elapsed=%v context=%v downstream=%v err=%v\n", time.Since(started), ctx.Err(), down.Context().Err(), err)
+		}
 		if err == io.EOF && r.ack.Load() > r.last.Load() && r.last.Load() > 0 {
 			return nil
 		}
@@ -174,6 +198,32 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 			batch.ReplicationTasks = keep
 		}
 		for _, task := range resp.GetMessages().GetReplicationTasks() {
+			if beat := task.GetSyncActivityTaskAttributes(); r.checkpoint && beat.GetWorkflowId() == r.workflow && beat.GetDetails() != nil {
+				if r.lag == nil {
+					r.last.Store(task.SourceTaskId)
+				} else {
+					run := r.lag.run.Load()
+					if run == nil || beat.RunId != run.RunId || beat.Version != 1 || beat.Attempt != 1 || beat.ScheduledEventId != 5 || beat.StartedEventId == 0 || beat.LastHeartbeatTime == nil {
+						return fmt.Errorf("unexpected heartbeat task: %v", beat)
+					}
+					switch {
+					case proto.Equal(beat.Details, activityBeat(run, 1)):
+						r.startID.CompareAndSwap(0, task.SourceTaskId)
+					case proto.Equal(beat.Details, activityBeat(run, 2)):
+						if r.last.Load() == 0 {
+							r.last.Store(task.SourceTaskId)
+							r.lag.held <- beat.LastHeartbeatTime.AsTime()
+							select {
+							case <-r.lag.release:
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						}
+					default:
+						return fmt.Errorf("unexpected checkpoint: %v", beat.Details)
+					}
+				}
+			}
 			a := task.GetHistoryTaskAttributes()
 			if a.GetWorkflowId() != r.workflow {
 				continue
@@ -189,6 +239,16 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 				}
 				for _, event := range events.Events {
 					fmt.Printf("Admin stream task=%d event=%d type=%v\n", task.SourceTaskId, event.EventId, event.EventType)
+					if run := r.scheduleRun.Load(); run != nil && event.EventId == 5 {
+						if a.GetRunId() != run.RunId || event.Version != 1 || event.GetActivityTaskScheduledEventAttributes().GetActivityId() != "checkpoint" {
+							return fmt.Errorf("unexpected schedule history: %v", event)
+						}
+						if r.lag != nil {
+							r.last.Store(task.SourceTaskId)
+						} else {
+							r.startID.Store(task.SourceTaskId)
+						}
+					}
 					if r.forward != "" && event.Version == r.version {
 						if !r.stopAtStart && r.startEvent != nil && r.tip.Load() == 10 && event.EventId == 10 &&
 							a.GetRunId() == r.forward && task.SourceTaskId == r.replayID && proto.Equal(event, r.startEvent) {
@@ -216,6 +276,9 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 		}
 		if err := down.SendMsg(resp); err != nil {
 			return err
+		}
+		if r.lag != nil && r.last.Load() > 0 && len(resp.GetMessages().GetReplicationTasks()) > 0 {
+			fmt.Printf("forwarded delayed heartbeat frame through %d\n", resp.GetMessages().GetExclusiveHighWatermark())
 		}
 	}
 }

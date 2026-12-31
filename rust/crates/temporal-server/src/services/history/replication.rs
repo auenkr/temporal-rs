@@ -205,7 +205,33 @@ impl Receiver {
             .await
             .map_err(|e| Error::unavailable(e.to_string()))?;
         let mut progress = Progress::default();
-        while let Some(message) = call.responses.next().await {
+        let sync_interval = keys::REPLICATION_STREAM_SYNC_STATUS_DURATION
+            .get(&self.config)
+            .get()
+            .to_std();
+        if sync_interval.is_zero() {
+            return Err(Error::invalid_argument("zero replication status interval"));
+        }
+        // Go's sender monitors incoming status even when no batch arrives.
+        // Only repeat the last successfully sent, fully committed lane state.
+        let mut committed: Option<StreamWorkflowReplicationMessagesRequest> = None;
+        loop {
+            let message = tokio::select! {
+                message = call.responses.next() => message,
+                _ = tokio::time::sleep(sync_interval), if committed.is_some() => {
+                    if !shard.is_valid() {
+                        return Err(Error::unavailable("replication shard closed"));
+                    }
+                    if let Some(request) = &committed {
+                        call.requests
+                            .send(request.clone())
+                            .await
+                            .map_err(|_| Error::unavailable("replication stream closed"))?;
+                    }
+                    continue;
+                }
+            };
+            let Some(message) = message else { break };
             let message = message.map_err(|e| Error::unavailable(e.to_string()))?;
             let Some(Messages(batch)) = message.attributes else {
                 return Err(Error::invalid_argument("missing replication messages"));
@@ -381,30 +407,52 @@ impl Receiver {
                     .await?;
                     continue;
                 }
-                if let Some(SyncActivityTaskAttributes(activity)) = task.attributes {
-                    if workflow_shard(&activity.namespace_id, &activity.workflow_id, self.shards)
-                        != client.shard_id
-                    {
-                        return Err(Error::invalid_argument(
-                            "replicated activity belongs to another shard",
-                        ));
+                let mut apply = Box::pin(async {
+                    match task.attributes {
+                        Some(SyncActivityTaskAttributes(activity)) => {
+                            if workflow_shard(&activity.namespace_id, &activity.workflow_id, self.shards)
+                                != client.shard_id
+                            {
+                                return Err(Error::invalid_argument(
+                                    "replicated activity belongs to another shard",
+                                ));
+                            }
+                            api.apply_stream_activity(activity).await
+                        }
+                        Some(HistoryTaskAttributes(history)) => {
+                            if workflow_shard(&history.namespace_id, &history.workflow_id, self.shards)
+                                != client.shard_id
+                            {
+                                return Err(Error::invalid_argument(
+                                    "replicated workflow belongs to another shard",
+                                ));
+                            }
+                            tracing::debug!(task_id = task.source_task_id, "applying stream history");
+                            api.apply_stream_history(remote, admin.as_ref(), history).await?;
+                            tracing::debug!(task_id = task.source_task_id, "applied stream history");
+                            Ok(())
+                        }
+                        _ => Err(Error::NotPorted("non-history replication task")),
                     }
-                    Box::pin(api.apply_stream_activity(activity)).await?;
-                    continue;
+                });
+                // Repeat only committed progress while either persistence write waits.
+                loop {
+                    tokio::select! {
+                        result = &mut apply => {
+                            result?;
+                            break;
+                        }
+                        _ = tokio::time::sleep(sync_interval), if committed.is_some() => {
+                            if !shard.is_valid() {
+                                return Err(Error::unavailable("replication shard closed"));
+                            }
+                            if let Some(request) = &committed {
+                                call.requests.send(request.clone()).await
+                                    .map_err(|_| Error::unavailable("replication stream closed"))?;
+                            }
+                        }
+                    }
                 }
-                let Some(HistoryTaskAttributes(history)) = task.attributes else {
-                    return Err(Error::NotPorted("non-history replication task"));
-                };
-                if workflow_shard(&history.namespace_id, &history.workflow_id, self.shards)
-                    != client.shard_id
-                {
-                    return Err(Error::invalid_argument(
-                        "replicated workflow belongs to another shard",
-                    ));
-                }
-                tracing::debug!(task_id = task.source_task_id, "applying stream history");
-                Box::pin(api.apply_stream_history(remote, admin.as_ref(), history)).await?;
-                tracing::debug!(task_id = task.source_task_id, "applied stream history");
             }
             // Do not advertise a watermark until every write in its batch has committed.
             if !shard.is_valid() {
@@ -415,9 +463,10 @@ impl Receiver {
                     attributes: Some(Sync(state)),
                 };
                 call.requests
-                    .send(request)
+                    .send(request.clone())
                     .await
                     .map_err(|_| Error::unavailable("replication stream closed"))?;
+                committed = Some(request);
             }
         }
         Ok(())
