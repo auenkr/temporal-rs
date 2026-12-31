@@ -94,3 +94,8 @@ assert stale["blockers"] == ["cursors[0] outstanding", "purge_bounds[0] outstand
 for mode, outcome in (("bypass", "blocked"), (None, "indeterminate")):
     check(dict(cutover, writers={**cutover["writers"], "rollback": mode}),
           outcome, "writers.rollback")
+
+# Same old references after the 24-commit SQLite race and rollback write.
+recovered = dict(cutover, max_issued=29, max_stored=29, next_id=30)
+check(dict(recovered, cursors=[0]), "blocked", "cursors[0] outstanding")
+check(dict(recovered, purge_bounds=[1]), "blocked", "purge_bounds[0] outstanding")
