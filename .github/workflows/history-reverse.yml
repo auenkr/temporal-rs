@@ -1,7 +1,7 @@
 name: History reverse pagination
 on:
   push:
-    branches: [wip/history-reverse-paired, wip/m2-history-cursors, t3/appointy-history-reverse-pagination]
+    branches: [wip/history-reverse-paired, wip/m2-history-cursors]
   workflow_dispatch:
     inputs:
       mysql:
@@ -15,4 +15,4 @@ jobs:
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_reverse
-      reverse_mysql: ${{ inputs.mysql || (github.event_name == 'push' && github.ref_name == 't3/appointy-history-reverse-pagination') }}
+      reverse_mysql: ${{ inputs.mysql || false }}

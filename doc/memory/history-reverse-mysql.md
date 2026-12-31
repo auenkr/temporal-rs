@@ -31,3 +31,12 @@ run preceded the missing-branch fix.
 [PostgreSQL run 53038138923](https://github.com/auenkr/temporal-rs/actions/runs/53038138923)
 at be6a2929d passed the same handovers plus the missing-branch regression
 and formatting checks. The validation change runs before persistence access.
+
+[Post-fix MySQL run 53038928881](https://github.com/auenkr/temporal-rs/actions/runs/53038928881)
+at 4b39a8d95 used the runtime and evals from 7eadc9443. Both Go controls
+and Rust → Go and Go → Rust passed. Missing branches with omitted or
+matching run IDs returned InvalidArgument with “Invalid NextPageToken.”
+A conflicting reset ID took precedence. Both unmodified old cursors and
+the fresh old lookup returned NotFound. The survivor traversed [3] then
+[2,1] and replayed [3,2,1] after deletion. The temporary push trigger
+was removed, leaving MySQL opt-in.
