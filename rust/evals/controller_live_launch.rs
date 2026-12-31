@@ -43,8 +43,9 @@ pub(crate) fn register_live_launch(registry: &mut Registry) {
         if !endpoint.ip().is_loopback() {
             return Err(invalid("expected loopback fake provider"));
         }
-        let mut conn = std::net::TcpStream::connect_timeout(&endpoint, std::time::Duration::from_secs(3))
-            .map_err(invalid)?;
+        let mut conn =
+            std::net::TcpStream::connect_timeout(&endpoint, std::time::Duration::from_secs(3))
+                .map_err(invalid)?;
         conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(invalid)?;
         writeln!(conn, "rust {key}").map_err(invalid)?;
