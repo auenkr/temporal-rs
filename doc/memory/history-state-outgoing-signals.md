@@ -118,3 +118,23 @@ then rejected both a changed UUID and swapped UUIDs on replay. The new
 layout is restricted to this closed standalone sequence; arbitrary signal
 interleavings and open senders are not covered. Initial UUID provenance
 still depends on the source snapshot, not initiation history.
+
+## Missing-target failure between acknowledgment and close
+
+`cancellation=signal-failed` uses a real absent run in the same namespace.
+Go `MutableStateImpl.AddSignalExternalWorkflowExecutionFailedEvent` passes
+`common.EmptyEventID` as the completion ID. Rust does the same: failure 11
+references initiation 10, **not** completion 9. Validate the zero completion
+ID, not-found cause, namespace, target and control against the initiation.
+The earlier ack 6 resolves 5. Neither resolved row belongs in pending state.
+Task completion 14 initiates 15 and 16 before close 17. Count all four
+signals, but restore only the two pending UUIDs. This does not enable other
+failure causes, arbitrary result orders or running sender recovery.
+
+[Focused run 52877153471](https://github.com/auenkr/temporal-rs/actions/runs/52877153471)
+at `9627d4758` passed 25 Rust tests and all four Go/Rust sender/receiver
+pairs. Each observed four distinct committed IDs, preserved both pending
+records and exact history across duplicate delivery, and left the successful
+destination at one signal. No standby signal transfer or destination appeared.
+Each Rust receiver rejected six malformed snapshots including a resurrected
+failed row, plus changed and swapped pending IDs on replay.
