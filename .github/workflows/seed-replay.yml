@@ -1,6 +1,13 @@
 name: Seed replication consumer replay
 on:
+  push:
+    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
+    inputs:
+      scope:
+        type: choice
+        options: [open, boundaries]
+        default: open
 permissions:
   contents: read
 jobs:
@@ -16,6 +23,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
+      SEED_SCOPE: ${{ inputs.scope || 'open' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -49,7 +57,7 @@ jobs:
           test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/pin"
-          gofmt -w ../evals/worker/testdata/seed_{admin,processor,matching}_test.go
+          gofmt -w ../evals/worker/testdata/seed_{admin,processor,matching,transaction}_test.go
           rustfmt --edition 2024 crates/temporal-worker/src/replicator/tests.rs
           git diff -- crates ../evals > "$RESULTS/format.patch"
       - name: Capture pinned Go Worker requests and build peers
@@ -65,7 +73,7 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd ../evals
-          cp worker/testdata/seed_matching_test.go cmd/evals/
+          cp worker/testdata/seed_{matching,transaction}_test.go cmd/evals/
           go test -mod=readonly -c -o ../bin/replay.test ./cmd/evals
       - name: Capture Rust Worker requests and build Matching
         shell: bash
@@ -85,13 +93,16 @@ jobs:
         shell: bash
         run: |
           root="$RESULTS"
+          modes=(open)
+          if [[ "$SEED_SCOPE" == boundaries ]]; then modes=(pre post); fi
+          cases=$((4 * ${#modes[@]}))
           for kind in go rust; do
             export GLOBAL_KIND="$kind" RESULTS="$root/$kind"
             export DBNAME="temporal_glive_$kind" VISIBILITY_DBNAME="temporal_visibility_glive_$kind"
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             for source in go rust; do
-              for mode in pre post; do
+              for mode in "${modes[@]}"; do
                 for starter in go rust; do
                   suffix="seed_${mode}_${starter}_${source}_${kind}"
                   scripts/setup-postgres.sh "temporal_$suffix" "temporal_visibility_$suffix"
@@ -99,11 +110,15 @@ jobs:
               done
             done
             ../bin/replay.test -test.v -test.timeout=14m -test.run '^TestSeedMatchingReplay$' 2>&1 | tee "$RESULTS/live.log"
-            test "$(wc -l < "$RESULTS/trace")" = 83
-            test "$(find "$RESULTS" -name '*.ready' | wc -l)" = 24
-            test "$(grep -c 'redelivered durable ack=5' "$RESULTS/live.log")" = 8
-            test "$(grep -c 'final durable ack=10' "$RESULTS/live.log")" = 8
-            for mode in pre post; do
+            test "$(wc -l < "$RESULTS/trace")" = "$((11 + 9 * cases))"
+            test "$(find "$RESULTS" -name '*.ready' | wc -l)" = "$((3 * cases))"
+            test "$(grep -c 'redelivered durable ack=5' "$RESULTS/live.log")" = "$cases"
+            test "$(grep -c 'final durable ack=10' "$RESULTS/live.log")" = "$cases"
+            if [[ "$SEED_SCOPE" == open ]]; then
+              test "$(grep -c 'open durable ack=5' "$RESULTS/live.log")" = "$cases"
+              test "$(grep -c 'status=aborted visible=ABC' "$RESULTS/live.log")" = "$cases"
+            fi
+            for mode in "${modes[@]}"; do
               for starter in go rust; do
                 for step in {0..3}; do
                   for part in request response; do

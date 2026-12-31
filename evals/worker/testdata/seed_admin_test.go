@@ -32,7 +32,7 @@ import (
 func TestSeedAdminPostgres(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	mode, starter := os.Getenv("MODE"), os.Getenv("STARTER")
-	require.Contains(t, []string{"pre", "post"}, mode)
+	require.Contains(t, []string{"pre", "post", "open"}, mode)
 	require.Contains(t, []string{"go", "rust"}, starter)
 	source := os.Getenv("SOURCE_ADMIN")
 	require.Contains(t, []string{"go", "rust"}, source)
@@ -87,9 +87,9 @@ func TestSeedAdminPostgres(t *testing.T) {
 			return err == nil && result.Status == health.HealthCheckResponse_SERVING
 		}, 45*time.Second, 250*time.Millisecond)
 		return
-	case "before", "redelivered", "after", "final":
+	case "open", "before", "redelivered", "after", "final":
 		want := int64(10)
-		if os.Getenv("FETCH") == "before" || os.Getenv("FETCH") == "redelivered" {
+		if os.Getenv("FETCH")=="open" || os.Getenv("FETCH") == "before" || os.Getenv("FETCH") == "redelivered" {
 			want = 5
 		}
 		require.Equal(t, want, ack())
@@ -144,7 +144,7 @@ func TestSeedAdminPostgres(t *testing.T) {
 		case call = <-calls:
 		case err := <-done:
 			t.Fatalf("Admin stopped early %v", err)
-		case <-time.After(60 * time.Second):
+		case <-time.After(120 * time.Second):
 			t.Fatalf("missing fetch %d", step)
 		}
 		req, resp := call.req, call.resp

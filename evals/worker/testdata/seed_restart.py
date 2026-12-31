@@ -49,6 +49,13 @@ def worker(env, phase, kind):
 def exercise(env, first, second):
     worker(env, "first", first)
     source(env, "before")
+    if env["MODE"] == "open":
+        replaced = results / f"open-{first}.replaced"
+        deadline = time.monotonic() + 100
+        while not replaced.exists():
+            if time.monotonic() > deadline:
+                raise RuntimeError("Matching replacement did not recover")
+            time.sleep(0.05)
     worker(env, "restart", second)
     source(env, "after")
     worker(env, "final", first)
