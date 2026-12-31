@@ -679,3 +679,25 @@ async fn creation_conflicts(store: &SqlExecutionStore, shard: i32) {
     std::fs::write(gate.with_extension("json"), serde_json::to_vec(&results).unwrap()).unwrap();
     std::fs::write(gate.with_extension("done"), []).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL with the pinned Go schema"]
+async fn postgres_creation_conflicts() {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(std::env::var("RESET_FENCE_STORE").as_deref(), Ok("postgres12"));
+    let cfg = Sql {
+        plugin_name: "postgres12".into(),
+        database_name: "reset_fences".into(),
+        connect_protocol: "tcp".into(),
+        connect_addr: "127.0.0.1:5432".into(),
+        user: "temporal".into(),
+        password: "temporal".into(),
+        ..Sql::default()
+    };
+    let store = SqlExecutionStore::new(connect(DbKind::Main, &cfg).await.unwrap());
+    let dir = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap());
+    std::fs::write(dir.join("postgres.ready"), []).unwrap();
+    for shard in 80..=88 {
+        creation_conflicts(&store, shard).await;
+    }
+}

@@ -6,6 +6,8 @@ import (
 	"os"
 	"testing"
 
+	"github.com/jmoiron/sqlx"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -20,21 +22,37 @@ import (
 	storeSQL "go.temporal.io/server/common/persistence/sql"
 	"go.temporal.io/server/common/persistence/sql/sqlplugin"
 	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/mysql"
+	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/postgresql"
 	"go.temporal.io/server/common/resolver"
 )
 
 func TestMySQLContinue(t *testing.T) {
+	runWorkflowStore(t, sqlplugin.PluginNameMySQL)
+}
+
+func TestPostgresCreationConflicts(t *testing.T) {
+	runWorkflowStore(t, sqlplugin.PluginNamePostgreSQL)
+}
+
+func runWorkflowStore(t *testing.T, plugin string) {
+	require.Equal(t, plugin, os.Getenv("RESET_FENCE_STORE"))
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	require.NotEmpty(t, os.Getenv("CONTINUE_GATE"))
 	ctx := t.Context()
-	db, err := sql.Open("mysql", "root:temporal@tcp(127.0.0.1:33306)/reset_fences")
+	driver, dsn := "mysql", "root:temporal@tcp(127.0.0.1:33306)/reset_fences"
+	addr, user := "127.0.0.1:33306", "root"
+	if plugin == sqlplugin.PluginNamePostgreSQL {
+		driver, dsn = "postgres", "postgres://temporal:temporal@127.0.0.1:5432/reset_fences?sslmode=disable"
+		addr, user = "127.0.0.1:5432", "temporal"
+	}
+	db, err := sql.Open(driver, dsn)
 	require.NoError(t, err)
 	defer db.Close()
 	logger := log.NewNoopLogger()
 	conn, err := storeSQL.NewSQLDB(sqlplugin.DbKindMain, &config.SQL{
-		PluginName: sqlplugin.PluginNameMySQL, DatabaseName: "reset_fences",
-		ConnectProtocol: "tcp", ConnectAddr: "127.0.0.1:33306",
-		User: "root", Password: "temporal", MaxConns: 4, MaxIdleConns: 2,
+		PluginName: plugin, DatabaseName: "reset_fences",
+		ConnectProtocol: "tcp", ConnectAddr: addr,
+		User: user, Password: "temporal", MaxConns: 4, MaxIdleConns: 2,
 	}, resolver.NewNoopResolver(), logger, metrics.NoopMetricsHandler)
 	require.NoError(t, err)
 	defer conn.Close()
@@ -81,6 +99,10 @@ func TestMySQLContinue(t *testing.T) {
 			},
 			UpdateWorkflowNewEvents: node(6), NewWorkflowSnapshot: &next, NewWorkflowNewEvents: node(1),
 		}
+	}
+	if plugin == sqlplugin.PluginNamePostgreSQL {
+		creationConflicts(t, db, store, seed)
+		return
 	}
 	deadlocks := deadlockCount(t, db)
 	for _, shard := range []int32{31, 32, 33, 34} {
@@ -160,8 +182,15 @@ func compare(t *testing.T, db *sql.DB, goShard, rustShard int32, guardedFailure 
 	}
 }
 
+func storeQuery(db *sql.DB, query string) string {
+	if _, ok := db.Driver().(*pq.Driver); ok {
+		return sqlx.Rebind(sqlx.DOLLAR, query)
+	}
+	return query
+}
+
 func readRows(t *testing.T, db *sql.DB, table string, shard int32) [][][]byte {
-	rows, err := db.QueryContext(t.Context(), "SELECT * FROM "+table+" WHERE shard_id=? ORDER BY 2,3,4", shard)
+	rows, err := db.QueryContext(t.Context(), storeQuery(db, "SELECT * FROM "+table+" WHERE shard_id=? ORDER BY 2,3,4"), shard)
 	require.NoError(t, err)
 	defer rows.Close()
 	cols, err := rows.Columns()

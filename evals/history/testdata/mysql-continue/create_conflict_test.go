@@ -48,14 +48,14 @@ func creationConflicts(t *testing.T, db *sql.DB, store p.ExecutionStore,
 	}
 	for i, tc := range cases {
 		shard := int32(80 + i)
-		_, err := db.ExecContext(ctx, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, X'00', 'Proto3')", shard)
+		_, err := db.ExecContext(ctx, storeQuery(db, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')"), shard, []byte{0})
 		require.NoError(t, err)
 		fixture := seed(shard, 10, 0)
-		_, err = db.ExecContext(ctx, `UPDATE current_executions SET create_request_id=?, data=?, data_encoding=?,
-			state=3, status=4, last_write_version=91, start_time='2025-01-02 03:04:05.123456' WHERE shard_id=?`,
+		_, err = db.ExecContext(ctx, storeQuery(db, `UPDATE current_executions SET create_request_id=?, data=?, data_encoding=?,
+			state=3, status=4, last_write_version=91, start_time='2025-01-02 03:04:05.123456' WHERE shard_id=?`),
 			tc.column, tc.data, tc.encoding, shard)
 		require.NoError(t, err)
-		_, err = db.ExecContext(ctx, "UPDATE executions SET last_write_version=37 WHERE shard_id=?", shard)
+		_, err = db.ExecContext(ctx, storeQuery(db, "UPDATE executions SET last_write_version=37 WHERE shard_id=?"), shard)
 		require.NoError(t, err)
 		before := creationRows(t, db, shard)
 		var expected []any

@@ -104,7 +104,9 @@ impl CurrentRow {
         };
         // Go WorkflowExecutionStateFromBlob fills a missing start request from
         // the blob itself. Never replace an explicit entry or rewrite the row.
-        if dialect == Dialect::MySql && !state.create_request_id.is_empty() {
+        if matches!(dialect, Dialect::MySql | Dialect::Postgres)
+            && !state.create_request_id.is_empty()
+        {
             state
                 .request_ids
                 .entry(state.create_request_id.clone())
