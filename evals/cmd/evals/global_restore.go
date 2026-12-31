@@ -35,6 +35,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+	terminal              *rawTerminal
 	outbound              *outboundActivityTrace
 	activityRelay         *gapRelay
 	adminRounds           chan *adminRound
@@ -304,7 +305,7 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if offset == 0 && os.Getenv("FAILBACK_REVERSE_RECEIVER") != "" {
 		isolateHistory = true
 	}
-	if offset == 1000 && (os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" || os.Getenv("READER_RESUME") == "true" || os.Getenv("READER_OWNER") == "true") {
+	if offset == 1000 && (os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" || os.Getenv("READER_RESUME") == "true" || os.Getenv("READER_OWNER") == "true" || os.Getenv("RAW_RESTART") == "true") {
 		isolateHistory = true
 	}
 	if offset == 0 && os.Getenv("PICKUP_DELIVERY") != "" {
@@ -475,6 +476,13 @@ func globalRestore() (err error) {
 		relay = &gapRelay{source: active.conn, adminRounds: active.adminRounds}
 		if os.Getenv("RAW_TERMINAL") == "true" {
 			relay.terminal = &rawTerminal{}
+			if os.Getenv("RAW_RESTART") == "true" {
+				if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PLUGIN") != "postgres12" {
+					return fmt.Errorf("raw restart requires isolated Actions PostgreSQL")
+				}
+				standby.terminal = relay.terminal
+				standby.terminal.pending = make(chan rawRetry)
+			}
 		}
 		if duplicate {
 			relay.buffered = &bufferedReplay{}
@@ -805,9 +813,16 @@ func globalRestore() (err error) {
 		}
 		fmt.Println("verified missing stream event 3 recovered through raw history (2,4)")
 		if p := relay.terminal; p != nil {
-			return awaitRestore(ctx, "raw terminal recovery acknowledgement", func(context.Context) error {
+			return awaitRestore(ctx, "raw terminal recovery acknowledgement", func(call context.Context) error {
 				if p.unsafe.Load() || !p.released.Load() || p.attempts.Load() < 2 || p.covered.Load() <= p.blocked.Load() {
 					return fmt.Errorf("raw terminal attempts=%d unsafe=%v blocked=%d ack=%d", p.attempts.Load(), p.unsafe.Load(), p.blocked.Load(), p.covered.Load())
+				}
+				if p.pending != nil {
+					_, cursor, err := pollCheckpoint(call)
+					if err != nil || cursor <= p.blocked.Load() {
+						return fmt.Errorf("waiting for recovered reader cursor=%d: %v", cursor, err)
+					}
+					fmt.Printf("raw terminal recovered persisted=%d\n", cursor)
 				}
 				fmt.Printf("raw terminal verified blocked=%d recovered ack=%d attempts=%d\n", p.blocked.Load(), p.covered.Load(), p.attempts.Load())
 				return nil
