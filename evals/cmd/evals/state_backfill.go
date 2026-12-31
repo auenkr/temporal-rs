@@ -169,7 +169,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
 	timerTimeout := tail == "timer-timeout"
-	timerCron := tail == "timer-cron-mixed" || tail == "timer-cron-result-timeout"
+	timerPolicy := strings.HasPrefix(tail, "timer-cron-policy-")
+	timerCron := timerPolicy || tail == "timer-cron-mixed" || tail == "timer-cron-result-timeout"
 	timerChain := tail == "timer-chain" || tail == "timer-retry" || timerTimeout || timerCron
 	if timerCron {
 		tail = strings.TrimPrefix(tail, "timer-")
@@ -891,8 +892,16 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 				attrs := event.GetTimerStartedEventAttributes()
 				row := state.GetTimerInfos()[item.run.WorkflowId]
 				wantStatus := int64(1)
-				if timerTimeout || tail == "cron-result-timeout" {
+				if timerTimeout || tail == "cron-result-timeout" || tail == "cron-policy-timeout" {
 					wantStatus = 0
+				}
+				if timerPolicy {
+					info := state.GetExecutionInfo()
+					start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
+					if !info.GetHasRetryPolicy() || info.Attempt != start.Attempt || info.RetryMaximumAttempts != 2 || info.CronSchedule != start.CronSchedule ||
+						!proto.Equal(info.RetryInitialInterval, start.RetryPolicy.GetInitialInterval()) || info.RetryBackoffCoefficient != start.RetryPolicy.GetBackoffCoefficient() {
+						return fmt.Errorf("timer cron retry mismatch for %s", item.run.RunId)
+					}
 				}
 				if attrs.GetTimerId() != item.run.WorkflowId || attrs.WorkflowTaskCompletedEventId != 4 || state.GetExecutionInfo().GetUserTimerCount() != 1 || len(state.TimerInfos) != 1 ||
 					row.GetTimerId() != item.run.WorkflowId || row.StartedEventId != 5 || row.Version != event.Version || row.TaskStatus != wantStatus ||
@@ -1655,7 +1664,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			kind = "cron-mixed"
 		}
 	}
-	timerCron := kind == "timer-cron-mixed" || kind == "timer-cron-result-timeout"
+	timerCron := strings.HasPrefix(kind, "timer-cron-policy-") || kind == "timer-cron-mixed" || kind == "timer-cron-result-timeout"
 	if timerCron {
 		kind = strings.TrimPrefix(kind, "timer-")
 	}

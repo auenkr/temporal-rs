@@ -992,9 +992,14 @@ impl WorkflowApi {
         let activity = !snapshot.activity_infos.is_empty();
         let timers = !snapshot.timer_infos.is_empty();
         let pending_work = activity || timers;
+        let timer_policy = timers
+            && info.has_retry_policy
+            && !info.cron_schedule.is_empty()
+            && info.retry_maximum_attempts > 1
+            && info.retry_non_retryable_error_types.is_empty();
         let work_cron = pending_work
             && !info.cron_schedule.is_empty()
-            && !info.has_retry_policy
+            && (!info.has_retry_policy || timer_policy)
             && ((timed_out && last.event_id == 6) || (!timed_out && last.event_id == 9));
         let pending_cron = outgoing_cron || work_cron;
         let cron_task = cron_cancel
@@ -1138,6 +1143,7 @@ impl WorkflowApi {
                 || (successor && !linked && status == WorkflowExecutionStatus::Completed));
         let work_timeout = pending_work && timed_out;
         let work_retry = pending_work
+            && !scheduled
             && info.has_retry_policy
             && limit > 1
             && (1..=limit).contains(&info.attempt)
@@ -1157,8 +1163,8 @@ impl WorkflowApi {
                 || (chain && !linked_timer)
                 || child
                 || (scheduled && !(work_cron && cron))
-                || info.has_retry_policy != work_retry
-                || (!work_retry && info.attempt != 1)
+                || info.has_retry_policy != (work_retry || timer_policy)
+                || (!info.has_retry_policy && info.attempt != 1)
                 || info.cancel_requested
                 || info.signal_count != 0
                 || !snapshot.signal_requested_ids.is_empty()
@@ -1528,15 +1534,20 @@ impl WorkflowApi {
                         last.event_id,
                         &info.new_execution_run_id,
                     )?;
-                    let want = if work_cron && status == WorkflowExecutionStatus::Failed {
-                        RootBatch::CronFailure
+                    if timer_policy {
+                        next
                     } else {
-                        RootBatch::Closed
-                    };
-                    if next != want {
-                        return Err(Error::invalid_argument("expected pending work close"));
+                        let failed = status == WorkflowExecutionStatus::Failed;
+                        let want = if work_cron && failed {
+                            RootBatch::CronFailure
+                        } else {
+                            RootBatch::Closed
+                        };
+                        if next != want {
+                            return Err(Error::invalid_argument("expected pending work close"));
+                        }
+                        RootBatch::PendingClosed
                     }
-                    RootBatch::PendingClosed
                 } else if phase == RootBatch::WorkTaskCompletion {
                     let invalid = || Error::invalid_argument("invalid activity cancellation");
                     let [done, cancel, close] = batch.as_slice() else {
@@ -1646,10 +1657,11 @@ impl WorkflowApi {
                     } else {
                         RootBatch::Closed
                     };
-                    if result != want {
+                    if timer_policy {
+                        result
+                    } else if result != want {
                         return Err(Error::invalid_argument("unexpected pending timeout"));
-                    }
-                    if work_timeout {
+                    } else if work_timeout {
                         RootBatch::PendingClosed
                     } else {
                         RootBatch::OutgoingClosed
@@ -1829,7 +1841,7 @@ impl WorkflowApi {
         } else {
             None
         };
-        let expected_close = if pending_work {
+        let expected_close = if pending_work && !timer_policy {
             RootBatch::PendingClosed
         } else if outgoing.is_some() {
             RootBatch::OutgoingClosed
