@@ -217,3 +217,30 @@ task 1048596. Replay reached 1048597 on Rust and 1048598 on Go, with one
 of each row, equal two-event histories and zero reported deadlocks.
 This exercises same-host takeover at initial creation. The existing
 branch comparison also passed on both receivers.
+
+## Continue-As-New takeover
+
+Guarded PostgreSQL updates at 71a48ebe9 append predecessor batches and
+successor batches in order, then update both executions and the current
+pointer in the same transaction under the shared shard range lock.
+The continue-commit selector runs a deferred commit gate and an injected
+rollback after insertion of predecessor node 4. CloseShard runs while the
+gate sleeps. Hold back replay until the old stream closes without a covering
+ACK and the new owner has acquired a higher range.
+
+[Initial comparison 52999964606](https://github.com/auenkr/temporal-rs/actions/runs/52999964606)
+showed the source links only successor event 1 to the predecessor close.
+Event 2 is a separate WorkflowTaskScheduled task. Waiting only for the
+close ACK can observe a valid intermediate successor with next event 2.
+Check the close task ID on replay, then require a covering ACK for the
+later schedule task and exactly one successor node each at IDs 1 and 2.
+
+[Run 53001220248](https://github.com/auenkr/temporal-rs/actions/runs/53001220248)
+at 5579d352e passed all four Go/Rust cases and 27 History tests. Both
+rollback cases retained the predecessor at next event 4 with no close
+node or successor. Go also canceled the deferred insert. Rust held range 1
+with one blocked takeover query until the commit published the predecessor
+at next event 6 and successor at next event 2 as current. All four replays
+acknowledged task 1048618 at 1048619, matched both source histories and
+reported zero database deadlocks. These tests cover same-host PostgreSQL
+takeover for one linked continuation. Other databases were not exercised.
