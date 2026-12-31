@@ -41,3 +41,31 @@ rejected non-main events, missing API data, wrong repository, SHA, workflow,
 event or attempt, a rerun race, partial selection, missing and duplicate jobs,
 skipped checks and missing required steps. No main push, cache publication
 or full CI run was performed for this proof.
+
+## Binary uploads on a reuse hit
+
+[Main push 52938731091](https://github.com/auenkr/temporal-rs/actions/runs/52938731091)
+at c538e28b6 selected reuse after [dispatch 52935554730](https://github.com/auenkr/temporal-rs/actions/runs/52935554730).
+Formatting and Clippy were skipped while the workspace build ran.
+The [previous main push](https://github.com/auenkr/temporal-rs/actions/runs/52931595075)
+at b94b88295 also skipped the lanes and verifier but uploaded bin-go
+(149,090,448 bytes in 10 seconds) and bin-rust (97,060,279 bytes in
+7 seconds). These steps run in separate jobs, so their times do not
+add up to a wall-clock saving.
+
+Only the lane job downloads bin-* in this repository. Commit 250c745f5
+gives both upload steps the same condition as the lane. A verified
+main push now omits those two three-day archives. Anyone needing the
+archives should use the original dispatch while it is retained. A full
+dispatch, manual matrix run or fallback still publishes both binaries.
+No branch binary is imported into main. The release variant comparison,
+cache producers, API pin, farmhash check and workspace build stay active.
+The workspace and release build jobs populate distinct main caches.
+A dispatch on an integration branch cannot publish them under the main ref.
+
+[Focused proof 52938990878](https://github.com/auenkr/temporal-rs/actions/runs/52938990878)
+passed at 250c745f5. Actionlint checked the three workflows. The selector
+accepted 52935554730 and rejected the negative controls. The workflow
+structure check confirmed both uploads follow the lane condition and
+the preceding build and cache steps remain unconditional. The proof
+did not push main, publish caches or run the full matrix.
