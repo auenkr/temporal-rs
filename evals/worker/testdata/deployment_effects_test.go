@@ -65,7 +65,8 @@ func (p *launchProvider) serve(c net.Conn) error {
 		return err
 	}
 	switch owner {
-	case "revision-status", "go-revision", "rust-revision":
+	case "go-external","rust-external":return p.externalResize(c,owner,key)
+ case "revision-status", "go-revision", "rust-revision":
 		return p.revisionResize(c, owner, key)
 	case "go-guard", "rust-guard", "guard-status", "guard-newer":
 		return p.guardResize(c, owner, key)

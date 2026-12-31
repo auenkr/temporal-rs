@@ -111,11 +111,13 @@ fn register_resize(registry: &mut Registry) {
         let fenced = ctx.info.workflow_type == "EvalRevisionDriver";
         let writer = ctx.info.workflow_type == "EvalResizeWriter"
             || (fenced && ctx.info.workflow_execution.workflow_id == "eval-resize-newer");
-        let guard = fenced || writer || ctx.info.workflow_type == "EvalReceiptDriver";
+        let external=ctx.info.workflow_type=="EvalExternalDriver";
+ let guard = external || fenced || writer || ctx.info.workflow_type == "EvalReceiptDriver";
         let id = &ctx.info.activity_id;
         let scoped = match ctx.info.workflow_execution.workflow_id.as_str() {
-            "eval-resize" => {
-                !writer
+            "eval-external" => external && ((matches!(size,7|2) && *id==format!("old-{size}")) || (size==4 && matches!(id.as_str(),"blocked"|"fresh"))),
+ "eval-resize" => {
+                !external && !writer
                     && matches!(size, 7 | 2)
                     && (*id == size.to_string()
                         || (guard
@@ -138,7 +140,7 @@ fn register_resize(registry: &mut Registry) {
             .map_err(invalid)?;
         let config = serde_json::from_slice::<Value>(&bytes).map_err(invalid)?;
         let rev = config["revision"].as_str().unwrap_or_default();
-        let expected = if fenced {
+        let expected = if external {json!({"service":"fixture","receipts":"enabled","external":"enabled"})}else if fenced {
             if rev.parse::<u64>().unwrap_or_default() == 0 {
                 return Err(invalid("missing revision"));
             }
@@ -180,7 +182,7 @@ fn register_resize(registry: &mut Registry) {
             }
             let raw = serde_json::to_vec(&fields).map_err(invalid)?;
             let frame = raw.iter().map(|b| format!("{b:02x}")).collect::<String>();
-            if fenced {
+            if external{format!("rust-external {frame}")}else if fenced {
                 format!("rust-revision {frame}")
             } else {
                 format!("rust-guard {frame}")
@@ -195,7 +197,8 @@ fn register_resize(registry: &mut Registry) {
             .map_err(|e| failure(e.to_string()))?;
         match reply.as_str() {
             "ok\n" => Ok(None),
-            "stale revision\n" if fenced => Err(failure("stale revision".into())),
+            "dispatch blocked\n" if external=>Err(failure("dispatch blocked".into())),
+ "stale revision\n" if fenced => Err(failure("stale revision".into())),
             "" => Err(failure("ambiguous resize".into())),
             _ => Err(failure("unexpected response".into())),
         }

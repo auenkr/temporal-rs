@@ -222,6 +222,7 @@ func (f fixtureSet) UpdateWorkerSetSize(ctx context.Context, rc cp.RequestContex
 		info := activity.GetInfo(ctx)
 		fields := []string{info.WorkflowNamespace, info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.ActivityID, fmt.Sprint(size), fmt.Sprint(info.Attempt)}
 		verb := "go-guard "
+ if cfg["external"]=="enabled"{verb="go-external "}
 		if rev, ok := cfg["revision"].(string); ok {
 			fields = append(fields, rev)
 			verb = "go-revision "
@@ -239,7 +240,8 @@ func (f fixtureSet) UpdateWorkerSetSize(ctx context.Context, rc cp.RequestContex
 	if err != nil {
 		return err
 	}
-	if reply == "stale revision\n" {
+	if reply=="dispatch blocked\n" {return errors.New("dispatch blocked")}
+ if reply == "stale revision\n" {
 		return errors.New("stale revision")
 	}
 	if reply != "ok\n" {
@@ -343,7 +345,8 @@ func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cl
 	driver.RegisterWorkflowWithOptions(resizeWriter, workflow.RegisterOptions{Name: "EvalResizeWriter"})
 	revOpts := workflow.RegisterOptions{Name: "EvalRevisionDriver"}
 	driver.RegisterWorkflowWithOptions(revisionDriver, revOpts)
-	require.NoError(t, driver.Start())
+	driver.RegisterWorkflowWithOptions(externalDriver, workflow.RegisterOptions{Name:"EvalExternalDriver"})
+ require.NoError(t, driver.Start())
 	defer driver.Stop()
 	cp.RegisterComputeProvider("eval-set", func(context.Context, *dynamicconfig.Collection) (cp.ComputeProvider, error) {
 		return fixtureSet(p.endpoint), nil
@@ -355,7 +358,8 @@ func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cl
 	resizeCase(t, ctx, c, servers, ns, p, guardOpts, false)
 	setupResizeAllocator(t, ctx)
 	resizeCase(t, ctx, c, servers, ns, p, revOpts, false)
-	t.Setenv("RESIZE_PG_ROOT", t.TempDir())
+	checkExternal(t,ctx,c,servers,ns,p)
+ t.Setenv("RESIZE_PG_ROOT", t.TempDir())
 	defer resizeCluster(t, "cleanup")
 	resizeCluster(t, "init")
 	setupResizeAllocator(t, ctx)
@@ -504,12 +508,7 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 		status("7")
 	}
 	newer()
-	dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{wc.WorkerControllerEnabledComputeProviders.Key(): []string{"eval-set"}}, log.NewNoopLogger())
-	entry := namespace.NewLocalNamespaceForTest(&persistence.NamespaceInfo{Name: ns}, nil, "active")
-	acts := controller.NewActivities(entry, dc, nil, nil)
-	w := worker.New(c, "eval-cleanup-controller", worker.Options{Identity: "go-resize", DisableWorkflowWorker: true})
-	w.RegisterActivity(acts.UpdateWorkerSetSize)
-	require.NoError(t, w.Start())
+	w := startResizeGo(t,c,ns)
 	func() {
 		defer w.Stop()
 		interleave("7")
@@ -662,4 +661,14 @@ rust-guard	[%[1]s later-2 2 1]	4	2	commit
 		return
 	}
 	t.Logf("verified resize owners=%v observed=7,2,2 requests=4 changes=2 replay=passed", owners)
+}
+
+func startResizeGo(t *testing.T,c client.Client,ns string) worker.Worker{
+	dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{wc.WorkerControllerEnabledComputeProviders.Key(): []string{"eval-set"}}, log.NewNoopLogger())
+	entry := namespace.NewLocalNamespaceForTest(&persistence.NamespaceInfo{Name: ns}, nil, "active")
+	acts := controller.NewActivities(entry, dc, nil, nil)
+	w := worker.New(c, "eval-cleanup-controller", worker.Options{Identity: "go-resize", DisableWorkflowWorker: true})
+	w.RegisterActivity(acts.UpdateWorkerSetSize)
+	require.NoError(t, w.Start())
+return w
 }
