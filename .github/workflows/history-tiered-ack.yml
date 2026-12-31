@@ -2,6 +2,10 @@ name: History tiered replication acknowledgement
 on:
   workflow_dispatch:
     inputs:
+      reader_readiness:
+        description: Check all four durable destination readers before and after cluster connection
+        type: boolean
+        default: false
       reuse_outcomes:
         description: Closed root outcomes to compare when existing_snapshot is enabled
         type: choice
@@ -78,6 +82,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
+      READER_READINESS: ${{ inputs.reader_readiness }}
       TIERED_CLOSED_STATE: ${{ inputs.closed_state || inputs.mapped_closed_state || inputs.snapshot_backfill || inputs.existing_snapshot }}
       TIERED_EXISTING_SNAPSHOT: ${{ inputs.existing_snapshot }}
       TIERED_ROOT_OUTCOME: ${{ matrix.outcome }}
@@ -105,6 +110,12 @@ jobs:
         run: |
           mkdir -p "$RESULTS"
           go build -o ../bin/evals ./cmd/evals
+      - name: Check offline reader classification
+        if: inputs.reader_readiness && matrix.peers == 'go'
+        working-directory: evals
+        run: |
+          go test ./cmd/evals -run '^TestReaderReadiness$' -count=1
+          test -z "$(gofmt -l cmd/evals/reader_readiness*.go)"
       - name: Build Rust History for either side of replacement
         if: matrix.peers != 'go' || inputs.swap_sender || inputs.duplicate_ack || inputs.existing_snapshot
         working-directory: rust
@@ -121,6 +132,12 @@ jobs:
           printf '\nhistory.enableTransitionHistory:\n  - value: false\nhistory.EnableReplicationTaskTieredProcessing:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
           cp "$DYNAMIC_CONFIG" "$RESULTS/"
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/tiered.log"
+          if [[ "$READER_READINESS" == true ]]; then
+            grep -F 'reader readiness missing-reader' "$RESULTS/tiered.log"
+            grep -F 'reader readiness caught-up' "$RESULTS/tiered.log"
+            grep -F 'later cutoff ' "$RESULTS/tiered.log"
+            exit 0
+          fi
           if [[ "$TIERED_CLOSED_STATE" == true ]]; then
             if [[ "$TIERED_EXISTING_SNAPSHOT" == true ]]; then
               test "$(grep -c '^existing snapshot verified' "$RESULTS/tiered.log")" = 2
@@ -160,11 +177,11 @@ jobs:
         working-directory: rust
         run: cargo test --locked -p temporal-server --lib services::history::replication::tests
       - name: Check replication sender guards
-        if: always() && matrix.peers == 'sender'
+        if: always() && matrix.peers == 'sender' && !inputs.reader_readiness
         working-directory: rust
         run: cargo test --locked -p temporal-history --lib handler::replication
       - name: Check probe and sender formatting
-        if: always()
+        if: always() && !inputs.reader_readiness
         run: |
           gofmt -d evals/cmd/evals/{native_stream,native_tiered,native_closed_state,native_existing_snapshot,replication_poll_live}.go > "$RUNNER_TEMP/go.diff"
           cat "$RUNNER_TEMP/go.diff"

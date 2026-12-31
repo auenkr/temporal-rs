@@ -32,6 +32,11 @@ func main() {
 	}
 	var err error
 	switch command, args := os.Args[1], os.Args[2:]; command {
+	case "reader-readiness":
+		if len(args) != 0 {
+			fatal(errors.New("reader-readiness takes one JSON snapshot on stdin"))
+		}
+		err = readerReadiness(os.Stdin, os.Stdout)
 	case "timer-effect-worker":
 		err = runTimerEffectWorker(args)
 	case "global-restore":
