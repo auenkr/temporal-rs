@@ -863,3 +863,33 @@ start 11, including the worker identity and run-specific payload. The stale
 completion returned NotFound without changing history or the keyed claim.
 Immediate acknowledgment without the replication wait remains uncovered
 by the passing case. No service or configuration defaults changed.
+
+## Terminal cancellation before reverse stream recovery
+
+Focused Actions run [53054467701](https://github.com/auenkr/temporal-rs/actions/runs/53054467701)
+at `b91d618ca` (`probe=rollback`, `rollback_matching=rust`,
+`cancellation_stream=compare`) failed all three immediate controls and
+passed all three ready jobs. History was pinned Go → Go, Go → Rust and
+Rust → Go, sequentially, with Rust Matching held stable. The opt-in relay
+disconnects reverse shard 1 before promoted History restart. All six
+pre-restart shard records lacked the replication queue, not merely a
+recognizable reader scope. The repeat heartbeat still saw cancellation.
+
+Immediate holds reconnect until the terminal write is durable. The version-2
+task for events [11,14) was 2097159, 2097159 and 2097158 respectively.
+Both the first recovered stream and a forced reconnect acknowledged 2097160
+without forwarding that task. After a further 45-second bounded wait the
+persisted cursor was also 2097160 and passive history still ended at 10 in
+each case. This is a skipped task, not just delayed application. It is
+consistent with pinned Go `stream_sender.go` `catchupBeginWatermark`
+starting at the end without a reader; it is not a Rust-only divergence.
+
+Ready releases the stream and waits for fresh reverse ACKs on all four
+shards after restart **before** the worker acknowledges cancellation.
+Each job forwarded task 2097159 once, reached 13 passive events and
+retained that count across forced reconnect, with exact history and stale
+completion checks intact. A persisted queue was still absent at the two
+ready checkpoints. This is evidence for a live pre-write barrier, not a
+durability guarantee or a repair for an already skipped task. Use `ready`
+or `immediate` to isolate one arm; `off` remains the default. No service
+change or fixed readiness delay was introduced.
