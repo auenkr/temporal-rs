@@ -201,8 +201,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	splitCompletions := tail == "update-completions-three" || tail == "update-completions-four"
 	splitBatch := splitCompletions || distributed || tail == "update-batch-split-three" || tail == "update-batch-split-four"
 	splitUpdate := splitBatch || tail == "update-split-success" || tail == "update-split-failure" || tail == "update-split-interrupted"
-	threeRuns := strings.HasPrefix(tail, "update-three-runs-")
-	ownUpdates := threeRuns || tail == "update-successor-forward" || tail == "update-successor-reverse"
+	threeUpdateRuns := strings.HasPrefix(tail, "update-three-runs-")
+	ownUpdates := threeUpdateRuns || tail == "update-successor-forward" || tail == "update-successor-reverse"
 	updateChain := ownUpdates || tail == "update-chain-forward" || tail == "update-chain-reverse"
 	batchUpdates := updateChain || splitBatch || tail == "update-batch-three" || tail == "update-batch-four"
 	mixedUpdates := batchUpdates || tail == "update-mixed-success" || tail == "update-mixed-failure"
@@ -418,7 +418,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 			}
 			nextClose := finish
-			if threeRuns {
+			if threeUpdateRuns {
 				nextClose = closeCommand
 				superseded[nextRun.run.RunId] = true
 			}
@@ -626,7 +626,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 			}
 		}
-		if threeRuns {
+		if threeUpdateRuns {
 			link := nextRun.events.Events[7].GetWorkflowExecutionContinuedAsNewEventAttributes()
 			if link.GetWorkflowTaskCompletedEventId() != 4 || link.NewExecutionRunId == "" || link.NewExecutionRunId != nextRun.state.ExecutionInfo.NewExecutionRunId {
 				return fmt.Errorf("invalid middle continuation: %v", link)
