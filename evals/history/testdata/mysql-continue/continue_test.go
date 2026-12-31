@@ -42,30 +42,24 @@ func TestMySQLContinue(t *testing.T) {
 	store, err := storeSQL.NewSQLExecutionStore(conn, logger, serializer)
 	require.NoError(t, err)
 
-	id := func(n int64) string { return fmt.Sprintf("00000000-0000-0000-0000-%012x", n) }
-	blob := func(b byte) *commonpb.DataBlob {
-		return &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{b}}
-	}
-	snapshot := func(run int64, state enums.WorkflowExecutionState) p.InternalWorkflowSnapshot {
-		s := &pb.WorkflowExecutionState{RunId: id(run), State: state}
-		data, err := serializer.WorkflowExecutionStateToBlob(s)
-		require.NoError(t, err)
-		return p.InternalWorkflowSnapshot{
-			NamespaceID: id(1), WorkflowID: "continue", RunID: id(run),
-			ExecutionState: s, ExecutionStateBlob: data, ExecutionInfoBlob: blob(1),
-			DBRecordVersion: 1, NextEventID: 6,
+	seed := func(shard int32, owner, index int64) *p.InternalUpdateWorkflowExecutionRequest {
+		workflow := fmt.Sprintf("continue-%d", index)
+		id := func(n int64) string { return fmt.Sprintf("00000000-0000-0000-0000-%012x", 100*index+n) }
+		blob := func(b byte) *commonpb.DataBlob {
+			return &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{b}}
 		}
-	}
-	deadlocks := deadlockCount(t, db)
-	for _, shard := range []int32{31, 32, 33, 34} {
-		overlap(t, db, shard, shard >= 33, shard%2 == 0)
-		awaitFile(t, shard, "done")
-	}
-	for _, shard := range []int32{21, 23, 41, 43} {
-		_, err := db.ExecContext(ctx, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, X'00', 'Proto3')", shard)
-		require.NoError(t, err)
-		_, err = store.CreateWorkflowExecution(ctx, &p.InternalCreateWorkflowExecutionRequest{
-			ShardID: shard, RangeID: 10, Mode: p.CreateWorkflowModeBrandNew, ArchetypeID: chasm.WorkflowArchetypeID,
+		snapshot := func(run int64, state enums.WorkflowExecutionState) p.InternalWorkflowSnapshot {
+			s := &pb.WorkflowExecutionState{RunId: id(run), State: state}
+			data, err := serializer.WorkflowExecutionStateToBlob(s)
+			require.NoError(t, err)
+			return p.InternalWorkflowSnapshot{
+				NamespaceID: "00000000-0000-0000-0000-000000000001", WorkflowID: workflow, RunID: id(run),
+				ExecutionState: s, ExecutionStateBlob: data, ExecutionInfoBlob: blob(1),
+				DBRecordVersion: 1, NextEventID: 6,
+			}
+		}
+		_, err := store.CreateWorkflowExecution(ctx, &p.InternalCreateWorkflowExecutionRequest{
+			ShardID: shard, RangeID: owner, Mode: p.CreateWorkflowModeBrandNew, ArchetypeID: chasm.WorkflowArchetypeID,
 			NewWorkflowSnapshot: snapshot(2, enums.WORKFLOW_EXECUTION_STATE_RUNNING),
 		})
 		require.NoError(t, err)
@@ -78,15 +72,31 @@ func TestMySQLContinue(t *testing.T) {
 		}
 		old := snapshot(2, enums.WORKFLOW_EXECUTION_STATE_COMPLETED)
 		next := snapshot(3, enums.WORKFLOW_EXECUTION_STATE_RUNNING)
-		req := &p.InternalUpdateWorkflowExecutionRequest{
-			ShardID: shard, RangeID: 10, Mode: p.UpdateWorkflowModeUpdateCurrent, ArchetypeID: chasm.WorkflowArchetypeID,
+		return &p.InternalUpdateWorkflowExecutionRequest{
+			ShardID: shard, RangeID: owner, Mode: p.UpdateWorkflowModeUpdateCurrent, ArchetypeID: chasm.WorkflowArchetypeID,
 			UpdateWorkflowMutation: p.InternalWorkflowMutation{
-				NamespaceID: id(1), WorkflowID: "continue", RunID: id(2),
+				NamespaceID: "00000000-0000-0000-0000-000000000001", WorkflowID: workflow, RunID: id(2),
 				ExecutionState: old.ExecutionState, ExecutionStateBlob: old.ExecutionStateBlob,
 				ExecutionInfoBlob: blob(2), NextEventID: 7, DBRecordVersion: 3,
 			},
 			UpdateWorkflowNewEvents: node(6), NewWorkflowSnapshot: &next, NewWorkflowNewEvents: node(1),
 		}
+	}
+	deadlocks := deadlockCount(t, db)
+	for _, shard := range []int32{31, 32, 33, 34} {
+		overlap(t, db, shard, shard >= 33, shard%2 == 0)
+		awaitFile(t, shard, "done")
+	}
+	loadTest(t, db, store, seed, func(gate int32) p.ExecutionStore {
+		gated, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn, gate: gate}, logger, serializer)
+		require.NoError(t, err)
+		return gated
+	})
+	for _, shard := range []int32{21, 23, 41, 43} {
+		_, err := db.ExecContext(ctx, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, X'00', 'Proto3')", shard)
+		require.NoError(t, err)
+		req := seed(shard, 10, 0)
+		next := req.NewWorkflowSnapshot
 		if shard >= 41 {
 			req.UpdateWorkflowMutation.DBRecordVersion = 2
 			gated, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn}, logger, serializer)

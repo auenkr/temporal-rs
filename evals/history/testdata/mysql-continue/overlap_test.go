@@ -15,11 +15,15 @@ import (
 
 // Only the mutable-state transaction takes a shard lock. Let Go commit the
 // new-branch history transaction normally before pausing this transaction.
-type gatedDB struct{ sqlplugin.DB }
+type gatedDB struct {
+	sqlplugin.DB
+	gate int32
+}
 
 type gatedTx struct {
 	sqlplugin.Tx
 	shard int32
+	gate int32
 }
 
 func (db *gatedDB) BeginTx(ctx context.Context) (sqlplugin.Tx, error) {
@@ -27,11 +31,14 @@ func (db *gatedDB) BeginTx(ctx context.Context) (sqlplugin.Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &gatedTx{Tx: tx}, nil
+	return &gatedTx{Tx: tx, gate: db.gate}, nil
 }
 
 func (tx *gatedTx) ReadLockShards(ctx context.Context, f sqlplugin.ShardsFilter) (int64, error) {
 	tx.shard = f.ShardID
+	if tx.gate != 0 {
+		tx.shard = tx.gate
+	}
 	return tx.Tx.ReadLockShards(ctx, f)
 }
 

@@ -311,14 +311,37 @@ async fn mysql_continue_as_new_rollback() {
         db.exec("INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')", vec![shard_id.into(), vec![0u8].into()]).await.unwrap();
         check_continue(&store, shard_id, guarded, takeover, retry).await;
     }
+    for shard in [51, 52] {
+        db.exec("INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')", vec![shard.into(), vec![0u8].into()]).await.unwrap();
+    }
+    for round in 0..6 {
+        for shard in [51, 52] {
+            let seed = async |lane| {
+                seed_continue(&store, shard, 10 + i64::from(round), 4 * round + lane + 1).await
+            };
+            let fixtures = [seed(0).await, seed(1).await, seed(2).await, seed(3).await];
+            let [a, b, c, d] = fixtures;
+            tokio::join!(
+                load_writer(&store, shard, round, 0, a),
+                load_writer(&store, shard, round, 1, b),
+                load_writer(&store, shard, round, 2, c),
+                load_writer(&store, shard, round, 3, d),
+            );
+        }
+    }
 }
 
-async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool, takeover: bool, retry: bool) {
-    let id = |value| Uuid::from_u128(value).to_string();
+async fn seed_continue(
+    store: &SqlExecutionStore,
+    shard_id: i32,
+    range_id: i64,
+    index: i32,
+) -> (WorkflowKeyRequest, UpdateWorkflowExecutionRequest) {
+    let id = |value| Uuid::from_u128(100 * index as u128 + value).to_string();
     let key = WorkflowKeyRequest {
         shard_id,
-        namespace_id: id(1),
-        workflow_id: "continue".into(),
+        namespace_id: Uuid::from_u128(1).to_string(),
+        workflow_id: format!("continue-{index}"),
         run_id: id(2),
         archetype_id: workflow_archetype_id(),
     };
@@ -345,7 +368,7 @@ async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool,
     store
         .create_workflow_execution(&CreateWorkflowExecutionRequest {
             shard_id,
-            range_id: 10,
+            range_id,
             mode: CreateWorkflowMode::BrandNew,
             previous_run_id: String::new(),
             previous_last_write_version: 0,
@@ -374,9 +397,9 @@ async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool,
         batch
     };
     let successor = id(3);
-    let mut request = UpdateWorkflowExecutionRequest {
+    let request = UpdateWorkflowExecutionRequest {
         shard_id,
-        range_id: 10,
+        range_id,
         mode: UpdateWorkflowMode::UpdateCurrent,
         archetype_id: workflow_archetype_id(),
         check_run_already_exists: false,
@@ -386,7 +409,7 @@ async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool,
             run_id: key.run_id.clone(),
             execution_state: state(&key.run_id, workflow_state::COMPLETED),
             execution_info: DataBlob::proto3([2]),
-            db_record_version: if takeover { 2 } else { 3 },
+            db_record_version: 2,
             next_event_id: 7,
             ..Default::default()
         },
@@ -394,6 +417,21 @@ async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool,
         new_workflow_snapshot: Some(snapshot(&successor)),
         new_workflow_new_events: vec![node(1)],
     };
+    (key, request)
+}
+
+async fn check_continue(
+    store: &SqlExecutionStore,
+    shard_id: i32,
+    guarded: bool,
+    takeover: bool,
+    retry: bool,
+) {
+    let (key, mut request) = seed_continue(store, shard_id, 10, 0).await;
+    let successor = request.new_workflow_snapshot.as_ref().unwrap().run_id.clone();
+    if !takeover {
+        request.update_workflow_mutation.db_record_version = 3;
+    }
     let counts = || async {
         let mut counts = vec![];
         for table in ["executions", "history_node", "history_tree"] {
@@ -484,4 +522,46 @@ async fn wait_for_gate(path: &std::path::Path) {
     })
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for {}", path.display()));
+}
+
+// Two writers own the range lock, two replay the old range after takeover.
+// Keep each outcome stable until the Go observer has read the shared tables.
+async fn load_writer(
+    store: &SqlExecutionStore,
+    shard: i32,
+    round: i32,
+    lane: i32,
+    (key, mut request): (WorkflowKeyRequest, UpdateWorkflowExecutionRequest),
+) {
+    let gate = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap())
+        .join((shard * 100 + round * 10 + lane).to_string());
+    let signal = |phase: &str| std::fs::write(gate.with_extension(phase), []).unwrap();
+    let write = async |req: &UpdateWorkflowExecutionRequest| {
+        if shard == 52 {
+            store.update_workflow_execution_guarded(req, &|| Ok(())).await
+        } else {
+            store.update_workflow_execution(req).await
+        }
+    };
+    if lane < 2 {
+        COMMIT_GATE.scope(gate.clone(), write(&request)).await.unwrap();
+    } else {
+        signal("ready");
+        wait_for_gate(&gate.with_extension("taken")).await;
+        assert!(matches!(
+            write(&request).await,
+            Err(PersistenceError::ShardOwnershipLost { .. })
+        ));
+        assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, key.run_id);
+        signal("stale");
+        wait_for_gate(&gate.with_extension("retry")).await;
+        request.range_id += 1;
+        write(&request).await.unwrap();
+    }
+    assert_eq!(
+        store.get_current_execution(&key).await.unwrap().run_id,
+        request.new_workflow_snapshot.unwrap().run_id
+    );
+    signal("done");
+    wait_for_gate(&gate.with_extension("next")).await;
 }

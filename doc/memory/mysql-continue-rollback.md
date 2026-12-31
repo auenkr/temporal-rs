@@ -60,3 +60,19 @@ passed all six overlap cases at 19f3d858c. The enabled lock_deadlocks
 counter in information_schema.INNODB_METRICS did not increase. Use that
 counter on MySQL 8.4 because SHOW GLOBAL STATUS LIKE 'Innodb_deadlocks'
 returned no row in the disposable service.
+
+## Bounded repeated ownership changes
+
+The same selector advances ordinary Rust shard 51, guarded Rust shard 52
+and pinned Go shard 53 from range 10 through 16. Each round seeds four
+fresh workflows per shard. Two Continue-As-New transactions stop at commit
+while Performance Schema confirms the takeover connection is waiting on
+the shard record with two distinct shared lock holders. After takeover,
+the other two workflows submit the old range concurrently. Both must fail
+with ownership loss and both must succeed on a single retry at the new range.
+
+The observer checks every current pointer and counts executions, nodes and
+trees before release, after rejection and after retry. Only ordinary writes
+publish history early. Each round compares all four tables against Go,
+including previous rounds, and checks the enabled InnoDB deadlock counter.
+This is six controlled handoffs per path, not a throughput benchmark.
