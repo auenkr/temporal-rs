@@ -336,3 +336,10 @@ then append another while one action remains. Go's `processBuffer` checks
 run completes, excess automatic starts are discarded without another token
 increment or overlap skip. Rust limits this admission to the instrumented
 `chain-timers-all-limited-` fixture and retains the existing four-entry cap.
+
+[Focused Actions run 52876224772](https://github.com/auenkr/temporal-rs/actions/runs/52876224772)
+passed on `b8462ec2a` (PostgreSQL, one iteration). Rust→Rust matched Go→Go:
+two waiters survived restart unchanged, and tick four added a third with
+one action remaining. Both reported `queued=3 selected=1 discarded=2 skipped=0`.
+Only the oldest waiter ran after the leader. Tick five retained exactly two
+completed executions, no waiters, zero remaining actions and two token increments.
