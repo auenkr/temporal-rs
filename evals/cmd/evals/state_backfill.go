@@ -174,6 +174,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		if err != nil {
 			return err
 		}
+		original, err := fullLocalHistory(local, active.workflow, name, destination)
+		if err != nil {
+			return err
+		}
 		db := &workerCluster{restoreCluster: standby}
 		if _, err := db.sql(ctx, `CREATE TABLE outgoing_tasks(data bytea);
 CREATE FUNCTION observe_outgoing_task() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -182,7 +186,8 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 			return err
 		}
 		before := relay.stateReads.Load()
-		rustReceiver := os.Getenv("RESTORE_RUST_PEERS") == "receiver"
+		peers := os.Getenv("RESTORE_RUST_PEERS")
+		rustReceiver := peers == "receiver" || peers == "sender-rust"
 		if rustReceiver {
 			for label, mutate := range map[string]func(*pb.WorkflowMutableState){
 				"missing": func(bad *pb.WorkflowMutableState) { delete(bad.SignalInfos, 5) },
@@ -238,10 +243,10 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 			return fmt.Errorf("sender recovery published the destination: %v", err)
 		}
 		delivered, err := fullLocalHistory(local, active.workflow, name, destination)
-		if err != nil || len(delivered.GetEvents()) != 3 || delivered.Events[2].GetWorkflowExecutionSignaledEventAttributes() == nil {
+		if err != nil || !proto.Equal(original, delivered) || len(delivered.GetEvents()) != 3 || delivered.Events[2].GetWorkflowExecutionSignaledEventAttributes() == nil {
 			return fmt.Errorf("sender replay changed destination history: %v %v", delivered, err)
 		}
-		fmt.Println("verified closed outgoing signal snapshot and replay boundary")
+		fmt.Println("verified original outgoing UUID on both deliveries; no standby signal transfer or additional delivery")
 		return nil
 	}
 	if tail == "buffered" {
@@ -1843,7 +1848,7 @@ CREATE TRIGGER observe_signal AFTER INSERT ON signal_info_maps FOR EACH ROW EXEC
 		}
 		data, err := hex.DecodeString(row)
 		var initial pb.SignalInfo
-		if err != nil || proto.Unmarshal(data, &initial) != nil || initial.InitiatedEventId != 5 || initial.InitiatedEventBatchId != 4 || uuid.Validate(initial.RequestId) != nil {
+		if err != nil || proto.Unmarshal(data, &initial) != nil || initial.InitiatedEventId != 5 || initial.InitiatedEventBatchId != 4 || uuid.Validate(initial.RequestId) != nil || initial.RequestId == uuid.Nil.String() {
 			return nil, nil, nil, fmt.Errorf("invalid durable signal info: %v %v", &initial, err)
 		}
 		resp, err := source.DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: ns, Execution: run})
