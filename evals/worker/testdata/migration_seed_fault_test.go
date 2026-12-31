@@ -16,11 +16,11 @@ import (
 // Never forward the selected completion. The child is killed while waiting.
 func seedFault(t *testing.T, parent context.Context, lostAck bool) (string, <-chan string, func()) {
 	t.Helper()
-	return seedSQLFault(t, parent, lostAck, "evals-seed-fourth-insert")
+	return seedSQLFault(t, parent, lostAck, "evals-seed-fourth-insert", "5432")
 }
 
 // The trigger marker selects one transaction on a disposable SQL connection.
-func seedSQLFault(t *testing.T, parent context.Context, lostAck bool, marker string) (string, <-chan string, func()) {
+func seedSQLFault(t *testing.T, parent context.Context, lostAck bool, marker, destination string) (string, <-chan string, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(parent)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -39,7 +39,7 @@ func seedSQLFault(t *testing.T, parent context.Context, lostAck bool, marker str
 			}
 			go func() {
 				defer worker.Close()
-				db, err := (&net.Dialer{}).DialContext(ctx, "tcp4", "127.0.0.1:5432")
+				db, err := (&net.Dialer{}).DialContext(ctx, "tcp4", "127.0.0.1:"+destination)
 				if err != nil {
 					return
 				}

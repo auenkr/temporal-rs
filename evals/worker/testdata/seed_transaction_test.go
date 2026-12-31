@@ -163,14 +163,15 @@ func crashSeedWriter(t *testing.T, ctx context.Context, c *cluster.Cluster, db *
 
 // PostgreSQL completes COMMIT normally. Only its CommandComplete frame and
 // subsequent replies are withheld from the original Matching connection.
-func loseSeedCommit(t *testing.T, ctx context.Context, c *cluster.Cluster, db *pgx.Conn, matching m.MatchingServiceClient, req *m.ApplyTaskQueueUserDataReplicationEventRequest, env []string, owner string, prior *p.TaskQueueUserData, held <-chan string, interrupt func()) string {
+func loseSeedCommit(t *testing.T, ctx context.Context, c *cluster.Cluster, db *pgx.Conn, matching m.MatchingServiceClient, req *m.ApplyTaskQueueUserDataReplicationEventRequest, env []string, owner string, prior *p.TaskQueueUserData, held <-chan string, interrupt func()) (string,*pgx.Conn) {
 	t.Helper()
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	require.Equal(t, "temporal_glive_"+os.Getenv("GLOBAL_KIND"), db.Config().Database)
 	key := uuid.MustParse(req.NamespaceId)
 	require.Equal(t, "migration-seed-d", req.TaskQueue)
-	// The observer connects directly to 5432 and never passes through the relay.
-	require.EqualValues(t, 5432, db.Config().Port)
+	// The observer bypasses the relay in both cases.
+ durable:=os.Getenv("SEED_SCOPE")=="durable"
+ if durable {require.EqualValues(t,55432,db.Config().Port)} else {require.EqualValues(t,5432,db.Config().Port)}
 	read := func(version int64, want *p.TaskQueueUserData) string {
 		var xid, status string
 		var raw []byte
@@ -205,17 +206,26 @@ func loseSeedCommit(t *testing.T, ctx context.Context, c *cluster.Cluster, db *p
 	}
 	xid := read(3, req.UserData)
 	require.NotEqual(t, previousXID, xid)
-	probe := exec.CommandContext(ctx, os.Getenv("ADMIN_TEST"), "-test.v", "-test.run=^TestSeedAdminPostgres$")
-	probe.Env = append(env, "FETCH=committed")
+	checkAck:=func(stage string){
+probe := exec.CommandContext(ctx, os.Getenv("ADMIN_TEST"), "-test.v", "-test.run=^TestSeedAdminPostgres$")
+	probe.Env = append(env, "FETCH="+stage)
 	probe.Stdout = os.Stdout
 	probe.Stderr = os.Stderr
 	require.NoError(t, probe.Run())
-	select {
+	}
+ checkAck("committed")
+ select {
 	case err := <-result:
 		t.Fatalf("Matching completed while COMMIT reply held: %v", err)
 	default:
 	}
 	t.Logf("Matching=%s prior_xid=%s xid=%s status=committed D version=3 COMMIT reply withheld", owner, previousXID, xid)
+ var restart func()*pgx.Conn
+ if durable {
+ restart=crashSeedPostgres(t,ctx,db,func(){
+ select{case err:=<-result:t.Fatalf("Matching completed before database crash: %v",err);default:}
+ })
+ }
 	previous := c.PIDs()["matching"]
 	require.NoError(t, c.CrashService("matching"))
 	select {
@@ -225,7 +235,9 @@ func loseSeedCommit(t *testing.T, ctx context.Context, c *cluster.Cluster, db *p
 		t.Fatal("Matching call did not fail on crash")
 	}
 	interrupt()
-	require.Equal(t, xid, read(3, req.UserData))
+ if durable {db=restart()}
+ require.Equal(t,xid,read(3,req.UserData))
+ if durable {checkAck("recovered");t.Logf("recovered committed xid=%s D version=3 payload unchanged before redelivery",xid)}
 	_, err = db.Exec(ctx, "DROP TRIGGER seed_mark_commit ON task_queue_user_data; DROP FUNCTION seed_mark_commit()")
 	require.NoError(t, err)
 	next := map[string]string{"go": "rust", "rust": "go"}[owner]
@@ -237,13 +249,39 @@ func loseSeedCommit(t *testing.T, ctx context.Context, c *cluster.Cluster, db *p
 	require.EqualValues(t, 3, got.GetUserData().GetVersion())
 	require.True(t, proto.Equal(req.UserData, got.GetUserData().GetData()))
 	require.Equal(t, xid, read(3, req.UserData))
-	return next
+	return next,db
 }
 
 // The observer holds the lock until the entire disposable destination dies.
 // A later committed write keeps the interrupted XID below nextXid after redo.
 func stopSeedPostgres(t *testing.T, ctx context.Context, db *pgx.Conn, pid int32, xid string, namespace []byte) func() *pgx.Conn {
 	t.Helper()
+restart:=crashSeedPostgres(t,ctx,db,func(){
+ var command string
+	_, err := db.Exec(ctx, `CREATE TABLE seed_recovery_marker AS SELECT pg_current_xact_id()::text AS marker`)
+	require.NoError(t, err)
+	require.NoError(t, db.QueryRow(ctx, `SELECT query FROM pg_stat_activity WHERE pid=$1 AND backend_xid::text=$2 AND state='active' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`, pid, xid).Scan(&command))
+	require.Regexp(t, `(?i)^\s*commit\s*;?\s*$`, command)
+	t.Logf("deferred COMMIT blocked backend=%d xid=%s", pid, xid)
+})
+ return func()*pgx.Conn{
+ fresh:=restart()
+ var status,marker string
+ var version int64
+ require.NoError(t,fresh.QueryRow(ctx,`SELECT pg_xact_status($1::text::xid8),marker FROM seed_recovery_marker`,xid).Scan(&status,&marker))
+		require.NoError(t, fresh.QueryRow(ctx, `SELECT version FROM task_queue_user_data WHERE task_queue_name='migration-seed-d' AND namespace_id=$1`, namespace).Scan(&version))
+		t.Logf("server recovered marker=%s xid=%s outcome=%s D version=%d", marker, xid, status, version)
+		require.Equal(t, "aborted", status)
+		require.EqualValues(t, 2, version)
+		_, err := fresh.Exec(ctx, "DROP TABLE seed_recovery_marker")
+		require.NoError(t, err)
+		return fresh
+	}
+}
+
+func crashSeedPostgres(t *testing.T,ctx context.Context,db *pgx.Conn,beforeKill func())func()*pgx.Conn{
+ t.Helper()
+ require.Equal(t,"true",os.Getenv("GITHUB_ACTIONS"))
 	cfg := db.Config()
 	require.Equal(t, "127.0.0.1", cfg.Host)
 	require.EqualValues(t, 55432, cfg.Port)
@@ -255,13 +293,9 @@ func stopSeedPostgres(t *testing.T, ctx context.Context, db *pgx.Conn, pid int32
 		return string(out)
 	}
 	require.Equal(t, "seed-recovery-"+os.Getenv("GITHUB_RUN_ID")+"\n", docker("inspect", "-f", `{{index .Config.Labels "evals"}}`, id))
-	var system, started, command string
+	var system, started string
 	require.NoError(t, db.QueryRow(ctx, `SELECT system_identifier::text,pg_postmaster_start_time()::text FROM pg_control_system()`).Scan(&system, &started))
-	_, err := db.Exec(ctx, `CREATE TABLE seed_recovery_marker AS SELECT pg_current_xact_id()::text AS marker`)
-	require.NoError(t, err)
-	require.NoError(t, db.QueryRow(ctx, `SELECT query FROM pg_stat_activity WHERE pid=$1 AND backend_xid::text=$2 AND state='active' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`, pid, xid).Scan(&command))
-	require.Regexp(t, `(?i)^\s*commit\s*;?\s*$`, command)
-	t.Logf("deferred COMMIT blocked backend=%d xid=%s system=%s started=%s", pid, xid, system, started)
+	beforeKill()
 	docker("kill", "--signal=KILL", id)
 	require.Equal(t, "137\n", docker("inspect", "-f", "{{.State.ExitCode}}", id))
 	db.Close(ctx)
@@ -276,17 +310,10 @@ func stopSeedPostgres(t *testing.T, ctx context.Context, db *pgx.Conn, pid int32
 			fresh = conn
 			return true
 		}, 30*time.Second, 200*time.Millisecond)
-		var after, boot, status, marker string
-		var version int64
-		require.NoError(t, fresh.QueryRow(ctx, `SELECT system_identifier::text,pg_postmaster_start_time()::text,pg_xact_status($1::text::xid8),marker FROM pg_control_system(),seed_recovery_marker`, xid).Scan(&after, &boot, &status, &marker))
-		require.Equal(t, system, after)
-		require.NotEqual(t, started, boot)
-		require.NoError(t, fresh.QueryRow(ctx, `SELECT version FROM task_queue_user_data WHERE task_queue_name='migration-seed-d' AND namespace_id=$1`, namespace).Scan(&version))
-		t.Logf("server recovered system=%s started=%s marker=%s xid=%s outcome=%s D version=%d", after, boot, marker, xid, status, version)
-		require.Equal(t, "aborted", status)
-		require.EqualValues(t, 2, version)
-		_, err := fresh.Exec(ctx, "DROP TABLE seed_recovery_marker")
-		require.NoError(t, err)
-		return fresh
-	}
+var after,boot string
+ require.NoError(t,fresh.QueryRow(ctx,`SELECT system_identifier::text,pg_postmaster_start_time()::text FROM pg_control_system()`).Scan(&after,&boot))
+ require.Equal(t,system,after);require.NotEqual(t,started,boot)
+ t.Logf("PostgreSQL restarted system=%s previous=%s started=%s",system,started,boot)
+ return fresh
+ }
 }
