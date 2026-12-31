@@ -40,6 +40,12 @@ func (f *continuityFixture) backfill(ctx context.Context, active, standby *resto
 				}
 				err := importKnownRun(ctx, source, target, f.name, run, *pair, checkpoint)
 				if err == errLostImportToken {
+					if i == 1 && os.Getenv("READER_SCANNER") == "true" {
+						if err := f.scanUnpublished(ctx, standby, run); err != nil {
+							return err
+						}
+						abandoned[i] = ""
+					}
 					err = importKnownRun(ctx, source, target, f.name, run, *pair, func(req *admin.ImportWorkflowExecutionRequest) error {
 						return f.checkRestaged(ctx, standby, i, abandoned[i])
 					})

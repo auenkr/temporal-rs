@@ -2,6 +2,10 @@ name: History tiered replication acknowledgement
 on:
   workflow_dispatch:
     inputs:
+      reader_scanner:
+        description: Scan unpublished and recovered imports on disposable standby
+        type: boolean
+        default: false
       reader_token_loss:
         description: Discard the first staging token and restart import from source
         type: boolean
@@ -75,7 +79,7 @@ jobs:
             || inputs.reuse_outcomes == 'canceled_and_timed_out' && '["canceled","timed_out"]'
             || format('[{0}]', toJSON(inputs.reuse_outcomes))) }}
         standby_shards: ${{ fromJSON(inputs.mapped_closed_state && !inputs.existing_snapshot && '[2,8]' || '[4]') }}
-        peers: ${{ fromJSON((inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) && '["go","receiver","sender","sender-rust"]' || (inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go","sender"]' || '["go","sender"]') }}
+        peers: ${{ fromJSON(inputs.reader_scanner && '["go","receiver"]' || (inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) && '["go","receiver","sender","sender-rust"]' || (inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go","sender"]' || '["go","sender"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -98,11 +102,12 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
-      READER_READINESS: ${{ inputs.reader_readiness || inputs.reader_continuity || (inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) }}
-      READER_CONTINUITY: ${{ inputs.reader_continuity || (inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) }}
-      READER_BACKFILL: ${{ (inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) }}
-      READER_RESUME: ${{ inputs.reader_resume || inputs.reader_token_loss }}
-      READER_TOKEN_LOSS: ${{ inputs.reader_token_loss }}
+      READER_READINESS: ${{ inputs.reader_readiness || inputs.reader_continuity || (inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
+      READER_CONTINUITY: ${{ inputs.reader_continuity || (inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
+      READER_BACKFILL: ${{ (inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
+      READER_RESUME: ${{ inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner }}
+      READER_TOKEN_LOSS: ${{ inputs.reader_token_loss || inputs.reader_scanner }}
+      READER_SCANNER: ${{ inputs.reader_scanner }}
       TIERED_CLOSED_STATE: ${{ inputs.closed_state || inputs.mapped_closed_state || inputs.snapshot_backfill || inputs.existing_snapshot }}
       TIERED_EXISTING_SNAPSHOT: ${{ inputs.existing_snapshot }}
       TIERED_ROOT_OUTCOME: ${{ matrix.outcome }}
@@ -152,6 +157,11 @@ jobs:
           scripts/setup-postgres.sh global_standby visibility_standby
           cat config/replication-poll.yaml >> "$DYNAMIC_CONFIG"
           printf '\nhistory.enableTransitionHistory:\n  - value: false\nhistory.EnableReplicationTaskTieredProcessing:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
+          if [[ "$READER_SCANNER" == true ]]; then
+            export DYNAMIC_CONFIG_STANDBY="$RESULTS/scan.yaml"
+            cp "$DYNAMIC_CONFIG" "$DYNAMIC_CONFIG_STANDBY"
+            printf '\nworker.historyScannerEnabled:\n  - value: true\nworker.historyScannerVerifyRetention:\n  - value: false\nworker.historyScannerDataMinAge:\n  - value: 0s\n' >> "$DYNAMIC_CONFIG_STANDBY"
+          fi
           cp "$DYNAMIC_CONFIG" "$RESULTS/"
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/tiered.log"
           if [[ "$READER_READINESS" == true ]]; then
@@ -162,6 +172,9 @@ jobs:
               grep -F 'continuity blocked despite caught-up readers' "$RESULTS/tiered.log"
               if [[ "$READER_BACKFILL" == true ]]; then
                 if [[ "$READER_RESUME" == true ]]; then
+                  if [[ "$READER_SCANNER" == true ]]; then
+                    grep -F 'scanner removed unpublished branch' "$RESULTS/tiered.log"
+                  fi
                   grep -F 'resumed unpublished history run=0' "$RESULTS/tiered.log"
                   grep -F 'resumed unpublished history run=1' "$RESULTS/tiered.log"
                 fi
@@ -205,7 +218,7 @@ jobs:
           grep -F 'direct History replay' "$RESULTS/tiered.log"
           grep -F 'native ack epoch=' "$RESULTS/tiered.log"
       - name: Check replication receiver guards
-        if: always() && matrix.peers == 'receiver' && !(inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss)
+        if: always() && matrix.peers == 'receiver' && !(inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner)
         working-directory: rust
         run: cargo test --locked -p temporal-server --lib services::history::replication::tests
       - name: Check replication sender guards
