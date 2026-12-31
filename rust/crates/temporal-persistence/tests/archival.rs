@@ -278,7 +278,15 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path,
                 next_event_id: blob.body.len() as i64 + 1,
             };
             let result = provider
-                .archive_with_progress(uri, manager, &request, 1, branch.clone(), 2, Some(&progress))
+                .archive_with_progress(
+                    uri,
+                    manager,
+                    &request,
+                    1,
+                    branch.clone(),
+                    2,
+                    Some(&progress),
+                )
                 .await;
             if run_id == "conflict" {
                 assert!(result.is_err());
@@ -319,7 +327,15 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path,
         let heads = log("heads").len();
         let gets = log("gets").len();
         let result = provider
-            .archive_with_progress(uri, manager, &request, 1, branch.clone(), 1, Some(&progress))
+            .archive_with_progress(
+                uri,
+                manager,
+                &request,
+                1,
+                branch.clone(),
+                1,
+                Some(&progress),
+            )
             .await;
         let mut read = HistoryRequest {
             namespace_id: "ns",
@@ -337,6 +353,23 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path,
             };
             assert_eq!(&log("heads")[heads..], suffix);
             assert_eq!(&log("gets")[gets..], prefix);
+            let completed = fs::read(&progress.0).unwrap();
+            let reads = provider
+                .archive_with_progress(
+                    uri,
+                    manager,
+                    &request,
+                    1,
+                    branch.clone(),
+                    1,
+                    Some(&progress),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reads, blob.body.len());
+            assert_eq!(fs::read(&progress.0).unwrap(), completed);
+            assert_eq!(&log("heads")[heads..], suffix);
+            assert_eq!(&log("gets")[gets + prefix.len()..], [prefix, suffix].concat());
             read.next_page_token = Some(&token);
             read.page_size = blob.body.len() as i64 - 2;
             let tail = provider.read(uri.into(), read).await.unwrap();
