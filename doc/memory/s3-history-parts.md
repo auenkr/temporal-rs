@@ -123,3 +123,40 @@ PUTs and strips SDK operation queries before indexing objects. An earlier
 fixture incorrectly treated `?x-id=PutObject` as part of the key and missed
 the interruption. This test covers lost upload acknowledgement and heartbeat
 recovery on a live ephemeral server, not a restart of History or the server.
+
+## Direct History retry after S3 commits a part
+
+[Focused run 53054886415](https://github.com/auenkr/temporal-rs/actions/runs/53054886415)
+passed at 9a7fabf61 from 675d8e78d. `evals/s3direct/restart_test.go` exercises
+real History services without an activity worker for archival, a progress
+manager, or a heartbeat. The existing Rust History registration of
+`HistoryProvider` and `ArchivePlan::write` worked without changes. The
+fixture runs the three pairs sequentially with separate disposable PostgreSQL
+database pairs and Go Frontend, Matching and system Worker peers. S3 is a
+loopback HTTP fake. Only History is killed and replaced.
+
+Four 830000-byte signals produce a seven-event closed history in three
+objects. All cases began `HEAD0 PUT0 HEAD1 PUT1`. The fake committed part
+1 and held its response. History was killed and reaped before starting the
+replacement. While down, the same category 5 task ID still joined the live
+execution and current execution, and a run-specific timer insert probe had
+recorded zero retention attempts. A transaction barrier then rejected
+retention until the test saw a replacement attempt, checked the task again,
+decoded the three stored blobs and compared all events with the pre-crash
+live read. Releasing the barrier allowed deletion. The test required SQL
+absence, SkipArchival NotFound and a paginated archived Go Frontend read
+matching the original protobuf history.
+
+| History pair | Task ID within its database | First retry through final upload | Case duration |
+| --- | ---: | --- | ---: |
+| Go to Go | 1048605 | HEAD0 HEAD1 HEAD2 PUT2 | 18.47 s |
+| Go to Rust | 1048594 | HEAD0 GET0 HEAD1 GET1 HEAD2 PUT2 | 18.91 s |
+| Rust to Go | 1048605 | HEAD0 HEAD1 HEAD2 PUT2 | 18.46 s |
+
+Every pair attempted exactly PUTs 0, 1, 2 across the crash and all subsequent
+retention retries. The fake rejects duplicate PUTs and the trace counts
+attempts, including failures. Rust reads each previously committed object to
+validate it. Go only checks existence. Extra validation passes while the SQL
+barrier is active vary with scheduling. These timings include the configured
+retention delay and process startup. This does not cover concurrent writers,
+live S3 or a Rust Frontend reader.
