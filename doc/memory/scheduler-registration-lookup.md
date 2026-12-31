@@ -132,6 +132,56 @@ decision tied to the normalized payload and scheduler generation. A
 durable source decision plus a server-only way to verify and reconcile
 it across owners is still required. Production registration stays disabled.
 
+## First creation with a single-use decision on one host
+
+[Focused scheduler_first_grant 53020602675](https://github.com/auenkr/temporal-rs/actions/runs/53020602675)
+passed at `9337547ce`. This isolates one automatic start in a private
+directory created by the runner for Rust History processes. The harness
+supplies the directory only. History derives the decision from the fresh
+persisted source check above. Caller identity, workflow prefix and callback
+token cannot mint a decision. The prefix selects the restricted fixture.
+The Rust implementation is confined to `eval-scheduler-chain`.
+
+1. The Go overlay fails the first dispatch before the RPC. Both baseline
+   and candidate verify zero targets, persist backoff and pause the schedule.
+2. On attempt two the active Rust source verifies the current scheduler
+   run, logical transfer and attempt, then constructs the expected History
+   envelope from the reconstructed request. This includes namespace ID,
+   target, request ID, input, queue, callback with the exact scheduler run,
+   search attributes, policies and timeouts. The fixture models pinned Go
+   Frontend defaults for a top-level non-cron start and uses Rust History's
+   normal start preparation. It compares the complete prepared protobuf.
+3. The source exclusively creates and syncs the record, publishes it by
+   hard link and syncs the directory. The target holds the current pointer
+   lease. If no target exists it requires an exact match and links the
+   issued record to a unique claim before calling create with no predecessor.
+   No RPC supplies a path. The claim is never released during the case.
+4. Once a target exists, replay checks the original persisted registration
+   and claimed namespace, target and request. Replay does not create or
+   attach anything. Go takeover uses normal Go start deduplication.
+
+Both comparisons used scheduler shard 4 and target shard 2. The candidate
+rejected a request with its input removed before accepting the original.
+`scheduler-grant.txt` recorded one creation and two Rust replays for
+`ac34a889-1824-440c-b0f3-a8999da3d57b`. The first replay followed a lost
+reply and Rust restart. Go recovered the same run on attempt four after
+the next lost reply. A later Rust owner rejected a different scheduler run
+and a missing target, then replayed the accepted registration. Go replayed
+it again. The source rejected stale transfers at DB versions 9 and 16.
+
+### What still blocks production
+
+The file survives process swaps on this runner only. The fixture removes
+it after the replay checks. It assumes a trusted host, a single decision,
+and no deletion or failover during publication. Source eligibility and
+publication are separate operations. A crash after claim and before target
+commit leaves creation blocked. No crash recovery was exercised there.
+Production needs a shared server-only decision store with source ownership
+and generation fencing, a claim tied transactionally to target creation or
+recoverable by reconciliation, Go support for the same protocol, and
+retention rules covering retries and ID reuse. General request normalization
+also remains open. Production registration and dispatch stay disabled.
+
 ## Owner-side shadow comparison
 
 At `aa06b5dba`, `resolve_scheduler_transfer` reads the loaded run's Invoker
