@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -143,11 +144,12 @@ func readerReadiness(in io.Reader, out io.Writer) error {
 
 // The paired Actions fixture reads all four shard rows in one PostgreSQL
 // snapshot. The CLI above never connects to a service or database.
-func fixtureReaders(ctx context.Context, want string) error {
+func fixtureReaders(ctx context.Context, want string, owners ...*restoreCluster) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PLUGIN") != "postgres12" {
 		return fmt.Errorf("reader fixture requires isolated Actions PostgreSQL")
 	}
-	return awaitRestore(ctx, "reader readiness "+want, func(call context.Context) error {
+	var caughtUp []byte
+	err := awaitRestore(ctx, "reader readiness "+want, func(call context.Context) error {
 		const query = "BEGIN READ ONLY; SELECT json_agg(json_build_object('Shard',shard_id,'Range',range_id,'Hex',encode(data,'hex')) ORDER BY shard_id) FROM shards; COMMIT;"
 		cmd := exec.CommandContext(call, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "5432", "-U", os.Getenv("SQL_USER"), "-d", "global_active", "-c", query)
 		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
@@ -170,6 +172,10 @@ func fixtureReaders(ctx context.Context, want string) error {
 		}
 		fmt.Printf("durable readers %+v\n", results)
 		if want == "caught-up" {
+			caughtUp, err = json.Marshal(snapshot)
+			if err != nil {
+				return err
+			}
 			// Recheck the same bytes against a later cutoff for only shard 4.
 			snapshot.RequiredNext[3] = results[3].Next + 1
 			raw, err := json.Marshal(snapshot)
@@ -184,4 +190,23 @@ func fixtureReaders(ctx context.Context, want string) error {
 		}
 		return nil
 	})
+	if err != nil || want != "caught-up" || os.Getenv("READER_QUEUED_SWAP") != "true" {
+		return err
+	}
+	// Check once outside the reader wait. An unsafe export is not reader lag.
+	args := []string{"--retry-stamps"}
+	for _, owner := range owners {
+		var path string
+		for _, entry := range owner.env {
+			if value, ok := strings.CutPrefix(entry, "DYNAMIC_CONFIG_FILE_PATH="); ok {
+				path = value // Last assignment wins, including per-cluster overrides.
+			}
+		}
+		args = append(args, path)
+	}
+	if err := readerReadinessCommand(args, bytes.NewReader(caughtUp), os.Stdout, os.Stderr); err != nil {
+		return fmt.Errorf("before activity handoff: %w", err)
+	}
+	fmt.Println("retry stamp exports accepted before activity handoff")
+	return nil
 }

@@ -121,7 +121,7 @@ jobs:
             || inputs.reuse_outcomes == 'canceled_and_timed_out' && '["canceled","timed_out"]'
             || format('[{0}]', toJSON(inputs.reuse_outcomes))) }}
         standby_shards: ${{ fromJSON(inputs.mapped_closed_state && !inputs.existing_snapshot && '[2,8]' || '[4]') }}
-        peers: ${{ fromJSON(inputs.reader_queued_swap && inputs.initial_sender == 'rust' && '["sender"]' || inputs.reader_queued_swap && inputs.initial_sender == 'go' && '["receiver"]' || inputs.reader_queued_swap && '["receiver","sender"]' || inputs.reader_timing && '["go","receiver"]' || inputs.reader_scanner && '["go","receiver"]' || (inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) && '["go","receiver","sender","sender-rust"]' || (inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go","sender"]' || '["go","sender"]') }}
+        peers: ${{ fromJSON(inputs.reader_queued_swap && inputs.initial_sender == 'rust' && '["sender"]' || inputs.reader_queued_swap && inputs.initial_sender == 'go' && '["receiver"]' || inputs.reader_queued_swap && '["go","receiver","sender"]' || inputs.reader_timing && '["go","receiver"]' || inputs.reader_scanner && '["go","receiver"]' || (inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) && '["go","receiver","sender","sender-rust"]' || (inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go","sender"]' || '["go","sender"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -215,11 +215,37 @@ jobs:
             cp "$DYNAMIC_CONFIG" "$DYNAMIC_CONFIG_STANDBY"
             printf '\nworker.historyScannerEnabled:\n  - value: true\nworker.historyScannerVerifyRetention:\n  - value: false\nworker.historyScannerDataMinAge:\n  - value: 0s\n' >> "$DYNAMIC_CONFIG_STANDBY"
           fi
+          if [[ "$READER_QUEUED_SWAP" == true ]]; then
+            export DYNAMIC_CONFIG_STANDBY="$RESULTS/standby-dynamic.yaml"
+            cp "$DYNAMIC_CONFIG" "$DYNAMIC_CONFIG_STANDBY"
+            # Go-only control leaves the destination at its unsafe default.
+            if [[ "$RESTORE_RUST_PEERS" != go ]]; then
+              cat cmd/evals/testdata/stamps/enabled.yaml >> "$DYNAMIC_CONFIG_STANDBY"
+            fi
+          fi
           if [[ "$READER_TIMING" == true && "$READER_STAMP" == increment ]]; then
             printf '\nsystem.enableActivityRetryStampIncrement:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
           fi
           cp "$DYNAMIC_CONFIG" "$RESULTS/"
+          if [[ "$READER_QUEUED_SWAP" == true && "$RESTORE_RUST_PEERS" == go ]]; then
+            if ../bin/evals global-restore > "$RESULTS/tiered.log" 2>&1; then
+              echo "unsafe destination unexpectedly passed"
+              exit 1
+            fi
+            cat "$RESULTS/tiered.log"
+            grep -F 'source History system.enableActivityRetryStampIncrement: enabled' "$RESULTS/tiered.log"
+            grep -F 'destination History system.enableActivityRetryStampIncrement: unsafe (setting absent, default false)' "$RESULTS/tiered.log"
+            grep -F 'before activity handoff: retry handoff blocked' "$RESULTS/tiered.log"
+            if grep -E 'begin activity handoff|namespace failover during import|retry timing verified' "$RESULTS/tiered.log"; then
+              exit 1
+            fi
+            exit 0
+          fi
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/tiered.log"
+          if [[ "$READER_QUEUED_SWAP" == true ]]; then
+            grep -F 'retry stamp exports accepted before activity handoff' "$RESULTS/tiered.log"
+            grep -F 'retry timing verified stamp=1' "$RESULTS/tiered.log"
+          fi
           if [[ "$READER_READINESS" == true ]]; then
             grep -F 'reader readiness missing-reader' "$RESULTS/tiered.log"
             grep -F 'reader readiness caught-up' "$RESULTS/tiered.log"

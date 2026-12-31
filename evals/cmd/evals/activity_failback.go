@@ -100,6 +100,46 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 		}
 		return nil
 	}
+	if os.Getenv("ACTIVITY_RETRY_ROLLBACK") == "true" {
+		fixture := &continuityFixture{name: name, ns: ns}
+		if err := fixture.beginHandoff(ctx, active, standby); err != nil {
+			return err
+		}
+		defer os.RemoveAll(fixture.dir)
+		if err := move(name, ns, 1, 2); err != nil {
+			return err
+		}
+		return fixture.finishRetry(ctx, active, standby, func(timing *retryTiming) error {
+			pending := func(call context.Context) error {
+				for index := range cells {
+					state, err := read(call, index, fixture.inflight.execution)
+					info := state.GetActivityInfos()[5]
+					if err != nil || state.GetNextEventId() != 6 || info.GetAttempt() != 2 || info.Stamp != 1 || info.StartedEventId != 0 ||
+						!info.ScheduledTime.AsTime().Equal(timing.due) || !proto.Equal(info.LastHeartbeatDetails, fixture.inflight.beat) || info.GetRetryLastFailure().GetMessage() != "retry after effect" {
+						return fmt.Errorf("cell %d pending retry mismatch: %v %v", index, info, err)
+					}
+				}
+				return nil
+			}
+			if err := awaitRestore(ctx, "pending retry replicated before rollback", pending); err != nil {
+				return err
+			}
+			if !time.Now().Before(timing.due) {
+				return fmt.Errorf("retry already due before rollback")
+			}
+			if err := move(name, ns, 0, 11); err != nil {
+				return err
+			}
+			if err := pending(ctx); err != nil {
+				return err
+			}
+			if !time.Now().Before(timing.due) {
+				return fmt.Errorf("rollback missed pending retry window")
+			}
+			fmt.Printf("rollback fenced version=11 remaining=%s\n", time.Until(timing.due))
+			return nil
+		})
+	}
 	// Go Matching unloads existing partitions asynchronously on namespace
 	// promotion. Observe a disposable root disappear before opening the real
 	// poll, which would otherwise return an empty successful response on unload.

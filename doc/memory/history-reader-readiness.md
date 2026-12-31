@@ -660,3 +660,81 @@ services. Reader tests also cover missing files, mixed settings, ambiguous
 exports, unchanged stdout and lag.
 
 [Actions 53039533558](https://github.com/auenkr/temporal-rs/actions/runs/53039533558) passed both Go tests and the Rust fixture test at e26384689. Both live jobs were skipped.
+
+## Reader check before sequential activity handoff
+
+At eb188ee03, [Actions 53040448258](https://github.com/auenkr/temporal-rs/actions/runs/53040448258)
+passed all three sequential jobs. Use history-tiered-ack.yml with
+reader_queued_swap=true and initial_sender=both for the negative control
+and both mixed directions. Selecting one sender skips the control.
+
+The fixture passes the caught-up snapshot to the same --retry-stamps
+command before continuity verification and activity setup. It uses each
+cluster's last DYNAMIC_CONFIG_FILE_PATH assignment so a standby override
+takes precedence. This check runs once outside the reader wait. The
+Go control enabled only the source and omitted the destination key.
+It exited with the expected unsafe default-false diagnostic before
+beginHandoff or namespace promotion. No unsafe swap was attempted.
+
+Both mixed jobs accepted separate enabled exports. That establishes file
+contents only. Independent runtime evidence came from the promoted owner
+handling failure with a durable stamp-0 Matching task already present.
+
+| Handoff | Retry timer minus due | Attempt 2 start minus due | Delivery minus due |
+| --- | ---: | ---: | ---: |
+| Go → Rust | +913 µs | +7.398 ms | +17.214 ms |
+| Rust → Go | +479 µs | +2.924 ms | +9.942 ms |
+
+Each promoted implementation persisted stamp 1 and one retry timer for
+the 35-second deadline. Both rejected stale tokens and retained one
+committed completion and one keyed effect across two worker calls.
+This observes the failure-handling owner in each direction. It cannot
+attest to later config reloads or replace continuity and fencing checks.
+The fixture cutoff of 1 only tests reader presence and progress. Supply
+independent cutover boundaries when using the offline command.
+
+## Rollback while attempt 2 is pending
+
+Use history-activity-failover-start.yml with probe=rollback. This selects
+only the two sequential mixed History jobs with Go Matching and incrementing
+stamps on both owners. [Actions 53043484509](https://github.com/auenkr/temporal-rs/actions/runs/53043484509)
+passed at acf08f3c4. The earlier build stopped at vet before any handoff.
+
+The original owner started and heartbeated attempt 1. After namespace
+promotion to version 2, the temporary owner failed that token with a
+stamp-0 task in its Matching queue. Both databases had to agree on the
+pending attempt, heartbeat payload, failure, stamp 1 and 35-second retry
+deadline before and after rollback. Each move required namespace agreement
+and rejection by the displaced owner on all four shards before proceeding.
+
+| History sequence | Time left at version 11 | Start after due | Delivery after due |
+| --- | ---: | ---: | ---: |
+| Go → Rust → Go | 32.863 s | 2.670 ms | 6.264 ms |
+| Rust → Go → Rust | 33.899 s | 6.515 ms | 13.386 ms |
+
+The original owner returned the heartbeat on attempt 2, rejected the old
+completion while running and rejected both tokens after completion. Both
+histories agreed on one version-11 completion. Two worker calls produced
+one claim keyed by run and activity. The stale queue timestamp belongs to
+the temporary owner's Matching service. It does not establish that the
+returning owner had a stale task in its own queue. This probe uses fixed
+fixture settings and does not exercise concurrent owners or live reload.
+
+### Fixed Rust Matching during rollback
+
+Select `probe=rollback` and `rollback_matching=rust` in the same workflow.
+The default remains Go. [Actions 53044694467](https://github.com/auenkr/temporal-rs/actions/runs/53044694467)
+at `64318913f` ran only the following two cases sequentially. Both clusters
+launched Rust Matching once per case without a restart or crash injection.
+
+| History sequence | Peer mode | Time left at version 11 | Start after due | Delivery after due |
+| --- | --- | ---: | ---: | ---: |
+| Go → Rust → Go | matching_both | 32.859 s | 4.503 ms | 12.878 ms |
+| Rust → Go → Rust | both_matching | 32.913 s | 8.462 ms | 14.938 ms |
+
+Both preserved the 35-second deadline and heartbeat across rollback.
+The stamp-1 retry timer was within 1 ms of the persisted deadline. Both
+rejected the superseded completion while attempt 2 ran and rejected both
+tokens after completion. Each pair of histories agreed on one completion,
+and two worker calls retained one keyed claim. These observations cover
+incrementing stamps and the temporary owner's stale queue only.

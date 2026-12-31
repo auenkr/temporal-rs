@@ -18,6 +18,7 @@ import (
 )
 
 func (f *continuityFixture) beginHandoff(ctx context.Context, active, standby *restoreCluster) error {
+	fmt.Println("begin activity handoff")
 	req := smokeStartRequest(f.name)
 	req.WorkflowId = shardOnePrefixed(f.ns, "inflight-")
 	a, err := startFailoverActivity(ctx, active, f.name, req)
@@ -25,9 +26,11 @@ func (f *continuityFixture) beginHandoff(ctx context.Context, active, standby *r
 		return err
 	}
 	f.inflight = a
-	f.loss.mu.Lock()
-	f.loss.run, f.loss.activity = a.execution.RunId, true
-	f.loss.mu.Unlock()
+	if f.loss != nil {
+		f.loss.mu.Lock()
+		f.loss.run, f.loss.activity = a.execution.RunId, true
+		f.loss.mu.Unlock()
+	}
 	id, err := uuid.Parse(a.execution.RunId)
 	if err != nil {
 		return err
@@ -57,6 +60,10 @@ func (f *continuityFixture) beginHandoff(ctx context.Context, active, standby *r
 }
 
 func (f *continuityFixture) completeHandoff(ctx context.Context, old, owner *restoreCluster) error {
+	return f.finishRetry(ctx, old, owner, nil)
+}
+
+func (f *continuityFixture) finishRetry(ctx context.Context, old, owner *restoreCluster, rollback func(*retryTiming) error) error {
 	a := f.inflight
 	var timing *retryTiming
 	if os.Getenv("READER_TIMING") == "true" {
@@ -76,6 +83,15 @@ func (f *continuityFixture) completeHandoff(ctx context.Context, old, owner *res
 		if err := timing.afterFailure(ctx, sent, time.Now()); err != nil {
 			return err
 		}
+	}
+	if rollback != nil {
+		if timing == nil || timing.stamp != 1 {
+			return fmt.Errorf("rollback requires incremented retry timing")
+		}
+		if err := rollback(timing); err != nil {
+			return err
+		}
+		old, owner = owner, old
 	}
 	call, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -109,11 +125,21 @@ func (f *continuityFixture) completeHandoff(ctx context.Context, old, owner *res
 	if err := complete(a.first.TaskToken); status.Code(err) != codes.NotFound {
 		return fmt.Errorf("superseded attempt: %v", err)
 	}
-	if err := recordWorkerEffect(f.dir, a.execution.RunId+"-a", "standby attempt=2"); err != nil {
+	if err := recordWorkerEffect(f.dir, a.execution.RunId+"-a", owner.name+" attempt=2"); err != nil {
 		return err
 	}
 	if err := complete(second.TaskToken); err != nil {
 		return err
+	}
+	if rollback != nil {
+		for _, token := range [][]byte{a.first.TaskToken, second.TaskToken} {
+			if err := complete(token); status.Code(err) != codes.NotFound {
+				return fmt.Errorf("stale rollback completion: %v", err)
+			}
+		}
+		return awaitRestore(ctx, "rollback completion replicated", func(call context.Context) error {
+			return f.checkCompletion(call, old, owner, 11)
+		})
 	}
 	task, err := f.reverseTask(ctx, 6)
 	if err != nil {
@@ -140,10 +166,14 @@ func (f *continuityFixture) completeHandoff(ctx context.Context, old, owner *res
 }
 
 func (f *continuityFixture) checkHandoff(ctx context.Context, old, owner *restoreCluster) error {
+	return f.checkCompletion(ctx, old, owner, 2)
+}
+
+func (f *continuityFixture) checkCompletion(ctx context.Context, old, owner *restoreCluster, version int64) error {
 	a := f.inflight
 	h, err := fullLocalHistory(ctx, owner.workflow, f.name, a.execution)
 	if err != nil || len(h.GetEvents()) != 8 || h.Events[5].GetActivityTaskStartedEventAttributes().GetAttempt() != 2 ||
-		h.Events[6].Version != 2 || h.Events[6].GetActivityTaskCompletedEventAttributes().GetScheduledEventId() != 5 ||
+		h.Events[6].Version != version || h.Events[6].GetActivityTaskCompletedEventAttributes().GetScheduledEventId() != 5 ||
 		!proto.Equal(h.Events[6].GetActivityTaskCompletedEventAttributes().GetResult(), a.beat) || h.Events[7].GetWorkflowTaskScheduledEventAttributes() == nil {
 		return fmt.Errorf("invalid activity completion events=%d: %v", len(h.GetEvents()), err)
 	}
@@ -152,7 +182,7 @@ func (f *continuityFixture) checkHandoff(ctx context.Context, old, owner *restor
 		return fmt.Errorf("divergent activity history: %v", err)
 	}
 	calls, err := os.ReadFile(filepath.Join(f.dir, "calls"))
-	if err != nil || string(calls) != "active attempt=1\nstandby attempt=2\n" {
+	if err != nil || string(calls) != "active attempt=1\n"+owner.name+" attempt=2\n" {
 		return fmt.Errorf("unexpected unkeyed effects %q: %v", calls, err)
 	}
 	claim, err := os.ReadFile(filepath.Join(f.dir, a.execution.RunId+"-a"))

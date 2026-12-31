@@ -5,8 +5,13 @@ on:
       probe:
         description: Start directly on History, or retried attempts through Matching
         type: choice
-        options: [matching, history]
+        options: [matching, history, rollback]
         default: matching
+      rollback_matching:
+        description: Matching implementation held fixed on both clusters during rollback
+        type: choice
+        options: [go, rust]
+        default: go
       modes:
         description: Rust services, out of go, sender, receiver, history, matching and both, or first_second to choose for each cluster
         default: '["go","matching_go","go_matching","matching_history","history_matching","both_go","go_both","both_history","history_both"]'
@@ -70,10 +75,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
+      max-parallel: ${{ inputs.probe == 'rollback' && 1 || 256 }}
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.modes) }}
-        stamp: ${{ fromJSON(inputs.stamps) }}
+        peers: >-
+          ${{ fromJSON(inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
+            || inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
+        stamp: ${{ fromJSON(inputs.probe == 'rollback' && '["increment"]' || inputs.stamps) }}
     services:
       postgres:
         image: postgres:17.5
@@ -95,7 +103,12 @@ jobs:
       DYNAMIC_CONFIG: config/global-restore.yaml
       ACTIVITY_FAILOVER: 'true'
       ACTIVITY_INACTIVE_START: ${{ inputs.probe == 'history' }}
-      ACTIVITY_MATCHING_START: ${{ inputs.probe != 'history' }}
+      ACTIVITY_MATCHING_START: ${{ inputs.probe == 'matching' }}
+      ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
+      ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
+      READER_STAMP: ${{ matrix.stamp }}
+      READER_TIMING: ${{ inputs.probe == 'rollback' }}
+      READER_QUEUED_SWAP: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_STAMP: ${{ matrix.stamp }}
       MATCHING_PARTITIONS: ${{ inputs.partitions }}
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
@@ -136,6 +149,10 @@ jobs:
           done
           outcome=passed
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/control.log" || outcome=failed
+          if [[ "$ACTIVITY_RETRY_ROLLBACK" == true ]]; then
+            grep -F 'retry timing verified stamp=1' "$RESULTS/control.log"
+            grep -F 'rollback completion replicated' "$RESULTS/control.log"
+          fi
           case "$RESTORE_RUST_PEERS" in
             sender) pair=history_go ;;
             receiver) pair=go_history ;;
