@@ -26,3 +26,21 @@ writer orders. After all ten individual writes both readers checked Get,
 List and Count, including matching and superseded Keyword01 values. This
 exercises the custom index directly. The CHASM table shares the binding
 and Go insert convention but was not queried independently.
+
+## Independent MySQL CHASM index verification
+
+[MySQL-only run 52943830272](https://github.com/auenkr/temporal-rs/actions/runs/52943830272)
+passed TestRustMySQLChasmWriteOrder at 8572df470. Dispatch Persistence with
+only mysql_chasm_write_order enabled. Go-only, Go-first and Rust-first
+writers each performed nine writes. After each, the eval compared the main
+JSON attribute and version with the generated TemporalKeyword01 and CHASM
+version, then probed all nine possible labels via by_temporal_keyword_01.
+The custom Keyword01 value was held constant and unrelated. This covers
+SQL index results directly, without using the CHASM manager or alias mapper.
+
+Start 30 left CHASM at 0. Upsert 10 made only the stale keyword match
+while the main row retained the start value. Delayed start 5, equal close
+10 and duplicate start 60 left that state unchanged. Upsert 40 replaced
+both values and removed the stale match. Close 35 was ignored, close 50
+updated both, and replayed start 30 did not reopen the row. All 243 index
+probes matched the expected results. No further SQL change was needed.
