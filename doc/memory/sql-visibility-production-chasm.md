@@ -32,3 +32,25 @@ division and workflow_id. This verifies production mapper and SQL conversion
 without starting services or executing SQL. The separate MySQL manager eval
 still uses a synthetic registry. Namespace mutation visibility and enabling
 non-legacy replication remain outside this change.
+
+## Live frontend handoff
+
+[Focused run 52950206154](https://github.com/auenkr/temporal-rs/actions/runs/52950206154)
+passed at fc926f435. Dispatch Persistence with only live_business_ids enabled.
+The pinned Go cluster created three activities and three Nexus operations
+with paired business IDs on unpolled queues, plus an ordinary workflow
+sharing target-0. The harness verified distinct run IDs and replaced only
+the frontend with the production Rust temporal-server binary. History,
+Matching and Worker stayed on Go with the same PostgreSQL databases.
+
+Each frontend returned one matching run and count one for ActivityId,
+TemporalActivityId, OperationId and TemporalOperationId on all three IDs.
+WorkflowId list and count returned only the ordinary workflow for target-0.
+That gives 26 checked responses per frontend. This verifies live gRPC
+routing and division isolation for Go-created rows on PostgreSQL.
+
+[Initial run 52948836259](https://github.com/auenkr/temporal-rs/actions/runs/52948836259)
+exhausted Go's default namespace visibility quota of 10 requests per second.
+Retrying the entire sequence kept consuming the quota. The focused client
+now paces unary calls at five per second on both frontends. Server limits
+and feature guards remain unchanged.
