@@ -35,7 +35,9 @@ pub struct HistoryPage {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
 struct Token {
+    #[serde(alias = "closeFailoverVersion")]
     close_failover_version: i64,
+    #[serde(alias = "nextBatchIdx")]
     next_batch_idx: usize,
 }
 

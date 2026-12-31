@@ -112,6 +112,11 @@ fn cross_read_history() {
     request.close_failover_version = Some(9);
     let older = read_history_page(&directory, &request).unwrap();
     assert_eq!(older.batches[0].events[0].event_id, 99);
+    let camel = fs::read(directory.join("camel.token")).unwrap();
+    request.next_page_token = Some(&camel);
+    let resumed = read_history_page(&directory, &request).unwrap();
+    assert_eq!(resumed.batches, first.batches[1..]);
+    assert_eq!(resumed.next_page_token.as_ref(), Some(&token));
     request.next_page_token = Some(&token);
     let last = read_history_page(&directory, &request).unwrap();
     assert_eq!(last.batches[0].events[0].event_id, 4);
