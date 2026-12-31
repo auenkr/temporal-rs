@@ -522,7 +522,9 @@ impl WorkflowApi {
                 return Err(Error::NotPorted("tracked scheduler transfer"));
             }
             #[cfg(feature = "eval-scheduler-chain")]
-            return self.dispatch_tracked_start(&shard, task, c, tracked, frontend).await;
+            return self
+                .dispatch_tracked_start(&shard, task, c, tracked, frontend)
+                .await;
         }
         let attempts = pending
             .into_iter()
@@ -557,13 +559,12 @@ impl WorkflowApi {
             },
             archetype(),
         );
-        let expected = temporal_chasm::nexus::generate_callback(
-            root.serialize(),
-            &request.request_id,
-            true,
-        );
+        let expected =
+            temporal_chasm::nexus::generate_callback(root.serialize(), &request.request_id, true);
         if request.request_id.is_empty() || request.completion_callbacks.as_slice() != [expected] {
-            return Err(Error::invalid_argument("scheduler callback does not match owning task"));
+            return Err(Error::invalid_argument(
+                "scheduler callback does not match owning task",
+            ));
         }
         if std::env::var("EVALS_BLOCK_SCHEDULER_DISPATCH").as_deref() == Ok("1") {
             scheduler_marker!(
@@ -577,7 +578,8 @@ impl WorkflowApi {
         // each side, retaining the range-conditional write as the final fence.
         shard.assert_ownership().await?;
         let result = if c.destination.is_empty() {
-            let frontend = frontend.ok_or(Error::NotPorted("scheduler transfer requires Frontend"))?;
+            let frontend =
+                frontend.ok_or(Error::NotPorted("scheduler transfer requires Frontend"))?;
             if !isolated_target(&request) {
                 return Err(Error::NotPorted("tracked start outside scheduler fixture"));
             }
@@ -587,7 +589,10 @@ impl WorkflowApi {
             if started.run_id.is_empty() {
                 return Err(Error::unavailable("empty scheduler start run"));
             }
-            eprintln!("scheduler configured Frontend start {} {}", started.request_id, started.run_id);
+            eprintln!(
+                "scheduler configured Frontend start {} {}",
+                started.request_id, started.run_id
+            );
             started
         } else {
             dispatch(DESTINATION, &request)

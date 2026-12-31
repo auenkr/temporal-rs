@@ -17,9 +17,9 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
 pub mod active;
 pub mod reverse;
 mod start;
+pub use start::start_request;
 #[cfg(feature = "eval-scheduler-dispatch")]
 pub use start::{dispatch, isolated_target};
-pub use start::start_request;
 #[cfg(feature = "eval-scheduler-chain")]
 mod buffer;
 mod completion;

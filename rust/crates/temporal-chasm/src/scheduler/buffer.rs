@@ -169,19 +169,35 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
             times[0]
         }
         [only] if timers => time(only),
-        [leader, _, incoming] if timers && !skip_overlap(s) && !cancel_other(s) && !terminate_other(s) && incoming.attempt == 0
-            && incoming.run_id.is_empty() && incoming.start_time.is_none()
-            && !incoming.has_callback && incoming.completed.is_none()
-            && full_slot(&starts[..2], time(incoming)) => time(leader),
+        [leader, _, incoming]
+            if timers
+                && !skip_overlap(s)
+                && !cancel_other(s)
+                && !terminate_other(s)
+                && incoming.attempt == 0
+                && incoming.run_id.is_empty()
+                && incoming.start_time.is_none()
+                && !incoming.has_callback
+                && incoming.completed.is_none()
+                && full_slot(&starts[..2], time(incoming)) =>
+        {
+            time(leader)
+        }
         [left, right] if skip_overlap(s) => {
-            let (leader, next) = if time(left) < time(right) { (left, right) } else { (right, left) };
+            let (leader, next) = if time(left) < time(right) {
+                (left, right)
+            } else {
+                (right, left)
+            };
             let skipped = s.info.as_ref().map(|info| info.overlap_skipped);
             let intervals = match skipped {
                 Some(0) if leader.completed.is_none() && next.attempt == 0 => 1,
                 Some(1) if leader.completed.is_some() && next.attempt >= 0 => 2,
                 _ => return false,
             };
-            if leader.attempt != 1 || leader.run_id.is_empty() || leader.start_time.is_none()
+            if leader.attempt != 1
+                || leader.run_id.is_empty()
+                || leader.start_time.is_none()
                 || time(next) - time(leader) != chrono::Duration::seconds(period * intervals)
             {
                 return false;

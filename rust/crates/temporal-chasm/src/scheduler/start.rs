@@ -72,7 +72,10 @@ pub fn start_request(
 #[cfg(feature = "eval-scheduler-dispatch")]
 pub fn isolated_target(request: &StartWorkflowExecutionRequest) -> bool {
     request.namespace.starts_with("evals-")
-        && request.task_queue.as_ref().is_some_and(|q| q.name == "sentinel-test")
+        && request
+            .task_queue
+            .as_ref()
+            .is_some_and(|q| q.name == "sentinel-test")
 }
 
 #[cfg(feature = "eval-scheduler-dispatch")]
