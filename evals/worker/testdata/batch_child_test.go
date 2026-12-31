@@ -14,6 +14,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
@@ -24,7 +25,6 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/service/worker/batcher"
 	"google.golang.org/grpc/codes"
-	grpcstatus "google.golang.org/grpc/status"
 )
 
 const childQueue = "eval-batch-child-v1"
@@ -191,6 +191,8 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 	rpcDone := make(chan error, 1)
 	held := make(chan struct{}, 1)
 	release := make(chan struct{})
+	// Keep the transport alive when Stop cancels the SDK activity context.
+	armCtx := ctx
 	report := func(ctx context.Context, members []childMember, run string) error {
 		if early {
 			// Hold every attempt before its first heartbeat through terminal Describe.
@@ -221,7 +223,9 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 					if err != nil {
 						return err
 					}
-					resp, err := api.RecordActivityTaskHeartbeat(ctx, &workflowservice.RecordActivityTaskHeartbeatRequest{
+					rpcCtx, cancelRPC := context.WithTimeout(armCtx, 10*time.Second)
+					defer cancelRPC()
+					resp, err := api.RecordActivityTaskHeartbeat(rpcCtx, &workflowservice.RecordActivityTaskHeartbeatRequest{
 						Namespace: ns, TaskToken: activity.GetInfo(ctx).TaskToken, Identity: "eval-" + mode, Details: payloads,
 					})
 					if err == nil && (resp == nil || resp.CancelRequested || resp.ActivityPaused || resp.ActivityReset) {
@@ -390,7 +394,7 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			if mode == "stop-first" {
 				want = codes.NotFound
 			}
-			if grpcstatus.Code(err) != want {
+			if serviceerror.ToStatus(err).Code() != want {
 				t.Fatalf("heartbeat expected %v, got %v", want, err)
 			}
 			t.Logf("frontend=%s mode=%s heartbeat=%v", side, mode, want)
