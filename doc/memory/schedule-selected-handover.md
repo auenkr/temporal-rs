@@ -361,3 +361,41 @@ tick-two waiter. Ticks three and four raised skips to one and two without
 changing that waiter or consuming the remaining action. Release ran the
 original waiter once. Tick five retained exactly two completed executions,
 zero remaining actions and two token increments. The candidate took 210 s.
+
+## BUFFER_ALL timer queue
+
+`scheduler_timer_all` holds the first workflow active, snapshots two
+deferred requests before switching History, and appends a third after the
+swap. All three use the token after the first selection. Pinned Go defers
+each without charging it, then reconsiders the queue on each completion.
+Only its head starts; the rest stay deferred. The instrumented
+`chain-timers-all-` fixture admits four consecutive 20-second actions and
+checks generation identities even as completion sorting rotates the queue.
+The eval checks FIFO order, predecessor close times, distinct run IDs,
+exact target counts, budget, conflict token and an exhausted fifth wake.
+
+[Focused Actions run 52871271018](https://github.com/auenkr/temporal-rs/actions/runs/52871271018)
+passed on `eab0defe6` (PostgreSQL, one iteration). Go→Rust and Rust→Go
+matched Go→Go: both queued requests survived takeover unchanged. Tick four
+reported three deferred, three actions remaining, one execution and zero
+skips. Release completed all four runs in nominal order with each successor
+linked to its predecessor's close time. Tick five retained the same four
+distinct run IDs, zero budget and four token increments. This verifies the
+bounded timer fixture, not unrestricted production BUFFER_ALL schedules.
+
+## BUFFER_ALL restart with excess waiters
+
+`scheduler_timer_all_limited` separates four timer arrivals from a two-action
+budget. Restart History with an active leader and two deferred requests,
+then append another while one action remains. Go's `processBuffer` checks
+`useScheduledAction(true)` at selection, not enqueue. After the last funded
+run completes, excess automatic starts are discarded without another token
+increment or overlap skip. Rust limits this admission to the instrumented
+`chain-timers-all-limited-` fixture and retains the existing four-entry cap.
+
+[Focused Actions run 52876224772](https://github.com/auenkr/temporal-rs/actions/runs/52876224772)
+passed on `b8462ec2a` (PostgreSQL, one iteration). Rust→Rust matched Go→Go:
+two waiters survived restart unchanged, and tick four added a third with
+one action remaining. Both reported `queued=3 selected=1 discarded=2 skipped=0`.
+Only the oldest waiter ran after the leader. Tick five retained exactly two
+completed executions, no waiters, zero remaining actions and two token increments.

@@ -83,14 +83,20 @@ func schedulerScenario(original, name string) Scenario {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
 		switch name {
-		case "scheduler_pending_timers", "scheduler_timer_restart", "scheduler_timer_overlap", "scheduler_timer_full", "scheduler_timer_queued":
+		case "scheduler_pending_timers", "scheduler_timer_restart", "scheduler_timer_overlap", "scheduler_timer_full", "scheduler_timer_queued", "scheduler_timer_all", "scheduler_timer_all_limited":
 			interval = timerInterval
 			pairs := [][2]string{{original, original}}
-			if (name == "scheduler_pending_timers" || name == "scheduler_timer_overlap" || name == "scheduler_timer_queued") && original == cluster.Rust {
+			if name != "scheduler_timer_restart" && name != "scheduler_timer_full" && name != "scheduler_timer_all_limited" && original == cluster.Rust {
 				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}}
 			}
+			prefix := "chain-timers-"
+			if name == "scheduler_timer_all" {
+				prefix += "all-"
+			} else if name == "scheduler_timer_all_limited" {
+				prefix += "all-limited-"
+			}
 			for _, pair := range pairs {
-				if err := checkSchedulerTimers(ctx, env, run, migrate("chain-timers-"+uuid.NewString()), pair, name); err != nil {
+				if err := checkSchedulerTimers(ctx, env, run, migrate(prefix+uuid.NewString()), pair, name); err != nil {
 					return fmt.Errorf("timers %s to %s: %w", pair[0], pair[1], err)
 				}
 			}

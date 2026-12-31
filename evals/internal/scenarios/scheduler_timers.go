@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -38,6 +39,14 @@ func SchedulerTimerQueued(original string) Scenario {
 	return schedulerScenario(original, "scheduler_timer_queued")
 }
 
+func SchedulerTimerAll(original string) Scenario {
+	return schedulerScenario(original, "scheduler_timer_all")
+}
+
+func SchedulerTimerAllLimited(original string) Scenario {
+	return schedulerScenario(original, "scheduler_timer_all_limited")
+}
+
 func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, owners [2]string, name string) error {
 	handoffTick, releaseTick := 1, 2
 	if name == "scheduler_timer_queued" {
@@ -46,14 +55,26 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 	if name == "scheduler_timer_full" || name == "scheduler_timer_queued" {
 		releaseTick = 4
 	}
+	budget, policy := 2, enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE
+	if name == "scheduler_timer_all" || name == "scheduler_timer_all_limited" {
+		handoffTick, releaseTick = 3, 4
+		policy = enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL
+		if name == "scheduler_timer_all" {
+			budget = 4
+		}
+	}
 	overlap := name == "scheduler_timer_overlap" || releaseTick > 2
-	skips := func(tick int) int64 { return int64(max(0, min(tick, releaseTick)-2)) }
+	capacity := budget
+	if policy == enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL {
+		capacity = releaseTick
+	}
+	skips := func(tick int) int64 { return int64(max(0, min(tick, releaseTick)-capacity)) }
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
 	s.Schedule.State.Paused = false
 	s.Schedule.State.LimitedActions = true
-	s.Schedule.State.RemainingActions = 2
-	s.Schedule.Policies.OverlapPolicy = enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE
+	s.Schedule.State.RemainingActions = int64(budget)
+	s.Schedule.Policies.OverlapPolicy = policy
 	target := s.Schedule.Action.GetStartWorkflow()
 	target.WorkflowType.Name = "completeWorkflow"
 	input, err := converter.GetDefaultDataConverter().ToPayloads(id)
@@ -71,8 +92,8 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 		defer w.Stop()
 	}
 	var first time.Time
-	var runs [2]string
-	var waiter *schedulespb.BufferedStart
+	runs := make([]string, budget)
+	waiters := make([]*schedulespb.BufferedStart, 0, capacity-1)
 	armed := func(at time.Time) error {
 		generator, meta, err := readGenerator(ctx, ns, id)
 		if err != nil {
@@ -86,9 +107,10 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 		return fmt.Errorf("expected pending generator wake %v: %v", at, generator)
 	}
 	check := func(tick int) error {
-		generated := min(tick, 2)
+		generated := min(tick, budget)
 		count := generated
 		if blocked {
+			generated = min(tick, capacity)
 			count = 1
 		}
 		generator, _, err := readGenerator(ctx, ns, id)
@@ -96,7 +118,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 			return err
 		}
 		boundary := first.Add(time.Duration(tick-1) * timerInterval)
-		if generator.GetLastProcessedTaskTime().AsTime().Before(boundary) || generator.GetLastProcessedTime().AsTime().Before(boundary) || len(generator.FutureActionTimes) != 2-count {
+		if generator.GetLastProcessedTaskTime().AsTime().Before(boundary) || generator.GetLastProcessedTime().AsTime().Before(boundary) || len(generator.FutureActionTimes) != budget-count {
 			return fmt.Errorf("waiting for tick %d at %v: %v", tick, boundary, generator)
 		}
 		_, root, err := schedulerRoot(ctx, ns, id, true)
@@ -104,7 +126,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 			return err
 		}
 		state := root.GetSchedule().GetState()
-		if state.GetPaused() || !state.GetLimitedActions() || state.GetRemainingActions() != int64(2-count) || root.GetConflictToken() != s.ConflictToken+int64(count) || root.GetInfo().GetActionCount() != int64(count) || root.GetInfo().GetOverlapSkipped() != skips(tick) {
+		if state.GetPaused() || !state.GetLimitedActions() || state.GetRemainingActions() != int64(budget-count) || root.GetConflictToken() != s.ConflictToken+int64(count) || root.GetInfo().GetActionCount() != int64(count) || root.GetInfo().GetOverlapSkipped() != skips(tick) {
 			return fmt.Errorf("tick %d unexpected scheduler state: %v", tick, root)
 		}
 		_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
@@ -116,23 +138,23 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 		}
 		for index, start := range inv.BufferedStarts {
 			fire := first.Add(time.Duration(index) * timerInterval)
-			key := fmt.Appendf(nil, "%q-%q-%d-%d-%d", ns, id, s.ConflictToken+int64(index), fire.UnixMilli(), fire.UnixMilli())
+			key := fmt.Appendf(nil, "%q-%q-%d-%d-%d", ns, id, s.ConflictToken+int64(min(index, 1)), fire.UnixMilli(), fire.UnixMilli())
 			if start.Manual || start.RequestId != "sched-auto-"+uuid.NewSHA1(uuid.Nil, key).String() || start.WorkflowId != target.WorkflowId+"-"+fire.Format(time.RFC3339) ||
-				!start.ActualTime.AsTime().Equal(fire) || !start.NominalTime.AsTime().Equal(fire) || start.OverlapPolicy != enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE {
+				!start.ActualTime.AsTime().Equal(fire) || !start.NominalTime.AsTime().Equal(fire) || start.OverlapPolicy != policy {
 				return fmt.Errorf("tick %d unexpected action %v", tick, start)
 			}
-			if blocked && index == 1 {
+			if blocked && index > 0 {
 				if start.Attempt != -1 || start.RunId != "" || start.StartTime != nil || start.HasCallback || start.Completed != nil {
 					return fmt.Errorf("expected deferred timer: %v", start)
 				}
-				if waiter == nil {
-					waiter = proto.Clone(start).(*schedulespb.BufferedStart)
-				} else if !proto.Equal(waiter, start) {
-					return fmt.Errorf("deferred timer changed: %v -> %v", waiter, start)
+				if len(waiters) == index-1 {
+					waiters = append(waiters, proto.Clone(start).(*schedulespb.BufferedStart))
+				} else if !proto.Equal(waiters[index-1], start) {
+					return fmt.Errorf("deferred timer changed: %v -> %v", waiters[index-1], start)
 				}
 				continue
 			}
-			if start.RunId == "" || runs[index] != "" && runs[index] != start.RunId || index == 1 && runs[0] == start.RunId {
+			if start.RunId == "" || runs[index] != "" && runs[index] != start.RunId || slices.Contains(runs[:index], start.RunId) {
 				return fmt.Errorf("tick %d unexpected run %v", tick, start)
 			}
 			if blocked {
@@ -141,7 +163,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				}
 			} else if start.GetCompleted().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
 				return fmt.Errorf("waiting for completed timer: %v", start)
-			} else if overlap && index == 1 && !proto.Equal(start.DesiredTime, inv.BufferedStarts[0].Completed.CloseTime) {
+			} else if overlap && index > 0 && !proto.Equal(start.DesiredTime, inv.BufferedStarts[index-1].Completed.CloseTime) {
 				return fmt.Errorf("timer was not released by leader completion: %v", inv)
 			}
 			runs[index] = start.RunId
@@ -167,8 +189,8 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				}
 			} else if err := check(handoffTick); err != nil {
 				return err
-			} else if waiter != nil {
-				fmt.Printf("scheduler queued takeover owner=%s active=%s waiter=%s\n", owner, runs[0], waiter.RequestId)
+			} else if len(waiters) > 0 {
+				fmt.Printf("scheduler queued takeover owner=%s active=%s deferred=%d first=%s\n", owner, runs[0], len(waiters), waiters[0].RequestId)
 			}
 			for tick := index*handoffTick + 1; tick <= releaseTick+1; tick++ {
 				at := first.Add(time.Duration(tick-1) * timerInterval)
@@ -184,7 +206,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 					return err
 				}
 				if blocked && tick >= 2 {
-					fmt.Printf("scheduler timer overlap from=%s to=%s active=%s deferred=1 remaining=1 executions=1 tick=%d skipped=%d owner=%s waiter=%s\n", owners[0], owners[1], runs[0], tick, skips(tick), owner, waiter.RequestId)
+					fmt.Printf("scheduler timer overlap from=%s to=%s active=%s deferred=%d remaining=%d executions=1 tick=%d skipped=%d owner=%s waiter=%s\n", owners[0], owners[1], runs[0], len(waiters), budget-1, tick, skips(tick), owner, waiters[0].RequestId)
 					if index == 0 && tick == handoffTick {
 						return armed(at.Add(timerInterval))
 					}
@@ -199,8 +221,11 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 					if err := eventually(ctx, 15*time.Second, func() error { return check(tick) }); err != nil {
 						return err
 					}
+					if capacity > budget {
+						fmt.Printf("scheduler exhausted owner=%s queued=%d selected=%d discarded=%d skipped=%d\n", owner, len(waiters), budget-1, len(waiters)-(budget-1), skips(tick))
+					}
 				}
-				fmt.Printf("scheduler timers from=%s to=%s owner=%s tick=%d at=%s remaining=%d runs=%v\n", owners[0], owners[1], owner, tick, at.Format(time.RFC3339), max(2-tick, 0), runs)
+				fmt.Printf("scheduler timers from=%s to=%s owner=%s tick=%d at=%s remaining=%d runs=%v\n", owners[0], owners[1], owner, tick, at.Format(time.RFC3339), max(budget-tick, 0), runs)
 				if index == 0 && tick == handoffTick {
 					return armed(at.Add(timerInterval))
 				}

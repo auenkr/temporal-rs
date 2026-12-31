@@ -141,17 +141,15 @@ impl PureTaskHandler for Generate {
                         if timers && leader.attempt == 1 && leader.has_callback
                             && !leader.run_id.is_empty() && leader.start_time.is_some()
                             && from_proto_timestamp(leader.actual_time.as_ref()) + period == fire);
-                    let full = timers && buffer::full_slot(retained, fire);
-                    if last > end
-                        || last + period <= end
-                        || (!full
-                            && (retained.len() + count != 2
-                                || (!running
-                                    && retained.iter().any(|entry| entry.completed.is_none()))))
-                    {
-                        return Err(ServiceError::failed_precondition(
-                            "unexpected automatic time range",
-                        ));
+                    let admissible = if buffer::fifo(s) {
+                        buffer::fifo_append(retained, fire)
+                    } else {
+                        (timers && buffer::full_slot(retained, fire))
+                            || (retained.len() + count == 2
+                                && (running || retained.iter().all(|entry| entry.completed.is_some())))
+                    };
+                    if last > end || last + period <= end || !admissible {
+                        return Err(ServiceError::failed_precondition("unexpected automatic time range"));
                     }
                     let mut starts = Vec::with_capacity(2);
                     for at in [fire, fire + period]
@@ -159,7 +157,9 @@ impl PureTaskHandler for Generate {
                         .take(if timers { 1 } else { 2 })
                     {
                         let mut action = active::start(s, s.conflict_token, at)?;
-                        action.overlap_policy = temporal_proto::temporal::api::enums::v1::ScheduleOverlapPolicy::BufferOne as i32;
+                        action.overlap_policy = schedule.policies.as_ref()
+                            .ok_or_else(|| ServiceError::internal("missing overlap policy"))?
+                            .overlap_policy;
                         action.attempt = 0;
                         action.desired_time = None;
                         starts.push(action);

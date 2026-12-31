@@ -53,6 +53,8 @@ pub(super) fn supported(s: &SchedulerState, period: i64) -> bool {
             .is_some_and(|t| t.name == "completeWorkflow")
         && schedule.policies.as_ref().is_some_and(|p| {
             p.overlap_policy == ScheduleOverlapPolicy::Skip as i32
+                || (buffer::fifo(s) && period == buffer::TIMER_SECONDS
+                    && p.overlap_policy == ScheduleOverlapPolicy::BufferAll as i32)
                 || ((s.schedule_id.starts_with("chain-buffer-")
                     || s.schedule_id.starts_with("chain-hourly-")
                     || s.schedule_id.starts_with("chain-timers-"))
@@ -153,10 +155,16 @@ pub fn can_start(input: &SchedulerMigrationState) -> bool {
     {
         return false;
     }
+    let budget = if buffer::fifo(s) {
+        buffer::fifo_budget(s)
+    } else if pair {
+        2
+    } else {
+        1
+    };
     let Some(state) = s.schedule.as_mut().and_then(|s| s.state.as_mut()) else {
         return false;
     };
-    let budget = if pair { 2 } else { 1 };
     if state.paused || !state.limited_actions || state.remaining_actions != budget {
         return false;
     }

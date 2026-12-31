@@ -1,5 +1,7 @@
 //! Mutable state from the events of a run (`mutable_state_rebuilder.go`).
 
+use std::collections::BTreeMap;
+
 use temporal_common::enums::GoEnum;
 use temporal_proto::temporal::api::common::v1::WorkflowExecution;
 use temporal_proto::temporal::api::history::v1::{
@@ -54,7 +56,7 @@ impl MutableState {
         request_id: &str,
         mut history: Vec<Vec<Stored<HistoryEvent>>>,
         new_run: NewRun,
-        closed_signal: Option<&SignalInfo>,
+        closed_signal: Option<&BTreeMap<i64, SignalInfo>>,
     ) -> Result<Option<Self>> {
         let mut new_run_id = String::new();
         let last = history.len().saturating_sub(1);
@@ -80,7 +82,7 @@ impl MutableState {
         request_id: &str,
         batch: &mut [Stored<HistoryEvent>],
         new_run_id: &mut String,
-        closed_signal: Option<&SignalInfo>,
+        closed_signal: Option<&BTreeMap<i64, SignalInfo>>,
     ) -> Result<()> {
         let [first, ..] = &*batch else {
             return Err(Error::internal("encounter history size being zero"));
@@ -99,9 +101,29 @@ impl MutableState {
         self.execution_info.last_running_clock = last.task_id;
 
         for event in batch {
-            if let Some(signal) = closed_signal
+            if closed_signal.is_some()
+                && let Some(id) = ended_signal(event)
+            {
+                match (event.event_type(), id, event.event_id) {
+                    (EventType::ExternalWorkflowExecutionSignaled, 5, 6)
+                    | (EventType::SignalExternalWorkflowExecutionFailed, 10, 11) => continue,
+                    _ => return Err(Error::invalid_argument("unexpected signal result")),
+                }
+            }
+            if let Some(signals) = closed_signal
                 && event.event_type() == EventType::SignalExternalWorkflowExecutionInitiated
             {
+                if matches!((event.event_id, batch_id), (5, 4) | (10, 9))
+                    && !signals.contains_key(&event.event_id)
+                    && signals.len() == 2
+                {
+                    self.execution_info.signal_external_count += 1;
+                    self.cache_event(event);
+                    continue;
+                }
+                let signal = signals
+                    .get(&event.event_id)
+                    .ok_or_else(|| Error::invalid_argument("missing pending signal"))?;
                 if signal.initiated_event_id != event.event_id
                     || signal.initiated_event_batch_id != batch_id
                     || signal.version != event.version

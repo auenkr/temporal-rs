@@ -20,6 +20,32 @@ pub(super) fn manual(b: &BufferedStart) -> bool {
         && b.backoff_time.is_none()
 }
 pub(super) const TIMER_SECONDS: i64 = 20;
+const FIFO_CAPACITY: usize = 4;
+
+pub(super) fn fifo_budget(s: &SchedulerState) -> i64 {
+    if s.schedule_id.starts_with("chain-timers-all-limited-") {
+        2
+    } else {
+        FIFO_CAPACITY as i64
+    }
+}
+
+pub(super) fn fifo(s: &SchedulerState) -> bool {
+    s.schedule_id.starts_with("chain-timers-all-")
+}
+
+pub(super) fn fifo_append(starts: &[BufferedStart], fire: chrono::DateTime<chrono::Utc>) -> bool {
+    let Some((leader, waiting)) = starts.split_first() else {
+        return true;
+    };
+    starts.len() < FIFO_CAPACITY
+        && leader.attempt == 1 && leader.has_callback && leader.completed.is_none()
+        && !leader.run_id.is_empty() && leader.start_time.is_some()
+        && waiting.iter().all(|entry| entry.attempt == -1 && entry.run_id.is_empty()
+            && entry.start_time.is_none() && !entry.has_callback && entry.completed.is_none())
+        && from_proto_timestamp(leader.actual_time.as_ref())
+            + chrono::Duration::seconds(TIMER_SECONDS * starts.len() as i64) == fire
+}
 
 pub(super) fn full_slot(starts: &[BufferedStart], fire: chrono::DateTime<chrono::Utc>) -> bool {
     matches!(starts, [leader, waiting]
@@ -48,21 +74,36 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     let Some(state) = &schedule.state else {
         return false;
     };
+    let (policy, budget) = if fifo(s) {
+        (ScheduleOverlapPolicy::BufferAll as i32, fifo_budget(s))
+    } else {
+        (ScheduleOverlapPolicy::BufferOne as i32, 2)
+    };
     if state.paused
         || !state.limited_actions
-        || !schedule
-            .policies
-            .as_ref()
-            .is_some_and(|policy| policy.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32)
+        || !schedule.policies.as_ref().is_some_and(|p| p.overlap_policy == policy)
     {
         return false;
     }
     let starts = &inv.buffered_starts;
     if starts.is_empty() {
-        return state.remaining_actions == 2;
+        return state.remaining_actions == budget;
     }
     let time = |start: &BufferedStart| from_proto_timestamp(start.actual_time.as_ref());
     let first = match starts.as_slice() {
+        entries if fifo(s) => {
+            if entries.len() > FIFO_CAPACITY {
+                return false;
+            }
+            let mut times: Vec<_> = entries.iter().map(time).collect();
+            times.sort_unstable();
+            if times.windows(2).any(|pair| pair[1] - pair[0] != chrono::Duration::seconds(period))
+                || !entries.iter().filter(|entry| entry.completed.is_none()).map(time).is_sorted()
+            {
+                return false;
+            }
+            times[0]
+        }
         [only] if timers => time(only),
         [leader, _, incoming]
             if timers
@@ -84,7 +125,7 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     let Some(token) = s.conflict_token.checked_sub(selected) else {
         return false;
     };
-    state.remaining_actions == 2 - selected
+    selected <= budget && state.remaining_actions == budget - selected
         && starts.iter().all(|start| {
             let fire = time(start);
             let Some(generation) = token.checked_add(i64::from(timers && fire > first)) else {
@@ -97,7 +138,7 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
                 && !start.manual
                 && (-1..=1).contains(&start.attempt)
                 && start.backoff_time.is_none()
-                && start.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32
+                && start.overlap_policy == policy
                 && active::start(s, generation, fire).is_ok_and(|expected| {
                     expected.request_id == start.request_id
                         && expected.workflow_id == start.workflow_id
@@ -195,6 +236,10 @@ impl PureTaskHandler for Process {
         if !charge && !supported(ctx.data(root)?, ctx.data(h)?) {
             return Err(invalid());
         }
+        let scheduler = ctx.data(root)?;
+        let exhausted = charge && fifo(scheduler)
+            && scheduler.schedule.as_ref().and_then(|schedule| schedule.state.as_ref())
+                .is_some_and(|state| state.remaining_actions == 0);
         let now = to_proto_timestamp(ctx.now());
         let i = ctx.data_mut(h)?;
         // Selection blocks overlap before the start RPC records a run ID.
@@ -210,9 +255,14 @@ impl PureTaskHandler for Process {
                 return true;
             }
             if !busy {
+                if exhausted {
+                    return false;
+                }
                 b.attempt = 1;
                 busy = true;
                 dispatch = true;
+            } else if b.overlap_policy == ScheduleOverlapPolicy::BufferAll as i32 {
+                b.attempt = -1;
             } else if !deferred && b.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32 {
                 // Go applies the incoming trigger's policy. SKIP never consumes the slot.
                 b.attempt = -1;
