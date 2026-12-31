@@ -1,0 +1,26 @@
+name: Scheduler transfer shadow checks
+on:
+  push:
+    branches: [wip/dec31-lint-scheduler-dispatch-shadow]
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          submodules: true
+      - run: rustup toolchain install --no-self-update
+      - run: |
+          cargo fmt -p temporal-chasm -p temporal-history
+          git diff
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: false
+      - run: cargo clippy --locked -p temporal-history --features eval-scheduler-chain -- -D warnings
