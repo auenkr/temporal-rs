@@ -163,9 +163,12 @@ jobs:
       CHASM_ASYNC_WRITER: ${{ (inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && matrix.writer || '' }}
       CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
+      EVALS_SWS_CREATE: "true"
+      DYNAMIC_CONFIG: config/signal-with-start-backoff.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: 2a560f41077f023d42573abdb3b0a47856d4730d
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -199,6 +202,11 @@ jobs:
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
+          for side in go rust; do
+            for setting in true false; do
+              grep "Delayed creation frontend=$side backoff=$setting .* replay=open,closed events=6" "$RUNNER_TEMP/business-ids.log"
+            done
+          done
           if [[ "$CHASM_STARTUP" == true ]]; then
             test "$(grep -Fc 'Frontend startup verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
             exit 0
@@ -234,6 +242,13 @@ jobs:
           elif [[ "$CHASM_TERMINAL" == true ]]; then
             grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
           fi
+      - name: Check SignalWithStart creation eval
+        if: always() && matrix.history == 'go'
+        working-directory: evals
+        run: |
+          gofmt -d cmd/evals/{workflow_signal_create,visibility_business_ids}.go
+          test -z "$(gofmt -l cmd/evals/{workflow_signal_create,visibility_business_ids}.go)"
+          go vet ./cmd/evals
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
