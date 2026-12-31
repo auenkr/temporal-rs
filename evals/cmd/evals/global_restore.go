@@ -458,6 +458,10 @@ func globalRestore() (err error) {
 		}
 		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
 			relay.adminRounds = make(chan *adminRound)
+			switch os.Getenv("SNAPSHOT_TOKEN_CASE") {
+			case "update-three-runs-queue", "update-three-runs-queue-outage", "update-three-runs-queue-crash":
+				relay.updateQueue = &updateQueueProbe{ready: make(chan struct{})}
+			}
 		}
 		address, stop, e := relay.listen()
 		if e != nil {
@@ -505,7 +509,15 @@ func globalRestore() (err error) {
 		return nil
 	}
 	var resetReplay *gapRelay
-	if os.Getenv("RESET_REPLAY") == "true" {
+	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-failback" {
+		reverse := &gapRelay{source: standby.conn, adminRounds: make(chan *adminRound)}
+		address, stop, err := reverse.listen()
+		if err != nil {
+			return err
+		}
+		defer stop()
+		standby.address = address
+	} else if os.Getenv("RESET_REPLAY") == "true" {
 		resetReplay = &gapRelay{source: standby.conn}
 		address, stop, err := resetReplay.listen()
 		if err != nil {

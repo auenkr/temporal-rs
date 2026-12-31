@@ -1025,6 +1025,104 @@ fn valid_successor(
     }
 }
 
+// When the terminal snapshot arrives first, prove the missing middle link
+// without installing another run or publishing any of its update pointers.
+async fn verify_update_middle(
+    remote: &dyn temporal_client::AdminClient,
+    info: &WorkflowExecutionInfo,
+    previous: &str,
+    version: i64,
+) -> Result<()> {
+    let invalid = || Error::invalid_argument("invalid remote update predecessor");
+    let mut request = GetWorkflowExecutionRawHistoryV2Request {
+        namespace_id: info.namespace_id.clone(),
+        execution: Some(WorkflowExecution {
+            workflow_id: info.workflow_id.clone(),
+            run_id: previous.to_owned(),
+        }),
+        start_event_version: version,
+        maximum_page_size: 16,
+        ..Default::default()
+    };
+    let mut history = None;
+    let mut events = Vec::new();
+    // Up to four accepts, four completions and two tasks, plus a final empty page.
+    for page_index in 0..=16 {
+        let page = remote
+            .get_workflow_execution_raw_history_v2(tonic::Request::new(request.clone()))
+            .await
+            .map_err(|status| {
+                // The incoming run exists. Its predecessor may not be readable yet.
+                if status.code() == tonic::Code::NotFound {
+                    ServiceError::unavailable("update predecessor history not yet available")
+                } else {
+                    ServiceError::from(status)
+                }
+            })?
+            .into_inner();
+        let branch = page.version_history.ok_or_else(invalid)?;
+        if let Some(saved) = &history {
+            if saved != &branch {
+                return Err(invalid());
+            }
+        } else {
+            let tree = temporal_persistence::manager::history_branch::parse_history_branch(
+                &branch.branch_token,
+            )?;
+            if tree.tree_id != previous
+                || !tree.ancestors.is_empty()
+                || branch.items.len() != 1
+                || branch.items[0].version != version
+                || !(5..=16).contains(&branch.items[0].event_id)
+            {
+                return Err(invalid());
+            }
+            history = Some(branch);
+        }
+        for blob in page.history_batches {
+            for event in deserialize_stored_events(&blob.try_into()?)? {
+                if events.len() >= 16
+                    || event.version != version
+                    || event.event_id != events.len() as i64 + 1
+                {
+                    return Err(invalid());
+                }
+                events.push(event);
+            }
+        }
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        if page_index == 16 {
+            return Err(invalid());
+        }
+        request.next_page_token = page.next_page_token;
+    }
+    let first = events.first().ok_or_else(invalid)?;
+    let last = events.last().ok_or_else(invalid)?;
+    let start = WorkflowExecutionStartedEventAttributes::get(first).ok_or_else(invalid)?;
+    let close = WorkflowExecutionContinuedAsNewEventAttributes::get(last).ok_or_else(invalid)?;
+    if last.event_id != history.ok_or_else(invalid)?.items[0].event_id
+        || first.event_type() != EventType::WorkflowExecutionStarted
+        || last.event_type() != EventType::WorkflowExecutionContinuedAsNew
+        || start.attempt != 1
+        || start.root_workflow_execution.is_some()
+        || start.continued_failure.is_some()
+        || start.workflow_id != info.workflow_id
+        || start.original_execution_run_id != previous
+        || start.first_execution_run_id != info.first_execution_run_id
+        || start.continued_execution_run_id != info.first_execution_run_id
+        || start.initiator() != ContinueAsNewInitiator::Workflow
+        || start.parent_workflow_execution.is_some()
+        || start.retry_policy.is_some()
+        || !start.cron_schedule.is_empty()
+        || close.new_execution_run_id != info.original_execution_run_id
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 async fn newer_snapshot_owner(
     shard: &dyn ShardContext,
     info: &WorkflowExecutionInfo,
@@ -1544,11 +1642,11 @@ impl WorkflowApi {
             && info.cancel_requested == (last.event_id != 5);
         let update = !info.update_infos.is_empty() || info.update_count != 0;
         let continued_update =
-            update && !successor && linked && status == WorkflowExecutionStatus::ContinuedAsNew;
-        let update_tail = update && successor && !linked;
+            update && linked && status == WorkflowExecutionStatus::ContinuedAsNew;
+        let update_successor = update && successor;
         if update {
             if fork
-                || (chain && !continued_update && !update_tail)
+                || (linked && !continued_update)
                 || scheduled
                 || child
                 || pending_work
@@ -1739,7 +1837,7 @@ impl WorkflowApi {
                 }
                 phase = if update && phase == RootBatch::TaskCompletion {
                     RootBatch::closed_update(&batch, &batches, last.event_id, info)?
-                } else if update_tail
+                } else if update_successor
                     && phase == RootBatch::DelayedSchedule
                     && batch.len() == 2
                     && batch[0].event_id == 2
@@ -2183,9 +2281,11 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete snapshot history"));
         }
         let workflow_initiated = start.initiator() == ContinueAsNewInitiator::Workflow;
-        if update_tail
+        let indirect_update =
+            update_successor && start.continued_execution_run_id != info.first_execution_run_id;
+        if update_successor
             && (!workflow_initiated
-                || start.continued_execution_run_id != info.first_execution_run_id
+                || (indirect_update && linked)
                 || start.parent_workflow_execution.is_some()
                 || start.root_workflow_execution.is_some())
         {
@@ -2485,6 +2585,15 @@ impl WorkflowApi {
             } else {
                 None
             };
+            if indirect_update && prior.is_none() {
+                verify_update_middle(
+                    remote.as_ref(),
+                    info,
+                    &start.continued_execution_run_id,
+                    last.version,
+                )
+                .await?;
+            }
             let mut rebuilt = if let Some(record) = prior {
                 let predecessor = MutableState::from_record(
                     shard.clone(),
@@ -2495,6 +2604,19 @@ impl WorkflowApi {
                 )?;
                 let previous = predecessor.execution_info();
                 let version = predecessor.last_write_version()?;
+                if indirect_update {
+                    let loader = crate::engine::updates::loader(shard.as_ref());
+                    let event = loader.start_event(&predecessor).await?;
+                    let middle = WorkflowExecutionStartedEventAttributes::of(&event)?;
+                    if middle.continued_execution_run_id != info.first_execution_run_id
+                        || middle.original_execution_run_id != start.continued_execution_run_id
+                        || middle.initiator() != ContinueAsNewInitiator::Workflow
+                        || middle.parent_workflow_execution.is_some()
+                        || previous.base_execution_info.is_some()
+                    {
+                        return Err(Error::invalid_argument("invalid update predecessor"));
+                    }
+                }
                 if cron
                     && if child {
                         !valid_child_parent(previous, start)

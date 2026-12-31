@@ -27,6 +27,7 @@ import (
 	pb "go.temporal.io/server/api/persistence/v1"
 	server "go.temporal.io/server/common"
 	serverfailure "go.temporal.io/server/common/failure"
+	"go.temporal.io/server/common/tasktoken"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -174,23 +175,25 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		}
 		return snapshotRows(ctx, ns, run, histories, want, prior, !superseded[run.RunId])
 	}
-	relay.rejectSnapshot.Store(true)
-	if err := send(firstState); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "snapshot fixture interrupted" {
-		return fmt.Errorf("missing remote rejection: %v", err)
-	}
-	if _, err := read(ctx, target, first); status.Code(err) != codes.NotFound {
-		return fmt.Errorf("failed fetch published state: %v", err)
-	}
-	for range 2 {
-		if err := send(firstState); err != nil {
-			return err
+	if relay.updateQueue == nil {
+		relay.rejectSnapshot.Store(true)
+		if err := send(firstState); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "snapshot fixture interrupted" {
+			return fmt.Errorf("missing remote rejection: %v", err)
 		}
-		if err := verify(first, firstHistory, 1); err != nil {
-			return err
+		if _, err := read(ctx, target, first); status.Code(err) != codes.NotFound {
+			return fmt.Errorf("failed fetch published state: %v", err)
 		}
-	}
-	if relay.stateReads.Load() != 1 {
-		return fmt.Errorf("expected one successful remote Admin read: %d", relay.stateReads.Load())
+		for range 2 {
+			if err := send(firstState); err != nil {
+				return err
+			}
+			if err := verify(first, firstHistory, 1); err != nil {
+				return err
+			}
+		}
+		if relay.stateReads.Load() != 1 {
+			return fmt.Errorf("expected one successful remote Admin read: %d", relay.stateReads.Load())
+		}
 	}
 	if mode := os.Getenv("SNAPSHOT_TOKEN_CASE"); mode == "restart" || mode == "promote" {
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
@@ -200,14 +203,19 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	distributed := tail == "update-distributed-three" || tail == "update-distributed-four"
 	splitCompletions := tail == "update-completions-three" || tail == "update-completions-four"
 	splitBatch := splitCompletions || distributed || tail == "update-batch-split-three" || tail == "update-batch-split-four"
-	splitUpdate := splitBatch || tail == "update-split-success" || tail == "update-split-failure" || tail == "update-split-interrupted"
-	ownUpdates := tail == "update-successor-forward" || tail == "update-successor-reverse"
+	failover := tail == "update-failover" || tail == "update-failback"
+	splitUpdate := failover || splitBatch || tail == "update-split-success" || tail == "update-split-failure" || tail == "update-split-interrupted"
+	threeUpdateRuns := strings.HasPrefix(tail, "update-three-runs-")
+	ownUpdates := threeUpdateRuns || tail == "update-successor-forward" || tail == "update-successor-reverse"
 	updateChain := ownUpdates || tail == "update-chain-forward" || tail == "update-chain-reverse"
 	batchUpdates := updateChain || splitBatch || tail == "update-batch-three" || tail == "update-batch-four"
 	mixedUpdates := batchUpdates || tail == "update-mixed-success" || tail == "update-mixed-failure"
 	if mixedUpdates || interrupted || splitUpdate || tail == "update-success" || tail == "update-failure" {
 		req := smokeStartRequest(name)
 		req.WorkflowId = shardOnePrefixed(ns, "update-snapshot-")
+		if failover {
+			req.WorkflowTaskTimeout = durationpb.New(90 * time.Second)
+		}
 		started, err := active.workflow.StartWorkflowExecution(local, req)
 		if err != nil {
 			return err
@@ -378,6 +386,171 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			}}
 		}
 		reply.Commands = append(reply.Commands, closeCommand)
+		if failover {
+			// Withhold the old owner's second task start while preserving the acceptance.
+			h, err := fullLocalHistory(local, active.workflow, name, run)
+			if err != nil || len(h.GetEvents()) != 7 || h.Events[6].GetWorkflowTaskStartedEventAttributes() == nil || h.Events[6].Version != 1 {
+				return fmt.Errorf("old owner task: %v %v", h, err)
+			}
+			for _, batch := range [][]*history.HistoryEvent{h.Events[:2], h.Events[2:3], h.Events[3:6]} {
+				if err := deliverOwnerBatch(ctx, target, ns, run, batch, nil); err != nil {
+					return fmt.Errorf("prefix at %d: %w", batch[0].EventId, err)
+				}
+			}
+			state, err := read(ctx, target, run)
+			info := state.GetExecutionInfo()
+			if err != nil || state.GetNextEventId() != 7 || info.GetWorkflowTaskScheduledEventId() != 6 || info.GetWorkflowTaskStartedEventId() != 0 || info.GetUpdateCount() != 1 || info.GetUpdateInfos()[id].GetAcceptance().GetEventId() != 5 {
+				return fmt.Errorf("standby prefix: %v %v", info.GetUpdateInfos(), err)
+			}
+			_, err = active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &replication.NamespaceReplicationConfig{ActiveClusterName: standby.name}})
+			if err != nil {
+				return err
+			}
+			for _, cell := range []*restoreCluster{active, standby} {
+				if err := awaitRestore(local, cell.name+" sees promotion", func(call context.Context) error {
+					desc, err := cell.workflow.DescribeNamespace(call, &wf.DescribeNamespaceRequest{Namespace: name})
+					if err != nil || desc.GetFailoverVersion() != 2 || desc.GetReplicationConfig().GetActiveClusterName() != standby.name {
+						return fmt.Errorf("promotion pending: %v", err)
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+			}
+			startReq := &hs.RecordWorkflowTaskStartedRequest{NamespaceId: ns, WorkflowExecution: run, ScheduledEventId: 6, RequestId: uuid.NewString(),
+				PollRequest: &wf.PollWorkflowTaskQueueRequest{Namespace: name, Identity: req.Identity, TaskQueue: req.TaskQueue}}
+			var task *hs.RecordWorkflowTaskStartedResponse
+			if err := awaitRestore(local, "promoted task start", func(call context.Context) error {
+				task, err = target.RecordWorkflowTaskStarted(call, startReq)
+				return err
+			}); err != nil {
+				return err
+			}
+			if task.StartedEventId != 7 || task.Version != 2 || len(task.Messages) != 0 {
+				return fmt.Errorf("promoted task: %v", task)
+			}
+			complete := &hs.RespondWorkflowTaskCompletedRequest{NamespaceId: ns, CompleteRequest: reply}
+			if _, err := source.RespondWorkflowTaskCompleted(local, complete); status.Code(err) != codes.FailedPrecondition {
+				return fmt.Errorf("demoted completion: %v", err)
+			}
+			old, err := read(ctx, source, run)
+			if err != nil || old.GetNextEventId() != 8 || old.GetExecutionInfo().GetUpdateInfos()[id].GetAcceptance().GetEventId() != 5 {
+				return fmt.Errorf("demoted acceptance changed: %v %v", old.GetNextEventId(), err)
+			}
+			stale := proto.Clone(complete).(*hs.RespondWorkflowTaskCompletedRequest)
+			reply.TaskToken, err = tasktoken.NewSerializer().Serialize(tasktoken.NewWorkflowTaskToken(ns, run.WorkflowId, run.RunId, task.ScheduledEventId, task.StartedEventId, task.StartedTime, task.Attempt, task.Clock, task.Version))
+			if err != nil {
+				return err
+			}
+			if _, err := target.RespondWorkflowTaskCompleted(local, complete); err != nil {
+				return fmt.Errorf("promoted completion: %w", err)
+			}
+			for i := 0; i < 2; i++ {
+				current := &common.WorkflowExecution{WorkflowId: run.WorkflowId}
+				poll, err := target.PollWorkflowExecutionUpdate(local, &hs.PollWorkflowExecutionUpdateRequest{NamespaceId: ns, Request: &wf.PollWorkflowExecutionUpdateRequest{Namespace: name, UpdateRef: &update.UpdateRef{WorkflowExecution: current, UpdateId: id}}})
+				result := poll.GetResponse()
+				if err != nil || !proto.Equal(result.GetUpdateRef().GetWorkflowExecution(), run) || result.GetStage() != enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED || !proto.Equal(result.GetOutcome(), outcome) {
+					return fmt.Errorf("current update: %v %v", result, err)
+				}
+				state, err := read(ctx, target, run)
+				info := state.GetExecutionInfo()
+				ptr := info.GetUpdateInfos()[id].GetCompletion()
+				if err != nil || state.GetNextEventId() != 11 || info.GetUpdateCount() != 1 || len(info.GetUpdateInfos()) != 1 || ptr.GetEventId() != 9 || ptr.GetEventBatchId() != 8 {
+					return fmt.Errorf("promoted pointer: %v %v", ptr, err)
+				}
+				if i == 0 {
+					if _, err := target.RespondWorkflowTaskCompleted(local, complete); status.Code(err) != codes.NotFound {
+						return fmt.Errorf("duplicate task: %v", err)
+					}
+				}
+			}
+			final, err := fullLocalHistory(local, standby.workflow, name, run)
+			if err != nil || len(final.GetEvents()) != 10 || !proto.Equal(&history.History{Events: final.Events[:6]}, &history.History{Events: h.Events[:6]}) || final.Events[8].GetWorkflowExecutionUpdateCompletedEventAttributes().GetAcceptedEventId() != 5 || final.Events[9].GetWorkflowExecutionCompletedEventAttributes() == nil {
+				return fmt.Errorf("promoted history: %v %v", final, err)
+			}
+			for _, event := range final.Events[6:] {
+				if event.Version != 2 {
+					return fmt.Errorf("stale event: %v", event)
+				}
+			}
+			fmt.Println("verified update-failover accepted prefix, stale rejection and single completion")
+			if tail == "update-failback" {
+				lagged, err := read(ctx, source, run)
+				if err != nil || lagged.GetNextEventId() != 8 || lagged.GetExecutionInfo().GetUpdateInfos()[id].GetAcceptance().GetEventId() != 5 {
+					return fmt.Errorf("expected lagging v1 owner: %v %v", lagged.GetNextEventId(), err)
+				}
+				for pass := 0; pass < 2; pass++ {
+					for _, batch := range [][]*history.HistoryEvent{final.Events[6:7], final.Events[7:]} {
+						data, err := proto.Marshal(&history.History{Events: batch})
+						if err != nil {
+							return err
+						}
+						_, err = source.ReplicateEventsV2(ctx, &hs.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: run,
+							VersionHistoryItems: []*versions.VersionHistoryItem{{EventId: 6, Version: 1}, {EventId: batch[len(batch)-1].EventId, Version: 2}},
+							Events:              &common.DataBlob{EncodingType: enums.ENCODING_TYPE_PROTO3, Data: data}})
+						if err != nil {
+							return fmt.Errorf("reverse pass %d event %d: %w", pass, batch[0].EventId, err)
+						}
+					}
+					got, err := fullLocalHistory(local, active.workflow, name, run)
+					if err != nil || !proto.Equal(got, final) {
+						return fmt.Errorf("reverse pass %d history: %v %v", pass, got, err)
+					}
+				}
+				_, err = standby.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &replication.NamespaceReplicationConfig{ActiveClusterName: active.name}})
+				if err != nil {
+					return err
+				}
+				for _, cell := range []*restoreCluster{active, standby} {
+					if err := awaitRestore(local, cell.name+" sees failback", func(call context.Context) error {
+						desc, err := cell.workflow.DescribeNamespace(call, &wf.DescribeNamespaceRequest{Namespace: name})
+						if err != nil || desc.GetFailoverVersion() != 11 || desc.GetReplicationConfig().GetActiveClusterName() != active.name {
+							return fmt.Errorf("failback pending: %v", err)
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
+				}
+				proof := smokeStartRequest(name)
+				proof.WorkflowId = shardOnePrefixed(ns, "returned-owner-")
+				if err := awaitRestore(local, "returned owner write", func(call context.Context) error {
+					started, err := active.workflow.StartWorkflowExecution(call, proof)
+					if err != nil {
+						return err
+					}
+					got, err := fullLocalHistory(call, active.workflow, name, &common.WorkflowExecution{WorkflowId: proof.WorkflowId, RunId: started.RunId})
+					if err != nil || len(got.GetEvents()) == 0 || got.Events[0].Version != 11 {
+						return fmt.Errorf("expected v11 write: %v", err)
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+				if _, err := target.RespondWorkflowTaskCompleted(local, complete); status.Code(err) != codes.FailedPrecondition {
+					return fmt.Errorf("demoted v2 completion: %v", err)
+				}
+				if _, err := source.RespondWorkflowTaskCompleted(local, stale); status.Code(err) != codes.NotFound {
+					return fmt.Errorf("returned v1 completion: %v", err)
+				}
+				for _, client := range clients {
+					state, err := read(ctx, client, run)
+					info := state.GetExecutionInfo()
+					ptr := info.GetUpdateInfos()[id].GetCompletion()
+					if err != nil || state.GetNextEventId() != 11 || info.GetUpdateCount() != 1 || len(info.GetUpdateInfos()) != 1 || ptr.GetEventId() != 9 || ptr.GetEventBatchId() != 8 {
+						return fmt.Errorf("failback pointer: %v %v", ptr, err)
+					}
+					ref := &update.UpdateRef{WorkflowExecution: &common.WorkflowExecution{WorkflowId: run.WorkflowId}, UpdateId: id}
+					poll, err := client.PollWorkflowExecutionUpdate(local, &hs.PollWorkflowExecutionUpdateRequest{NamespaceId: ns, Request: &wf.PollWorkflowExecutionUpdateRequest{Namespace: name, UpdateRef: ref}})
+					result := poll.GetResponse()
+					if err != nil || !proto.Equal(result.GetUpdateRef().GetWorkflowExecution(), run) || result.GetStage() != enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED || !proto.Equal(result.GetOutcome(), outcome) {
+						return fmt.Errorf("failback outcome: %v %v", result, err)
+					}
+				}
+				fmt.Println("verified update-failback duplicate history, stale tokens and single outcome")
+			}
+			return nil
+		}
 		if _, err := active.workflow.RespondWorkflowTaskCompleted(local, reply); err != nil {
 			return fmt.Errorf("complete snapshot update: %w", err)
 		}
@@ -416,7 +589,12 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					return err
 				}
 			}
-			nextReply.Commands = append(nextReply.Commands, finish)
+			nextClose := finish
+			if threeUpdateRuns {
+				nextClose = closeCommand
+				superseded[nextRun.run.RunId] = true
+			}
+			nextReply.Commands = append(nextReply.Commands, nextClose)
 			if _, err := active.workflow.RespondWorkflowTaskCompleted(local, nextReply); err != nil {
 				return err
 			}
@@ -564,7 +742,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			bad.NewExecutionRunId = uuid.NewString()
 			bad.SuccessorRunId = bad.NewExecutionRunId
 		}
-		if rust {
+		if rust && relay.updateQueue == nil {
 			if len(inputs) == 4 {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
 				bad.ExecutionInfo.UpdateInfos[uuid.NewString()] = bad.ExecutionInfo.UpdateInfos[other]
@@ -619,6 +797,183 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					return fmt.Errorf("update %s published rows %q: %v", label, rows, err)
 				}
 			}
+		}
+		if threeUpdateRuns {
+			link := nextRun.events.Events[7].GetWorkflowExecutionContinuedAsNewEventAttributes()
+			if link.GetWorkflowTaskCompletedEventId() != 4 || link.NewExecutionRunId == "" || link.NewExecutionRunId != nextRun.state.ExecutionInfo.NewExecutionRunId {
+				return fmt.Errorf("invalid middle continuation: %v", link)
+			}
+			last := &common.WorkflowExecution{WorkflowId: run.WorkflowId, RunId: link.NewExecutionRunId}
+			request := &update.Request{Meta: &update.Meta{UpdateId: other, Identity: req.Identity}, Input: &update.Input{Name: "terminal"}}
+			messages := make([]proto.Message, 1)
+			token, err := pollTask(last, []*update.Request{request}, messages, 2)
+			if err != nil {
+				return err
+			}
+			reason := &failure.Failure{Message: last.RunId, FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "TerminalFailure"}}}
+			failed := &update.Outcome{Value: &update.Outcome_Failure{Failure: reason}}
+			messages = append(messages, &update.Response{Meta: request.Meta, Outcome: failed})
+			final := &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: token}
+			for index, message := range messages {
+				if err := addMessage(final, index, message); err != nil {
+					return err
+				}
+			}
+			final.Commands = append(final.Commands, finish)
+			if _, err := active.workflow.RespondWorkflowTaskCompleted(local, final); err != nil {
+				return err
+			}
+			lastEvents, err := fullLocalHistory(local, active.workflow, name, last)
+			if err != nil || len(lastEvents.GetEvents()) != 7 || lastEvents.Events[0].GetWorkflowExecutionStartedEventAttributes().GetContinuedExecutionRunId() != nextRun.run.RunId {
+				return fmt.Errorf("invalid terminal history: %v %v", lastEvents, err)
+			}
+			lastState, err := read(ctx, source, last)
+			lastInfo := lastState.GetExecutionInfo()
+			ptr := lastInfo.GetUpdateInfos()[other].GetCompletion()
+			if err != nil || lastInfo.GetFirstExecutionRunId() != run.RunId || lastInfo.UpdateCount != 1 || len(lastInfo.UpdateInfos) != 1 || ptr.GetEventId() != 6 || ptr.GetEventBatchId() != 4 {
+				return fmt.Errorf("invalid terminal registry: %v %v", lastInfo.GetUpdateInfos(), err)
+			}
+			if err := pollID(source, last, other, failed); err != nil {
+				return err
+			}
+			chain := []snapshotRun{{run: run, state: state, events: events}, nextRun, {run: last, state: lastState, events: lastEvents}}
+			if relay.updateQueue != nil {
+				return queuedUpdateRecovery(ctx, active, standby, source, name, ns, relay, chain, rust, func() error {
+					if err := verify(last, lastEvents, 1); err != nil {
+						return err
+					}
+					stored, err := read(ctx, target, last)
+					got := stored.GetExecutionInfo()
+					if err != nil || got.GetFirstExecutionRunId() != run.RunId || got.GetUpdateCount() != 1 || len(got.UpdateInfos) != 1 || !proto.Equal(got.UpdateInfos[other], lastInfo.UpdateInfos[other]) {
+						return fmt.Errorf("queued update mismatch: %v %v", got.GetUpdateInfos(), err)
+					}
+					return pollID(target, last, other, failed)
+				})
+			}
+			order := strings.TrimPrefix(tail, "update-three-runs-")
+			seen := map[int]bool{}
+			var outage *middleOutage
+			if order == "retry" || order == "local" {
+				outage = &middleOutage{runID: nextRun.run.RunId, afterFirst: order == "local"}
+				relay.middleOutage.Store(outage)
+				defer relay.middleOutage.Store(nil)
+				err := send(lastState)
+				if rust {
+					if status.Code(err) != codes.Unavailable || outage.hits.Load() == 0 {
+						return fmt.Errorf("expected retryable middle deferral, hits=%d: %v", outage.hits.Load(), err)
+					}
+					for _, item := range chain {
+						if rows, err := snapshotStorage(ctx, ns, item.run); err != nil || rows != "" {
+							return fmt.Errorf("deferred snapshot published %q: %v", rows, err)
+						}
+						if _, err := read(ctx, target, item.run); status.Code(err) != codes.NotFound {
+							return fmt.Errorf("deferred run %s visible: %v", item.run.RunId, err)
+						}
+					}
+					if _, err := target.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: run.WorkflowId}}); status.Code(err) != codes.NotFound {
+						return fmt.Errorf("deferred terminal became current: %v", err)
+					}
+				} else {
+					// Pinned Go reads the incoming run only, even when its predecessor is missing.
+					if err != nil || outage.hits.Load() != 0 {
+						return fmt.Errorf("Go terminal-first apply, hits=%d: %v", outage.hits.Load(), err)
+					}
+					if err := verify(last, lastEvents, 1); err != nil {
+						return err
+					}
+					if err := pollID(target, last, other, failed); err != nil {
+						return err
+					}
+					seen[2] = true
+				}
+				fmt.Printf("middle outage %s rust=%v hits=%d initial=%v\n", order, rust, outage.hits.Load(), err)
+				if outage.afterFirst {
+					// The bounded snapshot request still works while the open-ended proof read fails.
+					order = "120"
+				} else {
+					relay.middleOutage.Store(nil)
+					order = "210"
+				}
+			}
+			if rust && order == "210" && outage == nil {
+				relay.alterStart.Store(&snapshotStartOverride{runID: nextRun.run.RunId, previous: last.RunId})
+				err := send(lastState)
+				relay.alterStart.Store(nil)
+				if status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected broken middle ancestry rejection: %v", err)
+				}
+				if rows, err := snapshotStorage(ctx, ns, last); err != nil || rows != "" {
+					return fmt.Errorf("broken middle published %q: %v", rows, err)
+				}
+			}
+			for _, digit := range order + "102" {
+				index := int(digit - '0')
+				item := chain[index]
+				var priorRows string
+				if seen[index] && outage != nil {
+					priorRows, err = snapshotStorage(ctx, ns, item.run)
+					if err != nil || priorRows == "" {
+						return fmt.Errorf("missing durable rows before replay: %v", err)
+					}
+				}
+				if seen[index] && rust {
+					bad := proto.Clone(item.state).(*pb.WorkflowMutableState)
+					bad.ExecutionInfo.UpdateInfos[other] = chain[(index+1)%3].state.ExecutionInfo.UpdateInfos[other]
+					if err := send(bad); status.Code(err) != codes.InvalidArgument {
+						return fmt.Errorf("expected run %d pointer rejection: %v", index, err)
+					}
+				}
+				reads := relay.stateReads.Load()
+				if err := send(item.state); err != nil {
+					return fmt.Errorf("deliver run %d order %s: %w", index, order, err)
+				}
+				if seen[index] && relay.stateReads.Load() != reads {
+					return fmt.Errorf("replay refetched run %d", index)
+				}
+				if priorRows != "" {
+					if rows, err := snapshotStorage(ctx, ns, item.run); err != nil || rows != priorRows {
+						return fmt.Errorf("replay rewrote durable rows for run %d: %v", index, err)
+					}
+				}
+				seen[index] = true
+				for i := range seen {
+					stored := chain[i]
+					if err := verify(stored.run, stored.events, 1); err != nil {
+						return err
+					}
+					got, err := read(ctx, target, stored.run)
+					actual, want := got.GetExecutionInfo(), stored.state.ExecutionInfo
+					if err != nil || actual.GetFirstExecutionRunId() != run.RunId || actual.NewExecutionRunId != want.NewExecutionRunId || actual.UpdateCount != want.UpdateCount || len(actual.UpdateInfos) != len(want.UpdateInfos) {
+						return fmt.Errorf("run %d registry mismatch: %v", i, err)
+					}
+					for key, entry := range want.UpdateInfos {
+						if !proto.Equal(actual.UpdateInfos[key], entry) {
+							return fmt.Errorf("run %d changed update %s", i, key)
+						}
+					}
+					switch i {
+					case 0:
+						err = checkPoll(target)
+					case 1:
+						err = checkSuccessor(target)
+					case 2:
+						err = pollID(target, last, other, failed)
+					}
+					if err != nil {
+						return err
+					}
+				}
+				current, err := target.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: run.WorkflowId}})
+				if seen[2] {
+					if err != nil || !proto.Equal(current.GetExecution(), last) {
+						return fmt.Errorf("expected terminal owner: %v %v", current, err)
+					}
+				} else if status.Code(err) != codes.NotFound {
+					return fmt.Errorf("unexpected owner before terminal: %v %v", current, err)
+				}
+			}
+			fmt.Printf("verified %s independent outcomes and owner across replay\n", tail)
+			return nil
 		}
 		before := relay.stateReads.Load()
 		hasNext := false

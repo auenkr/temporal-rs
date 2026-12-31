@@ -216,10 +216,136 @@ delivery and late predecessor replay preserved both histories, pointer
 maps and successor ownership. Rust rejected a copied predecessor pointer
 and forged first-run identity before publication and on replay.
 
+## Three-run Continue-As-New chains
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-three-runs`.
+Number the runs 0 (original), 1 (middle) and 2 (terminal). Pinned Go scopes
+the same update ID separately to each run. It retains acceptance 6 on run
+0, succeeds at event 7 in batch 4 on run 1 and fails at event 6 in batch
+4 on run 2. Only run 2 takes current ownership.
+
+When run 2 arrives before run 1, Rust reads the missing middle history
+from the source without installing it. The proof requires a stable single
+version, a matching history tree, contiguous events, a workflow-initiated
+start from run 0 and a continuation to run 2. The read is limited to 16
+events and 17 pages including a possible empty last page. If the middle
+is already stored, validate its start and persisted successor locally.
+The existing four-ID and two-task bounds apply separately to each snapshot.
+Terminal-first recovery requires access to the middle history or redelivery
+after the middle run arrives locally.
+
+[Focused run 52943597658](https://github.com/auenkr/temporal-rs/actions/runs/52943597658)
+at `67ddbfeeb` passed 27 Rust tests and 12 Go/Rust comparisons. Delivery
+orders 012, 120 and 210 were followed by replay 102. Each step checked all
+stored histories, per-ID pointers, poll results and current ownership.
+Replays did not refetch history. Rust rejected cross-run pointers and a
+forged middle start before publishing the terminal-first fixture.
+
+## Terminal-first recovery during a middle-history outage
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-deferred`.
+Pinned Go fetches only the incoming run and installs the terminal snapshot
+immediately. Rust also checks the missing middle link before publication.
+The initial RPC status differs during an outage. A NotFound from that
+specific remote read becomes retryable Unavailable. A transport Unavailable
+on a later page propagates unchanged. Malformed ancestry still fails validation.
+
+[Focused run 52945017908](https://github.com/auenkr/temporal-rs/actions/runs/52945017908)
+at `b4f0feaeb` passed 27 Rust tests and eight Go/Rust comparisons. Each
+Rust receiver encountered the injected failure once. Go receivers made
+zero proof reads. SQL and History reads showed no partial execution, owner,
+tree or node on Rust after deferral.
+
+- `update-three-runs-retry` hides the first proof page, restores access
+  and delivers 210. Rust checks the complete source history on redelivery.
+- `update-three-runs-local` fails a subsequent proof page and delivers 120.
+  The bounded middle snapshot arrives while the open-ended read remains
+  blocked. Rust checks the stored predecessor on terminal redelivery.
+
+Both paths converged on the same per-run outcomes and terminal owner.
+Replay 102 preserved SQL row identities and fetched no additional history.
+The direct RPC fixture explicitly redelivers the snapshot. It does not
+exercise automatic queue retry scheduling or persist a deferred snapshot.
+
+## Automatic LOW queue retry and receiver restart
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-queue`.
+The isolated fixture uses a pinned Go sender and compares Go and Rust
+standby History. With no persisted reader, Go's `catchupBeginWatermark`
+starts at the current queue end. [The first setup](https://github.com/auenkr/temporal-rs/actions/runs/52946449015)
+generated the task too early. Open both tiered lanes before generating
+one forced terminal snapshot. Advance HIGH past ordinary history while
+leaving LOW at the snapshot task. Release the standby stream once. The
+fixture never calls ReplicateWorkflowState or resends the task itself.
+
+[Focused run 52947594527](https://github.com/auenkr/temporal-rs/actions/runs/52947594527)
+at `7e93a9e0c` passed 27 Rust tests and both receiver comparisons.
+For task 1048659 the initial overall, HIGH and LOW positions were 1048659,
+1048660 and 1048659. Rust received the same task on two streams while
+the middle history returned NotFound. No execution, owner or history rows
+appeared and the durable checkpoint stayed at the task. Restoring source
+access alone let the third stream commit and acknowledge it. The existing
+receiver reconnect loop sufficed. No production retry change was needed.
+
+**Remaining Go divergence.** Go skips the middle proof read and committed
+on delivery one. Rust requires that proof and leaves LOW pending during
+the outage. An indefinitely missing middle can therefore delay Rust
+progress. Both receivers retained the terminal owner, exact history,
+update pointer and failure after restarting standby History. A fresh
+stream acknowledged past the task without another delivery, history
+fetch or change to SQL row identities. Restart was after durable progress.
+Rust senders were outside this comparison.
+
+## Receiver restart while LOW is pending
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-queue-outage`.
+[Focused run 52948720277](https://github.com/auenkr/temporal-rs/actions/runs/52948720277)
+at `ef96863ad` passed 27 Rust tests and both receivers with pinned Go as
+sender. The fixture generated one LOW task and never manually redelivered it.
+
+Rust failed the middle-history read twice on task 1048659. The fixture
+stopped standby History with SIGTERM and restarted the same binary while
+the outage remained active. The replacement received the same task on
+stream 3 and failed the read again. The durable checkpoint stayed at
+1048659 with no acknowledgment past it, no execution or history rows and
+zero committed publications. Restoring source access alone allowed stream
+4 to commit and advance the checkpoint. A second restart acknowledged
+progress on stream 5 without another delivery or history fetch.
+
+Go skipped the middle proof and committed on stream 1, so it had no
+pending retry to restart. Its post-commit restart acknowledged on stream 2.
+For both receivers, workflow-filtered PostgreSQL triggers counted exactly
+one committed terminal execution insert and one owner insert. Row identities,
+history and the terminal update result survived the post-commit restart.
+This covers orderly process replacement. Production ancestry and retry
+behavior are unchanged.
+
+## Hard crash during the middle-history read
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-queue-crash`.
+[Focused run 52949805236](https://github.com/auenkr/temporal-rs/actions/runs/52949805236)
+at `5a6c86131` passed 27 Rust tests and both receiver comparisons with
+pinned Go as sender. The relay held the second middle-history request open.
+The fixture confirmed SIGKILL and request cancellation, then checked the
+durable checkpoint and empty standby tables while Rust History was offline.
+
+The replacement retried LOW task 1048659 on stream 3 while the outage
+remained active. The checkpoint still held at 1048659 with zero publications.
+Restoring history alone let stream 4 commit and acknowledge the task.
+After another SIGKILL, stream 5 acknowledged past it without another
+delivery, history fetch or SQL rewrite. No manual redelivery was used.
+
+Go bypassed the proof read and committed on stream 1. It had no pending
+read to interrupt. Its post-commit SIGKILL and restart passed on stream 2.
+Both receivers retained the terminal history, owner and update failure.
+The insert audit recorded one execution and one owner for the terminal
+run with a single PostgreSQL transaction ID. Sender crashes and a crash
+between commit and acknowledgment remain outside this test.
+
 ## Remaining recovery priorities
 
-1. These comparisons use explicit run IDs. Omitted-run lookup, intermediate
-   continuations with updates, retry chains and cron remain unverified.
+1. These comparisons use explicit run IDs. Omitted-run lookup, chains
+   beyond three runs, retry chains and cron remain unverified.
 2. Reset admissions, callbacks and Nexus context. Go can omit the accepted
    request after an admission event. Require that durable evidence before
    accepting a missing request or restoring callback state.
