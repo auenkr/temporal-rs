@@ -787,3 +787,27 @@ window. Only the initial worker call and keyed claim existed. The first
 run exposed a fixture issue when an empty poll left too little time for
 another Frontend RPC. Use the existing two-second RPC margin beyond the
 observation window. No service change was needed.
+
+### Cancellation committed during backoff before rollback
+
+Use `probe=rollback`, `rollback_cancel=true` and `rollback_matching=rust`
+in `history-activity-failover-start.yml`. Leave both outage options off.
+[Actions 53049496654](https://github.com/auenkr/temporal-rs/actions/runs/53049496654)
+passed both mixed directions at `bfb001ddc` with stable Rust Matching and
+incrementing retry stamps. The version-2 owner failed the first attempt,
+waited for the pending retry to replicate, then handled a workflow command
+to cancel scheduled event 5. The workflow stayed open.
+
+Pinned Go's handleCommandRequestCancelActivity cancels immediately when
+the started ID is empty. Both implementations recorded cancel request 10
+linked to workflow task completion 9, cancellation 11 with started ID 0,
+request ID 10, worker identity and `ACTIVITY_ID_NOT_STARTED` details, then
+workflow task scheduled 12. The complete history replicated before rollback
+and remained identical on both clusters after the original retry deadline.
+
+Go → Rust → Go returned ownership with 30.802 seconds remaining and
+finished checks 9.015 seconds past due. Rust → Go → Rust returned with
+32.853 seconds remaining and finished 9.047 seconds past due. The original
+token returned NotFound on both sides of rollback. Polling the returning
+owner through at least eight seconds past due yielded no late task. Only
+the initial call and keyed claim remained, with zero activity completions.
