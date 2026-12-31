@@ -22,8 +22,12 @@ on:
         description: Kill Rust History and recover with Go and Rust before retry
         type: boolean
         default: false
+      postgres_restart:
+        description: Stop disposable PostgreSQL between signal response loss and retry
+        type: boolean
+        default: false
   push:
-    branches: [wip/frontend-crash-f9328ba2e]
+    branches: [wip/rollout-postgres-501e45f97]
     paths:
       - .github/workflows/frontend-rolling-network.yml
       - evals/scripts/rolling-network.py
@@ -46,9 +50,10 @@ jobs:
       ROLLING_VETH: '1'
       ROLLING_INTERRUPT: ${{ inputs.interrupt && '1' || '0' }}
       ROLLING_RESET: ${{ inputs.reset && '1' || '0' }}
-      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart || inputs.history_crash) && '1' || '0' }}
-      ROLLING_HISTORY: ${{ (github.event_name == 'push' || inputs.history_restart || inputs.history_crash) && '1' || '0' }}
-      ROLLING_CRASH: ${{ (github.event_name == 'push' || inputs.history_crash) && '1' || '0' }}
+      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart || inputs.history_crash || inputs.postgres_restart) && '1' || '0' }}
+      ROLLING_HISTORY: ${{ (inputs.history_restart || inputs.history_crash) && '1' || '0' }}
+      ROLLING_CRASH: ${{ inputs.history_crash && '1' || '0' }}
+      ROLLING_POSTGRES: ${{ (github.event_name == 'push' || inputs.postgres_restart) && '1' || '0' }}
       EVALS_UNMODIFIED_GO: '1'
       SQL_HOST: 127.0.0.1
       SQL_PORT: 5432
@@ -80,10 +85,12 @@ jobs:
         working-directory: evals
         env:
           CGO_ENABLED: '0'
+          STORE_CONTAINER: ${{ job.services.postgres.id }}
         shell: bash
         run: |
           source scripts/frontend-databases.sh
           if (( ROLLING_RESET + ROLLING_INTERRUPT + ROLLING_COMMIT > 1 )); then exit 1; fi
+          if (( ROLLING_HISTORY + ROLLING_POSTGRES > 1 )); then exit 1; fi
           root="$RESULTS"
           mkdir -p "$root"
           sudo ip netns add rolling
@@ -122,6 +129,12 @@ jobs:
             mkdir -p "$RESULTS"
             frontend_databases "frontend_rolling${ROLLING_PAIR:+_$ROLLING_PAIR}" "$arm"
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            if [[ "$ROLLING_POSTGRES" == 1 ]]; then
+              go test ./cmd/evals -count=1 -v -timeout 8m -run '^TestFrontendCommittedPostgresRestart$' 2>&1 | tee "$RESULTS/test.log"
+              grep -F 'postgres-restart' "$RESULTS/test.log"
+              python3 scripts/rolling-network.py restart "$RESULTS" | tee "$RESULTS/timing.txt"
+              continue
+            fi
             if [[ "$ROLLING_HISTORY" == 1 ]]; then
               go test ./cmd/evals -count=1 -v -timeout 8m -run '^TestFrontendCommittedHistoryRestart$' 2>&1 | tee "$RESULTS/test.log"
               grep -F 'history-restart old=' "$RESULTS/test.log"

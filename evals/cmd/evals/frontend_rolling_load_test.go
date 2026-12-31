@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -19,6 +21,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -122,7 +125,70 @@ func (s *rollingSample) readSignal(ctx context.Context, replacement client.Clien
 	return nil
 }
 
-func committedHistoryRestart(ctx context.Context, c *cluster.Cluster, ns, out string, source, target client.Client) error {
+func signalStore(ctx context.Context, s *rollingSample) (time.Time, error) {
+	conn, err := pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:5432/"+os.Getenv("DBNAME")+"?sslmode=disable")
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer conn.Close(ctx)
+	var started time.Time
+	var next, count int64
+	err = conn.QueryRow(ctx, `SELECT pg_postmaster_start_time(), e.next_event_id,
+		(SELECT count(*) FROM signals_requested_sets r WHERE r.run_id=e.run_id
+		 AND r.workflow_id=e.workflow_id AND r.namespace_id=e.namespace_id AND r.signal_id=$3)
+		FROM executions e WHERE e.workflow_id=$1 AND e.run_id=uuid_send($2::uuid)`,
+		s.ID, s.Run, s.RequestID).Scan(&started, &next, &count)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if count != 1 || next != s.CommittedEvent+1 {
+		return time.Time{}, fmt.Errorf("request rows=%d next event=%d committed=%d", count, next, s.CommittedEvent)
+	}
+	return started, nil
+}
+
+func restartSignalStore(t *testing.T, ctx context.Context, s *rollingSample) (time.Time, error) {
+	id := os.Getenv("STORE_CONTAINER")
+	if !regexp.MustCompile("^[a-f0-9]{64}$").MatchString(id) {
+		return time.Time{}, fmt.Errorf("requires the Actions PostgreSQL service ID")
+	}
+	image, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.Config.Image}}", id).Output()
+	if err != nil || strings.TrimSpace(string(image)) != "postgres:17.5" {
+		return time.Time{}, fmt.Errorf("unexpected PostgreSQL service %q: %v", image, err)
+	}
+	before, err := signalStore(ctx, s)
+	if err != nil {
+		return time.Time{}, err
+	}
+	restartDatabase(t, func() {
+		conn, err := net.DialTimeout("tcp", "127.0.0.1:5432", time.Second)
+		if err == nil {
+			conn.Close()
+			t.Fatal("PostgreSQL remained reachable")
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("expected PostgreSQL connection refusal: %v", err)
+		}
+	})
+	ready, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		after, err := signalStore(ready, s)
+		if err == nil {
+			if !after.After(before) {
+				return time.Time{}, fmt.Errorf("postmaster did not restart")
+			}
+			return after, nil
+		}
+		select {
+		case <-ready.Done():
+			return time.Time{}, fmt.Errorf("PostgreSQL recovery: %w", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func committedHistoryRestart(t *testing.T, ctx context.Context, c *cluster.Cluster, ns, out string, source, target client.Client) error {
 	s := rollingSample{ID: ns + "-000", RequestID: "commit-" + uuid.NewString()}
 	run, err := source.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID: s.ID, TaskQueue: ns, WorkflowExecutionTimeout: 3 * time.Minute,
@@ -166,7 +232,14 @@ func committedHistoryRestart(ctx context.Context, c *cluster.Cluster, ns, out st
 	}
 	before := c.PIDs()
 	stopping := time.Now().UnixMicro()
-	if os.Getenv("ROLLING_CRASH") == "1" {
+	postgres := os.Getenv("ROLLING_POSTGRES") == "1"
+	var postmaster time.Time
+	if postgres {
+		postmaster, err = restartSignalStore(t, ctx, &s)
+		if err != nil {
+			return err
+		}
+	} else if os.Getenv("ROLLING_CRASH") == "1" {
 		if _, err := verifiedExecutable(before["history"], cluster.Rust); err != nil {
 			return err
 		}
@@ -192,8 +265,13 @@ func committedHistoryRestart(ctx context.Context, c *cluster.Cluster, ns, out st
 	}
 	after := c.PIDs()
 	for role, pid := range before {
-		if (pid != after[role]) != (role == "history") {
+		if (pid != after[role]) != (role == "history" && !postgres) {
 			return fmt.Errorf("unexpected process transition %v -> %v", before, after)
+		}
+		if postgres {
+			if _, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err != nil {
+				return err
+			}
 		}
 	}
 	reloaded := rollingSample{ID: s.ID, Run: s.Run}
@@ -209,6 +287,12 @@ func committedHistoryRestart(ctx context.Context, c *cluster.Cluster, ns, out st
 		return err
 	}
 	ack := time.Now().UnixMicro()
+	if postgres {
+		current, err := signalStore(ctx, &s)
+		if err != nil || !current.Equal(postmaster) {
+			return fmt.Errorf("unexpected post-retry store %v: %v", current, err)
+		}
+	}
 	// Keep the run open until both sends finish, regardless of restart duration.
 	w := worker.New(target, ns, worker.Options{})
 	w.RegisterWorkflow(rollingWorkflow)
@@ -219,7 +303,11 @@ func committedHistoryRestart(ctx context.Context, c *cluster.Cluster, ns, out st
 	if err := s.verifyOutcome(ctx, target, 4000000, 180000000); err != nil {
 		return err
 	}
-	fmt.Printf("history-restart old=%d new=%d event=%d signals=%d\n", before["history"], after["history"], s.CommittedEvent, s.Signals)
+	if postgres {
+		fmt.Printf("postgres-restart history=%d event=%d signals=%d postmaster=%s\n", after["history"], s.CommittedEvent, s.Signals, postmaster)
+	} else {
+		fmt.Printf("history-restart old=%d new=%d event=%d signals=%d\n", before["history"], after["history"], s.CommittedEvent, s.Signals)
+	}
 	data, err := json.Marshal(map[string]any{"sample": s, "stopping": stopping, "reloaded": reloaded.ObservedUS, "ack": ack})
 	if err != nil {
 		return err
@@ -346,6 +434,16 @@ func TestFrontendRollingLoad(t *testing.T) {
 	frontendRollingFixture(t, false)
 }
 
+func TestFrontendCommittedPostgresRestart(t *testing.T) {
+	if os.Getenv("ROLLING_POSTGRES") != "1" || os.Getenv("ROLLING_COMMIT") != "1" || os.Getenv("ROLLING_VETH") != "1" {
+		t.Skip("dedicated PostgreSQL restart fixture")
+	}
+	if os.Getenv("ROLLING_HISTORY") == "1" || os.Getenv("ROLLING_CRASH") == "1" {
+		t.Fatal("cannot combine PostgreSQL and History restarts")
+	}
+	frontendRollingFixture(t, true)
+}
+
 func TestFrontendCommittedHistoryRestart(t *testing.T) {
 	if os.Getenv("ROLLING_HISTORY") != "1" || os.Getenv("ROLLING_COMMIT") != "1" || os.Getenv("ROLLING_VETH") != "1" {
 		t.Skip("dedicated History restart fixture")
@@ -387,7 +485,7 @@ func frontendRollingFixture(t *testing.T, restart bool) {
 	check(err)
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	impl := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Go}
-	if restart && os.Getenv("ROLLING_CRASH") == "1" {
+	if restart && (os.Getenv("ROLLING_CRASH") == "1" || (os.Getenv("ROLLING_POSTGRES") == "1" && (pair == "c" || pair == "d"))) {
 		impl["history"] = cluster.Rust
 	}
 	c, err := cluster.Start(ctx, cluster.Config{
@@ -445,7 +543,7 @@ func frontendRollingFixture(t *testing.T, restart bool) {
 		if pair == "b" || pair == "d" {
 			source, target = nextSDK, goSDK
 		}
-		check(committedHistoryRestart(ctx, c, ns, out, source, target))
+		check(committedHistoryRestart(t, ctx, c, ns, out, source, target))
 		_, err = verifiedExecutable(cmd.Process.Pid, candidate)
 		check(err)
 		return
