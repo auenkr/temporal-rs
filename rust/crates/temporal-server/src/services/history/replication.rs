@@ -205,7 +205,32 @@ impl Receiver {
             .await
             .map_err(|e| Error::unavailable(e.to_string()))?;
         let mut progress = Progress::default();
-        while let Some(message) = call.responses.next().await {
+        let sync_interval = keys::REPLICATION_STREAM_SYNC_STATUS_DURATION
+            .get(&self.config)
+            .get();
+        if sync_interval.is_zero() {
+            return Err(Error::invalid_argument("zero replication status interval"));
+        }
+        // Go's sender monitors incoming status even when no batch arrives.
+        // Only repeat the last successfully sent, fully committed lane state.
+        let mut committed: Option<StreamWorkflowReplicationMessagesRequest> = None;
+        loop {
+            let message = tokio::select! {
+                message = call.responses.next() => message,
+                _ = tokio::time::sleep(sync_interval), if committed.is_some() => {
+                    if !shard.is_valid() {
+                        return Err(Error::unavailable("replication shard closed"));
+                    }
+                    if let Some(request) = &committed {
+                        call.requests
+                            .send(request.clone())
+                            .await
+                            .map_err(|_| Error::unavailable("replication stream closed"))?;
+                    }
+                    continue;
+                }
+            };
+            let Some(message) = message else { break };
             let message = message.map_err(|e| Error::unavailable(e.to_string()))?;
             let Some(Messages(batch)) = message.attributes else {
                 return Err(Error::invalid_argument("missing replication messages"));
@@ -415,9 +440,10 @@ impl Receiver {
                     attributes: Some(Sync(state)),
                 };
                 call.requests
-                    .send(request)
+                    .send(request.clone())
                     .await
                     .map_err(|_| Error::unavailable("replication stream closed"))?;
+                committed = Some(request);
             }
         }
         Ok(())

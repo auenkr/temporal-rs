@@ -52,6 +52,12 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 		return err
 	}
 	var received atomic.Bool
+	started := time.Now()
+	if r.lag != nil {
+		upDeadline, _ := up.Context().Deadline()
+		downDeadline, _ := down.Context().Deadline()
+		fmt.Printf("heartbeat deadlines upstream=%v downstream=%v\n", upDeadline, downDeadline)
+	}
 	go func() {
 		first := true
 		for {
@@ -64,6 +70,9 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 				return
 			}
 			ack := req.GetSyncReplicationState().GetInclusiveLowWatermark()
+			if r.lag != nil {
+				fmt.Printf("heartbeat status elapsed=%v ack=%d held=%d\n", time.Since(started), ack, r.last.Load())
+			}
 			if id := r.last.Load(); r.dropAck && id > 0 && ack > id {
 				fmt.Printf("dropping reverse ACK %d for task %d\n", ack, id)
 				r.ack.Store(ack)
@@ -76,6 +85,9 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 				}
 				cancel()
 				return
+			}
+			if id := r.last.Load(); r.lag != nil && id > 0 && ack <= id && ack >= r.startAck.Load() {
+				r.lag.idle.Add(1)
 			}
 			if id := r.startID.Load(); id > 0 && ack > id {
 				r.startAck.CompareAndSwap(0, ack)
@@ -98,6 +110,9 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 	var winning *history.History
 	for {
 		resp, err := up.Recv()
+		if err != nil && r.lag != nil {
+			fmt.Printf("heartbeat upstream ended elapsed=%v context=%v downstream=%v err=%v\n", time.Since(started), ctx.Err(), down.Context().Err(), err)
+		}
 		if err == io.EOF && r.ack.Load() > r.last.Load() && r.last.Load() > 0 {
 			return nil
 		}

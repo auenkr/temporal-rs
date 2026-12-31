@@ -24,6 +24,7 @@ type heartbeatLag struct {
 	run     atomic.Pointer[common.WorkflowExecution]
 	held    chan time.Time
 	release chan struct{}
+	idle    atomic.Int64
 }
 
 func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, clients []hs.HistoryServiceClient, relay *gapRelay, name, ns string,
@@ -51,7 +52,7 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		}
 	}
 	out := &adminRound{ctx: ctx, workflow: req.WorkflowId, checkpoint: true, ready: make(chan struct{}), done: make(chan error, 1)}
-	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-delayed" {
+	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-delayed" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-delayed-20" {
 		out.lag = &heartbeatLag{held: make(chan time.Time, 1), release: make(chan struct{})}
 	}
 	if err := open(relay.adminRounds, out); err != nil {
@@ -80,8 +81,7 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		HeartbeatTimeout: durationpb.New(20 * time.Second), StartToCloseTimeout: durationpb.New(time.Minute), ScheduleToCloseTimeout: durationpb.New(100 * time.Second),
 		RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(2 * time.Second), BackoffCoefficient: 1, MaximumAttempts: 2},
 	}
-	if out.lag != nil {
-		// Keep the held response inside a single live stream's idle window.
+	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-delayed" {
 		attrs.HeartbeatTimeout = durationpb.New(12 * time.Second)
 	}
 	schedule := &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs}}
@@ -212,6 +212,9 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 	if lag := out.lag; lag != nil {
 		if out.ack.Load() != 0 || !progress.LastHeartbeatUpdateTime.AsTime().After(prior.LastHeartbeatUpdateTime.AsTime()) {
 			return fmt.Errorf("replacement progress did not precede delayed ACK")
+		}
+		if os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-delayed-20" && lag.idle.Load() < 2 {
+			return fmt.Errorf("missing repeated committed status during hold: %d", lag.idle.Load())
 		}
 		close(lag.release)
 		fmt.Printf("released old task %d after checkpoint 3 at %v\n", out.last.Load(), progress.LastHeartbeatUpdateTime.AsTime())
