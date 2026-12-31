@@ -58,3 +58,30 @@ replay. This samples the durable source reader at each receiver boundary
 and after recovery. It does not restart the source or simulate permanent
 loss. The fixture shortens shard write intervals on disposable Actions
 PostgreSQL. No service or branch-validation change was needed.
+
+## Sequential source and receiver crashes with event 3 withheld
+
+[Focused Actions 53051296085](https://github.com/auenkr/temporal-rs/actions/runs/53051296085)
+passed at `a1f851906` from `2074b49bd`. Enable `restart` and `source_restart`
+in the manual workflow for this pair. The fixture holds each receiver's
+retry after checking next event 3 and version tip 2. Kill source History,
+read the durable reader offline, then start only its replacement. Require
+the replacement to return the same complete event 3 page through active
+Frontend and acquire a higher shard range ID before killing the receiver.
+The cached retry is discarded. Each replacement receiver must fetch again.
+The source and receiver are never intentionally down together.
+
+- Pinned Go on both sides kept the inclusive reader at 1048597, equal to
+  the blocked task ID and therefore still eligible for replay.
+- Go → Rust → Go source with Rust → Go → Rust receiver kept the reader at
+  1048612 for blocked task 1048620. Both offline samples and both reopened
+  samples matched the original reader in each lane.
+- Both source ranges advanced 1 → 2 → 3. Neither lane reported a covering
+  wire acknowledgement before release. After four fetches and release,
+  both persisted and wire positions reached 3145728. This is a queue
+  position, not an event count. Both lanes checked predecessor and successor
+  histories and mutable state again after each of two duplicate deliveries.
+
+No Rust correction was indicated. These are boundary samples of the
+source reader with a live relay and isolated PostgreSQL databases. They
+do not establish behavior under simultaneous process loss or permanent gaps.
