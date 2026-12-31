@@ -128,7 +128,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW:
 			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
-			activityClose := len(want.Events) == 6 && want.Events[4].GetActivityTaskScheduledEventAttributes() != nil
+			activityClose := len(want.Events) >= 6 && int64(len(want.Events)-5) == state.ExecutionInfo.ActivityCount && want.Events[4].GetActivityTaskScheduledEventAttributes() != nil
 			if !activityClose && len(want.Events) != 2 && len(want.Events) != 3 && len(want.Events) != 5 {
 				return fmt.Errorf("unexpected termination length %d", len(want.Events))
 			}
@@ -166,26 +166,38 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
-	backoff := tail == "activity-backoff"
+	mixed := tail == "activity-mixed"
+	backoff := tail == "activity-backoff" || mixed
 	if backoff || tail == "activity-pending" || tail == "activity-started" || tail == "activity-retried" {
-		attempt := map[string]int32{"activity-started": 1, "activity-retried": 2, "activity-backoff": 1}[tail]
-		run, events, err := closedActivitySnapshot(local, active, name, ns, attempt, backoff)
+		attempt := map[string]int32{"activity-started": 1, "activity-retried": 2, "activity-backoff": 1, "activity-mixed": 1}[tail]
+		count := 1
+		if mixed {
+			count = 3
+		}
+		run, events, err := closedActivitySnapshot(local, active, name, ns, attempt, backoff, count)
 		if err != nil {
 			return err
 		}
 		state, err := read(ctx, source, run)
 		pending := state.GetActivityInfos()[5]
-		if err != nil || state.GetExecutionInfo().GetActivityCount() != 1 || len(state.ActivityInfos) != 1 || pending.GetScheduledEventId() != 5 ||
+		if err != nil || state.GetExecutionInfo().GetActivityCount() != int64(count) || len(state.ActivityInfos) != count || pending.GetScheduledEventId() != 5 ||
 			pending.ScheduledEventBatchId != 4 || pending.ActivityId != run.RunId || pending.RetryMaximumAttempts != 3 ||
 			(attempt == 0 && (pending.Attempt != 1 || pending.StartedEventId != 0 || pending.TimerTaskStatus != 0)) ||
-			(backoff && (pending.Attempt != 2 || pending.StartedEventId != 0 || pending.StartVersion != 0 || pending.StartedTime != nil || pending.StartedClock != nil || pending.RequestId != "" || pending.TimerTaskStatus&^4 != 0 || !pending.ScheduledTime.AsTime().After(events.Events[5].EventTime.AsTime()))) ||
+			(backoff && (pending.Attempt != 2 || pending.StartedEventId != 0 || pending.StartVersion != 0 || pending.StartedTime != nil || pending.StartedClock != nil || pending.RequestId != "" || pending.TimerTaskStatus&^4 != 0 || !pending.ScheduledTime.AsTime().After(events.Events[4+count].EventTime.AsTime()))) ||
 			(attempt > 0 && !backoff && (pending.Attempt != attempt || pending.StartedEventId != server.TransientEventID || pending.StartedTime == nil)) ||
 			(attempt > 0 && (pending.LastHeartbeatUpdateTime == nil || !proto.Equal(pending.LastHeartbeatDetails, activityBeat(run, attempt)) || pending.StartedIdentity == "" || pending.RetryLastWorkerIdentity != pending.StartedIdentity)) ||
 			(attempt == 1 && !backoff && (pending.RetryLastFailure != nil || pending.LastAttemptCompleteTime != nil)) ||
 			((attempt == 2 || backoff) && (pending.LastAttemptCompleteTime == nil || pending.RetryLastFailure.GetApplicationFailureInfo().GetType() != "Transient" || pending.RetryLastFailure.Message != run.RunId)) {
 			return fmt.Errorf("unexpected source activity: %v %v", pending, err)
 		}
-		fmt.Printf("source pending activity: %v\n", pending)
+		if mixed {
+			running, queued := state.ActivityInfos[6], state.ActivityInfos[7]
+			if running.GetActivityId() != run.RunId+"-running" || running.StartedEventId != server.TransientEventID || running.Attempt != 1 || running.RetryLastFailure != nil || !proto.Equal(running.LastHeartbeatDetails, activityBeat(run, 6)) ||
+				queued.GetActivityId() != run.RunId+"-queued" || queued.Attempt != 1 || queued.StartedEventId != 0 || queued.LastHeartbeatDetails != nil || queued.RetryLastFailure != nil {
+				return fmt.Errorf("unexpected mixed progress: %v", state.ActivityInfos)
+			}
+		}
+		fmt.Printf("source pending activities: %v\n", state.ActivityInfos)
 		db := &workerCluster{restoreCluster: standby}
 		if _, err := db.sql(ctx, `CREATE TABLE activity_work(kind text, data bytea);
 CREATE FUNCTION observe_activity_work() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -201,7 +213,7 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				"batch":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].ScheduledEventBatchId++ },
 				"started": func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].StartedEventId = 6 },
 				"attempt": func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].Attempt = 4 },
-				"extra":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[7] = bad.ActivityInfos[5] },
+				"extra":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[9] = bad.ActivityInfos[5] },
 				"queue":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].TaskQueue += "-wrong" },
 				"beat": func(bad *pb.WorkflowMutableState) {
 					bad.ActivityInfos[5].LastHeartbeatUpdateTime = bad.ActivityInfos[5].FirstScheduledTime
@@ -214,6 +226,13 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				mutations["timer"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].TimerTaskStatus |= 1 }
 				mutations["failure"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].RetryLastFailure = nil }
 				mutations["request"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].RequestId = uuid.NewString() }
+			}
+			if mixed {
+				mutations["missing"] = func(bad *pb.WorkflowMutableState) { delete(bad.ActivityInfos, 6) }
+				mutations["duplicate"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[7].ActivityId = pending.ActivityId }
+				mutations["queued"] = func(bad *pb.WorkflowMutableState) {
+					bad.ActivityInfos[7].LastHeartbeatDetails = pending.LastHeartbeatDetails
+				}
 			}
 			for label, mutate := range mutations {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
@@ -230,7 +249,11 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		for replay := range 2 {
 			if replay == 1 && rustReceiver {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
-				bad.ActivityInfos[5].ActivityId = uuid.NewString()
+				if mixed {
+					bad.ActivityInfos[6].LastHeartbeatDetails = pending.LastHeartbeatDetails
+				} else {
+					bad.ActivityInfos[5].ActivityId = uuid.NewString()
+				}
 				if err := send(bad); status.Code(err) != codes.InvalidArgument {
 					return fmt.Errorf("expected changed activity replay rejection: %v", err)
 				}
@@ -242,8 +265,13 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				return err
 			}
 			stored, err := read(ctx, target, run)
-			if err != nil || stored.GetExecutionInfo().GetActivityCount() != 1 || len(stored.ActivityInfos) != 1 || !proto.Equal(stored.ActivityInfos[5], pending) || relay.stateReads.Load() != before+1 {
-				return fmt.Errorf("activity replay mismatch: %v want %v: %v", stored.GetActivityInfos(), pending, err)
+			if err != nil || stored.GetExecutionInfo().GetActivityCount() != int64(count) || len(stored.ActivityInfos) != count || relay.stateReads.Load() != before+1 {
+				return fmt.Errorf("activity replay mismatch: %v want %v: %v", stored.GetActivityInfos(), state.ActivityInfos, err)
+			}
+			for id, expected := range state.ActivityInfos {
+				if !proto.Equal(stored.ActivityInfos[id], expected) {
+					return fmt.Errorf("activity %d: got %v want %v", id, stored.ActivityInfos[id], expected)
+				}
 			}
 		}
 		rows, err := db.sql(ctx, `SELECT kind,encode(data,'hex') FROM activity_work`)
@@ -2091,7 +2119,7 @@ func activityBeat(run *common.WorkflowExecution, attempt int32) *common.Payloads
 	return &common.Payloads{Payloads: []*common.Payload{{Data: []byte(fmt.Sprintf("%s:%d", run.RunId, attempt))}}}
 }
 
-func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, ns string, attempts int32, backoff bool) (*common.WorkflowExecution, *history.History, error) {
+func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, ns string, attempts int32, backoff bool, count int) (*common.WorkflowExecution, *history.History, error) {
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "activity-snapshot-")
 	started, err := active.workflow.StartWorkflowExecution(ctx, req)
@@ -2118,6 +2146,15 @@ func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, n
 	if backoff {
 		attrs.RetryPolicy.InitialInterval = durationpb.New(15 * time.Second)
 	}
+	if count == 3 {
+		for _, suffix := range []string{"-running", "-queued"} {
+			extra := proto.Clone(commands[0]).(*command.Command)
+			schedule := extra.GetScheduleActivityTaskCommandAttributes()
+			schedule.ActivityId += suffix
+			schedule.TaskQueue.Name += suffix
+			commands = append(commands, extra)
+		}
+	}
 	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands}); err != nil {
 		return nil, nil, err
 	}
@@ -2136,14 +2173,24 @@ func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, n
 			}
 		}
 	}
+	if count == 3 {
+		queue := commands[1].GetScheduleActivityTaskCommandAttributes().TaskQueue
+		poll, err := active.workflow.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: queue, Identity: req.Identity})
+		if err != nil || !proto.Equal(poll.GetWorkflowExecution(), run) || poll.ActivityId != run.RunId+"-running" {
+			return nil, nil, fmt.Errorf("mixed activity poll: %v %v", poll, err)
+		}
+		if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: poll.TaskToken, Identity: req.Identity, Details: activityBeat(run, 6)}); err != nil {
+			return nil, nil, err
+		}
+	}
 	if attempts > 0 {
 		if _, err := active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Identity: req.Identity}); err != nil {
 			return nil, nil, err
 		}
 	}
 	events, err := fullLocalHistory(ctx, active.workflow, name, run)
-	if err != nil || len(events.GetEvents()) != 6 || events.Events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != run.RunId ||
-		(attempts == 0 && events.Events[5].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4) || (attempts > 0 && events.Events[5].GetWorkflowExecutionTerminatedEventAttributes() == nil) {
+	if err != nil || len(events.GetEvents()) != 5+count || events.Events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != run.RunId ||
+		(attempts == 0 && events.Events[5].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4) || (attempts > 0 && events.Events[4+count].GetWorkflowExecutionTerminatedEventAttributes() == nil) {
 		return nil, nil, fmt.Errorf("unexpected closed activity history: %v %v", events, err)
 	}
 	return run, events, nil

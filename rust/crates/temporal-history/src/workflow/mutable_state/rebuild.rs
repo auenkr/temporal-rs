@@ -106,11 +106,12 @@ impl MutableState {
                 && event.event_type() == EventType::ActivityTaskScheduled
             {
                 self.apply_activity_task_scheduled(batch_id, event)?;
-                if let Some(row) = snapshot.activity_infos.get(&event.event_id)
-                    && (row.started_event_id == crate::constants::TRANSIENT_EVENT_ID
-                        || row.attempt > 1)
-                {
+                if let Some(row) = snapshot.activity_infos.get(&event.event_id) {
                     self.pending.change_activity(event.event_id, |activity| {
+                        activity.timer_task_status = row.timer_task_status;
+                        if row.started_event_id == 0 && row.attempt == 1 {
+                            return;
+                        }
                         activity.attempt = row.attempt;
                         activity.scheduled_time = row.scheduled_time;
                         activity.started_event_id = row.started_event_id;
@@ -125,7 +126,6 @@ impl MutableState {
                         activity.last_attempt_complete_time = row.last_attempt_complete_time;
                         activity.retry_last_worker_identity =
                             row.retry_last_worker_identity.clone();
-                        activity.timer_task_status = row.timer_task_status;
                         activity.stamp = row.stamp;
                     })?;
                 }
