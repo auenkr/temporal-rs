@@ -102,3 +102,29 @@ at 12 in batch 11 and the former owner at 9 in batch 8. This verifies
 application-level agreement after worker completion. Forward replication
 remains held, so cross-cluster history convergence and stream reconnect
 replay of the sibling are outside this check.
+
+## Reconnect and full current-history convergence
+
+Select `update-reconnect`. After separately acknowledging the v2 start,
+the relay observes the reader's ACK for the displaced close but cancels
+the stream before forwarding that ACK. A replacement Admin stream must
+receive the same source task ID and closing events, acknowledge beyond
+that ID and leave the stored version histories unchanged.
+
+[Baseline](https://github.com/auenkr/temporal-rs/actions/runs/52961007528)
+passed reconnect in all four pairings. Both Rust passive receivers rejected
+v11 event 8 because the displaced v2 suffix contained an update response.
+814dc49cb permits a linked task completion, update result and workflow
+close to be superseded by failure and reschedule of the same task. It checks
+the stored completion pointer and requires the rebuilt shared prefix to
+contain the matching update ID and acceptance event before applying failure.
+The active namespace RPC restriction remains intact.
+
+[Verification](https://github.com/auenkr/temporal-rs/actions/runs/52962047933)
+passed all four Go/Rust combinations. The reverse reconnect uses the live
+stream. Forward catch-up uses direct ReplicateEventsV2 on the passive peer
+for v11 batches 8–9, 10 and 11–13, twice. Both passes require exact equality
+with the contiguous 13-event winning history. Both databases point to one
+completion at 12 in batch 11 for acceptance 5. Current-run polls agree,
+stale v1 and demoted v2 completions fail, and the v11 duplicate is rejected.
+Automatic forward stream scheduling was not exercised.
