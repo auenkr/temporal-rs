@@ -1,5 +1,28 @@
 # Closed snapshots with a pending activity
 
+## Continue-As-New with run-local progress
+
+Dispatch `history-state-backfill.yml` with `cancellation=activity-chain`.
+Each run uses the workflow ID as its activity ID and schedules at event 5
+in batch 4. The worker sees no inherited heartbeat, then heartbeats the
+run ID. A second workflow task (6–8) continues as new or completes at 9.
+Both senders retain distinct start request UUIDs and heartbeat details in
+each closed run. Activity and schedule IDs alone cannot identify progress.
+
+Rust checks the closing task and successor ID against history, requires
+workflow initiation on successors and keeps existing predecessor and
+current-owner checks. Only the completed tail becomes current. This path
+requires one transiently started activity with heartbeat, no cancellation,
+and no workflow retries, cron, child, fork or mixed operations.
+
+[Focused run 52893050520](https://github.com/auenkr/temporal-rs/actions/runs/52893050520)
+at `2285d0713` passed 26 Rust tests and all four peer pairs. Each pair ran
+both two-run orders and all six three-run permutations (22 distinct runs).
+Duplicate and stale deliveries preserved ownership, exact history, branch
+and full per-run ActivityInfo with one fetch per run. Each Rust receiver
+rejected all eight substitutions of a successor heartbeat on predecessor
+replay. Standby insert triggers saw no activity transfer, retry or timeout.
+
 ## Cancellation requested in the closing task
 
 Dispatch `history-state-backfill.yml` with `cancellation=activity-cancel`.
