@@ -403,7 +403,7 @@ impl Chain {
             )
             .await?;
         call.claims = claims;
-        default_start_id(request);
+        default_request_ids(request, &mut call.extensions);
         let request = &*request;
 
         let (waited, result) = self
@@ -595,10 +595,27 @@ fn certificate(extensions: &Extensions) -> Option<&[u8]> {
         .map(|certificate| &*certificate.0)
 }
 
-/// Handler attempts clone the message. Generate a missing start ID once after
-/// authorization so a lost reply cannot turn a retry into another signal.
-fn default_start_id(request: &mut dyn ApiRequest) {
+/// Go validates caller-supplied update IDs before generating a missing one.
+/// Keep the fallback separate from the input until that validation has run.
+#[derive(Clone, Copy)]
+pub(crate) struct GeneratedUpdateId(pub uuid::Uuid);
+
+/// Handler attempts clone the message. Generate IDs once after authorization
+/// so a lost reply cannot turn an internal retry into another signal or update.
+fn default_request_ids(request: &mut dyn ApiRequest, extensions: &mut Extensions) {
     use temporal_proto::temporal::api::workflowservice::v1 as wf;
+    use wf::execute_multi_operation_request::operation::Operation;
+
+    let mut update_id = |request: &wf::UpdateWorkflowExecutionRequest| {
+        if request
+            .request
+            .as_ref()
+            .and_then(|r| r.meta.as_ref())
+            .is_some_and(|meta| meta.update_id.is_empty())
+        {
+            extensions.insert(GeneratedUpdateId(uuid::Uuid::new_v4()));
+        }
+    };
 
     let message = request as &mut dyn Any;
     let id = if let Some(start) = message.downcast_mut::<wf::StartWorkflowExecutionRequest>() {
@@ -607,6 +624,20 @@ fn default_start_id(request: &mut dyn ApiRequest) {
         message.downcast_mut::<wf::SignalWithStartWorkflowExecutionRequest>()
     {
         &mut signal.request_id
+    } else if let Some(update) = message.downcast_ref::<wf::UpdateWorkflowExecutionRequest>() {
+        update_id(update);
+        return;
+    } else if let Some(multi) = message.downcast_mut::<wf::ExecuteMultiOperationRequest>() {
+        let [start, update] = multi.operations.as_mut_slice() else {
+            return;
+        };
+        let (Some(Operation::StartWorkflow(start)), Some(Operation::UpdateWorkflow(update))) =
+            (&mut start.operation, &update.operation)
+        else {
+            return;
+        };
+        update_id(update);
+        &mut start.request_id
     } else {
         return;
     };

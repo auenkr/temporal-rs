@@ -100,6 +100,7 @@ impl WorkflowHandler {
     /// missing on a request that is part of another one.
     async fn prepare_update(
         &self,
+        context: &Context,
         namespace: &str,
         request: &mut UpdateWorkflowExecutionRequest,
     ) -> Result<(), ServiceError> {
@@ -117,7 +118,11 @@ impl WorkflowHandler {
             update.propagated_nexus_serialization_context.as_ref(),
         )?;
         if meta.update_id.is_empty() {
-            meta.update_id = Uuid::new_v4().to_string();
+            meta.update_id = context
+                .extensions
+                .get::<crate::chain::GeneratedUpdateId>()
+                .map_or_else(Uuid::new_v4, |id| id.0)
+                .to_string();
         }
         let Some(input) = &update.input else {
             return Err(errors::update_input_not_set());
@@ -155,7 +160,7 @@ impl WorkflowHandler {
         mut request: UpdateWorkflowExecutionRequest,
     ) -> Result<UpdateWorkflowExecutionResponse, Status> {
         let namespace = request.namespace.clone();
-        self.prepare_update(&namespace, &mut request).await?;
+        self.prepare_update(&context, &namespace, &mut request).await?;
         let namespace_id = self.namespace_id(&namespace).await?;
         record_update(&context, &request);
         let request = history::UpdateWorkflowExecutionRequest {
@@ -224,13 +229,14 @@ impl WorkflowHandler {
 
     async fn convert_update(
         &self,
+        context: &Context,
         (namespace, namespace_id): (&str, &str),
         mut request: UpdateWorkflowExecutionRequest,
     ) -> Result<history::UpdateWorkflowExecutionRequest, ServiceError> {
         if !request.namespace.is_empty() && request.namespace != namespace {
             return Err(errors::multi_operation_namespace_mismatch());
         }
-        self.prepare_update(namespace, &mut request).await?;
+        self.prepare_update(context, namespace, &mut request).await?;
         if !request.first_execution_run_id.is_empty() {
             return Err(errors::multi_operation_first_execution_run_id());
         }
@@ -269,7 +275,7 @@ impl WorkflowHandler {
         let same_workflow = execution.is_some_and(|e| e.workflow_id == workflow_id);
         let namespace = (request.namespace.as_str(), namespace_id.as_str());
         let start = self.convert_start(&context, namespace, start).await;
-        let mut update = self.convert_update(namespace, update).await;
+        let mut update = self.convert_update(&context, namespace, update).await;
         if start.is_ok() && update.is_ok() && !same_workflow {
             update = Err(errors::multi_operation_workflow_id_inconsistent());
         }

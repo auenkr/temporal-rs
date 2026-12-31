@@ -148,6 +148,39 @@ async fn start_ids_survive_handler_retries() {
     assert!(ids[4..].iter().all(|id| id == "caller"));
 }
 
+#[test]
+fn update_defaults_are_per_call_and_preserve_caller_input() {
+    use temporal_proto::temporal::api::{update::v1 as update, workflowservice::v1 as wf};
+
+    let mut request = wf::UpdateWorkflowExecutionRequest::default();
+    let mut absent = Extensions::default();
+    default_request_ids(&mut request, &mut absent);
+    assert!(request.request.is_none());
+    assert!(absent.get::<GeneratedUpdateId>().is_none());
+
+    request.request = Some(update::Request {
+        meta: Some(update::Meta::default()),
+        ..Default::default()
+    });
+    let original = request.clone();
+    let mut first = Extensions::default();
+    let mut second = Extensions::default();
+    default_request_ids(&mut request, &mut first);
+    default_request_ids(&mut request, &mut second);
+    assert_eq!(request, original);
+    assert_ne!(
+        first.get::<GeneratedUpdateId>().unwrap().0,
+        second.get::<GeneratedUpdateId>().unwrap().0
+    );
+
+    let meta = request.request.as_mut().unwrap().meta.as_mut().unwrap();
+    meta.update_id = "caller".into();
+    let mut supplied = Extensions::default();
+    default_request_ids(&mut request, &mut supplied);
+    assert!(supplied.get::<GeneratedUpdateId>().is_none());
+    assert_eq!(request.request.unwrap().meta.unwrap().update_id, "caller");
+}
+
 #[tokio::test(start_paused = true)]
 async fn repeats_calls_that_may_succeed() {
     let (chain, _) = Setup::default().chain();
