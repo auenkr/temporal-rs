@@ -36,6 +36,7 @@ impl ChasmRegistry for Workflows {
 
 pub(super) async fn visibility(
     shared: &Shared,
+    target: Option<(&str, super::ElasticsearchVisibility)>,
 ) -> Result<
     (
         Arc<dyn VisibilityManager>,
@@ -59,7 +60,7 @@ pub(super) async fn visibility(
         provider.clone(),
         "",
     ));
-    let params = ManagerParams {
+    let mut params = ManagerParams {
         attributes: SearchAttributeSources {
             types: provider.clone(),
             mappers: mappers.clone(),
@@ -78,12 +79,51 @@ pub(super) async fn visibility(
         shadow_read: keys::VISIBILITY_ENABLE_SHADOW_READ_MODE.get(config),
         secondary_writing_mode: keys::SECONDARY_VISIBILITY_WRITING_MODE.get(config),
     };
-    let manager = new_manager(&shared.config.persistence, &params, &limits)
-        .await
-        .map_err(|e| e.to_string())?;
+    let manager = if let Some((index, target)) = target {
+        params.attributes = target.attributes;
+        let primary = if shared
+            .config
+            .persistence
+            .visibility_store_config()
+            .sql
+            .is_some()
+        {
+            Some(
+                new_manager(&shared.config.persistence, &params, &limits)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let search = temporal_persistence_visibility::elasticsearch::new_workflow_manager(
+            index.into(),
+            target.processor,
+            target.ack_timeout,
+            target.http,
+            &params,
+            &limits,
+        )
+        .await;
+        if let Some(primary) = primary {
+            Arc::new(temporal_persistence_visibility::DualManager::new(
+                primary,
+                search,
+                limits.read_from_secondary.clone(),
+                limits.secondary_writing_mode.clone(),
+                limits.shadow_read.clone(),
+            )) as Arc<dyn VisibilityManager>
+        } else {
+            search
+        }
+    } else {
+        new_manager(&shared.config.persistence, &params, &limits)
+            .await
+            .map_err(|e| e.to_string())?
+    };
     let translator = temporal_validation::search_attributes::Translator {
-        provider,
-        mappers,
+        provider: params.attributes.types,
+        mappers: params.attributes.mappers,
         visibility: manager.clone(),
     };
     Ok((manager, translator))

@@ -13,3 +13,7 @@ sed -i '/^name = "temporal-frontend"$/,/^]$/ {
  / "prost-types",/a\ "reqwest",
 }' Cargo.lock
 cargo test --locked -p temporal-frontend --lib --no-run
+server=crates/temporal-server
+cp evals/elasticsearch_service.rs "$server/tests/startup/elasticsearch_service.rs"
+printf '\n#[path = "startup/elasticsearch_service.rs"]\nmod elasticsearch_service;\n' >> "$server/tests/startup.rs"
+cargo test --locked -p temporal-server --test startup --no-run

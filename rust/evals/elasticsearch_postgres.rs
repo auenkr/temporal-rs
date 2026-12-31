@@ -1,6 +1,6 @@
 // Appended to the workflow task test module only in the Actions checkout.
 impl Run {
-    pub(super) async fn postgres_run(seed: bool, settled: bool) -> Self {
+    pub(super) async fn postgres_run() -> Self {
         use temporal_persistence::{sql::SqlFactory, store::DataStoreFactory};
         let sql = temporal_config::Sql {
             plugin_name: "postgres12".into(),
@@ -46,7 +46,7 @@ impl Run {
             },
             polls: 0,
         };
-        if seed {
+        {
             for id in ["wf", "peer"] {
                 let started = Box::pin(run.api.start_workflow_execution(
                     api::StartWorkflowExecutionRequest {
@@ -72,23 +72,17 @@ impl Run {
             }
         }
         let tasks = run.persisted(Category::VISIBILITY).await;
-        if settled {
-            assert!(tasks.is_empty());
-            return run;
-        }
         assert_eq!(tasks.len(), 2);
         let wf = tasks
             .iter()
             .find(|t| t.workflow_key.workflow_id == "wf")
             .unwrap();
-        if seed {
+        {
             assert_eq!(run.execution.run_id, wf.workflow_key.run_id);
-        } else {
-            run.execution.run_id = wf.workflow_key.run_id.clone();
         }
         let ids: Vec<_> = tasks.iter().map(|t| t.task_id).collect();
         println!(
-            "PostgreSQL seed={seed} range={} tasks={ids:?} run={}",
+            "PostgreSQL seed=true range={} tasks={ids:?} run={}",
             run._shard.range_id(),
             run.execution.run_id
         );
@@ -112,8 +106,5 @@ impl Run {
             .into_iter()
             .map(|row| crate::tasks::serialization::deserialize(category, &row.blob).unwrap())
             .collect()
-    }
-    pub(super) fn visibility_shard(&self) -> Arc<dyn ShardContext> {
-        self._shard.clone()
     }
 }
