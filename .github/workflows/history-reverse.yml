@@ -1,7 +1,7 @@
 name: History reverse pagination
 on:
   push:
-    branches: [wip/history-reverse-paired, wip/m2-history-cursors, t3/appointy-history-reverse-pagination]
+    branches: [wip/history-reverse-paired, wip/m2-history-cursors]
   workflow_dispatch:
 permissions:
   contents: read
