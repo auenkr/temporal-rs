@@ -155,7 +155,7 @@ func TestWorkerRecovery(t *testing.T) {
 			if len(page.NextPageToken) == 0 {
 				return found
 			}
-			req.NextPageToken  = page.NextPageToken
+			req.NextPageToken = page.NextPageToken
 		}
 	}
 	credit := func(x pair) {
