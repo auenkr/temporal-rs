@@ -2,6 +2,10 @@ name: Isolated deployment provider
 on:
   workflow_dispatch:
     inputs:
+      equal_acks:
+        description: Compare serialized and buffered equal-size propagation acknowledgements
+        type: boolean
+        default: false
       versioned_current:
         description: Replace the ramp while a third build remains current and pinned
         type: boolean
@@ -34,6 +38,10 @@ permissions:
   contents: read
 jobs:
   lifecycle:
+    strategy:
+      fail-fast: false
+      matrix:
+        schedule: ${{ fromJSON(inputs.equal_acks && '["serial","collision"]' || '["normal"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -56,9 +64,10 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       DEPLOYMENT_PINNED: ${{ inputs.pinned && '1' || '0' }}
-      DEPLOYMENT_VERSIONED_CURRENT: ${{ inputs.versioned_current && '1' || '0' }}
-      DEPLOYMENT_DEMOTION: ${{ (inputs.demotion || inputs.replace_ramp || inputs.versioned_current) && '1' || '0' }}
-      DEPLOYMENT_REPLACE_RAMP: ${{ (inputs.replace_ramp || inputs.versioned_current) && '1' || '0' }}
+      DEPLOYMENT_ACK_SCHEDULE: ${{ matrix.schedule }}
+      DEPLOYMENT_VERSIONED_CURRENT: ${{ (inputs.versioned_current || inputs.equal_acks) && '1' || '0' }}
+      DEPLOYMENT_DEMOTION: ${{ (inputs.demotion || inputs.replace_ramp || inputs.versioned_current || inputs.equal_acks) && '1' || '0' }}
+      DEPLOYMENT_REPLACE_RAMP: ${{ (inputs.replace_ramp || inputs.versioned_current || inputs.equal_acks) && '1' || '0' }}
       DEPLOYMENT_EVICTION: ${{ inputs.eviction && '1' || '0' }}
       DEPLOYMENT_CONTROLLER_RESTART: ${{ inputs.interrupt && '0' || '1' }}
       DEPLOYMENT_DELETE: '1'
@@ -102,7 +111,21 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          go build -o "$GO_SERVER" ./cmd/server
+          flags=()
+          if [[ "$DEPLOYMENT_ACK_SCHEDULE" != normal ]]; then
+            api="$PWD/service/history/api"
+            sed '/namespaceEntry, err := api.GetActiveNamespace/i\	defer api.EvalAckCompletion(ctx, token.WorkflowId, request.Commands, \&retError)()' "$api/respondworkflowtaskcompleted/api.go" > "$RESULTS/completion.go"
+            sed '/namespaceEntry, err := api.GetActiveNamespace/i\	defer api.EvalAckSignal(ctx, req.SignalRequest, \&retError)()' "$api/signalworkflow/api.go" > "$RESULTS/signal.go"
+            cp ../evals/worker/testdata/deployment_ack_gate.go "$RESULTS/gate.go"
+            gofmt -w "$RESULTS/gate.go"
+            jq -n --arg api "$api" --arg out "$RESULTS" '{"Replace":{
+              ($api+"/respondworkflowtaskcompleted/api.go"):($out+"/completion.go"),
+              ($api+"/signalworkflow/api.go"):($out+"/signal.go"),
+              ($api+"/eval_ack_gate.go"):($out+"/gate.go")
+            }}' > "$RESULTS/overlay.json"
+            flags=(-overlay "$RESULTS/overlay.json")
+          fi
+          go build "${flags[@]}" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
@@ -128,7 +151,18 @@ jobs:
               fi
               grep -F "verified demotion signal=1 received=1 revision=$revision drained=true" "$RESULTS/provider.log"
               if [[ "$DEPLOYMENT_REPLACE_RAMP" == 1 ]]; then
-                grep -F "verified replacement ramp=25->50 writes=$revision acknowledgements=2 pinned=1->0" "$RESULTS/provider.log"
+                local writes="$revision"
+                if [[ "$DEPLOYMENT_ACK_SCHEDULE" != normal ]]; then
+                  writes=2
+                  grep -F "verified equal acknowledgements schedule=$DEPLOYMENT_ACK_SCHEDULE" "$RESULTS/provider.log"
+                  grep -F 'ack-gate passed next' "$RESULTS"/02-history-go.log
+                  grep -F 'ack-gate passed build' "$RESULTS"/02-history-go.log
+                  if [[ "$DEPLOYMENT_ACK_SCHEDULE" == collision ]]; then
+                    grep -F 'ack-gate passed buffered' "$RESULTS"/02-history-go.log
+                  fi
+                  if grep -F 'ack-gate failed' "$RESULTS"/02-history-go.log; then exit 1; fi
+                fi
+                grep -F "verified replacement ramp=25->50 writes=$writes acknowledgements=2 pinned=1->0" "$RESULTS/provider.log"
               fi
               return
             fi
@@ -176,15 +210,15 @@ jobs:
             done
           done
       - name: Replay captured deployment histories with the Rust registry
-        if: inputs.eviction || inputs.demotion || inputs.replace_ramp || inputs.versioned_current
+        if: inputs.eviction || inputs.demotion || inputs.replace_ramp || inputs.versioned_current || inputs.equal_acks
         working-directory: rust
         run: |
           set -eo pipefail
           cat evals/deployment_eviction.rs >> crates/temporal-worker/src/deployment/workflow.rs
           cargo test -p temporal-worker --locked --features sdk --lib replay_eviction_histories -- --nocapture | tee "$RESULTS/replay.log"
-          test "$(grep -c '^replayed ' "$RESULTS/replay.log")" = ${{ inputs.versioned_current && 8 || inputs.replace_ramp && 6 || inputs.demotion && 4 || inputs.interrupt && 8 || 6 }}
+          test "$(grep -c '^replayed ' "$RESULTS/replay.log")" = ${{ matrix.schedule == 'serial' && 12 || matrix.schedule == 'collision' && 10 || inputs.versioned_current && 8 || inputs.replace_ramp && 6 || inputs.demotion && 4 || inputs.interrupt && 8 || 6 }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: deployment-provider
+          name: ${{ inputs.equal_acks && format('deployment-provider-{0}', matrix.schedule) || 'deployment-provider' }}
           path: results

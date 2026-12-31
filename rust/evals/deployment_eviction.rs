@@ -8,7 +8,12 @@ async fn replay_eviction_histories() {
     for owner in ["go", "rust"] {
         let namespace = std::fs::read_to_string(root.join(format!("{owner}-go/namespace"))).unwrap();
         let demotion = std::env::var("DEPLOYMENT_DEMOTION").as_deref() == Ok("1");
-        let count = if std::env::var("DEPLOYMENT_VERSIONED_CURRENT").as_deref() == Ok("1") {
+        let schedule = std::env::var("DEPLOYMENT_ACK_SCHEDULE").unwrap_or_default();
+        let count = if schedule == "serial" {
+            6
+        } else if schedule == "collision" {
+            5
+        } else if std::env::var("DEPLOYMENT_VERSIONED_CURRENT").as_deref() == Ok("1") {
             4
         } else if std::env::var("DEPLOYMENT_REPLACE_RAMP").as_deref() == Ok("1") {
             3

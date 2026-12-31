@@ -34,6 +34,11 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	const nextKey = "provider.next"
 	replace := os.Getenv("DEPLOYMENT_REPLACE_RAMP") == "1"
 	versioned := os.Getenv("DEPLOYMENT_VERSIONED_CURRENT") == "1"
+	schedule := os.Getenv("DEPLOYMENT_ACK_SCHEDULE")
+	equal := schedule == "serial" || schedule == "collision"
+	if equal {
+		require.True(t, versioned && replace)
+	}
 	currentKey, revision := "__unversioned__", int64(2)
 	currentID := wd.GenerateVersionWorkflowID("provider", "current")
 	ids := []string{parent, version}
@@ -49,7 +54,7 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 		currentKey, revision = "provider.current", 3
 		// Exercise a second propagation batch on the outgoing version. With
 		// identical batches both acknowledgements can race parent closure.
-		for i := 0; i < 24; i++ {
+		for i := 0; !equal && i < 24; i++ {
 			q := fmt.Sprintf("old-only-%02d", i)
 			u, err := c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
 				WorkflowID: parent, UpdateName: wd.RegisterWorkerInWorkerDeployment, WaitForStage: client.WorkflowUpdateStageCompleted,
@@ -275,11 +280,15 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	var currentQueues []string
 	var propagated []string
 	var promotions int
+	var ackRuns, collisions int
 	var signal d.DemoteVersionSignalArgs
 	for index, id := range ids {
 		for cursor := first[id]; cursor != ""; {
 			it := c.GetWorkflowHistory(ctx, id, cursor, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 			var history h.History
+			var ackEvents []int64
+			var rejection *h.HistoryEvent
+			fileIndex := index
 			var capture bool
 			var write, activation, queueCheck int64
 			var eligible bool
@@ -290,7 +299,15 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 				event, err := it.Next()
 				require.NoError(t, err)
 				history.Events = append(history.Events, event)
-				if failure := event.GetWorkflowTaskFailedEventAttributes(); failure != nil {
+				require.Nil(t, event.GetWorkflowTaskTimedOutEventAttributes())
+				if failure := event.GetWorkflowTaskFailedEventAttributes(); failure != nil && schedule == "collision" && id == parent {
+					require.Equal(t, e.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND, failure.Cause)
+					require.Equal(t, owner, failure.Identity)
+					require.Nil(t, rejection)
+					require.Len(t, ackEvents, 1)
+					rejection = event
+					collisions++
+				} else if failure != nil {
 					for it.HasNext() {
 						next, err := it.Next()
 						require.NoError(t, err)
@@ -344,6 +361,7 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 						if done.RevisionNumber == revision {
 							require.Equal(t, parent, id)
 							acks = append(acks, done.BuildId)
+							ackEvents = append(ackEvents, event.EventId)
 						}
 					}
 				}
@@ -427,6 +445,44 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 					}
 				}
 			}
+			if equal && len(ackEvents) > 0 {
+				require.False(t, capture, "acknowledgements must follow the replacement run")
+				fileIndex = 4 + ackRuns
+				ackRuns++
+				capture = true
+				last := history.Events[len(history.Events)-1]
+				can := last.GetWorkflowExecutionContinuedAsNewEventAttributes()
+				require.NotNil(t, can)
+				var carried d.WorkerDeploymentWorkflowArgs
+				require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(can.Input, &carried))
+				require.Equal(t, currentKey, carried.State.RoutingConfig.CurrentVersion)
+				require.Equal(t, nextKey, carried.State.RoutingConfig.RampingVersion)
+				require.Equal(t, revision, carried.State.RoutingConfig.RevisionNumber)
+				require.Equal(t, float32(50), carried.State.RoutingConfig.RampingVersionPercentage)
+				if schedule == "collision" {
+					require.Len(t, ackEvents, 2)
+					require.NotNil(t, rejection)
+					require.Less(t, ackEvents[0], rejection.GetWorkflowTaskFailedEventAttributes().StartedEventId)
+					require.Equal(t, rejection.EventId+1, ackEvents[1])
+					recovered := 0
+					for _, item := range history.Events {
+						if a := item.GetWorkflowTaskCompletedEventAttributes(); a != nil && item.EventId > ackEvents[1] {
+							require.Equal(t, owner, a.Identity)
+							recovered++
+						}
+					}
+					require.Equal(t, 1, recovered)
+					t.Logf("buffered acknowledgement sequence first=%d rejection=%d second=%d close=%d owner=%s", ackEvents[0], rejection.EventId, ackEvents[1], last.EventId, owner)
+				} else {
+					require.Len(t, ackEvents, 1)
+				}
+				if len(acks) == 1 {
+					require.Len(t, carried.State.PropagatingRevisions, 1)
+					require.Equal(t, []int64{revision}, carried.State.PropagatingRevisions["build"].GetRevisionNumbers())
+				} else {
+					require.Empty(t, carried.State.PropagatingRevisions)
+				}
+			}
 			if !capture {
 				continue
 			}
@@ -434,10 +490,10 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 			replayer := worker.NewWorkflowReplayer()
 			replayer.RegisterWorkflowWithOptions(evictionParent, workflow.RegisterOptions{Name: wd.WorkerDeploymentWorkflowType})
 			replayer.RegisterWorkflowWithOptions(demotionVersion, workflow.RegisterOptions{Name: wd.WorkerDeploymentVersionWorkflowType})
-			require.NoError(t, replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), &history))
 			data, err := proto.Marshal(&history)
 			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("demotion-%d.pb", index)), data, 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("demotion-%d.pb", fileIndex)), data, 0600))
+			require.NoError(t, replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), &history))
 		}
 	}
 	require.Equal(t, []int{1, 1}, []int{sent, received})
@@ -445,6 +501,18 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	targets := ids[1:]
 	if versioned {
 		targets = []string{version, version, nextID}
+		if equal {
+			targets = []string{version, nextID}
+			require.Equal(t, []string{"next", "build"}, acks)
+			if schedule == "collision" {
+				require.Equal(t, 1, collisions)
+				require.Equal(t, 1, ackRuns)
+			} else {
+				require.Zero(t, collisions)
+				require.Equal(t, 2, ackRuns)
+			}
+			t.Logf("verified equal acknowledgements schedule=%s failures=%d runs=%d", schedule, collisions, ackRuns)
+		}
 		require.ElementsMatch(t, families, currentQueues)
 		require.Equal(t, 1, promotions)
 		require.Equal(t, []string{key, nextKey}, checked)

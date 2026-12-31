@@ -196,6 +196,7 @@ func TestDeploymentProvider(t *testing.T) {
 	}
 	env, err := serverEnvironment()
 	must(err)
+	env = append(env, "DEPLOYMENT_ACK_SCHEDULE="+os.Getenv("DEPLOYMENT_ACK_SCHEDULE"))
 	interrupt := os.Getenv("DEPLOYMENT_INTERRUPT") == "1"
 	if os.Getenv("DEPLOYMENT_PINNED") == "1" {
 		require.True(t, eviction && interrupt, "pinned refresh requires eviction and interrupt")
