@@ -681,6 +681,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_timer_cancel_restart" {
 		selected = []scenarios.Scenario{scenarios.SchedulerTimerCancelRestart(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_timer_cancel_pending" {
+		selected = []scenarios.Scenario{scenarios.SchedulerTimerCancelPending(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_timer_all_mixed" {
 		selected = []scenarios.Scenario{scenarios.SchedulerTimerAllMixed(impl["history"])}
 	}

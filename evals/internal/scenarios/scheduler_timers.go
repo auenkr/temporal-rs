@@ -53,7 +53,8 @@ func SchedulerTimerAllMixed(original string) Scenario {
 
 func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, owners [2]string, name string) error {
 	handoffTick, releaseTick := 1, 2
-	if name == "scheduler_timer_queued" || name == "scheduler_timer_cancel_restart" {
+	pendingCancel := name == "scheduler_timer_cancel_restart" || name == "scheduler_timer_cancel_pending"
+	if name == "scheduler_timer_queued" || pendingCancel {
 		handoffTick = 2
 	}
 	if name == "scheduler_timer_full" || name == "scheduler_timer_queued" {
@@ -67,7 +68,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 			budget = 4
 		}
 	}
-	cancelOther := name == "scheduler_timer_cancel" || name == "scheduler_timer_cancel_restart"
+	cancelOther := name == "scheduler_timer_cancel" || pendingCancel
 	if cancelOther {
 		policy = enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER
 	}
