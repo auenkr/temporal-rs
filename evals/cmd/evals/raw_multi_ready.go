@@ -17,6 +17,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func rawSplitPriority() bool {
+	return os.Getenv("RAW_TIERED") == "true" && os.Getenv("RAW_MAPPING") != ""
+}
+
 func reverseCounts() (int, int) {
 	switch os.Getenv("RAW_MAPPING") {
 	case "2to4":
@@ -56,7 +60,7 @@ func (r *rawProcess) allReady(samples [4]reverseSample) bool {
 
 // Use one database snapshot, with a distinct stream and task per pair.
 // Do not compare positions from different queues, even when IDs coincide.
-func (r *rawProcess) sampleAll(ctx context.Context, standby *restoreCluster) ([4]reverseSample, bool, error) {
+func (r *rawProcess) sampleAll(ctx context.Context, standby *restoreCluster, held bool) ([4]reverseSample, bool, error) {
 	var samples [4]reverseSample
 	var streams [4]*reverseStream
 	for i := range samples {
@@ -100,6 +104,18 @@ func (r *rawProcess) sampleAll(ctx context.Context, standby *restoreCluster) ([4
 			return samples, false, err
 		}
 		fmt.Printf("live reverse tiered pid=%d overall/high/low=%v target=%d ready=%t\n", r.cmd.Process.Pid, ids, r.targets[0], ready)
+		if held && rawSplitPriority() && samples[0].fresh {
+			wire := streams[0].positions.Load()
+			target := r.targets[0]
+			if ids[1] > target || (wire != nil && wire[0] > target) {
+				standby.terminal.unsafe.Store(true)
+				return samples, false, fmt.Errorf("high priority passed held termination %d", target)
+			}
+			if wire == nil || wire[1] <= target || ids[2] <= target {
+				return samples, false, fmt.Errorf("waiting for live low priority past %d, wire=%v persisted=%v", target, wire, ids)
+			}
+			fmt.Printf("live priority split target=%d wire high/low=%v persisted=%v\n", target, *wire, ids)
+		}
 		if ready {
 			if err := checkScopeCopies(reader, samples[0], r.targets[0]); err != nil {
 				return samples, false, err
@@ -112,7 +128,7 @@ func (r *rawProcess) sampleAll(ctx context.Context, standby *restoreCluster) ([4
 
 func (r *rawProcess) waitAll(ctx context.Context, standby *restoreCluster, held bool) error {
 	return awaitRestore(ctx, "reverse readiness across four shards", func(call context.Context) error {
-		samples, ready, err := r.sampleAll(call, standby)
+		samples, ready, err := r.sampleAll(call, standby, held)
 		if err != nil {
 			return err
 		}

@@ -16,6 +16,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	enums "go.temporal.io/server/api/enums/v1"
 	details "go.temporal.io/server/api/errordetails/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -483,7 +484,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 						return
 					}
 				}
-				r.reverseReport(rawReport{Kind: "reverse-ack", Stream: stream, Shard: reverseShard, ID: ack})
+				r.reverseReport(rawReport{Kind: "reverse-ack", Stream: stream, Shard: reverseShard, ID: ack, High: state.GetHighPriorityState().GetInclusiveLowWatermark(), Low: state.GetLowPriorityState().GetInclusiveLowWatermark()})
 			}
 		}
 	}()
@@ -493,6 +494,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var activityUpdates []*replicationspb.ReplicationTask
 	var delayed []*adminservice.StreamWorkflowReplicationMessagesResponse
 	var earlier *replicationspb.ReplicationTask
+	split := reverseShard == 1 && rawSplitPriority()
+	var lowEnd int64
+	var heldHigh []*adminservice.StreamWorkflowReplicationMessagesResponse
 	for {
 		resp, err := up.Recv()
 		if err != nil {
@@ -500,6 +504,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				r.cleanup.cold.streamEnded(stream, err)
 			}
 			return err
+		}
+		if split && resp.GetMessages().GetPriority() == enums.TASK_PRIORITY_LOW {
+			lowEnd = resp.GetMessages().GetExclusiveHighWatermark()
 		}
 		if r.stall != nil && firstShard && r.stall.paused.Load() {
 			if tasks := resp.GetMessages().GetReplicationTasks(); len(tasks) > 0 {
@@ -687,6 +694,12 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				}
 				if r.firstID.CompareAndSwap(0, task.SourceTaskId) && r.reverseReport != nil && firstShard {
 					r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: a.RunId})
+				}
+				if split {
+					if batch.Priority != enums.TASK_PRIORITY_HIGH {
+						return fmt.Errorf("termination priority %v, expected high", batch.Priority)
+					}
+					continue
 				}
 				if os.Getenv("GAP_ORDER") != "catchup" {
 					select {
@@ -968,6 +981,35 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				keep = append(keep, task)
 			}
 			batch.ReplicationTasks = keep
+		}
+		// Preserve order within each priority. Forward real low frames until
+		// their watermark covers the held termination, then wait for release.
+		if split && r.firstID.Load() > 0 {
+			switch resp.GetMessages().GetPriority() {
+			case enums.TASK_PRIORITY_HIGH:
+				heldHigh = append(heldHigh, resp)
+			case enums.TASK_PRIORITY_LOW:
+				if err := down.SendMsg(resp); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("unknown tiered priority")
+			}
+			if lowEnd <= r.firstID.Load() {
+				continue
+			}
+			select {
+			case <-r.release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			for _, frame := range heldHigh {
+				if err := down.SendMsg(frame); err != nil {
+					return err
+				}
+			}
+			heldHigh, split = nil, false
+			continue
 		}
 		if err := down.SendMsg(resp); err != nil {
 			return err

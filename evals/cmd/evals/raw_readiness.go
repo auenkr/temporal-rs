@@ -14,8 +14,9 @@ import (
 // Stream numbers restart at one in a fresh relay process. Pointer identity
 // distinguishes those generations as well as reconnects within one process.
 type reverseStream struct {
-	id  int32
-	ack atomic.Int64
+	positions atomic.Pointer[[2]int64]
+	id        int32
+	ack       atomic.Int64
 }
 
 type reverseSample struct {

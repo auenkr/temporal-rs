@@ -22,6 +22,8 @@ import (
 // The only input after bind is one release byte. Reports go out on fd 3,
 // separate from ordinary logs. Neither a task nor a cursor crosses back in.
 type rawReport struct {
+	High    int64
+	Low     int64
 	Shard   int
 	Stream  int32
 	Run     string
@@ -216,6 +218,7 @@ func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 				}
 			case "reverse-ack":
 				if current := lane.live.Load(); current != nil && current.id == event.Stream {
+					current.positions.Store(&[2]int64{event.High, event.Low})
 					current.ack.Store(event.ID)
 					lane.ack.Store(event.ID)
 				}
