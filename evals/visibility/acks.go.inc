@@ -24,7 +24,7 @@ func (s *processorSuite) TestAckParity() {
 	raw, err := os.ReadFile(os.Getenv("ACK_INPUT"))
 	s.Require().NoError(err)
 	var cases []struct {
-		Name string
+		Name     string
 		Requests [][2]string
 		Response *elastic.BulkResponse
 	}
@@ -50,12 +50,12 @@ func (s *processorSuite) TestAckParity() {
 		var waiters []*future.FutureImpl[bool]
 		for _, pair := range tc.Requests {
 			id, key := pair[0], pair[1]
-			r := &client.BulkableRequest{ID:id, Index:testIndex}
+			r := &client.BulkableRequest{ID: id, Index: testIndex}
 			if key == "" {
 				key = id
 				r.RequestType = client.BulkableRequestTypeDelete
 			} else {
-				r.Doc = map[string]any{sadefs.VisibilityTaskKey:key}
+				r.Doc = map[string]any{sadefs.VisibilityTaskKey: key}
 			}
 			waiters = append(waiters, p.Add(r, key))
 		}
@@ -78,7 +78,7 @@ func (s *processorSuite) TestAckParity() {
 		}
 	}
 	batch = nil
-	request := &client.BulkableRequest{ID:"late", RequestType:client.BulkableRequestTypeDelete}
+	request := &client.BulkableRequest{ID: "late", RequestType: client.BulkableRequestTypeDelete}
 	first := p.Add(request, "late")
 	mock.EXPECT().Add(request, "late").Return(first)
 	store.processorAckTimeout = dynamicconfig.GetDurationPropertyFn(time.Millisecond)
@@ -88,7 +88,7 @@ func (s *processorSuite) TestAckParity() {
 	second := p.Add(request, "late")
 	s.Require().Same(first, second)
 	p.bulkAfterAction(0, batch, &elastic.BulkResponse{Items: []map[string]*elastic.BulkResponseItem{
-		{"delete": {Id:"late", Status:200}},
+		{"delete": {Id: "late", Status: 200}},
 	}}, nil)
 	mock.EXPECT().Add(request, "late").Return(second)
 	s.Require().NoError(store.AddBulkRequestAndWait(context.Background(), request, "late"))

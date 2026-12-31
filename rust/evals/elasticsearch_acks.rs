@@ -19,9 +19,8 @@ async fn main() {
         let mut batch = Vec::new();
         let mut waiters = Vec::new();
         for (id, key) in case.requests {
-            let document = (!key.is_empty()).then(|| {
-                serde_json::Map::from_iter([("VisibilityTaskKey".into(), json!(key))])
-            });
+            let document = (!key.is_empty())
+                .then(|| serde_json::Map::from_iter([("VisibilityTaskKey".into(), json!(key))]));
             let request = BulkRequest {
                 index: "test-index".into(),
                 acknowledgement_key: if key.is_empty() { id.clone() } else { key },
@@ -38,7 +37,9 @@ async fn main() {
         for (i, waiter) in waiters.into_iter().enumerate() {
             match waiter.wait(Duration::from_nanos(1_000_000_000)).await {
                 Ok(()) => println!("{i} ACK"),
-                Err(PersistenceError::Unavailable(message)) => println!("{i} Unavailable {message}"),
+                Err(PersistenceError::Unavailable(message)) => {
+                    println!("{i} Unavailable {message}")
+                }
                 Err(error) => panic!("{error}"),
             }
         }
@@ -51,15 +52,21 @@ async fn main() {
         version: 0,
     };
     let (first, waiter) = pending.register(late());
-    let Err(PersistenceError::Timeout(message)) = waiter.wait(Duration::from_nanos(1_000_000)).await else {
+    let Err(PersistenceError::Timeout(message)) =
+        waiter.wait(Duration::from_nanos(1_000_000)).await
+    else {
         panic!("expected timeout");
     };
     println!("timeout {message}");
     let (second, retry) = pending.register(late());
     assert!(second.is_none());
-    let response = serde_json::from_value(json!({"items":[{"delete":{"_id":"late","status":200}}]})).unwrap();
+    let response =
+        serde_json::from_value(json!({"items":[{"delete":{"_id":"late","status":200}}]})).unwrap();
     let batch = [first.unwrap()];
     pending.complete(&batch, Some(&response));
-    retry.wait(Duration::from_nanos(1_000_000_000)).await.unwrap();
+    retry
+        .wait(Duration::from_nanos(1_000_000_000))
+        .await
+        .unwrap();
     println!("late {} ACK", batch.len());
 }

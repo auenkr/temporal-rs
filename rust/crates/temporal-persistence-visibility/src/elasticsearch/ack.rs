@@ -33,7 +33,10 @@ impl Item {
     fn success(&self) -> bool {
         match self.status {
             200..=299 | 409 => true,
-            404 => !self.error.as_ref().is_some_and(|e| e.kind == "index_not_found_exception"),
+            404 => !self
+                .error
+                .as_ref()
+                .is_some_and(|e| e.kind == "index_not_found_exception"),
             _ => false,
         }
     }
@@ -49,8 +52,12 @@ impl Acknowledgement {
         let ready = self.0.wait_for(Option::is_some);
         match tokio::time::timeout(timeout.to_std(), ready).await {
             Ok(Ok(result)) if *result == Some(true) => Ok(()),
-            Ok(Ok(_)) => Err(PersistenceError::Unavailable("visibility task received NACK".into())),
-            Ok(Err(_)) => Err(PersistenceError::Other("visibility task processor dropped".into())),
+            Ok(Ok(_)) => Err(PersistenceError::Unavailable(
+                "visibility task received NACK".into(),
+            )),
+            Ok(Err(_)) => Err(PersistenceError::Other(
+                "visibility task processor dropped".into(),
+            )),
             Err(_) => Err(PersistenceError::Timeout(format!(
                 "visibility task timed out waiting for ACK after {timeout}"
             ))),
@@ -92,7 +99,9 @@ impl PendingWrites {
         }
         for request in requests {
             if let Some(tx) = self.pending.remove(&request.acknowledgement_key) {
-                let success = items.get(request.id.as_str()).is_some_and(|item| item.success());
+                let success = items
+                    .get(request.id.as_str())
+                    .is_some_and(|item| item.success());
                 tx.send_replace(Some(success));
             }
         }
