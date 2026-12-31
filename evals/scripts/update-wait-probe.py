@@ -52,3 +52,27 @@ patch("rust/crates/temporal-history/src/workflow/update/mod.rs",
             let result = self.wait(&self.outcome, end, deadline).await;
             if probe.1 { probe.1 = false; probe.record("return"); }
             match result? {''')
+
+# Hold exactly the armed request before registry creation. The harness
+# removes the arm only after reaping History. Never admit on a gate timeout.
+if os.getenv("EVALS_BEFORE_ADMISSION") == "true":
+    api = "go/service/history/api/updateworkflow/api.go"
+    patch(api, 'import (\n', 'import (\n\t"os"\n')
+    anchor = "if u.upd, alreadyExisted, err = updateReg.FindOrCreate(ctx, updateID); err != nil {"
+    patch(api, anchor, r'''
+        if target, e := os.ReadFile(WAIT_LOG+".arm"); e == nil && string(target) == updateID {
+            if e = os.WriteFile(WAIT_LOG+".held", target, 0600); e != nil { panic(e) }
+            select {
+            case <-ctx.Done(): return nil, ctx.Err()
+            case <-time.After(30*time.Second): panic("pre-admission gate expired")
+            }
+        }
+        ''' + anchor)
+    anchor = "let (update, existed) = registry"
+    patch("rust/crates/temporal-history/src/engine/updates.rs", anchor, r'''
+        if std::fs::read_to_string(concat!(WAIT_LOG, ".arm")).ok().as_deref() == Some(id) {
+            std::fs::write(concat!(WAIT_LOG, ".held"), id).unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            panic!("pre-admission gate expired");
+        }
+        ''' + anchor)

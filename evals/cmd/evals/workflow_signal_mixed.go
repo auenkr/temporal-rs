@@ -181,7 +181,7 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 				return nil
 			}
 		}
-		if os.Getenv("EVALS_ADMITTED_HISTORY_LOSS") == "true" {
+		if os.Getenv("EVALS_ADMITTED_HISTORY_LOSS") == "true" || os.Getenv("EVALS_BEFORE_ADMISSION") == "true" {
 			if replace != nil || loss != nil || os.Getenv("EVALS_CANCEL_UPDATE_START") != "true" || os.Getenv("EVALS_MULTI_WAITS") != "true" {
 				return fmt.Errorf("history loss requires isolated multi-wait probes and stable Frontends")
 			}
@@ -217,7 +217,11 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 				if err := verify(); err != nil {
 					return err
 				}
-				fmt.Printf("Admitted History loss frontend=%s %s->%s reaped=%d new=%d\n", impl, previous, next, old, after["history"])
+				stage := "Admitted"
+				if os.Getenv("EVALS_BEFORE_ADMISSION") == "true" {
+					stage = "Pre-admission"
+				}
+				fmt.Printf("%s History loss frontend=%s %s->%s reaped=%d new=%d\n", stage, impl, previous, next, old, after["history"])
 				return nil
 			}
 		}

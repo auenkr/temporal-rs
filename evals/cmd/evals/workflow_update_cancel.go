@@ -38,6 +38,18 @@ func cancelUpdateStart(ctx context.Context, c client.Client, first, second wf.Wo
 		update.WorkflowExecution.WorkflowId = start.WorkflowId
 		update.Request.Meta.UpdateId = uuid.NewString()
 		update.WaitPolicy.LifecycleStage = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED
+		if os.Getenv("EVALS_BEFORE_ADMISSION") == "true" {
+			if loss == nil || !loss.history {
+				return fmt.Errorf("pre-admission fault requires the isolated History loss fixture")
+			}
+			if err := failBeforeAdmission(ctx, first, second, req, impl, loss); err != nil {
+				return err
+			}
+			if err := cancelUpdateAt(ctx, c, second, first, req, false, startWorker, impl, nil); err != nil {
+				return err
+			}
+			return verifyRecoveredWaits(update.Request.Meta.UpdateId, impl)
+		}
 		if err := cancelUpdateAt(ctx, c, first, second, req, accepted, startWorker, impl, loss); err != nil {
 			return fmt.Errorf("cancel frontend=%s accepted=%t: %w", impl, accepted, err)
 		}
@@ -265,7 +277,7 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 	wantCount := 1
 	for i, api := range []wf.WorkflowServiceClient{second, first} {
 		if i == 1 {
-			if probe {
+			if probe && os.Getenv("EVALS_BEFORE_ADMISSION") != "true" {
 				later := proto.CloneOf(update)
 				laterID = uuid.NewString()
 				later.Request.Meta.UpdateId = laterID
@@ -317,7 +329,7 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 		return err
 	}
 	remaining := map[string]*updatepb.Outcome{id: outcome}
-	if probe {
+	if laterID != "" {
 		remaining[laterID] = laterOutcome
 	}
 	acceptedIDs := make(map[string]int64)
