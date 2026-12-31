@@ -1,109 +1,471 @@
 //! Runs in temporal-server's startup integration suite on the disposable runner.
 use super::*;
 use prost::Message;
-use std::{num::NonZeroUsize,path::PathBuf};
-use temporal_dynamicconfig::{Collection,StaticClient,ConstrainedValue,Constraints,Values,Value};
-use temporal_history::{engine::WorkflowApi,shard::ShardContext,tasks::{Category,Key,Task,serialization},queues::convert};
-use temporal_persistence::{Stored,types::GetHistoryTasksRequest};
-use temporal_persistence_visibility::{elasticsearch::{BulkProcessor,BulkRequest,BulkResponse,BulkTransport,HttpBulkTransport,ProcessorConfig},store::SearchAttributeSources};
-use temporal_proto::temporal::{api::{command::v1::{Command,CompleteWorkflowExecutionCommandAttributes,UpsertWorkflowSearchAttributesCommandAttributes,command::Attributes},common::v1::{WorkflowExecution,SearchAttributes},enums::v1::{CommandType,NamespaceState},taskqueue::v1::TaskQueue,workflowservice::v1 as frontend},server::api::{historyservice::v1 as api,persistence::v1 as pb,token::v1::Task as Token}};
-use temporal_searchattribute::{encode_keyword,testing::{TestMapper,TestMapperProvider,TestProvider}};
-use temporal_server::services::history::{ElasticsearchVisibility,ShardController,build_with_elasticsearch};
-const NS:&str="07f740a0-f6bb-4157-a30f-22063109b9e6";
-const INDEX:&str="temporal_visibility_v1_eval_history_rust";
-const NODE:&str="http://127.0.0.1:19200";
-fn dir()->PathBuf{PathBuf::from(std::env::var_os("NODE_RESULTS").unwrap())}
-struct Target {http:HttpBulkTransport, versions:Mutex<Vec<i64>>}
+use std::{num::NonZeroUsize, path::PathBuf};
+use temporal_dynamicconfig::{
+    Collection, ConstrainedValue, Constraints, StaticClient, Value, Values,
+};
+use temporal_history::{
+    engine::WorkflowApi,
+    queues::convert,
+    shard::ShardContext,
+    tasks::{Category, Key, Task, serialization},
+};
+use temporal_persistence::{Stored, types::GetHistoryTasksRequest};
+use temporal_persistence_visibility::{
+    elasticsearch::{
+        BulkProcessor, BulkRequest, BulkResponse, BulkTransport, HttpBulkTransport, ProcessorConfig,
+    },
+    store::SearchAttributeSources,
+};
+use temporal_proto::temporal::{
+    api::{
+        command::v1::{
+            Command, CompleteWorkflowExecutionCommandAttributes,
+            UpsertWorkflowSearchAttributesCommandAttributes, command::Attributes,
+        },
+        common::v1::{SearchAttributes, WorkflowExecution},
+        enums::v1::{CommandType, NamespaceState},
+        taskqueue::v1::TaskQueue,
+        workflowservice::v1 as frontend,
+    },
+    server::api::{historyservice::v1 as api, persistence::v1 as pb, token::v1::Task as Token},
+};
+use temporal_searchattribute::{
+    encode_keyword,
+    testing::{TestMapper, TestMapperProvider, TestProvider},
+};
+use temporal_server::services::history::{
+    ElasticsearchVisibility, ShardController, build_with_elasticsearch,
+};
+const NS: &str = "07f740a0-f6bb-4157-a30f-22063109b9e6";
+const INDEX: &str = "temporal_visibility_v1_eval_history_rust";
+const NODE: &str = "http://127.0.0.1:19200";
+fn dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("NODE_RESULTS").unwrap())
+}
+struct Target {
+    http: HttpBulkTransport,
+    versions: Mutex<Vec<i64>>,
+}
 #[async_trait]
 impl BulkTransport for Target {
- async fn submit(&self,batch:&[BulkRequest])->Option<BulkResponse>{
- let mut requests=batch.to_vec();
- {let mut versions=self.versions.lock().unwrap();for request in &mut requests{
- if request.id.starts_with("wf~") && !versions.contains(&request.version) && request.version < (2<<20){request.document.as_mut().unwrap().insert("HistoryLength".into(),serde_json::json!("not-a-long"));}
- versions.push(request.version);
- }}
- self.http.submit(&requests).await
- }
+    async fn submit(&self, batch: &[BulkRequest]) -> Option<BulkResponse> {
+        let mut requests = batch.to_vec();
+        {
+            let mut versions = self.versions.lock().unwrap();
+            for request in &mut requests {
+                if request.id.starts_with("wf~")
+                    && !versions.contains(&request.version)
+                    && request.version < (2 << 20)
+                {
+                    request
+                        .document
+                        .as_mut()
+                        .unwrap()
+                        .insert("HistoryLength".into(), serde_json::json!("not-a-long"));
+                }
+                versions.push(request.version);
+            }
+        }
+        self.http.submit(&requests).await
+    }
 }
-struct Startup {controller:Mutex<Option<Arc<ShardController>>>,target:Arc<Target>}
+struct Startup {
+    controller: Mutex<Option<Arc<ShardController>>>,
+    target: Arc<Target>,
+}
 #[async_trait]
 impl Services for Startup {
- async fn build(&self,shared:&Shared)->Result<Box<dyn Service>,String>{
- let mut shared=shared.clone();
- let values=[("history.shardfirstupdateinterval","0s"),("history.shardupdatemininterval","0s"),("history.visibilityprocessorupdateackinterval","100ms")].into_iter().map(|(key,value)| (key.to_string(),Arc::new(Values::from(vec![ConstrainedValue::new(Constraints::default(),Value::String(value.into()))])))).collect();
- shared.dynamic_config=Collection::new(Arc::new(StaticClient::new(values)));
- let target=ElasticsearchVisibility{processor:BulkProcessor::new(ProcessorConfig{workers:NonZeroUsize::MIN,actions:NonZeroUsize::new(2),bytes:None,interval:Duration::from_millis(250)},self.target.clone()),http:self.target.http.clone(),ack_timeout:Duration::from_secs(10).into(),attributes:SearchAttributeSources{types:Arc::new(TestProvider::Sql),mappers:Arc::new(TestMapperProvider::new(TestMapper{namespace:"local".into(),with_custom_schedule_id:false}))}};
- let (service,controller)=build_with_elasticsearch(&shared,target).await?;
- *self.controller.lock().unwrap()=Some(controller);
- Ok(service)
- }
+    async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
+        let mut shared = shared.clone();
+        let values = [
+            ("history.shardfirstupdateinterval", "0s"),
+            ("history.shardupdatemininterval", "0s"),
+            ("history.visibilityprocessorupdateackinterval", "100ms"),
+        ]
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key.to_string(),
+                Arc::new(Values::from(vec![ConstrainedValue::new(
+                    Constraints::default(),
+                    Value::String(value.into()),
+                )])),
+            )
+        })
+        .collect();
+        shared.dynamic_config = Collection::new(Arc::new(StaticClient::new(values)));
+        let target = ElasticsearchVisibility {
+            processor: BulkProcessor::new(
+                ProcessorConfig {
+                    workers: NonZeroUsize::MIN,
+                    actions: NonZeroUsize::new(2),
+                    bytes: None,
+                    interval: Duration::from_millis(250),
+                },
+                self.target.clone(),
+            ),
+            http: self.target.http.clone(),
+            ack_timeout: Duration::from_secs(10).into(),
+            attributes: SearchAttributeSources {
+                types: Arc::new(TestProvider::Sql),
+                mappers: Arc::new(TestMapperProvider::new(TestMapper {
+                    namespace: "local".into(),
+                    with_custom_schedule_id: false,
+                })),
+            },
+        };
+        let (service, controller) = build_with_elasticsearch(&shared, target).await?;
+        *self.controller.lock().unwrap() = Some(controller);
+        Ok(service)
+    }
 }
-async fn pending(db:&ManagerFactory)->Vec<Task>{
- let category=Category::VISIBILITY;
- db.execution_manager().unwrap().get_history_tasks(&GetHistoryTasksRequest{shard_id:1,task_category:category,inclusive_min_task_key:Key::immediate(0),exclusive_max_task_key:Key::immediate(i64::MAX),batch_size:100,next_page_token:vec![]}).await.unwrap().tasks.into_iter().map(|row|serialization::deserialize(category,&row.blob).unwrap()).collect()
+async fn pending(db: &ManagerFactory) -> Vec<Task> {
+    let category = Category::VISIBILITY;
+    db.execution_manager()
+        .unwrap()
+        .get_history_tasks(&GetHistoryTasksRequest {
+            shard_id: 1,
+            task_category: category,
+            inclusive_min_task_key: Key::immediate(0),
+            exclusive_max_task_key: Key::immediate(i64::MAX),
+            batch_size: 100,
+            next_page_token: vec![],
+        })
+        .await
+        .unwrap()
+        .tasks
+        .into_iter()
+        .map(|row| serialization::deserialize(category, &row.blob).unwrap())
+        .collect()
 }
-async fn checkpoint(db:&ManagerFactory,min:i64)->i64{
- let store=db.shard_manager().unwrap();
- let (range,high)=eventually("automatic visibility checkpoint",async ||{
- let info=store.get_or_create_shard(1,None).await.unwrap();let state=info.queue_states.get(&Category::VISIBILITY.id)?;
- let high=convert::key_from_proto(state.exclusive_reader_high_watermark.as_ref()).task_id;
- (high>min && pending(db).await.is_empty()).then_some((info.range_id,high))
- }).await;
- println!("durable visibility checkpoint range={range} high={high} tasks=[]");high
+async fn checkpoint(db: &ManagerFactory, min: i64) -> i64 {
+    let store = db.shard_manager().unwrap();
+    let (range, high) = eventually("automatic visibility checkpoint", async || {
+        let info = store.get_or_create_shard(1, None).await.unwrap();
+        let state = info.queue_states.get(&Category::VISIBILITY.id)?;
+        let high = convert::key_from_proto(state.exclusive_reader_high_watermark.as_ref()).task_id;
+        (high > min && pending(db).await.is_empty()).then_some((info.range_id, high))
+    })
+    .await;
+    println!("durable visibility checkpoint range={range} high={high} tasks=[]");
+    high
 }
-async fn mutate(api:&WorkflowApi,execution:&WorkflowExecution,info:&pb::WorkflowExecutionInfo,close:bool){
- let task=Box::pin(api.record_workflow_task_started(api::RecordWorkflowTaskStartedRequest{namespace_id:NS.into(),workflow_execution:Some(execution.clone()),scheduled_event_id:info.workflow_task_scheduled_event_id,stamp:info.workflow_task_stamp,request_id:format!("poll-{close}"),poll_request:Some(frontend::PollWorkflowTaskQueueRequest{identity:"worker".into(),task_queue:Some(TaskQueue{name:"task-queue".into(),kind:1,..Default::default()}),..Default::default()}),..Default::default()})).await.unwrap();
- let token=Token{namespace_id:NS.into(),workflow_id:execution.workflow_id.clone(),run_id:execution.run_id.clone(),scheduled_event_id:task.scheduled_event_id,started_event_id:task.started_event_id,started_time:task.started_time,attempt:task.attempt,clock:task.clock,version:task.version,..Default::default()};
- let (kind,attrs)=if close {(CommandType::CompleteWorkflowExecution,Attributes::CompleteWorkflowExecutionCommandAttributes(CompleteWorkflowExecutionCommandAttributes::default()))}else{(CommandType::UpsertWorkflowSearchAttributes,Attributes::UpsertWorkflowSearchAttributesCommandAttributes(UpsertWorkflowSearchAttributesCommandAttributes{search_attributes:Some(SearchAttributes{indexed_fields:[("AliasForKeyword01".into(),encode_keyword("blue"))].into()})}))};
- Box::pin(api.respond_workflow_task_completed(token,api::RespondWorkflowTaskCompletedRequest{namespace_id:NS.into(),complete_request:Some(frontend::RespondWorkflowTaskCompletedRequest{commands:vec![Command{command_type:kind as i32,attributes:Some(attrs),..Default::default()}],force_create_new_workflow_task:!close,..Default::default()}),..Default::default()})).await.unwrap();
+async fn mutate(
+    api: &WorkflowApi,
+    execution: &WorkflowExecution,
+    info: &pb::WorkflowExecutionInfo,
+    close: bool,
+) {
+    let task = Box::pin(
+        api.record_workflow_task_started(api::RecordWorkflowTaskStartedRequest {
+            namespace_id: NS.into(),
+            workflow_execution: Some(execution.clone()),
+            scheduled_event_id: info.workflow_task_scheduled_event_id,
+            stamp: info.workflow_task_stamp,
+            request_id: format!("poll-{close}"),
+            poll_request: Some(frontend::PollWorkflowTaskQueueRequest {
+                identity: "worker".into(),
+                task_queue: Some(TaskQueue {
+                    name: "task-queue".into(),
+                    kind: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let token = Token {
+        namespace_id: NS.into(),
+        workflow_id: execution.workflow_id.clone(),
+        run_id: execution.run_id.clone(),
+        scheduled_event_id: task.scheduled_event_id,
+        started_event_id: task.started_event_id,
+        started_time: task.started_time,
+        attempt: task.attempt,
+        clock: task.clock,
+        version: task.version,
+        ..Default::default()
+    };
+    let (kind, attrs) = if close {
+        (
+            CommandType::CompleteWorkflowExecution,
+            Attributes::CompleteWorkflowExecutionCommandAttributes(
+                CompleteWorkflowExecutionCommandAttributes::default(),
+            ),
+        )
+    } else {
+        (
+            CommandType::UpsertWorkflowSearchAttributes,
+            Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
+                UpsertWorkflowSearchAttributesCommandAttributes {
+                    search_attributes: Some(SearchAttributes {
+                        indexed_fields: [("AliasForKeyword01".into(), encode_keyword("blue"))]
+                            .into(),
+                    }),
+                },
+            ),
+        )
+    };
+    Box::pin(api.respond_workflow_task_completed(
+        token,
+        api::RespondWorkflowTaskCompletedRequest {
+            namespace_id: NS.into(),
+            complete_request: Some(frontend::RespondWorkflowTaskCompletedRequest {
+                commands: vec![Command {
+                    command_type: kind as i32,
+                    attributes: Some(attrs),
+                    ..Default::default()
+                }],
+                force_create_new_workflow_task: !close,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
 }
-async fn lifecycle(api:&WorkflowApi,db:&ManagerFactory,starts:&[Task],client:&reqwest::Client){
- let start=starts.iter().find(|t|t.workflow_key.workflow_id=="wf").unwrap();
- let execution=WorkflowExecution{workflow_id:"wf".into(),run_id:start.workflow_key.run_id.clone()};
- let mut version=start.task_id;
- for stage in ["start","upsert","close"]{
- let url=format!("{NODE}/{INDEX}/_doc/wf~{}",execution.run_id);
- let (data,read)=eventually(stage,async ||{let data=client.get(&url).send().await.unwrap().bytes().await.unwrap();let read:serde_json::Value=serde_json::from_slice(&data).unwrap();let id=read["_version"].as_i64()?; (if stage=="start" {id==version}else{id>version}).then_some((data,read))}).await;
- version=read["_version"].as_i64().unwrap();
- checkpoint(db,version).await;
- let state=Box::pin(api.describe_mutable_state(api::DescribeMutableStateRequest{namespace_id:NS.into(),execution:Some(execution.clone()),skip_force_reload:true,..Default::default()})).await.unwrap().database_mutable_state.unwrap();
- let dir=dir();std::fs::write(dir.join(format!("{stage}.pb")),state.encode_to_vec()).unwrap();
- std::fs::write(dir.join(format!("{stage}.json")),data).unwrap();std::fs::write(dir.join(format!("{stage}.task")),version.to_string()).unwrap();
- client.post(format!("{NODE}/{INDEX}/_refresh")).send().await.unwrap().error_for_status().unwrap();
- let pending=dir.join(format!("{stage}.pending"));std::fs::write(&pending,&execution.run_id).unwrap();std::fs::rename(pending,dir.join(format!("{stage}.ready"))).unwrap();
- eventually("Frontend verification",async ||dir.join(format!("{stage}.verified")).exists().then_some(())).await;
- if stage!="close"{Box::pin(mutate(api,&execution,state.execution_info.as_ref().unwrap(),stage=="upsert")).await;}
- }
+async fn lifecycle(
+    api: &WorkflowApi,
+    db: &ManagerFactory,
+    starts: &[Task],
+    client: &reqwest::Client,
+) {
+    let start = starts
+        .iter()
+        .find(|t| t.workflow_key.workflow_id == "wf")
+        .unwrap();
+    let execution = WorkflowExecution {
+        workflow_id: "wf".into(),
+        run_id: start.workflow_key.run_id.clone(),
+    };
+    let mut version = start.task_id;
+    for stage in ["start", "upsert", "close"] {
+        let url = format!("{NODE}/{INDEX}/_doc/wf~{}", execution.run_id);
+        let (data, read) = eventually(stage, async || {
+            let data = client
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let read: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            let id = read["_version"].as_i64()?;
+            (if stage == "start" {
+                id == version
+            } else {
+                id > version
+            })
+            .then_some((data, read))
+        })
+        .await;
+        version = read["_version"].as_i64().unwrap();
+        checkpoint(db, version).await;
+        let state = Box::pin(
+            api.describe_mutable_state(api::DescribeMutableStateRequest {
+                namespace_id: NS.into(),
+                execution: Some(execution.clone()),
+                skip_force_reload: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .database_mutable_state
+        .unwrap();
+        let dir = dir();
+        std::fs::write(dir.join(format!("{stage}.pb")), state.encode_to_vec()).unwrap();
+        std::fs::write(dir.join(format!("{stage}.json")), data).unwrap();
+        std::fs::write(dir.join(format!("{stage}.task")), version.to_string()).unwrap();
+        client
+            .post(format!("{NODE}/{INDEX}/_refresh"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let pending = dir.join(format!("{stage}.pending"));
+        std::fs::write(&pending, &execution.run_id).unwrap();
+        std::fs::rename(pending, dir.join(format!("{stage}.ready"))).unwrap();
+        eventually("Frontend verification", async || {
+            dir.join(format!("{stage}.verified")).exists().then_some(())
+        })
+        .await;
+        if stage != "close" {
+            Box::pin(mutate(
+                api,
+                &execution,
+                state.execution_info.as_ref().unwrap(),
+                stage == "upsert",
+            ))
+            .await;
+        }
+    }
 }
-async fn service(settled:bool){
- assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(),"true");
- let mut cfg=config("history_eval");cfg.persistence.num_history_shards=1;
- cfg.persistence.data_stores.get_mut("db").unwrap().sql=Some(Sql{plugin_name:"postgres12".into(),database_name:"history_eval".into(),user:"postgres".into(),password:"disposable".into(),connect_addr:"127.0.0.1:5432".into(),connect_protocol:"tcp".into(),max_conns:16,max_idle_conns:8,..Default::default()});
- cfg.persistence.visibility_store="search".into();cfg.persistence.data_stores.insert("search".into(),DataStore{elasticsearch:Some(temporal_config::elasticsearch::Config{indices:[("visibility".into(),INDEX.into())].into(),..Default::default()}),..Default::default()});
- let db=managers(&cfg).await;
- let starts=pending(&db).await;
- let saved=db.shard_manager().unwrap().get_or_create_shard(1,None).await.unwrap();
- let old=saved.queue_states.get(&Category::VISIBILITY.id).map(|s|convert::key_from_proto(s.exclusive_reader_high_watermark.as_ref()).task_id);
- if !settled {
- assert_eq!(starts.len(),2);println!("PostgreSQL tasks={:?}",starts.iter().map(|t|t.task_id).collect::<Vec<_>>());
- db.metadata_manager().unwrap().create_namespace(&Stored::new(pb::NamespaceDetail{info:Some(pb::NamespaceInfo{id:NS.into(),name:"local".into(),state:NamespaceState::Registered as i32,..Default::default()}),config:Some(pb::NamespaceConfig{retention:Some(temporal_common::timestamp::to_proto_duration(temporal_common::go::Duration::HOUR)),..Default::default()}),replication_config:Some(pb::NamespaceReplicationConfig{active_cluster_name:CLUSTER.into(),clusters:vec![CLUSTER.into()],..Default::default()}),..Default::default()}),false).await.unwrap();
- }else{assert!(starts.is_empty());assert!(old.is_some());}
- let client=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
- let target=Arc::new(Target{http:HttpBulkTransport::new(client.clone(),NODE.parse().unwrap(),true),versions:Mutex::default()});
- let services=Arc::new(Startup{controller:Mutex::default(),target:target.clone()});
- let (stop,stopped)=oneshot::channel();let mut server=tokio::spawn({let services=services.clone();async move{run_until(cfg,&[ServiceName::History],true,&*services,async{stopped.await.unwrap()}).await}});
- let controller=tokio::select!{result=&mut server=>panic!("History startup: {result:?}"),controller=eventually("History service",async ||services.controller.lock().unwrap().clone())=>controller};
- tokio::time::timeout(Duration::from_secs(30),controller.initial_shards_acquired()).await.unwrap().unwrap();
- let shard=controller.shard(1).unwrap();assert!(shard.range_id()>saved.range_id);
- if let Some(old)=old.filter(|_|settled){let high=checkpoint(&db,old).await;println!("settled visibility restored={old} advanced={high} deliveries=0");}else{
- let engine=shard.engine().await.unwrap();Box::pin(lifecycle(engine.workflows().unwrap(),&db,&starts,&client)).await;
- }
- stop.send(()).unwrap();tokio::time::timeout(Duration::from_secs(45),server).await.unwrap().unwrap().unwrap();
- assert!(controller.shard_ids().is_empty());assert!(!shard.is_valid());
- let versions=target.versions.lock().unwrap();if settled{assert!(versions.is_empty());}else{assert_eq!(versions.len(),5);for t in starts{assert_eq!(versions.iter().filter(|&&id|id==t.task_id).count(),if t.workflow_key.workflow_id=="wf"{2}else{1});}}
- println!("History service stopped cleanly, bulk versions {versions:?}");
+async fn service(settled: bool) {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(), "true");
+    let mut cfg = config("history_eval");
+    temporal_common::log::init(&cfg.log).unwrap();
+    // PostgreSQL stores the membership port in a signed SMALLINT.
+    let history = cfg.services.get_mut("history").unwrap();
+    history.rpc.grpc_port = 17234;
+    history.rpc.membership_port = 16934;
+    cfg.persistence.num_history_shards = 1;
+    cfg.persistence.data_stores.get_mut("db").unwrap().sql = Some(Sql {
+        plugin_name: "postgres12".into(),
+        database_name: "history_eval".into(),
+        user: "postgres".into(),
+        password: "disposable".into(),
+        connect_addr: "127.0.0.1:5432".into(),
+        connect_protocol: "tcp".into(),
+        max_conns: 16,
+        max_idle_conns: 8,
+        ..Default::default()
+    });
+    cfg.persistence.visibility_store = "search".into();
+    cfg.persistence.data_stores.insert(
+        "search".into(),
+        DataStore {
+            elasticsearch: Some(temporal_config::elasticsearch::Config {
+                indices: [("visibility".into(), INDEX.into())].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let db = managers(&cfg).await;
+    let starts = pending(&db).await;
+    let saved = db
+        .shard_manager()
+        .unwrap()
+        .get_or_create_shard(1, None)
+        .await
+        .unwrap();
+    let old = saved
+        .queue_states
+        .get(&Category::VISIBILITY.id)
+        .map(|s| convert::key_from_proto(s.exclusive_reader_high_watermark.as_ref()).task_id);
+    if !settled {
+        assert_eq!(starts.len(), 2);
+        println!(
+            "PostgreSQL tasks={:?}",
+            starts.iter().map(|t| t.task_id).collect::<Vec<_>>()
+        );
+        db.metadata_manager()
+            .unwrap()
+            .create_namespace(
+                &Stored::new(pb::NamespaceDetail {
+                    info: Some(pb::NamespaceInfo {
+                        id: NS.into(),
+                        name: "local".into(),
+                        state: NamespaceState::Registered as i32,
+                        ..Default::default()
+                    }),
+                    config: Some(pb::NamespaceConfig {
+                        retention: Some(temporal_common::timestamp::to_proto_duration(
+                            temporal_common::go::Duration::HOUR,
+                        )),
+                        ..Default::default()
+                    }),
+                    replication_config: Some(pb::NamespaceReplicationConfig {
+                        active_cluster_name: CLUSTER.into(),
+                        clusters: vec![CLUSTER.into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+    } else {
+        assert!(starts.is_empty());
+        assert!(old.is_some());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let target = Arc::new(Target {
+        http: HttpBulkTransport::new(client.clone(), NODE.parse().unwrap(), true),
+        versions: Mutex::default(),
+    });
+    let services = Arc::new(Startup {
+        controller: Mutex::default(),
+        target: target.clone(),
+    });
+    let (stop, stopped) = oneshot::channel();
+    let mut server = tokio::spawn({
+        let services = services.clone();
+        async move {
+            run_until(cfg, &[ServiceName::History], true, &*services, async {
+                stopped.await.unwrap()
+            })
+            .await
+        }
+    });
+    let controller = tokio::select! {result=&mut server=>panic!("History startup: {result:?}"),controller=eventually("History service",async ||services.controller.lock().unwrap().clone())=>controller};
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        controller.initial_shards_acquired(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let shard = controller.shard(1).unwrap();
+    assert!(shard.range_id() > saved.range_id);
+    if let Some(old) = old.filter(|_| settled) {
+        let high = checkpoint(&db, old).await;
+        println!("settled visibility restored={old} advanced={high} deliveries=0");
+    } else {
+        let engine = shard.engine().await.unwrap();
+        Box::pin(lifecycle(
+            engine.workflows().unwrap(),
+            &db,
+            &starts,
+            &client,
+        ))
+        .await;
+    }
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(45), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(controller.shard_ids().is_empty());
+    assert!(!shard.is_valid());
+    let versions = target.versions.lock().unwrap();
+    if settled {
+        assert!(versions.is_empty());
+    } else {
+        assert_eq!(versions.len(), 5);
+        for t in starts {
+            assert_eq!(
+                versions.iter().filter(|&&id| id == t.task_id).count(),
+                if t.workflow_key.workflow_id == "wf" {
+                    2
+                } else {
+                    1
+                }
+            );
+        }
+    }
+    println!("History service stopped cleanly, bulk versions {versions:?}");
 }
-#[tokio::test(flavor="multi_thread")]
-async fn recover(){service(false).await;}
-#[tokio::test(flavor="multi_thread")]
-async fn settled(){service(true).await;}
+#[tokio::test(flavor = "multi_thread")]
+async fn recover() {
+    service(false).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn settled() {
+    service(true).await;
+}

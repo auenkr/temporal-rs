@@ -36,7 +36,7 @@ impl ChasmRegistry for Workflows {
 
 pub(super) async fn visibility(
     shared: &Shared,
-    target:Option<(&str,super::ElasticsearchVisibility)>,
+    target: Option<(&str, super::ElasticsearchVisibility)>,
 ) -> Result<
     (
         Arc<dyn VisibilityManager>,
@@ -79,15 +79,25 @@ pub(super) async fn visibility(
         shadow_read: keys::VISIBILITY_ENABLE_SHADOW_READ_MODE.get(config),
         secondary_writing_mode: keys::SECONDARY_VISIBILITY_WRITING_MODE.get(config),
     };
-    let manager = if let Some((index,target))=target {
-        params.attributes=target.attributes;
-        temporal_persistence_visibility::elasticsearch::new_workflow_manager(index.into(),target.processor,target.ack_timeout,target.http,&params,&limits).await
-    }else{new_manager(&shared.config.persistence, &params, &limits)
+    let manager = if let Some((index, target)) = target {
+        params.attributes = target.attributes;
+        temporal_persistence_visibility::elasticsearch::new_workflow_manager(
+            index.into(),
+            target.processor,
+            target.ack_timeout,
+            target.http,
+            &params,
+            &limits,
+        )
         .await
-        .map_err(|e| e.to_string())?};
+    } else {
+        new_manager(&shared.config.persistence, &params, &limits)
+            .await
+            .map_err(|e| e.to_string())?
+    };
     let translator = temporal_validation::search_attributes::Translator {
-        provider:params.attributes.types,
-        mappers:params.attributes.mappers,
+        provider: params.attributes.types,
+        mappers: params.attributes.mappers,
         visibility: manager.clone(),
     };
     Ok((manager, translator))
