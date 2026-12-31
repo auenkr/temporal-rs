@@ -104,9 +104,10 @@ on:
         type: boolean
         default: false
       reset_fences:
-        description: Exercise atomic reset ownership and record fences on disposable SQL stores
-        type: boolean
-        default: false
+        description: Run reset fences, MySQL continuation, PostgreSQL creation, or stale SQL writes
+        type: choice
+        options: ["false", "true", mysql_continue, postgres_creation, sql_stale]
+        default: "false"
   workflow_call:
     inputs:
       selected:
@@ -273,13 +274,13 @@ jobs:
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/aliases.log"
 
   reset-fences:
-    if: inputs.reset_fences
+    if: inputs.reset_fences == 'true' || inputs.reset_fences == 'mysql_continue' || inputs.reset_fences == 'postgres_creation' || inputs.reset_fences == 'sql_stale'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        store: [postgres12, mysql8, sqlite]
+        store: ${{ fromJSON(inputs.reset_fences == 'sql_stale' && '["postgres12","mysql8"]' || inputs.reset_fences == 'postgres_creation' && '["postgres12"]' || inputs.reset_fences == 'mysql_continue' && '["mysql8"]' || '["postgres12","mysql8","sqlite"]') }}
     services:
       postgres:
         image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
@@ -315,7 +316,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: inputs.reset_fences == 'mysql_continue' || inputs.reset_fences == 'postgres_creation' || inputs.reset_fences == 'sql_stale'
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - if: inputs.reset_fences == 'mysql_continue' || inputs.reset_fences == 'postgres_creation' || inputs.reset_fences == 'sql_stale'
+        env:
+          RESET_FENCE_STORE: ${{ matrix.store }}
+          STALE_WRITES: ${{ inputs.reset_fences == 'sql_stale' }}
+        run: bash evals/scripts/mysql-continue.sh
       - name: Verify stale writes and retry on the real store
+        if: inputs.reset_fences == 'true'
         working-directory: rust
         env:
           RESET_FENCE_STORE: ${{ matrix.store }}
@@ -325,7 +337,7 @@ jobs:
 
   affected:
     if: >-
-      ${{ !inputs.selected && !inputs.reset_fences && !inputs.postgres_queue_ack && !inputs.other_queue_ack &&
+      ${{ !inputs.selected && inputs.reset_fences != 'true' && inputs.reset_fences != 'mysql_continue' && inputs.reset_fences != 'postgres_creation' && inputs.reset_fences != 'sql_stale' && !inputs.postgres_queue_ack && !inputs.other_queue_ack &&
           !inputs.queue_ack_contention && !inputs.mysql_queue_ack_ordered && !inputs.queue_ack_rollback &&
           !inputs.visibility_cursor_year && !inputs.visibility_cursor_pgx && !inputs.visibility_close_tie &&
           !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter && !inputs.visibility_keyword_lists &&

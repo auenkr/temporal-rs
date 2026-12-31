@@ -42,7 +42,10 @@ fn unavailable(prefix: &str) -> impl FnOnce(PersistenceError) -> PersistenceErro
     move |e| PersistenceError::Unavailable(format!("{prefix}: {e}"))
 }
 
-fn decode_state(blob: &DataBlob) -> Result<WorkflowExecutionState> {
+pub(super) fn decode_state(blob: &DataBlob) -> Result<WorkflowExecutionState> {
+    if blob.encoding_type == crate::blob::EncodingType::Json {
+        return crate::serialization::json::decode(&blob.data, false);
+    }
     wire::decode(blob)
 }
 
@@ -398,12 +401,13 @@ async fn create_tx(tx: &mut Tx<'_>, request: &CreateWorkflowExecutionRequest) ->
     let current = key.lock_if_exists(tx).await?;
 
     let failed = "Workflow execution creation condition failed. workflow ID";
+    let dialect = tx.dialect();
     let check_run_id = |current: &CurrentRow| {
         let run_id = current.run_id();
         if run_id == request.previous_run_id {
             return Ok(());
         }
-        Err(current.conflict(format!(
+        Err(current.conflict(dialect, format!(
             "{failed}: {workflow_id}, current run ID: {run_id}, request run ID: {}",
             request.previous_run_id
         )))
@@ -428,14 +432,14 @@ async fn create_tx(tx: &mut Tx<'_>, request: &CreateWorkflowExecutionRequest) ->
             };
             check_run_id(current)?;
             if current.last_write_version != request.previous_last_write_version {
-                return Err(current.conflict(format!(
+                return Err(current.conflict(dialect, format!(
                     "{failed}: {workflow_id}, current last write version: {}, request last \
                      write version: {}",
                     current.last_write_version, request.previous_last_write_version
                 )));
             }
             if current.state != workflow_state::COMPLETED {
-                return Err(current.conflict(format!(
+                return Err(current.conflict(dialect, format!(
                     "{failed}: {workflow_id}, current state: {}, request state: {}",
                     workflow_state::name(current.state),
                     workflow_state::name(workflow_state::COMPLETED)
@@ -446,7 +450,7 @@ async fn create_tx(tx: &mut Tx<'_>, request: &CreateWorkflowExecutionRequest) ->
             ))?;
         }
         CreateWorkflowMode::BypassCurrent => {
-            assert_run_id_mismatch(&uuid_bytes::parse(&state.run_id)?, current.as_ref())?;
+            assert_run_id_mismatch(dialect, &uuid_bytes::parse(&state.run_id)?, current.as_ref())?;
         }
     }
     apply_snapshot_as_new(tx, request.shard_id, new).await
@@ -677,7 +681,7 @@ impl ExecutionStore for SqlExecutionStore {
         check_owner: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         check_owner()?;
-        // PostgreSQL may still be executing COMMIT when CloseShard returns.
+        // A guarded write can still be committing when CloseShard returns.
         // Hold the shared range lock through publication of both the history
         // and its mutable-state pointer so a successor sees a coherent prefix.
         // Continue-As-New publishes both histories and switches the current
@@ -686,7 +690,9 @@ impl ExecutionStore for SqlExecutionStore {
             .update_workflow_new_events
             .iter()
             .chain(&request.new_workflow_new_events);
-        if matches!(self.db.dialect(), super::db::Dialect::Postgres)
+        if (matches!(self.db.dialect(), super::db::Dialect::Postgres)
+            || (matches!(self.db.dialect(), super::db::Dialect::MySql)
+                && request.new_workflow_snapshot.is_some()))
             && (!request.update_workflow_new_events.is_empty()
                 || !request.new_workflow_new_events.is_empty())
         {

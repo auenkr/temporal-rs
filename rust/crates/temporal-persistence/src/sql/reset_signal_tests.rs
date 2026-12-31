@@ -278,3 +278,513 @@ async fn check_fence(store: &SqlExecutionStore, shard_id: i32, fence: &str) {
     assert_eq!(nodes.iter().map(|n| n.0).collect::<Vec<_>>(), [1, 5, 6]);
     assert_eq!(tasks, [(41, vec![9]), (42, vec![1])]);
 }
+
+#[tokio::test]
+#[ignore = "requires disposable MySQL with the pinned Go schema"]
+async fn mysql_continue_as_new_rollback() {
+    assert_eq!(std::env::var("RESET_FENCE_STORE").as_deref(), Ok("mysql8"));
+    let cfg = Sql {
+        plugin_name: "mysql8".into(),
+        database_name: "reset_fences".into(),
+        connect_protocol: "tcp".into(),
+        connect_addr: "127.0.0.1:33306".into(),
+        user: "root".into(),
+        password: "temporal".into(),
+        ..Sql::default()
+    };
+    let db = connect(DbKind::Main, &cfg).await.unwrap();
+    let store = SqlExecutionStore::new(db.clone());
+    // Preserve each outcome on its own shard for the live Go comparison.
+    for (shard_id, guarded, takeover, retry) in [
+        (11, false, false, false),
+        (12, true, false, true),
+        (13, false, true, false),
+        (14, true, true, false),
+        (15, true, true, true),
+        (16, false, true, true),
+        (17, true, false, false),
+        (31, false, false, false),
+        (32, true, false, false),
+        (33, false, false, false),
+        (34, true, false, false),
+    ] {
+        db.exec("INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')", vec![shard_id.into(), vec![0u8].into()]).await.unwrap();
+        check_continue(&store, shard_id, guarded, takeover, retry).await;
+    }
+    for shard in [51, 52] {
+        db.exec("INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')", vec![shard.into(), vec![0u8].into()]).await.unwrap();
+    }
+    for round in 0..6 {
+        for shard in [51, 52] {
+            let seed = async |lane| {
+                seed_continue(&store, shard, 10 + i64::from(round), 4 * round + lane + 1).await
+            };
+            let fixtures = [seed(0).await, seed(1).await, seed(2).await, seed(3).await];
+            let [a, b, c, d] = fixtures;
+            tokio::join!(
+                load_writer(&store, shard, round, 0, a),
+                load_writer(&store, shard, round, 1, b),
+                load_writer(&store, shard, round, 2, c),
+                load_writer(&store, shard, round, 3, d),
+            );
+        }
+    }
+    for shard in (62..=65).chain(72..=75) {
+        lost_continue_response(&store, shard).await;
+    }
+    for shard in 80..=88 {
+        creation_conflicts(&store, shard).await;
+    }
+}
+
+async fn seed_continue(
+    store: &SqlExecutionStore,
+    shard_id: i32,
+    range_id: i64,
+    index: i32,
+) -> (WorkflowKeyRequest, UpdateWorkflowExecutionRequest) {
+    let (key, create, request) = continue_fixture(shard_id, range_id, index);
+    store.create_workflow_execution(&create).await.unwrap();
+    (key, request)
+}
+
+fn continue_fixture(
+    shard_id: i32,
+    range_id: i64,
+    index: i32,
+) -> (WorkflowKeyRequest, CreateWorkflowExecutionRequest, UpdateWorkflowExecutionRequest) {
+    let id = |value| Uuid::from_u128(100 * index as u128 + value).to_string();
+    let key = WorkflowKeyRequest {
+        shard_id,
+        namespace_id: Uuid::from_u128(1).to_string(),
+        workflow_id: format!("continue-{index}"),
+        run_id: id(2),
+        archetype_id: workflow_archetype_id(),
+    };
+    let state = |run_id: &str, state| {
+        DataBlob::proto3(
+            WorkflowExecutionState {
+                run_id: run_id.into(),
+                state,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+    };
+    let snapshot = |run_id: &str| WorkflowSnapshot {
+        namespace_id: key.namespace_id.clone(),
+        workflow_id: key.workflow_id.clone(),
+        run_id: run_id.into(),
+        execution_state: state(run_id, workflow_state::RUNNING),
+        execution_info: DataBlob::proto3([1]),
+        db_record_version: 1,
+        next_event_id: 6,
+        ..Default::default()
+    };
+    let create = CreateWorkflowExecutionRequest {
+        shard_id,
+        range_id,
+        mode: CreateWorkflowMode::BrandNew,
+        previous_run_id: String::new(),
+        previous_last_write_version: 0,
+        archetype_id: workflow_archetype_id(),
+        check_run_already_exists: false,
+        new_workflow_snapshot: snapshot(&key.run_id),
+        new_workflow_new_events: vec![],
+    };
+    let node = |node_id| {
+        let mut batch = AppendHistoryNodesRequest {
+            shard_id,
+            is_new_branch: node_id == 1,
+            tree_info: Some(DataBlob::proto3([3])),
+            node: HistoryNode {
+                node_id,
+                transaction_id: 7,
+                events: DataBlob::proto3([node_id as u8]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        batch.branch_info.tree_id = id(10 + node_id as u128);
+        batch.branch_info.branch_id = id(20 + node_id as u128);
+        batch
+    };
+    let successor = id(3);
+    let request = UpdateWorkflowExecutionRequest {
+        shard_id,
+        range_id,
+        mode: UpdateWorkflowMode::UpdateCurrent,
+        archetype_id: workflow_archetype_id(),
+        check_run_already_exists: false,
+        update_workflow_mutation: WorkflowMutation {
+            namespace_id: key.namespace_id.clone(),
+            workflow_id: key.workflow_id.clone(),
+            run_id: key.run_id.clone(),
+            execution_state: state(&key.run_id, workflow_state::COMPLETED),
+            execution_info: DataBlob::proto3([2]),
+            db_record_version: 2,
+            next_event_id: 7,
+            ..Default::default()
+        },
+        update_workflow_new_events: vec![node(6)],
+        new_workflow_snapshot: Some(snapshot(&successor)),
+        new_workflow_new_events: vec![node(1)],
+    };
+    (key, create, request)
+}
+
+async fn check_continue(
+    store: &SqlExecutionStore,
+    shard_id: i32,
+    guarded: bool,
+    takeover: bool,
+    retry: bool,
+) {
+    let (key, mut request) = seed_continue(store, shard_id, 10, 0).await;
+    let successor = request.new_workflow_snapshot.as_ref().unwrap().run_id.clone();
+    if !takeover {
+        request.update_workflow_mutation.db_record_version = 3;
+    }
+    let counts = || async {
+        let mut counts = vec![];
+        for table in ["executions", "history_node", "history_tree"] {
+            let sql = format!("SELECT shard_id FROM {table} WHERE shard_id=?");
+            counts.push(store.db.query(&sql, vec![shard_id.into()]).await.unwrap().len());
+        }
+        counts
+    };
+    let before = store.get_workflow_execution(&key).await.unwrap();
+    if takeover {
+        store
+            .db
+            .exec(
+                "UPDATE shards SET range_id=11 WHERE shard_id=?",
+                vec![shard_id.into()],
+            )
+            .await
+            .unwrap();
+    }
+    let write = async |request: &UpdateWorkflowExecutionRequest| {
+        if guarded {
+            store.update_workflow_execution_guarded(request, &|| Ok(())).await
+        } else {
+            store.update_workflow_execution(request).await
+        }
+    };
+    if shard_id >= 31 {
+        let dir = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap());
+        let gate = dir.join(shard_id.to_string());
+        request.update_workflow_mutation.db_record_version = 2;
+        COMMIT_GATE.scope(gate.clone(), write(&request)).await.unwrap();
+        wait_for_gate(&gate.with_extension("taken")).await;
+        assert_eq!(counts().await, [2, 2, 1]);
+        assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, successor);
+        // Only the new owner may advance the successor.
+        let next = request.new_workflow_snapshot.take().unwrap();
+        request.update_workflow_new_events.clear();
+        request.new_workflow_new_events.clear();
+        request.update_workflow_mutation.run_id = next.run_id;
+        request.update_workflow_mutation.execution_state = next.execution_state;
+        assert!(matches!(write(&request).await, Err(PersistenceError::ShardOwnershipLost { .. })));
+        request.range_id = 11;
+        write(&request).await.unwrap();
+        std::fs::write(gate.with_extension("done"), []).unwrap();
+        return;
+    }
+    let error = write(&request).await.unwrap_err();
+    assert!(
+        matches!(
+            (takeover, &error),
+            (true, PersistenceError::ShardOwnershipLost { .. })
+                | (false, PersistenceError::WorkflowConditionFailed { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, key.run_id);
+    assert_eq!(store.get_workflow_execution(&key).await.unwrap(), before);
+    assert_eq!(counts().await, if guarded { [1, 0, 0] } else { [1, 2, 1] });
+    if retry {
+        request.update_workflow_mutation.db_record_version = 2;
+        if takeover {
+            request.range_id = 11;
+        }
+        write(&request).await.unwrap();
+        assert_eq!(counts().await, [2, 2, 1]);
+        assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, successor);
+        assert_eq!(store.get_workflow_execution(&key).await.unwrap().db_record_version, 2);
+    }
+}
+
+tokio::task_local! {
+    static COMMIT_GATE: std::path::PathBuf;
+}
+
+pub(super) async fn before_continue_commit() {
+    if let Ok(gate) = COMMIT_GATE.try_with(Clone::clone) {
+        std::fs::write(gate.with_extension("ready"), []).unwrap();
+        wait_for_gate(&gate.with_extension("release")).await;
+    }
+}
+
+async fn wait_for_gate(path: &std::path::Path) {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {}", path.display()));
+}
+
+// Two writers own the range lock, two replay the old range after takeover.
+// Keep each outcome stable until the Go observer has read the shared tables.
+async fn load_writer(
+    store: &SqlExecutionStore,
+    shard: i32,
+    round: i32,
+    lane: i32,
+    (key, mut request): (WorkflowKeyRequest, UpdateWorkflowExecutionRequest),
+) {
+    let gate = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap())
+        .join((shard * 100 + round * 10 + lane).to_string());
+    let signal = |phase: &str| std::fs::write(gate.with_extension(phase), []).unwrap();
+    let write = async |req: &UpdateWorkflowExecutionRequest| {
+        if shard == 52 {
+            store.update_workflow_execution_guarded(req, &|| Ok(())).await
+        } else {
+            store.update_workflow_execution(req).await
+        }
+    };
+    if lane < 2 {
+        COMMIT_GATE.scope(gate.clone(), write(&request)).await.unwrap();
+    } else {
+        signal("ready");
+        wait_for_gate(&gate.with_extension("taken")).await;
+        assert!(matches!(
+            write(&request).await,
+            Err(PersistenceError::ShardOwnershipLost { .. })
+        ));
+        assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, key.run_id);
+        signal("stale");
+        wait_for_gate(&gate.with_extension("retry")).await;
+        request.range_id += 1;
+        write(&request).await.unwrap();
+    }
+    assert_eq!(
+        store.get_current_execution(&key).await.unwrap().run_id,
+        request.new_workflow_snapshot.unwrap().run_id
+    );
+    signal("done");
+    wait_for_gate(&gate.with_extension("next")).await;
+}
+
+// Restrict fault injection to one update future. History transactions must
+// acknowledge their commits normally, even on the ordinary append-first path.
+tokio::task_local! {
+    pub(super) static LOSE_CONTINUE_ACK: ();
+}
+
+async fn lost_continue_response(store: &SqlExecutionStore, shard: i32) {
+    let gate = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap())
+        .join(shard.to_string());
+    wait_for_gate(&gate.with_extension("start")).await;
+    let retry = shard % 10 <= 3;
+    let (_, _, request) = continue_fixture(shard, if retry { 11 } else { 10 }, 0);
+    let update = async {
+        if shard % 2 == 0 {
+            store.update_workflow_execution(&request).await
+        } else {
+            store.update_workflow_execution_guarded(&request, &|| Ok(())).await
+        }
+    };
+    if retry {
+        let error = update.await.unwrap_err();
+        let PersistenceError::CurrentWorkflowConditionFailed(conflict) = error else {
+            panic!("unexpected replay result: {error:?}");
+        };
+        if shard >= 70 {
+            assert_eq!(conflict.run_id, Uuid::from_u128(4).to_string());
+            assert_eq!(conflict.first_execution_run_id, Uuid::from_u128(2).to_string());
+            assert_eq!(conflict.last_write_version, 19);
+            assert_eq!(conflict.request_ids.len(), 2);
+            let start = &conflict.request_ids["latest-start"];
+            assert_eq!(start.event_type, crate::wire::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED);
+            assert_eq!(start.event_id, 1);
+            assert_eq!(conflict.request_ids["attached"].event_id, 5);
+        } else {
+            assert_eq!(conflict.run_id, request.new_workflow_snapshot.unwrap().run_id);
+        }
+        assert_eq!(conflict.state, workflow_state::RUNNING);
+    } else {
+        let error = LOSE_CONTINUE_ACK.scope((), update).await.unwrap_err();
+        assert!(matches!(
+            error,
+            PersistenceError::Unavailable(ref msg) if msg.contains("lost Continue-As-New reply")
+        ));
+    }
+    std::fs::write(gate.with_extension("done"), []).unwrap();
+}
+
+async fn creation_conflicts(store: &SqlExecutionStore, shard: i32) {
+    let gate = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap())
+        .join(shard.to_string());
+    wait_for_gate(&gate.with_extension("start")).await;
+    let (key, create, update) = continue_fixture(shard, 10, 0);
+    let mut results = Vec::new();
+    for mode in [
+        CreateWorkflowMode::BrandNew,
+        CreateWorkflowMode::UpdateCurrent,
+        CreateWorkflowMode::BypassCurrent,
+    ] {
+        let mut request = create.clone();
+        request.mode = mode;
+        if mode == CreateWorkflowMode::BypassCurrent {
+            request.new_workflow_snapshot.execution_state =
+                update.update_workflow_mutation.execution_state.clone();
+        } else {
+            request.new_workflow_snapshot = update.new_workflow_snapshot.clone().unwrap();
+        }
+        if mode == CreateWorkflowMode::UpdateCurrent {
+            request.previous_run_id = key.run_id.clone();
+            request.previous_last_write_version = 91;
+        }
+        let error = store.create_workflow_execution(&request).await.unwrap_err();
+        results.push(conflict_details(error));
+    }
+    std::fs::write(gate.with_extension("json"), serde_json::to_vec(&results).unwrap()).unwrap();
+    std::fs::write(gate.with_extension("done"), []).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL with the pinned Go schema"]
+async fn postgres_creation_conflicts() {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(std::env::var("RESET_FENCE_STORE").as_deref(), Ok("postgres12"));
+    let cfg = Sql {
+        plugin_name: "postgres12".into(),
+        database_name: "reset_fences".into(),
+        connect_protocol: "tcp".into(),
+        connect_addr: "127.0.0.1:5432".into(),
+        user: "temporal".into(),
+        password: "temporal".into(),
+        ..Sql::default()
+    };
+    let store = SqlExecutionStore::new(connect(DbKind::Main, &cfg).await.unwrap());
+    let dir = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap());
+    std::fs::write(dir.join("postgres.ready"), []).unwrap();
+    for shard in 80..=88 {
+        creation_conflicts(&store, shard).await;
+    }
+}
+
+fn conflict_details(error: PersistenceError) -> serde_json::Value {
+    let PersistenceError::CurrentWorkflowConditionFailed(conflict) = error else {
+        panic!("expected a current workflow conflict, got {error:?}");
+    };
+    let ids: serde_json::Map<_, _> = conflict
+        .request_ids
+        .iter()
+        .map(|(key, info)| {
+            let value = serde_json::json!([
+                info.event_type,
+                info.event_id,
+                info.buffered_event_position
+            ]);
+            (key.clone(), value)
+        })
+        .collect();
+    serde_json::json!([
+        conflict.msg,
+        conflict.run_id,
+        conflict.first_execution_run_id,
+        conflict.state,
+        conflict.status,
+        conflict.last_write_version,
+        conflict.start_time.unwrap().timestamp_micros(),
+        ids
+    ])
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable SQL schema and pinned Go writer"]
+async fn sql_stale_writes() {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let plugin = std::env::var("RESET_FENCE_STORE").unwrap();
+    let (port, user) = match plugin.as_str() {
+        "postgres12" => (5432, "temporal"),
+        "mysql8" => (33306, "root"),
+        _ => panic!("unexpected SQL store"),
+    };
+    let cfg = Sql {
+        plugin_name: plugin,
+        database_name: "reset_fences".into(),
+        connect_protocol: "tcp".into(),
+        connect_addr: format!("127.0.0.1:{port}"),
+        user: user.into(),
+        password: "temporal".into(),
+        ..Sql::default()
+    };
+    let store = SqlExecutionStore::new(connect(DbKind::Main, &cfg).await.unwrap());
+    let dir = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap());
+    std::fs::write(dir.join("stale.ready"), []).unwrap();
+    for shard in 90..=93 {
+        let gate = dir.join(shard.to_string());
+        wait_for_gate(&gate.with_extension("start")).await;
+        let state = |name: &str| {
+            let bytes = std::fs::read(gate.with_extension(name)).unwrap();
+            if shard >= 92 {
+                DataBlob::new(bytes, crate::blob::EncodingType::Json)
+            } else {
+                DataBlob::proto3(bytes)
+            }
+        };
+        let (_, _, mut update) = continue_fixture(shard, 10, 0);
+        update.update_workflow_new_events.clear();
+        update.new_workflow_new_events.clear();
+        let mut other = update.new_workflow_snapshot.take().unwrap();
+        other.execution_state = state("other");
+        let mut current = update.update_workflow_mutation.clone();
+        current.execution_state = state("current");
+        let mut stale = current.clone();
+        stale.run_id.clone_from(&other.run_id);
+        stale.execution_state = other.execution_state.clone();
+        let mut reset = other.clone();
+        reset.run_id.clone_from(&current.run_id);
+        reset.execution_state = current.execution_state.clone();
+        update.update_workflow_mutation = stale.clone();
+        let mut results = Vec::new();
+        for mode in [UpdateWorkflowMode::UpdateCurrent, UpdateWorkflowMode::BypassCurrent] {
+            update.mode = mode;
+            if mode == UpdateWorkflowMode::BypassCurrent {
+                update.update_workflow_mutation = current.clone();
+            }
+            results.push(conflict_details(store.update_workflow_execution(&update).await.unwrap_err()));
+        }
+        // Without an explicit mutation the reset run must be current. With
+        // one, its run ID takes precedence even when reset matches the pointer.
+        use ConflictResolveWorkflowMode::{BypassCurrent, UpdateCurrent};
+        for (mode, snapshot, mutation) in [
+            (UpdateCurrent, other, None),
+            (UpdateCurrent, reset.clone(), Some(stale)),
+            (BypassCurrent, reset, None),
+        ] {
+            let request = ConflictResolveWorkflowExecutionRequest {
+                shard_id: shard,
+                range_id: 10,
+                mode,
+                archetype_id: workflow_archetype_id(),
+                reset_workflow_snapshot: snapshot,
+                reset_workflow_new_events: vec![],
+                new_workflow_snapshot: None,
+                new_workflow_new_events: vec![],
+                current_workflow_mutation: mutation,
+                current_workflow_new_events: vec![],
+            };
+            let error = store.conflict_resolve_workflow_execution(&request).await.unwrap_err();
+            results.push(conflict_details(error));
+        }
+        std::fs::write(gate.with_extension("json"), serde_json::to_vec(&results).unwrap()).unwrap();
+        std::fs::write(gate.with_extension("done"), []).unwrap();
+    }
+}
