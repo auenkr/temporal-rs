@@ -134,3 +134,30 @@ The migration-frontend-probe artifact includes pre/post histories, run IDs,
 JSONL effects and process logs. No Rust discrepancy or blocker surfaced.
 This exercises Go SDK worker replacement across Frontends, not replacement
 of the migration provider or the full force-replication workflow.
+
+## Page two received but never reported
+
+[Actions 53052037615](https://github.com/auenkr/temporal-rs/actions/runs/53052037615)
+passed at d8b13cec2 with `reset_fences=migration_frontend` on disposable
+PostgreSQL 17.5. After history records page one and its two captured targets,
+the first worker signals the workflow to schedule page two. Inside the private
+activity wrapper the pinned Go ListWorkflows call returns successfully, the
+probe saves the observation, and the process exits with code 73 before the
+SDK can report completion. Only this page allows two attempts. The new worker
+waits for Temporal to retry without sending another signal or scheduling a
+second request. Observation files are assertions only, never retry inputs.
+
+| Frontends | Workflow run | Worker PIDs |
+| --- | --- | --- |
+| Go to Go | 01a2ce57-d9e5-7e0c-a597-e87286e6ec0e | 7775 to 7783 |
+| Go to Rust | 01a2ce58-019a-7c88-80c9-fa56200b5603 | 7907 to 8015 |
+| Rust to Go | 01a2ce58-2b06-7bef-a1e7-d283d631eebb | 8103 to 8204 |
+
+In each run activity 21 retained its ID and page-one cursor. History showed
+attempt 2 with a prior start-to-close timeout. Both observations matched the
+single recorded page-two result, including its continuation. Four completed
+listings and three append-only captures ended in WorkflowExecutionCompleted.
+The three six-line JSONL files in migration-frontend-probe were byte-identical
+(SHA-256 69f872252840ff22eace6fe2d896255ea655532dd51f196888388cfd10b5a24e).
+This covers loss before a read result is reported, not a crash during a
+downstream write. No replication client, shared polling or Rust fix was needed.
