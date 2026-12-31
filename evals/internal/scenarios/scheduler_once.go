@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -22,12 +23,47 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+func SchedulerTimerAllowAll(original string) Scenario {
+	const name = "scheduler_timer_allow_all"
+	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
+		from := original
+		owners := []string{cluster.Go}
+		if original == cluster.Rust {
+			owners = []string{cluster.Go, cluster.Rust, cluster.Rust}
+		}
+		for _, to := range owners {
+			phases := SchedulerOnce(name)
+			if err := phases[0].Run(ctx, env); err != nil {
+				return fmt.Errorf("ALLOW_ALL first start on %s: %w", from, err)
+			}
+			before := env.Cluster.PIDs()["history"]
+			if err := env.Cluster.SwapHistory(ctx, to); err != nil {
+				return err
+			}
+			after := env.Cluster.PIDs()["history"]
+			if before == 0 || after == 0 || before == after {
+				return fmt.Errorf("History did not restart: %d -> %d", before, after)
+			}
+			fmt.Printf("scheduler allow_all from=%s to=%s pid=%d->%d\n", from, to, before, after)
+			if err := phases[1].Run(ctx, env); err != nil {
+				return fmt.Errorf("ALLOW_ALL %s to %s: %w", from, to, err)
+			}
+			from = to
+		}
+		return nil
+	}}
+}
+
 // The window of scheduler_catchup is the default in config/scheduler-catchup.yaml.
 //
 // Bound the observation window even for schedules without a finite budget.
 func SchedulerOnce(name string) []Scenario {
 	const period = 15 * time.Second
 	total := 1
+	overlap := name == "scheduler_timer_allow_all"
+	if overlap {
+		total = 2
+	}
 	if name == "scheduler_recurring" {
 		total = 3
 	}
@@ -71,6 +107,9 @@ func SchedulerOnce(name string) []Scenario {
 		}
 		token, remaining, _ := budget(count)
 		state := s.GetSchedule().GetState()
+		if overlap && (s.GetInfo().GetOverlapSkipped() != 0 || s.GetInfo().GetMissedCatchupWindow() != 0 || s.GetInfo().GetBufferDropped() != 0) {
+			return fmt.Errorf("unexpected ALLOW_ALL loss: %v", s.Info)
+		}
 		if count > 1 && s.GetInfo().GetMissedCatchupWindow() != int64(skipped) {
 			return fmt.Errorf("unexpected missed count %v", s.GetInfo())
 		}
@@ -182,6 +221,30 @@ func SchedulerOnce(name string) []Scenario {
 		if request == nil || run == "" || !time.Now().Before(restartBefore) {
 			return fmt.Errorf("replacement missed next boundary %v", restartBefore)
 		}
+		if overlap {
+			if err := recorded(ctx, 1); err != nil {
+				return err
+			}
+			fmt.Printf("scheduler allow_all leader=%s actions=1 remaining=1 token=2\n", runs[0])
+			if err := eventually(ctx, 30*time.Second, func() error { return recorded(ctx, total) }); err != nil {
+				return err
+			}
+			if runs[0] == runs[1] {
+				return fmt.Errorf("duplicate ALLOW_ALL run %s", runs[0])
+			}
+			for index, rid := range runs {
+				target := targetID(actionTime(index))
+				desc, err := env.Client.DescribeWorkflowExecution(ctx, target, rid)
+				if err != nil {
+					return err
+				}
+				info := desc.GetWorkflowExecutionInfo()
+				if info.GetExecution().GetRunId() != rid || info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING || info.GetCloseTime() != nil {
+					return fmt.Errorf("expected live ALLOW_ALL target %s: %v", target, info)
+				}
+			}
+			fmt.Printf("scheduler allow_all concurrent=%v actions=2 remaining=0 token=3 skipped=0\n", runs)
+		}
 		w := worker.New(env.Client, id, worker.Options{})
 		w.RegisterWorkflowWithOptions(bufferedWorkflow, workflow.RegisterOptions{Name: "once"})
 		if err := w.Start(); err != nil {
@@ -194,7 +257,7 @@ func SchedulerOnce(name string) []Scenario {
 			fmt.Printf("peer-timing %d public-result %v\n", time.Now().UnixNano(), err)
 			return err
 		}
-		if total > 1 && !catchup {
+		if total > 1 && !catchup && !overlap {
 			if err := replay(); err != nil {
 				return err
 			}
