@@ -28,3 +28,25 @@ than the checkpoint recovered on promotion. Work after the last replicated
 checkpoint can therefore repeat. This test uses explicit poll and History
 RPCs and a shared filesystem. It does not replay the withheld checkpoint
 later or simulate host failure.
+
+## Delayed checkpoint after replacement progress
+
+Select `activity-delayed`. Keep the forward Admin stream open after its
+ACK covers checkpoint 1. Hold the original SyncActivity frame for checkpoint
+2 and its watermark. Verify the run, scheduled event 5, started attempt 1,
+version 1 and exact source database heartbeat time before promotion. The
+source has acknowledged checkpoint 2 locally while the standby still has 1.
+
+After timeout, attempt 2 resumes from 1 and persists checkpoint 3. Release
+the original frame, require a covering ACK, then retry the old heartbeat
+and completion token. Both return NotFound on the new owner. The complete
+persisted ActivityInfo remains equal to the checkpoint 3 snapshot.
+
+[Run 52982333056](https://github.com/auenkr/temporal-rs/actions/runs/52982333056)
+at edba46b69 passed all four Go/Rust combinations with a 12-second heartbeat
+timeout. All acknowledged task 1048617 at 1048618 or higher, converged on
+11 events and preserved one keyed effect across two attempts. No production
+change was needed. In [the initial 20-second comparison](https://github.com/auenkr/temporal-rs/actions/runs/52981187202)
+Go → Rust ended with EOF before a covering ACK was observed. The cause
+remains unknown. The shorter run establishes live late-delivery handling,
+not recovery from a disconnected stream.
