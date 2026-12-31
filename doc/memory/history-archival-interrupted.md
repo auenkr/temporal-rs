@@ -37,3 +37,8 @@ Go then pages through all six Rust-written batches, checking protobuf
 equality and exchanging the cursor after batch three. These are controlled
 filesystem faults. They do not establish crash durability or exercise a
 live persistence backend.
+
+[Run 53036955123](https://github.com/auenkr/temporal-rs/actions/runs/53036955123)
+passed at 2f2a2975c. Both writers recovered and the six batches and
+continuation cursor matched across implementations. No production change
+was needed.
