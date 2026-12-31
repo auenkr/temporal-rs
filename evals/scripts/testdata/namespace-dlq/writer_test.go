@@ -1,6 +1,7 @@
 package fixture
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
@@ -266,8 +268,33 @@ func TestMixedWriterFloor(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 	f, q = open(nil)
-	defer f.Close()
 	legacy("rollback-after-alternation", next)
+	drain(1)
+	rows, _, err = q.ReadMessagesFromDLQ(ctx, -1, next, 10, nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, next, rows[0].ID)
+	drain(next)
+	f.Close()
+	f, q = open(map[string]string{"busy_timeout": "5000"})
+	overlaps := 0
+	for trial := range 8 {
+		overlaps += freeBurst(t, db, q, path, trial, next)
+		next += 24
+		drain(next)
+	}
+	require.Positive(t, overlaps, "no measured Go/Rust enqueue overlap")
+	f.Close()
+	require.NoError(t, db.Close())
+	db, err = sql.Open("sqlite", path)
+	require.NoError(t, err)
+	defer db.Close()
+	f, q = open(nil)
+	defer f.Close()
+	rust("fail")
+	require.ErrorContains(t, enqueue("fail"), "fixture failure")
+	next++
+	legacy("rollback-after-free", next)
 	drain(1)
 	rows, _, err = q.ReadMessagesFromDLQ(ctx, -1, next, 10, nil)
 	require.NoError(t, err)
@@ -286,4 +313,97 @@ func TestMixedWriterFloor(t *testing.T) {
 	var floor int64
 	require.NoError(t, db.QueryRow("SELECT id FROM floor").Scan(&floor))
 	require.Equal(t, next, floor)
+}
+
+// The two clients share a start signal only. Neither observes the other
+// writer's progress. The last four trials add independent pauses to both.
+func freeBurst(t *testing.T, db *sql.DB, q persistence.Queue, path string, trial int, floor int64) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := process.CommandContext(ctx, os.Getenv("DLQ_WRITER"), "burst")
+	cmd.Dir = filepath.Dir(path)
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	out, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	defer func() {
+		if cmd.ProcessState == nil {
+			cancel()
+			_ = cmd.Wait()
+		}
+	}()
+	reader := bufio.NewReader(out)
+	ready, err := reader.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "ready\n", ready)
+	_, _, err = q.ReadMessagesFromDLQ(ctx, -1, floor, 1, nil)
+	require.NoError(t, err)
+	type interval struct{ begin, end int64 }
+	var calls [12]interval
+	expected := make(map[string]bool)
+	for i := range calls {
+		expected[fmt.Sprintf("G-%d-%d", trial, i)] = true
+		expected[fmt.Sprintf("R-%d-%d", trial, i)] = true
+	}
+	_, err = fmt.Fprintln(in, trial)
+	require.NoError(t, err)
+	require.NoError(t, in.Close())
+	for i := range calls {
+		blob := &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte(fmt.Sprintf("G-%d-%d", trial, i))}
+		calls[i].begin = time.Now().UnixNano()
+		_, err = q.EnqueueMessageToDLQ(ctx, blob)
+		calls[i].end = time.Now().UnixNano()
+		require.NoError(t, err)
+		if trial >= 4 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	overlaps := 0
+	for range calls {
+		var begin, end int64
+		_, err = fmt.Fscan(reader, &begin, &end)
+		require.NoError(t, err)
+		require.Less(t, begin, end)
+		for _, call := range calls {
+			if call.begin < end && begin < call.end {
+				overlaps++
+			}
+		}
+	}
+	require.NoError(t, cmd.Wait())
+	page, token, err := q.ReadMessagesFromDLQ(ctx, floor, floor+25, 25, nil)
+	require.NoError(t, err)
+	require.Empty(t, token)
+	require.Len(t, page, 24)
+	logRows, err := db.QueryContext(ctx, "SELECT id,label FROM commits WHERE id>? ORDER BY seq", floor)
+	require.NoError(t, err)
+	defer logRows.Close()
+	order := ""
+	switches := 0
+	for i, row := range page {
+		require.True(t, logRows.Next())
+		var id int64
+		var label string
+		require.NoError(t, logRows.Scan(&id, &label))
+		require.Equal(t, floor+1+int64(i), id)
+		require.Equal(t, id, row.ID)
+		require.Equal(t, label, string(row.Data))
+		require.True(t, expected[label], label)
+		delete(expected, label)
+		if i > 0 && order[i-1] != label[0] {
+			switches++
+		}
+		order += label[:1]
+	}
+	require.False(t, logRows.Next())
+	require.NoError(t, logRows.Err())
+	require.Empty(t, expected)
+	var high int64
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT id FROM floor").Scan(&high))
+	require.Equal(t, floor+24, high)
+	t.Logf("free=%d paced=%t order=%s switches=%d overlapPairs=%d floor=%d", trial, trial >= 4, order, switches, overlaps, high)
+	return overlaps
 }

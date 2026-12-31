@@ -19,6 +19,34 @@ async fn main() {
     let factory = SqlFactory::new(&cfg, "fixture").await.unwrap();
     let queue = factory.new_queue(1).unwrap();
     let label = std::env::args().nth(1).unwrap();
+    if label == "burst" {
+        use std::io::{self, Write};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        };
+        println!("ready");
+        io::stdout().flush().unwrap();
+        let mut start = String::new();
+        io::stdin().read_line(&mut start).unwrap();
+        let trial: usize = start.trim().parse().unwrap();
+        assert!(trial < 8);
+        for index in 0..12 {
+            let data = DataBlob::proto3(format!("R-{trial}-{index}").into_bytes());
+            let begin = now();
+            queue.enqueue_message_to_dlq(&data).await.unwrap();
+            let end = now();
+            println!("{begin} {end}");
+            if trial >= 4 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        return;
+    }
     let result = queue
         .enqueue_message_to_dlq(&DataBlob::proto3(label.as_bytes()))
         .await;

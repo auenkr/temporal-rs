@@ -2,7 +2,7 @@ name: Offline namespace DLQ readiness
 on:
   workflow_dispatch:
   push:
-    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness, wip/dec31-dlq-writer-proof, wip/dec31-dlq-concurrent, wip/dec31-dlq-alternating]
+    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness, wip/dec31-dlq-writer-proof, wip/dec31-dlq-concurrent, wip/dec31-dlq-alternating, wip/dec31-dlq-free]
     paths:
       - rust/evals/dlq_writer.rs
       - .github/workflows/namespace-dlq-readiness.yml

@@ -103,3 +103,7 @@ check(dict(recovered, purge_bounds=[1]), "blocked", "purge_bounds[0] outstanding
 alternated = dict(recovered, max_issued=42, max_stored=42, next_id=43)
 check(dict(alternated, cursors=[0]), "blocked", "cursors[0] outstanding")
 check(dict(alternated, purge_bounds=[1]), "blocked", "purge_bounds[0] outstanding")
+
+after_free = dict(alternated, max_issued=235, max_stored=235, next_id=236)
+check(dict(after_free, cursors=[0]), "blocked", "cursors[0] outstanding")
+check(dict(after_free, purge_bounds=[1]), "blocked", "purge_bounds[0] outstanding")
