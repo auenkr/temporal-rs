@@ -264,3 +264,32 @@ references.** The separate offline checker blocked each against the modeled
 post-burst metadata with next ID 30. No service rejection, crash recovery
 or replay authorization is implied. The prototype uses no live queue and
 makes no production schema or configuration changes.
+
+### Controlled Rust-first and Go-first SQLite commits
+
+The follow-up to `976132e0a` uses the actual Rust persistence
+[queue writer](../../rust/evals/dlq_writer.rs) and pinned Go queue in
+the [temporary SQLite fixture](../../evals/scripts/testdata/namespace-dlq/writer_test.go).
+Actions builds the helper as a temporary example. It requires an existing
+fixture file under the Go test's temporary directory. The allocator and
+commit log remain fixture-only.
+
+The original barrier burst still compares Go with a direct SQL writer.
+The added phases deliberately wait for one write to finish before starting
+the next. Each phase starts empty and alternates six commits. Before the
+third commit, both implementations must reject an injected trigger error
+and leave the floor unchanged. The fixture checks the log at every expected
+ID and compares a complete Go read with every ordered label. Rust also
+reads back its last payload. Both database handles close before a rollback
+Go writer refills the queue. This tests controlled order and clean reopen.
+It does not measure who wins a free Go/Rust race or a crash during commit.
+
+[Focused Actions 53024836841](https://github.com/auenkr/temporal-rs/actions/runs/53024836841)
+passed both jobs at `cf03b19bf`. Rust-first committed 30–35, Go-first
+36–41, with all four injected failures excluded. Rust reported 0 for
+stored ID 30 and Go reported 1 for stored ID 36. After reopen, Go reported
+1 for stored ID 42. Bound 1 preserved that row. Removing the trigger
+recycled 0 despite floor 42. The stale cursor skipped it and the old purge
+bound deleted it. The offline checker blocked each modeled reference.
+The free burst again committed all 12 Go writes before the 12 direct SQL
+writes. No production change, rollout approval or replay authorization.
