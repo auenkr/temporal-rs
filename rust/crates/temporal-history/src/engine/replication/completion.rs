@@ -71,7 +71,15 @@ pub(super) fn split_close(
     let [batch] = batches else {
         return false;
     };
-    let [done, update, close] = batch.as_slice() else {
+    !state.is_paused() && retained_update(state.execution_info(), remote, batch)
+}
+
+pub(crate) fn retained_update(
+    info: &temporal_proto::temporal::server::api::persistence::v1::WorkflowExecutionInfo,
+    remote: &VersionHistory,
+    batch: &[Stored<HistoryEvent>],
+) -> bool {
+    let [done, update, close] = batch else {
         return false;
     };
     let Some(attrs) = WorkflowExecutionUpdateCompletedEventAttributes::get(update) else {
@@ -80,12 +88,12 @@ pub(super) fn split_close(
     let Some(meta) = &attrs.meta else {
         return false;
     };
-    let info = state.execution_info();
+    if done.event_id <= 3 {
+        return false;
+    }
     let scheduled = done.event_id - 2;
     let pointer = info.update_infos.get(&meta.update_id);
-    scheduled > 1
-        && !state.is_paused()
-        && info.update_count == 1
+    info.update_count == 1
         && info.update_infos.len() == 1
         && !meta.update_id.is_empty()
         && attrs.accepted_event_id == scheduled - 1

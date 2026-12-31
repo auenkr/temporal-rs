@@ -26,7 +26,7 @@ mod pause;
 mod query;
 pub(crate) mod query_deadline;
 mod replication;
-pub(crate) use replication::{closing_task, flushed_signals};
+pub(crate) use replication::{closing_task, flushed_signals, retained_update};
 mod reset;
 pub mod reset_versions;
 pub(crate) mod scheduler;

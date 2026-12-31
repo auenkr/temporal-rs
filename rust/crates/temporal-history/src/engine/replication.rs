@@ -1,7 +1,7 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
 mod activity_sync;
 mod completion;
-pub(crate) use completion::closing_task;
+pub(crate) use completion::{closing_task, retained_update};
 mod divergent;
 mod import;
 mod losing;

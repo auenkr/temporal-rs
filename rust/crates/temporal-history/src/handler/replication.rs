@@ -653,7 +653,38 @@ impl HistoryReader<'_> {
         let current = version_history::current(histories)?;
         // Failover may replace a completed task before its original queue item
         // is acknowledged. Only select a unique retained task outcome.
-        let branch = if let [prefix, winner] = current.items.as_slice()
+        // The return owner's failure can arrive before the previous close
+        // is acknowledged. Replay only the exact sibling of that shared start.
+        let retained = if let [prefix, start, winner] = current.items.as_slice()
+            && histories.histories.len() == 2
+            && prefix.version < start.version
+            && start.version == history.version
+            && winner.version > start.version
+            && prefix.event_id.checked_add(1) == Some(start.event_id)
+            && start.event_id.checked_add(1) == Some(history.first_event_id)
+            && start.event_id.checked_add(2) == Some(winner.event_id)
+            && history.first_event_id.checked_add(3) == Some(history.next_event_id)
+            && info.workflow_task_scheduled_event_id == winner.event_id
+            && info.workflow_task_started_event_id == 0
+            && history.new_run_id.is_empty()
+            && info.new_execution_run_id.is_empty()
+            && info.base_execution_info.is_none()
+            && info.transition_history.is_empty()
+            && info.reset_run_id.is_empty()
+        {
+            histories.histories.iter().find(|h| {
+                h.branch_token != current.branch_token
+                    && h.items.len() == 2
+                    && h.items[0] == *prefix
+                    && h.items[1].version == history.version
+                    && h.items[1].event_id == history.next_event_id - 1
+            })
+        } else {
+            None
+        };
+        let branch = if let Some(sibling) = retained {
+            sibling
+        } else if let [prefix, winner] = current.items.as_slice()
             && histories.histories.len() == 2
             && prefix.version == history.version
             && winner.version > history.version
@@ -709,7 +740,12 @@ impl HistoryReader<'_> {
                 .await?;
             for blob in page.history_event_blobs {
                 let events = temporal_persistence::serialization::deserialize_stored_events(&blob)?;
-                if branch.branch_token != current.branch_token
+                if retained.is_some() {
+                    let valid = crate::engine::retained_update(info, branch, &events);
+                    if !batches.is_empty() || !valid {
+                        return Err(Error::NotPorted("unsupported displaced update batch"));
+                    }
+                } else if branch.branch_token != current.branch_token
                     && (!batches.is_empty()
                         || !(crate::engine::closing_task(events.iter().map(|event| &**event))
                             || crate::engine::flushed_signals(events.iter().map(|event| &**event))))
