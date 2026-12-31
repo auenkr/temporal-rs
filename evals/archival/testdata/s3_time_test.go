@@ -340,6 +340,25 @@ func checkHistoryLayout(t *testing.T, client S3API, uri archiver.URI, dir, name 
 		data, err := Encode(&archiverpb.HistoryBlob{Body: batches})
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name+".json"), data, 0600))
+		if name == "edges" {
+			// Model an earlier encoder reaching the target one byte sooner.
+			for _, run := range []string{"shifted", "conflict"} {
+				seed := *req
+				seed.RunID = run
+				iterator := archiver.NewHistoryIterator(&seed, manager, targetHistoryBlobSize-1)
+				part, err := iterator.Next(t.Context())
+				require.NoError(t, err)
+				require.Len(t, part.Body, 1)
+				if run == "conflict" {
+					part = proto.Clone(part).(*archiverpb.HistoryBlob)
+					part.Body[0].Events[0].TaskId = 99
+				}
+				encoded, err := Encode(part)
+				require.NoError(t, err)
+				key := constructHistoryKey(uri.Path(), seed.NamespaceID, seed.WorkflowID, run, 10, 0)
+				require.NoError(t, Upload(t.Context(), client, uri, key, encoded))
+			}
+		}
 		require.Error(t, store.Archive(t.Context(), uri, req))
 		page, err := store.Get(t.Context(), uri, read)
 		require.NoError(t, err)

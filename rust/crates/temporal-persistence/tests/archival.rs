@@ -252,6 +252,38 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path,
     }
     let uri = "s3://bucket/archive";
     let token = fs::read(root.join(format!("{name}.go"))).unwrap();
+    if name == "edges" {
+        for run_id in ["shifted", "conflict"] {
+            let request = ArchiveRequest {
+                namespace: "fixture",
+                namespace_id: "ns",
+                workflow_id: "parts/雪",
+                run_id,
+                close_failover_version: 10,
+                next_event_id: blob.body.len() as i64 + 1,
+            };
+            let result = provider
+                .archive(uri, manager, &request, 1, branch.clone(), 2)
+                .await;
+            if run_id == "conflict" {
+                assert!(result.is_err());
+                assert_eq!(fs::read(root.join("conflict.parts")).unwrap(), b"0");
+                continue;
+            }
+            result.unwrap();
+            let read = HistoryRequest {
+                namespace_id: request.namespace_id,
+                workflow_id: request.workflow_id,
+                run_id,
+                close_failover_version: Some(10),
+                next_page_token: None,
+                page_size: 10,
+            };
+            let all = provider.read(uri.into(), read).await.unwrap();
+            assert!(all.batches == blob.body, "shifted retry lost or repeated events");
+            assert!(all.next_page_token.is_none());
+        }
+    }
     for writer in ["go", "rust"] {
         let run = format!("{writer}-{name}");
         let run_id = run.as_str();

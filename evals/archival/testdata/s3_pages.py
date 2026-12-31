@@ -71,7 +71,7 @@ class Storage(BaseHTTPRequestHandler):
                 writes.append(index)
                 (root / (run + '.parts')).write_text(','.join(writes))
                 fail_at = '4' if run.endswith('-edges') else '1'
-                if index == fail_at and writes.count(index) == 1:
+                if run not in ('shifted', 'conflict') and index == fail_at and writes.count(index) == 1:
                     self.send_error(400, 'injected history part failure')
                     return
                 if key in objects:
