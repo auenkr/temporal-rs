@@ -225,6 +225,23 @@ impl WorkflowApi {
                 {
                     state.prepare_scheduler_overlap()?;
                 }
+                // A client request leaves the tracked callback on standby until
+                // the worker acknowledges cancellation, even after retirement.
+                #[cfg(feature = "eval-scheduler-chain")]
+                if state
+                    .execution_info()
+                    .workflow_id
+                    .starts_with("chain-reverse-retry-limit-")
+                    && first.is_empty()
+                    && cancel.namespace == state.namespace().name()
+                    && cancel.workflow_execution.as_ref().is_some_and(|execution| {
+                        execution.run_id == state.execution_state().run_id
+                    })
+                    && req.external_workflow_execution.is_none()
+                    && !req.child_workflow_only
+                {
+                    state.prepare_scheduler_overlap()?;
+                }
                 state.add_workflow_execution_cancel_requested(req)?;
                 Self::persist_request(shard.as_ref(), lease, true).await?;
                 return Ok(Default::default());
