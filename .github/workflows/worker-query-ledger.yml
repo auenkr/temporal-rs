@@ -40,6 +40,15 @@ jobs:
           go-version-file: go/go.mod
           cache-dependency-path: evals/go.sum
       - uses: ./.github/actions/go-server-tools
+        if: ${{ !inputs.child_progress }}
+      - name: Instrument both History implementations and build Go with first heartbeat barriers
+        if: inputs.child_progress
+        run: |
+          test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          python3 evals/worker/testdata/child_heartbeat_gate.py
+          mkdir -p bin
+          CGO_ENABLED=0 go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+          CGO_ENABLED=0 go -C go build -o "$GO_SERVER" ./cmd/server
       - working-directory: rust
         run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -59,8 +68,11 @@ jobs:
             CGO_ENABLED=0 go test -mod=mod -c -o ../bin/child.test ./cmd/evals
             ../bin/child.test -test.v -test.timeout=12m -test.run='^TestBatchChild$' | tee "$RUNNER_TEMP/child.log"
             for side in go rust; do
-              for mode in complete stop unpolled early early-unpolled; do
-                grep -E "frontend=$side mode=$mode .* stranded=0" "$RUNNER_TEMP/child.log"
+              for mode in complete stop unpolled early early-unpolled stop-first heartbeat-first; do
+                grep -E "history=go frontend=$side mode=$mode .* stranded=0" "$RUNNER_TEMP/child.log"
+              done
+              for mode in stop-first heartbeat-first; do
+                grep -E "history=rust frontend=$side mode=$mode .* stranded=0" "$RUNNER_TEMP/child.log"
               done
             done
             exit 0
