@@ -61,7 +61,7 @@ func (f *continuityFixture) completeHandoff(ctx context.Context, old, owner *res
 	var timing *retryTiming
 	if os.Getenv("READER_TIMING") == "true" {
 		timing = &retryTiming{activity: a, db: &workerCluster{restoreCluster: owner}}
-		if err := timing.beforeFailure(ctx); err != nil {
+		if err := timing.beforeFailure(ctx, f.ns); err != nil {
 			return err
 		}
 	}

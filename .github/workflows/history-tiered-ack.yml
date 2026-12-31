@@ -14,6 +14,10 @@ on:
         description: Restart standby History during disposable Admin backfill
         type: boolean
         default: false
+      reader_queued_swap:
+        description: Exercise both mixed History promotions with queued stale tasks and retry stamp increments
+        type: boolean
+        default: false
       reader_timing:
         description: Measure retry deadlines and Matching dispatch with and without stamp increments
         type: boolean
@@ -107,16 +111,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 55
     strategy:
+      max-parallel: ${{ inputs.reader_queued_swap && 1 || 256 }}
       fail-fast: false
       matrix:
-        stamp: ${{ fromJSON(inputs.reader_timing && '["default","increment"]' || '["default"]') }}
+        stamp: ${{ fromJSON(inputs.reader_queued_swap && '["increment"]' || inputs.reader_timing && '["default","increment"]' || '["default"]') }}
         outcome: >-
           ${{ fromJSON(!inputs.existing_snapshot && '["terminated"]'
             || inputs.reuse_outcomes == 'completed_and_failed' && '["completed","failed"]'
             || inputs.reuse_outcomes == 'canceled_and_timed_out' && '["canceled","timed_out"]'
             || format('[{0}]', toJSON(inputs.reuse_outcomes))) }}
         standby_shards: ${{ fromJSON(inputs.mapped_closed_state && !inputs.existing_snapshot && '[2,8]' || '[4]') }}
-        peers: ${{ fromJSON(inputs.reader_timing && '["go","receiver"]' || inputs.reader_scanner && '["go","receiver"]' || (inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) && '["go","receiver","sender","sender-rust"]' || (inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go","sender"]' || '["go","sender"]') }}
+        peers: ${{ fromJSON(inputs.reader_queued_swap && '["receiver","sender"]' || inputs.reader_timing && '["go","receiver"]' || inputs.reader_scanner && '["go","receiver"]' || (inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) && '["go","receiver","sender","sender-rust"]' || (inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go","sender"]' || '["go","sender"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -139,17 +144,18 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
-      READER_READINESS: ${{ inputs.reader_readiness || inputs.reader_continuity || (inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
-      READER_CONTINUITY: ${{ inputs.reader_continuity || (inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
-      READER_BACKFILL: ${{ (inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
-      READER_GROWTH: ${{ inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth }}
-      READER_STALL: ${{ inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall }}
-      READER_FAILOVER: ${{ inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover }}
-      READER_REVERSE: ${{ inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse }}
-      READER_ACK_LOSS: ${{ inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss }}
-      READER_EFFECT: ${{ inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect }}
-      READER_INFLIGHT: ${{ inputs.reader_timing || inputs.reader_inflight }}
-      READER_TIMING: ${{ inputs.reader_timing }}
+      READER_READINESS: ${{ inputs.reader_readiness || inputs.reader_continuity || (inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
+      READER_CONTINUITY: ${{ inputs.reader_continuity || (inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
+      READER_BACKFILL: ${{ (inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
+      READER_GROWTH: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth }}
+      READER_STALL: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall }}
+      READER_FAILOVER: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover }}
+      READER_REVERSE: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse }}
+      READER_ACK_LOSS: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss }}
+      READER_EFFECT: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect }}
+      READER_INFLIGHT: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight }}
+      READER_TIMING: ${{ inputs.reader_queued_swap || inputs.reader_timing }}
+      READER_QUEUED_SWAP: ${{ inputs.reader_queued_swap }}
       READER_STAMP: ${{ matrix.stamp }}
       READER_OWNER: ${{ inputs.reader_owner }}
       READER_RESUME: ${{ inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner }}
@@ -295,7 +301,7 @@ jobs:
           grep -F 'direct History replay' "$RESULTS/tiered.log"
           grep -F 'native ack epoch=' "$RESULTS/tiered.log"
       - name: Check replication receiver guards
-        if: always() && matrix.peers == 'receiver' && !(inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner)
+        if: always() && matrix.peers == 'receiver' && !(inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner)
         working-directory: rust
         run: cargo test --locked -p temporal-server --lib services::history::replication::tests
       - name: Check replication sender guards

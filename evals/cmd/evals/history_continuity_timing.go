@@ -12,8 +12,12 @@ import (
 	"github.com/google/uuid"
 	wf "go.temporal.io/api/workflowservice/v1"
 	enums "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type retryTiming struct {
@@ -65,19 +69,47 @@ func (p *retryTiming) matching(ctx context.Context, phase string) error {
 		}
 		created := task.Data.CreateTime.AsTime()
 		fmt.Printf("retry matching phase=%s id=%d created=%s stamp=%d\n", phase, task.TaskId, created.UTC().Format(time.RFC3339Nano), task.Data.Stamp)
-		if phase == "retry" && task.Data.Stamp == p.stamp && (p.queued.IsZero() || created.Before(p.queued)) {
+		if (phase == "retry" || phase == "stale") && task.Data.Stamp == p.stamp && (p.queued.IsZero() || created.Before(p.queued)) {
 			p.queued = created
 		}
 	}
 	return nil
 }
 
-func (p *retryTiming) beforeFailure(ctx context.Context) error {
+func (p *retryTiming) beforeFailure(ctx context.Context, ns string) error {
 	info, err := p.state(ctx)
 	if err != nil || info.Attempt != 1 || info.StartedEventId == 0 || info.Stamp != 0 {
 		return fmt.Errorf("expected started first attempt: %v", err)
 	}
-	return p.matching(ctx, "before-failure")
+	if os.Getenv("READER_QUEUED_SWAP") != "true" {
+		return p.matching(ctx, "before-failure")
+	}
+	// Reuse a natural stale transfer when present. Otherwise reproduce it
+	// through the disposable standby's Go Matching service before failure.
+	if err := p.matching(ctx, "stale"); err != nil || !p.queued.IsZero() {
+		return err
+	}
+	conn, err := grpc.NewClient("127.0.0.1:8235", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = matchingservice.NewMatchingServiceClient(conn).AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+		NamespaceId: ns, Execution: p.activity.execution, TaskQueue: p.activity.poll.TaskQueue,
+		ScheduledEventId: info.ScheduledEventId, Stamp: info.Stamp, ScheduleToStartTimeout: durationpb.New(2 * time.Minute),
+	})
+	if err != nil {
+		return fmt.Errorf("queue stale transfer: %w", err)
+	}
+	return awaitRestore(ctx, "durable stale transfer", func(call context.Context) error {
+		if err := p.matching(call, "stale"); err != nil {
+			return err
+		}
+		if p.queued.IsZero() {
+			return fmt.Errorf("missing stamp-zero entry")
+		}
+		return nil
+	})
 }
 
 func (p *retryTiming) afterFailure(ctx context.Context, sent, received time.Time) error {
@@ -116,6 +148,13 @@ func (p *retryTiming) afterFailure(ctx context.Context, sent, received time.Time
 	}
 	if count != 1 {
 		return fmt.Errorf("found %d retry timers", count)
+	}
+	if os.Getenv("READER_QUEUED_SWAP") == "true" {
+		if p.stamp != 1 || p.queued.IsZero() || p.queued.After(sent) {
+			return fmt.Errorf("missing stale transfer before stamp increment")
+		}
+		// Poll while the stale task is the only candidate.
+		return nil
 	}
 	// Leave Matching unpolled so dispatch has a durable creation timestamp.
 	return awaitRestore(ctx, "retry task persisted in Matching", func(call context.Context) error {
