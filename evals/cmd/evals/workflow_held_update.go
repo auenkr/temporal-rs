@@ -150,6 +150,9 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	legacyStart := mixed && os.Getenv("EVALS_LEGACY_START_CONFLICT") == "true"
 	if legacyStart {
 		start.RequestId = ""
+		if os.Getenv("EVALS_LEGACY_START_MAP") == "true" {
+			start.RequestId = "eval-legacy-" + uuid.NewString()
+		}
 	}
 	var initial *wf.ExecuteMultiOperationResponse
 	if mixed && impl == "race" {

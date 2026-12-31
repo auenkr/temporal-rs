@@ -9,14 +9,32 @@ import (
 	details "go.temporal.io/api/errordetails/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
-// A new update must expose the original generated start ID under FAIL.
-// Leave the original request empty for same-update attachment and replay.
+// A new update must expose the original start ID under FAIL.
+// Keep the initial request unchanged for same-update attachment and replay.
 func legacyStartConflict(ctx context.Context, clients []wf.WorkflowServiceClient, req *wf.ExecuteMultiOperationRequest, run *commonpb.WorkflowExecution) (string, error) {
+	original := req.Operations[0].GetStartWorkflow().RequestId
+	if original != "" {
+		db, err := workflowEvalDB(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer db.Close(ctx)
+		var data []byte
+		if err := db.QueryRow(ctx, `SELECT data FROM current_executions WHERE workflow_id=$1 AND run_id=uuid_send($2::text::uuid)`, run.WorkflowId, run.RunId).Scan(&data); err != nil {
+			return "", err
+		}
+		var state persistence.WorkflowExecutionState
+		if err := proto.Unmarshal(data, &state); err != nil || state.CreateRequestId != original || state.RequestIds[original] != nil {
+			return "", fmt.Errorf("expected missing start entry: %v %v", &state, err)
+		}
+		fmt.Printf("Legacy map missing start entry run=%s create=%s\n", run.RunId, original)
+	}
 	conflict := proto.CloneOf(req)
 	conflict.Operations[1].GetUpdateWorkflow().Request.Meta.UpdateId = uuid.NewString()
 	var baseline *status.Status
@@ -38,7 +56,8 @@ func legacyStartConflict(ctx context.Context, clients []wf.WorkflowServiceClient
 			}
 			var started details.WorkflowExecutionAlreadyStartedFailure
 			if err := f.Statuses[0].Details[0].UnmarshalTo(&started); err != nil || started.RunId != run.RunId ||
-				started.FirstExecutionRunId != run.RunId || uuid.Validate(started.StartRequestId) != nil || started.StartRequestId == requestID {
+				started.FirstExecutionRunId != run.RunId || started.StartRequestId == requestID ||
+				(original == "" && uuid.Validate(started.StartRequestId) != nil) || (original != "" && started.StartRequestId != original) {
 				return "", fmt.Errorf("legacy conflict identity listener=%d: %v %v", i, &started, err)
 			}
 			if baseline == nil {
