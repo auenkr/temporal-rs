@@ -461,3 +461,24 @@ local writes. Repeat import preserved the checked records and the offline
 diagnostic remained read-only. This covers same-binary History restarts
 with persistent PostgreSQL. It does not count transport retransmissions
 or test simultaneous database loss.
+
+## Lost reverse acknowledgment after namespace promotion
+
+[Actions 53028686935](https://github.com/auenkr/temporal-rs/actions/runs/53028686935)
+at `fff04be76` passed all four Go/Rust History pairings with
+`reader_ack_loss=true`. The disposable reverse relay withheld ACK 1048594
+for task 1048593 on stream 1. Before closing that stream, the fixture
+confirmed that the sender's persisted reader had not passed the task and
+that the former owner had already committed through event 7.
+
+Stream 2 delivered the same task ID, priority and protobuf History task
+attributes. The replacement ACK and persisted next both reached 1048594.
+Execution, current pointer, tree and six node row versions on the receiver
+were identical across retransmission. The later cold restart with two
+pending tasks still reached 2097152, with exactly seven ordered signals in
+nine events. The former owner rejected local writes and duplicate Admin
+import preserved the checked records.
+
+This verifies one lost covering ACK followed by reconnect and a separate
+restart. It does not measure repeated loss or external worker effects.
+The offline diagnostic and service implementations were unchanged.
