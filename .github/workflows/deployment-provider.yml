@@ -5,7 +5,7 @@ on:
       controller_lifecycle:
         description: Inspect the pinned controller contract or compare isolated controller Workers
         type: choice
-        options: [none, contract, live]
+        options: [none, contract, live, validation]
         default: none
       controller_cleanup:
         description: Verify the parent rollback activity before and after scoped Worker restart
@@ -80,7 +80,79 @@ jobs:
           dir=$(go mod download -json go.temporal.io/auto-scaled-workers | jq -er .Dir)
           mkdir ../contract
           cp -r "$dir"/wci/{workercomponent,workflow} ../contract/
+      - name: Compare isolated AWS lifecycle requests
+        working-directory: go
+        env:
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          set -eo pipefail
+          go list -m go.temporal.io/auto-scaled-workers | tee ../contract/module.txt | grep -F 782664acf475
+          mkdir fixtureprovider
+          cp ../contract/workflow/compute_provider/{aws,aws_ecs,aws_lambda,registry,errors}.go fixtureprovider/
+          sed -i '/"github.com\/aws\/aws-sdk-go-v2\/config"/d;s/config.LoadDefaultConfig(ctx, config.WithRegion(region))/fixtureConfig(ctx, region)/' fixtureprovider/aws.go
+          grep -F 'fixtureConfig(ctx, region)' fixtureprovider/aws.go
+          gofmt -w ../evals/worker/testdata/controller_aws_test.go
+          cp ../evals/worker/testdata/controller_aws_test.go fixtureprovider/
+          cd ..
+          rustfmt +stable --edition 2024 rust/evals/controller_aws.rs
+          git diff -- rust/evals/controller_aws.rs evals/worker/testdata/controller_aws_test.go > contract/format.patch
+          rustc +stable --edition 2024 rust/evals/controller_aws.rs -o "$RUNNER_TEMP/controller-aws"
+          "$RUNNER_TEMP/controller-aws" > contract/rust.txt
+          cd go
+          go test -count=1 -v ./fixtureprovider | tee ../contract/provider.log
+          grep '^case=' ../contract/provider.log > ../contract/go.txt
+          diff -u ../contract/{go,rust}.txt
+      - name: Replay pinned controller activity input across processes
+        env:
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          set -eo pipefail
+          gofmt -w evals/worker/testdata/controller_identity*.go
+          rustfmt +stable --edition 2024 rust/evals/controller_identity.rs
+          git diff -- evals/worker/testdata/controller_identity*.go rust/evals/controller_identity.rs >> contract/format.patch
+          rustc +stable --edition 2024 rust/evals/controller_identity.rs -o "$RUNNER_TEMP/consumer"
+          export TRACE="$PWD/contract/requests.tsv" SAVED_INPUT="$RUNNER_TEMP/activity.pb"
+          cd go
+          module=go.temporal.io/auto-scaled-workers
+          dir=$(go mod download -json "$module" | jq -er .Dir)
+          cp -r "$dir" "$RUNNER_TEMP/workers"
+          provider="$RUNNER_TEMP/workers/wci/workflow/compute_provider"
+          chmod u+w "$provider"
+          cp fixtureprovider/aws.go "$provider/fixture.go.tmp"
+          mv "$provider/fixture.go.tmp" "$provider/aws.go"
+          cp ../evals/worker/testdata/controller_identity.go "$provider/"
+          go mod edit -replace "$module=$RUNNER_TEMP/workers"
+          test "$(go list -m -f '{{.Dir}}' "$module")" = "$RUNNER_TEMP/workers"
+          mkdir identity effects
+          cp ../evals/worker/testdata/controller_identity_test.go identity/
+          go test -c -o "$RUNNER_TEMP/activity" ./identity
+          for phase in first restart distinct; do
+            export PHASE="$phase" INTENT=launch-a
+            if [[ $phase == distinct ]]; then export INTENT=launch-b; fi
+            "$RUNNER_TEMP/activity" -test.v -test.run ^TestRestart$
+            "$RUNNER_TEMP/consumer" | tee -a ../contract/identity.txt
+          done
+          "$RUNNER_TEMP/consumer" | tee -a ../contract/identity.txt
+          tail -1 ../contract/identity.txt | grep -F 'new_keyed_effects=0 total_keyed_effects=2'
+          export SCHEDULE="$PWD/../contract/schedule" TRACE="$PWD/../contract/envelopes.tsv"
+          unset INTENT
+          mkdir "$SCHEDULE" launch-effects
+          "$RUNNER_TEMP/activity" -test.v -test.run ^TestLaunchSchedule$
+          cmp "$SCHEDULE/first" "$SCHEDULE/restart"
+          jq -e -s '.[0][0:3] == .[1][0:3] and .[0][3] != .[1][3]' "$SCHEDULE/first" "$SCHEDULE/distinct"
+          # Only the disposable provider opts into the event envelope.
+          sed -i '/InvocationType:.*types.InvocationTypeEvent/a\        Payload: launchPayload(),' "$provider/aws_lambda.go"
+          go test -c -o "$RUNNER_TEMP/keyed" ./identity
+          for phase in first restart distinct; do
+            PHASE="$phase" "$RUNNER_TEMP/keyed" -test.v -test.run ^TestRestart$
+          done
+          rustfmt +stable --edition 2024 ../rust/evals/controller_launch.rs
+          (cd .. && git diff -- rust/evals/controller_launch.rs >> contract/format.patch)
+          rustc +stable --edition 2024 ../rust/evals/controller_launch.rs -o "$RUNNER_TEMP/launch"
+          "$RUNNER_TEMP/launch" | tee ../contract/launch.txt | grep -F 'new_effects=2'
+          "$RUNNER_TEMP/launch" | tee -a ../contract/launch.txt | grep -F 'new_effects=0'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
         with:
           name: controller-contract
           path: contract
@@ -112,8 +184,9 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
-      CONTROLLER_LIFECYCLE: ${{ inputs.controller_lifecycle == 'live' && '1' || '0' }}
-      DEPLOYMENT_CONTROLLER_CLEANUP: ${{ (inputs.controller_cleanup || inputs.controller_lifecycle == 'live') && '1' || '0' }}
+      CONTROLLER_VALIDATION: ${{ inputs.controller_lifecycle == 'validation' && '1' || '0' }}
+      CONTROLLER_LIFECYCLE: ${{ (inputs.controller_lifecycle == 'live' || inputs.controller_lifecycle == 'validation') && '1' || '0' }}
+      DEPLOYMENT_CONTROLLER_CLEANUP: ${{ (inputs.controller_cleanup || (inputs.controller_lifecycle == 'live' || inputs.controller_lifecycle == 'validation')) && '1' || '0' }}
       DEPLOYMENT_PINNED: ${{ inputs.pinned && '1' || '0' }}
       DEPLOYMENT_ACK_SCHEDULE: ${{ matrix.schedule }}
       DEPLOYMENT_LEGACY: ${{ (inputs.legacy || inputs.legacy_routing || matrix.role != 'none') && '1' || '0' }}
@@ -148,8 +221,8 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy}_test.go
-          cp worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy}_test.go cmd/evals/
+          gofmt -w worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy,validation,launch,effects}_test.go
+          cp worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy,validation,launch,effects}_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provider.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -157,12 +230,17 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{components/controller,components/deployment,deployment,deployment/workflow/cleanup}.rs
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{components/controller,components/deployment,deployment,deployment/workflow/cleanup,deployment/workflow/validation}.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/deployment/workflow/{parent,creation,version,version/routing,version/lifecycle}.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-server/src/services/worker.rs crates/temporal-worker/src/{components,sdk,deployment/workflow,deployment/workflow/activities,deployment/workflow/pollers,deployment/workflow/version/compute}.rs
-          git diff -- crates ../evals/worker/testdata > "$RESULTS/format.patch"
+          rustfmt --edition 2024 evals/controller_live_launch.rs
+          git diff -- crates evals/controller_live_launch.rs ../evals/worker/testdata > "$RESULTS/format.patch"
+          if [[ "$CONTROLLER_VALIDATION" == 1 ]]; then
+            cat evals/controller_live_launch.rs >> crates/temporal-worker/src/deployment/workflow/validation.rs
+            sed -i '/let mut registry = Registry::new();/a\        crate::deployment::workflow::validation::register_live_launch(\&mut registry);' crates/temporal-worker/src/components/controller.rs
+          fi
           cargo build -p temporal-server --locked --features worker-batch
-          cargo test -p temporal-worker --locked --features sdk --lib -- components::
+          cargo test -p temporal-worker --locked --features sdk --lib -- components:: deployment::workflow::validation::
       - working-directory: go
         env:
           CGO_ENABLED: '0'
@@ -200,6 +278,10 @@ jobs:
             ../bin/provider.test -test.v -test.timeout=13m -test.run '^TestDeploymentProvider$' | tee "$RESULTS/provider.log"
             grep -F -- '--- PASS: TestDeploymentProvider' "$RESULTS/provider.log"
             if [[ "$DEPLOYMENT_CONTROLLER_CLEANUP" == 1 ]]; then
+              if [[ "$CONTROLLER_VALIDATION" == 1 ]]; then
+                grep -F 'validation case=' "$RESULTS/provider.log" | sed 's/^.*validation case=/case=/' > "$RESULTS/validation.txt"
+                diff -u "$root/go-go/validation.txt" "$RESULTS/validation.txt"
+              fi
               grep -F "verified controller cleanup worker=$impl phases=2 repeats=2" "$RESULTS/provider.log"
               return
             fi
@@ -317,13 +399,17 @@ jobs:
             done
           done
       - name: Replay both workers' controller histories
-        if: inputs.controller_lifecycle == 'live'
+        if: (inputs.controller_lifecycle == 'live' || inputs.controller_lifecycle == 'validation')
         working-directory: rust
         run: |
           set -eo pipefail
           cat evals/controller_cleanup.rs >> crates/temporal-worker/src/deployment/workflow.rs
           cargo test -p temporal-worker --locked --features sdk --lib replay_cleanup_controllers -- --nocapture | tee "$RESULTS/controller-replay.log"
           test "$(grep -c '^controller replayed ' "$RESULTS/controller-replay.log")" = 4
+          if [[ "$CONTROLLER_VALIDATION" == 1 ]]; then
+            cargo test -p temporal-worker --locked --features sdk --lib replay_launch_drivers -- --ignored --nocapture | tee "$RESULTS/launch-replay.log"
+            test "$(grep -c '^launch replayed ' "$RESULTS/launch-replay.log")" = 3
+          fi
       - name: Replay captured deployment histories with the Rust registry
         if: matrix.role != 'none' || inputs.legacy_routing || inputs.legacy || inputs.eviction || inputs.demotion || inputs.replace_ramp || inputs.versioned_current || inputs.equal_acks
         working-directory: rust

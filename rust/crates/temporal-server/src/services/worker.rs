@@ -212,6 +212,7 @@ async fn build_scoped(
                 .into_string()
                 .map_err(|_| "invalid controller namespace")?,
             Frontend::new(shared.rpc.local_frontend()),
+            shared.dynamic_config.clone(),
         )?;
         managers.push(namespace_manager(
             shared,
