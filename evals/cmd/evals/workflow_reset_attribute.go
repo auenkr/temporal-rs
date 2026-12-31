@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
@@ -25,10 +26,18 @@ type resetEvidence struct {
 	matches          []string
 }
 
+// A single observed match is corroboration only. Never pick a winner by order.
+func (e resetEvidence) candidate() string {
+	if len(e.matches) != 1 {
+		return ""
+	}
+	return e.matches[0]
+}
+
 func resetPublicEvidence(ctx context.Context, reader resetEvidenceReader, req *wf.ResetWorkflowExecutionRequest) (resetEvidence, error) {
 	var evidence resetEvidence
 	base := req.WorkflowExecution
-	if uuid.Validate(base.WorkflowId) != nil || base.RunId == "" || req.RequestId == "" {
+	if base == nil || uuid.Validate(base.WorkflowId) != nil || base.RunId == "" || req.RequestId == "" {
 		return evidence, fmt.Errorf("expected explicit fixture IDs")
 	}
 	// The isolated fixture has three runs and short histories. Fail closed
@@ -74,6 +83,12 @@ func resetPublicEvidence(ctx context.Context, reader resetEvidenceReader, req *w
 			}
 		}
 	}
+	current, err := reader.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{
+		Namespace: req.Namespace, Execution: &common.WorkflowExecution{WorkflowId: base.WorkflowId},
+	})
+	if err != nil || !seen[base.RunId] || !seen[current.GetWorkflowExecutionInfo().GetExecution().GetRunId()] {
+		return resetEvidence{}, fmt.Errorf("missing base or current execution in visibility: %v", err)
+	}
 	return evidence, nil
 }
 
@@ -93,7 +108,7 @@ func checkResetAttribution(ctx context.Context, reader resetEvidenceReader, orig
 	if continued {
 		want = 1
 	}
-	if evidence.sameReason != want || len(evidence.matches) != 1 || evidence.matches[0] != observed {
+	if evidence.sameReason != want || evidence.candidate() != observed {
 		return fmt.Errorf("continued=%t unexpected public evidence %+v", continued, evidence)
 	}
 	absent := proto.CloneOf(original)
@@ -101,6 +116,9 @@ func checkResetAttribution(ctx context.Context, reader resetEvidenceReader, orig
 	negative, err := resetPublicEvidence(ctx, reader, absent)
 	if err != nil || negative.runs != 3 || negative.sameReason != want || len(negative.matches) != 0 {
 		return fmt.Errorf("unrelated request evidence %+v: %v", negative, err)
+	}
+	if err := checkResetReadFaults(ctx, reader, original, continued); err != nil {
+		return err
 	}
 	fmt.Printf("Reset attribution continued=%t same_reason=%d history_id=false describe_matches=1 unrelated_matches=0\n", continued, want)
 	return nil
