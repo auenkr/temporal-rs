@@ -124,3 +124,7 @@ No stored bytes, ownership checks or history publication rules change.
 The retry must report C, first run A, version 19, the restored start and
 the existing attached request at event 5. The single current pointer stays
 on C with three execution rows, four history nodes and two branch trees.
+
+[Actions 53037303787](https://github.com/auenkr/temporal-rs/actions/runs/53037303787)
+passed at d1413ccff. The Go replay and four delayed cross-implementation
+replays all returned the latest run and preserved every compared row.
