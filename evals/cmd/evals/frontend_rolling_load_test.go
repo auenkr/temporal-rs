@@ -353,7 +353,7 @@ func committedHistoryRestart(t *testing.T, ctx context.Context, c *cluster.Clust
 			return fmt.Errorf("unexpected process transition %v -> %v", before, after)
 		}
 		if postgres {
-			if _, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err != nil {
+			if _, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", after[role])); err != nil {
 				return err
 			}
 		}
