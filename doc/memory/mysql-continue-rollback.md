@@ -101,3 +101,8 @@ then again after replay. The retry must report CurrentWorkflowConditionFailed
 with the running successor ID, as in Go execution_util.go
 assertRunIDAndUpdateCurrentExecution. The caller can reconcile that conflict
 with the committed successor. The store does not return a second success.
+
+[Actions 53036672662](https://github.com/auenkr/temporal-rs/actions/runs/53036672662)
+passed at acba99c26. All five replays matched the Go conflict and preserved
+one predecessor, one successor, one successor pointer, two history nodes
+and one tree. No production behavior change was needed.
