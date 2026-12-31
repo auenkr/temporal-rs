@@ -160,7 +160,8 @@ impl WorkflowHandler {
         mut request: UpdateWorkflowExecutionRequest,
     ) -> Result<UpdateWorkflowExecutionResponse, Status> {
         let namespace = request.namespace.clone();
-        self.prepare_update(&context, &namespace, &mut request).await?;
+        self.prepare_update(&context, &namespace, &mut request)
+            .await?;
         let namespace_id = self.namespace_id(&namespace).await?;
         record_update(&context, &request);
         let request = history::UpdateWorkflowExecutionRequest {
@@ -236,7 +237,8 @@ impl WorkflowHandler {
         if !request.namespace.is_empty() && request.namespace != namespace {
             return Err(errors::multi_operation_namespace_mismatch());
         }
-        self.prepare_update(context, namespace, &mut request).await?;
+        self.prepare_update(context, namespace, &mut request)
+            .await?;
         if !request.first_execution_run_id.is_empty() {
             return Err(errors::multi_operation_first_execution_run_id());
         }

@@ -84,6 +84,9 @@ give the evidence needed to close a gap. Priorities below are rollout recommenda
 - [x] **History loss before admission.** [Four exact-ID retries](frontend-workflow-id-policies.md#history-failure-before-update-admission)
   started with zero execution rows and no pending wait. Each produced one
   durable completion with all observed wait entries accounted for.
+- [x] **Update retry identity.** [Lost successful replies](frontend-start.md#update-ids-after-a-lost-committed-reply)
+  reproduced five effects from three calls. After the Frontend fix, all four
+  service combinations produced exactly three effects.
 - [x] **Missing start IDs.** [Public conflict checks](frontend-workflow-id-policies.md#update-with-start-conflicts-with-missing-start-ids)
   matched for empty input and omitted persisted start entries across both
   Frontends, including four History replacements after lost acceptance.
