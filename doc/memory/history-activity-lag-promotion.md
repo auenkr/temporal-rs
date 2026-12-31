@@ -96,3 +96,22 @@ The Rust status loop added here covers SyncActivity persistence waits only.
 It keeps the apply future pinned and checks shard validity before repeating
 the previous committed request. A first batch without prior committed status
 cannot emit this repeat.
+
+## Blocked workflow history persistence
+
+At 7dc96fe91 the same pinned apply loop covers History and SyncActivity.
+The history-blocked comparison gates the standby history_node insert for
+node 4 of the run, containing workflow task completion and activity schedule.
+The relay observes two non-covering statuses while PostgreSQL is sleeping,
+then cuts the stream. A fresh stream must replay the same schedule task and
+cover it. Compare all five history events and count exactly one durable node
+before polling the activity.
+
+[Run 52987688180](https://github.com/auenkr/temporal-rs/actions/runs/52987688180)
+passed both receiver comparisons and 27 focused History tests. Go reported
+1048609 and Rust repeated 1048603 while task 1048609 was blocked. Both
+acknowledged 1048610 after reconnect. Subsequent namespace promotion rejected
+stale writes, resumed from checkpoint 1 and converged on identical 11-event
+histories with one keyed effect. Promotion follows recovery here. Simultaneous
+shard eviction during the write was not exercised. The receiver checks shard
+validity before status repeats and again before publishing batch progress.
