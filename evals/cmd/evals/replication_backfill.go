@@ -918,10 +918,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					h := new(historypb.History)
 					if proto.Unmarshal(blob.GetData(), h) == nil && len(h.Events) == 1 && h.Events[0].EventId == 3 {
 						r.dropped.Store(true)
+						if r.terminal != nil && r.terminal.report != nil {
+							r.terminal.report(rawReport{Kind: "drop"})
+						}
 						continue
 					}
 					if r.terminal != nil && firstShard && len(h.Events) > 0 && h.Events[0].EventId == 4 {
-						r.terminal.blocked.CompareAndSwap(0, task.SourceTaskId)
+						if r.terminal.blocked.CompareAndSwap(0, task.SourceTaskId) && r.terminal.report != nil {
+							r.terminal.report(rawReport{Kind: "blocked", ID: task.SourceTaskId})
+						}
 					}
 				}
 				keep = append(keep, task)

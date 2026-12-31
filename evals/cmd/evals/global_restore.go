@@ -501,11 +501,26 @@ func globalRestore() (err error) {
 				relay.updateQueue = &updateQueueProbe{ready: make(chan struct{})}
 			}
 		}
-		address, stop, e := relay.listen()
-		if e != nil {
-			return e
+		var address string
+		if os.Getenv("RAW_RELAY_RESTART") == "true" {
+			p := standby.terminal
+			if p == nil || p.source == nil || os.Getenv("RAW_JOINT_RESTART") != "true" {
+				return fmt.Errorf("relay replacement requires joint History downtime")
+			}
+			p.process = &rawProcess{address: "127.0.0.1:0"}
+			defer p.process.stop()
+			if err := p.startRelay(ctx); err != nil {
+				return err
+			}
+			address = p.process.address
+		} else {
+			var stop func()
+			address, stop, err = relay.listen()
+			if err != nil {
+				return err
+			}
+			defer stop()
 		}
-		defer stop()
 		standby.relayAddress = address
 		if os.Getenv("FAILBACK_INCREMENTAL") == "true" {
 			standby.activityRelay = relay
@@ -811,7 +826,11 @@ func globalRestore() (err error) {
 		if err := compareFailover(ctx, active, standby, nil, true, "retry"); err != nil {
 			return err
 		}
-		if !relay.dropped.Load() || !relay.repaired.Load() {
+		if p := relay.terminal; p != nil && p.process != nil {
+			if !p.dropped.Load() || !p.released.Load() || p.attempts.Load() < 6 {
+				return fmt.Errorf("missing independent relay retries: %d", p.attempts.Load())
+			}
+		} else if !relay.dropped.Load() || !relay.repaired.Load() {
 			return fmt.Errorf("stream repair not observed: dropped=%v fetched=%v", relay.dropped.Load(), relay.repaired.Load())
 		}
 		fmt.Println("verified missing stream event 3 recovered through raw history (2,4)")

@@ -476,7 +476,8 @@ jobs:
           RAW_TERMINAL: ${{ startsWith(inputs.fixture, 'raw-terminal') }}
           RAW_RESTART: ${{ startsWith(inputs.fixture, 'raw-terminal-restart') }}
           RAW_SOURCE_RESTART: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source') }}
-          RAW_JOINT_RESTART: ${{ inputs.fixture == 'raw-terminal-restart-source-joint' }}
+          RAW_JOINT_RESTART: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint') }}
+          RAW_RELAY_RESTART: ${{ inputs.fixture == 'raw-terminal-restart-source-joint-relay' }}
           DELAYED_COMPLETION: ${{ inputs.history_case == 'delayed_completion' || inputs.history_case == 'delayed_markers' }}
           DELAYED_MARKERS: ${{ inputs.history_case == 'delayed_markers' }}
           DIVERGENT_RESET: ${{ inputs.divergent_reset || inputs.reset_cut || inputs.reset_atomic }}
@@ -703,7 +704,7 @@ jobs:
           fi
           if [[ "$RESTORE_RUST_PEERS" == gap-* ]]; then
             if [[ "$RAW_RESTART" == true ]]; then
-              test -z "$(gofmt -l cmd/evals/{raw_terminal,global_restore,replication_continue,replication_backfill}.go)"
+              test -z "$(gofmt -l cmd/evals/{raw_terminal,raw_relay,global_restore,replication_continue,replication_backfill,main}.go)"
               printf "\nhistory.shardUpdateMinInterval:\n  - value: 2s\nhistory.shardFirstUpdateInterval:\n  - value: 1s\n" >> "$DYNAMIC_CONFIG"
             fi
             export HISTORY_BACKFILL=true

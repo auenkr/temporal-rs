@@ -20,6 +20,9 @@ import (
 // Keep the same blocked task across stream reconnects. The relay drops event
 // 3 from the stream and returns a successful empty terminal page once.
 type rawTerminal struct {
+	process  *rawProcess
+	report   func(rawReport)
+	dropped  atomic.Bool
 	source   *restoreCluster
 	pending  chan rawRetry
 	blocked  atomic.Int64
@@ -30,6 +33,9 @@ type rawTerminal struct {
 }
 
 func (p *rawTerminal) observe(ack int64) {
+	if p.report != nil {
+		p.report(rawReport{Kind: "ack", ID: ack})
+	}
 	if id := p.blocked.Load(); id > 0 && ack > id {
 		if !p.released.Load() {
 			p.unsafe.Store(true)
@@ -42,6 +48,9 @@ func (p *rawTerminal) resend(ctx context.Context, req *adminservice.GetWorkflowE
 	var batch historypb.History
 	if p.blocked.Load() <= 0 || page.VersionHistory == nil || proto.Unmarshal(page.HistoryBatches[0].Data, &batch) != nil || len(batch.Events) != 1 || batch.Events[0].EventId != 3 {
 		return fmt.Errorf("expected blocked task and event 3 for raw resend")
+	}
+	if p.report != nil {
+		p.report(rawReport{Kind: "attempt"})
 	}
 	if p.attempts.Add(1) == 1 {
 		page.HistoryBatches, page.HistoryNodeIds, page.NextPageToken = nil, nil, nil
@@ -63,6 +72,9 @@ func (p *rawTerminal) resend(ctx context.Context, req *adminservice.GetWorkflowE
 	histories := state.GetVersionHistories().GetHistories()
 	if !proto.Equal(state.Execution, req.Execution) || state.NextEventId != 3 || len(histories) != 1 || len(histories[0].Items) != 1 || histories[0].Items[0].EventId != 2 || p.unsafe.Load() {
 		p.unsafe.Store(true)
+		if p.report != nil {
+			p.report(rawReport{Kind: "unsafe"})
+		}
 		return fmt.Errorf("early terminal advanced standby next=%d histories=%v ack=%d", state.NextEventId, histories, p.covered.Load())
 	}
 	fmt.Printf("raw terminal retry next=3 version tip=2 blocked=%d\n", p.blocked.Load())
@@ -80,6 +92,9 @@ func (p *rawTerminal) resend(ctx context.Context, req *adminservice.GetWorkflowE
 		}
 	}
 	p.released.Store(true)
+	if p.report != nil {
+		p.report(rawReport{Kind: "released"})
+	}
 	return nil
 }
 
@@ -114,6 +129,10 @@ func (p *rawTerminal) restart(ctx context.Context, peer *restoreCluster) error {
 		previous = cursor
 		fmt.Printf("raw terminal owner=%d impl=%s persisted=%d blocked=%d\n", i, owner, cursor, p.blocked.Load())
 		if i == len(owners)-1 {
+			if p.process != nil {
+				_, err := p.process.input.Write([]byte{1})
+				return err
+			}
 			close(retry.release)
 			return nil
 		}
@@ -195,11 +214,21 @@ func (p *rawTerminal) restartSource(ctx context.Context, retry rawRetry, from, t
 	if err != nil {
 		return 0, err
 	}
+	if p.process != nil {
+		if err := p.process.stop(); err != nil {
+			return 0, err
+		}
+	}
 	offlineEpoch, offline, err := pollCheckpoint(ctx)
 	if err != nil || offlineEpoch != epoch || offline < cursor || offline > p.blocked.Load() || p.unsafe.Load() {
 		return 0, fmt.Errorf("source offline epoch=%d cursor=%d blocked=%d: %v", offlineEpoch, offline, p.blocked.Load(), err)
 	}
 	fmt.Printf("raw offline epoch=%d cursor=%d blocked=%d\n", offlineEpoch, offline, p.blocked.Load())
+	if p.process != nil {
+		if err := p.startRelay(ctx); err != nil {
+			return 0, err
+		}
+	}
 	newPID, err := startRawHistory(ctx, active, to, fmt.Sprintf("raw-source-%d", epoch))
 	if err != nil {
 		return 0, err
