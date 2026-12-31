@@ -197,7 +197,9 @@ impl RootBatch {
                 EventType::WorkflowExecutionUpdateCompleted => {
                     let result = WorkflowExecutionUpdateCompletedEventAttributes::of(event)?;
                     let outcome = result.outcome.as_ref().ok_or_else(invalid)?;
-                    let meta = pending.remove(&result.accepted_event_id).ok_or_else(invalid)?;
+                    let meta = pending
+                        .remove(&result.accepted_event_id)
+                        .ok_or_else(invalid)?;
                     if result.meta.as_ref() != Some(meta) || outcome.value.is_none() {
                         return Err(invalid());
                     }
