@@ -2,7 +2,7 @@ name: Offline namespace DLQ readiness
 on:
   workflow_dispatch:
   push:
-    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness, wip/dec31-dlq-writer-proof, wip/dec31-dlq-concurrent, wip/dec31-dlq-alternating, wip/dec31-dlq-free, wip/dec31-dlq-pg, wip/dec31-dlq-returning]
+    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness, wip/dec31-dlq-writer-proof, wip/dec31-dlq-concurrent, wip/dec31-dlq-alternating, wip/dec31-dlq-free, wip/dec31-dlq-pg, wip/dec31-dlq-returning, wip/dec31-dlq-epoch]
     paths:
       - rust/evals/dlq_writer.rs
       - .github/workflows/namespace-dlq-readiness.yml
@@ -63,6 +63,6 @@ jobs:
         working-directory: go
         run: |
           fixtures=../evals/scripts/testdata/namespace-dlq
-          gofmt -d "$fixtures/postgres_test.go"
-          test -z "$(gofmt -l "$fixtures/postgres_test.go")"
-          go test -count=1 -v -run '^TestMixedWriterFloorPostgres$' "$fixtures/"{writer,postgres}_test.go
+          gofmt -d "$fixtures/"{postgres,generation}_test.go
+          test -z "$(gofmt -l "$fixtures/"{postgres,generation}_test.go)"
+          go test -count=1 -v -run '^TestMixedWriterFloorPostgres$' "$fixtures/"{writer,postgres,generation}_test.go

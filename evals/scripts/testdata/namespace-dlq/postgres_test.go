@@ -265,4 +265,5 @@ func TestMixedWriterFloorPostgres(t *testing.T) {
 	var floor int64
 	require.NoError(t, db.QueryRow("SELECT id FROM floor").Scan(&floor))
 	require.Equal(t, high+1, floor)
+	checkGenerations(t, db, q, goWrite, rust, open)
 }
