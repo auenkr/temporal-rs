@@ -65,7 +65,8 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	if links {
 		w.RegisterWorkflowWithOptions(linkCounter, workflow.RegisterOptions{Name: "LinkCounter"})
 	}
-	validation := mixed && os.Getenv("EVALS_UPDATE_VALIDATION") == "true"
+	retryIDs := mixed && os.Getenv("EVALS_UPDATE_RETRY_IDS") == "true"
+	validation := retryIDs || (mixed && os.Getenv("EVALS_UPDATE_VALIDATION") == "true")
 	if validation {
 		w.RegisterWorkflowWithOptions(validationCounter, workflow.RegisterOptions{Name: "ValidationCounter"})
 	}
@@ -144,6 +145,9 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	if validation {
 		if err := startWorker(); err != nil {
 			return err
+		}
+		if retryIDs {
+			return checkUpdateRetryIDs(ctx, c, clients[creator], clients[1-creator], req, impl)
 		}
 		return validateUpdateStart(ctx, c, clients[creator], clients[1-creator], req, impl)
 	}
