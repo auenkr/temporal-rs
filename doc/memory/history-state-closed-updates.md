@@ -231,7 +231,8 @@ start from run 0 and a continuation to run 2. The read is limited to 16
 events and 17 pages including a possible empty last page. If the middle
 is already stored, validate its start and persisted successor locally.
 The existing four-ID and two-task bounds apply separately to each snapshot.
-Terminal-first recovery requires access to the middle history.
+Terminal-first recovery requires access to the middle history or redelivery
+after the middle run arrives locally.
 
 [Focused run 52943597658](https://github.com/auenkr/temporal-rs/actions/runs/52943597658)
 at `67ddbfeeb` passed 27 Rust tests and 12 Go/Rust comparisons. Delivery
@@ -239,6 +240,32 @@ orders 012, 120 and 210 were followed by replay 102. Each step checked all
 stored histories, per-ID pointers, poll results and current ownership.
 Replays did not refetch history. Rust rejected cross-run pointers and a
 forged middle start before publishing the terminal-first fixture.
+
+## Terminal-first recovery during a middle-history outage
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-deferred`.
+Pinned Go fetches only the incoming run and installs the terminal snapshot
+immediately. Rust also checks the missing middle link before publication.
+The initial RPC status differs during an outage. A NotFound from that
+specific remote read becomes retryable Unavailable. A transport Unavailable
+on a later page propagates unchanged. Malformed ancestry still fails validation.
+
+[Focused run 52945017908](https://github.com/auenkr/temporal-rs/actions/runs/52945017908)
+at `b4f0feaeb` passed 27 Rust tests and eight Go/Rust comparisons. Each
+Rust receiver encountered the injected failure once. Go receivers made
+zero proof reads. SQL and History reads showed no partial execution, owner,
+tree or node on Rust after deferral.
+
+- `update-three-runs-retry` hides the first proof page, restores access
+  and delivers 210. Rust checks the complete source history on redelivery.
+- `update-three-runs-local` fails a subsequent proof page and delivers 120.
+  The bounded middle snapshot arrives while the open-ended read remains
+  blocked. Rust checks the stored predecessor on terminal redelivery.
+
+Both paths converged on the same per-run outcomes and terminal owner.
+Replay 102 preserved SQL row identities and fetched no additional history.
+The direct RPC fixture explicitly redelivers the snapshot. It does not
+exercise automatic queue retry scheduling or persist a deferred snapshot.
 
 ## Remaining recovery priorities
 
