@@ -20,14 +20,17 @@ type gatedDB struct {
 	gate        int32
 	loseAck     bool
 	abortCommit bool
+	abortDelete bool
 }
 
 type gatedTx struct {
+	deleted bool
 	sqlplugin.Tx
 	shard       int32
 	gate        int32
 	loseAck     bool
 	abortCommit bool
+	abortDelete bool
 }
 
 func (db *gatedDB) BeginTx(ctx context.Context) (sqlplugin.Tx, error) {
@@ -35,7 +38,7 @@ func (db *gatedDB) BeginTx(ctx context.Context) (sqlplugin.Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &gatedTx{Tx: tx, gate: db.gate, loseAck: db.loseAck, abortCommit: db.abortCommit}, nil
+	return &gatedTx{Tx: tx, gate: db.gate, loseAck: db.loseAck, abortCommit: db.abortCommit, abortDelete: db.abortDelete}, nil
 }
 
 func (tx *gatedTx) ReadLockShards(ctx context.Context, f sqlplugin.ShardsFilter) (int64, error) {
@@ -47,6 +50,12 @@ func (tx *gatedTx) ReadLockShards(ctx context.Context, f sqlplugin.ShardsFilter)
 }
 
 func (tx *gatedTx) Commit() error {
+	if tx.deleted && tx.loseAck {
+		if err := tx.Tx.Commit(); err != nil {
+			return err
+		}
+		return fmt.Errorf("lost execution delete reply")
+	}
 	if tx.shard != 0 && tx.abortCommit {
 		if err := tx.Rollback(); err != nil {
 			return err
@@ -181,4 +190,14 @@ func overlap(t *testing.T, db *sql.DB, shard int32, serverBlock, guarded bool) {
 	require.NoError(t, tx.Commit())
 	signal("taken")
 	t.Logf("shard=%d serverBlocked=%t guarded=%t takeover waited and observed both histories and successor", shard, serverBlock, guarded)
+}
+
+// Fail after the last DELETE has executed, before txExecute can commit.
+func (tx *gatedTx) DeleteFromExecutions(ctx context.Context, filter sqlplugin.ExecutionsFilter) (sql.Result, error) {
+	result, err := tx.Tx.DeleteFromExecutions(ctx, filter)
+	tx.deleted = err == nil
+	if err == nil && tx.abortDelete {
+		return nil, fmt.Errorf("interrupted after execution delete")
+	}
+	return result, err
 }

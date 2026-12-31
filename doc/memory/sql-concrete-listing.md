@@ -1,0 +1,83 @@
+# SQL ListConcreteExecutions during migration
+
+Pinned Go 6f1263af4e13 common/persistence/sql/execution.go returns nil and
+serviceerror.Unimplemented for every ListConcreteExecutions request. The
+execution manager propagates that error before deserializing any states.
+Rust's SQL store and manager already agree. Neither SQL implementation
+produces a first page or a continuation token for another writer to resume.
+Do not interpret this error as an empty page or a completed shard scan.
+
+[Actions 53047205926](https://github.com/auenkr/temporal-rs/actions/runs/53047205926)
+passed at f14f34818 using Persistence reset_fences=sql_rollback. PostgreSQL
+17.5 and MySQL 8.4 each compared both stores and both managers on an empty
+shard (230) and a shard with two surviving runs (220). Requests included
+the scanner page size 100, size 1 with and without opaque binary input,
+zero with JSON input and a negative size. The supplied bytes are probes,
+not server-issued cursors. All 20 cases returned the exact message
+`ListConcreteExecutions is not implemented` and left execution rows intact.
+
+Keep the SQL scanner limitation in mind when interpreting migration checks.
+The inventory-based checks in system-worker-executions-dry-run.md exercise
+known execution keys. They cannot establish completeness of enumeration.
+
+## Migration uses SQL visibility
+
+The concrete listing limitation applies to the executions scanner. In pinned
+Go `service/worker/scanner/executions/task.go` returns pagination errors to
+the iterator and defers the task on failure. A successful empty page ends
+it. In Rust the execution manager propagates the store error before decoding
+states. The scanner example and the server's execution scan test explicitly
+require `Err(PersistenceError::Unimplemented(_))`. The inventory dry run reads
+known keys. None of these turns an unsupported SQL scan into an empty page.
+
+Classic force replication (`listExecutionsForReplication`) and sharded
+replication (`listWorkflowPageWithToken`) instead schedule ListWorkflows and
+ShardedListWorkflows. Go `service/worker/migration/activities.go` calls
+Frontend ListWorkflowExecutions. The handler resolves the namespace and
+forwards query, page size and opaque token to the visibility manager. Its
+SQL store calls listExecutionsInternal. Rust migration/classic.rs and
+migration/sharded.rs own pagination. The opt-in global/migration/list.rs
+binding calls Frontend once per page and propagates errors before converting
+the response. Rust Frontend's workflow_handler/visibility.rs delegates to
+visibility as well. See dec29-worker-list.md for the separate worker replay
+and live activity checks. The SQL comparison below is at the manager layer.
+
+Use Persistence `visibility_close_tie=true` for TestRustVisibilityCloseTie.
+The two managers read the same mixed-writer rows. Each page compares ordered
+messages and tokens, alternating which implementation supplies the cursor
+and testing both starting directions. Independent first-page query clocks
+are checked within a minute and normalized only for comparison. Later tokens
+must match byte for byte. A page size sequence of 1, 3, 2, 1000 consumes six
+matching runs and then a successful empty page. Sizes 2, 1, 1000 finish on
+a partial page. A missing workflow type returns no rows and no token on the
+first request. These are successful visibility results, distinct from the
+concrete store error above.
+
+[Actions 53047987894](https://github.com/auenkr/temporal-rs/actions/runs/53047987894)
+passed at 406e76031. The focused selector logged 80 variable-size cases
+across PostgreSQL default and pgx, MySQL and SQLite (five queries, two size
+sequences and two starting directions per configuration). Fixed sizes 1, 2
+and 4 also passed. No production change was needed.
+
+## Live migration-shaped Frontend handoff
+
+[Actions 53049133862](https://github.com/auenkr/temporal-rs/actions/runs/53049133862)
+passed at 207dc8ccf. Dispatch Persistence with only
+`reset_fences=migration_frontend`. The live job uses disposable PostgreSQL
+17.5 and the pinned Go services. Only Frontend changes, from Go PID 13367
+to Rust PID 13549 to Go PID 13601 in this run. The probe checks executable
+identity and unchanged peer PIDs, and opens a fresh gRPC connection each time.
+The migration-frontend-probe artifact includes the formatted source built on
+the runner and the result log.
+
+Seven starts through Go Frontend supply the expected identities. Three
+matching runs are terminated, three remain open and a seventh has a different
+workflow type. Wait for visibility counts before querying. Send
+ListWorkflowExecutions with the namespace, workflow type query, preemptable
+caller metadata, redirection disabled and unmodified response cursors.
+Go to Go, Go to Rust, Rust to Rust and Rust to Go all returned 2, 1, 3 and
+0 rows for sizes 2, 1, 3 and 1000. Each traversal matched all six expected
+workflow/run pairs exactly once, in the same order and with matching start
+and close times at microsecond precision. Each process also returned no rows
+and no cursor for a missing type. The test exercises the Frontend RPC and SQL
+visibility directly. It does not run replication activities or migrate data.

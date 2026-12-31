@@ -9,6 +9,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/chasm"
 	p "go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/service/history/tasks"
 )
 
 // Compare every intermediate state, including an execution whose pointer has
@@ -70,5 +71,131 @@ func deleteRuns(t *testing.T, db *sql.DB, store p.ExecutionStore,
 		require.Equal(t, trees, readRows(t, db, "history_tree", 200))
 		require.Equal(t, tasks, readRows(t, db, "replication_tasks", 200))
 		t.Logf("delete step=%d runs=%d pointers=%d matched Go", step, runs, len(current))
+	}
+}
+
+func deleteRecovery(t *testing.T, db *sql.DB, store, interrupted, lost p.ExecutionStore,
+	seed func(int32, int64, int64) *p.InternalUpdateWorkflowExecutionRequest,
+) {
+	ctx := t.Context()
+	// Each run gets one row per table. Keep the generated buffered event IDs
+	// in the snapshots by comparing each shard against its own starting rows.
+	maps := map[string]string{
+		"activity_info_maps": "schedule_id", "child_execution_info_maps": "initiated_id",
+		"request_cancel_info_maps": "initiated_id", "signal_info_maps": "initiated_id",
+		"timer_info_maps": "timer_id",
+	}
+	for _, shard := range []int32{210, 211, 212, 220, 221, 222} {
+		exec := func(query string) {
+			_, err := db.ExecContext(ctx, storeQuery(db, query), shard)
+			require.NoError(t, err)
+		}
+		exec("INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, 'x', 'Proto3')")
+		req := seed(shard, 10, 0)
+		addUpdateEffects(req)
+		req.NewWorkflowSnapshot.SignalRequestedIDs = map[string]struct{}{"successor": {}}
+		require.NoError(t, store.UpdateWorkflowExecution(ctx, req))
+		const keys = "shard_id, namespace_id, workflow_id, run_id"
+		const source = " FROM executions WHERE shard_id=?"
+		for table, column := range maps {
+			value := "42"
+			if column == "timer_id" {
+				value = "'timer'"
+			}
+			exec("INSERT INTO " + table + " (" + keys + ", " + column + ", data, data_encoding) SELECT " + keys + ", " + value + ", data, data_encoding" + source)
+		}
+		exec("INSERT INTO buffered_events (" + keys + ", data, data_encoding) SELECT " + keys + ", data, data_encoding" + source)
+		exec("INSERT INTO chasm_node_maps (" + keys + ", chasm_path, metadata, metadata_encoding, data, data_encoding) SELECT " + keys + ", run_id, state, state_encoding, data, data_encoding" + source)
+		before := make(map[string][][][]byte)
+		for _, table := range []string{"executions", "signals_requested_sets", "buffered_events", "chasm_node_maps", "activity_info_maps", "child_execution_info_maps", "request_cancel_info_maps", "signal_info_maps", "timer_info_maps"} {
+			rows := readRows(t, db, table, shard)
+			require.Len(t, rows, 2)
+			require.Equal(t, append(make([]byte, 15), 2), rows[0][2])
+			require.Equal(t, append(make([]byte, 15), 3), rows[1][2])
+			before[table] = rows
+		}
+		kept := make(map[string][][][]byte)
+		for _, table := range []string{"current_executions", "history_node", "history_tree", "replication_tasks"} {
+			kept[table] = readRows(t, db, table, shard)
+			require.NotEmpty(t, kept[table])
+		}
+		check := func(first int) {
+			for table, rows := range before {
+				require.Equal(t, rows[first:], readRows(t, db, table, shard), table)
+			}
+			for table, rows := range kept {
+				require.Equal(t, rows, readRows(t, db, table, shard), table)
+			}
+		}
+		old := req.UpdateWorkflowMutation
+		key := &p.DeleteWorkflowExecutionRequest{ShardID: shard, NamespaceID: old.NamespaceID, WorkflowID: old.WorkflowID, RunID: old.RunID, ArchetypeID: chasm.WorkflowArchetypeID}
+		runRust := func() {
+			require.NoError(t, os.WriteFile(marker(shard, "start"), nil, 0600))
+			awaitFile(t, shard, "done")
+		}
+		if shard >= 220 {
+			if shard == 222 {
+				runRust()
+			} else {
+				err := lost.DeleteWorkflowExecution(ctx, key)
+				require.ErrorAs(t, err, new(*serviceerror.Unavailable))
+				require.EqualError(t, err, "DeleteWorkflowExecution: failed to commit transaction: lost execution delete reply")
+			}
+			check(1)
+			// Advance B to C before replaying the deletion of A.
+			req.UpdateWorkflowMutation.Tasks[tasks.CategoryReplication][0].Key = tasks.NewImmediateKey(43)
+			req.UpdateWorkflowMutation.UpsertSignalRequestedIDs = nil
+			advanceSuccessor(t, store, req)
+			advanced := make(map[string][][][]byte)
+			for table, rows := range before {
+				advanced[table] = readRows(t, db, table, shard)
+				if table != "executions" && table != "signals_requested_sets" {
+					require.Equal(t, rows[1:], advanced[table], table)
+				}
+			}
+			for table := range kept {
+				advanced[table] = readRows(t, db, table, shard)
+			}
+			for _, table := range []string{"executions", "signals_requested_sets"} {
+				require.Len(t, advanced[table], 2)
+				require.Equal(t, append(make([]byte, 15), 3), advanced[table][0][2])
+				require.Equal(t, append(make([]byte, 15), 4), advanced[table][1][2])
+			}
+			require.Len(t, advanced["current_executions"], 1)
+			require.Equal(t, append(make([]byte, 15), 4), advanced["current_executions"][0][2])
+			require.Len(t, advanced["history_node"], 4)
+			require.Len(t, advanced["history_tree"], 2)
+			require.Len(t, advanced["replication_tasks"], 2)
+			if shard == 221 {
+				runRust()
+			} else {
+				require.NoError(t, store.DeleteWorkflowExecution(ctx, key))
+			}
+			for table, rows := range advanced {
+				require.Equal(t, rows, readRows(t, db, table, shard), table)
+				if shard != 220 && table != "buffered_events" {
+					require.Equal(t, readRows(t, db, table, 220), rows, table)
+				}
+			}
+			t.Logf("lost delete reply shard=%d delayed retry preserved B and C across 13 tables", shard)
+			continue
+		}
+		if shard == 212 {
+			runRust()
+		} else {
+			err := interrupted.DeleteWorkflowExecution(ctx, key)
+			require.ErrorAs(t, err, new(*serviceerror.Unavailable))
+			require.EqualError(t, err, "DeleteWorkflowExecution: failed to execute DeleteFromExecutions: interrupted after execution delete")
+		}
+		check(0)
+		if shard == 211 {
+			runRust()
+		} else {
+			require.NoError(t, store.DeleteWorkflowExecution(ctx, key))
+		}
+		check(1)
+		require.NoError(t, store.DeleteWorkflowExecution(ctx, key))
+		check(1)
+		t.Logf("delete recovery shard=%d rollback and retries preserved all successor rows", shard)
 	}
 }

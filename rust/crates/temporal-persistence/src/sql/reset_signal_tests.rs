@@ -632,6 +632,8 @@ async fn load_writer(
 tokio::task_local! {
     pub(super) static LOSE_CONTINUE_ACK: ();
     pub(super) static ABORT_UPDATE_COMMIT: ();
+    pub(super) static ABORT_DELETE: ();
+    pub(super) static LOSE_DELETE_ACK: ();
 }
 
 async fn lost_continue_response(store: &SqlExecutionStore, shard: i32) {
@@ -1097,6 +1099,62 @@ async fn sql_conflict_rollback() {
             1 | 4 | 5 => store.delete_current_workflow_execution(&key).await.unwrap(),
             _ => store.delete_workflow_execution(&key).await.unwrap(),
         }
+        std::fs::write(gate.with_extension("done"), []).unwrap();
+    }
+    for shard in [211, 212, 221, 222] {
+        let gate = dir.join(shard.to_string());
+        wait_for_gate(&gate.with_extension("start")).await;
+        let (key, _, _) = continue_fixture(shard, 10, 0);
+        let delete = store.delete_workflow_execution(&key);
+        if shard == 211 || shard == 221 {
+            delete.await.unwrap();
+        } else if shard == 222 {
+            let error = LOSE_DELETE_ACK.scope((), delete).await.unwrap_err();
+            assert_eq!(error.go_type_name(), "serviceerror.Unavailable");
+            assert_eq!(
+                error.to_string(),
+                "DeleteWorkflowExecution: failed to commit transaction: lost execution delete reply"
+            );
+        } else {
+            let error = ABORT_DELETE.scope((), delete).await.unwrap_err();
+            assert_eq!(error.go_type_name(), "serviceerror.Unavailable");
+            assert_eq!(
+                error.to_string(),
+                "DeleteWorkflowExecution: failed to execute DeleteFromExecutions: interrupted after execution delete"
+            );
+        }
+        std::fs::write(gate.with_extension("done"), []).unwrap();
+    }
+    check_concrete_listing(store, &dir).await;
+}
+
+async fn check_concrete_listing(store: SqlExecutionStore, dir: &std::path::Path) {
+    use crate::manager::{Calls, ExecutionManager, ExecutionOptions, RetryPolicy};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::sync::Arc;
+
+    let store = Arc::new(store);
+    let manager = ExecutionManager::new(
+        store.clone(),
+        Calls::new(RetryPolicy::NEVER, None),
+        ExecutionOptions::default(),
+    );
+    for index in 230..240 {
+        let gate = dir.join(index.to_string());
+        wait_for_gate(&gate.with_extension("start")).await;
+        let input = std::fs::read(gate.with_extension("input")).unwrap();
+        let (shard, page_size, token): (i32, i32, Option<String>) =
+            serde_json::from_slice(&input).unwrap();
+        let page = PageRequest {
+            page_size,
+            next_page_token: STANDARD.decode(token.unwrap_or_default()).unwrap(),
+        };
+        let direct = store.list_concrete_executions(shard, &page).await.unwrap_err();
+        let managed = manager.list_concrete_executions(shard, &page).await.unwrap_err();
+        assert_eq!(direct.go_type_name(), managed.go_type_name());
+        assert_eq!(direct.to_string(), managed.to_string());
+        let actual = serde_json::json!([direct.go_type_name(), direct.to_string()]);
+        std::fs::write(gate.with_extension("json"), actual.to_string()).unwrap();
         std::fs::write(gate.with_extension("done"), []).unwrap();
     }
 }
