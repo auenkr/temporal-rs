@@ -165,12 +165,12 @@ jobs:
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
       EVALS_MIXED_HELD_UPDATE: "true"
       EVALS_RESET_CONFIG_SWAP: "true"
-      EVALS_RESET_CHAIN: "true"
+      EVALS_RESET_LATE: "true"
       DYNAMIC_CONFIG: config/dynamicconfig.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 6e5cf6af4f9aa3a34ea54e89f6410844d44f6748
+          ref: ff24ed92835548a5b740b3fdaf21301fa07a183c
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -191,7 +191,7 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
-          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_reset_config,workflow_reset_diagnostic,workflow_reset_export,workflow_reset_export_test}.go internal/cluster/frontend_pair.go
+          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_reset_config,workflow_reset_diagnostic,workflow_reset_export,workflow_reset_export_test,workflow_reset_late}.go internal/cluster/frontend_pair.go
           go test ./cmd/evals -run "^TestResetExport$" -count=1 -v
           go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
@@ -208,13 +208,7 @@ jobs:
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
-          test "$(grep -c ^'Reset config ' "$RUNNER_TEMP/business-ids.log")" = 2
-          test "$(grep -c "^Reset outcome initial=true .* successors=1$" "$RUNNER_TEMP/business-ids.log")" = 8
-          for rule in off on; do
-            grep -F "export=config/reset-ns-$rule.yaml" "$RUNNER_TEMP/business-ids.log"
-          done
-          test "$(grep -c "^Reset diagnostic .*replacement=enabled$" "$RUNNER_TEMP/business-ids.log")" = 4
-          test "$(grep -c "^Reset diagnostic .*replacement=disabled$" "$RUNNER_TEMP/business-ids.log")" = 4
+          test "$(grep -c "^Late reset " "$RUNNER_TEMP/business-ids.log")" = 4
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
