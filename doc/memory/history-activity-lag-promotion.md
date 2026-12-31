@@ -73,3 +73,26 @@ still reported 1048616 at seconds 20 and 21 while holding 1048617. After
 release Rust acknowledged 1048618 and Go 1048621. Both preserved checkpoint
 3, rejected stale tokens and converged with one keyed effect. The relay
 requires repeated status during the long hold and a separate covering ACK.
+
+## Blocked SyncActivity and reconnect
+
+The activity-blocked case forwards checkpoint 2 into History. A standby
+PostgreSQL trigger sleeps on the first write to this workflow's activity 5
+and raises an exception if the write survives disconnect. A sequence survives
+rollback so subsequent writes can succeed. Check pg_stat_activity for PgSleep
+before and after the status sample, then disconnect while still blocked.
+The new relay round uses the real Go sender and requires the identical
+source task ID, a covering ACK and the original heartbeat timestamp and
+details on the standby before promotion.
+
+[Run 52986233393](https://github.com/auenkr/temporal-rs/actions/runs/52986233393)
+at 20a79af5d passed both pairings and 27 focused History tests. During the
+write Rust repeated committed watermark 1048616 twice and Go sent 1048617
+twice. This is the inclusive low watermark, so neither covers task 1048617.
+Both replayed that task after reconnect and acknowledged 1048618. Attempt 2
+resumed from checkpoint 2, stale tokens were rejected, and both histories
+converged on 11 events with two worker calls and one keyed effect.
+The Rust status loop added here covers SyncActivity persistence waits only.
+It keeps the apply future pinned and checks shard validity before repeating
+the previous committed request. A first batch without prior committed status
+cannot emit this repeat.
