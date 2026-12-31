@@ -34,6 +34,11 @@ func TestPostgresCreationConflicts(t *testing.T) {
 	runWorkflowStore(t, sqlplugin.PluginNamePostgreSQL)
 }
 
+func TestSQLRollback(t *testing.T) {
+	require.Contains(t, []string{sqlplugin.PluginNameMySQL, sqlplugin.PluginNamePostgreSQL}, os.Getenv("RESET_FENCE_STORE"))
+	runWorkflowStore(t, os.Getenv("RESET_FENCE_STORE"))
+}
+
 func TestSQLStaleWrites(t *testing.T) {
 	require.Contains(t, []string{sqlplugin.PluginNameMySQL, sqlplugin.PluginNamePostgreSQL}, os.Getenv("RESET_FENCE_STORE"))
 	runWorkflowStore(t, os.Getenv("RESET_FENCE_STORE"))
@@ -104,6 +109,18 @@ func runWorkflowStore(t *testing.T, plugin string) {
 			},
 			UpdateWorkflowNewEvents: node(6), NewWorkflowSnapshot: &next, NewWorkflowNewEvents: node(1),
 		}
+	}
+	if os.Getenv("SQL_ROLLBACK") == "true" {
+		conflictRollback(t, db, store, seed)
+		updateBoundary(t, db, store, seed)
+		aborted, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn, abortCommit: true}, logger, serializer)
+		require.NoError(t, err)
+		commitRecovery(t, db, store, aborted, seed)
+		lost, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn, loseAck: true}, logger, serializer)
+		require.NoError(t, err)
+		lostUpdate(t, db, store, lost, seed)
+		deleteRuns(t, db, store, seed)
+		return
 	}
 	if os.Getenv("STALE_WRITES") == "true" {
 		staleWrites(t, db, store, seed)

@@ -19,6 +19,11 @@ if [[ ${STALE_WRITES:-false} == true ]]; then
   go_test=TestSQLStaleWrites
   ready=stale.ready
 fi
+if [[ ${SQL_ROLLBACK:-false} == true ]]; then
+  rust_test=sql_conflict_rollback
+  go_test=TestSQLRollback
+  ready=rollback.ready
+fi
 repo=$PWD
 export CONTINUE_GATE
 CONTINUE_GATE=$(mktemp -d)
@@ -37,3 +42,7 @@ done
 wait "$writer"
 grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/continue.log"
 grep -F -- "--- PASS: $go_test " "$RUNNER_TEMP/continue-go.log"
+if [[ ${SQL_ROLLBACK:-false} == true && $RESET_FENCE_STORE == postgres12 ]]; then
+  cargo test --locked -p temporal-history --lib sql_record_version_boundary | tee "$RUNNER_TEMP/version.log"
+  grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/version.log"
+fi

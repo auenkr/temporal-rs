@@ -323,15 +323,17 @@ impl CurrentKey {
     }
 
     /// Deletes the record if it still points to the run.
-    pub async fn delete(&self, db: &Db, run_id: Vec<u8>) -> Result<(), DbError> {
-        let table = self.table()?;
+    pub async fn delete(&self, db: &Db, run_id: Vec<u8>) -> Result<()> {
+        // DeleteCurrentWorkflowExecution propagates the plugin validation error directly.
+        let table = self.table().map_err(|e| PersistenceError::Internal(e.to_string()))?;
         let sql = format!(
             "DELETE FROM {} WHERE {} AND run_id = ?",
             table.name, table.filter
         );
         let mut args = self.args();
         args.push(run_id.into());
-        db.exec(&sql, args).await.map(|_| ())
+        db.exec(&sql, args).await?;
+        Ok(())
     }
 
     /// Go's `assertNotCurrentExecution`. A missing record is fine.

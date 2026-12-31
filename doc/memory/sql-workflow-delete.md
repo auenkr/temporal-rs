@@ -1,0 +1,22 @@
+# SQL workflow run deletion and current pointer cleanup
+
+[Actions 53044859380](https://github.com/auenkr/temporal-rs/actions/runs/53044859380)
+passed at e1204f223 on MySQL 8.4 and PostgreSQL 17.5. Dispatch Persistence
+with `reset_fences=sql_rollback`. The deletion comparison uses shard 200 for
+pinned Go 6f1263af4e13 and 201 for Rust, both seeded by Go with two runs.
+
+Go common/persistence/sql/execution.go returns DeleteFromCurrentExecutions
+errors directly. Both plugins call assertArchetypeIDSpecified before issuing
+SQL. Zero yields serviceerror.Internal with `ArchetypeID not specified`.
+Rust previously converted that validation failure to Other. CurrentKey::delete
+now preserves Internal for table selection and retains the existing database
+error conversion for execution. This is a direct store contract. Both managers
+already default an omitted archetype to workflow before calling the store.
+
+Each engine matched eight intermediate states. Invalid archetype and stale
+predecessor pointer deletion leave the successor current. Removing the old
+run twice leaves the successor and its requested signal. Removing the matching
+pointer twice leaves the successor execution, then deleting that run twice
+clears both execution and signal sets. History nodes, branch metadata and
+replication tasks remain byte-identical throughout. These store operations
+are separate from service-level retention and history cleanup.

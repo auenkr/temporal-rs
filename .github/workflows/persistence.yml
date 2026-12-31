@@ -104,9 +104,9 @@ on:
         type: boolean
         default: false
       reset_fences:
-        description: Run reset fences, MySQL continuation, PostgreSQL creation, or stale SQL writes
+        description: Run reset fences, MySQL continuation, PostgreSQL creation, or SQL stale writes and rollback
         type: choice
-        options: ["false", "true", mysql_continue, postgres_creation, sql_stale]
+        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback]
         default: "false"
   workflow_call:
     inputs:
@@ -274,13 +274,13 @@ jobs:
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/aliases.log"
 
   reset-fences:
-    if: inputs.reset_fences == 'true' || inputs.reset_fences == 'mysql_continue' || inputs.reset_fences == 'postgres_creation' || inputs.reset_fences == 'sql_stale'
+    if: inputs.reset_fences == 'true' || inputs.reset_fences == 'mysql_continue' || inputs.reset_fences == 'postgres_creation' || inputs.reset_fences == 'sql_stale' || inputs.reset_fences == 'sql_rollback'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        store: ${{ fromJSON(inputs.reset_fences == 'sql_stale' && '["postgres12","mysql8"]' || inputs.reset_fences == 'postgres_creation' && '["postgres12"]' || inputs.reset_fences == 'mysql_continue' && '["mysql8"]' || '["postgres12","mysql8","sqlite"]') }}
+        store: ${{ fromJSON((inputs.reset_fences == 'sql_stale' || inputs.reset_fences == 'sql_rollback') && '["postgres12","mysql8"]' || inputs.reset_fences == 'postgres_creation' && '["postgres12"]' || inputs.reset_fences == 'mysql_continue' && '["mysql8"]' || '["postgres12","mysql8","sqlite"]') }}
     services:
       postgres:
         image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
@@ -317,14 +317,15 @@ jobs:
         with:
           workspaces: rust
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        if: inputs.reset_fences == 'mysql_continue' || inputs.reset_fences == 'postgres_creation' || inputs.reset_fences == 'sql_stale'
+        if: inputs.reset_fences == 'mysql_continue' || inputs.reset_fences == 'postgres_creation' || inputs.reset_fences == 'sql_stale' || inputs.reset_fences == 'sql_rollback'
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
-      - if: inputs.reset_fences == 'mysql_continue' || inputs.reset_fences == 'postgres_creation' || inputs.reset_fences == 'sql_stale'
+      - if: inputs.reset_fences == 'mysql_continue' || inputs.reset_fences == 'postgres_creation' || inputs.reset_fences == 'sql_stale' || inputs.reset_fences == 'sql_rollback'
         env:
           RESET_FENCE_STORE: ${{ matrix.store }}
           STALE_WRITES: ${{ inputs.reset_fences == 'sql_stale' }}
+          SQL_ROLLBACK: ${{ inputs.reset_fences == 'sql_rollback' }}
         run: bash evals/scripts/mysql-continue.sh
       - name: Verify stale writes and retry on the real store
         if: inputs.reset_fences == 'true'
@@ -337,7 +338,7 @@ jobs:
 
   affected:
     if: >-
-      ${{ !inputs.selected && inputs.reset_fences != 'true' && inputs.reset_fences != 'mysql_continue' && inputs.reset_fences != 'postgres_creation' && inputs.reset_fences != 'sql_stale' && !inputs.postgres_queue_ack && !inputs.other_queue_ack &&
+      ${{ !inputs.selected && inputs.reset_fences != 'true' && inputs.reset_fences != 'mysql_continue' && inputs.reset_fences != 'postgres_creation' && inputs.reset_fences != 'sql_stale' && inputs.reset_fences != 'sql_rollback' && !inputs.postgres_queue_ack && !inputs.other_queue_ack &&
           !inputs.queue_ack_contention && !inputs.mysql_queue_ack_ordered && !inputs.queue_ack_rollback &&
           !inputs.visibility_cursor_year && !inputs.visibility_cursor_pgx && !inputs.visibility_close_tie &&
           !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter && !inputs.visibility_keyword_lists &&
