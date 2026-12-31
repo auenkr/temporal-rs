@@ -100,7 +100,9 @@ pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<
     }
     if recovering() {
         if committed_fixture() {
-            return Err(Error::invalid_argument("missing committed scheduler target"));
+            return Err(Error::invalid_argument(
+                "missing committed scheduler target",
+            ));
         }
         advance(&grant, "rearmed", "resumed").await?;
     } else {

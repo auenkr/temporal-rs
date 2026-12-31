@@ -30,7 +30,7 @@ jobs:
       - name: Build isolated activity workers and driver
         run: |
           set -euo pipefail
-          dir="$PWD/evals/s3heartbeat"
+          dir="$PWD/evals/s3heartbeat/testdata"
           pkg="$PWD/go/common/archiver/s3store"
           cat > "$RUNNER_TEMP/overlay.json" <<JSON
           {"Replace":{
@@ -59,7 +59,7 @@ jobs:
           "$RUNNER_TEMP/driver" -test.v -test.run '^TestArchiveHeartbeatSwap$' -test.timeout 4m
       - name: Check fixture formatting
         run: |
-          gofmt -d evals/s3heartbeat/*.go
-          test -z "$(gofmt -l evals/s3heartbeat/*.go)"
+          gofmt -d evals/s3heartbeat/testdata/*.go
+          test -z "$(gofmt -l evals/s3heartbeat/testdata/*.go)"
           cd rust
           rustfmt --edition 2024 --check crates/temporal-worker/{src/archival,examples/archive_heartbeat}.rs
