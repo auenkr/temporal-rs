@@ -108,8 +108,10 @@ fn register_resize(registry: &mut Registry) {
         let size = req["updated_size"]
             .as_i64()
             .ok_or_else(|| invalid("missing size"))?;
-        let writer = ctx.info.workflow_type == "EvalResizeWriter";
-        let guard = writer || ctx.info.workflow_type == "EvalReceiptDriver";
+        let fenced = ctx.info.workflow_type == "EvalRevisionDriver";
+        let writer = ctx.info.workflow_type == "EvalResizeWriter"
+            || (fenced && ctx.info.workflow_execution.workflow_id == "eval-resize-newer");
+        let guard = fenced || writer || ctx.info.workflow_type == "EvalReceiptDriver";
         let id = &ctx.info.activity_id;
         let scoped = match ctx.info.workflow_execution.workflow_id.as_str() {
             "eval-resize" => {
@@ -134,12 +136,19 @@ fn register_resize(registry: &mut Registry) {
         let bytes = STANDARD
             .decode(cfg["config"]["data"].as_str().unwrap_or_default())
             .map_err(invalid)?;
-        let expected = if guard {
+        let config = serde_json::from_slice::<Value>(&bytes).map_err(invalid)?;
+        let rev = config["revision"].as_str().unwrap_or_default();
+        let expected = if fenced {
+            if rev.parse::<u64>().unwrap_or_default() == 0 {
+                return Err(invalid("missing revision"));
+            }
+            json!({"service":"fixture","receipts":"enabled","revision":rev})
+        } else if guard {
             json!({"service":"fixture","receipts":"enabled"})
         } else {
             json!({"service":"fixture"})
         };
-        if serde_json::from_slice::<Value>(&bytes).map_err(invalid)? != expected {
+        if config != expected {
             return Err(invalid("bad service"));
         }
         let endpoint = std::env::var("LAUNCH_ENDPOINT")
@@ -158,17 +167,24 @@ fn register_resize(registry: &mut Registry) {
         let request = if guard {
             let info = &ctx.info;
             let exec = &info.workflow_execution;
-            let raw = serde_json::to_vec(&[
-                &info.namespace,
-                &exec.workflow_id,
-                &exec.run_id,
-                &info.activity_id,
-                &size.to_string(),
-                &info.attempt.to_string(),
-            ])
-            .map_err(invalid)?;
+            let mut fields = vec![
+                info.namespace.clone(),
+                exec.workflow_id.clone(),
+                exec.run_id.clone(),
+                info.activity_id.clone(),
+                size.to_string(),
+                info.attempt.to_string(),
+            ];
+            if fenced {
+                fields.push(rev.to_owned());
+            }
+            let raw = serde_json::to_vec(&fields).map_err(invalid)?;
             let frame = raw.iter().map(|b| format!("{b:02x}")).collect::<String>();
-            format!("rust-guard {frame}")
+            if fenced {
+                format!("rust-revision {frame}")
+            } else {
+                format!("rust-guard {frame}")
+            }
         } else {
             format!("rust-set {size}")
         };
@@ -179,6 +195,7 @@ fn register_resize(registry: &mut Registry) {
             .map_err(|e| failure(e.to_string()))?;
         match reply.as_str() {
             "ok\n" => Ok(None),
+            "stale revision\n" if fenced => Err(failure("stale revision".into())),
             "" => Err(failure("ambiguous resize".into())),
             _ => Err(failure("unexpected response".into())),
         }

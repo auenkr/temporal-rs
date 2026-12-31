@@ -147,6 +147,63 @@ func (p *launchProvider) guardResize(c net.Conn, owner, frame string) error {
 	return err
 }
 
+// Every Worker request repeats the original allocation using its real activity
+// identity. The simulated write independently locks and checks the target again.
+func (p *launchProvider) revisionResize(c net.Conn, owner, frame string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if owner == "revision-status" {
+		db, err := resizeDB(ctx)
+		if err != nil {
+			return err
+		}
+		defer db.Close(ctx)
+		var capacity string
+		if err = db.QueryRow(ctx, `SELECT capacity FROM eval_resize_targets WHERE target=$1`, resizeTarget).Scan(&capacity); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(c, capacity)
+		return err
+	}
+	raw, err := hex.DecodeString(frame)
+	var fields []string
+	if err != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 7 || fields[0] == "" || fields[2] == "" || fields[3] == "" {
+		return errors.New("invalid fenced request")
+	}
+	key := resizeOperation(fields)
+	allocated, err := resizeTransaction(ctx, resizeTarget, key, fields[4], nil)
+	if err != nil {
+		return err
+	}
+	if !allocated.Existing || fmt.Sprint(allocated.Revision) != fields[6] {
+		return errors.New("worker failed to recover original revision")
+	}
+	a, err := resizeTransaction(ctx, resizeTarget, key, fields[4], fields)
+	if err != nil {
+		return err
+	}
+	return recordRevision(c, owner, fields, a)
+}
+func recordRevision(c net.Conn, owner string, fields []string, a resizeAllocation) error {
+	f, err := os.OpenFile(filepath.Join(os.Getenv("RESULTS"), revisionName()+".tsv"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err = fmt.Fprintf(f, "%d %s %v %s %s %s\n", a.Current, owner, fields, a.Before, a.After, a.Result); err != nil {
+		return err
+	}
+	reply := "ok"
+	if a.Result == "rejected" {
+		reply = "stale revision"
+	}
+	if a.Result == "lost-reply" || a.Result == "dropped" || owner == "reserve" {
+		return nil
+	}
+	_, err = fmt.Fprintln(c, reply)
+	return err
+}
+
 type fixtureSet string
 
 func (f fixtureSet) LaunchStrategy() cp.LaunchStrategy { return cp.LaunchStrategyWorkerSet }
@@ -163,11 +220,17 @@ func (f fixtureSet) UpdateWorkerSetSize(ctx context.Context, rc cp.RequestContex
 	request := fmt.Sprintf("go-set %d", size)
 	if cfg["receipts"] == "enabled" {
 		info := activity.GetInfo(ctx)
-		raw, err := json.Marshal([]string{info.WorkflowNamespace, info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.ActivityID, fmt.Sprint(size), fmt.Sprint(info.Attempt)})
+		fields := []string{info.WorkflowNamespace, info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.ActivityID, fmt.Sprint(size), fmt.Sprint(info.Attempt)}
+		verb := "go-guard "
+		if rev, ok := cfg["revision"].(string); ok {
+			fields = append(fields, rev)
+			verb = "go-revision "
+		}
+		raw, err := json.Marshal(fields)
 		if err != nil {
 			return err
 		}
-		request = "go-guard " + hex.EncodeToString(raw)
+		request = verb + hex.EncodeToString(raw)
 	}
 	reply, err := setRequest(string(f), request)
 	if errors.Is(err, io.EOF) {
@@ -175,6 +238,9 @@ func (f fixtureSet) UpdateWorkerSetSize(ctx context.Context, rc cp.RequestContex
 	}
 	if err != nil {
 		return err
+	}
+	if reply == "stale revision\n" {
+		return errors.New("stale revision")
 	}
 	if reply != "ok\n" {
 		return errors.New("unexpected response")
@@ -238,6 +304,36 @@ func resizeDriver(ctx workflow.Context, stale bool) error {
 }
 func receiptDriver(ctx workflow.Context, stale bool) error { return resizeDriver(ctx, stale) }
 func resizeWriter(ctx workflow.Context, stale bool) error  { return resizeDriver(ctx, stale) }
+
+// Each signal records an already reserved revision before dispatch. Activity
+// retries reuse the recorded config without issuing another reservation.
+func revisionDriver(ctx workflow.Context, writer bool) error {
+	execute := func(id string, size int32) error {
+		var rev string
+		workflow.GetSignalChannel(ctx, "revision").Receive(ctx, &rev)
+		cfg, err := sdk.PreferProtoDataConverter.ToPayload(map[string]string{"service": "fixture", "receipts": "enabled", "revision": rev})
+		if err != nil {
+			return err
+		}
+		opts := workflow.ActivityOptions{ActivityID: id, TaskQueue: "eval-cleanup-controller", StartToCloseTimeout: 15 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 2, InitialInterval: 12 * time.Second}}
+		req := controller.UpdateWorkerSetSizeActivityRequest{RequestContext: controller.RequestContext{DeploymentName: "demo"}, ComputeConfig: &iface.ComputeProviderSpec{ProviderType: "eval-set", Config: cfg}, UpdatedSize: size}
+		return workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, opts), "UpdateWorkerSetSize", &req).Get(ctx, nil)
+	}
+	if writer {
+		return execute("write", 4)
+	}
+	for _, size := range []int32{7, 2} {
+		err := execute("miss-"+fmt.Sprint(size), size)
+		var failure *temporal.ApplicationError
+		if !errors.As(err, &failure) || failure.Type() != "UpdateWorkerSetSizeFailed" || failure.Message() != "stale revision" {
+			return errors.New("expected stale revision failure")
+		}
+		if err = execute("later-"+fmt.Sprint(size), size); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string, p *launchProvider) {
 	driver := worker.New(c, "eval-resize-driver", worker.Options{LocalActivityWorkerOnly: true})
 	opts := workflow.RegisterOptions{Name: "EvalResizeDriver"}
@@ -245,6 +341,8 @@ func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cl
 	guardOpts := workflow.RegisterOptions{Name: "EvalReceiptDriver"}
 	driver.RegisterWorkflowWithOptions(receiptDriver, guardOpts)
 	driver.RegisterWorkflowWithOptions(resizeWriter, workflow.RegisterOptions{Name: "EvalResizeWriter"})
+	revOpts := workflow.RegisterOptions{Name: "EvalRevisionDriver"}
+	driver.RegisterWorkflowWithOptions(revisionDriver, revOpts)
 	require.NoError(t, driver.Start())
 	defer driver.Stop()
 	cp.RegisterComputeProvider("eval-set", func(context.Context, *dynamicconfig.Collection) (cp.ComputeProvider, error) {
@@ -255,6 +353,13 @@ func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cl
 	}
 	resizeCase(t, ctx, c, servers, ns, p, guardOpts, true)
 	resizeCase(t, ctx, c, servers, ns, p, guardOpts, false)
+	setupResizeAllocator(t, ctx)
+	resizeCase(t, ctx, c, servers, ns, p, revOpts, false)
+	t.Setenv("RESIZE_PG_ROOT", t.TempDir())
+	defer resizeCluster(t, "cleanup")
+	resizeCluster(t, "init")
+	setupResizeAllocator(t, ctx)
+	resizeCase(t, ctx, c, servers, ns, p, revOpts, false)
 }
 
 func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string, p *launchProvider, opts workflow.RegisterOptions, stale bool) {
@@ -262,7 +367,8 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 	if stale {
 		name = "resize-stale"
 	}
-	guard := opts.Name == "EvalReceiptDriver"
+	fenced := opts.Name == "EvalRevisionDriver"
+	guard := fenced || opts.Name == "EvalReceiptDriver"
 	read, write := "status fixture", "newer 4"
 	if guard {
 		name = "resize-guard"
@@ -277,8 +383,26 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 		prior, err = os.ReadFile(tracePath)
 		require.NoError(t, err)
 	}
+	reserve := func(r client.WorkflowRun, size, id string) {
+		key := resizeOperation([]string{ns, r.GetID(), r.GetRunID(), id})
+		expected := map[string]string{"miss-7": "1", "miss-2": "4"}[id]
+		if expected != "" {
+			restartAllocator(t, key, size, expected)
+		}
+		a, err := resizeTransaction(ctx, resizeTarget, key, size, nil)
+		require.NoError(t, err)
+		require.Equal(t, expected != "", a.Existing)
+		a.Result = "reserve-" + size
+		require.NoError(t, recordRevision(nil, "reserve", nil, a))
+		require.NoError(t, c.SignalWorkflow(ctx, r.GetID(), r.GetRunID(), "revision", fmt.Sprint(a.Revision)))
+	}
 	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize", WorkflowIDReusePolicy: e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: 2 * time.Minute}, opts.Name, stale)
 	require.NoError(t, err)
+	if fenced {
+		name = revisionName()
+		read = "revision-status fixture"
+		reserve(run, "7", "miss-7")
+	}
 	status := func(size string) {
 		reply, err := setRequest(p.endpoint, read)
 		require.NoError(t, err)
@@ -290,8 +414,15 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 			return
 		}
 		writeFour := func() {
-			other, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize-newer", WorkflowIDReusePolicy: e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: time.Minute}, "EvalResizeWriter", false)
+			writerName := "EvalResizeWriter"
+			if fenced {
+				writerName = opts.Name
+			}
+			other, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize-newer", WorkflowIDReusePolicy: e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: time.Minute}, writerName, fenced)
 			require.NoError(t, err)
+			if fenced {
+				reserve(other, "4", "write")
+			}
 			require.NoError(t, other.Get(ctx, nil))
 			status("4")
 			writers = append(writers, ns+" "+other.GetID()+" "+other.GetRunID())
@@ -304,13 +435,30 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 				hist.Events = append(hist.Events, ev)
 			}
 			replay := worker.NewWorkflowReplayer()
-			replay.RegisterWorkflowWithOptions(resizeWriter, workflow.RegisterOptions{Name: "EvalResizeWriter"})
+			if fenced {
+				replay.RegisterWorkflowWithOptions(revisionDriver, opts)
+			} else {
+				replay.RegisterWorkflowWithOptions(resizeWriter, workflow.RegisterOptions{Name: "EvalResizeWriter"})
+			}
 			require.NoError(t, replay.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), hist))
 			data, err := proto.Marshal(hist)
 			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("resize-writer-%d.pb", len(writers))), data, 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("%s-writer-%d.pb", map[bool]string{true: revisionName(), false: "resize"}[fenced], len(writers))), data, 0600))
 		}
 		writeFour()
+		if fenced {
+			require.Eventually(t, func() bool {
+				d, err := c.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
+				return err == nil && len(d.PendingActivities) == 0
+			}, 35*time.Second, 200*time.Millisecond)
+			status("4")
+			reserve(run, size, "later-"+size)
+			if size == "7" {
+				require.Eventually(t, func() bool { reply, err := setRequest(p.endpoint, read); return err == nil && reply == "7\n" }, 20*time.Second, 200*time.Millisecond)
+				reserve(run, "2", "miss-2")
+			}
+			return
+		}
 		require.Eventually(t, func() bool { reply, err := setRequest(p.endpoint, read); return err == nil && reply == size+"\n" }, 35*time.Second, 200*time.Millisecond)
 		writeFour()
 		require.NoError(t, c.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "observed", true))
@@ -328,7 +476,9 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 			a := d.PendingActivities[0]
 			return a.ActivityId == id && a.Attempt == 2 && a.GetLastFailure().GetApplicationFailureInfo().GetType() == "UpdateWorkerSetSizeFailed" && a.GetLastFailure().GetMessage() == "ambiguous resize"
 		}, 40*time.Second, 100*time.Millisecond)
-		if unseen {
+		if fenced && resizeFailover() {
+			status(size)
+		} else if unseen {
 			if size == "7" {
 				status("2")
 			} else {
@@ -349,6 +499,10 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 	}
 	wait("7")
 	require.NoError(t, servers.StopService("worker"))
+	if fenced && resizeFailover() {
+		resizeCluster(t, "promote")
+		status("7")
+	}
 	newer()
 	dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{wc.WorkerControllerEnabledComputeProviders.Key(): []string{"eval-set"}}, log.NewNoopLogger())
 	entry := namespace.NewLocalNamespaceForTest(&persistence.NamespaceInfo{Name: ns}, nil, "active")
@@ -369,6 +523,10 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 		}
 		wait("2")
 	}()
+	if fenced && resizeFailover() {
+		resizeCluster(t, "promote")
+		status("2")
+	}
 	newer()
 	p.fresh(t)
 	require.NoError(t, servers.StartService(ctx, "worker"))
@@ -386,7 +544,45 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 		got, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "resize-guard.tsv"))
 		require.NoError(t, err)
 		prefix := ns + " " + run.GetID() + " " + run.GetRunID()
-		if unseen {
+		if fenced {
+			require.Len(t, writers, 2)
+			require.Equal(t, prior, got)
+			data, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), revisionName()+".tsv"))
+			require.NoError(t, err)
+			wantTrace := fmt.Sprintf(`1 reserve [] 2 2 reserve-7
+1 rust-revision [%[1]s miss-7 7 1 1] 2 2 dropped
+2 reserve [] 2 2 reserve-4
+2 go-revision [%[2]s write 4 1 2] 2 4 commit
+2 go-revision [%[1]s miss-7 7 2 1] 4 4 rejected
+3 reserve [] 4 4 reserve-7
+3 go-revision [%[1]s later-7 7 1 3] 4 7 commit
+4 reserve [] 7 7 reserve-2
+4 go-revision [%[1]s miss-2 2 1 4] 7 7 dropped
+5 reserve [] 7 7 reserve-4
+5 rust-revision [%[3]s write 4 1 5] 7 4 commit
+5 rust-revision [%[1]s miss-2 2 2 4] 4 4 rejected
+6 reserve [] 4 4 reserve-2
+6 rust-revision [%[1]s later-2 2 1 6] 4 2 commit
+`, prefix, writers[0], writers[1])
+			if resizeFailover() {
+				wantTrace = fmt.Sprintf(`1 reserve [] 2 2 reserve-7
+1 rust-revision [%[1]s miss-7 7 1 1] 2 7 lost-reply
+2 reserve [] 7 7 reserve-4
+2 go-revision [%[2]s write 4 1 2] 7 4 commit
+2 go-revision [%[1]s miss-7 7 2 1] 4 4 rejected
+3 reserve [] 4 4 reserve-7
+3 go-revision [%[1]s later-7 7 1 3] 4 7 commit
+4 reserve [] 7 7 reserve-2
+4 go-revision [%[1]s miss-2 2 1 4] 7 2 lost-reply
+5 reserve [] 2 2 reserve-4
+5 rust-revision [%[3]s write 4 1 5] 2 4 commit
+5 rust-revision [%[1]s miss-2 2 2 4] 4 4 rejected
+6 reserve [] 4 4 reserve-2
+6 rust-revision [%[1]s later-2 2 1 6] 4 2 commit
+`, prefix, writers[0], writers[1])
+			}
+			require.Equal(t, wantTrace, string(data))
+		} else if unseen {
 			require.Len(t, writers, 4)
 			require.Equal(t, string(prior)+fmt.Sprintf(`rust-guard	[%[1]s miss-7 7 1]	2	2	dropped
 go-guard	[%[2]s write 4 1]	2	4	commit
@@ -441,12 +637,18 @@ rust-guard	[%[1]s later-2 2 1]	4	2	commit
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), name+".pb"), data, 0600))
 	replay := worker.NewWorkflowReplayer()
-	if guard {
+	if fenced {
+		replay.RegisterWorkflowWithOptions(revisionDriver, opts)
+	} else if guard {
 		replay.RegisterWorkflowWithOptions(receiptDriver, opts)
 	} else {
 		replay.RegisterWorkflowWithOptions(resizeDriver, opts)
 	}
 	require.NoError(t, replay.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), hist))
+	if fenced {
+		t.Logf("revision resize owners=%v rejected=1,4 retained=4,4 later=7,2 replay=passed", owners)
+		return
+	}
 	if unseen {
 		t.Logf("unseen resize owners=%v stale=7,2 later=7,2 writerRuns=4 replay=passed", owners)
 		return
