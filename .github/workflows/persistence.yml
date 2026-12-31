@@ -10,6 +10,10 @@ on:
         description: Run only the PostgreSQL queue acknowledgment interoperability test
         type: boolean
         default: false
+      other_queue_ack:
+        description: Run only the MySQL and SQLite queue acknowledgment interoperability tests
+        type: boolean
+        default: false
       reset_fences:
         description: Exercise atomic reset ownership and record fences on disposable SQL stores
         type: boolean
@@ -80,21 +84,21 @@ jobs:
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/fences.log"
 
   affected:
-    if: ${{ !inputs.selected && !inputs.reset_fences && !inputs.postgres_queue_ack }}
+    if: ${{ !inputs.selected && !inputs.reset_fences && !inputs.postgres_queue_ack && !inputs.other_queue_ack }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-persistence temporal-persistence-interop
 
   suites:
     needs: affected
-    if: ${{ !cancelled() && (inputs.postgres_queue_ack || inputs.selected || needs.affected.outputs.run == 'true') }}
+    if: ${{ !cancelled() && (inputs.postgres_queue_ack || inputs.other_queue_ack || inputs.selected || needs.affected.outputs.run == 'true') }}
     name: Go suites on ${{ matrix.database }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        database: ${{ fromJSON(inputs.postgres_queue_ack && '["postgresql"]' || '["postgresql","mysql","sqlite"]') }}
+        database: ${{ fromJSON(inputs.postgres_queue_ack && '["postgresql"]' || inputs.other_queue_ack && '["mysql","sqlite"]' || '["postgresql","mysql","sqlite"]') }}
     env:
       COMPOSE_FILE: go/develop/github/docker-compose.yml
     steps:
@@ -122,10 +126,10 @@ jobs:
         env:
           RUST_STORE_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-persistence-interop
         run: |
-          if [[ "${{ inputs.postgres_queue_ack }}" == true ]]; then
+          if [[ "${{ inputs.postgres_queue_ack || inputs.other_queue_ack }}" == true ]]; then
             set -o pipefail
-            bash rust/crates/temporal-persistence-interop/go/run.sh postgresql -run '^TestRustPostgresQueueAckBoundary$' 2>&1 | tee test.log
-            grep -q '^--- PASS: TestRustPostgresQueueAckBoundary ' test.log
+            bash rust/crates/temporal-persistence-interop/go/run.sh ${{ matrix.database }} -run '^TestRustQueueAckBoundary$' 2>&1 | tee test.log
+            grep -q '^--- PASS: TestRustQueueAckBoundary ' test.log
           else
             bash evals/scripts/compare-persistence.sh ${{ matrix.database }}
           fi

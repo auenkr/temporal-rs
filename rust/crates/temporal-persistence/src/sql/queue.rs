@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use sqlx::Row as _;
 
-use super::db::{Db, DbError, Dialect, Tx, args};
+use super::db::{Db, DbError, Dialect, Row, Tx, args};
 use crate::blob::DataBlob;
 use crate::error::{PersistenceError, Result};
 use crate::store::Queue;
@@ -127,9 +128,15 @@ impl SqlQueue {
                 args![queue_type],
             )
             .await?;
+        // SQLite promotes an overflowing increment to REAL. Go rejects that
+        // value on scan, while an unchecked integer decode would clamp it.
+        let version = match &row {
+            Row::Sqlite(r) => r.try_get(2).map_err(|e| DbError::Other(e.to_string()))?,
+            _ => row.i64(2)?,
+        };
         Ok(QueueMetadata {
             blob: row.blob(0)?,
-            version: row.i64(2)?,
+            version,
         })
     }
 
