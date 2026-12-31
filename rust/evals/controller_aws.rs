@@ -19,22 +19,34 @@ impl Cloud {
         self.requests += 1;
         match request {
             Request::DescribeServices("fixture", "example") => {
-                if scenario == "inactive" { return "inactive"; }
+                if scenario == "inactive" {
+                    return "inactive";
+                }
             }
             Request::GetFunction(ARN) => {
-                if scenario == "missing" { return "missing"; }
+                if scenario == "missing" {
+                    return "missing";
+                }
             }
             Request::UpdateService("fixture", "example", size) => {
-                if scenario == "throttle" { return "throttled"; }
+                if scenario == "throttle" {
+                    return "throttled";
+                }
                 self.desired = *size;
             }
             Request::Invoke(ARN, "Event") => {
-                if scenario == "denied" { return "denied"; }
+                if scenario == "denied" {
+                    return "denied";
+                }
                 self.events += 1;
             }
             _ => panic!("unexpected request"),
         }
-        if scenario == "lost" && self.requests == 1 { "unavailable" } else { "ok" }
+        if scenario == "lost" && self.requests == 1 {
+            "unavailable"
+        } else {
+            "ok"
+        }
     }
 
     fn call(&mut self, operation: &str, scenario: &str) -> &'static str {
@@ -70,7 +82,10 @@ fn main() {
             if scenario == "repeat" && result == "ok" {
                 result = cloud.call(operation, scenario);
             }
-            println!("case={operation}/{scenario} result={result} requests={} desired={} events={}", cloud.requests, cloud.desired, cloud.events);
+            println!(
+                "case={operation}/{scenario} result={result} requests={} desired={} events={}",
+                cloud.requests, cloud.desired, cloud.events
+            );
         }
     }
 }
