@@ -1,151 +1,190 @@
 package main
 
 import (
- "bufio"
- "context"
- "errors"
- "fmt"
- "io"
- "net"
- "os"
- "path/filepath"
- "testing"
- "time"
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
 
- "github.com/auenkr/temporal-rs/evals/internal/cluster"
- "github.com/stretchr/testify/require"
- e "go.temporal.io/api/enums/v1"
- h "go.temporal.io/api/history/v1"
- wc "go.temporal.io/auto-scaled-workers/wci/client"
- controller "go.temporal.io/auto-scaled-workers/wci/workflow"
- cp "go.temporal.io/auto-scaled-workers/wci/workflow/compute_provider"
- "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
- "go.temporal.io/sdk/client"
- "go.temporal.io/sdk/temporal"
- "go.temporal.io/sdk/worker"
- "go.temporal.io/sdk/workflow"
- persistence "go.temporal.io/server/api/persistence/v1"
- "go.temporal.io/server/common/dynamicconfig"
- "go.temporal.io/server/common/log"
- "go.temporal.io/server/common/namespace"
- "go.temporal.io/server/common/sdk"
- "google.golang.org/protobuf/proto"
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/stretchr/testify/require"
+	e "go.temporal.io/api/enums/v1"
+	h "go.temporal.io/api/history/v1"
+	wc "go.temporal.io/auto-scaled-workers/wci/client"
+	controller "go.temporal.io/auto-scaled-workers/wci/workflow"
+	cp "go.temporal.io/auto-scaled-workers/wci/workflow/compute_provider"
+	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	persistence "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/sdk"
+	"google.golang.org/protobuf/proto"
 )
 
 // Absolute desired size is the only write. Status reads belong to the test observer.
-func (p *launchProvider) resize(c net.Conn,owner,size string)error{
- path:=p.root+".capacity"
- current,err:=os.ReadFile(path)
- if err!=nil&&!os.IsNotExist(err){return err}
- if owner=="status"{
-  _,err=fmt.Fprintln(c,string(current))
-  return err
- }
- if (owner!="go-set"&&owner!="rust-set")||(size!="7"&&size!="2"){return errors.New("unexpected resize")}
- changed:=string(current)!=size
- if changed{
-  if err=os.WriteFile(path+".tmp",[]byte(size),0600);err!=nil{return err}
-  if err=os.Rename(path+".tmp",path);err!=nil{return err}
- }
- f,err:=os.OpenFile(filepath.Join(os.Getenv("RESULTS"),"resize.tsv"),os.O_CREATE|os.O_APPEND|os.O_WRONLY,0600)
- if err!=nil{return err}
- defer f.Close()
- if _,err=fmt.Fprintf(f,"%s\t%s\t%t\n",owner,size,changed);err!=nil{return err}
- if changed{return nil} // Commit then close without returning a response.
- _,err=fmt.Fprintln(c,"ok")
- return err
+func (p *launchProvider) resize(c net.Conn, owner, size string) error {
+	path := p.root + ".capacity"
+	current, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if owner == "status" {
+		_, err = fmt.Fprintln(c, string(current))
+		return err
+	}
+	if (owner != "go-set" && owner != "rust-set") || (size != "7" && size != "2") {
+		return errors.New("unexpected resize")
+	}
+	changed := string(current) != size
+	if changed {
+		if err = os.WriteFile(path+".tmp", []byte(size), 0600); err != nil {
+			return err
+		}
+		if err = os.Rename(path+".tmp", path); err != nil {
+			return err
+		}
+	}
+	f, err := os.OpenFile(filepath.Join(os.Getenv("RESULTS"), "resize.tsv"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err = fmt.Fprintf(f, "%s\t%s\t%t\n", owner, size, changed); err != nil {
+		return err
+	}
+	if changed {
+		return nil
+	} // Commit then close without returning a response.
+	_, err = fmt.Fprintln(c, "ok")
+	return err
 }
 
 type fixtureSet string
-func(f fixtureSet)LaunchStrategy()cp.LaunchStrategy{return cp.LaunchStrategyWorkerSet}
-func(f fixtureSet)ValidateConfig(context.Context,cp.RequestContext,cp.ComputeProviderConfig)error{return errors.ErrUnsupported}
-func(f fixtureSet)InvokeWorker(context.Context,cp.RequestContext,cp.ComputeProviderConfig)error{return errors.ErrUnsupported}
-func(f fixtureSet)UpdateWorkerSetSize(ctx context.Context,rc cp.RequestContext,cfg cp.ComputeProviderConfig,size int32)error{
- if cfg["service"]!="fixture"||rc.DeploymentName!="demo"{return errors.New("bad scope")}
- reply,err:=setRequest(string(f),fmt.Sprintf("go-set %d",size))
- if errors.Is(err,io.EOF){return errors.New("ambiguous resize")}
- if err!=nil{return err}
- if reply!="ok\n"{return errors.New("unexpected response")}
- return nil
+
+func (f fixtureSet) LaunchStrategy() cp.LaunchStrategy { return cp.LaunchStrategyWorkerSet }
+func (f fixtureSet) ValidateConfig(context.Context, cp.RequestContext, cp.ComputeProviderConfig) error {
+	return errors.ErrUnsupported
 }
-func setRequest(endpoint,request string)(string,error){
- c,err:=net.DialTimeout("tcp4",endpoint,3*time.Second)
- if err!=nil{return "",err}
- defer c.Close()
- c.SetDeadline(time.Now().Add(5*time.Second))
- if _,err=fmt.Fprintln(c,request);err!=nil{return "",err}
- return bufio.NewReader(c).ReadString('\n')
+func (f fixtureSet) InvokeWorker(context.Context, cp.RequestContext, cp.ComputeProviderConfig) error {
+	return errors.ErrUnsupported
 }
-func resizeDriver(ctx workflow.Context)error{
- cfg,err:=sdk.PreferProtoDataConverter.ToPayload(map[string]string{"service":"fixture"})
- if err!=nil{return err}
- for _,size:=range []int32{7,2}{
-  opts:=workflow.ActivityOptions{ActivityID:fmt.Sprint(size),TaskQueue:"eval-cleanup-controller",StartToCloseTimeout:15*time.Second,RetryPolicy:&temporal.RetryPolicy{MaximumAttempts:2,InitialInterval:12*time.Second}}
-  req:=controller.UpdateWorkerSetSizeActivityRequest{RequestContext:controller.RequestContext{DeploymentName:"demo"},ComputeConfig:&iface.ComputeProviderSpec{ProviderType:"eval-set",Config:cfg},UpdatedSize:size}
-  if err=workflow.ExecuteActivity(workflow.WithActivityOptions(ctx,opts),"UpdateWorkerSetSize",&req).Get(ctx,nil);err!=nil{return err}
- }
- return nil
+func (f fixtureSet) UpdateWorkerSetSize(ctx context.Context, rc cp.RequestContext, cfg cp.ComputeProviderConfig, size int32) error {
+	if cfg["service"] != "fixture" || rc.DeploymentName != "demo" {
+		return errors.New("bad scope")
+	}
+	reply, err := setRequest(string(f), fmt.Sprintf("go-set %d", size))
+	if errors.Is(err, io.EOF) {
+		return errors.New("ambiguous resize")
+	}
+	if err != nil {
+		return err
+	}
+	if reply != "ok\n" {
+		return errors.New("unexpected response")
+	}
+	return nil
 }
-func checkResize(t *testing.T,ctx context.Context,c client.Client,servers *cluster.Cluster,ns string,p *launchProvider){
- driver:=worker.New(c,"eval-resize-driver",worker.Options{LocalActivityWorkerOnly:true})
- opts:=workflow.RegisterOptions{Name:"EvalResizeDriver"}
- driver.RegisterWorkflowWithOptions(resizeDriver,opts)
- require.NoError(t,driver.Start())
- defer driver.Stop()
- run,err:=c.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:"eval-resize",TaskQueue:"eval-resize-driver",WorkflowExecutionTimeout:2*time.Minute},"EvalResizeDriver")
- require.NoError(t,err)
- status:=func(size string){
-  reply,err:=setRequest(p.endpoint,"status fixture")
-  require.NoError(t,err)
-  require.Equal(t,size+"\n",reply)
- }
- wait:=func(size string){
-  require.Eventually(t,func()bool{
-   d,err:=c.DescribeWorkflowExecution(ctx,run.GetID(),run.GetRunID())
-   if err!=nil||len(d.PendingActivities)!=1{return false}
-   a:=d.PendingActivities[0]
-   return a.ActivityId==size&&a.Attempt==2&&a.GetLastFailure().GetApplicationFailureInfo().GetType()=="UpdateWorkerSetSizeFailed"&&a.GetLastFailure().GetMessage()=="ambiguous resize"
-  },40*time.Second,100*time.Millisecond)
-  status(size)
- }
- wait("7")
- require.NoError(t,servers.StopService("worker"))
- cp.RegisterComputeProvider("eval-set",func(context.Context,*dynamicconfig.Collection)(cp.ComputeProvider,error){return fixtureSet(p.endpoint),nil})
- dc:=dynamicconfig.NewCollection(dynamicconfig.StaticClient{wc.WorkerControllerEnabledComputeProviders.Key():[]string{"eval-set"}},log.NewNoopLogger())
- entry:=namespace.NewLocalNamespaceForTest(&persistence.NamespaceInfo{Name:ns},nil,"active")
- acts:=controller.NewActivities(entry,dc,nil,nil)
- w:=worker.New(c,"eval-cleanup-controller",worker.Options{Identity:"go-resize",DisableWorkflowWorker:true})
- w.RegisterActivity(acts.UpdateWorkerSetSize)
- require.NoError(t,w.Start())
- func(){defer w.Stop(); wait("2")}()
- p.fresh(t)
- require.NoError(t,servers.StartService(ctx,"worker"))
- require.NoError(t,run.Get(ctx,nil))
- status("2")
- trace,err:=os.ReadFile(filepath.Join(os.Getenv("RESULTS"),"resize.tsv"))
- require.NoError(t,err)
- require.Equal(t,"rust-set\t7\ttrue\ngo-set\t7\tfalse\ngo-set\t2\ttrue\nrust-set\t2\tfalse\n",string(trace))
- hist:=&h.History{}
- it:=c.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
- var owners []string
- for it.HasNext(){
-  ev,err:=it.Next()
-  require.NoError(t,err)
-  hist.Events=append(hist.Events,ev)
-  require.Nil(t,ev.GetWorkflowTaskFailedEventAttributes())
-  if a:=ev.GetActivityTaskStartedEventAttributes();a!=nil{
-   require.EqualValues(t,2,a.Attempt)
-   require.Equal(t,"UpdateWorkerSetSizeFailed",a.GetLastFailure().GetApplicationFailureInfo().GetType())
-   require.False(t,a.GetLastFailure().GetApplicationFailureInfo().GetNonRetryable())
-   owners=append(owners,a.Identity)
-  }
- }
- require.Equal(t,[]string{"go-resize",fmt.Sprintf("temporal-system@rust-worker-%d@%s-controller",servers.PIDs()["worker"],ns)},owners)
- data,err:=proto.Marshal(hist)
- require.NoError(t,err)
- require.NoError(t,os.WriteFile(filepath.Join(os.Getenv("RESULTS"),"resize.pb"),data,0600))
- replay:=worker.NewWorkflowReplayer()
- replay.RegisterWorkflowWithOptions(resizeDriver,opts)
- require.NoError(t,replay.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()),hist))
- t.Logf("verified resize owners=%v observed=7,2,2 requests=4 changes=2 replay=passed",owners)
+func setRequest(endpoint, request string) (string, error) {
+	c, err := net.DialTimeout("tcp4", endpoint, 3*time.Second)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err = fmt.Fprintln(c, request); err != nil {
+		return "", err
+	}
+	return bufio.NewReader(c).ReadString('\n')
+}
+func resizeDriver(ctx workflow.Context) error {
+	cfg, err := sdk.PreferProtoDataConverter.ToPayload(map[string]string{"service": "fixture"})
+	if err != nil {
+		return err
+	}
+	for _, size := range []int32{7, 2} {
+		opts := workflow.ActivityOptions{ActivityID: fmt.Sprint(size), TaskQueue: "eval-cleanup-controller", StartToCloseTimeout: 15 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 2, InitialInterval: 12 * time.Second}}
+		req := controller.UpdateWorkerSetSizeActivityRequest{RequestContext: controller.RequestContext{DeploymentName: "demo"}, ComputeConfig: &iface.ComputeProviderSpec{ProviderType: "eval-set", Config: cfg}, UpdatedSize: size}
+		if err = workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, opts), "UpdateWorkerSetSize", &req).Get(ctx, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string, p *launchProvider) {
+	driver := worker.New(c, "eval-resize-driver", worker.Options{LocalActivityWorkerOnly: true})
+	opts := workflow.RegisterOptions{Name: "EvalResizeDriver"}
+	driver.RegisterWorkflowWithOptions(resizeDriver, opts)
+	require.NoError(t, driver.Start())
+	defer driver.Stop()
+	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize", TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: 2 * time.Minute}, "EvalResizeDriver")
+	require.NoError(t, err)
+	status := func(size string) {
+		reply, err := setRequest(p.endpoint, "status fixture")
+		require.NoError(t, err)
+		require.Equal(t, size+"\n", reply)
+	}
+	wait := func(size string) {
+		require.Eventually(t, func() bool {
+			d, err := c.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
+			if err != nil || len(d.PendingActivities) != 1 {
+				return false
+			}
+			a := d.PendingActivities[0]
+			return a.ActivityId == size && a.Attempt == 2 && a.GetLastFailure().GetApplicationFailureInfo().GetType() == "UpdateWorkerSetSizeFailed" && a.GetLastFailure().GetMessage() == "ambiguous resize"
+		}, 40*time.Second, 100*time.Millisecond)
+		status(size)
+	}
+	wait("7")
+	require.NoError(t, servers.StopService("worker"))
+	cp.RegisterComputeProvider("eval-set", func(context.Context, *dynamicconfig.Collection) (cp.ComputeProvider, error) {
+		return fixtureSet(p.endpoint), nil
+	})
+	dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{wc.WorkerControllerEnabledComputeProviders.Key(): []string{"eval-set"}}, log.NewNoopLogger())
+	entry := namespace.NewLocalNamespaceForTest(&persistence.NamespaceInfo{Name: ns}, nil, "active")
+	acts := controller.NewActivities(entry, dc, nil, nil)
+	w := worker.New(c, "eval-cleanup-controller", worker.Options{Identity: "go-resize", DisableWorkflowWorker: true})
+	w.RegisterActivity(acts.UpdateWorkerSetSize)
+	require.NoError(t, w.Start())
+	func() { defer w.Stop(); wait("2") }()
+	p.fresh(t)
+	require.NoError(t, servers.StartService(ctx, "worker"))
+	require.NoError(t, run.Get(ctx, nil))
+	status("2")
+	trace, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "resize.tsv"))
+	require.NoError(t, err)
+	require.Equal(t, "rust-set\t7\ttrue\ngo-set\t7\tfalse\ngo-set\t2\ttrue\nrust-set\t2\tfalse\n", string(trace))
+	hist := &h.History{}
+	it := c.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var owners []string
+	for it.HasNext() {
+		ev, err := it.Next()
+		require.NoError(t, err)
+		hist.Events = append(hist.Events, ev)
+		require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
+		if a := ev.GetActivityTaskStartedEventAttributes(); a != nil {
+			require.EqualValues(t, 2, a.Attempt)
+			require.Equal(t, "UpdateWorkerSetSizeFailed", a.GetLastFailure().GetApplicationFailureInfo().GetType())
+			require.False(t, a.GetLastFailure().GetApplicationFailureInfo().GetNonRetryable())
+			owners = append(owners, a.Identity)
+		}
+	}
+	require.Equal(t, []string{"go-resize", fmt.Sprintf("temporal-system@rust-worker-%d@%s-controller", servers.PIDs()["worker"], ns)}, owners)
+	data, err := proto.Marshal(hist)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "resize.pb"), data, 0600))
+	replay := worker.NewWorkflowReplayer()
+	replay.RegisterWorkflowWithOptions(resizeDriver, opts)
+	require.NoError(t, replay.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), hist))
+	t.Logf("verified resize owners=%v observed=7,2,2 requests=4 changes=2 replay=passed", owners)
 }
