@@ -167,7 +167,11 @@ async fn delete(
         if v.deleted {
             return Ok(None);
         }
-        if !v.revisioned && !(v.scoped_v1 && draining(&v.data) && !args.skip_drainage) {
+        let drained = v.data.status == Status::Drained as i32
+            && v.data.drainage_info.is_some_and(|info| info.status == VersionDrainageStatus::Drained as i32);
+        let legacy_delete = v.scoped_v1 && !args.skip_drainage
+            && (draining(&v.data) || (drained && args.async_propagation));
+        if !v.revisioned && !legacy_delete {
             return Err(unsupported("legacy deletion"));
         }
         if matches!(v.data.status(), Status::Current | Status::Ramping) {

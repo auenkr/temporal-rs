@@ -748,6 +748,7 @@ func legacyRegistration(build, queue string) *d.RegisterWorkerInWorkerDeployment
 func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, services map[string]string, owner, ns, nsID string, queues matching.MatchingServiceClient, families []string, state func() *d.WorkerDeploymentLocalState, update func(string, any, any)) {
 	t.Helper()
 	role := os.Getenv("DEPLOYMENT_LEGACY_SWITCH")
+	direct := role == "drain-direct"
 	parent := wd.GenerateDeploymentWorkflowID("provider")
 	old := wd.GenerateVersionWorkflowID("provider", "current")
 	held, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
@@ -771,17 +772,21 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 	const drained = e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED
 	check := func(status e.WorkerDeploymentVersionStatus) {
 		t.Helper()
+		count := 3
+		if direct && status == e.WORKER_DEPLOYMENT_VERSION_STATUS_UNSPECIFIED {
+			count = 2
+		}
 		require.Eventually(t, func() bool {
 			s := state()
 			rc := s.RoutingConfig
-			if len(s.Versions) != 3 || len(s.PropagatingRevisions) != 0 || rc.CurrentVersion != "provider.next" || rc.RampingVersion != "provider.build" || rc.RampingVersionPercentage != 25 || rc.RevisionNumber != 3 ||
+			if len(s.Versions) != count || len(s.PropagatingRevisions) != 0 || rc.CurrentVersion != "provider.next" || rc.RampingVersion != "provider.build" || rc.RampingVersionPercentage != 25 || rc.RevisionNumber != 3 ||
 				s.Versions["provider.current"].GetStatus() != status || s.Versions["provider.next"].GetStatus() != e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT || s.Versions["provider.build"].GetStatus() != e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING {
 				return false
 			}
 			for _, q := range families {
 				r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
 				stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["provider"]
-				if err != nil || !proto.Equal(rc, stored.GetRoutingConfig()) || stored.GetVersions()["current"].GetStatus() != status || stored.GetVersions()["next"].GetStatus() != e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT || stored.GetVersions()["build"].GetStatus() != e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING {
+				if err != nil || (count == 2 && stored.GetVersions()["current"] != nil) || !proto.Equal(rc, stored.GetRoutingConfig()) || stored.GetVersions()["current"].GetStatus() != status || stored.GetVersions()["next"].GetStatus() != e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT || stored.GetVersions()["build"].GetStatus() != e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING {
 					return false
 				}
 			}
@@ -830,17 +835,58 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 			takeover()
 		}
 	}, e.VERSION_DRAINAGE_STATUS_DRAINED)
-	require.Equal(t, identity, activityOwner)
+	if !direct {
+		require.Equal(t, identity, activityOwner)
+	}
 	check(drained)
-	update(wd.RegisterWorkerInWorkerDeployment, legacyRegistration("after-drain", "after-drain"), nil)
+	directRuns := map[string]string{}
+	if direct {
+		// Wait for both drained snapshots to be carried into fresh Go runs
+		// before changing the revision getter or replacing the Worker.
+		for _, id := range []string{parent, old} {
+			require.Eventually(t, func() bool {
+				cursor := run(id)
+				hist, rev, next := legacyHistory(t, ctx, c, id, cursor)
+				if rev != 1 || next != "" { return false }
+				input := hist.Events[0].GetWorkflowExecutionStartedEventAttributes().Input
+				directRuns[id] = cursor
+				if id == parent {
+					var args d.WorkerDeploymentWorkflowArgs
+					require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(input, &args))
+					return args.State.Versions["provider.current"].GetStatus() == drained
+				}
+				var args d.WorkerDeploymentVersionWorkflowArgs
+				require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(input, &args))
+				return args.VersionState.Status == drained && args.VersionState.GetDrainageInfo().GetStatus() == e.VERSION_DRAINAGE_STATUS_DRAINED
+			}, 30*time.Second, time.Second)
+		}
+		takeover()
+		protected := state()
+		for _, key := range []string{"provider.next", "provider.build"} {
+			u, err := c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: parent, UpdateName: wd.DeleteVersion, WaitForStage: client.WorkflowUpdateStageCompleted,
+				Args: []any{&d.DeleteVersionArgs{Identity: "legacy-operator", Version: key}}})
+			if err == nil { err = u.Get(ctx, nil) }
+			require.ErrorContains(t, err, "current or ramping")
+			require.True(t, proto.Equal(protected, state()))
+		}
+		for id, cursor := range directRuns { require.Equal(t, cursor, run(id)) }
+		update(wd.DeleteVersion, &d.DeleteVersionArgs{Identity: "legacy-operator", Version: "provider.current"}, nil)
+	} else {
+		update(wd.RegisterWorkerInWorkerDeployment, legacyRegistration("after-drain", "after-drain"), nil)
+	}
 	require.NoError(t, c.GetWorkflow(ctx, old, "").Get(ctx, nil))
 	check(e.WORKER_DEPLOYMENT_VERSION_STATUS_UNSPECIFIED)
 	require.NotContains(t, state().Versions, "provider.current")
+	if direct {
+		require.Equal(t, "legacy-operator", state().LastModifierIdentity)
+	} else {
 	require.Contains(t, state().Versions, "provider.after-drain")
 	require.Eventually(t, func() bool {
 		r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: "after-drain", TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
 		return err == nil && r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["provider"].GetVersions()["after-drain"] != nil
 	}, 30*time.Second, time.Second)
+
+	}
 
 	var manifest []string
 	var attempts, denials, checks int
@@ -853,23 +899,35 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 				hist, rev, next := legacyHistory(t, ctx, c, id, stop)
 				var args d.WorkerDeploymentWorkflowArgs
 				require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(hist.Events[0].GetWorkflowExecutionStartedEventAttributes().Input, &args))
+				if direct {
+					return rev == 2 && next == "" && args.State.Versions["provider.current"] == nil && args.State.LastModifierIdentity == "legacy-operator"
+				}
 				return rev == 2 && next == "" && args.State.Versions["provider.after-drain"] != nil
 			}, 30*time.Second, time.Second)
 		}
 		for cursor := start[id]; cursor != stop; {
 			hist, rev, next := readLegacyHistory(t, ctx, c, id, cursor, false, true)
+			isDirect := direct && cursor == directRuns[id]
+			var activities []string
 			var deletion int64
 			for _, ev := range hist.Events {
 				if a := ev.GetActivityTaskStartedEventAttributes(); a != nil {
 					require.Equal(t, int32(1), a.Attempt)
+					if isDirect { require.Equal(t, identity, a.Identity) }
 				}
 				if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
+					activities = append(activities, a.ActivityType.Name)
 					switch a.ActivityType.Name {
 					case "DeleteWorkerDeploymentVersion":
 						var req d.DeleteVersionActivityArgs
 						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
 						require.Equal(t, "provider.current", req.Version)
-						require.Equal(t, "try-delete-for-add-version", req.Identity)
+						if isDirect {
+							require.Equal(t, "legacy-operator", req.Identity)
+							require.True(t, req.AsyncPropagation)
+						} else {
+							require.Equal(t, "try-delete-for-add-version", req.Identity)
+						}
 						require.False(t, req.SkipDrainage)
 						attempts++
 						deletion = ev.EventId
@@ -878,7 +936,7 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 						}
 					case "GetVersionDrainageStatus":
 						checks++
-						if checks == 1 || role == "drain-refresh" {
+						if checks == 1 || role == "drain-refresh" || direct {
 							require.Equal(t, 1, rev)
 						} else {
 							require.Equal(t, 2, rev)
@@ -886,6 +944,13 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 					case "SyncDeploymentVersionUserData":
 						var req d.SyncDeploymentVersionUserDataRequest
 						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
+						if isDirect {
+							require.True(t, req.ForgetVersion)
+							require.Equal(t, "current", req.Version.BuildId)
+							var names []string
+							for _, entry := range req.Sync { names = append(names, entry.Name) }
+							require.ElementsMatch(t, families, names)
+						}
 						if rev == 1 && req.UpsertVersionData != nil {
 							require.Zero(t, req.UpsertVersionData.RevisionNumber)
 						}
@@ -897,6 +962,17 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 					require.Equal(t, "errVersionIsDraining", a.Failure.GetApplicationFailureInfo().GetType())
 					denials++
 				}
+			}
+			if isDirect {
+				require.Equal(t, 1, rev)
+				if id == parent {
+					require.Equal(t, []string{"DeleteWorkerDeploymentVersion"}, activities)
+					require.Equal(t, stop, next)
+				} else {
+					require.Equal(t, []string{"CheckIfTaskQueuesHavePollers", "DeleteWorkerControllerInstance", "SyncDeploymentVersionUserData", "CheckWorkerDeploymentUserDataPropagation"}, activities)
+					require.NotNil(t, hist.Events[len(hist.Events)-1].GetWorkflowExecutionCompletedEventAttributes())
+				}
+				delete(directRuns, id)
 			}
 			data, err := proto.Marshal(hist)
 			require.NoError(t, err)
@@ -914,5 +990,10 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 	require.Equal(t, 1, denials)
 	require.Equal(t, 2, checks)
 	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "routing-ids"), []byte(strings.Join(manifest, "\n")+"\n"), 0600))
+	if direct {
+		require.Empty(t, directRuns)
+		t.Logf("verified direct legacy deletion owner=%s revision=1 protected=next,build histories=%d", owner, len(manifest))
+		return
+	}
 	t.Logf("verified legacy drainage owner=%s role=%s pins=1,0 evicted=current protected=next,build histories=%d", owner, role, len(manifest))
 }

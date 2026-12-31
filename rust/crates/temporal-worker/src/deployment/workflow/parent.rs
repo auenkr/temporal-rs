@@ -675,9 +675,11 @@ pub(super) async fn install(ctx: &Context, state: &Shared, name: &str) {
     ctx.set_update_handler(
         "delete-version",
         decode,
-        move |args| {
+        move |args: &DeleteVersionArgs| {
             let s = read(&check);
-            ready(&s)?;
+            if args.server_delete {
+                ready(&s)?;
+            }
             validate_delete(&s, args)
         },
         move |ctx, args| {
@@ -721,7 +723,7 @@ fn scoped_legacy_eviction(s: &State) -> bool {
 }
 
 fn validate_delete(s: &State, args: &DeleteVersionArgs) -> Result<(), Error> {
-    if !scoped_legacy_eviction(s) || !args.server_delete {
+    if !scoped_legacy_eviction(s) || args.skip_drainage {
         ready(s)?;
     }
     let d = &s.data;
@@ -741,6 +743,9 @@ fn validate_delete(s: &State, args: &DeleteVersionArgs) -> Result<(), Error> {
             "FailedPrecondition",
             false,
         ));
+    }
+    if s.revision == 1 && !args.server_delete && d.versions[&args.version].status != Status::Drained as i32 {
+        return Err(unsupported());
     }
     if !args.server_delete && !d.manager_identity.is_empty() && d.manager_identity != args.identity
     {
