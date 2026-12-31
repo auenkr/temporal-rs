@@ -846,7 +846,7 @@ fn cron_start(start: &WorkflowExecutionStartedEventAttributes) -> bool {
             > crate::time::Duration::ZERO
 }
 
-fn follows_child_cron(
+fn follows_cron_completion(
     info: &WorkflowExecutionInfo,
     close: &HistoryEvent,
     next: &WorkflowExecutionStartedEventAttributes,
@@ -856,8 +856,7 @@ fn follows_child_cron(
     } else {
         next.retry_policy.is_none()
     };
-    valid_child_parent(info, next)
-        && cron_start(next)
+    cron_start(next)
         && next.cron_schedule == info.cron_schedule
         && policy_matches
         && next.continued_execution_run_id == info.original_execution_run_id
@@ -977,11 +976,15 @@ impl WorkflowApi {
             && info.cancel_requested
             && status == WorkflowExecutionStatus::Canceled
             && matches!(last.event_id, 6 | 9);
+        let outgoing_cron = !info.cron_schedule.is_empty()
+            && !info.has_retry_policy
+            && info.signal_external_count == 1
+            && last.event_id == 6;
         let cron_task = cron_cancel
-            || (last.event_id == 5
+            || ((last.event_id == 5 || outgoing_cron)
                 && ((linked && cron_close)
                     || (!linked && successor && status == WorkflowExecutionStatus::Canceled)));
-        let cron_timer = timed_out && linked && matches!(last.event_id, 3 | 5);
+        let cron_timer = timed_out && linked && (matches!(last.event_id, 3 | 5) || outgoing_cron);
         let scheduled = !info.cron_schedule.is_empty();
         let combined = scheduled && info.has_retry_policy;
         let retry_attempt = combined && successor && info.attempt > 1;
@@ -1048,7 +1051,9 @@ impl WorkflowApi {
         let outgoing = if info.signal_external_count != 0 || !snapshot.signal_infos.is_empty() {
             let continued = linked && status == WorkflowExecutionStatus::ContinuedAsNew;
             let completed = !linked && status == WorkflowExecutionStatus::Completed;
-            let valid_run = if outgoing_timeout {
+            let valid_run = if scheduled {
+                outgoing_cron && cron && !info.cancel_requested
+            } else if outgoing_timeout {
                 last.event_id == 6
                     && before_execution_deadline(info)
                     && ((!info.has_retry_policy && !chain && info.attempt == 1)
@@ -1069,7 +1074,6 @@ impl WorkflowApi {
             if fork
                 || (chain && last.event_id != 6)
                 || child
-                || scheduled
                 || !valid_run
                 || info.cancel_requested
                 || info.signal_count != 0
@@ -1294,7 +1298,9 @@ impl WorkflowApi {
                         last.event_id,
                         &info.new_execution_run_id,
                     )?;
-                    let want = if exhausted {
+                    let want = if cron_timeout {
+                        RootBatch::CronTimeout
+                    } else if exhausted {
                         RootBatch::Exhausted
                     } else {
                         RootBatch::Closed
@@ -1356,6 +1362,26 @@ impl WorkflowApi {
                         }
                     } else if outgoing_timeout {
                         return Err(Error::invalid_argument("missing outgoing timeout batch"));
+                    } else if outgoing_cron {
+                        let [done, signal, close] = batch.as_slice() else {
+                            return Err(Error::invalid_argument("invalid outgoing cron batch"));
+                        };
+                        RootBatch::outgoing_signal(done, signal, info, namespace.name())?;
+                        let result = phase.validate(
+                            &[done.clone(), close.clone()],
+                            status,
+                            last.event_id,
+                            &info.new_execution_run_id,
+                        )?;
+                        let want = if status == WorkflowExecutionStatus::Failed {
+                            RootBatch::CronFailure
+                        } else {
+                            RootBatch::Closed
+                        };
+                        if result != want {
+                            return Err(Error::invalid_argument("invalid outgoing cron close"));
+                        }
+                        RootBatch::OutgoingClosed
                     } else {
                         phase.outgoing_close(&batch, info, namespace.name())?
                     }
@@ -1502,7 +1528,7 @@ impl WorkflowApi {
         {
             return Err(Error::invalid_argument("invalid outgoing retry ancestry"));
         }
-        let plain_signal = signaled || (outgoing.is_some() && !outgoing_retry);
+        let plain_signal = signaled || (outgoing.is_some() && !outgoing_retry && !outgoing_cron);
         if plain_signal && successor && !workflow_initiated {
             return Err(Error::invalid_argument("invalid signal run ancestry"));
         }
@@ -1610,23 +1636,28 @@ impl WorkflowApi {
                 if retrying_child || outgoing_retry {
                     return follows_retry(next);
                 }
+                let parent = if outgoing_cron {
+                    next.parent_workflow_execution.is_none()
+                } else {
+                    valid_child_parent(info, next)
+                };
+                if !parent || next.continued_execution_run_id != execution.run_id {
+                    return false;
+                }
                 if cron_timeout {
-                    return valid_child_parent(info, next)
-                        && next.continued_execution_run_id == execution.run_id
-                        && follows_cron_timeout(start, next);
+                    return follows_cron_timeout(start, next);
                 }
                 if failed_cron {
-                    return valid_child_parent(info, next)
-                        && next.continued_execution_run_id == execution.run_id
-                        && follows_cron_failure(start, next)
+                    return follows_cron_failure(start, next)
                         && next.continued_failure.as_ref() == failure;
                 }
                 batches
                     .last()
                     .and_then(|batch| batch.last())
-                    .is_some_and(|close| follows_child_cron(info, close, next))
+                    .is_some_and(|close| follows_cron_completion(info, close, next))
             };
-            if linked_child || (outgoing_retry && linked) {
+            let check_next = retrying_child || recurring_child || outgoing_retry || outgoing_cron;
+            if linked_child || (check_next && linked) {
                 let next = WorkflowKeyRequest {
                     shard_id: shard.shard_id(),
                     namespace_id: info.namespace_id.clone(),
@@ -1642,7 +1673,7 @@ impl WorkflowApi {
                         {
                             return Err(Error::invalid_argument("child successor mismatch"));
                         }
-                        if retrying_child || recurring_child || outgoing_retry {
+                        if check_next {
                             let state = MutableState::from_record(
                                 shard.clone(),
                                 (self.settings)(&info.namespace_id),
@@ -1672,7 +1703,7 @@ impl WorkflowApi {
                     last.version,
                     None,
                     |child| {
-                        if retrying_child || recurring_child || outgoing_retry {
+                        if check_next {
                             follows_child(child)
                         } else if continued_child {
                             child.initiator() == ContinueAsNewInitiator::Workflow
@@ -1779,10 +1810,11 @@ impl WorkflowApi {
                     return Err(Error::invalid_argument("cron parent mismatch"));
                 }
                 let valid_start = match predecessor.execution_state().status() {
-                    WorkflowExecutionStatus::Completed if child && cron => {
+                    WorkflowExecutionStatus::Completed if (child && cron) || outgoing_cron => {
                         let loader = crate::engine::updates::loader(shard.as_ref());
                         let close = loader.completion_event(&predecessor).await?;
-                        follows_child_cron(previous, &close, start)
+                        (!child || valid_child_parent(previous, start))
+                            && follows_cron_completion(previous, &close, start)
                     }
                     WorkflowExecutionStatus::Completed => {
                         cron && previous.cron_schedule == start.cron_schedule

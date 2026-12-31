@@ -167,8 +167,13 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
 	outgoingUnlimited := tail == "signal-unlimited"
 	outgoingTimeout := tail == "signal-timeout"
+	outgoingCron := tail == "signal-cron-mixed" || tail == "signal-cron-result-timeout"
+	holdTransfers := outgoingTimeout || tail == "signal-cron-result-timeout"
+	if outgoingCron {
+		tail = strings.TrimPrefix(tail, "signal-")
+	}
 	outgoingRetry := tail == "signal-retry" || outgoingUnlimited
-	outgoingChain := tail == "signal-continued" || outgoingRetry || outgoingTimeout
+	outgoingChain := tail == "signal-continued" || outgoingRetry || outgoingTimeout || outgoingCron
 	standalone := tail == "signal-outgoing" || tail == "signal-mixed" || tail == "signal-failed"
 	var destination *common.WorkflowExecution
 	var initialDestination *history.History
@@ -196,7 +201,7 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 			return err
 		}
 	}
-	if outgoingTimeout {
+	if holdTransfers {
 		runID, err := uuid.Parse(destination.RunId)
 		if err != nil {
 			return err
@@ -815,7 +820,7 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 			return fmt.Errorf("unexpected %s history reads %d", tail, relay.stateReads.Load()-baseReads)
 		}
 		if outgoingChain {
-			if outgoingTimeout {
+			if holdTransfers {
 				rows, err := activeDB.sql(ctx, `SELECT encode(data,'hex') FROM held_signals`)
 				if err != nil {
 					return err
@@ -1876,7 +1881,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			}
 		} else if requested || kind == "continue-canceled" || cron {
 			closed := closeEvent.GetWorkflowExecutionCanceledEventAttributes()
-			if closed.GetWorkflowTaskCompletedEventId() != int64(count-1) || !proto.Equal(closed.GetDetails(), successorInput()) {
+			completion := int64(count - 1)
+			if destination != nil {
+				completion = 4
+			}
+			if closed.GetWorkflowTaskCompletedEventId() != completion || !proto.Equal(closed.GetDetails(), successorInput()) {
 				return nil, fmt.Errorf("unexpected canceled terminal event %v", closeEvent)
 			}
 		} else if kind == "continue-failed" {
