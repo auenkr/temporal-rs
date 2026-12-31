@@ -33,7 +33,7 @@ enum RootBatch {
     TaskCompletion,
     Termination,
     RunTimeout,
-    ForceClose,
+    ForceClose(i64),
     DeadlineTimeout,
     NonRetryable,
     Exhausted,
@@ -297,14 +297,15 @@ impl RootBatch {
                 if WorkflowTaskStartedEventAttributes::of(start)?.scheduled_event_id != 2 {
                     return Err(invalid());
                 }
-                Ok(Self::ForceClose)
+                Ok(Self::ForceClose(2))
             }
-            (Self::ForceClose, [failed, close])
+            (Self::ForceClose(scheduled), [failed, close])
                 if failed.event_type() == EventType::WorkflowTaskFailed =>
             {
                 let task = WorkflowTaskFailedEventAttributes::of(failed)?;
-                if task.scheduled_event_id != 2
-                    || task.started_event_id != 3
+                if task.scheduled_event_id != scheduled
+                    || task.started_event_id != scheduled + 1
+                    || failed.event_id != scheduled + 2
                     || task.cause() != WorkflowTaskFailedCause::ForceCloseCommand
                 {
                     return Err(invalid());
@@ -1147,7 +1148,8 @@ impl WorkflowApi {
         if mixed_work && (chain || scheduled || info.has_retry_policy) {
             return Err(Error::NotPorted("unsupported linked mixed pending work"));
         }
-        let terminated_parent = status == WorkflowExecutionStatus::Terminated && last.event_id == 8;
+        let terminated_parent =
+            status == WorkflowExecutionStatus::Terminated && matches!(last.event_id, 8 | 10);
         let started_child = pending_child && (terminated_parent || last.event_id == 10);
         if pending_child {
             if fork
@@ -1593,7 +1595,7 @@ impl WorkflowApi {
                         return Err(invalid());
                     }
                     WorkflowTaskScheduledEventAttributes::of(schedule)?;
-                    if terminated_parent {
+                    if terminated_parent && last.event_id == 8 {
                         RootBatch::PendingTermination
                     } else {
                         RootBatch::WorkTaskStart
@@ -1634,7 +1636,9 @@ impl WorkflowApi {
                     if next != RootBatch::TaskCompletion {
                         return Err(Error::invalid_argument("expected second task start"));
                     }
-                    if mixed_timers {
+                    if started_child && terminated_parent {
+                        RootBatch::ForceClose(7)
+                    } else if mixed_timers {
                         RootBatch::TimerCompletion
                     } else {
                         RootBatch::WorkTaskCompletion
@@ -1679,6 +1683,9 @@ impl WorkflowApi {
                         return Err(invalid());
                     }
                     phase.check_completion(done)?;
+                    RootBatch::PendingClosed
+                } else if phase == RootBatch::ForceClose(7) {
+                    phase.validate(&batch, status, last.event_id, "")?;
                     RootBatch::PendingClosed
                 } else if phase == RootBatch::PendingTermination {
                     RootBatch::Termination.validate(&batch, status, last.event_id, "")?;
@@ -2708,12 +2715,34 @@ mod tests {
                 },
             );
             let close = event(5, WorkflowExecutionTerminatedEventAttributes::default());
-            RootBatch::ForceClose.validate(&[failed, close], status, 5, next)
+            RootBatch::ForceClose(2).validate(&[failed, close], status, 5, next)
         };
         let terminated = WorkflowExecutionStatus::Terminated;
         assert_eq!(check(terminated, "").unwrap(), RootBatch::Closed);
         assert!(check(terminated, "next").is_err());
         assert!(check(WorkflowExecutionStatus::TimedOut, "").is_err());
+    }
+
+    #[test]
+    fn parent_force_close_must_reference_second_task() {
+        let check = |scheduled, started| {
+            let failed = event(
+                9,
+                WorkflowTaskFailedEventAttributes {
+                    scheduled_event_id: scheduled,
+                    started_event_id: started,
+                    cause: WorkflowTaskFailedCause::ForceCloseCommand as i32,
+                    ..Default::default()
+                },
+            );
+            let close = event(10, WorkflowExecutionTerminatedEventAttributes::default());
+            let status = WorkflowExecutionStatus::Terminated;
+            RootBatch::ForceClose(7).validate(&[failed, close], status, 10, "")
+        };
+        assert_eq!(check(7, 8).unwrap(), RootBatch::Closed);
+        assert!(check(2, 3).is_err());
+        assert!(check(7, 3).is_err());
+        assert!(check(2, 8).is_err());
     }
 
     #[test]

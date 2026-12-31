@@ -130,9 +130,16 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
 			if state.ExecutionInfo.ChildExecutionCount != 0 {
-				if state.ExecutionInfo.ChildExecutionCount != 1 || len(want.Events) != 8 || want.Events[4].GetStartChildWorkflowExecutionInitiatedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 ||
+				if state.ExecutionInfo.ChildExecutionCount != 1 || (len(want.Events) != 8 && len(want.Events) != 10) || want.Events[4].GetStartChildWorkflowExecutionInitiatedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 ||
 					want.Events[5].GetChildWorkflowExecutionStartedEventAttributes().GetInitiatedEventId() != 5 || want.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
 					return fmt.Errorf("unexpected terminated parent history: %v", want)
+				}
+				if len(want.Events) == 10 {
+					started := want.Events[7].GetWorkflowTaskStartedEventAttributes()
+					failed := want.Events[8].GetWorkflowTaskFailedEventAttributes()
+					if started.GetScheduledEventId() != 7 || failed.GetScheduledEventId() != 7 || failed.StartedEventId != 8 || failed.Cause != enums.WORKFLOW_TASK_FAILED_CAUSE_FORCE_CLOSE_COMMAND {
+						return fmt.Errorf("invalid parent force close: %v", want)
+					}
 				}
 			} else if len(want.Events) >= 6 {
 				var activities, timers int64
@@ -238,6 +245,10 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		fmt.Println("verified closed replay without activity transfer, activity timer or user timer")
 		return nil
 	}
+	inFlight := strings.HasPrefix(tail, "child-inflight-")
+	if inFlight {
+		tail = strings.Replace(tail, "child-inflight-", "child-external-", 1)
+	}
 	terminateParent := strings.HasPrefix(tail, "child-external-")
 	if terminateParent {
 		tail = strings.Replace(tail, "child-external-", "child-started-", 1)
@@ -276,7 +287,7 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			if _, err := active.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands[:1]}); err != nil {
 				return err
 			}
-			if !terminateParent {
+			if !terminateParent || inFlight {
 				task, err = active.workflow.PollWorkflowTaskQueue(local, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
 				if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || task.GetStartedEventId() != 8 {
 					return fmt.Errorf("parent poll after child start: %v %v", task.GetHistory(), err)
@@ -299,7 +310,9 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			closeID = 10
 		}
 		if terminateParent {
-			closeID = 8
+			if !inFlight {
+				closeID = 8
+			}
 			if _, err := active.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: run.RunId, Identity: req.Identity}); err != nil {
 				return err
 			}
@@ -315,6 +328,17 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			terminated := end.GetWorkflowExecutionTerminatedEventAttributes()
 			if terminated.GetReason() != run.RunId || terminated.Identity != req.Identity || events.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
 				return fmt.Errorf("unexpected external parent termination: %v", events)
+			}
+			if inFlight {
+				_, err := active.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands})
+				if status.Code(err) != codes.NotFound {
+					return fmt.Errorf("expected stale parent task rejection: %v", err)
+				}
+				after, err := fullLocalHistory(local, active.workflow, name, run)
+				if err != nil || !proto.Equal(after, events) {
+					return fmt.Errorf("stale completion changed parent history: %v %v", after, err)
+				}
+				fmt.Println("verified stale parent completion rejected without history changes")
 			}
 		} else if end.GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != int64(closeID-1) {
 			return fmt.Errorf("invalid parent completion: %v", end)
