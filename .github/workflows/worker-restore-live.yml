@@ -2,6 +2,10 @@ name: Scoped restore heartbeat recovery
 on:
   workflow_dispatch:
     inputs:
+      dispatch_crash:
+        description: Kill Matching during concurrent dispatch (requires paired rollover)
+        type: boolean
+        default: false
       cross_rollover:
         description: Switch Matching implementation on the second crash (requires paired rollover)
         type: boolean
@@ -32,6 +36,7 @@ jobs:
       RESTORE_PAIRED: ${{ inputs.path == 'matching-replace-paired' }}
       RESTORE_ROLLOVER: ${{ inputs.rollover }}
       RESTORE_CROSS_ROLLOVER: ${{ inputs.cross_rollover }}
+      RESTORE_DISPATCH_CRASH: ${{ inputs.dispatch_crash }}
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       SQL_HOST: 127.0.0.1
@@ -65,7 +70,7 @@ jobs:
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
       RESTORE_MIXED: ${{ inputs.path == 'mixed-transfer' }}
     steps:
-      - if: inputs.cross_rollover && !inputs.rollover
+      - if: (inputs.cross_rollover || inputs.dispatch_crash) && !inputs.rollover
         run: exit 1
       - if: inputs.rollover && inputs.path != 'matching-replace-paired'
         run: exit 1
