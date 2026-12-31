@@ -2,6 +2,10 @@ name: Live Worker and batch coordinator recovery
 on:
   workflow_dispatch:
     inputs:
+      routing_probe:
+        description: Drain versioned runs on an isolated queue during rollback to shared batch admission
+        type: boolean
+        default: false
       version_probe:
         description: Replay legacy and version-marked cancellation histories on Go and Rust
         type: boolean
@@ -72,8 +76,11 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd ../evals
           cp worker/testdata/worker_recovery_test.go cmd/evals/
-          if [[ "${{ inputs.version_probe }}" == true ]]; then
+          if [[ "${{ inputs.version_probe || inputs.routing_probe }}" == true ]]; then
             cp worker/testdata/batch_version_test.go cmd/evals/
+            if [[ "${{ inputs.routing_probe }}" == true ]]; then
+              sed -i '/poller := worker.New/i\ worker.SetStickyWorkflowCacheSize(0)' cmd/evals/worker_recovery_test.go
+            fi
             sed -i '/t.Logf("first=%s mode=%s attempt=2 raw=/i\ checkBatchVersion(t, ctx, cli, m.Items[0].W, m.Items[0].R)' cmd/evals/worker_recovery_test.go
             gofmt -w cmd/evals/batch_version_test.go
           fi
@@ -93,8 +100,9 @@ jobs:
         working-directory: evals
         env:
           CONVERSION: ${{ inputs.conversion }}
-          LINKED: ${{ inputs.linked || inputs.principal_probe || inputs.receipt_probe || inputs.version_probe }}
+          LINKED: ${{ inputs.linked || inputs.principal_probe || inputs.receipt_probe || inputs.version_probe || inputs.routing_probe }}
           VERSION_DIR: ${{ runner.temp }}
+          ROUTING_PROBE: ${{ inputs.routing_probe }}
           RECEIPT_PROBE: ${{ inputs.receipt_probe }}
           PRINCIPAL_PROBE: ${{ inputs.principal_probe }}
         run: |
@@ -103,7 +111,7 @@ jobs:
           modes=(query)
           if [[ "$CONVERSION" == true ]]; then modes=(explicit race); fi
           if [[ "$LINKED" == true ]]; then modes=(linked compete); fi
-          if [[ "${{ inputs.version_probe }}" == true ]]; then modes=(linked); fi
+          if [[ "${{ inputs.version_probe || inputs.routing_probe }}" == true ]]; then modes=(linked); fi
           for mode in "${modes[@]}"; do
             export BATCH_INPUT="$mode"
             for first in go rust; do
@@ -111,6 +119,9 @@ jobs:
               bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
               ../bin/recovery.test -test.v -test.timeout=7m -test.run='^TestWorkerRecovery$' | tee "$RUNNER_TEMP/$first.log" || failed=1
               grep -F -- '--- PASS: TestWorkerRecovery (' "$RUNNER_TEMP/$first.log" || failed=1
+              if [[ "$ROUTING_PROBE" == true ]]; then
+                grep -E "isolated first=$first tasks=[0-9]+ legacy_pollers=0 drained=true" "$RUNNER_TEMP/$first.log" || failed=1
+              fi
               if [[ "$LINKED" == true ]]; then
                 expected=11
                 if [[ "$mode" == compete ]]; then expected=10; fi
@@ -130,10 +141,11 @@ jobs:
           done
           exit "$failed"
       - name: Replay the same histories through the Rust batch workflow
-        if: inputs.version_probe
+        if: inputs.version_probe || inputs.routing_probe
         working-directory: rust
         env:
           VERSION_DIR: ${{ runner.temp }}
+          ROUTING_PROBE: ${{ inputs.routing_probe }}
         run: |
           set -euo pipefail
           cp evals/batch_version.rs crates/temporal-worker/src/batcher/

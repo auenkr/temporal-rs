@@ -13,6 +13,10 @@ async fn versioned(ctx: Context, input: Option<Payloads>) -> WorkflowResult {
         panic!("expected one isolated target")
     };
     ctx.cancel_workflow(&target.business_id, &target.run_id).get().await?;
+    if req.job_id == "version-drain" {
+        let drain = ctx.signal_channel("drain", |data| value::from_json::<bool>(value::first(data)));
+        assert_eq!(drain.receive().await, Some(true));
+    }
     Ok(Some(value::single(value::json(&Progress::default()))))
 }
 
@@ -33,7 +37,13 @@ async fn batch_version_boundary() {
                     }
                 }
                 let execution = WorkflowExecution {
-                    workflow_id: if label == "legacy" { "job" } else { "version-probe" }.into(),
+                    workflow_id: if label == "legacy" {
+                        "job"
+                    } else if std::env::var("ROUTING_PROBE").as_deref() == Ok("true") {
+                        "version-drain"
+                    } else {
+                        "version-probe"
+                    }.into(),
                     run_id: "replay".into(),
                 };
                 let result = temporal_workflow::replay(

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -27,7 +28,12 @@ func versionBoundary(ctx workflow.Context, input *batchspb.BatchOperationInput) 
 		return batcher.BatchWorkflowProtobuf(ctx, input)
 	}
 	x := input.Request.TargetExecutions[0]
-	return batcher.HeartBeatDetails{}, workflow.RequestCancelExternalWorkflow(ctx, x.BusinessId, x.RunId).Get(ctx, nil)
+	err := workflow.RequestCancelExternalWorkflow(ctx, x.BusinessId, x.RunId).Get(ctx, nil)
+	if err == nil && input.Request.JobId == "version-drain" {
+		var release bool
+		workflow.GetSignalChannel(ctx, "drain").Receive(ctx, &release)
+	}
+	return batcher.HeartBeatDetails{}, err
 }
 
 func checkBatchVersion(t *testing.T, ctx context.Context, c client.Client, id, run string) {
@@ -62,16 +68,120 @@ func checkBatchVersion(t *testing.T, ctx context.Context, c client.Client, id, r
 	input.Request.JobId = "version-probe"
 	input.Request.VisibilityQuery = ""
 	input.Request.TargetExecutions = []*commonpb.Execution{{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: id, RunId: run}}
-	w := worker.New(c, "eval-version", worker.Options{})
-	w.RegisterWorkflowWithOptions(versionBoundary, workflow.RegisterOptions{Name: name})
-	must(w.Start())
-	defer w.Stop()
-	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "version-probe", TaskQueue: "eval-version"}, name, &input)
+	const queue = "eval-version"
+	routing := os.Getenv("ROUTING_PROBE") == "true"
+	if routing {
+		input.Request.JobId = "version-drain"
+		target, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "isolated-target", TaskQueue: "evals-recovery"}, recoveryWait)
+		must(err)
+		id, run = target.GetID(), target.GetRunID()
+		input.Request.TargetExecutions[0].BusinessId = id
+		input.Request.TargetExecutions[0].RunId = run
+	}
+	launch := func(identity string) worker.Worker {
+		w := worker.New(c, queue, worker.Options{Identity: identity})
+		w.RegisterWorkflowWithOptions(versionBoundary, workflow.RegisterOptions{Name: name})
+		must(w.Start())
+		return w
+	}
+	r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: input.Request.JobId, TaskQueue: queue}, name, &input)
 	must(err)
+	if routing {
+		// No compatible poller yet. Only the unchanged system Worker is running.
+		h := read(r.GetID(), r.GetRunID())
+		if len(h.Events) != 2 || h.Events[1].GetWorkflowTaskScheduledEventAttributes().GetTaskQueue().GetName() != queue {
+			t.Fatal("new run did not wait on the isolated queue")
+		}
+	}
+	w := launch("isolated-initial")
+	if routing {
+		deadline := time.Now().Add(time.Minute)
+		for {
+			h := read(r.GetID(), r.GetRunID())
+			acked := false
+			for _, e := range h.Events {
+				acked = acked || e.GetExternalWorkflowExecutionCancelRequestedEventAttributes() != nil
+			}
+			if acked && h.Events[len(h.Events)-1].GetWorkflowTaskCompletedEventAttributes() != nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("marked workflow did not reach drain barrier")
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		w.Stop()
+		var wins int
+		for _, e := range read(id, run).Events {
+			if a := e.GetWorkflowExecutionCancelRequestedEventAttributes(); a != nil {
+				if a.ExternalWorkflowExecution.GetWorkflowId() != r.GetID() || a.ExternalWorkflowExecution.GetRunId() != r.GetRunID() || a.ExternalInitiatedEventId != 7 {
+					t.Fatal("target did not record the isolated source")
+				}
+				wins++
+			}
+		}
+		if wins != 1 {
+			t.Fatal("missing or duplicate cancellation")
+		}
+		must(c.SignalWorkflow(ctx, r.GetID(), r.GetRunID(), "drain", true))
+		// Roll back admission by using only the real batch API for the next job.
+		target, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "rollback-target", TaskQueue: "evals-recovery"}, recoveryWait)
+		must(err)
+		req := input.Request
+		req.JobId = "rollback-job"
+		req.TargetExecutions[0].BusinessId = target.GetID()
+		req.TargetExecutions[0].RunId = target.GetRunID()
+		_, err = c.WorkflowService().StartBatchOperation(ctx, req)
+		must(err)
+		var result batcher.HeartBeatDetails
+		must(c.GetWorkflow(ctx, req.JobId, "").Get(ctx, &result))
+		if result.SuccessCount != 1 || result.ErrorCount != 0 {
+			t.Fatalf("rollback batch %+v", result)
+		}
+		shared := read(req.JobId, "")
+		sharedQueue := start.TaskQueue.Name
+		if sharedQueue == queue || shared.Events[0].GetWorkflowExecutionStartedEventAttributes().GetTaskQueue().GetName() != sharedQueue {
+			t.Fatal("rollback admission changed queues")
+		}
+		var legacy int
+		for _, e := range shared.Events {
+			if a := e.GetActivityTaskScheduledEventAttributes(); a != nil && a.ActivityType.Name == "BatchActivityWithProtobuf" {
+				legacy++
+			}
+			if e.GetRequestCancelExternalWorkflowExecutionInitiatedEventAttributes() != nil || e.GetMarkerRecordedEventAttributes() != nil {
+				t.Fatal("rollback job selected the new branch")
+			}
+		}
+		h := read(r.GetID(), r.GetRunID())
+		if legacy != 1 || h.Events[len(h.Events)-1].GetWorkflowTaskScheduledEventAttributes().GetTaskQueue().GetName() != queue {
+			t.Fatal("marked task did not remain isolated throughout rollback")
+		}
+		w = launch("isolated-drain")
+		t.Logf("rollback first=%s shared=%s legacy=1 pending=%s", os.Getenv("FIRST"), sharedQueue, queue)
+	}
+	defer w.Stop()
 	must(r.Get(ctx, nil))
 	for label, h := range map[string]*historypb.History{"legacy": old, "marked": read(r.GetID(), r.GetRunID())} {
 		activities, markers, commands := 0, 0, 0
+		started, finished := 0, 0
 		for _, e := range h.Events {
+			if routing && label == "marked" {
+				if a := e.GetWorkflowTaskScheduledEventAttributes(); a != nil && a.TaskQueue.GetName() != queue {
+					t.Fatalf("wrong task queue %v", a)
+				}
+				if a := e.GetWorkflowTaskStartedEventAttributes(); a != nil {
+					if a.Identity != "isolated-initial" && a.Identity != "isolated-drain" {
+						t.Fatalf("unexpected poller %s", a.Identity)
+					}
+					started++
+				}
+				if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+					if a.Identity != "isolated-initial" && a.Identity != "isolated-drain" {
+						t.Fatalf("unexpected completion %s", a.Identity)
+					}
+					finished++
+				}
+			}
 			if a := e.GetActivityTaskScheduledEventAttributes(); a != nil && a.ActivityType.Name == "BatchActivityWithProtobuf" {
 				activities++
 			}
@@ -84,6 +194,12 @@ func checkBatchVersion(t *testing.T, ctx context.Context, c client.Client, id, r
 				}
 				commands++
 			}
+		}
+		if routing && label == "marked" {
+			if started != finished || finished < 3 || h.Events[len(h.Events)-1].GetWorkflowExecutionCompletedEventAttributes() == nil || h.Events[len(h.Events)-2].GetWorkflowTaskCompletedEventAttributes().GetIdentity() != "isolated-drain" {
+				t.Fatal("marked run did not drain cleanly")
+			}
+			t.Logf("isolated first=%s tasks=%d legacy_pollers=0 drained=true", os.Getenv("FIRST"), finished)
 		}
 		if label == "legacy" && (activities != 1 || markers != 0 || commands != 0) || label == "marked" && (activities != 0 || markers != 1 || commands != 1) {
 			t.Fatalf("%s activities=%d markers=%d commands=%d", label, activities, markers, commands)
