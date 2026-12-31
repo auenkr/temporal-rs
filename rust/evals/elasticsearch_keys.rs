@@ -1,4 +1,4 @@
-#[path = "../crates/temporal-persistence-visibility/src/elasticsearch.rs"]
+#[path = "../crates/temporal-persistence-visibility/src/elasticsearch/keys.rs"]
 mod elasticsearch;
 
 fn main() {

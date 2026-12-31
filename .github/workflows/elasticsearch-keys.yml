@@ -1,15 +1,15 @@
-name: Elasticsearch visibility keys
+name: Elasticsearch visibility writes
 on:
   push:
     branches: [t3/appointy-visibility-indexing]
-    paths: ['evals/visibility/keys.*', 'rust/evals/elasticsearch_keys.rs', 'rust/crates/temporal-persistence-visibility/src/elasticsearch.rs', '.github/workflows/elasticsearch-keys.yml']
+    paths: ["evals/visibility/**", "rust/evals/elasticsearch_*.rs", "rust/crates/temporal-persistence-visibility/src/elasticsearch/**", ".github/workflows/elasticsearch-keys.yml"]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -21,3 +21,48 @@ jobs:
           cache: false
       - run: cd rust && rustup toolchain install --no-self-update
       - run: bash evals/visibility/keys.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Format focused sources and prepare comparison
+        run: |
+          mkdir results
+          gofmt -w evals/visibility/bulk.go.inc
+          cd rust
+          rustfmt --edition 2024 evals/elasticsearch_bulk.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
+          git diff -- . ../evals > ../results/format.patch
+      - name: Capture pinned Go processor requests
+        working-directory: go
+        run: |
+          pkg=common/persistence/visibility/store/elasticsearch
+          cp ../evals/visibility/bulk.go.inc "$pkg/bulk_eval_test.go"
+          BULK_OUTPUT="$GITHUB_WORKSPACE/results/go.jsonl" go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestESVisibilitySuite$/^TestBulkParity$' "./$pkg"
+          test -s ../results/go.jsonl
+      - name: Construct Rust bulk requests
+        if: success() || failure()
+        working-directory: rust
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          dir=crates/temporal-persistence-visibility/examples
+          mkdir -p "$dir"
+          cp evals/elasticsearch_bulk.rs "$dir/"
+          cargo run --locked -p temporal-persistence-visibility --example elasticsearch_bulk > ../results/rust.jsonl
+      - name: Compare every field including signed 64-bit versions
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          def load(name):
+              return [json.loads(line) for line in pathlib.Path(f"results/{name}.jsonl").read_text().splitlines()]
+          go, rust = load("go"), load("rust")
+          assert len(go) == len(rust) == 5
+          for operation, expected, actual in zip(["empty", "start", "upsert", "close", "delete"], go, rust):
+              assert expected == actual, (operation, expected, actual)
+              print(operation, "matched")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: elasticsearch-writes
+          path: results

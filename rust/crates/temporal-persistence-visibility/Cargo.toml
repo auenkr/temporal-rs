@@ -9,6 +9,7 @@ description = "Visibility stores: the query converter and the SQL databases"
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 prost.workspace = true
 serde.workspace = true
