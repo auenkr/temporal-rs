@@ -135,3 +135,40 @@ across both settings and all four Frontend/History pairs. These timings
 are observations, not a latency guarantee. Go formatting and vet passed.
 No production change was indicated. Concurrent retries and disabling
 request ID deduplication were outside this run.
+
+## Concurrent SignalWithStart creation retries
+
+Add EVALS_SWS_CONCURRENT=true to the creation fixture above. The normal
+visibility client serializes requests at 200 ms intervals, so the creation
+burst uses a separate gRPC connection warmed with GetSystemInfo. Four
+goroutines clone the same request, including workflow ID and request ID,
+then leave a common barrier. The client disables configured gRPC retries.
+There is no application retry around a failed burst. Normal inter-service
+retry behavior remains enabled.
+
+Require the last client OutPayload observation to precede the earliest
+InHeader or InPayload across the four calls. This measures overlapping
+client RPCs on one multiplexed connection. It cannot show simultaneous
+History transactions or identify which call committed first. Each burst
+targets one Frontend implementation. The fixture repeats the burst with
+the other Frontend on fresh IDs.
+
+Require identical complete creation responses, including Started=true,
+first run ID and signal link. Keep the open and closed sequential replay
+checks and the real ten-second timer and worker checks. After completion,
+query the disposable PostgreSQL database by namespace and workflow ID.
+Require one executions row, next_event_id=7, and a matching completed
+current_executions pointer with the original create_request_id. The
+six-event history has exactly one signal and one workflow task.
+
+[Focused run 52989774374](https://github.com/auenkr/temporal-rs/actions/runs/52989774374)
+used verification commit 96d265522 to check out d98481362. All eight
+bursts across four Frontend/History pairs and both namespace settings
+passed. The four requests in each burst shared 8.567227 to 24.085726 ms
+of measured client overlap. All 32 responses agreed within their bursts.
+Each ID had one completed PostgreSQL execution, one matching current
+pointer, one signal and a six-event history. First tasks were scheduled
+10.001512353 to 10.003486140 seconds after workflow start. Open and
+closed replay, formatting and Go vet passed. No production changes were
+indicated. This does not test different Frontends concurrently handling
+the same workflow ID.
