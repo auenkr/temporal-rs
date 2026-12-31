@@ -76,12 +76,10 @@ impl PureTaskHandler for Generate {
         if !manual_only {
             return super::outbound::generate(ctx, root, h, invoker);
         }
-        if !manual_only
-            || s.sentinel
-            || s.closed
-            || s.workflow_migration.is_some()
-            || (!due && !settled(ctx.data(invoker)?))
-        {
+        let ready = due || settled(ctx.data(invoker)?);
+        #[cfg(feature = "eval-scheduler-chain")]
+        let ready = ready || outbound::pending_retry(s, ctx.data(invoker)?);
+        if !manual_only || s.sentinel || s.closed || s.workflow_migration.is_some() || !ready {
             return Err(ServiceError::failed_precondition(
                 "unsupported scheduler execution",
             ));

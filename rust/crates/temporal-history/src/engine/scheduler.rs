@@ -422,6 +422,17 @@ impl WorkflowApi {
             .start_workflow_execution(tonic::Request::new(request.clone()))
             .await
             .map_err(ServiceError::from)?;
+        #[cfg(feature = "eval-scheduler-chain")]
+        if request.workflow_id.starts_with("chain-reverse-retry-")
+            && std::env::var("EVALS_LOSE_START_RESPONSE").as_deref() == Ok("1")
+        {
+            scheduler_marker!(
+                "scheduler lost start response {} {}",
+                request.request_id,
+                response.get_ref().run_id
+            );
+            return Err(ServiceError::unavailable("injected lost start response"));
+        }
         Ok(BufferedStart {
             request_id: request.request_id.clone(),
             workflow_id: request.workflow_id.clone(),
@@ -572,6 +583,14 @@ impl WorkflowApi {
                     );
                 }
             }
+            #[cfg(feature = "eval-scheduler-chain")]
+            let retry = (c.destination.is_empty()
+                && task
+                    .workflow_key
+                    .workflow_id
+                    .starts_with("chain-reverse-retry-"))
+            .then(|| state.scheduler_attempt(&tracked.request_id))
+            .transpose()?;
             lease.release()?;
             #[cfg(not(feature = "eval-scheduler-chain"))]
             {
@@ -580,7 +599,7 @@ impl WorkflowApi {
             }
             #[cfg(feature = "eval-scheduler-chain")]
             return self
-                .dispatch_tracked_start(&shard, task, c, tracked, frontend)
+                .dispatch_tracked_start(&shard, task, c, tracked, frontend, retry)
                 .await;
         }
         let attempts = pending
@@ -604,6 +623,7 @@ impl WorkflowApi {
         c: &crate::tasks::Chasm,
         request: public::StartWorkflowExecutionRequest,
         frontend: Option<&dyn WorkflowService>,
+        retry: Option<Attempt>,
     ) -> Result<()> {
         use temporal_chasm::component_ref::{ComponentRef, ExecutionKey};
         use temporal_chasm::scheduler::{dispatch, isolated_target, outbound::DESTINATION};
@@ -640,9 +660,40 @@ impl WorkflowApi {
             if !isolated_target(&request) {
                 return Err(Error::NotPorted("tracked start outside scheduler fixture"));
             }
-            let started = Self::send_scheduler_start(shard, &request, frontend)
-                .await
-                .map_err(|err| Error::unavailable(err.to_string()))?;
+            let started = if let Some(attempt) = retry {
+                let outcome =
+                    Self::start_scheduled_workflow(shard, attempt, request.clone(), frontend)
+                        .await?;
+                match outcome.result {
+                    Ok(started) => started,
+                    Err(_) => {
+                        shard.assert_ownership().await?;
+                        let mut lease = self.any_run(shard, key, archetype()).await?;
+                        let state = lease.state().expect("loaded scheduler");
+                        super::child::require_active(state, shard.as_ref())?;
+                        let metrics = &shard.services().metrics;
+                        if state.scheduler_requests(c, metrics)?.as_slice() != [request]
+                            || !state.record_scheduler_outcomes(vec![outcome], metrics)?
+                        {
+                            return lease.release();
+                        }
+                        return lease
+                            .persist(
+                                shard.as_ref(),
+                                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                                TransactionPolicy::Active,
+                                None,
+                                WriteEffects::default(),
+                            )
+                            .await?
+                            .release();
+                    }
+                }
+            } else {
+                Self::send_scheduler_start(shard, &request, frontend)
+                    .await
+                    .map_err(|err| Error::unavailable(err.to_string()))?
+            };
             if started.run_id.is_empty() {
                 return Err(Error::unavailable("empty scheduler start run"));
             }

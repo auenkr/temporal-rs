@@ -246,6 +246,21 @@ func schedulerScenario(original, name string) Scenario {
 			}
 			return nil
 		}
+		if name == "scheduler_transfer_limit" {
+			interval = 5 * time.Second
+			for _, kind := range []string{"terminal", "limit"} {
+				seed := migrate("chain-reverse-retry-" + kind + "-" + uuid.NewString())
+				if err := checkTransferLimit(ctx, env, original, run, seed, kind == "terminal"); err != nil {
+					return fmt.Errorf("%s: %w", kind, err)
+				}
+			}
+			return nil
+		}
+		if name == "scheduler_transfer_retry" {
+			interval = 5 * time.Second
+			id := "chain-reverse-retry-" + real
+			return checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), cluster.Go)
+		}
 		if name == "scheduler_predispatch" {
 			interval = 5 * time.Second
 			id := "chain-reverse-pre-" + real

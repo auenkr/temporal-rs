@@ -1,5 +1,6 @@
 """Actions-only fault injection after a real Go start, before CHASM persistence."""
 import json
+import os
 import pathlib
 import sys
 
@@ -28,6 +29,9 @@ text = text.replace('import (', 'import (\n\t"os"\n\t"strings"', 1).replace(anch
 before = '\tictx := h.newInvokerTaskHandlerContext(ctx, scheduler)'
 assert text.count(before) == 1
 text = text.replace(before, r'''
+    if marker, ok := ctx.Value("eval-scheduler-transfer").(string); ok && len(invoker.getEligibleBufferedStarts()) == 1 {
+        fmt.Fprintln(os.Stderr, marker)
+    }
     if strings.HasPrefix(os.Getenv("EVALS_SCHEDULER_QUEUE"), "replay:") && len(invoker.getEligibleBufferedStarts()) > 0 {
         fmt.Fprintln(os.Stderr, "scheduler unexpected replay start")
     }
@@ -38,6 +42,22 @@ text = text.replace(before, r'''
         return serviceerror.NewUnavailable("injected scheduler dispatch barrier")
     }
 ''' + before)
+rpc = 'result, err := h.frontendClient.StartWorkflowExecution(ctx, request)'
+assert text.count(rpc) == 1
+if os.environ.get('EVALS_SCENARIO') == 'scheduler_transfer_limit':
+    # Seed a pending retry on Go without creating a target. The next
+    # owner reaches the real Frontend, which rejects the start below.
+    text = text.replace(rpc, '''
+        if start.Attempt == 1 && strings.HasPrefix(request.WorkflowId, "chain-reverse-retry-terminal-") {
+            return serviceerror.NewUnavailable("seed terminal transfer handover")
+        }
+    ''' + rpc)
+text = text.replace(rpc, rpc + r'''
+    if err == nil && os.Getenv("EVALS_LOSE_START_RESPONSE") == "1" && strings.HasPrefix(request.WorkflowId, "chain-reverse-retry-") {
+        fmt.Fprintf(os.Stderr, "scheduler lost start response %s %s\n", request.RequestId, result.RunId)
+        return serviceerror.NewUnavailable("injected lost start response")
+    }
+''')
 replacement = out / 'scheduler-invoker.go'
 record = 'newlyStarted, droppedDuplicates, latestStartTime, startOnlyActions := i.recordExecuteResult(ctx, &result)'
 assert text.count(record) == 1
@@ -48,14 +68,35 @@ text = text.replace(record, record + '''
 replacement.write_text(text)
 replacements = {str(source): str(replacement)}
 
+if os.environ.get('EVALS_SCENARIO') == 'scheduler_transfer_limit':
+    frontend = pathlib.Path('service/frontend/workflow_handler.go').resolve()
+    handler = frontend.read_text()
+    prepare = 'if request, err = wh.prepareStartWorkflowRequest(ctx, request); err != nil {'
+    assert handler.count(prepare) == 1
+    handler = handler.replace(prepare, r'''
+        if strings.HasPrefix(request.GetWorkflowId(), "chain-reverse-retry-terminal-") {
+            fmt.Printf("scheduler terminal InvalidArgument %s %s\n", request.RequestId, request.WorkflowId)
+            return nil, serviceerror.NewInvalidArgument("injected terminal scheduler start")
+        }
+        if strings.HasPrefix(request.GetWorkflowId(), "chain-reverse-retry-limit-") {
+            fmt.Printf("scheduler limit RPC %s %s\n", request.RequestId, request.WorkflowId)
+        }
+    ''' + prepare)
+    path = out / 'scheduler-start-frontend.go'
+    path.write_text(handler)
+    replacements[str(frontend)] = str(path)
+
 # Lose the queue acknowledgment only after the actual Go handler returns.
 # History converts CHASM NotFound errors to the scheduler display name.
 executor = pathlib.Path('service/history/transfer_queue_active_task_executor.go').resolve()
 transfer = executor.read_text()
 call = 'err = t.executeChasmSideEffectTransferTask(ctx, task)'
 assert transfer.count(call) == 1
-transfer = transfer.replace('import (', 'import (\n\t"os"', 1).replace(call, r'''
+transfer = transfer.replace('import (', 'import (\n\t"os"\n\t"strings"', 1).replace(call, r'''
         var recorded bool
+        if strings.HasPrefix(task.WorkflowID, "chain-reverse-retry-") && task.Info.GetTypeId() == chasm.GenerateTypeID("scheduler.execute") {
+            ctx = context.WithValue(ctx, "eval-scheduler-transfer", fmt.Sprintf("scheduler retry task %s %d", task.RunID, task.TaskID))
+        }
         if os.Getenv("EVALS_SCHEDULER_QUEUE") == "hold:"+task.RunID {
             ctx = context.WithValue(ctx, "eval-scheduler-recorded", &recorded)
         }
