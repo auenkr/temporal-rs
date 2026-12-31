@@ -4,14 +4,13 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/api/adminservice/v1"
-	"go.temporal.io/server/api/adminservicemock/v1"
+	"google.golang.org/grpc/credentials/insecure"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	p "go.temporal.io/server/api/persistence/v1"
@@ -60,7 +59,10 @@ func TestSeedBatchReplay(t *testing.T) {
 	step := map[string]int{"first": 0, "restart": 1, "final": 3}[phase]
 	applied := 0
 	ctrl := gomock.NewController(t)
-	peer := adminservicemock.NewMockAdminServiceClient(ctrl)
+	conn,err:=grpc.NewClient("127.0.0.1:17439",grpc.WithTransportCredentials(insecure.NewCredentials()),grpc.WithUnaryInterceptor(func(ctx context.Context,method string,req,reply any,cc *grpc.ClientConn,invoke grpc.UnaryInvoker,opts ...grpc.CallOption)error{
+        err:=invoke(ctx,method,req,reply,cc,opts...);if err==nil{step++};return err
+    }));require.NoError(t,err);defer conn.Close()
+    peer:=adminservice.NewAdminServiceClient(conn)
 	ring := membership.NewMockServiceResolver(ctrl)
 	host := membership.NewHostInfoFromAddress("worker")
 	ring.EXPECT().Lookup("active").Return(host, nil).AnyTimes()
@@ -70,23 +72,6 @@ func TestSeedBatchReplay(t *testing.T) {
 	reg.EXPECT().GetNamespaceByID(namespace.ID(id)).Return(ns, nil).AnyTimes()
 	m := matchingservicemock.NewMockMatchingServiceClient(ctrl)
 	processor := newReplicationMessageProcessor("standby", "active", log.NewNoopLogger(), nil, dynamicconfig.GetBoolPropertyFn(false), dynamicconfig.GetBoolPropertyFn(false), nil, peer, metrics.NoopMetricsHandler, nil, nil, host, ring, nil, m, reg)
-	peer.EXPECT().GetNamespaceReplicationMessages(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, r *adminservice.GetNamespaceReplicationMessagesRequest, _ ...grpc.CallOption) (*adminservice.GetNamespaceReplicationMessagesResponse, error) {
-		base := filepath.Join(dir, fmt.Sprintf("%s-%s-%d", mode, os.Getenv("STARTER"), step))
-		b, err := proto.Marshal(r)
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(base+"-request.pb", b, 0600))
-		cmd := exec.Command(os.Getenv("ADMIN_TEST"), "-test.v", "-test.run=^TestSeedAdminPostgres$")
-		cmd.Env = append(os.Environ(), fmt.Sprintf("FETCH=%d", step))
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		require.NoError(t, cmd.Run())
-		raw, err := os.ReadFile(base + "-response.pb")
-		require.NoError(t, err)
-		resp := new(adminservice.GetNamespaceReplicationMessagesResponse)
-		require.NoError(t, proto.Unmarshal(raw, resp))
-		step++
-		return resp, nil
-	})
 	stop := func(cursor int64, count, fetches int) {
 		require.Equal(t, cursor, processor.lastProcessedMessageID)
 		require.Equal(t, cursor, processor.lastRetrievedMessageID)

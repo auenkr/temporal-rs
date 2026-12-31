@@ -500,6 +500,7 @@ async fn seed_processor_replay() {
 }
 
 struct SeedAdmin {
+    channel: tonic::transport::Channel,
     step: std::sync::atomic::AtomicUsize,
 }
 
@@ -509,30 +510,10 @@ impl AdminService for SeedAdmin {
         &self,
         request: Request<GetNamespaceReplicationMessagesRequest>,
     ) -> Result<Response<GetNamespaceReplicationMessagesResponse>, Status> {
-        use prost::Message;
-        use std::{env, fs, process::Command};
-        let step = self.step.fetch_add(1, Ordering::SeqCst);
-        let base = format!(
-            "{}/{}-{}-{step}",
-            env::var("RESULTS").unwrap(),
-            env::var("MODE").unwrap(),
-            env::var("STARTER").unwrap()
-        );
-        fs::write(
-            format!("{base}-request.pb"),
-            request.into_inner().encode_to_vec(),
-        )
-        .unwrap();
-        let status = Command::new(env::var_os("ADMIN_TEST").unwrap())
-            .args(["-test.v", "-test.run=^TestSeedAdminPostgres$"])
-            .env("FETCH", step.to_string())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let raw = fs::read(format!("{base}-response.pb")).unwrap();
-        Ok(Response::new(
-            GetNamespaceReplicationMessagesResponse::decode(raw.as_slice()).unwrap(),
-        ))
+        use temporal_proto::temporal::server::api::adminservice::v1::admin_service_client::AdminServiceClient;
+        let response=AdminServiceClient::new(self.channel.clone()).get_namespace_replication_messages(request).await?;
+        self.step.fetch_add(1, Ordering::SeqCst);
+        Ok(response)
     }
 }
 
@@ -555,7 +536,8 @@ async fn seed_batch_replay() {
     standby.source.push_namespace(ID, "one");
     let mut setup = standby.processor(deps);
     setup.poll().await;
-    let admin = Arc::new(SeedAdmin { step: start.into() });
+    let channel=tonic::transport::Endpoint::from_static("http://127.0.0.1:17439").connect().await.unwrap();
+    let admin = Arc::new(SeedAdmin { channel, step: start.into() });
     let mut processor = Processor::new(setup.dependencies.clone(), "active".into(), admin.clone());
     if phase == "first" && mode == "mid" {
         standby.matching.stop_at_e.store(true, Ordering::SeqCst);

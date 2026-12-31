@@ -4,7 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
+	"context"
+ "net"
+ "time"
+ "google.golang.org/grpc"
+ "google.golang.org/grpc/peer"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -21,8 +25,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Each invocation reopens the source database. Only the fetch carrying the
-// processed cursor can advance the initial standby acknowledgment.
+// One loopback Admin server spans all three Worker processes per case.
+// Separate probes reopen PostgreSQL after each process exit.
 func TestSeedAdminPostgres(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	mode, starter := os.Getenv("MODE"), os.Getenv("STARTER")
@@ -75,27 +79,40 @@ func TestSeedAdminPostgres(t *testing.T) {
 		}
 		require.Equal(t, want, ack())
 		t.Logf("%s %s durable ack=%d", db, os.Getenv("FETCH"), want)
-		return
-	}
-	step, err := strconv.Atoi(os.Getenv("FETCH"))
-	require.NoError(t, err)
-	base := filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("%s-%s-%d", mode, starter, step))
-	raw, err := os.ReadFile(base + "-request.pb")
-	require.NoError(t, err)
-	req := new(adminservice.GetNamespaceReplicationMessagesRequest)
-	require.NoError(t, proto.Unmarshal(raw, req))
-	cursor := []int64{-1, -1, 10, -1}[step]
-	require.Equal(t, "standby", req.ClusterName)
-	require.Equal(t, cursor, req.LastRetrievedMessageId)
-	require.Equal(t, cursor, req.LastProcessedMessageId)
-	before := ack()
-	require.Equal(t, []int64{5, 5, 5, 10}[step], before)
-	if mode == "boundary" && step == 1 {
-		publish(10)
-	}
-	h := &AdminHandler{namespaceReplicationQueue: q, logger: logger}
-	resp, err := h.GetNamespaceReplicationMessages(ctx, req)
-	require.NoError(t, err)
+        if os.Getenv("FETCH")=="before" && mode=="boundary" {publish(10)}
+        return
+    case "serve":
+    default: t.Fatal("unknown source operation")
+    }
+    type observation struct {
+        req *adminservice.GetNamespaceReplicationMessagesRequest
+        resp *adminservice.GetNamespaceReplicationMessagesResponse
+        before,after int64
+        remote string
+    }
+    calls:=make(chan observation,4)
+    inspect:=func(ctx context.Context,r any,info *grpc.UnaryServerInfo,handler grpc.UnaryHandler)(any,error){
+        if info.FullMethod!=adminservice.AdminService_GetNamespaceReplicationMessages_FullMethodName{return nil,fmt.Errorf("unexpected method %s",info.FullMethod)}
+        client,ok:=peer.FromContext(ctx);if !ok{return nil,fmt.Errorf("missing gRPC peer")}
+        before,err:=q.GetAckLevels(ctx);if err!=nil{return nil,err}
+        result,err:=handler(ctx,r);if err!=nil{return nil,err}
+        after,err:=q.GetAckLevels(ctx);if err!=nil{return nil,err}
+        calls<-observation{r.(*adminservice.GetNamespaceReplicationMessagesRequest),result.(*adminservice.GetNamespaceReplicationMessagesResponse),before["standby"],after["standby"],client.Addr.String()}
+        return result,nil
+    }
+    listener,err:=net.Listen("tcp4","127.0.0.1:17439");require.NoError(t,err)
+    server:=grpc.NewServer(grpc.UnaryInterceptor(inspect));defer server.Stop()
+    adminservice.RegisterAdminServiceServer(server,&AdminHandler{namespaceReplicationQueue:q,logger:logger})
+    done:=make(chan error,1);go func(){done<-server.Serve(listener)}()
+    require.NoError(t,os.WriteFile(os.Getenv("ADMIN_READY"),[]byte("ready"),0600))
+    for step,cursor:=range []int64{-1,-1,10,-1}{
+        var call observation
+        select{case call=<-calls:case err:=<-done:t.Fatalf("Admin stopped early %v",err);case <-time.After(60*time.Second):t.Fatalf("missing fetch %d",step)}
+        req,resp:=call.req,call.resp
+        require.Equal(t,"standby",req.ClusterName)
+        require.Equal(t,cursor,req.LastRetrievedMessageId);require.Equal(t,cursor,req.LastProcessedMessageId)
+        require.Equal(t,[]int64{5,5,5,10}[step],call.before)
+        require.Equal(t,[]int64{5,5,10,10}[step],call.after)
 	last := int64(10)
 	if mode == "boundary" && step == 0 {
 		last = 9
@@ -109,10 +126,8 @@ func TestSeedAdminPostgres(t *testing.T) {
 	for i, task := range resp.Messages.ReplicationTasks {
 		require.EqualValues(t, 6+i, task.SourceTaskId)
 	}
-	after := ack()
-	require.Equal(t, []int64{5, 5, 10, 10}[step], after)
-	t.Logf("%s fetch=%d cursor=%d ack=%d->%d tasks=%d", db, step, cursor, before, after, count)
-	raw, err = proto.Marshal(resp)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(base+"-response.pb", raw, 0600))
+
+        t.Logf("%s grpc peer=%s fetch=%d cursor=%d ack=%d->%d tasks=%d",db,call.remote,step,cursor,call.before,call.after,count)
+    }
+    server.GracefulStop();require.NoError(t,<-done);require.Empty(t,calls)
 }

@@ -1,5 +1,7 @@
 name: Seed replication consumer replay
 on:
+  push:
+    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
 permissions:
   contents: read
@@ -82,6 +84,7 @@ jobs:
             done
           done
           python3 ../evals/worker/testdata/seed_restart.py 2>&1 | tee "$RESULTS/restarts.log"
+          test "$(grep -c "grpc peer=127.0.0.1:" "$RESULTS/restarts.log")" = 16
           test "$(find "$RESULTS" -name "*.ready" | wc -l)" = 12
           for id in {6..10} {21..26}; do
             cmp "$RESULTS/go-$id.pb" "$RESULTS/rust-$id.pb"

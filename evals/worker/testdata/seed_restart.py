@@ -50,9 +50,27 @@ for mode in ("mid", "boundary"):
     for first, second in (("go", "rust"), ("rust", "go")):
         env = dict(os.environ, MODE=mode, STARTER=first)
         source(env, "setup")
-        worker(env, "first", first)
-        source(env, "before")
-        worker(env, "restart", second)
-        source(env, "after")
-        worker(env, "final", first)
-        source(env, "final")
+        ready = results / f"{mode}-{first}.listening"
+        if ready.exists():
+            raise RuntimeError(f"stale marker {ready}")
+        with subprocess.Popen(
+            [env["ADMIN_TEST"], "-test.v", "-test.run=^TestSeedAdminPostgres$"],
+            env=dict(env, FETCH="serve", ADMIN_READY=str(ready)),
+        ) as admin:
+            try:
+                deadline = time.monotonic() + 30
+                while not ready.exists():
+                    if admin.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError(f"Admin startup failed, exit {admin.poll()}")
+                    time.sleep(0.05)
+                worker(env, "first", first)
+                source(env, "before")
+                worker(env, "restart", second)
+                source(env, "after")
+                worker(env, "final", first)
+                if admin.wait(timeout=15) != 0:
+                    raise RuntimeError(f"Admin failed, exit {admin.returncode}")
+                source(env, "final")
+            finally:
+                if admin.poll() is None:
+                    admin.kill()
