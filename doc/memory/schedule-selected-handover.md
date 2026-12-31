@@ -634,3 +634,29 @@ request ID and callback returned the original run. The immediate post-replay
 read still found one target and one unchanged standby registration. Through
 tick 4 there was one successful leader delivery and exactly two scheduled
 executions with zero budget. No production defaults or guards changed.
+
+## Durable tracked callback retry during a receiver outage
+
+`scheduler_delivery_retry` uses the existing single-action Go seed and
+pauses it after the tracked run starts. Unlike the V1 drain pre-send fault,
+the runner overlays CompleteNexusOperationChasm on the receiver. Only the
+first delivery owner gets the selected request ID; every matching RPC on
+that process returns Unavailable before scheduler mutation. The replacement
+has no fault. The initial retry interval is 20 seconds in the disposable
+Actions config only; use the persisted deadline, not a fixed sleep.
+
+Require attempt 1 in BACKING_OFF with a failure and a future deadline.
+Compare the entire persisted callback across replacement before it is due.
+The invoker must still contain only the original open action with no stored
+result. Require success on attempt 2 no earlier than the original deadline,
+then send a conflicting late completion and recheck the original result,
+run and close time. Repeat after Go takeover and check one recent action.
+
+[Focused run 52932617814](https://github.com/auenkr/temporal-rs/actions/runs/52932617814)
+passed at `4d34da480`. Go→Go, Go→Rust and Rust→Go preserved the first
+backoff with 11.43, 11.56 and 12.73 seconds left respectively. The receiver
+logs show four Unavailable RPCs on each faulted Go owner and one on Rust;
+transport retries are not durable attempts. Each case recorded exactly one
+failed durable attempt and one success, one target and one unchanged result
+after duplicate delivery. No runtime fix or production guard change was
+needed. This does not exercise a lost acknowledgment after receiver commit.
