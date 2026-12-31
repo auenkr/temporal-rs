@@ -77,6 +77,50 @@ func queuedUpdateRecovery(ctx context.Context, active, standby *restoreCluster, 
 		return err
 	}
 	probe.id = id
+	restartPending := os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-three-runs-queue-outage"
+	query := snapshotQuery(ctx, ns, chain[2].run)
+	if restartPending {
+		// Count committed publications, including any that might later be replaced.
+		if output, err := query(`
+CREATE TABLE queued_update_publications (relation_name text, run_id bytea);
+CREATE FUNCTION record_update_publication() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO queued_update_publications VALUES (TG_TABLE_NAME, NEW.run_id);
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER queued_execution AFTER INSERT ON executions FOR EACH ROW
+  WHEN (NEW.workflow_id = :'wf') EXECUTE FUNCTION record_update_publication();
+CREATE TRIGGER queued_owner AFTER INSERT ON current_executions FOR EACH ROW
+  WHEN (NEW.workflow_id = :'wf') EXECUTE FUNCTION record_update_publication();`); err != nil {
+			return fmt.Errorf("install publication counters: %s: %w", output, err)
+		}
+	}
+	checkPublications := func(want string) error {
+		counts, err := query(`SELECT count(*), count(*) FILTER (WHERE relation_name='executions'),
+count(*) FILTER (WHERE relation_name='current_executions'),
+count(*) FILTER (WHERE run_id=decode(replace(:'run','-',''),'hex')) FROM queued_update_publications;`)
+		if err != nil || counts != want {
+			return fmt.Errorf("publication counts %q want %q: %v", counts, want, err)
+		}
+		return nil
+	}
+	binary := os.Getenv("GO_SERVER")
+	if rust {
+		binary = os.Getenv("RUST_SERVER")
+	}
+	restart := func(label string) (int32, error) {
+		if err := stopRestoreServer(standby.peers[0]); err != nil {
+			return 0, err
+		}
+		streams := probe.streams.Load()
+		peer, err := standby.launch(ctx, binary, label, "history")
+		if err != nil {
+			return 0, err
+		}
+		standby.peers[0] = peer
+		return streams, nil
+	}
 	outage := &middleOutage{runID: chain[1].run.RunId}
 	relay.middleOutage.Store(outage)
 	defer relay.middleOutage.Store(nil)
@@ -89,6 +133,21 @@ func queuedUpdateRecovery(ctx context.Context, active, standby *restoreCluster, 
 		ids, err := tieredPositions(scopes)
 		return ids[0], err
 	}
+	checkPending := func() error {
+		if pos, err := position(ctx); err != nil || pos != id || probe.acked.Load() != 0 {
+			return fmt.Errorf("premature progress task=%d checkpoint=%d: %v", id, pos, err)
+		}
+		for _, item := range chain {
+			if rows, err := snapshotStorage(ctx, ns, item.run); err != nil || rows != "" {
+				return fmt.Errorf("partial queued publication %q: %v", rows, err)
+			}
+		}
+		if restartPending {
+			return checkPublications("0|0|0|0")
+		}
+		return nil
+	}
+	var pendingStreams int32
 	if rust {
 		if err := awaitRestore(ctx, "automatic retry observed while middle unavailable", func(call context.Context) error {
 			if probe.deliveries.Load() < 2 || outage.hits.Load() < 2 {
@@ -98,13 +157,27 @@ func queuedUpdateRecovery(ctx context.Context, active, standby *restoreCluster, 
 		}); err != nil {
 			return err
 		}
-		if pos, err := position(ctx); err != nil || pos != id || probe.acked.Load() != 0 {
-			return fmt.Errorf("premature progress task=%d checkpoint=%d: %v", id, pos, err)
+		if err := checkPending(); err != nil {
+			return err
 		}
-		for _, item := range chain {
-			if rows, err := snapshotStorage(ctx, ns, item.run); err != nil || rows != "" {
-				return fmt.Errorf("partial queued publication %q: %v", rows, err)
+		if restartPending {
+			pendingStreams, err = restart("update-queue-pending")
+			if err != nil {
+				return err
 			}
+			deliveries, failures := probe.deliveries.Load(), outage.hits.Load()
+			if err := awaitRestore(ctx, "replacement retried pending LOW task during outage", func(call context.Context) error {
+				if probe.streams.Load() <= pendingStreams || probe.deliveries.Load() <= deliveries || outage.hits.Load() <= failures {
+					return fmt.Errorf("waiting for replacement retry of task %d", id)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := checkPending(); err != nil {
+				return err
+			}
+			fmt.Printf("held LOW task=%d restart after stream=%d replacement=%d outages=%d publications=0\n", id, pendingStreams, probe.streams.Load(), outage.hits.Load())
 		}
 		relay.middleOutage.Store(nil)
 	}
@@ -117,7 +190,7 @@ func queuedUpdateRecovery(ctx context.Context, active, standby *restoreCluster, 
 			return nil
 		})
 	}
-	if err := waitAck(0); err != nil {
+	if err := waitAck(pendingStreams); err != nil {
 		return err
 	}
 	if err := verify(); err != nil {
@@ -130,15 +203,13 @@ func queuedUpdateRecovery(ctx context.Context, active, standby *restoreCluster, 
 	if err != nil || rows == "" {
 		return fmt.Errorf("missing terminal storage: %v", err)
 	}
-	binary := os.Getenv("GO_SERVER")
-	if rust {
-		binary = os.Getenv("RUST_SERVER")
+	if restartPending {
+		if err := checkPublications("2|1|1|2"); err != nil {
+			return err
+		}
 	}
-	if err := stopRestoreServer(standby.peers[0]); err != nil {
-		return err
-	}
-	streams, deliveries, reads := probe.streams.Load(), probe.deliveries.Load(), relay.stateReads.Load()
-	standby.peers[0], err = standby.launch(ctx, binary, "update-queue-restart", "history")
+	deliveries, reads := probe.deliveries.Load(), relay.stateReads.Load()
+	streams, err := restart("update-queue-restart")
 	if err != nil {
 		return err
 	}
@@ -151,6 +222,12 @@ func queuedUpdateRecovery(ctx context.Context, active, standby *restoreCluster, 
 	after, err := snapshotStorage(ctx, ns, chain[2].run)
 	if err != nil || after != rows || probe.deliveries.Load() != deliveries || relay.stateReads.Load() != reads {
 		return fmt.Errorf("restart changed storage or repeated terminal work: %v", err)
+	}
+	if restartPending {
+		if err := checkPublications("2|1|1|2"); err != nil {
+			return err
+		}
+		fmt.Println("verified single terminal execution and owner publication across restart")
 	}
 	fmt.Printf("verified queued update task=%d rust=%v outages=%d deliveries=%d streams=%d restart=%d\n", id, rust, outage.hits.Load(), deliveries, streams, probe.acked.Load())
 	return nil
