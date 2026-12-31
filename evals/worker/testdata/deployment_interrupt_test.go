@@ -43,10 +43,17 @@ type deletionSwap struct {
 
 func (s *deletionSwap) interrupt(t *testing.T, ctx context.Context, cli client.Client, ns, name, build, id string, cr client.WorkflowRun) {
 	t.Helper()
+	s.interruptRequest(t, ctx, cli, ns, id, cr, func(request context.Context) error {
+		return requestPublicDelete(request, cli, ns, name, build)
+	})
+}
+
+func (s *deletionSwap) interruptRequest(t *testing.T, ctx context.Context, cli client.Client, ns, id string, cr client.WorkflowRun, submit func(context.Context) error) {
+	t.Helper()
 	request, cancel := context.WithCancel(ctx)
 	defer cancel()
 	result := make(chan error, 1)
-	go func() { result <- requestPublicDelete(request, cli, ns, name, build) }()
+	go func() { result <- submit(request) }()
 	for deadline := time.Now().Add(40 * time.Second); ; {
 		it := cli.GetWorkflowHistory(ctx, cr.GetID(), cr.GetRunID(), false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		accepted := false

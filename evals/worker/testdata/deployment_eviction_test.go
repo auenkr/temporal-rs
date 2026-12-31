@@ -11,9 +11,13 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	e "go.temporal.io/api/enums/v1"
 	h "go.temporal.io/api/history/v1"
+	wciclient "go.temporal.io/auto-scaled-workers/wci/client"
+	wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	d "go.temporal.io/server/api/deployment/v1"
@@ -24,7 +28,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, services map[string]string, queues matching.MatchingServiceClient, nsID string, state func() *d.WorkerDeploymentLocalState, poll func(string, string) worker.Worker, check func(string, e.WorkerDeploymentVersionStatus, int64)) {
+func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, services map[string]string, queues matching.MatchingServiceClient, ns, nsID string, state func() *d.WorkerDeploymentLocalState, poll func(string, string) worker.Worker, check func(string, e.WorkerDeploymentVersionStatus, int64), swap *deletionSwap) {
 	t.Helper()
 	const name, key = "provider", "provider.build"
 	parent := wd.GenerateDeploymentWorkflowID(name)
@@ -35,11 +39,14 @@ func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *
 		}
 		return u.Get(ctx, nil)
 	}
-	register := func(build string) error {
-		return update(wd.RegisterWorkerInWorkerDeployment, &d.RegisterWorkerInWorkerDeploymentArgs{
+	registration := func(build string) *d.RegisterWorkerInWorkerDeploymentArgs {
+		return &d.RegisterWorkerInWorkerDeploymentArgs{
 			Version:       &d.WorkerDeploymentVersion{DeploymentName: name, BuildId: build},
 			TaskQueueName: "queue-" + build, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 10,
-		})
+		}
+	}
+	register := func(build string) error {
+		return update(wd.RegisterWorkerInWorkerDeployment, registration(build))
 	}
 	membership := func(build string, want bool) {
 		require.Eventually(t, func() bool {
@@ -97,11 +104,44 @@ func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *
 	require.NoError(t, register("old"))
 	membership("old", true)
 	assertMembers("old", true)
-	require.NoError(t, register("new"))
+	if swap == nil {
+		require.NoError(t, register("new"))
+	} else {
+		const cq = "eval-eviction-controller"
+		cw := worker.New(c, cq, worker.Options{Interceptors: []interceptor.WorkerInterceptor{&deletionGate{}}})
+		cw.RegisterWorkflowWithOptions(spareController, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
+		require.NoError(t, cw.Start())
+		defer cw.Stop()
+		controllerID := wciclient.GenerateWorkerControllerInstanceWorkflowID(&deploymentpb.WorkerDeploymentVersion{DeploymentName: name, BuildId: "old"})
+		spec := &wci.WorkerControllerInstanceSpec{ScalingGroupSpecs: map[string]wci.ScalingGroupSpec{"primary": {TaskTypes: []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW}, Compute: wci.ComputeProviderSpec{ProviderType: wci.ComputeProviderTypeTestInvoke}}}}
+		cr, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: controllerID, TaskQueue: cq}, wci.WorkerControllerInstanceWorkflowType, &wci.WorkerControllerInstanceWorkflowArgs{
+			NamespaceName: ns, NamespaceId: nsID, DeploymentName: name, BuildId: "old",
+			State: &wci.WorkerControllerInstanceLocalState{Spec: spec, ValidationStatus: wci.NewValidationStatusSuccess(time.Now().UTC())},
+		})
+		require.NoError(t, err)
+		_, err = c.QueryWorkflow(ctx, controllerID, cr.GetRunID(), wci.QueryDescribeWorkerControllerInstance)
+		require.NoError(t, err)
+		var accepted client.WorkflowUpdateHandle
+		swap.interruptRequest(t, ctx, c, ns, wd.GenerateVersionWorkflowID(name, "old"), cr, func(request context.Context) error {
+			handle, err := c.UpdateWorkflow(request, client.UpdateWorkflowOptions{WorkflowID: parent, UpdateName: wd.RegisterWorkerInWorkerDeployment, Args: []any{registration("new")}, WaitForStage: client.WorkflowUpdateStageAccepted})
+			if err != nil {
+				return err
+			}
+			accepted = handle
+			return handle.Get(request, nil)
+		})
+		// interruptRequest has joined the submitting goroutine. Resume the
+		// original accepted update without issuing another registration.
+		require.NotNil(t, accepted)
+		require.NoError(t, accepted.Get(ctx, nil))
+		require.Equal(t, run, stateFirstRun(t, ctx, c, parent))
+	}
 	closed("old")
 	membership("new", true)
 	assertMembers("new", true)
-	replay()
+	if swap == nil {
+		replay()
+	}
 	assertMembers("new", true)
 	require.NoError(t, update(wd.SetCurrentVersion, &d.SetCurrentVersionArgs{Version: key, Identity: "operator", ConflictToken: state().ConflictToken}))
 	check("provider-a", e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 2)
@@ -112,17 +152,28 @@ func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *
 	replay()
 	assertMembers("last", false)
 	require.NoError(t, update(wd.CreateWorkerDeploymentVersion, create))
-	defer poll("queue-last", "last").Stop()
+	if swap == nil {
+		defer poll("queue-last", "last").Stop()
+	} else {
+		require.NoError(t, register("last"))
+		membership("last", true)
+		require.NoError(t, c.SignalWorkflow(ctx, wd.GenerateVersionWorkflowID(name, "last"), "", wd.ReactivateVersionSignalName, nil))
+		require.Eventually(t, func() bool {
+			return state().Versions["provider.last"].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING
+		}, 30*time.Second, 250*time.Millisecond)
+	}
 	membership("last", true)
 	require.ErrorContains(t, register("blocked"), "maximum number of versions (3)")
 	assertMembers("last", false)
 	membership("blocked", false)
 	var attempted []string
+	drainingDenied := false
 	replayed := 0
 	for cursor := run; cursor != ""; {
 		it := c.GetWorkflowHistory(ctx, parent, cursor, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		var history h.History
 		before := len(attempted)
+		var lastDelete int64
 		cursor = ""
 		for it.HasNext() {
 			event, err := it.Next()
@@ -138,6 +189,14 @@ func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *
 				require.Equal(t, "try-delete-for-add-version", del.Identity)
 				require.False(t, del.SkipDrainage)
 				attempted = append(attempted, del.Version)
+				if del.Version == "provider.last" {
+					lastDelete = event.EventId
+				}
+			}
+			if a := event.GetActivityTaskFailedEventAttributes(); swap != nil && a != nil && a.ScheduledEventId == lastDelete {
+				require.Equal(t, "errVersionIsDraining", a.Failure.GetApplicationFailureInfo().GetType())
+				require.Contains(t, a.Failure.Message, "cannot be deleted since it is draining")
+				drainingDenied = true
 			}
 		}
 		if len(attempted) == before {
@@ -152,8 +211,21 @@ func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *
 		replayed++
 	}
 	require.Equal(t, 3, replayed)
+	if swap != nil {
+		require.True(t, drainingDenied)
+		require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, state().Versions["provider.last"].GetStatus())
+		membership("last", true)
+		t.Log("verified eviction crash=mid-delete resumed=original-update draining=protected")
+	}
 	require.Equal(t, []string{"provider.busy", "provider.old", "provider.busy", "provider.new", "provider.busy", "provider.last"}, attempted)
 	t.Log("verified eviction limit=3 protected=ramping,current,pollers evicted=old,new replay=2")
+}
+
+func stateFirstRun(t *testing.T, ctx context.Context, c client.Client, id string) string {
+	t.Helper()
+	info, err := c.DescribeWorkflowExecution(ctx, id, "")
+	require.NoError(t, err)
+	return info.WorkflowExecutionInfo.FirstRunId
 }
 
 func evictionParent(ctx workflow.Context, args *d.WorkerDeploymentWorkflowArgs) error {

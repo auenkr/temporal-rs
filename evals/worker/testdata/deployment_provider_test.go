@@ -303,7 +303,7 @@ func TestDeploymentProvider(t *testing.T) {
 		return resp.State
 	}
 	if eviction {
-		checkEviction(t, ctx, selected, servers, services, queues, nsID, state, poll, check)
+		checkEviction(t, ctx, selected, servers, services, queues, target, nsID, state, poll, check, swap)
 		return
 	}
 	remove := func(v string) error {

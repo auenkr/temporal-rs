@@ -7,7 +7,7 @@ on:
         type: boolean
         default: false
       interrupt:
-        description: Crash the Worker during public deletion and replace it with the other implementation
+        description: Crash during controller deletion in public deletion or automatic eviction
         type: boolean
         default: false
       public_delete:
@@ -100,6 +100,10 @@ jobs:
             ../bin/provider.test -test.v -test.timeout=7m -test.run '^TestDeploymentProvider$' | tee "$RESULTS/provider.log"
             grep -F -- '--- PASS: TestDeploymentProvider' "$RESULTS/provider.log"
             if [[ "$DEPLOYMENT_EVICTION" == 1 ]]; then
+              if [[ "$DEPLOYMENT_INTERRUPT" == 1 ]]; then
+                grep -F 'verified interruption accepted=true attempt=2 timeout=start_to_close completions=1' "$RESULTS/provider.log"
+                grep -F 'verified eviction crash=mid-delete resumed=original-update draining=protected' "$RESULTS/provider.log"
+              fi
               grep -F 'verified eviction limit=3 protected=ramping,current,pollers evicted=old,new replay=2' "$RESULTS/provider.log"
               return
             fi
