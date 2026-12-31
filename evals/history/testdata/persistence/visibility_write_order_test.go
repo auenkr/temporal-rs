@@ -86,7 +86,7 @@ func compareVisibilityWriteOrder(t *testing.T, db rustDatabase) {
 					require.NoError(t, writer.RecordWorkflowExecutionClosed(s.ctx,
 						&manager.RecordWorkflowExecutionClosedRequest{
 							VisibilityRequestBase: base, HistoryLength: e.version,
-							CloseTime: start.Add(time.Duration(e.version) * time.Second),
+							CloseTime:         start.Add(time.Duration(e.version) * time.Second),
 							ExecutionDuration: time.Duration(e.version) * time.Second,
 						}))
 				}
