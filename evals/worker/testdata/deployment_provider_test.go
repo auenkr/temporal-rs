@@ -215,6 +215,11 @@ func TestDeploymentProvider(t *testing.T) {
 		must(os.WriteFile(config, []byte(override), 0600))
 		t.Setenv("DYNAMIC_CONFIG", config)
 	}
+	if os.Getenv("CONTROLLER_VALIDATION") == "1" {
+		config := filepath.Join(t.TempDir(), "validation.yaml")
+		must(os.WriteFile(config, []byte("{}\n"), 0600))
+		t.Setenv("DYNAMIC_CONFIG", config)
+	}
 	env, err := serverEnvironment()
 	must(err)
 	env = append(env, "DEPLOYMENT_ACK_SCHEDULE="+os.Getenv("DEPLOYMENT_ACK_SCHEDULE"))
@@ -762,6 +767,7 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 	defer driver.Stop()
 	const cq = "eval-cleanup-controller"
 	live := os.Getenv("CONTROLLER_LIFECYCLE") == "1"
+	validate := os.Getenv("CONTROLLER_VALIDATION") == "1"
 	var cw worker.Worker
 	startController := func(phase string) {
 		cw = worker.New(c, cq, worker.Options{Identity: "go-cleanup-" + phase})
@@ -770,6 +776,7 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 			handler = cleanupLifecycle
 		}
 		cw.RegisterWorkflowWithOptions(handler, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
+		if validate { registerValidation(cw, ns, phase == "after") }
 		require.NoError(t, cw.Start())
 	}
 	if !live || owner == cluster.Go {
@@ -839,6 +846,10 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 				cw = nil
 			}
 			require.NoError(t, servers.StopService("worker"))
+			if validate {
+				config := fmt.Sprintf("workercontroller.enabled:\n  - value: true\n    constraints:\n      namespace: %s\nworkercontroller.compute_providers.enabled:\n  - value: [test-invoke]\n    constraints:\n      namespace: %s\n", ns, ns)
+				require.NoError(t, os.WriteFile(os.Getenv("DYNAMIC_CONFIG"), []byte(config), 0600))
+			}
 		}
 		run := start(name, id)
 		if name == "after" {
@@ -863,6 +874,7 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 		if live {
 			verifyCleanupController(t, ctx, c, cr, name, ns, owner, initial["worker"], pid)
 		}
+		if validate { checkValidation(t, ctx, c, name == "after", owner, ns, pid) }
 		var starts, completions, deletes int
 		for workflowID, runID := range map[string]string{id: run, controllerID: cr.GetRunID()} {
 			it := c.GetWorkflowHistory(ctx, workflowID, runID, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)

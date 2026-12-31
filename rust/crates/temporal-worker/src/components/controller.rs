@@ -5,10 +5,11 @@ use crate::deployment::workflow::cleanup;
 pub struct CleanupController {
     namespace: String,
     frontend: Frontend,
+    config: Arc<Collection>,
 }
 
 impl CleanupController {
-    pub fn new(namespace: String, frontend: Frontend) -> Result<Self, String> {
+    pub fn new(namespace: String, frontend: Frontend, config: Arc<Collection>) -> Result<Self, String> {
         if !namespace
             .strip_prefix("evals-deployment-")
             .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
@@ -18,6 +19,7 @@ impl CleanupController {
         Ok(Self {
             namespace,
             frontend,
+            config,
         })
     }
 }
@@ -55,6 +57,18 @@ impl NamespaceRuntime for CleanupController {
             &mut registry,
             self.namespace.clone(),
             namespace.id().to_owned(),
+        );
+        use keys::worker_controller as settings;
+        let version = settings::WORKER_CONTROLLER_VALIDATE_WORKFLOW_VERSION.get(&self.config);
+        let enabled = settings::WORKER_CONTROLLER_ENABLED.get(&self.config);
+        let providers = settings::WORKER_CONTROLLER_ENABLED_COMPUTE_PROVIDERS.get(&self.config);
+        let scope = namespace.clone();
+        let target = namespace.clone();
+        crate::deployment::workflow::validation::register(
+            &mut registry, self.namespace.clone(),
+            move || version.value(scope.name()),
+            move || enabled.value(target.name()),
+            move || providers.value(namespace.name()),
         );
         // The invocation owns its registry, sticky cache and polling client.
         worker::run(self.frontend.clone(), config, Arc::new(registry), stop)

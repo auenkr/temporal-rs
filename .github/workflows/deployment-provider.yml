@@ -5,7 +5,7 @@ on:
       controller_lifecycle:
         description: Inspect the pinned controller contract or compare isolated controller Workers
         type: choice
-        options: [none, contract, live]
+        options: [none, contract, live, validation]
         default: none
       controller_cleanup:
         description: Verify the parent rollback activity before and after scoped Worker restart
@@ -112,8 +112,9 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
-      CONTROLLER_LIFECYCLE: ${{ inputs.controller_lifecycle == 'live' && '1' || '0' }}
-      DEPLOYMENT_CONTROLLER_CLEANUP: ${{ (inputs.controller_cleanup || inputs.controller_lifecycle == 'live') && '1' || '0' }}
+      CONTROLLER_VALIDATION: ${{ inputs.controller_lifecycle == 'validation' && '1' || '0' }}
+      CONTROLLER_LIFECYCLE: ${{ (inputs.controller_lifecycle == 'live' || inputs.controller_lifecycle == 'validation') && '1' || '0' }}
+      DEPLOYMENT_CONTROLLER_CLEANUP: ${{ (inputs.controller_cleanup || (inputs.controller_lifecycle == 'live' || inputs.controller_lifecycle == 'validation')) && '1' || '0' }}
       DEPLOYMENT_PINNED: ${{ inputs.pinned && '1' || '0' }}
       DEPLOYMENT_ACK_SCHEDULE: ${{ matrix.schedule }}
       DEPLOYMENT_LEGACY: ${{ (inputs.legacy || inputs.legacy_routing || matrix.role != 'none') && '1' || '0' }}
@@ -148,8 +149,8 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy}_test.go
-          cp worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy}_test.go cmd/evals/
+          gofmt -w worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy,validation}_test.go
+          cp worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy,validation}_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provider.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -157,7 +158,7 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{components/controller,components/deployment,deployment,deployment/workflow/cleanup}.rs
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{components/controller,components/deployment,deployment,deployment/workflow/cleanup,deployment/workflow/validation}.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/deployment/workflow/{parent,creation,version,version/routing,version/lifecycle}.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-server/src/services/worker.rs crates/temporal-worker/src/{components,sdk,deployment/workflow,deployment/workflow/activities,deployment/workflow/pollers,deployment/workflow/version/compute}.rs
           git diff -- crates ../evals/worker/testdata > "$RESULTS/format.patch"
@@ -200,6 +201,10 @@ jobs:
             ../bin/provider.test -test.v -test.timeout=13m -test.run '^TestDeploymentProvider$' | tee "$RESULTS/provider.log"
             grep -F -- '--- PASS: TestDeploymentProvider' "$RESULTS/provider.log"
             if [[ "$DEPLOYMENT_CONTROLLER_CLEANUP" == 1 ]]; then
+              if [[ "$CONTROLLER_VALIDATION" == 1 ]]; then
+                grep -F 'validation case=' "$RESULTS/provider.log" | sed 's/^.*validation case=/case=/' > "$RESULTS/validation.txt"
+                diff -u "$root/go-go/validation.txt" "$RESULTS/validation.txt"
+              fi
               grep -F "verified controller cleanup worker=$impl phases=2 repeats=2" "$RESULTS/provider.log"
               return
             fi
@@ -317,7 +322,7 @@ jobs:
             done
           done
       - name: Replay both workers' controller histories
-        if: inputs.controller_lifecycle == 'live'
+        if: (inputs.controller_lifecycle == 'live' || inputs.controller_lifecycle == 'validation')
         working-directory: rust
         run: |
           set -eo pipefail
