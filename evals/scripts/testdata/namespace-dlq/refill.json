@@ -1,0 +1,8 @@
+{
+  "ack": 1,
+  "max_stored": 2,
+  "hidden_count": 2,
+  "writers": {"go": "bypass", "rust": "bypass"},
+  "cursors": [0],
+  "purge_bounds": [1]
+}

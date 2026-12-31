@@ -1,0 +1,18 @@
+{
+  "quiescent": true,
+  "writers_complete": true,
+  "writers": {"go": "enforced", "rust": "enforced", "rollback": "fenced"},
+  "references_complete": true,
+  "cursors": [],
+  "purge_bounds": [],
+  "commit_ordered": true,
+  "counter_durable": true,
+  "restore_floor_verified": true,
+  "guarded_deletes": true,
+  "unbounded_purge_disabled": true,
+  "ack": 1,
+  "max_stored": 4,
+  "max_issued": 7,
+  "next_id": 8,
+  "hidden_count": 0
+}

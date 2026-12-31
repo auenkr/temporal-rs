@@ -1,0 +1,49 @@
+"""Exercise the stdin interface in an isolated interpreter with fixture data."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+CHECK = HERE.parents[1] / "namespace-dlq-readiness.py"
+base = json.loads((HERE / "consistent.json").read_text())
+
+
+def check(data, expected, reason=None):
+    payload = data if isinstance(data, str) else json.dumps(data)
+    result = subprocess.run([sys.executable, "-I", "-B", str(CHECK)], input=payload,
+                            text=True, capture_output=True, timeout=5)
+    report = json.loads(result.stdout)
+    assert result.returncode == {"consistent": 0, "blocked": 1, "indeterminate": 2}[expected], report
+    assert report["status"] == expected and report["replay_authorized"] is False
+    if reason:
+        assert reason in report["blockers"] + report["indeterminate"], report
+    return report
+
+
+check(base, "consistent")
+check(dict(base, max_stored=-1, ack=-1), "consistent")
+refill = check((HERE / "refill.json").read_text(), "blocked", "hidden rows require reconciliation")
+assert "writers.rollback" in refill["indeterminate"] and "max_issued" in refill["indeterminate"]
+for key in base:
+    check({k: v for k, v in base.items() if k != key}, "indeterminate")
+    check(dict(base, **{key: None}), "indeterminate")
+    if base[key] is True:
+        check(dict(base, **{key: False}), "blocked", key)
+for role in ("go", "rust", "rollback", "extra"):
+    for mode, outcome in (("bypass", "blocked"), ("unknown", "indeterminate")):
+        check(dict(base, writers={**base["writers"], role: mode}), outcome, "writers." + role)
+for value in (0, -1, 2**63 - 1):
+    check(dict(base, purge_bounds=[value]), "blocked", "purge_bounds[0] unbounded")
+check(dict(base, purge_bounds=[1]), "blocked", "purge_bounds[0] outstanding")
+check(dict(base, cursors=[0]), "blocked", "cursors[0] outstanding")
+check(dict(base, ack=2**63 - 1), "blocked", "ID space exhausted")
+check(dict(base, ack=4), "blocked", "stored maximum below or at ack contradicts zero hidden rows")
+check(dict(base, writers={"go": "enforced", "rust": "enforced"}), "indeterminate", "writers.rollback")
+check(dict(base, next_id=7), "blocked", "next_id does not clear known floor")
+check(dict(base, max_issued=3), "blocked", "issued history below stored maximum")
+for bad in (True, 1.5, "1", 2**63, -2):
+    check(dict(base, ack=bad), "indeterminate", "ack")
+for bad in ('{"ack":1,"ack":2}', '{', '[]', dict(base, cursors=[None]), dict(base, extra=True)):
+    check(bad, "indeterminate")
+print("Offline namespace DLQ metadata checks passed")
