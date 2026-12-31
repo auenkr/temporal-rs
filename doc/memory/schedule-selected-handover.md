@@ -628,3 +628,25 @@ Each preserved the completed action already observed before replacement,
 including its close time and payload. No pending retry or failure remained.
 Final Go describe showed one completed recent action and no running target;
 SQL confirmed one execution. No runtime fix was required.
+
+## Terminal tracked callback failure
+
+`scheduler_delivery_terminal` injects InvalidArgument before receiver
+mutation for the selected request on the first History owner only. Pinned
+Go's invocable_internal.go hides the internal RPC error behind a reference
+ID. TransitionFailed stores a non-retryable application failure. Rust had
+persisted the raw status string; the internal terminal branch now logs
+the code and reference ID and stores only the opaque Go-style message.
+External HTTP callbacks, retry policy and production admission are unchanged.
+
+Check one FAILED callback, one attempt, no retry deadline and no logical
+pure or side-effect tasks. Compare the full callback before takeover, after
+takeover and at least 25 seconds after failure (runner initial interval
+20 seconds). Recheck under Go. The target completed but the rejected
+delivery must not update the scheduler's buffered action or last result.
+
+[Focused run 52938595896](https://github.com/auenkr/temporal-rs/actions/runs/52938595896)
+passed at `8e0265607`. Go→Go, Go→Rust and Rust→Go each logged one receiver
+rejection and retained `attempts=1 tasks=0 effects=0` after 25 seconds and
+the final Go restart. The Rust log's InvalidArgument reference
+`121cc5e5-c2db-4fb8-a18d-950455b870f7` matched the persisted opaque failure.
