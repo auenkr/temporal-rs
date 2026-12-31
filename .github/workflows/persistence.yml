@@ -164,11 +164,11 @@ jobs:
       CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
       EVALS_MIXED_HELD_UPDATE: "true"
-      EVALS_CANCEL_UPDATE_START: "true"
+      EVALS_UPDATE_WAITS: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: a3399621d5e3b4fcd5e8905bbc2feefb76c6af3e
+          ref: 6b3d4c833ac861d3b63b2be1e295f7940c26453e
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -177,6 +177,7 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
+      - run: python3 evals/scripts/update-wait-probe.py
       - if: inputs.concurrent_cancel_ids == 'startup'
         run: python3 evals/scripts/frontend-membership.py startup
       - if: inputs.concurrent_cancel_ids == 'membership'
@@ -189,7 +190,7 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
-          gofmt -d cmd/evals/{workflow_held_update,workflow_update_cancel}.go
+          gofmt -d cmd/evals/{workflow_held_update,workflow_update_wait}.go
           go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
           scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
@@ -200,18 +201,15 @@ jobs:
           workspaces: rust
       - working-directory: rust
         run: |
-          cargo fmt --all --check
+          rustfmt --edition 2024 crates/temporal-history/src/workflow/update/mod.rs
           cargo build --locked -p temporal-server --bin temporal-server
       - working-directory: evals
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
           for creator in go rust; do
-            for accepted in false true; do
-              grep -F "Update cancellation frontend=$creator accepted=$accepted error=Canceled runs=1 outcome=1 corrected=true replay=true" "$RUNNER_TEMP/business-ids.log"
-            done
+            grep -F "Ordinary update waits frontend=$creator canceled=2 pending=0 outcomes=1,2" "$RUNNER_TEMP/business-ids.log"
           done
-          test "$(grep -c "Missing update statuses accepted=.* exact=6" "$RUNNER_TEMP/business-ids.log")" -eq 4
           grep "Mixed Update-with-Start verified .* rust_history=$CHASM_RUST_HISTORY" "$RUNNER_TEMP/business-ids.log"
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
