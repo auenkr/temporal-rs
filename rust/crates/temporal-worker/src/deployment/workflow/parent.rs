@@ -30,8 +30,18 @@ fn ready(state: &State) -> Result<(), Error> {
     Ok(())
 }
 fn validate_poll(state: &State, name: &str, args: &Poll) -> Result<(), Error> {
-    ready(state)?;
     let v = args.version.as_ref().ok_or_else(unsupported)?;
+    // A Go revision-one run can accept another queue for an existing
+    // version. Keep fresh starts, eviction and other mutations on revision two.
+    let continuing = state.revision == 1
+        && state.scoped.is_some()
+        && !state.deleted
+        && state.data.versions.get(&versions::to_string_v31(Some(v))).is_some_and(|summary| {
+            summary.status == Status::Inactive as i32 && summary.compute_config.is_none()
+        });
+    if !continuing {
+        ready(state)?;
+    }
     if v.deployment_name != name || v.build_id.is_empty() || args.task_queue_name.is_empty() {
         return Err(Error::application(
             "invalid registration",

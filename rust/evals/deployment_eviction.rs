@@ -9,7 +9,10 @@ async fn replay_eviction_histories() {
         let namespace = std::fs::read_to_string(root.join(format!("{owner}-go/namespace"))).unwrap();
         let demotion = std::env::var("DEPLOYMENT_DEMOTION").as_deref() == Ok("1");
         let schedule = std::env::var("DEPLOYMENT_ACK_SCHEDULE").unwrap_or_default();
-        let count = if schedule == "serial" {
+        let legacy = std::env::var("DEPLOYMENT_LEGACY").as_deref() == Ok("1");
+        let count = if legacy {
+            4
+        } else if schedule == "serial" {
             6
         } else if schedule == "collision" {
             5
@@ -25,7 +28,7 @@ async fn replay_eviction_histories() {
             3
         };
         for index in 0..count {
-            let case = if demotion { "demotion" } else { "eviction" };
+            let case = if legacy { "legacy" } else if demotion { "demotion" } else { "eviction" };
             let path = root.join(format!("{owner}-go/{case}-{index}.pb"));
             let history = History::decode(std::fs::read(&path).unwrap().as_slice()).unwrap();
             let mut registry = Registry::new();
@@ -40,6 +43,7 @@ async fn replay_eviction_histories() {
                 &namespace,
                 WorkflowExecution {
                     workflow_id: match (demotion, index) {
+                        (_, 1 | 3) if legacy => "temporal-sys-worker-deployment-version:provider:build",
                         (true, 1) => "temporal-sys-worker-deployment-version:provider:build",
                         (true, 2) => "temporal-sys-worker-deployment-version:provider:next",
                         (true, 3) => "temporal-sys-worker-deployment-version:provider:current",

@@ -25,6 +25,7 @@ use crate::deployment::VERSION_WORKFLOW_TYPE;
 struct Version {
     pending: usize,
     revisioned: bool,
+    legacy_registration: bool,
     lock: temporal_workflow::Lock,
     data: VersionLocalState,
     dirty: bool,
@@ -225,6 +226,7 @@ async fn handlers(ctx: &Context, handle: &Handle) {
 #[derive(PartialEq)]
 pub(super) enum Mode {
     Standard,
+    Scoped,
     Legacy,
     TestScaling,
 }
@@ -259,6 +261,7 @@ pub(super) async fn run(
     let handle = Arc::new(Mutex::new(Version {
         pending: 0,
         revisioned: version >= 2,
+        legacy_registration: version == 1 && mode == Mode::Scoped,
         data,
         dirty: false,
         deleted: false,
@@ -528,13 +531,28 @@ async fn install_registration(ctx: &Context, handle: &Handle) {
                 let _guard = enter(&ctx, &apply).await?;
                 lifecycle::live(&state(&apply))?;
                 let routing = args.routing_config.clone();
-                let request = register_queue(&mut state(&apply).data, args);
-                if let Some(request) = request {
+                let (legacy, request) = {
+                    let mut v = state(&apply);
+                    if routing.is_some() && !v.revisioned
+                        && (!v.legacy_registration || v.data.status() != Status::Inactive)
+                    {
+                        return Err(unsupported("legacy async registration"));
+                    }
+                    (v.legacy_registration, register_queue(&mut v.data, args))
+                };
+                if let Some(mut request) = request {
                     if let Some(config) = routing {
-                        if !state(&apply).revisioned {
-                            return Err(unsupported("legacy async registration"));
+                        if legacy {
+                            // Go syncRegisteredTaskQueueOld carries routing but waits
+                            // for propagation and only upserts the unrevisioned status.
+                            request.update_routing_config = Some(config);
+                            for entry in &mut request.sync {
+                                entry.data = None;
+                            }
+                            propagate(&ctx, request, 0).await?;
+                        } else {
+                            routing::register(&ctx, &apply, request, config);
                         }
-                        routing::register(&ctx, &apply, request, config);
                     } else {
                         propagate(&ctx, request, 0).await?;
                     }

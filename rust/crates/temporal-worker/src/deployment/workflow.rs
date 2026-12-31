@@ -96,8 +96,14 @@ fn register_parent_and_version(
     settings: DrainageSettings,
     limit: Option<ScopedSettings>,
 ) {
+    let scoped = limit.is_some();
     registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| {
-        version::run(ctx, input, version, settings, version::Mode::Standard)
+        let mode = if scoped {
+            version::Mode::Scoped
+        } else {
+            version::Mode::Standard
+        };
+        version::run(ctx, input, version, settings, mode)
     });
     registry.workflow(WORKFLOW_TYPE, move |ctx, input| {
         run(
