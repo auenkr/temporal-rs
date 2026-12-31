@@ -187,3 +187,29 @@ No Rust divergence surfaced. This exercises SQL visibility through
 ListWorkflowExecutions on stable seed data. SQL ListConcreteExecutions
 remains unimplemented. Private queues and file captures exclude replication
 delivery, downstream write recovery and moving cursors between backends.
+
+## Tied SQL timestamps across page boundaries
+
+At `238b6d576`, [MySQL 8.4](https://github.com/auenkr/temporal-rs/actions/runs/53053942398)
+and [PostgreSQL 17.5](https://github.com/auenkr/temporal-rs/actions/runs/53054696180)
+passed `migration_mysql_ties` and `migration_postgres_ties` respectively.
+Dispatch these sequentially because Persistence cancels concurrent runs on
+one branch. The ordinary migration selectors retain their open/closed mix.
+
+After all six seeds terminate, the tied fixture changes only their disposable
+visibility projections, scoped by namespace, workflow and original run ID.
+All start at 03:04:05.123456 UTC and close at 03:04:06.111110 UTC on
+2025-01-02. Synthetic UUIDs share the first 34 characters. In seed order
+their suffixes are `ff 09 b0 0a a9 10`. Pinned Go and both Frontend swaps
+returned `09 0a | 10 | a9 b0 ff | empty`, matching the independently checked
+ascending run-ID tie break and exact workflow/run pairs. This exercises
+`run_id > cursor` when both timestamp comparisons are equal.
+
+On each store Go to Go, Go to Rust and Rust to Go completed recorded replay
+and interrupted page-two retry. All six retries kept activity 21 and the
+same page-one cursor across attempts 1 and 2 after a start-to-close timeout.
+All 12 six-row captures had SHA-256
+`96c79444c04f93fbe2b981b6c144afe644f9e733670f28f1d2437b69d7de01b6`.
+No Rust change was indicated. Scheduling uses real Temporal history on
+private queues. The synthetic target IDs exist only in visibility, so this
+fixture cannot verify target history lookup or replication delivery.
