@@ -1,5 +1,31 @@
 # Closed snapshots with a pending activity
 
+## Mixed activities at termination
+
+Dispatch `history-state-backfill.yml` with `cancellation=activity-mixed`.
+One workflow task schedules three activities on separate queues in batch 4.
+Both Go and Rust retained the following rows when termination arrived in
+its own batch at event 8:
+
+- 5: failed after heartbeat, waiting for attempt two, timer mask 4.
+- 6: transient first start with a distinct heartbeat, timer mask 1.
+- 7: unstarted without heartbeat or failure, timer mask 0.
+
+Do not assume each started activity carries the standalone timer mask.
+Validate the contiguous schedule IDs, unique activity IDs, count and
+batch links; reconstruct each row against its own schedule. Compare all
+pending rows on replay, not just the first. This extends the earlier
+single-row cases only for termination after one schedule batch; it does
+not add running recovery, multiple workflow tasks, activity terminal
+events, sessions, linked runs or mixed pending operation types.
+
+[Focused run 52890136238](https://github.com/auenkr/temporal-rs/actions/runs/52890136238)
+at `fa5270a68` passed 26 Rust tests and all four Go/Rust peer pairs.
+Two deliveries preserved every ActivityInfo protobuf, ownership, branch
+and exact history with one fetch. Standby insert triggers found no activity
+dispatch, timeout or retry timer. Rust rejected missing rows, duplicate IDs,
+heartbeat data on the queued activity and changed progress on row 6 at replay.
+
 ## Termination during retry backoff
 
 Dispatch `history-state-backfill.yml` with `cancellation=activity-backoff`.
@@ -80,5 +106,5 @@ wrong queue without publishing the run. A changed activity ID on replay
 was rejected and the original snapshot still replayed successfully.
 
 This is not support for running workflows, previously started activities,
-multiple pending activities, prior retries, sessions, workflow build ID
+multiple pending activities at same-task completion, prior retries, sessions, workflow build ID
 routing, children, cron, linked runs or mixed pending operations.
