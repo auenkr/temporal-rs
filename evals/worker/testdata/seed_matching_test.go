@@ -98,10 +98,12 @@ func TestSeedMatchingReplay(t *testing.T) {
 		mode, starter, source string
 	}
 	runs := []scenario{{order: "abcde", first: 6}, {order: "abcdde", first: 21}}
-	owner:=kind
- modes:=[]string{"pre","post"}
- if os.Getenv("SEED_SCOPE")=="open"{modes=[]string{"open"}}
- for _, source := range []string{"go", "rust"} {
+	owner := kind
+	modes := []string{"pre", "post"}
+	if os.Getenv("SEED_SCOPE") == "open" {
+		modes = []string{"open"}
+	}
+	for _, source := range []string{"go", "rust"} {
 		for _, mode := range modes {
 			for _, starter := range []string{"go", "rust"} {
 				runs = append(runs, scenario{order: "abcdabcde", mode: mode, starter: starter, source: source})
@@ -125,13 +127,13 @@ func TestSeedMatchingReplay(t *testing.T) {
 		live := run.mode != ""
 		caseDir := filepath.Join(dir, "source-"+run.source)
 		var driverEnv []string
-        done := make(chan error, 1)
+		done := make(chan error, 1)
 		if live {
 			require.NoError(t, os.MkdirAll(caseDir, 0755))
 			cmd := exec.CommandContext(ctx, "python3", "worker/testdata/seed_restart.py")
 			cmd.Env = append(os.Environ(), "MODE="+run.mode, "STARTER="+run.starter, "SOURCE_ADMIN="+run.source, "RESULTS="+caseDir)
-			driverEnv=cmd.Env
-            cmd.Stdout = os.Stdout
+			driverEnv = cmd.Env
+			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
 			require.NoError(t, cmd.Start())
 			go func() { done <- cmd.Wait() }()
@@ -169,13 +171,14 @@ func TestSeedMatchingReplay(t *testing.T) {
 					t.Fatal("first Worker did not disconnect")
 				}
 			}
-			if live && step==3 && run.mode=="open"{
-                owner=crashSeedWriter(t,ctx,c,db,matching,req,driverEnv,owner,interrupt)
-                _,err=fmt.Fprintf(trace,"%s D transaction aborted, ABC recovered\n",label);require.NoError(t,err)
-                require.NoError(t,os.WriteFile(filepath.Join(caseDir,run.mode+"-"+run.starter+".replaced"),[]byte(owner),0600))
-                continue
-            }
-            if live && step == 3 && run.mode == "pre" {
+			if live && step == 3 && run.mode == "open" {
+				owner = crashSeedWriter(t, ctx, c, db, matching, req, driverEnv, owner, interrupt)
+				_, err = fmt.Fprintf(trace, "%s D transaction aborted, ABC recovered\n", label)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(caseDir, run.mode+"-"+run.starter+".replaced"), []byte(owner), 0600))
+				continue
+			}
+			if live && step == 3 && run.mode == "pre" {
 				var rows int
 				require.NoError(t, db.QueryRow(ctx, "SELECT count(*) FROM task_queue_user_data WHERE namespace_id=$1 AND task_queue_name=$2", key[:], q).Scan(&rows))
 				require.Zero(t, rows)
