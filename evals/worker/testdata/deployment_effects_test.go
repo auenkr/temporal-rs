@@ -64,6 +64,10 @@ func (p *launchProvider) serve(c net.Conn) error {
 	if _, err := fmt.Fscanln(in, &owner, &key); err != nil {
 		return err
 	}
+	switch owner {
+	case "go-guard", "rust-guard", "guard-status", "guard-newer":
+		return p.guardResize(c, owner, key)
+	}
 	if owner == "go-set" || owner == "rust-set" || owner == "status" || owner == "newer" {
 		return p.resize(c, owner, key)
 	}
