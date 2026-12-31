@@ -25,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       staging_only:
-        description: Isolated Go and Rust History scanners with abandoned import branches
+        description: Isolated Go and Rust History scanners before and after retention
         type: boolean
         default: false
       pgx_only:
@@ -296,6 +296,9 @@ jobs:
           SCENARIO: ${{ matrix.scenario }}
         run: |
           set -o pipefail
+          if [[ -n "$STAGING_SCANNER" ]]; then
+            cat config/retention.yaml >> "$DYNAMIC_CONFIG"
+          fi
           scanner="$GITHUB_WORKSPACE/go/service/worker/scanner"
           printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
             "$PWD/cmd/evals/scanner_execution_test.go" "$PWD/worker/testdata/scanner_execution_test.go" \
