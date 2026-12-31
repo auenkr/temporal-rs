@@ -27,6 +27,14 @@ func BuildHandoff(original, focus string) Scenario {
 				return fmt.Errorf("takeover by %s: %w", next, err)
 			}
 		}
+		if focus == "build_forward" {
+			// Repeat the ownership directions on fresh queues without any eviction.
+			for _, next := range []string{original, cluster.Go, original} {
+				if err := buildTakeover(ctx, e, next, "build_forward_crash"); err != nil {
+					return fmt.Errorf("redirect crash takeover by %s: %w", next, err)
+				}
+			}
+		}
 		return nil
 	}}
 }
@@ -118,7 +126,8 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 		return fmt.Errorf("persist winner backlog: %w", err)
 	}
 	var version int64
-	if focus == "build_forward" {
+	var staleRedirect []byte
+	if focus == "build_forward" || focus == "build_forward_crash" {
 		child, err = openRedirectChild(ctx, e, race)
 		if err != nil {
 			return err
@@ -139,9 +148,19 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 			if err := child.propagated(ctx, 4, true); err != nil {
 				return err
 			}
+			staleRedirect = slices.Clone(race.committed.ConflictToken)
+			if err := child.retarget(ctx, e, "canary", 5); err != nil {
+				return err
+			}
 		}
 	}
-	if focus == "build_ack" {
+	var crashSnapshot string
+	if focus == "build_forward_crash" {
+		crashSnapshot, err = child.crashWithRedirect(ctx, e, next, queued.GetID())
+		if err != nil {
+			return err
+		}
+	} else if focus == "build_ack" {
 		if err := race.loseAcknowledgment(ctx, e, next); err != nil {
 			return err
 		}
@@ -172,12 +191,62 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 	if err := deliver(queue, "a2", old, true); err != nil {
 		return err
 	}
+	if focus == "build_forward_crash" {
+		if err := child.requireCold(ctx, 1); err != nil {
+			return err
+		}
+		if err := deliver(race.queue, "canary", queued, true); err != nil {
+			return fmt.Errorf("first child poll after crash: %w", err)
+		}
+		if err := child.checkColdDelivery(ctx, crashSnapshot, 5); err != nil {
+			return err
+		}
+		return race.checkEdges(ctx, e, map[string]string{race.winner: "bridge", "bridge": "canary"})
+	}
 	if focus == "build_redirect" || child != nil {
 		if child != nil {
-			if err := child.propagated(ctx, 4, false); err != nil {
+			if err := child.propagated(ctx, 5, false); err != nil {
 				return err
 			}
 			if err := child.rootTask(ctx, queued.GetID()); err != nil {
+				return err
+			}
+			before, _, err := race.snapshot(ctx)
+			if err != nil {
+				return err
+			}
+			_, err = race.replaceBridge(ctx, e, "terminal", staleRedirect)
+			if err := staleAssignment(err, staleRedirect, race.committed.ConflictToken); err != nil {
+				return err
+			}
+			after, _, err := race.snapshot(ctx)
+			if err != nil {
+				return err
+			}
+			if before != after {
+				return errors.New("stale redirect changed persisted data across takeover")
+			}
+			if err := race.checkEdges(ctx, e, map[string]string{race.winner: "bridge", "bridge": "canary"}); err != nil {
+				return err
+			}
+			for _, id := range []string{race.winner, "bridge"} {
+				task, err := poll(race.queue, id)
+				var newer *serviceerror.NewerBuildExists
+				if !errors.As(err, &newer) || !proto.Equal(serviceerror.ToStatus(newer).Proto(), serviceerror.ToStatus(serviceerror.NewNewerBuildExists("canary")).Proto()) || len(task.GetTaskToken()) != 0 {
+					return fmt.Errorf("redirect poll %s expected canary, got %v", id, err)
+				}
+			}
+			if err := deliver(race.queue, "canary", queued, true); err != nil {
+				return fmt.Errorf("replacement target after takeover: %w", err)
+			}
+			queued, err = start(race.queue)
+			if err != nil {
+				return err
+			}
+			if err := child.rootTask(ctx, queued.GetID()); err != nil {
+				return err
+			}
+			if err := child.retarget(ctx, e, "terminal", 6); err != nil {
 				return err
 			}
 		}
@@ -191,14 +260,35 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 				return fmt.Errorf("redirect poll %s expected terminal, got %v", id, err)
 			}
 		}
+		warm := child
+		var persisted string
+		if warm != nil {
+			if err := warm.rootTask(ctx, queued.GetID()); err != nil {
+				return err
+			}
+			persisted, _, err = race.snapshot(ctx)
+			if err != nil {
+				return err
+			}
+			child, err = warm.coldSibling(ctx)
+			if err != nil {
+				return err
+			}
+		}
 		if err := deliver(race.queue, "terminal", queued, true); err != nil {
 			return fmt.Errorf("redirect persisted task: %w", err)
+		}
+		if warm != nil {
+			if err := child.checkColdDelivery(ctx, persisted, 6); err != nil {
+				return err
+			}
+			child = warm
 		}
 		if err := race.removeBridge(ctx, e); err != nil {
 			return err
 		}
 		if child != nil {
-			if err := child.propagated(ctx, 5, true); err != nil {
+			if err := child.propagated(ctx, 7, true); err != nil {
 				return err
 			}
 		}

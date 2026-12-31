@@ -1,8 +1,8 @@
-# Force writes to root. The fixture polls partition 1 directly through Matching.
+# Force writes to root. Partition 1 follows updates, partition 2 starts cold.
 frontend.workerVersioningDataAPIs:
   - value: true
 matching.numTaskqueueReadPartitions:
-  - value: 2
+  - value: 3
 matching.numTaskqueueWritePartitions:
   - value: 1
 frontend.workerVersioningRuleAPIs:

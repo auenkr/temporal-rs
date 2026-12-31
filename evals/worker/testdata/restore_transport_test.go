@@ -1518,6 +1518,13 @@ func (c *taskCohort) exerciseTraffic(t *testing.T, ctx context.Context, a *resto
 	fresh := map[string]string{}
 	count := 32
 	rollover := os.Getenv("RESTORE_ROLLOVER") == "true"
+	dispatch := os.Getenv("RESTORE_DISPATCH_CRASH") == "true"
+	started := make(map[string]bool)
+	pollFor := func(limit time.Duration) (*wf.PollWorkflowTaskQueueResponse, error) {
+		attempt, cancel := context.WithTimeout(ctx, limit)
+		defer cancel()
+		return a.workflow.PollWorkflowTaskQueue(attempt, &wf.PollWorkflowTaskQueueRequest{Namespace: target, TaskQueue: &tq.TaskQueue{Name: "unpolled"}, Identity: "restore-ack"})
+	}
 	if rollover {
 		require.NotEmpty(t, c.cut)
 		count = 64
@@ -1537,14 +1544,83 @@ AND substring((row_key->>'task_queue_id')::bytea FROM 1 FOR 16)=uuid_send($1::te
 	c.ackSample(t, ctx, id, "enqueued")
 	var pending map[string]matchingCut
 	if rollover {
-		pending = c.pendingPartitions(t, ctx, id, fresh, nil)
+		pending = c.pendingPartitions(t, ctx, id, fresh, nil, nil)
 		old := a.peers[0]
 		side := os.Getenv("RESTORE_MATCHING_NEXT")
 		_, err := verifiedExecutable(old.Process.Pid, side)
 		must(err)
-		must(old.Process.Kill())
-		require.Error(t, old.Wait())
-		c.pendingPartitions(t, ctx, id, fresh, pending)
+		if dispatch {
+			// Keep timeout retries separate from the original 64 audited inserts.
+			_, err = c.db.Exec(ctx, "UPDATE restore_phase SET phase='dispatch'")
+			must(err)
+			const workers = 8
+			type result struct {
+				task *wf.PollWorkflowTaskQueueResponse
+				err  error
+			}
+			replies := make(chan result, workers)
+			ready := make(chan struct{}, workers)
+			begin := make(chan struct{})
+			for range workers {
+				go func() {
+					ready <- struct{}{}
+					<-begin
+					task, err := pollFor(7 * time.Second)
+					replies <- result{task, err}
+				}()
+			}
+			for range workers {
+				<-ready
+			}
+			close(begin)
+			delivered := make(map[string]bool)
+			for i := range workers {
+				r := <-replies
+				if i == 0 {
+					must(r.err)
+					require.NotEmpty(t, r.task.GetTaskToken())
+					must(old.Process.Kill())
+				}
+				if r.err != nil {
+					t.Logf("dispatch interrupted poll=%d error=%v", i, r.err)
+					require.Contains(t, []codes.Code{codes.Unavailable, codes.Canceled, codes.DeadlineExceeded, codes.FailedPrecondition}, status.Code(r.err))
+					continue
+				}
+				if len(r.task.GetTaskToken()) == 0 {
+					require.Nil(t, r.task.GetWorkflowExecution())
+					continue
+				}
+				run := r.task.GetWorkflowExecution().GetRunId()
+				require.Contains(t, fresh, run)
+				require.Equal(t, fresh[run], r.task.WorkflowExecution.WorkflowId)
+				require.False(t, delivered[run])
+				require.Equal(t, int64(3), r.task.StartedEventId)
+				require.Equal(t, int32(1), r.task.Attempt)
+				delivered[run] = true
+			}
+			require.Error(t, old.Wait())
+			// A committed start may have lost its reply. Leave all attempts unfinished.
+			for run, wid := range fresh {
+				h := dest.GetWorkflowHistory(ctx, wid, run, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				for h.HasNext() {
+					event, err := h.Next()
+					must(err)
+					if event.EventType == enums.EVENT_TYPE_WORKFLOW_TASK_STARTED {
+						require.Equal(t, int64(3), event.EventId)
+						started[run] = true
+					}
+				}
+				if delivered[run] {
+					require.True(t, started[run])
+				}
+			}
+			require.LessOrEqual(t, len(started), workers)
+			t.Logf("dispatch crash pollers=%d delivered=%d started=%d pending=%d", workers, len(delivered), len(started), count-len(started))
+		} else {
+			must(old.Process.Kill())
+			require.Error(t, old.Wait())
+		}
+		c.pendingPartitions(t, ctx, id, fresh, pending, started)
 		receiver := side
 		if os.Getenv("RESTORE_CROSS_ROLLOVER") == "true" {
 			receiver = map[string]string{"go": "rust", "rust": "go"}[side]
@@ -1564,19 +1640,24 @@ AND substring((row_key->>'task_queue_id')::bytea FROM 1 FOR 16)=uuid_send($1::te
 		}))
 		t.Logf("rollover %s pid=%d -> %s pid=%d pending=%d", side, old.Process.Pid, receiver, next.Process.Pid, count)
 	}
-	poll := func() (*wf.PollWorkflowTaskQueueResponse, error) {
-		attempt, cancel := context.WithTimeout(ctx, 12*time.Second)
-		defer cancel()
-		return a.workflow.PollWorkflowTaskQueue(attempt, &wf.PollWorkflowTaskQueueRequest{Namespace: target, TaskQueue: &tq.TaskQueue{Name: "unpolled"}, Identity: "restore-ack"})
+	limit := 12 * time.Second
+	if dispatch {
+		limit = 40 * time.Second
 	}
 	for range len(fresh) {
-		task, err := poll()
+		task, err := pollFor(limit)
 		must(err)
 		require.NotEmpty(t, task.TaskToken)
 		rid := task.WorkflowExecution.RunId
 		require.Contains(t, fresh, rid)
 		require.Equal(t, fresh[rid], task.WorkflowExecution.WorkflowId)
-		require.Equal(t, int64(3), task.StartedEventId)
+		if started[rid] {
+			require.Equal(t, int64(6), task.StartedEventId)
+			require.Equal(t, int32(2), task.Attempt)
+		} else {
+			require.Equal(t, int64(3), task.StartedEventId)
+			require.Equal(t, int32(1), task.Attempt)
+		}
 		delete(fresh, rid)
 		complete := &command.Command{
 			CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
@@ -1584,6 +1665,24 @@ AND substring((row_key->>'task_queue_id')::bytea FROM 1 FOR 16)=uuid_send($1::te
 		}
 		_, err = a.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: target, TaskToken: task.TaskToken, Identity: "restore-ack", Commands: []*command.Command{complete}})
 		must(err)
+		if dispatch {
+			want := []enums.EventType{enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED}
+			if started[rid] {
+				want = append(want, enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED)
+			}
+			want = append(want, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED)
+			h := dest.GetWorkflowHistory(ctx, task.WorkflowExecution.WorkflowId, rid, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			for i, typ := range want {
+				event, err := h.Next()
+				must(err)
+				require.Equal(t, int64(i+1), event.EventId)
+				require.Equal(t, typ, event.EventType)
+				if typ == enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT {
+					require.Equal(t, enums.TIMEOUT_TYPE_START_TO_CLOSE, event.GetWorkflowTaskTimedOutEventAttributes().GetTimeoutType())
+				}
+			}
+			require.False(t, h.HasNext())
+		}
 	}
 	require.Empty(t, fresh)
 	start := time.Now()
@@ -1593,7 +1692,7 @@ AND substring((row_key->>'task_queue_id')::bytea FROM 1 FOR 16)=uuid_send($1::te
 		c.sample(t, ctx, label)
 		c.ackSample(t, ctx, id, label)
 	}
-	task, err := poll()
+	task, err := pollFor(12 * time.Second)
 	if err != nil {
 		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 	} else {
@@ -1601,12 +1700,12 @@ AND substring((row_key->>'task_queue_id')::bytea FROM 1 FOR 16)=uuid_send($1::te
 		require.Nil(t, task.WorkflowExecution)
 	}
 	if rollover {
-		c.pendingPartitions(t, ctx, id, nil, pending)
+		c.pendingPartitions(t, ctx, id, nil, pending, nil)
 	}
 	t.Logf("%d distinct fresh tasks completed and no extra delivery", count)
 }
 
-func (c *taskCohort) pendingPartitions(t *testing.T, ctx context.Context, id string, fresh map[string]string, prior map[string]matchingCut) map[string]matchingCut {
+func (c *taskCohort) pendingPartitions(t *testing.T, ctx context.Context, id string, fresh map[string]string, prior map[string]matchingCut, started map[string]bool) map[string]matchingCut {
 	t.Helper()
 	rows, err := c.db.Query(ctx, `
 SELECT a.task_id,a.data,q.range_id,q.data,
@@ -1638,8 +1737,10 @@ WHERE a.phase='traffic' AND a.source='tasks' AND substring(q.task_queue_id FROM 
 		if fresh != nil {
 			require.Contains(t, fresh, task.Data.RunId)
 			require.Equal(t, fresh[task.Data.RunId], task.Data.WorkflowId)
-			require.True(t, present)
-			require.Greater(t, taskID, queue.AckLevel)
+			if !started[task.Data.RunId] {
+				require.True(t, present)
+				require.Greater(t, taskID, queue.AckLevel)
+			}
 			require.Equal(t, generation, (taskID-1)/100000+1)
 			if prior != nil {
 				require.Equal(t, prior[queue.Name].generation, generation)

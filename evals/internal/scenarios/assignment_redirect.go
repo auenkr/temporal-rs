@@ -79,6 +79,33 @@ func (r *assignmentRace) verifyChain(ctx context.Context, e *Env) error {
 	return r.checkEdges(ctx, e, map[string]string{r.winner: "bridge", "bridge": "terminal"})
 }
 
+func (r *assignmentRace) replaceBridge(ctx context.Context, e *Env, target string, token []byte) (*wf.UpdateWorkerVersioningRulesResponse, error) {
+	return e.Client.WorkflowService().UpdateWorkerVersioningRules(ctx, &wf.UpdateWorkerVersioningRulesRequest{
+		Namespace: e.Namespace, TaskQueue: r.queue, ConflictToken: token,
+		Operation: &wf.UpdateWorkerVersioningRulesRequest_ReplaceCompatibleRedirectRule{
+			ReplaceCompatibleRedirectRule: &wf.UpdateWorkerVersioningRulesRequest_ReplaceCompatibleBuildIdRedirectRule{
+				Rule: &tq.CompatibleBuildIdRedirectRule{SourceBuildId: "bridge", TargetBuildId: target},
+			},
+		},
+	})
+}
+
+func (c *redirectChild) retarget(ctx context.Context, e *Env, target string, version int64) error {
+	r := c.race
+	next, err := r.replaceBridge(ctx, e, target, r.committed.ConflictToken)
+	if err != nil {
+		return fmt.Errorf("replace bridge target with %s: %w", target, err)
+	}
+	if len(next.GetConflictToken()) == 0 || bytes.Equal(next.ConflictToken, r.committed.ConflictToken) {
+		return errors.New("replacement did not advance token")
+	}
+	r.committed = next
+	if err := r.checkEdges(ctx, e, map[string]string{r.winner: "bridge", "bridge": target}); err != nil {
+		return err
+	}
+	return c.propagated(ctx, version, true)
+}
+
 func (r *assignmentRace) removeBridge(ctx context.Context, e *Env) error {
 	previous := r.committed.ConflictToken
 	next, err := r.redirect(ctx, e, "bridge", "")
