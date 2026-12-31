@@ -230,6 +230,13 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 				if err := send(bad); status.Code(err) != codes.InvalidArgument {
 					return fmt.Errorf("expected changed outgoing UUID rejection: %v", err)
 				}
+				if tail == "signal-mixed" {
+					bad.SignalInfos[10].RequestId = state.SignalInfos[11].RequestId
+					bad.SignalInfos[11].RequestId = state.SignalInfos[10].RequestId
+					if err := send(bad); status.Code(err) != codes.InvalidArgument {
+						return fmt.Errorf("expected swapped outgoing UUID rejection: %v", err)
+					}
+				}
 			}
 			if err := send(state); err != nil {
 				return err
