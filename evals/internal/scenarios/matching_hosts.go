@@ -507,6 +507,9 @@ func (e *Env) deliverWithOverlap(ctx context.Context, name string, runs []client
 			}
 			switch ev.EventType {
 			case enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT, enums.EVENT_TYPE_WORKFLOW_TASK_FAILED, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
+				if e.drainPolls != nil {
+					fmt.Println("drain event", dispatchKey(run.GetRunID()), ev.EventId, ev.EventType, ev.EventTime.AsTime().UnixNano())
+				}
 				fmt.Println("dispatch history", dispatchKey(run.GetID()), dispatchKey(run.GetRunID()), ev.EventId, ev.EventType, ev.GetWorkflowTaskScheduledEventAttributes().GetAttempt(), ev.GetWorkflowTaskStartedEventAttributes().GetScheduledEventId(), ev.GetWorkflowTaskTimedOutEventAttributes().GetScheduledEventId(), ev.GetWorkflowTaskCompletedEventAttributes().GetScheduledEventId())
 			}
 		}

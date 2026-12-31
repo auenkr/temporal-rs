@@ -25,8 +25,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Record only successful public poll responses carrying a task. History may
-// have recorded a start even when the response never reached the SDK.
+// Join successful public polls and the direct survivor retry with their
+// completion calls. A recorded History start may have no poll receipt.
 type drainReceipts struct {
 	mu     sync.Mutex
 	starts map[string][]int64
@@ -95,7 +95,7 @@ func (d *drainReceipts) intercept(ctx context.Context, method string, req, reply
 	if err == nil && len(task.GetTaskToken()) != 0 {
 		id := task.GetWorkflowExecution().GetRunId()
 		d.record(task.TaskToken, id, task.StartedEventId, start)
-		fmt.Println("SDK poll receipt", dispatchKey(id), task.StartedEventId, task.Attempt, poll.GetTaskQueue().GetKind(), dispatchKey(poll.WorkerInstanceKey))
+		fmt.Println("SDK poll receipt", dispatchKey(id), task.StartedEventId, task.Attempt, poll.GetTaskQueue().GetKind(), dispatchKey(poll.WorkerInstanceKey), start.UnixNano(), time.Now().UnixNano())
 	}
 	return err
 }
