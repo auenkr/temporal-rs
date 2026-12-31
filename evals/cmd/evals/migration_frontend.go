@@ -25,7 +25,7 @@ import (
 )
 
 // Capture page one from each live Frontend and resume it on the other.
-// History, Matching, Worker and the visibility database stay in place.
+// Optional History swaps use the Go Frontend for the membership barrier.
 func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" ||
 		os.Getenv("DBNAME") != "temporal_business_ids" || os.Getenv("VISIBILITY_DBNAME") != "temporal_visibility_business_ids" {
@@ -45,14 +45,30 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 	defer tick.Stop()
 	for phase, impl := range []string{cluster.Go, cluster.Rust, cluster.Go} {
 		if phase > 0 {
-			before := c.PIDs()
-			if err := c.SwapNamespaceFrontend(ctx, impl); err != nil {
-				return err
+			roles := []string{"frontend"}
+			if os.Getenv("MIGRATION_HISTORY") == "true" {
+				roles = []string{"history", "frontend"}
+				if impl == cluster.Go {
+					slices.Reverse(roles)
+				}
 			}
-			after := c.PIDs()
-			for service, pid := range before {
-				if (service == "frontend") != (after[service] != pid) {
-					return fmt.Errorf("unexpected process change %v -> %v", before, after)
+			for _, role := range roles {
+				before := c.PIDs()
+				swap := c.SwapNamespaceFrontend
+				if role == "history" {
+					swap = c.SwapHistory
+				}
+				if err := swap(ctx, impl); err != nil {
+					return fmt.Errorf("migration %s to %s: %w", role, impl, err)
+				}
+				after := c.PIDs()
+				for service, pid := range before {
+					if after[service] == 0 || (service == role) != (after[service] != pid) {
+						return fmt.Errorf("unexpected process change %v -> %v", before, after)
+					}
+				}
+				if role == "history" {
+					fmt.Printf("Migration History handoff to=%s pid=%d->%d\n", impl, before[role], after[role])
 				}
 			}
 		}

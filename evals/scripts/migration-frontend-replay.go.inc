@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/protobuf/proto"
 )
 
 const captureQuery = "WorkflowType = 'MigrationSeed'"
@@ -313,6 +314,18 @@ func TestMigrationHistoryReplay(t *testing.T) {
 				require.Equal(t, "MigrationSeed", start.GetWorkflowType().GetName())
 				end := events[len(events)-1].GetWorkflowExecutionTerminatedEventAttributes()
 				require.Equal(t, "migration fixture", end.GetReason())
+				if os.Getenv("MIGRATION_HISTORY") == "true" {
+					data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(&historypb.History{Events: events})
+					require.NoError(t, err)
+					path := filepath.Join(dir, "go-control-"+target.RunID+".pb")
+					if in.Direction == "retry-go-go" {
+						require.NoError(t, os.WriteFile(path, data, 0600))
+					} else {
+						control, err := os.ReadFile(path)
+						require.NoError(t, err)
+						require.Equal(t, control, data, "target history changed for %s", target.RunID)
+					}
+				}
 				t.Logf("Migration target history verified %s workflow=%s run=%s events=%d", in.Direction, target.BusinessID, target.RunID, len(events))
 			}
 			require.Len(t, seen, 6)
