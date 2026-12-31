@@ -44,6 +44,9 @@ func commitGate() bool {
 func installWriteGate(ctx context.Context, trigger string) error {
 	afterSleep := "RAISE EXCEPTION 'fixture rolled back checkpoint';"
 	create := "CREATE TRIGGER block_checkpoint BEFORE "
+	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "continue-rollback" {
+		create = "CREATE TRIGGER block_checkpoint AFTER "
+	}
 	if commitGate() {
 		create = "CREATE CONSTRAINT TRIGGER block_checkpoint AFTER "
 		trigger = strings.Replace(trigger, "FOR EACH ROW", "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW", 1)
@@ -365,16 +368,18 @@ FROM ident`, run.RunId, run.WorkflowId)
 				query := fmt.Sprintf(`WITH ids AS (SELECT decode(replace('%s','-',''),'hex') AS prev, decode(replace('%s','-',''),'hex') AS succ)
 SELECT (SELECT count(*) FROM history_node WHERE tree_id=prev AND node_id=4),
  (SELECT count(*) FROM history_tree WHERE tree_id=succ),
- (SELECT count(*) FROM history_node WHERE tree_id=succ),
+ (SELECT coalesce(string_agg(node_id::text, ',' ORDER BY node_id),'none') FROM history_node WHERE tree_id=succ),
  (SELECT next_event_id FROM executions WHERE run_id=prev),
- (SELECT count(*) FROM executions WHERE run_id=succ AND next_event_id=3),
+ coalesce((SELECT next_event_id FROM executions WHERE run_id=succ),0),
  (SELECT CASE run_id WHEN prev THEN 'old' WHEN succ THEN 'new' ELSE 'other' END FROM current_executions WHERE workflow_id='%s'),
  (SELECT deadlocks FROM pg_stat_database WHERE datname=current_database())
 FROM ids`, run.RunId, nextID, run.WorkflowId)
-				const published = "1|1|1|6|1|new|0"
-				before := "0|0|0|4|0|old|0"
+				// The linked batch contains only the start. The next task
+				// schedules the successor's workflow task in its own node.
+				const published = "1|1|1,2|6|3|new|0"
+				before := "0|0|none|4|0|old|0"
 				if commit && os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
-					before = published
+					before = "1|1|1|6|2|new|0"
 				}
 				if err := awaitRestoreFor(ctx, 20*time.Second, "continuation takeover", func(call context.Context) error {
 					if _, err := read(call, owner, run); err != nil {
@@ -393,14 +398,14 @@ FROM ids`, run.RunId, nextID, run.WorkflowId)
 				if err != nil || rows != before || out.ack.Load() != 0 {
 					return fmt.Errorf("unexpected continuation state %s: %v", rows, err)
 				}
-				replay := &adminRound{ctx: ctx, workflow: run.WorkflowId, ready: make(chan struct{}), done: make(chan error, 1)}
+				replay := &adminRound{ctx: ctx, workflow: run.WorkflowId, successor: nextID, ready: make(chan struct{}), done: make(chan error, 1)}
 				replay.continueRun.Store(run)
 				if err := open(relay.adminRounds, replay); err != nil {
 					return err
 				}
 				select {
 				case err := <-replay.done:
-					if out.last.Load() <= 0 || replay.last.Load() != out.last.Load() || replay.ack.Load() <= replay.last.Load() {
+					if out.last.Load() <= 0 || replay.startID.Load() != out.last.Load() || replay.last.Load() <= replay.startID.Load() || replay.ack.Load() <= replay.last.Load() {
 						return fmt.Errorf("continuation replay task=%d ack=%d: %v", replay.last.Load(), replay.ack.Load(), err)
 					}
 				case <-time.After(15 * time.Second):

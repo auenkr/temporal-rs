@@ -39,6 +39,7 @@ type adminRound struct {
 	scheduleRun atomic.Pointer[common.WorkflowExecution]
 	branchStart bool
 	continueRun atomic.Pointer[common.WorkflowExecution]
+	successor   string
 	lag         *heartbeatLag
 	tip         atomic.Int64
 	stopAtStart bool
@@ -245,6 +246,16 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 						next := event.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
 						if a.GetRunId() != run.RunId || event.Version != 1 || next == "" || next != a.GetNewRunId() || a.GetNewRunEvents() == nil {
 							return fmt.Errorf("unexpected continuation task=%d next=%s linked=%s", task.SourceTaskId, next, a.GetNewRunId())
+						}
+						if r.successor == "" {
+							r.last.Store(task.SourceTaskId)
+						} else if next != r.successor || !r.startID.CompareAndSwap(0, task.SourceTaskId) {
+							return fmt.Errorf("unexpected replayed continuation %s", next)
+						}
+					}
+					if r.successor != "" && a.GetRunId() == r.successor && event.EventId == 2 {
+						if event.GetWorkflowTaskScheduledEventAttributes() == nil || event.Version != 1 || r.startID.Load() <= 0 || task.SourceTaskId <= r.startID.Load() {
+							return fmt.Errorf("unexpected successor schedule %v", event)
 						}
 						r.last.Store(task.SourceTaskId)
 					}
