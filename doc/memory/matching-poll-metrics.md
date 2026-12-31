@@ -117,3 +117,38 @@ type. No service errors or additional dispatches appeared.
 These are separate processes on one runner with stable ownership during
 each round. The check does not cover process loss during a poll, unexpected
 failures, histogram boundaries, duration equality or OpenTelemetry export.
+
+## Graceful child drain and planned replacement
+
+[Focused run 53038004491](https://github.com/auenkr/temporal-rs/actions/runs/53038004491)
+passed at `7196de537b87d4497d440d57df3046d7caa70b49` with the same pinned
+Go and `matching_hosts` settings. The four starting pairs now produce 44
+snapshots. Filenames identify the original root and child even after rejoin.
+
+| Surviving root | Departing child | Replacement |
+| --- | --- | --- |
+| Go | Go | Go |
+| Go | Rust | Go |
+| Rust | Go | Rust |
+| Rust | Rust | Go |
+
+Phase 4 starts one empty workflow poll and one empty activity poll on child
+1. Both must still be pending after distinct worker registrations and a
+fifth forwarding receipt per type at root 0. SIGTERM must exit cleanly and
+both RPCs must return empty OK with at least five seconds left on their
+45-second deadline. Frontend and History must see one owner. Only the root
+is scraped after exit. Each type gained one timeout, reaching three, and
+remained at two successes. CancelOutstandingWorkerPolls found zero residual
+waiters for each identity before replacement.
+
+Phase 5 verifies a changed PID and the expected executable on the same
+ports. Frontend and History must see two hosts and both Matching resolvers
+must agree on the original queue's split for both task types. The new child
+also reported zero old waiters. Strict first-attempt workflow and activity
+receipts passed. Each root ended with six requests, six observations per
+handler histogram, three timeouts and three successes per type. The fresh
+child recorded one request and one forwarded dispatch per type.
+
+No runtime change was needed. This covers a planned child drain with a
+surviving root. It does not measure the departed child's final counters,
+root replacement, crashes or sticky polls.
