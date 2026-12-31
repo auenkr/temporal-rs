@@ -182,6 +182,9 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 		}); err != nil {
 			return fmt.Errorf("%s terminal visibility: %w", first, err)
 		}
+		if err := terminal.checkSignedDuration(ctx, firstAPI, ns, first); err != nil {
+			return err
+		}
 		if writer != "" {
 			if targets.raceCallbacks {
 				loser := targets
@@ -278,6 +281,9 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 			return fmt.Errorf("%s terminal visibility: %w", second, err)
 		}
 		if err := terminal.compare(got); err != nil {
+			return err
+		}
+		if err := got.checkSignedDuration(ctx, secondAPI, ns, second); err != nil {
 			return err
 		}
 		if targets.raceCallbacks {
