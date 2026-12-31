@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use temporal_common::{
     error::ServiceError,
+    go::to_lower,
     log::tags,
     metrics::{Handler, Tag, defs},
     tqid,
@@ -350,11 +351,4 @@ impl Validator {
         }
         Ok(())
     }
-}
-
-/// Go's `strings.ToLower`, which maps each character to exactly one.
-fn to_lower(s: &str) -> String {
-    s.chars()
-        .map(|c| c.to_lowercase().next().unwrap_or(c))
-        .collect()
 }

@@ -109,6 +109,21 @@ async fn fills_in_defaults() {
 }
 
 #[tokio::test]
+async fn header_case_matches_go_at_the_normalized_size_limit() {
+    let settings = [(
+        keys::nexus_operation::MAX_OPERATION_HEADER_SIZE.key(),
+        Value::from(19),
+    )];
+    // "x-i" + "x-οσ" occupy nine bytes, plus two five-byte values.
+    let request = StartNexusOperationExecutionRequest {
+        nexus_header: header(&["X-İ", "X-ΟΣ"]),
+        ..start()
+    };
+    let normalized = sent(&settings, request).await;
+    assert_eq!(normalized.nexus_header, header(&["x-i", "x-οσ"]));
+}
+
+#[tokio::test]
 async fn limits_timeouts() {
     let max = keys::nexus_operation::MAX_OPERATION_SCHEDULE_TO_CLOSE_TIMEOUT.key();
     let max = [(max, Value::from("60s"))];
@@ -136,7 +151,7 @@ async fn limits_timeouts() {
 #[tokio::test]
 async fn rejects_invalid_requests() {
     type Change = fn(&mut StartNexusOperationExecutionRequest);
-    let rejected = Value::from(vec![Value::from("x-")]);
+    let rejected = Value::from(vec![Value::from("x-"), Value::from("İ-")]);
     let settings = [
         nexus_enabled(),
         vec![
@@ -158,7 +173,7 @@ async fn rejects_invalid_requests() {
     ]
     .concat();
     let (handler, standalone) = standalone_handler(&settings);
-    let cases: [(Change, &str); 14] = [
+    let cases: [(Change, &str); 17] = [
         (|r| r.operation_id.clear(), "operation_id is required"),
         (
             |r| r.operation_id = "a".repeat(21),
@@ -186,6 +201,18 @@ async fn rejects_invalid_requests() {
         (
             |r| r.nexus_header = header(&["Request-Timeout"]),
             "nexus_header contains a disallowed key: \"Request-Timeout\"",
+        ),
+        (
+            |r| r.nexus_header = header(&["Request-Tİmeout"]),
+            "nexus_header contains a disallowed key: \"Request-Tİmeout\"",
+        ),
+        (
+            |r| r.nexus_header = header(&["I-Test"]),
+            "nexus_header contains keys with a rejected prefix: [\"i-test\"]",
+        ),
+        (
+            |r| r.nexus_header = header(&["I-Test", "i-test"]),
+            "nexus_header contains keys with a rejected prefix: [\"i-test\"]",
         ),
         (
             |r| r.nexus_header = header(&["a-very-long-name-of-a-header"]),

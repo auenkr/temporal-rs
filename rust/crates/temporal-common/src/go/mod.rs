@@ -14,3 +14,11 @@ pub mod yaml;
 pub use duration::{Duration, ParseDurationError};
 pub use strconv::f64_to_i64;
 pub use value::{Time, Value};
+
+/// Go's strings.ToLower maps each rune independently, including dotted I
+/// and Greek sigma. Full-string Unicode casing can change header byte counts.
+pub fn to_lower(s: &str) -> String {
+    s.chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect()
+}
