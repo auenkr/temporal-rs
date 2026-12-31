@@ -147,80 +147,33 @@ func (p *launchProvider) guardResize(c net.Conn, owner, frame string) error {
 	return err
 }
 
-// One serialized provider owns this one target (demo/fixture). Reservation
-// advances the fence even before the intent has been applied.
+// Every Worker request repeats the original allocation using its real activity
+// identity. The simulated write independently locks and checks the target again.
 func (p *launchProvider) revisionResize(c net.Conn, owner, frame string) error {
-	path := p.root + ".demo-fixture"
-	state := struct {
-		Issued                   uint64
-		Desired, Size, AppliedBy string
-	}{Size: "2"}
-	data, err := os.ReadFile(path)
-	if err == nil {
-		if err = json.Unmarshal(data, &state); err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	if owner == "revision-status" {
-		_, err = fmt.Fprintln(c, state.Size)
-		return err
-	}
-	before := state.Size
-	result, reply := "commit", "ok"
-	var fields []string
-	if owner == "reserve" {
-		if frame != "7" && frame != "4" && frame != "2" {
-			return errors.New("invalid intent")
-		}
-		state.Issued++
-		state.Desired = frame
-		state.AppliedBy = ""
-		reply = fmt.Sprint(state.Issued)
-		result = "reserve-" + frame
-	} else {
-		raw, err := hex.DecodeString(frame)
-		if err != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 7 || fields[0] == "" || fields[2] == "" || fields[3] == "" {
-			return errors.New("invalid fenced request")
-		}
-		key, _ := json.Marshal(fields[:4])
-		switch {
-		case fields[3] == "miss-"+fields[4] && fields[5] == "1":
-			result = "dropped"
-		case fields[6] != fmt.Sprint(state.Issued):
-			result = "rejected"
-			reply = "stale revision"
-		case fields[4] != state.Desired || (state.AppliedBy != "" && state.AppliedBy != string(key)):
-			return errors.New("conflicting intent")
-		case state.AppliedBy != "":
-			result = "duplicate"
-		default:
-			state.Size = fields[4]
-			state.AppliedBy = string(key)
-		}
-	}
-	if result == "commit" || owner == "reserve" {
-		data, err = json.Marshal(state)
-		if err != nil {
-			return err
-		}
-		if err = os.WriteFile(path+".tmp", data, 0600); err != nil {
-			return err
-		}
-		if err = os.Rename(path+".tmp", path); err != nil {
-			return err
-		}
-	}
+ ctx,cancel:=context.WithTimeout(context.Background(),4*time.Second);defer cancel()
+ if owner=="revision-status" {
+ db,err:=resizeDB(ctx);if err!=nil{return err};defer db.Close(ctx)
+ var capacity string;if err=db.QueryRow(ctx,`SELECT capacity FROM eval_resize_targets WHERE target=$1`,resizeTarget).Scan(&capacity);err!=nil{return err};_,err=fmt.Fprintln(c,capacity);return err
+ }
+ raw,err:=hex.DecodeString(frame);var fields []string
+ if err!=nil||json.Unmarshal(raw,&fields)!=nil||len(fields)!=7||fields[0]==""||fields[2]==""||fields[3]==""{return errors.New("invalid fenced request")}
+ key:=resizeOperation(fields)
+ allocated,err:=resizeTransaction(ctx,resizeTarget,key,fields[4],nil);if err!=nil{return err}
+ if !allocated.Existing || fmt.Sprint(allocated.Revision)!=fields[6]{return errors.New("worker failed to recover original revision")}
+ a,err:=resizeTransaction(ctx,resizeTarget,key,fields[4],fields);if err!=nil{return err}
+ return recordRevision(c,owner,fields,a)
+}
+func recordRevision(c net.Conn,owner string,fields []string,a resizeAllocation)error{
 	f, err := os.OpenFile(filepath.Join(os.Getenv("RESULTS"), "resize-revision.tsv"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if _, err = fmt.Fprintf(f, "%d %s %v %s %s %s\n", state.Issued, owner, fields, before, state.Size, result); err != nil {
+	if _, err = fmt.Fprintf(f, "%d %s %v %s %s %s\n", a.Current, owner, fields, a.Before, a.After, a.Result); err != nil {
 		return err
 	}
-	if result == "dropped" {
+	reply:="ok";if a.Result=="rejected"{reply="stale revision"}
+ if a.Result == "dropped" || owner=="reserve" {
 		return nil
 	}
 	_, err = fmt.Fprintln(c, reply)
@@ -376,7 +329,8 @@ func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cl
 	}
 	resizeCase(t, ctx, c, servers, ns, p, guardOpts, true)
 	resizeCase(t, ctx, c, servers, ns, p, guardOpts, false)
-	resizeCase(t, ctx, c, servers, ns, p, revOpts, false)
+	setupResizeAllocator(t,ctx)
+ resizeCase(t, ctx, c, servers, ns, p, revOpts, false)
 }
 
 func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string, p *launchProvider, opts workflow.RegisterOptions, stale bool) {
@@ -400,18 +354,20 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 		prior, err = os.ReadFile(tracePath)
 		require.NoError(t, err)
 	}
-	reserve := func(r client.WorkflowRun, size string) {
-		rev, err := setRequest(p.endpoint, "reserve "+size)
-		require.NoError(t, err)
-		require.NotEmpty(t, rev)
-		require.NoError(t, c.SignalWorkflow(ctx, r.GetID(), r.GetRunID(), "revision", rev[:len(rev)-1]))
-	}
-	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize", WorkflowIDReusePolicy: e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: 2 * time.Minute}, opts.Name, stale)
+	reserve := func(r client.WorkflowRun, size,id string) {
+ key:=resizeOperation([]string{ns,r.GetID(),r.GetRunID(),id})
+ expected:=map[string]string{"miss-7":"1","miss-2":"4"}[id]
+ if expected!=""{restartAllocator(t,key,size,expected)}
+ a,err:=resizeTransaction(ctx,resizeTarget,key,size,nil);require.NoError(t,err);require.Equal(t,expected!="",a.Existing)
+ a.Result="reserve-"+size;require.NoError(t,recordRevision(nil,"reserve",nil,a))
+ require.NoError(t,c.SignalWorkflow(ctx,r.GetID(),r.GetRunID(),"revision",fmt.Sprint(a.Revision)))
+ }
+ run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize", WorkflowIDReusePolicy: e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: 2 * time.Minute}, opts.Name, stale)
 	require.NoError(t, err)
 	if fenced {
 		name = "resize-revision"
 		read = "revision-status fixture"
-		reserve(run, "7")
+		reserve(run, "7","miss-7")
 	}
 	status := func(size string) {
 		reply, err := setRequest(p.endpoint, read)
@@ -431,7 +387,7 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 			other, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize-newer", WorkflowIDReusePolicy: e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: time.Minute}, writerName, fenced)
 			require.NoError(t, err)
 			if fenced {
-				reserve(other, "4")
+				reserve(other, "4","write")
 			}
 			require.NoError(t, other.Get(ctx, nil))
 			status("4")
@@ -462,10 +418,10 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 				return err == nil && len(d.PendingActivities) == 0
 			}, 35*time.Second, 200*time.Millisecond)
 			status("4")
-			reserve(run, size)
+			reserve(run, size,"later-"+size)
 			if size == "7" {
 				require.Eventually(t, func() bool { reply, err := setRequest(p.endpoint, read); return err == nil && reply == "7\n" }, 20*time.Second, 200*time.Millisecond)
-				reserve(run, "2")
+				reserve(run, "2","miss-2")
 			}
 			return
 		}
