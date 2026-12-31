@@ -19,7 +19,7 @@ const ackParent = "temporal-sys-worker-deployment:provider"
 
 func outgoingBuild() string {
 	switch os.Getenv("DEPLOYMENT_LEGACY_SWITCH") {
-	case "current", "drain-deny", "drain-refresh", "drain-direct":
+	case "current", "drain-deny", "drain-refresh", "drain-direct", "drain-public-go", "drain-public-rust":
 		return "current"
 	}
 	return "build"

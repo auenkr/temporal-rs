@@ -5,7 +5,7 @@ on:
       legacy_switch:
         description: Compare Go and Rust revision-one ramp replacement and current reassignment
         type: choice
-        options: [none, both, ramp, current, current-equal, drainage, drained-delete]
+        options: [none, both, ramp, current, current-equal, drainage, drained-delete, public-drained-delete]
         default: none
       legacy_routing:
         description: Resume an existing revision-one ramp and verify the revision-two transition
@@ -54,8 +54,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        schedule: ${{ fromJSON((inputs.legacy_switch == 'drainage' || inputs.legacy_switch == 'drained-delete') && '["serial"]' || (inputs.equal_acks || inputs.legacy_switch == 'current-equal') && '["serial","collision"]' || '["normal"]') }}
-        role: ${{ fromJSON(inputs.legacy_switch == 'drained-delete' && '["drain-direct"]' || inputs.legacy_switch == 'drainage' && '["drain-deny","drain-refresh"]' || inputs.legacy_switch == 'both' && '["ramp","current"]' || (inputs.legacy_switch == 'current' || inputs.legacy_switch == 'current-equal') && '["current"]' || inputs.legacy_switch == 'ramp' && '["ramp"]' || '["none"]') }}
+        schedule: ${{ fromJSON((inputs.legacy_switch == 'public-drained-delete' || inputs.legacy_switch == 'drainage' || inputs.legacy_switch == 'drained-delete') && '["serial"]' || (inputs.equal_acks || inputs.legacy_switch == 'current-equal') && '["serial","collision"]' || '["normal"]') }}
+        role: ${{ fromJSON(inputs.legacy_switch == 'public-drained-delete' && '["drain-public-go","drain-public-rust"]' || inputs.legacy_switch == 'drained-delete' && '["drain-direct"]' || inputs.legacy_switch == 'drainage' && '["drain-deny","drain-refresh"]' || inputs.legacy_switch == 'both' && '["ramp","current"]' || (inputs.legacy_switch == 'current' || inputs.legacy_switch == 'current-equal') && '["current"]' || inputs.legacy_switch == 'ramp' && '["ramp"]' || '["none"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -89,7 +89,7 @@ jobs:
       DEPLOYMENT_CONTROLLER_RESTART: ${{ inputs.interrupt && '0' || '1' }}
       DEPLOYMENT_DELETE: '1'
       DEPLOYMENT_INTERRUPT: ${{ inputs.interrupt && '1' || '0' }}
-      DEPLOYMENT_PUBLIC_DELETE: ${{ (inputs.interrupt || inputs.public_delete) && '1' || '0' }}
+      DEPLOYMENT_PUBLIC_DELETE: ${{ (inputs.legacy_switch == 'public-drained-delete' || inputs.interrupt || inputs.public_delete) && '1' || '0' }}
       EVALS_SCENARIO: deployment_provider
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
@@ -163,7 +163,9 @@ jobs:
             if [[ "$DEPLOYMENT_LEGACY_ROUTING" == 1 ]]; then
               if [[ "$DEPLOYMENT_LEGACY_SWITCH" != none ]]; then
                 if [[ "$DEPLOYMENT_LEGACY_SWITCH" == drain-* ]]; then
-                  if [[ "$DEPLOYMENT_LEGACY_SWITCH" == drain-direct ]]; then
+                  if [[ "$DEPLOYMENT_LEGACY_SWITCH" == drain-public-* ]]; then
+                    grep -F "verified legacy public deletion owner=$impl frontend=$frontend revision=1 protected=next,build retry=unchanged" "$RESULTS/provider.log"
+                  elif [[ "$DEPLOYMENT_LEGACY_SWITCH" == drain-direct ]]; then
                     grep -F "verified direct legacy deletion owner=$impl revision=1 protected=next,build" "$RESULTS/provider.log"
                   else
                     grep -F "verified legacy drainage owner=$impl role=$DEPLOYMENT_LEGACY_SWITCH pins=1,0 evicted=current protected=next,build" "$RESULTS/provider.log"
@@ -249,6 +251,12 @@ jobs:
             grep -oE 'verified (routing|membership|description|provider|deletion|controller|public|interruption) .*' "$RESULTS/provider.log" > "$RESULTS/outcome"
             diff -u "$root/go-go/outcome" "$RESULTS/outcome"
           }
+          if [[ "$DEPLOYMENT_LEGACY_SWITCH" == drain-public-* ]]; then
+            for impl in go rust; do
+              run_case "$impl" "${DEPLOYMENT_LEGACY_SWITCH#drain-public-}"
+            done
+            exit 0
+          fi
           for frontend in go rust; do
             if [[ "$frontend" == rust && "$DEPLOYMENT_LEGACY" == 1 ]]; then break; fi
             if [[ "$frontend" == rust && "$DEPLOYMENT_DEMOTION" == 1 ]]; then break; fi

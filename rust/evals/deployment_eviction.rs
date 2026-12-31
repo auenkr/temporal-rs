@@ -5,13 +5,17 @@ async fn replay_eviction_histories() {
     use temporal_proto::temporal::api::{common::v1::WorkflowExecution, history::v1::History};
 
     let root = std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap());
+    let frontend = match std::env::var("DEPLOYMENT_LEGACY_SWITCH").as_deref() {
+        Ok("drain-public-rust") => "rust",
+        _ => "go",
+    };
     for owner in ["go", "rust"] {
-        let namespace = std::fs::read_to_string(root.join(format!("{owner}-go/namespace"))).unwrap();
+        let namespace = std::fs::read_to_string(root.join(format!("{owner}-{frontend}/namespace"))).unwrap();
         let demotion = std::env::var("DEPLOYMENT_DEMOTION").as_deref() == Ok("1");
         let schedule = std::env::var("DEPLOYMENT_ACK_SCHEDULE").unwrap_or_default();
         let legacy = std::env::var("DEPLOYMENT_LEGACY").as_deref() == Ok("1");
         let routing_ids = if std::env::var("DEPLOYMENT_LEGACY_ROUTING").as_deref() == Ok("1") {
-            let ids = std::fs::read_to_string(root.join(format!("{owner}-go/routing-ids"))).unwrap();
+            let ids = std::fs::read_to_string(root.join(format!("{owner}-{frontend}/routing-ids"))).unwrap();
             assert!(ids.lines().count() >= 5);
             ids
         } else {
@@ -38,7 +42,7 @@ async fn replay_eviction_histories() {
         };
         for index in 0..count {
             let case = if legacy { "legacy" } else if demotion { "demotion" } else { "eviction" };
-            let path = root.join(format!("{owner}-go/{case}-{index}.pb"));
+            let path = root.join(format!("{owner}-{frontend}/{case}-{index}.pb"));
             let history = History::decode(std::fs::read(&path).unwrap().as_slice()).unwrap();
             let mut registry = Registry::new();
             // Recorded limit and demotion markers must win over both default getters.

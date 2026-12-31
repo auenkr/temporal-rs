@@ -183,6 +183,12 @@ func TestDeploymentProvider(t *testing.T) {
 	legacy := os.Getenv("DEPLOYMENT_LEGACY") == "1"
 	if legacy {
 		require.False(t, eviction || demotion || os.Getenv("DEPLOYMENT_INTERRUPT") == "1")
+		if strings.HasPrefix(os.Getenv("DEPLOYMENT_LEGACY_SWITCH"), "drain-public-") {
+			require.True(t, public)
+			require.Equal(t, "drain-public-"+frontend, os.Getenv("DEPLOYMENT_LEGACY_SWITCH"))
+			// Seed identical Go histories before selecting the deletion Frontend.
+			frontend = cluster.Go
+		}
 		require.Equal(t, cluster.Go, frontend)
 		config := filepath.Join(t.TempDir(), "legacy.yaml")
 		must(os.WriteFile(config, []byte(fmt.Sprintf("matching.deploymentWorkflowVersion:\n  - value: 1\n    constraints:\n      namespace: %s\n", target)), 0600))

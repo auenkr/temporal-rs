@@ -15,6 +15,7 @@ import (
 	common "go.temporal.io/api/common/v1"
 	e "go.temporal.io/api/enums/v1"
 	h "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
@@ -748,7 +749,13 @@ func legacyRegistration(build, queue string) *d.RegisterWorkerInWorkerDeployment
 func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, services map[string]string, owner, ns, nsID string, queues matching.MatchingServiceClient, families []string, state func() *d.WorkerDeploymentLocalState, update func(string, any, any)) {
 	t.Helper()
 	role := os.Getenv("DEPLOYMENT_LEGACY_SWITCH")
-	direct := role == "drain-direct"
+	public := strings.HasPrefix(role, "drain-public-")
+	direct := role == "drain-direct" || public
+	operator := "legacy-operator"
+	frontend := os.Getenv("FRONTEND_IMPL")
+	if public {
+		operator = "operator"
+	}
 	parent := wd.GenerateDeploymentWorkflowID("provider")
 	old := wd.GenerateVersionWorkflowID("provider", "current")
 	held, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
@@ -766,7 +773,7 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 	}
 	visible(1)
 	var result d.SetCurrentVersionResponse
-	update(wd.SetCurrentVersion, &d.SetCurrentVersionArgs{Version: "provider.next", Identity: "operator", ConflictToken: state().ConflictToken}, &result)
+	update(wd.SetCurrentVersion, &d.SetCurrentVersionArgs{Version: "provider.next", Identity: "routing-operator", ConflictToken: state().ConflictToken}, &result)
 	require.Equal(t, "provider.current", result.PreviousVersion)
 	const draining = e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING
 	const drained = e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED
@@ -863,12 +870,46 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 			}, 30*time.Second, time.Second)
 		}
 		takeover()
+		if public {
+			before := servers.PIDs()
+			if frontend == cluster.Rust {
+				require.NoError(t, servers.StopService("frontend"))
+				services["frontend"] = frontend
+				require.NoError(t, servers.StartService(ctx, "frontend"))
+				require.NotEqual(t, before["frontend"], servers.PIDs()["frontend"])
+			}
+			for _, service := range []string{"history", "matching", "worker"} {
+				require.Equal(t, before[service], servers.PIDs()[service])
+			}
+			path, err := verifiedExecutable(servers.PIDs()["frontend"], frontend)
+			require.NoError(t, err)
+			t.Logf("public legacy frontend=%s pid=%d binary=%s", frontend, servers.PIDs()["frontend"], path)
+			require.Eventually(t, func() bool {
+				_, err := c.DescribeWorkflowExecution(ctx, parent, directRuns[parent])
+				return err == nil
+			}, 30*time.Second, time.Second)
+		}
 		protected := state()
 		for _, key := range []string{"provider.next", "provider.build"} {
-			u, err := c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: parent, UpdateName: wd.DeleteVersion, WaitForStage: client.WorkflowUpdateStageCompleted,
-				Args: []any{&d.DeleteVersionArgs{Identity: "legacy-operator", Version: key}}})
-			if err == nil {
-				err = u.Get(ctx, nil)
+			var err error
+			if public {
+				id := wd.GenerateVersionWorkflowID("provider", strings.TrimPrefix(key, "provider."))
+				active := run(id)
+				err = deletePublicVersion(t, ctx, c, ns, "provider", key)
+				var denied *serviceerror.FailedPrecondition
+				require.ErrorAs(t, err, &denied)
+				desc, describeErr := c.DescribeWorkflowExecution(ctx, id, "")
+				require.NoError(t, describeErr)
+				require.Equal(t, active, desc.WorkflowExecutionInfo.Execution.RunId)
+				require.Equal(t, e.WORKFLOW_EXECUTION_STATUS_RUNNING, desc.WorkflowExecutionInfo.Status)
+				t.Logf("public legacy protected=%s reason=%s", key, denied.Message)
+			} else {
+				var u client.WorkflowUpdateHandle
+				u, err = c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: parent, UpdateName: wd.DeleteVersion, WaitForStage: client.WorkflowUpdateStageCompleted,
+					Args: []any{&d.DeleteVersionArgs{Identity: operator, Version: key}}})
+				if err == nil {
+					err = u.Get(ctx, nil)
+				}
 			}
 			require.ErrorContains(t, err, "current or ramping")
 			require.True(t, proto.Equal(protected, state()))
@@ -876,7 +917,11 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 		for id, cursor := range directRuns {
 			require.Equal(t, cursor, run(id))
 		}
-		update(wd.DeleteVersion, &d.DeleteVersionArgs{Identity: "legacy-operator", Version: "provider.current"}, nil)
+		if public {
+			require.NoError(t, deletePublicVersion(t, ctx, c, ns, "provider", "provider.current"))
+		} else {
+			update(wd.DeleteVersion, &d.DeleteVersionArgs{Identity: operator, Version: "provider.current"}, nil)
+		}
 	} else {
 		update(wd.RegisterWorkerInWorkerDeployment, legacyRegistration("after-drain", "after-drain"), nil)
 	}
@@ -884,7 +929,23 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 	check(e.WORKER_DEPLOYMENT_VERSION_STATUS_UNSPECIFIED)
 	require.NotContains(t, state().Versions, "provider.current")
 	if direct {
-		require.Equal(t, "legacy-operator", state().LastModifierIdentity)
+		require.Equal(t, operator, state().LastModifierIdentity)
+		if public {
+			closed := func() int64 {
+				desc, err := c.DescribeWorkflowExecution(ctx, old, "")
+				require.NoError(t, err)
+				info := desc.WorkflowExecutionInfo
+				require.Equal(t, e.WORKFLOW_EXECUTION_STATUS_COMPLETED, info.Status)
+				require.Equal(t, directRuns[old], info.Execution.RunId)
+				return info.HistoryLength
+			}
+			length := closed()
+			snapshot := state()
+			require.NoError(t, deletePublicVersion(t, ctx, c, ns, "provider", "provider.current"))
+			require.Equal(t, length, closed())
+			require.True(t, proto.Equal(snapshot, state()))
+			check(e.WORKER_DEPLOYMENT_VERSION_STATUS_UNSPECIFIED)
+		}
 	} else {
 		require.Contains(t, state().Versions, "provider.after-drain")
 		require.Eventually(t, func() bool {
@@ -906,7 +967,7 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 				var args d.WorkerDeploymentWorkflowArgs
 				require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(hist.Events[0].GetWorkflowExecutionStartedEventAttributes().Input, &args))
 				if direct {
-					return rev == 2 && next == "" && args.State.Versions["provider.current"] == nil && args.State.LastModifierIdentity == "legacy-operator"
+					return rev == 2 && next == "" && args.State.Versions["provider.current"] == nil && args.State.LastModifierIdentity == operator
 				}
 				return rev == 2 && next == "" && args.State.Versions["provider.after-drain"] != nil
 			}, 30*time.Second, time.Second)
@@ -931,7 +992,7 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
 						require.Equal(t, "provider.current", req.Version)
 						if isDirect {
-							require.Equal(t, "legacy-operator", req.Identity)
+							require.Equal(t, operator, req.Identity)
 							require.True(t, req.AsyncPropagation)
 						} else {
 							require.Equal(t, "try-delete-for-add-version", req.Identity)
@@ -1002,6 +1063,10 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "routing-ids"), []byte(strings.Join(manifest, "\n")+"\n"), 0600))
 	if direct {
 		require.Empty(t, directRuns)
+		if public {
+			t.Logf("verified legacy public deletion owner=%s frontend=%s revision=1 protected=next,build retry=unchanged histories=%d", owner, frontend, len(manifest))
+			return
+		}
 		t.Logf("verified direct legacy deletion owner=%s revision=1 protected=next,build histories=%d", owner, len(manifest))
 		return
 	}
