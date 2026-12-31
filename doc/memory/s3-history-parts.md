@@ -44,3 +44,41 @@ and requires object read access. Rust still loads source history in memory.
 No checkpoint work was included. The shifted case exercises Rust resuming
 Go, since pinned Go's existing-key logic remains unchanged. No live S3
 bucket or concurrent mutation was tested.
+
+## Persisted S3 iterator handoff
+
+`HistoryProvider::archive_with_progress` accepts an optional `HistoryProgress`
+scoped by the caller to a single upload, like Go's `ArchiveFeatureCatalog`.
+The existing `archive` call supplies no manager. The fixture persists JSON
+in temporary files between processes. Production heartbeat transport and
+persistence remain the caller's responsibility. No extra S3 key is created.
+
+`BatchIdx` is the next zero-based object index. `IteratorState` is standard
+padded base64 of JSON containing `NextEventID` and `FinishedIteration`.
+Go sets the terminal event cursor to zero. This differs from the reader's
+pagination token. The fixture checks byte equality at interruption, then
+uses the Go iterator to resume Rust and checks that Go reads no source
+pages after completion.
+
+A checkpoint has no source identity or content hash. Rust loads the full
+source once per attempt and directly GETs the indicated prefix, checking
+all headers and batches. It resumes HEAD checks beyond that prefix. A
+missing key resets the hint and goes through normal part construction.
+Malformed state falls back to ordinary discovery. A stale four-part hint
+on a single short part causes GETs for 0 and 1, then reconstruction from
+the actual first boundary. Changing TaskId in the first part still fails
+before another PUT. This safety check is specific to the Rust writer.
+
+| Layout | Rust source batches on retry | Rust prefix GETs | Rust remaining HEADs | Go retry MinEventID calls including EOF |
+| --- | ---: | ---: | ---: | --- |
+| 2,2,1 | 5 | 1 | 2 | 3,5,6 |
+| 2,1,1,1,1 | 6 | 4 | 1 | 6,7 |
+
+The Go mock returns the remaining suffix for each successful call, so it
+can return the same batch more than once. Rust saves one or four HEADs
+respectively and saves no source reads. A completed Rust retry checks all
+three or five objects again with GET and zero HEADs. No live storage,
+concurrent mutation, or real activity heartbeat service was exercised.
+
+[Focused run 53051825457](https://github.com/auenkr/temporal-rs/actions/runs/53051825457)
+passed at 771d52f42 with both handoff directions and completed retries.
