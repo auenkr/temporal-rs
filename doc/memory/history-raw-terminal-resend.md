@@ -144,3 +144,38 @@ The controller, reverse relay, Frontends, supporting services and disposable
 PostgreSQL databases stay live. This exercises loss of all forward relay and
 History process memory, not a full infrastructure outage. No Rust change
 was indicated.
+
+## Both relays replaced and reverse readiness measured independently
+
+[Focused Actions 53054109850](https://github.com/auenkr/temporal-rs/actions/runs/53054109850)
+passed at `775adbf3e` from `52aa6ae83`. Select `both_relays` on the manual
+workflow. Each lane killed and reaped both History processes and both relay
+processes twice before launching replacements. Both relays bind their
+original addresses with new upstream connections. The controller clears
+reverse task and acknowledgement observations before each new process.
+The relays receive direction, address and a release byte, never prior task
+IDs, pages or watermarks. The controller and Frontends remain live.
+
+Forward recovery does not prove reverse readiness. In this retry and
+termination scenario, with no cancellation test, the first forward retry
+arrived before any reverse acknowledgement on both replacement Go control
+relays and the last mixed relay. Each subsequently sent a positive shard 1
+acknowledgement. At failback both lanes still lagged the reverse termination.
+Require the observed reverse task, a successfully forwarded acknowledgement
+past it, a covering persisted standby reader and exact three-event history.
+A one-shot check at failback can race normal delivery even on pinned Go.
+
+- Go reverse PIDs 6844, 7157 and 7294. At failback 3145728 was below task
+  3145791. Wire and persisted positions later reached 3145792.
+- Mixed reverse PIDs 6721, 6995 and 7121. At failback 3145759 was below
+  task 3145764. Wire and persisted positions later reached 3145773.
+- Both lanes rediscovered forward task 1048620 in all three generations.
+  Go stayed at 1048620. Mixed offline positions were 1048596 and the final
+  gated sample was 1048606. No forward acknowledgement covered the task
+  early. Each lane made six fetches, checked next event 3 and version tip 2
+  on every receiver, and verified linked histories and mutable state after
+  two duplicate deliveries. Recovered forward wire/persisted positions were
+  3145748/3145728 on Go and 3145740/3145739 on mixed.
+
+The timing difference calls for an explicit fixture wait. No Rust service
+change was indicated. The temporary branch push trigger was removed.

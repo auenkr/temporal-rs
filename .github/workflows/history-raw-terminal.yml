@@ -1,11 +1,13 @@
 name: History early terminal resend
 on:
-  push:
-    branches: [t3/appointy-history-reverse-pagination]
   workflow_dispatch:
     inputs:
+      both_relays:
+        description: Replace both relays during joint History downtime (takes precedence)
+        type: boolean
+        default: false
       relay_restart:
-        description: Replace the forward relay during joint History downtime (takes precedence)
+        description: Replace the forward relay during joint History downtime
         type: boolean
         default: false
       joint_downtime:
@@ -28,4 +30,4 @@ jobs:
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
-      fixture: raw-terminal-restart-source-joint-relays
+      fixture: ${{ inputs.both_relays && 'raw-terminal-restart-source-joint-relays' || inputs.relay_restart && 'raw-terminal-restart-source-joint-relay' || inputs.joint_downtime && 'raw-terminal-restart-source-joint' || inputs.restart && inputs.source_restart && 'raw-terminal-restart-source' || inputs.restart && 'raw-terminal-restart' || 'raw-terminal' }}
