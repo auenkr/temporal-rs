@@ -491,6 +491,15 @@ impl WorkflowApi {
                             .ok_or_else(|| Error::internal("missing version history"))?,
                     )?;
                     let overlap = (next - 1).min(last.event_id);
+                    if !direct
+                        && task.base_execution_info.is_none()
+                        && let Some(sibling) =
+                            completion::replayed_update(state, local_branch, &history, &batches)
+                    {
+                        let proof =
+                            backfill::verify_stored_batches(shard.as_ref(), sibling, &batches);
+                        return Box::pin(proof).await;
+                    }
                     let lca = version_history::item(overlap, state.event_version(overlap)?);
                     if !version_history::contains_item(&history, &lca)
                         || version_history::copy_until_lca(local_branch, &lca)?.items
