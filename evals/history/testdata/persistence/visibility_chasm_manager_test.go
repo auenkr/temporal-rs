@@ -82,7 +82,7 @@ func TestRustMySQLChasmManager(t *testing.T) {
 			run := uuid.NewString()
 			base := &manager.VisibilityRequestBase{
 				NamespaceID: ns, Namespace: namespace.Name("namespace-" + ns.String()),
-				Execution: &commonpb.WorkflowExecution{WorkflowId: name, RunId: run},
+				Execution:        &commonpb.WorkflowExecution{WorkflowId: name, RunId: run},
 				WorkflowTypeName: "record", TaskQueue: "queue", StartTime: start, ExecutionTime: start,
 				Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
 			}
@@ -98,7 +98,7 @@ func TestRustMySQLChasmManager(t *testing.T) {
 				&manager.RecordWorkflowExecutionStartedRequest{VisibilityRequestBase: &decoy}))
 
 			for step, e := range []struct {
-				task                     int64
+				task                    int64
 				label, match, projected string
 			}{
 				{30, "start", "start", "start"},

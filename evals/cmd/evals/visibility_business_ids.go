@@ -60,8 +60,8 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	}
 	workflow, err := goAPI.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
 		Namespace: ns, WorkflowId: "target-0", RequestId: uuid.NewString(),
-		WorkflowType: &commonpb.WorkflowType{Name: "BusinessIDControl"},
-		TaskQueue: &taskqueuepb.TaskQueue{Name: "unpolled-" + uuid.NewString()},
+		WorkflowType:             &commonpb.WorkflowType{Name: "BusinessIDControl"},
+		TaskQueue:                &taskqueuepb.TaskQueue{Name: "unpolled-" + uuid.NewString()},
 		WorkflowExecutionTimeout: durationpb.New(10 * time.Minute),
 	})
 	if err != nil {
