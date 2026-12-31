@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
@@ -26,6 +27,8 @@ func (c *Cluster) StartHistoryOffline(ctx context.Context, impl string, hold tim
 	pid := p.cmd.Process.Pid
 	observed := map[string]int{}
 	target := health["history"]
+	stopProbe := os.Getenv("ROLLING_STOP") == "1"
+	var requested time.Time
 	for time.Since(start) < hold {
 		probe, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		err := withConn(target.address, func(conn *grpc.ClientConn) error {
@@ -42,6 +45,18 @@ func (c *Cluster) StartHistoryOffline(ctx context.Context, impl string, hold tim
 		if observed["SERVING"] != 0 {
 			return fmt.Errorf("History served while PostgreSQL was down: %v", observed)
 		}
+		if stopProbe && requested.IsZero() && time.Since(start) >= 2*time.Second {
+			requested = time.Now()
+			select {
+			case <-p.done:
+				fmt.Printf("History exited before SIGTERM impl=%s\n", impl)
+			default:
+				if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+					return err
+				}
+				fmt.Printf("sent History SIGTERM impl=%s pid=%d\n", impl, pid)
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -52,7 +67,23 @@ func (c *Cluster) StartHistoryOffline(ctx context.Context, impl string, hold tim
 	select {
 	case <-p.done:
 		fmt.Printf("early exit code=%d after-ms=%d\n", p.cmd.ProcessState.ExitCode(), p.exited.Sub(start).Milliseconds())
+		if stopProbe {
+			if impl == Go {
+				if !p.exited.Before(requested) || p.cmd.ProcessState.ExitCode() != 1 {
+					return fmt.Errorf("expected Go schema failure before SIGTERM")
+				}
+			} else {
+				elapsed := p.exited.Sub(requested)
+				if elapsed < 0 || elapsed > 2*time.Second || !p.cmd.ProcessState.Success() {
+					return fmt.Errorf("unexpected Rust SIGTERM response %s after %v", p.cmd.ProcessState, elapsed)
+				}
+				fmt.Printf("clean History SIGTERM exit-us=%d\n", elapsed.Microseconds())
+			}
+		}
 	default:
+		if stopProbe {
+			return fmt.Errorf("History ignored SIGTERM while SQL was unavailable")
+		}
 		fmt.Println("early History still running at end of outage")
 	}
 	return nil
@@ -69,10 +100,13 @@ func (c *Cluster) FinishHistoryStartup(ctx context.Context) error {
 	restarted := false
 	if err := c.waitFor(ctx, c.probe); err != nil {
 		var exit *ExitError
-		if !errors.As(err, &exit) || exit.Service != "history" || exit.ExitCode <= 0 {
+		if !errors.As(err, &exit) || exit.Service != "history" {
 			return err
 		}
-		fmt.Printf("early History failed: %v\n", exit)
+		if exit.ExitCode <= 0 && !(exit.ExitCode == 0 && impl == Rust && os.Getenv("ROLLING_STOP") == "1") {
+			return err
+		}
+		fmt.Printf("early History exited: %v\n", exit)
 		delete(c.processes, "history")
 		if err := c.RecoverHistory(ctx, impl); err != nil {
 			return err
