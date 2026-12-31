@@ -196,8 +196,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
-	splitUpdate := tail == "update-split-success" || tail == "update-split-failure"
-	if splitUpdate || tail == "update-success" || tail == "update-failure" {
+	interrupted := tail == "update-interrupted" || tail == "update-split-interrupted"
+	splitUpdate := tail == "update-split-success" || tail == "update-split-failure" || tail == "update-split-interrupted"
+	if interrupted || splitUpdate || tail == "update-success" || tail == "update-failure" {
 		req := smokeStartRequest(name)
 		req.WorkflowId = shardOnePrefixed(ns, "update-snapshot-")
 		started, err := active.workflow.StartWorkflowExecution(local, req)
@@ -226,6 +227,16 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		outcome := &update.Outcome{Value: &update.Outcome_Success{Success: successorInput()}}
 		if strings.HasSuffix(tail, "-failure") {
 			reason := &failure.Failure{Message: run.RunId, FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "UpdateFailure", Details: successorInput()}}}
+			outcome.Value = &update.Outcome_Failure{Failure: reason}
+		}
+		if interrupted {
+			reason := &failure.Failure{
+				Message: "Workflow Update failed because the Workflow completed before the Update completed.",
+				Source:  "Server",
+				FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{
+					Type: "AcceptedUpdateCompletedWorkflow", NonRetryable: true,
+				}},
+			}
 			outcome.Value = &update.Outcome_Failure{Failure: reason}
 		}
 		completionID, batchID := int64(6), int64(4)
@@ -259,6 +270,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				reply = &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: next.TaskToken}
 				completionID, batchID = 9, 8
 			}
+			if interrupted {
+				break
+			}
 		}
 		reply.Commands = append(reply.Commands, &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
 			Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}})
@@ -266,7 +280,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			return fmt.Errorf("complete snapshot update: %w", err)
 		}
 		events, err := fullLocalHistory(local, active.workflow, name, run)
-		if err != nil || int64(len(events.GetEvents())) != completionID+1 || events.Events[completionID].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != batchID {
+		closeID := completionID + 1
+		if interrupted {
+			closeID--
+		}
+		if err != nil || int64(len(events.GetEvents())) != closeID || events.Events[closeID-1].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != batchID {
 			return fmt.Errorf("unexpected update history: %v %v", events, err)
 		}
 		if splitUpdate {
@@ -276,16 +294,37 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			}
 		}
 		accepted := events.Events[4].GetWorkflowExecutionUpdateAcceptedEventAttributes()
-		completed := events.Events[completionID-1].GetWorkflowExecutionUpdateCompletedEventAttributes()
-		if accepted.GetProtocolInstanceId() != id || !proto.Equal(accepted.AcceptedRequest, input) || accepted.AcceptedRequestSequencingEventId != 2 ||
-			completed.GetAcceptedEventId() != 5 || !proto.Equal(completed.Meta, input.Meta) || !proto.Equal(completed.Outcome, outcome) {
-			return fmt.Errorf("update links: %v %v", accepted, completed)
+		if accepted.GetProtocolInstanceId() != id || !proto.Equal(accepted.AcceptedRequest, input) || accepted.AcceptedRequestSequencingEventId != 2 {
+			return fmt.Errorf("update acceptance: %v", accepted)
+		}
+		if !interrupted {
+			completed := events.Events[completionID-1].GetWorkflowExecutionUpdateCompletedEventAttributes()
+			if completed.GetAcceptedEventId() != 5 || !proto.Equal(completed.Meta, input.Meta) || !proto.Equal(completed.Outcome, outcome) {
+				return fmt.Errorf("update completion: %v", completed)
+			}
 		}
 		state, err := read(ctx, source, run)
 		info := state.GetExecutionInfo()
-		ptr := info.GetUpdateInfos()[id].GetCompletion()
-		if err != nil || info.GetUpdateCount() != 1 || len(info.UpdateInfos) != 1 || ptr.GetEventId() != completionID || ptr.GetEventBatchId() != batchID {
-			return fmt.Errorf("invalid update pointer: %v %v", ptr, err)
+		entry := info.GetUpdateInfos()[id]
+		ptr := entry.GetCompletion()
+		valid := ptr.GetEventId() == completionID && ptr.GetEventBatchId() == batchID
+		if interrupted {
+			valid = ptr == nil && entry.GetAcceptance().GetEventId() == 5
+		}
+		if err != nil || info.GetUpdateCount() != 1 || len(info.UpdateInfos) != 1 || !valid {
+			return fmt.Errorf("invalid update pointer: %v %v", entry, err)
+		}
+		ref := &update.UpdateRef{WorkflowExecution: run, UpdateId: id}
+		checkPoll := func(client hs.HistoryServiceClient) error {
+			poll, err := client.PollWorkflowExecutionUpdate(ctx, &hs.PollWorkflowExecutionUpdateRequest{NamespaceId: ns, Request: &wf.PollWorkflowExecutionUpdateRequest{Namespace: name, UpdateRef: ref}})
+			result := poll.GetResponse()
+			if err != nil || result.GetStage() != enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED || !proto.Equal(result.UpdateRef, ref) || !proto.Equal(result.Outcome, outcome) {
+				return fmt.Errorf("update outcome: %v %v", result, err)
+			}
+			return nil
+		}
+		if err := checkPoll(source); err != nil {
+			return fmt.Errorf("active: %w", err)
 		}
 		peers := os.Getenv("RESTORE_RUST_PEERS")
 		rust := peers == "receiver" || peers == "sender-rust"
@@ -293,12 +332,25 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		if splitUpdate {
 			wrongBatch = 4
 		}
+		corruptPointer := func(bad *pb.WorkflowExecutionInfo) {
+			if interrupted {
+				bad.UpdateInfos[id].Value = &pb.UpdateInfo_Completion{Completion: &pb.UpdateCompletionInfo{EventId: closeID, EventBatchId: batchID}}
+			} else {
+				bad.UpdateInfos[id].GetCompletion().EventBatchId = wrongBatch
+			}
+		}
 		if rust {
 			for label, mutate := range map[string]func(*pb.WorkflowExecutionInfo){
 				"missing": func(bad *pb.WorkflowExecutionInfo) { delete(bad.UpdateInfos, id) },
 				"count":   func(bad *pb.WorkflowExecutionInfo) { bad.UpdateCount++ },
-				"event":   func(bad *pb.WorkflowExecutionInfo) { bad.UpdateInfos[id].GetCompletion().EventId-- },
-				"batch":   func(bad *pb.WorkflowExecutionInfo) { bad.UpdateInfos[id].GetCompletion().EventBatchId = wrongBatch },
+				"pointer": corruptPointer,
+				"event": func(bad *pb.WorkflowExecutionInfo) {
+					if interrupted {
+						bad.UpdateInfos[id].GetAcceptance().EventId--
+					} else {
+						bad.UpdateInfos[id].GetCompletion().EventId--
+					}
+				},
 				"identity": func(bad *pb.WorkflowExecutionInfo) {
 					bad.UpdateInfos[uuid.NewString()] = bad.UpdateInfos[id]
 					delete(bad.UpdateInfos, id)
@@ -315,11 +367,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			}
 		}
 		before := relay.stateReads.Load()
-		ref := &update.UpdateRef{WorkflowExecution: run, UpdateId: id}
 		for replay := range 2 {
 			if replay == 1 && rust {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
-				bad.ExecutionInfo.UpdateInfos[id].GetCompletion().EventBatchId = wrongBatch
+				corruptPointer(bad.ExecutionInfo)
 				if err := send(bad); status.Code(err) != codes.InvalidArgument {
 					return fmt.Errorf("expected changed update replay rejection: %v", err)
 				}
@@ -335,10 +386,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			if err != nil || got.GetUpdateCount() != 1 || len(got.UpdateInfos) != 1 || !proto.Equal(got.UpdateInfos[id], info.UpdateInfos[id]) || relay.stateReads.Load() != before+1 {
 				return fmt.Errorf("update replay mismatch: %v %v", got.GetUpdateInfos(), err)
 			}
-			poll, err := target.PollWorkflowExecutionUpdate(ctx, &hs.PollWorkflowExecutionUpdateRequest{NamespaceId: ns, Request: &wf.PollWorkflowExecutionUpdateRequest{Namespace: name, UpdateRef: ref}})
-			result := poll.GetResponse()
-			if err != nil || result.GetStage() != enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED || !proto.Equal(result.UpdateRef, ref) || !proto.Equal(result.Outcome, outcome) {
-				return fmt.Errorf("standby update outcome: %v %v", result, err)
+			if err := checkPoll(target); err != nil {
+				return fmt.Errorf("standby: %w", err)
 			}
 		}
 		missing := &update.UpdateRef{WorkflowExecution: run, UpdateId: uuid.NewString()}
@@ -354,7 +403,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				return fmt.Errorf("expected standby update write rejection: %v", err)
 			}
 		}
-		fmt.Printf("verified %s outcome and completion pointer across duplicate delivery\n", tail)
+		fmt.Printf("verified %s outcome and durable update pointer across duplicate delivery\n", tail)
 		return nil
 	}
 	timerTimeout := tail == "timer-timeout"
