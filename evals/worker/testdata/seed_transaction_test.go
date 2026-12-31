@@ -163,14 +163,14 @@ func crashSeedWriter(t *testing.T, ctx context.Context, c *cluster.Cluster, db *
 
 // PostgreSQL completes COMMIT normally. Only its CommandComplete frame and
 // subsequent replies are withheld from the original Matching connection.
-func loseSeedCommit(t *testing.T, ctx context.Context, c *cluster.Cluster, db *pgx.Conn, matching m.MatchingServiceClient, req *m.ApplyTaskQueueUserDataReplicationEventRequest, env []string, owner string, prior *p.TaskQueueUserData, held <-chan string, interrupt func()) (string, *pgx.Conn) {
+func loseSeedCommit(t *testing.T, ctx context.Context, c *cluster.Cluster, db *pgx.Conn, matching m.MatchingServiceClient, req *m.ApplyTaskQueueUserDataReplicationEventRequest, env []string, owner string, prior *p.TaskQueueUserData, held <-chan string, same bool, interrupt func()) (string, *pgx.Conn) {
 	t.Helper()
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	require.Equal(t, "temporal_glive_"+os.Getenv("GLOBAL_KIND"), db.Config().Database)
 	key := uuid.MustParse(req.NamespaceId)
 	require.Equal(t, "migration-seed-d", req.TaskQueue)
 	// The observer bypasses the relay in both cases.
-	durable := os.Getenv("SEED_SCOPE") == "durable"
+	durable := os.Getenv("SEED_SCOPE") == "durable" || os.Getenv("SEED_SCOPE")=="conflict"
 	if durable {
 		require.EqualValues(t, 55432, db.Config().Port)
 	} else {
@@ -254,7 +254,9 @@ func loseSeedCommit(t *testing.T, ctx context.Context, c *cluster.Cluster, db *p
 	_, err = db.Exec(ctx, "DROP TRIGGER seed_mark_commit ON task_queue_user_data; DROP FUNCTION seed_mark_commit()")
 	require.NoError(t, err)
 	next := map[string]string{"go": "rust", "rust": "go"}[owner]
-	require.NoError(t, c.StartMatchingReplacement(ctx, next, previous))
+	if same {next=owner}
+ t.Logf("Matching handoff %s to %s",owner,next)
+ require.NoError(t, c.StartMatchingReplacement(ctx, next, previous))
 	readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	got, err := matching.GetTaskQueueUserData(readCtx, &m.GetTaskQueueUserDataRequest{NamespaceId: req.NamespaceId, TaskQueue: req.TaskQueue, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW}, grpc.WaitForReady(true))
