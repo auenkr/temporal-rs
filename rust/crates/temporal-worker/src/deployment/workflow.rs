@@ -73,7 +73,12 @@ pub fn register(registry: &mut Registry, version: fn() -> i64) {
 }
 
 pub(crate) fn register_scoped(registry: &mut Registry, limit: ScopedSettings) {
-    register_parent_and_version(registry, || 2, DEFAULT_DRAINAGE, Some(limit));
+    let drainage = DrainageSettings {
+        // Pinned Go's namespace refresh default differs from the workflow fallback.
+        refresh_ns: || 180_000_000_000,
+        ..DEFAULT_DRAINAGE
+    };
+    register_parent_and_version(registry, || 2, drainage, Some(limit));
 }
 
 pub fn register_with_drainage(

@@ -20,7 +20,7 @@ use temporal_proto::temporal::server::api::{
     },
     matchingservice::v1::matching_service_server::MatchingService,
 };
-use temporal_worker_versioning::{Version, version};
+use temporal_worker_versioning::Version;
 use temporalio_client::Client;
 use temporalio_common::data_converters::RawValue;
 use temporalio_macros::activities;
@@ -329,11 +329,7 @@ impl VersionActivities {
     }
 }
 async fn pinned_count(client: &Client, version: Version) -> anyhow::Result<usize> {
-    let id = version::to_string_v32(Some(&version));
-    let query = format!(
-        "TemporalWorkerDeploymentVersion = '{}' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'",
-        id.replace('\'', "''")
-    );
+    let query = crate::deployment::pinned_query(&version);
     let response = client
         .count_workflows(query, Default::default())
         .await

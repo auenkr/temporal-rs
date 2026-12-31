@@ -6,7 +6,8 @@ async fn replay_eviction_histories() {
 
     let root = std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap());
     for owner in ["go", "rust"] {
-        for index in 0..3 {
+        let count = if std::env::var("DEPLOYMENT_INTERRUPT").as_deref() == Ok("1") { 4 } else { 3 };
+        for index in 0..count {
             let path = root.join(format!("{owner}-go/eviction-{index}.pb"));
             let history = History::decode(std::fs::read(&path).unwrap().as_slice()).unwrap();
             let mut registry = Registry::new();

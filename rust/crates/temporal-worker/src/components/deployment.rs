@@ -1,10 +1,48 @@
-//! Isolated startup probes only. A shared queue needs the full deployment activity set.
+//! Isolated deployment providers. A shared queue needs the full deployment activity set.
 use super::*;
 use crate::deployment::workflow::reads;
 use temporal_proto::temporal::server::api::deployment::v1::{
     StartWorkerDeploymentRequest, StartWorkerDeploymentVersionRequest,
 };
 use temporal_workflow::{ActivityContext, Error, value};
+
+pub(super) fn register_drainage(
+    registry: &mut Registry,
+    frontend: Arc<dyn WorkflowService>,
+    namespace: String,
+) {
+    use temporal_proto::temporal::api::{
+        deployment::v1::VersionDrainageInfo, enums::v1::VersionDrainageStatus,
+        workflowservice::v1::CountWorkflowExecutionsRequest,
+    };
+    registry.activity("GetVersionDrainageStatus", move |ctx, input| {
+        let frontend = frontend.clone();
+        let namespace = namespace.clone();
+        async move {
+            let version = value::to_message(value::first(input.as_ref()))
+                .map_err(|e| Error::application(e.to_string(), "InvalidArgument", true))?;
+            let request = tonic::Request::new(CountWorkflowExecutionsRequest {
+                namespace,
+                query: crate::deployment::pinned_query(&version),
+            });
+            let response = tokio::select! {
+                () = ctx.cancel.cancelled() => return Err(Error::canceled(None)),
+                result = frontend.count_workflow_executions(request) =>
+                    result.map_err(|e| Error::application(e.to_string(), "Internal", false))?,
+            };
+            let status = if response.into_inner().count == 0 {
+                VersionDrainageStatus::Drained
+            } else {
+                VersionDrainageStatus::Draining
+            };
+            Ok(Some(value::single(value::message(&VersionDrainageInfo {
+                status: status as i32,
+                last_changed_time: None,
+                last_checked_time: Some(std::time::SystemTime::now().into()),
+            }))))
+        }
+    });
+}
 
 /// Both start directions are mandatory. Providers must simulate the calls without creating deployments.
 #[async_trait]

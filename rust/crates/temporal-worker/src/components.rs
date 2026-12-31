@@ -353,6 +353,11 @@ impl NamespaceRuntime for Components {
                                 self.deployment_deletion,
                             );
                             if self.deployment_deletion {
+                                deployment::register_drainage(
+                                    &mut registry,
+                                    self.dependencies.frontend.clone(),
+                                    namespace.name().to_owned(),
+                                );
                                 workflow::pollers::register(
                                     &mut registry,
                                     matching.clone(),

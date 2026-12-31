@@ -163,7 +163,7 @@ func TestDeploymentProvider(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != db {
 		t.Fatal("requires disposable Actions PostgreSQL")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
 	defer cancel()
 	must := func(err error) {
 		t.Helper()

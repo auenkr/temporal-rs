@@ -166,6 +166,29 @@ func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *
 	require.ErrorContains(t, register("blocked"), "maximum number of versions (3)")
 	assertMembers("last", false)
 	membership("blocked", false)
+	want := []string{"provider.busy", "provider.old", "provider.busy", "provider.new", "provider.busy", "provider.last"}
+	if swap != nil {
+		require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, state().Versions["provider.last"].GetStatus())
+		membership("last", true)
+		naturalDrain(t, ctx, c, wd.GenerateVersionWorkflowID(name, "last"), replay)
+		require.Eventually(t, func() bool {
+			r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: "queue-last", TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
+			stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[name]
+			return err == nil && stored.GetVersions()["last"].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED
+		}, 30*time.Second, 250*time.Millisecond)
+		require.Eventually(t, func() bool {
+			return state().Versions["provider.last"].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED
+		}, 30*time.Second, time.Second)
+		assertMembers("last", false)
+		require.NoError(t, register("after-drain"))
+		closed("last")
+		membership("after-drain", true)
+		membership("busy", true)
+		check("provider-a", e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 2)
+		assertMembers("after-drain", false)
+		want = append(want, "provider.busy", "provider.last")
+		t.Log("verified natural drainage matching=drained evicted=last protected=current,busy")
+	}
 	var attempted []string
 	drainingDenied := false
 	replayed := 0
@@ -210,15 +233,74 @@ func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *
 		require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), fmt.Sprintf("eviction-%d.pb", replayed)), data, 0600))
 		replayed++
 	}
-	require.Equal(t, 3, replayed)
+	require.Equal(t, len(want)/2, replayed)
 	if swap != nil {
 		require.True(t, drainingDenied)
-		require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, state().Versions["provider.last"].GetStatus())
-		membership("last", true)
 		t.Log("verified eviction crash=mid-delete resumed=original-update draining=protected")
 	}
-	require.Equal(t, []string{"provider.busy", "provider.old", "provider.busy", "provider.new", "provider.busy", "provider.last"}, attempted)
-	t.Log("verified eviction limit=3 protected=ramping,current,pollers evicted=old,new replay=2")
+	require.Equal(t, want, attempted)
+	t.Logf("verified eviction limit=3 protected=ramping,current,pollers evicted=old,new replay=%d", replayed-1)
+}
+
+func naturalDrain(t *testing.T, ctx context.Context, c client.Client, id string, takeover func()) {
+	t.Helper()
+	var run string
+	var timer int64
+	require.Eventually(t, func() bool {
+		desc, err := c.DescribeWorkflowExecution(ctx, id, "")
+		require.NoError(t, err)
+		run = desc.WorkflowExecutionInfo.Execution.RunId
+		it := c.GetWorkflowHistory(ctx, id, run, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for it.HasNext() {
+			event, err := it.Next()
+			require.NoError(t, err)
+			if a := event.GetTimerStartedEventAttributes(); a != nil {
+				require.Greater(t, a.StartToFireTimeout.AsDuration(), 2*time.Minute)
+				timer = event.EventId
+			}
+			require.Nil(t, event.GetTimerFiredEventAttributes())
+			require.Nil(t, event.GetWorkflowExecutionContinuedAsNewEventAttributes())
+		}
+		return timer != 0
+	}, 30*time.Second, time.Second)
+	t.Logf("pending drainage timer run=%s event=%d", run, timer)
+	takeover()
+	wait, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+	it := c.GetWorkflowHistory(wait, id, run, true, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var fired, scheduled, started int64
+	for it.HasNext() {
+		event, err := it.Next()
+		require.NoError(t, err)
+		require.Nil(t, event.GetWorkflowTaskFailedEventAttributes())
+		if a := event.GetTimerFiredEventAttributes(); a != nil && a.StartedEventId == timer {
+			fired = event.EventId
+		}
+		if a := event.GetActivityTaskScheduledEventAttributes(); a != nil && a.ActivityType.Name == "GetVersionDrainageStatus" {
+			require.NotZero(t, fired)
+			require.Zero(t, scheduled)
+			var version d.WorkerDeploymentVersion
+			require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &version))
+			require.Equal(t, "provider", version.DeploymentName)
+			require.Equal(t, "last", version.BuildId)
+			scheduled = event.EventId
+		}
+		if a := event.GetActivityTaskStartedEventAttributes(); a != nil && a.ScheduledEventId == scheduled {
+			require.Equal(t, int32(1), a.Attempt)
+			started = event.EventId
+			t.Logf("drainage activity owner=%s attempt=%d", a.Identity, a.Attempt)
+		}
+		if a := event.GetActivityTaskCompletedEventAttributes(); a != nil && a.ScheduledEventId == scheduled {
+			require.NotZero(t, started)
+			require.Equal(t, started, a.StartedEventId)
+			var result deploymentpb.VersionDrainageInfo
+			require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Result, &result))
+			require.Equal(t, e.VERSION_DRAINAGE_STATUS_DRAINED, result.Status)
+			require.NotNil(t, result.LastCheckedTime)
+			return
+		}
+	}
+	t.Fatal("drainage run closed without a visibility result")
 }
 
 func stateFirstRun(t *testing.T, ctx context.Context, c client.Client, id string) string {

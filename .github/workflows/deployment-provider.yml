@@ -72,6 +72,7 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/{components/deployment,deployment}.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/deployment/workflow/{parent,creation}.rs
           rustfmt --edition 2024 --config skip_children=true crates/temporal-server/src/services/worker.rs crates/temporal-worker/src/{components,sdk,deployment/workflow,deployment/workflow/activities,deployment/workflow/pollers,deployment/workflow/version/compute}.rs
           git diff -- crates ../evals/worker/testdata > "$RESULTS/format.patch"
@@ -97,14 +98,17 @@ jobs:
             export VISIBILITY_DBNAME="${DBNAME}_visibility"
             mkdir -p "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-            ../bin/provider.test -test.v -test.timeout=7m -test.run '^TestDeploymentProvider$' | tee "$RESULTS/provider.log"
+            ../bin/provider.test -test.v -test.timeout=10m -test.run '^TestDeploymentProvider$' | tee "$RESULTS/provider.log"
             grep -F -- '--- PASS: TestDeploymentProvider' "$RESULTS/provider.log"
             if [[ "$DEPLOYMENT_EVICTION" == 1 ]]; then
+              local swaps=2
               if [[ "$DEPLOYMENT_INTERRUPT" == 1 ]]; then
+                swaps=3
+                grep -F 'verified natural drainage matching=drained evicted=last protected=current,busy' "$RESULTS/provider.log"
                 grep -F 'verified interruption accepted=true attempt=2 timeout=start_to_close completions=1' "$RESULTS/provider.log"
                 grep -F 'verified eviction crash=mid-delete resumed=original-update draining=protected' "$RESULTS/provider.log"
               fi
-              grep -F 'verified eviction limit=3 protected=ramping,current,pollers evicted=old,new replay=2' "$RESULTS/provider.log"
+              grep -F "verified eviction limit=3 protected=ramping,current,pollers evicted=old,new replay=$swaps" "$RESULTS/provider.log"
               return
             fi
             local spares=2 denials=2
@@ -134,14 +138,14 @@ jobs:
               run_case "$impl" "$frontend"
             done
           done
-      - name: Replay the six captured eviction histories with the Rust registry
+      - name: Replay captured eviction histories with the Rust registry
         if: inputs.eviction
         working-directory: rust
         run: |
           set -eo pipefail
           cat evals/deployment_eviction.rs >> crates/temporal-worker/src/deployment/workflow.rs
           cargo test -p temporal-worker --locked --features sdk --lib replay_eviction_histories -- --nocapture | tee "$RESULTS/replay.log"
-          test "$(grep -c '^replayed ' "$RESULTS/replay.log")" = 6
+          test "$(grep -c '^replayed ' "$RESULTS/replay.log")" = ${{ inputs.interrupt && 8 || 6 }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
