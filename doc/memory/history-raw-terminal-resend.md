@@ -179,3 +179,39 @@ A one-shot check at failback can race normal delivery even on pinned Go.
 
 The timing difference calls for an explicit fixture wait. No Rust service
 change was indicated. The temporary branch push trigger was removed.
+
+## Opt-in read-only reverse failback readiness
+
+[Focused Actions 53055080933](https://github.com/auenkr/temporal-rs/actions/runs/53055080933)
+passed at `a3d7c1be1` from `f5aafe549`. Select `failback_readiness` for the
+two-relay fixture with the extra readiness controls. `both_relays` alone
+retains the original immediate observation and subsequent comparison.
+
+Identify the reverse termination by successor run and source task ID on
+shard 1. Require a positive task ID, an acknowledgement from the current
+stream strictly past it, and a persisted reverse reader strictly past it.
+Read `global_standby.shards` with SELECT for queue 3, reader `1<<32|1`.
+A new stream gets a distinct observation object even if its relay reuses
+stream number 1. Discard late reports from older streams. Check identity
+again after the database read. This is an instantaneous observation and
+does not reserve ownership. Only the fixture controls delivery and relay
+lifetimes. The check never writes state or advances a watermark.
+
+The immediate failback samples still lagged. The fixture held delivery
+until it observed the target, rejected the original pre-outage stream,
+and waited on explicit coverage with the existing bounded condition helper.
+After coverage, stop and reap the reverse relay. The old acknowledgement
+and reader still cover the target numerically but readiness must be false.
+Reconnect with no injected cursor or task, require fresh coverage of the
+original target, and reject the old stream again.
+
+- Go target 3145745. Held ack and reader 3145728. Pre-outage ack 1048586.
+  Live coverage 3145746 was rejected after disconnect and accepted from
+  the new stream at the same position.
+- Mixed target 3145760. Held ack and reader 3145756. Pre-outage ack 1048580.
+  The same live, stale and reconnected checks passed at 3145762.
+
+Both lanes verified reverse history equality, forward gap safety, linked
+histories and mutable state after two duplicate deliveries. This check is
+specific to the isolated single-scope reader and does not alter runtime
+failback behavior. No cancellation suite or arbitrary delay was required.
