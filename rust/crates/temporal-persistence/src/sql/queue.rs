@@ -144,15 +144,9 @@ impl SqlQueue {
         let mut tx = self.db.begin(op).await.map_err(unavailable)?;
         let result = match tx
             .exec(
-                "UPDATE queue_metadata SET data = ?, data_encoding = ?, version = ? \
+                "UPDATE queue_metadata SET data = ?, data_encoding = ?, version = version + 1 \
                  WHERE queue_type = ? AND version = ?",
-                args![
-                    &blob.data,
-                    blob.encoding_type.as_str(),
-                    version + 1,
-                    queue_type,
-                    version
-                ],
+                args![&blob.data, blob.encoding_type.as_str(), queue_type, version],
             )
             .await
         {
