@@ -102,11 +102,12 @@ func (p *launchProvider) guardResize(c net.Conn, owner, frame string) error {
 		state.Size = frame
 	} else {
 		raw, err := hex.DecodeString(frame)
-		if err != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 6 || fields[0] == "" || fields[1] != "eval-resize" || fields[2] == "" || fields[3] == "" || (fields[4] != "7" && fields[4] != "2") {
+		if err != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 6 || fields[0] == "" || (fields[1] != "eval-resize" && fields[1]!="eval-resize-newer") || fields[2] == "" || fields[3] == "" || (fields[4] != "7" && fields[4] != "2" && fields[4]!="4") {
 			return errors.New("invalid guarded resize")
 		}
 		key, _ := json.Marshal(fields[:4])
-		if size, ok := state.Receipts[string(key)]; ok {
+		// Inject loss before the receipt lookup or any mutation.
+ if fields[3]=="miss-"+fields[4] && fields[5]=="1" {result="dropped"} else if size, ok := state.Receipts[string(key)]; ok {
 			if size != fields[4] {
 				return errors.New("conflicting receipt")
 			}
@@ -137,7 +138,7 @@ func (p *launchProvider) guardResize(c net.Conn, owner, frame string) error {
 		return err
 	}
 	// Fault selection only. Neither attempt nor the label controls deduplication.
-	if len(fields) == 6 && fields[3] == fields[4] && fields[5] == "1" {
+	if result=="dropped" || (len(fields) == 6 && fields[3] == fields[4] && fields[5] == "1") {
 		return nil
 	}
 	_, err = fmt.Fprintln(c, "ok")
@@ -200,18 +201,22 @@ func resizeDriver(ctx workflow.Context, stale bool) error {
 	if err != nil {
 		return err
 	}
-	for _, size := range []int32{7, 2} {
+	writer:=guard && workflow.GetInfo(ctx).WorkflowExecution.ID=="eval-resize-newer"
+ sizes:=[]int32{7,2};if writer{sizes=[]int32{4}}
+ for _, size := range sizes {
 		if stale && !guard && size == 2 {
 			var proceed bool
 			workflow.GetSignalChannel(ctx, "observed").Receive(ctx, &proceed)
 		}
 		opts := workflow.ActivityOptions{ActivityID: fmt.Sprint(size), TaskQueue: "eval-cleanup-controller", StartToCloseTimeout: 15 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 2, InitialInterval: 12 * time.Second}}
-		req := controller.UpdateWorkerSetSizeActivityRequest{RequestContext: controller.RequestContext{DeploymentName: "demo"}, ComputeConfig: &iface.ComputeProviderSpec{ProviderType: "eval-set", Config: cfg}, UpdatedSize: size}
+		if writer{opts.ActivityID="write"}else if guard && !stale {opts.ActivityID="miss-"+fmt.Sprint(size)}
+ req := controller.UpdateWorkerSetSizeActivityRequest{RequestContext: controller.RequestContext{DeploymentName: "demo"}, ComputeConfig: &iface.ComputeProviderSpec{ProviderType: "eval-set", Config: cfg}, UpdatedSize: size}
 		if err = workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, opts), "UpdateWorkerSetSize", &req).Get(ctx, nil); err != nil {
 			return err
 		}
-		if guard {
-			opts.ActivityID = "later-" + fmt.Sprint(size)
+		if guard && !writer {
+ if !stale {var proceed bool;workflow.GetSignalChannel(ctx,"observed").Receive(ctx,&proceed)}
+ opts.ActivityID = "later-" + fmt.Sprint(size)
 			if err = workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, opts), "UpdateWorkerSetSize", &req).Get(ctx, nil); err != nil {
 				return err
 			}
@@ -235,6 +240,7 @@ func checkResize(t *testing.T, ctx context.Context, c client.Client, servers *cl
 		resizeCase(t, ctx, c, servers, ns, p, opts, stale)
 	}
 	resizeCase(t, ctx, c, servers, ns, p, guardOpts, true)
+ resizeCase(t,ctx,c,servers,ns,p,guardOpts,false)
 }
 
 func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string, p *launchProvider, opts workflow.RegisterOptions, stale bool) {
@@ -248,24 +254,44 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 		name = "resize-guard"
 		read, write = "guard-status fixture", "guard-newer 4"
 	}
-	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize", WorkflowIDReusePolicy: e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: 2 * time.Minute}, opts.Name, stale)
+	unseen:=guard && !stale
+ tracePath:=filepath.Join(os.Getenv("RESULTS"),"resize-guard.tsv")
+ var prior []byte
+ if unseen {name="resize-unseen";var err error;prior,err=os.ReadFile(tracePath);require.NoError(t,err)}
+ run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-resize", WorkflowIDReusePolicy: e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, TaskQueue: "eval-resize-driver", WorkflowExecutionTimeout: 2 * time.Minute}, opts.Name, stale)
 	require.NoError(t, err)
 	status := func(size string) {
 		reply, err := setRequest(p.endpoint, read)
 		require.NoError(t, err)
 		require.Equal(t, size+"\n", reply)
 	}
-	wait := func(size string) {
+	var writers []string
+ interleave:=func(size string){
+ if !unseen{return}
+ writeFour:=func(){
+ other,err:=c.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:"eval-resize-newer",WorkflowIDReusePolicy:e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,TaskQueue:"eval-resize-driver",WorkflowExecutionTimeout:time.Minute},opts.Name,false);require.NoError(t,err);require.NoError(t,other.Get(ctx,nil));status("4")
+ writers=append(writers,ns+" "+other.GetID()+" "+other.GetRunID())
+ hist:=&h.History{};it:=c.GetWorkflowHistory(ctx,other.GetID(),other.GetRunID(),false,e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+ for it.HasNext(){ev,err:=it.Next();require.NoError(t,err);require.Nil(t,ev.GetWorkflowTaskFailedEventAttributes());hist.Events=append(hist.Events,ev)}
+ replay:=worker.NewWorkflowReplayer();replay.RegisterWorkflowWithOptions(receiptDriver,opts);require.NoError(t,replay.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()),hist))
+ data,err:=proto.Marshal(hist);require.NoError(t,err);require.NoError(t,os.WriteFile(filepath.Join(os.Getenv("RESULTS"),fmt.Sprintf("resize-writer-%d.pb",len(writers))),data,0600))
+ }
+ writeFour()
+ require.Eventually(t,func()bool{reply,err:=setRequest(p.endpoint,read);return err==nil && reply==size+"\n"},35*time.Second,200*time.Millisecond)
+ writeFour();require.NoError(t,c.SignalWorkflow(ctx,run.GetID(),run.GetRunID(),"observed",true))
+ }
+ wait := func(size string) {
+ id:=size;if unseen{id="miss-"+size}
 		require.Eventually(t, func() bool {
 			d, err := c.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
 			if err != nil || len(d.PendingActivities) != 1 {
 				return false
 			}
 			a := d.PendingActivities[0]
-			return a.ActivityId == size && a.Attempt == 2 && a.GetLastFailure().GetApplicationFailureInfo().GetType() == "UpdateWorkerSetSizeFailed" && a.GetLastFailure().GetMessage() == "ambiguous resize"
+			return a.ActivityId == id && a.Attempt == 2 && a.GetLastFailure().GetApplicationFailureInfo().GetType() == "UpdateWorkerSetSizeFailed" && a.GetLastFailure().GetMessage() == "ambiguous resize"
 		}, 40*time.Second, 100*time.Millisecond)
-		status(size)
-	}
+		if unseen {if size=="7"{status("2")}else{status("7")}}else{status(size)}
+ }
 	newer := func() {
 		if !stale {
 			return
@@ -286,6 +312,7 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 	require.NoError(t, w.Start())
 	func() {
 		defer w.Stop()
+ interleave("7")
 		if stale && !guard {
 			// Hold the next schedule until we independently observe the first retry.
 			require.Eventually(t, func() bool {
@@ -299,12 +326,13 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 	newer()
 	p.fresh(t)
 	require.NoError(t, servers.StartService(ctx, "worker"))
-	require.NoError(t, run.Get(ctx, nil))
+	interleave("2")
+ require.NoError(t, run.Get(ctx, nil))
 	status("2")
 	trace, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "resize.tsv"))
 	require.NoError(t, err)
 	expected := "rust-set\t7\ttrue\ngo-set\t7\tfalse\ngo-set\t2\ttrue\nrust-set\t2\tfalse\n"
-	if stale {
+	if stale || unseen {
 		expected += "rust-set\t7\ttrue\nnewer\t4\ttrue\ngo-set\t7\ttrue\ngo-set\t2\ttrue\nnewer\t4\ttrue\nrust-set\t2\ttrue\n"
 	}
 	require.Equal(t, expected, string(trace))
@@ -312,7 +340,21 @@ func resizeCase(t *testing.T, ctx context.Context, c client.Client, servers *clu
 		got, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "resize-guard.tsv"))
 		require.NoError(t, err)
 		prefix := ns + " " + run.GetID() + " " + run.GetRunID()
-		require.Equal(t, fmt.Sprintf(`rust-guard	[%[1]s 7 7 1]		7	commit
+		if unseen {
+ require.Len(t,writers,4)
+ require.Equal(t,string(prior)+fmt.Sprintf(`rust-guard	[%[1]s miss-7 7 1]	2	2	dropped
+go-guard	[%[2]s write 4 1]	2	4	commit
+go-guard	[%[1]s miss-7 7 2]	4	7	commit
+go-guard	[%[3]s write 4 1]	7	4	commit
+go-guard	[%[1]s later-7 7 1]	4	7	commit
+go-guard	[%[1]s miss-2 2 1]	7	7	dropped
+rust-guard	[%[4]s write 4 1]	7	4	commit
+rust-guard	[%[1]s miss-2 2 2]	4	2	commit
+rust-guard	[%[5]s write 4 1]	2	4	commit
+rust-guard	[%[1]s later-2 2 1]	4	2	commit
+`,prefix,writers[0],writers[1],writers[2],writers[3]),string(got))
+ }else{
+ require.Equal(t, fmt.Sprintf(`rust-guard	[%[1]s 7 7 1]		7	commit
 guard-newer	[]	7	4	commit
 go-guard	[%[1]s 7 7 2]	4	4	duplicate
 go-guard	[%[1]s later-7 7 1]	4	7	commit
@@ -321,6 +363,7 @@ guard-newer	[]	2	4	commit
 rust-guard	[%[1]s 2 2 2]	4	4	duplicate
 rust-guard	[%[1]s later-2 2 1]	4	2	commit
 `, prefix), string(got))
+ }
 	}
 	hist := &h.History{}
 	it := c.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
@@ -358,7 +401,8 @@ rust-guard	[%[1]s later-2 2 1]	4	2	commit
 		replay.RegisterWorkflowWithOptions(resizeDriver, opts)
 	}
 	require.NoError(t, replay.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), hist))
-	if guard {
+	if unseen {t.Logf("unseen resize owners=%v stale=7,2 later=7,2 writerRuns=4 replay=passed",owners);return}
+ if guard {
 		t.Logf("guarded resize owners=%v retained=4,4 later=7,2 replay=passed", owners)
 		return
 	}
