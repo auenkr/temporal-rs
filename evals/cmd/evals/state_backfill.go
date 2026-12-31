@@ -197,8 +197,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
 	interrupted := tail == "update-interrupted" || tail == "update-split-interrupted"
-	splitUpdate := tail == "update-split-success" || tail == "update-split-failure" || tail == "update-split-interrupted"
-	batchUpdates := tail == "update-batch-three" || tail == "update-batch-four"
+	splitBatch := tail == "update-batch-split-three" || tail == "update-batch-split-four"
+	splitUpdate := splitBatch || tail == "update-split-success" || tail == "update-split-failure" || tail == "update-split-interrupted"
+	batchUpdates := splitBatch || tail == "update-batch-three" || tail == "update-batch-four"
 	mixedUpdates := batchUpdates || tail == "update-mixed-success" || tail == "update-mixed-failure"
 	if mixedUpdates || interrupted || splitUpdate || tail == "update-success" || tail == "update-failure" {
 		req := smokeStartRequest(name)
@@ -217,7 +218,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		}
 		if batchUpdates {
 			inputs = append(inputs, &update.Request{Meta: &update.Meta{UpdateId: uuid.NewString(), Identity: req.Identity}, Input: &update.Input{Name: "failed"}})
-			if tail == "update-batch-four" {
+			if strings.HasSuffix(tail, "-four") {
 				inputs = append(inputs, &update.Request{Meta: &update.Meta{UpdateId: uuid.NewString(), Identity: req.Identity}, Input: &update.Input{Name: "also-interrupted"}})
 			}
 		}
@@ -302,22 +303,29 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			reply.Messages = append(reply.Messages, &protocol.Message{Id: key, ProtocolInstanceId: instance, Body: data})
 			reply.Commands = append(reply.Commands, &command.Command{CommandType: enums.COMMAND_TYPE_PROTOCOL_MESSAGE,
 				Attributes: &command.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &command.ProtocolMessageCommandAttributes{MessageId: key}}})
-			if splitUpdate && index == 0 {
+			if splitUpdate && index+1 == len(inputs) {
 				reply.ForceCreateNewWorkflowTask = true
 				if _, err := active.workflow.RespondWorkflowTaskCompleted(local, reply); err != nil {
 					return fmt.Errorf("accept snapshot update: %w", err)
 				}
 				accepted, err := read(ctx, source, run)
 				info := accepted.GetExecutionInfo()
-				if err != nil || info.GetUpdateCount() != 1 || len(info.UpdateInfos) != 1 || info.UpdateInfos[id].GetAcceptance().GetEventId() != 5 || info.WorkflowTaskScheduledEventId != 6 {
+				scheduled := int64(5 + len(inputs))
+				if err != nil || int(info.GetUpdateCount()) != len(inputs) || len(info.UpdateInfos) != len(inputs) || info.WorkflowTaskScheduledEventId != scheduled {
 					return fmt.Errorf("unexpected persisted acceptance: %v %v", info.GetUpdateInfos(), err)
 				}
+				for i, request := range inputs {
+					key := request.Meta.UpdateId
+					if info.UpdateInfos[key].GetAcceptance().GetEventId() != int64(5+i) {
+						return fmt.Errorf("unexpected persisted acceptance for %s: %v", key, info.UpdateInfos[key])
+					}
+				}
 				next, err := active.workflow.PollWorkflowTaskQueue(local, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
-				if err != nil || !proto.Equal(next.GetWorkflowExecution(), run) || next.GetStartedEventId() != 7 || len(next.GetMessages()) != 0 {
+				if err != nil || !proto.Equal(next.GetWorkflowExecution(), run) || next.GetStartedEventId() != scheduled+1 || len(next.GetMessages()) != 0 {
 					return fmt.Errorf("unexpected second update task: %v %v", next, err)
 				}
 				reply = &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: next.TaskToken}
-				completionID, batchID = 9, 8
+				completionID, batchID = scheduled+3, scheduled+2
 			}
 		}
 		reply.Commands = append(reply.Commands, &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
@@ -331,8 +339,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			return fmt.Errorf("unexpected update history: %v %v", events, err)
 		}
 		if splitUpdate {
-			done := events.Events[7].GetWorkflowTaskCompletedEventAttributes()
-			if events.Events[5].GetWorkflowTaskScheduledEventAttributes() == nil || events.Events[6].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 6 || done.GetScheduledEventId() != 6 || done.GetStartedEventId() != 7 {
+			scheduled := batchID - 2
+			done := events.Events[batchID-1].GetWorkflowTaskCompletedEventAttributes()
+			if events.Events[scheduled-1].GetWorkflowTaskScheduledEventAttributes() == nil || events.Events[scheduled].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != scheduled || done.GetScheduledEventId() != scheduled || done.GetStartedEventId() != scheduled+1 {
 				return fmt.Errorf("unexpected second update task links: %v", events)
 			}
 		}
@@ -417,7 +426,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					return fmt.Errorf("expected oversized update rejection before fetch: %v", err)
 				}
 			}
-			for label, mutate := range map[string]func(*pb.WorkflowExecutionInfo){
+			mutations := map[string]func(*pb.WorkflowExecutionInfo){
 				"missing": func(bad *pb.WorkflowExecutionInfo) { delete(bad.UpdateInfos, id) },
 				"count":   func(bad *pb.WorkflowExecutionInfo) { bad.UpdateCount++ },
 				"pointer": corruptPointer,
@@ -432,7 +441,13 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					bad.UpdateInfos[uuid.NewString()] = bad.UpdateInfos[id]
 					delete(bad.UpdateInfos, id)
 				},
-			} {
+			}
+			if splitBatch {
+				mutations["stale batch"] = func(bad *pb.WorkflowExecutionInfo) {
+					bad.UpdateInfos[id].GetCompletion().EventBatchId = wrongBatch
+				}
+			}
+			for label, mutate := range mutations {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
 				mutate(bad.ExecutionInfo)
 				if err := send(bad); status.Code(err) != codes.InvalidArgument {

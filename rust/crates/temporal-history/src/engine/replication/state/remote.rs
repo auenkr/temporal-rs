@@ -132,40 +132,50 @@ impl RootBatch {
         count: usize,
     ) -> Result<Self> {
         let invalid = || Error::invalid_argument("invalid snapshot update chain");
-        let (done, accepted, completed, close) = match (last, batch) {
-            (9 | 10, [done, accepted, schedule]) if count == 1 && done.event_id == 4 => {
-                if done.event_type() != EventType::WorkflowTaskCompleted
-                    || accepted.event_type() != EventType::WorkflowExecutionUpdateAccepted
-                    || schedule.event_type() != EventType::WorkflowTaskScheduled
-                {
-                    return Err(invalid());
-                }
-                Self::TaskCompletion.check_completion(done)?;
-                WorkflowTaskScheduledEventAttributes::of(schedule)?;
-                return Ok(Self::TaskStart);
-            }
-            (_, [done, accepted, result @ .., close]) if done.event_id == 4 => {
-                (done, accepted, result, close)
-            }
-            (9 | 10, [done, result @ .., close]) if count == 1 && done.event_id == 8 => {
-                let accepted = prior
-                    .iter()
-                    .flatten()
-                    .find(|event| event.event_id == 5)
-                    .ok_or_else(invalid)?;
-                (done, accepted, result, close)
-            }
-            _ => return Err(invalid()),
+        let [done, events @ .., close] = batch else {
+            return Err(invalid());
         };
-        if accepted.event_id != 5
-            || done.event_type() != EventType::WorkflowTaskCompleted
-            || accepted.event_type() != EventType::WorkflowExecutionUpdateAccepted
-            || close.event_id != last
-            || close.event_type() != EventType::WorkflowExecutionCompleted
-        {
+        if done.event_type() != EventType::WorkflowTaskCompleted {
             return Err(invalid());
         }
         Self::TaskCompletion.check_completion(done)?;
+        let second_task = 7 + count as i64;
+        if close.event_type() == EventType::WorkflowTaskScheduled {
+            if done.event_id != 4
+                || events.len() != count
+                || !(second_task + 1..=second_task + 1 + count as i64).contains(&last)
+                || events
+                    .iter()
+                    .any(|e| e.event_type() != EventType::WorkflowExecutionUpdateAccepted)
+            {
+                return Err(invalid());
+            }
+            WorkflowTaskScheduledEventAttributes::of(close)?;
+            return Ok(Self::TaskStart);
+        }
+        if close.event_id != last || close.event_type() != EventType::WorkflowExecutionCompleted {
+            return Err(invalid());
+        }
+        let accepted: &[Stored<HistoryEvent>] = if done.event_id == 4 {
+            &[]
+        } else {
+            let [.., first, start] = prior else {
+                return Err(invalid());
+            };
+            let [task, requests @ .., schedule] = first.as_slice() else {
+                return Err(invalid());
+            };
+            if done.event_id != second_task
+                || task.event_id != 4
+                || requests.len() != count
+                || schedule.event_type() != EventType::WorkflowTaskScheduled
+                || start.len() != 1
+                || start[0].event_type() != EventType::WorkflowTaskStarted
+            {
+                return Err(invalid());
+            }
+            requests
+        };
         let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
         if end.workflow_task_completed_event_id != done.event_id
             || !end.new_execution_run_id.is_empty()
@@ -174,7 +184,7 @@ impl RootBatch {
         }
         let mut pending = std::collections::HashMap::new();
         let mut ids = std::collections::HashSet::new();
-        for event in std::iter::once(accepted).chain(completed) {
+        for event in accepted.iter().chain(events) {
             match event.event_type() {
                 EventType::WorkflowExecutionUpdateAccepted if ids.len() < count => {
                     let acceptance = WorkflowExecutionUpdateAcceptedEventAttributes::of(event)?;
@@ -1527,9 +1537,9 @@ impl WorkflowApi {
                 return Err(Error::NotPorted("unsupported update snapshot"));
             }
             // One task has one acceptance and at most one completion per ID.
-            // Only a single update may span the second task.
+            // A second task adds a schedule, start and completion.
             let count = info.update_infos.len() as i64;
-            let split = count == 1 && matches!(last.event_id, 9 | 10);
+            let split = (8 + count..=8 + 2 * count).contains(&last.event_id);
             if !(1..=4).contains(&count)
                 || (!split && !(5 + count..=5 + 2 * count).contains(&last.event_id))
                 || info.update_infos.len() != info.update_count as usize
