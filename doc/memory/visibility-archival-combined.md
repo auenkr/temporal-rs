@@ -14,3 +14,7 @@ the pages must contain run-12 and run-8, then run-6. Run-10 matches
 everything except workflow ID. Other records isolate wrong type, wrong
 status, the exclusive lower edge and a timestamp above the upper edge.
 The Go oracle also replays Rust cursors on Rust-written records.
+
+[Run 53039280819](https://github.com/auenkr/temporal-rs/actions/runs/53039280819)
+passed at e0ca6b625 with matching records and cursor bytes for both
+representations of the interval.
