@@ -578,8 +578,8 @@ impl WorkflowApi {
                 Ok(current) => current,
                 Err(Error::Persistence(PersistenceError::NotFound(_))) if grant => {
                     shard.assert_ownership().await?;
-                    super::scheduler_grant::claim(&input)?;
-                    let run_id = Uuid::new_v4().to_string();
+                    let run_id = super::scheduler_grant::claim(&input).await?;
+                    shard.assert_ownership().await?;
                     let state = self.new_run(&shard, &namespace, &input, &run_id, None)?;
                     self.create_run(&shard, state, None).await?;
                     pointer.release()?;
@@ -609,6 +609,7 @@ impl WorkflowApi {
                     &input.namespace_id,
                     &workflow_id,
                     &request_id,
+                    &current.run_id,
                 )?;
                 eprintln!("scheduler grant replay {request_id} {}", current.run_id);
             }

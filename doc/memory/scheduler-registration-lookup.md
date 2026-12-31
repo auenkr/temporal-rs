@@ -174,13 +174,75 @@ it again. The source rejected stale transfers at DB versions 9 and 16.
 The file survives process swaps on this runner only. The fixture removes
 it after the replay checks. It assumes a trusted host, a single decision,
 and no deletion or failover during publication. Source eligibility and
-publication are separate operations. A crash after claim and before target
-commit leaves creation blocked. No crash recovery was exercised there.
+publication are separate operations. At this revision a crash after claim
+and before target commit left creation blocked. The following fixture
+covers one controlled recovery.
 Production needs a shared server-only decision store with source ownership
 and generation fencing, a claim tied transactionally to target creation or
 recoverable by reconciliation, Go support for the same protocol, and
 retention rules covering retries and ID reuse. General request normalization
 also remains open. Production registration and dispatch stay disabled.
+
+## Recovery after claim and before target commit
+
+[Focused scheduler_claim_recovery 53029323873](https://github.com/auenkr/temporal-rs/actions/runs/53029323873)
+passed at `642b4ccfa`. The Go baseline exercised retries and handover.
+The mixed case killed Rust History after it synced the claim and before
+it built a target. PostgreSQL still contained zero targets. The durable
+record now reserves a target run UUID and binds the prepared request,
+source DB version, physical transfer ID and serialized CHASM task metadata.
+
+On restart the receiver rejected the original request without a fresh
+source decision. A probe with the wrong transfer ID could not reactivate
+the claim. The source reloaded the active scheduler and eligible attempt,
+checked the complete request and exact transfer against both files, and
+enabled one use in this process. The target checked the current pointer
+under lease, synced an exclusive resume link, checked shard ownership
+again and used the reserved run ID. Existing targets use replay checks.
+
+The scheduler on shard 1 recovered transfer 3145737. Shard 4 created
+`51a65390-2594-49af-8a28-dead11d27735` exactly once, matching the UUID
+logged at the crash. Both Rust replays and Go takeover kept that run.
+The altered input, stale scheduler generation and unrelated target failed.
+Source attempts two and three lost eligibility at versions 10 and 16.
+
+[First run 53025907173](https://github.com/auenkr/temporal-rs/actions/runs/53025907173)
+rejected recovery despite an unchanged transfer ID, transition and offset.
+It did not record the version pair, so the exact mismatch remains unknown.
+Recovery now permits a newer row only with the same live transfer and
+decision. The passing run observed version 9 on both sides of restart.
+The next fixture exercises the advancing-version case.
+
+This is one controlled recovery on a single host. Source and target
+shards share a process-local authorization and private files. Recovery
+assumes the prior process exited and the harness confirmed no target
+commit. A second crash after the resume link fails closed. Independent
+hosts still need a shared fenced decision, atomic commit or durable
+reconciliation and Go participation. Production registration stays off.
+
+## Recovery after a Go owner advances the source
+
+[Focused scheduler_claim_advance 53034252519](https://github.com/auenkr/temporal-rs/actions/runs/53034252519)
+passed at `f3207945f`. The Go baseline ran the normal retry and replay
+sequence. In the mixed case Rust issued the claim at source version 8.
+After the crash PostgreSQL showed zero targets. An interim Go owner
+blocked dispatch of the pending start and changed the pause note through
+PatchSchedule. The source was already at 9 immediately before the patch
+and reached 10 afterward. The test checked the persisted note, unchanged
+live transfer protobuf for task 3145735 and zero targets before recovery.
+
+On restart Rust rejected the inactive claim, a different transfer ID and
+a snapshot below the issuance version with the correct task ID. It then
+accepted the same eligible transfer and prepared request at version 10.
+`scheduler-claim-versions.txt` records 8 and 10. The matrix requires a
+strict increase. Backoff retired the two Rust transfers at 11 and 18.
+
+Scheduler shard 3 and target shard 4 retained one reserved target run
+`25e4cbcd-e3ba-4808-93f9-fbba601844f0` through two Rust replays and Go
+takeover. Altered input, a stale scheduler generation and a missing target
+were rejected. This covers a paused schedule whose transfer stays live
+across the write. The interim Go process never claimed or created the
+target. The single-host limits above and disabled production guards remain.
 
 ## Owner-side shadow comparison
 
