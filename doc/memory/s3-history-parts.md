@@ -82,3 +82,44 @@ concurrent mutation, or real activity heartbeat service was exercised.
 
 [Focused run 53051825457](https://github.com/auenkr/temporal-rs/actions/runs/53051825457)
 passed at 771d52f42 with both handoff directions and completed retries.
+
+## Activity heartbeat recovery across worker replacement
+
+[Focused run 53053921859](https://github.com/auenkr/temporal-rs/actions/runs/53053921859)
+passed at 48e431565. `temporal_worker::archival::ArchiveHeartbeat(&ctx)`
+implements `HistoryProgress` for one upload per remote activity. Pass it
+as `Some(&progress)` to `archive_with_progress`. It reads the first
+`json/plain` payload and passes the serialized bytes directly to the
+worker heartbeat channel. Delivery is asynchronous and may be throttled.
+Go uses `archiver.GetHeartbeatArchiveOption()` in the corresponding activity.
+
+The missing production dependency is a scheduled remote archival activity
+with its own activity task token, retry policy, heartbeat timeout and a
+registered handler supplied with the archive request and execution manager.
+Pinned Go `service/history/archival/archiver.go` calls Archive directly
+without a heartbeat option, and Rust `ArchivePlan::write` in
+`temporal-history/src/engine/delete/archival.rs` calls `HistoryProvider::archive`
+from History without an ActivityContext. Neither default path gets heartbeat
+persistence. A local activity has no heartbeat sender. The example registers
+only the eval activity and leaves all production queues and defaults alone.
+
+`evals/s3heartbeat` starts an ephemeral pinned Go Temporal server with a
+random namespace, a separate workflow driver queue and one activity queue
+per direction. The source is a Go mock or Rust in-memory SQLite. S3 runs
+on loopback. The driver observes the exact server heartbeat (BatchIdx 1,
+NextEventID 2, unfinished) and a committed PUT 1 with its response held.
+It kills and reaps the first process before starting the replacement.
+No shared poller or checkpoint file participates. The second attempt gets
+the earlier heartbeat after a six-second heartbeat timeout. Both directions
+began with `HEAD0 PUT0 HEAD1 PUT1`. The remaining calls were
+
+- Go to Rust `GET0 HEAD1 GET1 HEAD2 PUT2` in 8.21 seconds for the case.
+- Rust to Go `HEAD1 HEAD2 PUT2` in 8.21 seconds for the case.
+
+Rust validated both stored blobs against source. Go's first resumed source
+read started at event 2. A separate Go verification compared all three
+objects with its iterator using protobuf equality. The fake rejects duplicate
+PUTs and strips SDK operation queries before indexing objects. An earlier
+fixture incorrectly treated `?x-id=PutObject` as part of the key and missed
+the interruption. This test covers lost upload acknowledgement and heartbeat
+recovery on a live ephemeral server, not a restart of History or the server.
