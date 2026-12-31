@@ -118,6 +118,7 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 		return fmt.Errorf("persist winner backlog: %w", err)
 	}
 	var version int64
+	var staleRedirect []byte
 	if focus == "build_forward" {
 		child, err = openRedirectChild(ctx, e, race)
 		if err != nil {
@@ -137,6 +138,10 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 		}
 		if child != nil {
 			if err := child.propagated(ctx, 4, true); err != nil {
+				return err
+			}
+			staleRedirect = slices.Clone(race.committed.ConflictToken)
+			if err := child.retarget(ctx, e, "canary", 5); err != nil {
 				return err
 			}
 		}
@@ -174,10 +179,48 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 	}
 	if focus == "build_redirect" || child != nil {
 		if child != nil {
-			if err := child.propagated(ctx, 4, false); err != nil {
+			if err := child.propagated(ctx, 5, false); err != nil {
 				return err
 			}
 			if err := child.rootTask(ctx, queued.GetID()); err != nil {
+				return err
+			}
+			before, _, err := race.snapshot(ctx)
+			if err != nil {
+				return err
+			}
+			_, err = race.replaceBridge(ctx, e, "terminal", staleRedirect)
+			if err := staleAssignment(err, staleRedirect, race.committed.ConflictToken); err != nil {
+				return err
+			}
+			after, _, err := race.snapshot(ctx)
+			if err != nil {
+				return err
+			}
+			if before != after {
+				return errors.New("stale redirect changed persisted data across takeover")
+			}
+			if err := race.checkEdges(ctx, e, map[string]string{race.winner: "bridge", "bridge": "canary"}); err != nil {
+				return err
+			}
+			for _, id := range []string{race.winner, "bridge"} {
+				task, err := poll(race.queue, id)
+				var newer *serviceerror.NewerBuildExists
+				if !errors.As(err, &newer) || !proto.Equal(serviceerror.ToStatus(newer).Proto(), serviceerror.ToStatus(serviceerror.NewNewerBuildExists("canary")).Proto()) || len(task.GetTaskToken()) != 0 {
+					return fmt.Errorf("redirect poll %s expected canary, got %v", id, err)
+				}
+			}
+			if err := deliver(race.queue, "canary", queued, true); err != nil {
+				return fmt.Errorf("replacement target after takeover: %w", err)
+			}
+			queued, err = start(race.queue)
+			if err != nil {
+				return err
+			}
+			if err := child.rootTask(ctx, queued.GetID()); err != nil {
+				return err
+			}
+			if err := child.retarget(ctx, e, "terminal", 6); err != nil {
 				return err
 			}
 		}
@@ -198,7 +241,7 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 			return err
 		}
 		if child != nil {
-			if err := child.propagated(ctx, 5, true); err != nil {
+			if err := child.propagated(ctx, 7, true); err != nil {
 				return err
 			}
 		}
