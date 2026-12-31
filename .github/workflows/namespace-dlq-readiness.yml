@@ -2,8 +2,9 @@ name: Offline namespace DLQ readiness
 on:
   workflow_dispatch:
   push:
-    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness, wip/dec31-dlq-writer-proof, wip/dec31-dlq-concurrent]
+    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness, wip/dec31-dlq-writer-proof, wip/dec31-dlq-concurrent, wip/dec31-dlq-alternating]
     paths:
+      - rust/evals/dlq_writer.rs
       - .github/workflows/namespace-dlq-readiness.yml
       - evals/scripts/namespace-dlq-readiness.py
       - evals/scripts/testdata/namespace-dlq/**
@@ -30,6 +31,18 @@ jobs:
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
+      - run: rustup toolchain install --no-self-update
+        working-directory: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build isolated Rust queue writer
+        working-directory: rust
+        run: |
+          mkdir -p crates/temporal-persistence/examples
+          cp evals/dlq_writer.rs crates/temporal-persistence/examples/
+          cargo build --locked -p temporal-persistence --example dlq_writer
+          echo "DLQ_WRITER=$PWD/target/debug/examples/dlq_writer" >> "$GITHUB_ENV"
       - name: Compare pinned Go with the temporary SQLite allocator
         working-directory: go
         run: |

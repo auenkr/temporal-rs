@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"fmt"
+	"os"
+	process "os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -160,7 +162,6 @@ func TestMixedWriterFloor(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 	f, q = open(nil)
-	defer f.Close()
 	// Each insert is a single transaction. SQLite serializes writers, so the
 	// ledger's row order records publication independently of ID sorting.
 	logRows, err := db.Query("SELECT id,label FROM commits ORDER BY seq")
@@ -213,6 +214,66 @@ func TestMixedWriterFloor(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, int64(last+1), rows[0].ID)
 	drain(last + 1)
+	// Each helper exits before the next writer starts. These are deliberately
+	// ordered commits, independent of the free Go/direct SQL race above.
+	rust := func(label string) {
+		cmd := process.CommandContext(ctx, os.Getenv("DLQ_WRITER"), label)
+		cmd.Dir = filepath.Dir(path)
+		output, runErr := cmd.CombinedOutput()
+		require.NoError(t, runErr, "%s", output)
+		t.Logf("rust %s %s", label, output)
+	}
+	next := int64(last + 2)
+	for _, first := range []string{"rust", "go"} {
+		var want []string
+		for turn := range 6 {
+			if turn == 2 {
+				rust("fail")
+				require.ErrorContains(t, enqueue("fail"), "fixture failure")
+				require.NoError(t, db.QueryRow("SELECT id FROM floor").Scan(&current))
+				require.Equal(t, next-1, current)
+			}
+			owner := "go"
+			if (turn%2 == 0) == (first == "rust") {
+				owner = "rust"
+			}
+			label := fmt.Sprintf("%s-first-%d-%s", first, turn, owner)
+			if owner == "rust" {
+				rust(label)
+			} else {
+				legacy(label, next)
+			}
+			want = append(want, label)
+			var committed string
+			require.NoError(t, db.QueryRow("SELECT label FROM commits WHERE id=?", next).Scan(&committed))
+			require.Equal(t, label, committed)
+			next++
+		}
+		page, end, readErr := q.ReadMessagesFromDLQ(ctx, -1, next-1, 10, nil)
+		require.NoError(t, readErr)
+		require.Empty(t, end)
+		require.Len(t, page, len(want))
+		for i, row := range page {
+			require.Equal(t, next-int64(len(want))+int64(i), row.ID)
+			require.Equal(t, want[i], string(row.Data))
+		}
+		t.Logf("controlled %s-first floor=%d labels=%v", first, next-1, want)
+		drain(next - 1)
+	}
+	f.Close()
+	require.NoError(t, db.Close())
+	db, err = sql.Open("sqlite", path)
+	require.NoError(t, err)
+	defer db.Close()
+	f, q = open(nil)
+	defer f.Close()
+	legacy("rollback-after-alternation", next)
+	drain(1)
+	rows, _, err = q.ReadMessagesFromDLQ(ctx, -1, next, 10, nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, next, rows[0].ID)
+	drain(next)
 	exec("DROP TRIGGER allocate")
 	legacy("rollback-bypass", 0)
 	rows, _, err = q.ReadMessagesFromDLQ(ctx, -1, 4, 10, cursor)
@@ -224,5 +285,5 @@ func TestMixedWriterFloor(t *testing.T) {
 	require.Empty(t, rows)
 	var floor int64
 	require.NoError(t, db.QueryRow("SELECT id FROM floor").Scan(&floor))
-	require.Equal(t, int64(last+1), floor)
+	require.Equal(t, next, floor)
 }
