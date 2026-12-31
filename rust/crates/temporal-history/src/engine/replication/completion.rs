@@ -176,10 +176,65 @@ pub(super) fn superseded(events: &[HistoryEvent], batches: &[Vec<Stored<HistoryE
     if batches.len() != 1 || !closing_task(events.iter()) {
         return false;
     }
-    let [failed, scheduled] = batches[0].as_slice() else {
+    replaces_task(&events[0], &batches[0])
+}
+
+// The update request belongs to the common prefix. Only the worker response
+// was on the displaced branch. Rebuild the acceptance before applying failure.
+pub(super) fn displaced_update<'a>(
+    state: &MutableState,
+    events: &'a [HistoryEvent],
+    batches: &[Vec<Stored<HistoryEvent>>],
+) -> Option<(&'a str, i64)> {
+    let [done, update, close] = events else {
+        return None;
+    };
+    let [batch] = batches else {
+        return None;
+    };
+    let info = state.execution_info();
+    let task = WorkflowTaskCompletedEventAttributes::get(done)?;
+    let result = WorkflowExecutionUpdateCompletedEventAttributes::get(update)?;
+    let id = result.meta.as_ref()?.update_id.as_str();
+    let Value::Completion(pointer) = info.update_infos.get(id)?.value.as_ref()? else {
+        return None;
+    };
+    let accepted = result.accepted_event_id;
+    (state.execution_state().state() == State::Completed
+        && info.reset_run_id.is_empty()
+        && info.new_execution_run_id.is_empty()
+        && info.update_count == 1
+        && info.update_infos.len() == 1
+        && !id.is_empty()
+        && accepted > 0
+        && accepted == done.event_id - 3
+        && task.scheduled_event_id == done.event_id - 2
+        && task.started_event_id == done.event_id - 1
+        && pointer.event_id == update.event_id
+        && pointer.event_batch_id == done.event_id
+        && result.outcome.as_ref()?.value.is_some()
+        && done.event_type() == EventType::WorkflowTaskCompleted
+        && update.event_type() == EventType::WorkflowExecutionUpdateCompleted
+        && close.event_type() == EventType::WorkflowExecutionCompleted
+        && events
+            .iter()
+            .all(|e| e.version == done.version && e.task_id > 0)
+        && WorkflowExecutionCompletedEventAttributes::get(close).is_some_and(|a| {
+            a.workflow_task_completed_event_id == done.event_id && a.new_execution_run_id.is_empty()
+        })
+        && replaces_task(done, batch)
+        && batch[0].event_id == done.event_id
+        && batch[0].version == state.namespace().failover_version())
+    .then_some((id, accepted))
+}
+
+fn replaces_task(event: &HistoryEvent, batch: &[Stored<HistoryEvent>]) -> bool {
+    let [failed, scheduled] = batch else {
         return false;
     };
-    let done = WorkflowTaskCompletedEventAttributes::get(&events[0]).unwrap();
+    let Some(done) = WorkflowTaskCompletedEventAttributes::get(event) else {
+        return false;
+    };
     failed.event_type() == EventType::WorkflowTaskFailed
         && scheduled.event_type() == EventType::WorkflowTaskScheduled
         && WorkflowTaskScheduledEventAttributes::get(scheduled).is_some()

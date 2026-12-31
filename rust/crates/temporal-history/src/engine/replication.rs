@@ -1000,14 +1000,27 @@ impl WorkflowApi {
             page_size: 100,
             next_page_token: Vec::new(),
         };
-        // Only task outcomes and workflow closes can be superseded here.
-        // Signals, updates and other external inputs need Go's reapplication path.
+        // Never drop external inputs. A displaced response requires a matching
+        // acceptance in the shared prefix.
+        let mut acceptance = None;
         let mut expected = first.event_id;
         loop {
             let page = manager.read_history_branch(&read).await?;
+            if expected == first.event_id
+                && page.next_page_token.is_empty()
+                && snapshot.is_none()
+                && local.items.len() == 2
+                && local.items[0].event_id == first.event_id - 2
+                && histories.histories.len() == 1
+                && let Some((id, event)) =
+                    completion::displaced_update(old, &page.history_events, &batches)
+            {
+                acceptance = Some((id.to_owned(), event));
+            }
             let closing = expected == first.event_id
                 && page.next_page_token.is_empty()
-                && (completion::superseded(&page.history_events, &batches)
+                && (acceptance.is_some()
+                    || completion::superseded(&page.history_events, &batches)
                     || (snapshot.is_none()
                         && histories.histories.len() == 1
                         && local.items.len() == 1
@@ -1046,6 +1059,14 @@ impl WorkflowApi {
             return Err(Error::unavailable("incomplete local replication branch"));
         }
         let mut rebuilt = self.rebuild_fork(old, local, ancestor).await?;
+        if let Some((id, event)) = acceptance {
+            use temporal_proto::temporal::server::api::persistence::v1::update_info::Value;
+            let info = rebuilt.execution_info();
+            let pointer = info.update_infos.get(&id).and_then(|u| u.value.as_ref());
+            if !matches!(pointer, Some(Value::Acceptance(a)) if a.event_id == event) {
+                return Err(Error::invalid_argument("missing shared update acceptance"));
+            }
+        }
         let request_id = old.execution_state().create_request_id.clone();
         rebuilt.apply_events(&request_id, batches, NewRun::default())?;
         if let Some(snapshot) = snapshot {
