@@ -62,6 +62,11 @@ func (f *continuityFixture) restartReverse(ctx context.Context, old, owner *rest
 	if err != nil {
 		return err
 	}
+	if f.loss != nil {
+		if err := f.loss.interrupt(ctx, old, first); err != nil {
+			return err
+		}
+	}
 	var baseline int64
 	if err := awaitRestore(ctx, "durable reverse baseline", func(call context.Context) error {
 		next, err := reverseReaderNext(call)
@@ -72,6 +77,11 @@ func (f *continuityFixture) restartReverse(ctx context.Context, old, owner *rest
 		return nil
 	}); err != nil {
 		return err
+	}
+	if f.loss != nil {
+		if err := f.loss.verify(ctx, old, baseline); err != nil {
+			return err
+		}
 	}
 	id, err := uuid.Parse(f.runs[0].RunId)
 	if err != nil {

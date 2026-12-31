@@ -22,6 +22,7 @@ import (
 )
 
 type continuityFixture struct {
+	loss     *reverseLoss
 	stall    *readerStall
 	name, ns string
 	runs     []*common.WorkflowExecution

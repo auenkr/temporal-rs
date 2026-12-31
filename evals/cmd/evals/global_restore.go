@@ -597,6 +597,19 @@ func globalRestore() (err error) {
 		}
 	}
 	var outboundAddress string
+	if os.Getenv("READER_ACK_LOSS") == "true" {
+		if continuity.stall == nil || len(continuity.runs) != 2 || os.Getenv("READER_REVERSE") != "true" {
+			return fmt.Errorf("expected disposable reverse reader fixture")
+		}
+		continuity.loss = &reverseLoss{run: continuity.runs[0].RunId, disconnect: make(chan struct{})}
+		observer := &gapRelay{source: standby.conn, loss: continuity.loss}
+		address, stop, err := observer.listen()
+		if err != nil {
+			return err
+		}
+		defer stop()
+		outboundAddress = address
+	}
 	if os.Getenv("FAILBACK_OUTBOUND") == "true" {
 		standby.outbound = &outboundActivityTrace{}
 		observer := &gapRelay{source: standby.conn, outbound: standby.outbound}

@@ -39,6 +39,7 @@ type middleOutage struct {
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	loss              *reverseLoss
 	stall             *readerStall
 	cleanup           *cleanupGate
 	buffered          *bufferedReplay
@@ -318,7 +319,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		connection = r.outbound.next.Add(1)
 	}
 	var stream int32
-	if (r.disconnect != nil || r.buffered != nil || r.cleanup != nil) && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
+	if (r.disconnect != nil || r.buffered != nil || r.cleanup != nil || r.loss != nil) && firstShard {
 		stream = r.streams.Add(1)
 		fmt.Printf("commit stream opened %d\n", stream)
 	}
@@ -328,6 +329,17 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
 			if down.RecvMsg(req) != nil {
 				return
+			}
+			if r.loss != nil && firstShard {
+				state := req.GetSyncReplicationState()
+				ack := max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				if r.loss.drop(stream, ack) {
+					select {
+					case <-ctx.Done():
+					case <-r.loss.disconnect:
+					}
+					return
+				}
 			}
 			if generation > 0 && req.GetSyncReplicationState().GetInclusiveLowWatermark() > r.updateQueue.id {
 				r.updateQueue.acked.Store(generation)
@@ -456,6 +468,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				r.cleanup.cold.streamEnded(stream, err)
 			}
 			return err
+		}
+		if r.loss != nil && firstShard {
+			for _, task := range resp.GetMessages().GetReplicationTasks() {
+				r.loss.observe(stream, task)
+			}
 		}
 		if r.stall != nil && firstShard && r.stall.paused.Load() {
 			if tasks := resp.GetMessages().GetReplicationTasks(); len(tasks) > 0 {
