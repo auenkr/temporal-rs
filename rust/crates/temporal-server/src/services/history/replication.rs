@@ -207,7 +207,8 @@ impl Receiver {
         let mut progress = Progress::default();
         let sync_interval = keys::REPLICATION_STREAM_SYNC_STATUS_DURATION
             .get(&self.config)
-            .get();
+            .get()
+            .to_std();
         if sync_interval.is_zero() {
             return Err(Error::invalid_argument("zero replication status interval"));
         }
