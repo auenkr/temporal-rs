@@ -1,6 +1,8 @@
 //! Messages sent by matching to history for a new deployment version.
 //! See `service/worker/workerdeployment/{client,util}.go`.
 
+#[cfg(feature = "ecs-loopback-eval")]
+pub mod ecs_loopback;
 pub mod workflow;
 
 pub(crate) fn pinned_query(version: &Version) -> String {

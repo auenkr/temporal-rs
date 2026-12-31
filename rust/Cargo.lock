@@ -4637,6 +4637,7 @@ dependencies = [
  "murmur3",
  "prost",
  "prost-types",
+ "reqwest",
  "serde",
  "serde_json",
  "temporal-client",

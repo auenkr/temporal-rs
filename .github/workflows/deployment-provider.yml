@@ -62,7 +62,10 @@ jobs:
   ecs-loopback:
     if: inputs.controller_lifecycle == 'ecs-loopback'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -82,8 +85,16 @@ jobs:
           (cd .. && git diff -- evals/worker/testdata/controller_ecs_loopback_test.go > contract/format.patch)
           cp ../evals/worker/testdata/controller_ecs_loopback_test.go ecsprobe/
           go test -c -o "$RUNNER_TEMP/ecsprobe" ./ecsprobe
+          cd ../rust
+          rustup toolchain install --no-self-update
+          rustfmt --edition 2024 crates/temporal-worker/src/deployment/ecs_loopback.rs
+          git diff -- crates/temporal-worker/src/deployment/ecs_loopback.rs >> ../contract/format.patch
+          cargo test --locked -p temporal-worker --features ecs-loopback-eval --lib --no-run --message-format=json | jq -r 'select(.target.name=="temporal_worker" and .executable!=null) | .executable' > "$RUNNER_TEMP/rust-test-path"
+          cp "$(cat "$RUNNER_TEMP/rust-test-path")" "$RUNNER_TEMP/ecs-rust"
+          cd ../go
           # Set up only loopback. Drop privileges before running the test binary.
-          sudo unshare --net -- bash -ec 'ip link set lo up; ip -brief link; exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin HOME="$2" "$2/ecsprobe" -test.v -test.timeout=90s' _ "$(id -un)" "$RUNNER_TEMP" | tee ../contract/ecs.log
+          sudo unshare --net -- bash -ec 'ip link set lo up; ip -brief link; exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin HOME="$2" RUST_PROBE="$2/ecs-rust" "$2/ecsprobe" -test.v -test.timeout=90s' _ "$(id -un)" "$RUNNER_TEMP" | tee ../contract/ecs.log
+          grep -F -- '--- PASS: TestRustECSLoopback' ../contract/ecs.log
           grep -F -- '--- PASS: TestECSLoopback' ../contract/ecs.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
