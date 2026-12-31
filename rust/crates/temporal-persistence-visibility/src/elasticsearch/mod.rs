@@ -1,7 +1,10 @@
-//! Elasticsearch visibility writes before submission to the bulk processor.
+//! Elasticsearch visibility writes and bulk processor lifecycle.
 
 mod ack;
 mod keys;
+mod processor;
+
+pub use processor::{BulkProcessor, BulkTransport, ProcessorConfig};
 
 pub use ack::{Acknowledgement, BulkResponse, PendingWrites};
 use base64::{Engine, engine::general_purpose::STANDARD};

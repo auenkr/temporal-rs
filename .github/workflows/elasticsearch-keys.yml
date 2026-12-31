@@ -27,9 +27,9 @@ jobs:
       - name: Format focused sources and prepare comparison
         run: |
           mkdir results
-          gofmt -w evals/visibility/{bulk,acks}.go.inc
+          gofmt -w evals/visibility/{bulk,acks,lifecycle}.go.inc
           cd rust
-          rustfmt --edition 2024 evals/elasticsearch_{bulk,acks}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
+          rustfmt --edition 2024 evals/elasticsearch_{bulk,acks,lifecycle}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
           git diff -- . ../evals > ../results/format.patch
       - name: Capture pinned Go processor requests
         working-directory: go
@@ -37,8 +37,10 @@ jobs:
           pkg=common/persistence/visibility/store/elasticsearch
           cp ../evals/visibility/bulk.go.inc "$pkg/bulk_eval_test.go"
           cp ../evals/visibility/acks.go.inc "$pkg/acks_eval_test.go"
+          cp ../evals/visibility/lifecycle.go.inc "$pkg/lifecycle_eval_test.go"
+          export LIFECYCLE_OUTPUT="$GITHUB_WORKSPACE/results/go-lifecycle.txt"
           export ACK_INPUT="$GITHUB_WORKSPACE/evals/visibility/acks.json" ACK_OUTPUT="$GITHUB_WORKSPACE/results/go-acks.txt"
-          BULK_OUTPUT="$GITHUB_WORKSPACE/results/go.jsonl" go test -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^Test(ESVisibilitySuite|ElasticsearchProcessorSuite)$/^Test(Bulk|Ack)Parity$' "./$pkg"
+          BULK_OUTPUT="$GITHUB_WORKSPACE/results/go.jsonl" go test -timeout 90s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^Test(ESVisibilitySuite|ElasticsearchProcessorSuite|VisibilityLifecycle)$/^Test(Bulk|Ack)Parity$' "./$pkg"
           test -s ../results/go.jsonl
       - name: Construct Rust bulk requests
         if: success() || failure()
@@ -49,9 +51,15 @@ jobs:
         run: |
           dir=crates/temporal-persistence-visibility/examples
           mkdir -p "$dir"
-          cp evals/elasticsearch_{bulk,acks}.rs "$dir/"
+          cp evals/elasticsearch_{bulk,acks,lifecycle}.rs "$dir/"
           cargo run --locked -p temporal-persistence-visibility --example elasticsearch_bulk > ../results/rust.jsonl
           cargo run --locked -p temporal-persistence-visibility --example elasticsearch_acks < ../evals/visibility/acks.json > ../results/rust-acks.txt
+          cargo run --locked -p temporal-persistence-visibility --example elasticsearch_lifecycle > ../results/rust-lifecycle.txt
+      - name: Compare partial retry, flushing, shutdown and late completion
+        run: |
+          test -s results/go-lifecycle.txt
+          diff -u results/{go,rust}-lifecycle.txt
+          cat results/rust-lifecycle.txt
       - name: Compare submission counts, acknowledgements and retry errors
         run: |
           test -s results/go-acks.txt
