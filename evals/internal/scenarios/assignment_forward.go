@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -14,7 +15,10 @@ import (
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
+	persistence "go.temporal.io/server/api/persistence/v1"
+	queue "go.temporal.io/server/api/taskqueue/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -65,6 +69,58 @@ func (c *redirectChild) propagated(ctx context.Context, version int64, loaded bo
 		return fmt.Errorf("propagate to %s: %w", c.name, err)
 	}
 	fmt.Printf("redirect child=%s version=%d already_loaded=%t matches root\n", c.name, version, loaded)
+	return nil
+}
+
+// A user-data read would warm this partition and mask a first-poll routing bug.
+func (c *redirectChild) coldSibling(ctx context.Context) (*redirectChild, error) {
+	part := &queue.TaskQueuePartition{
+		TaskQueue: c.race.queue, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW,
+		PartitionId: &queue.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 2},
+	}
+	info, err := c.client.DescribeTaskQueuePartition(ctx, &matching.DescribeTaskQueuePartitionRequest{
+		NamespaceId: c.namespaceID, TaskQueuePartition: part, OnlyIfLoaded: true,
+		Versions: &tq.TaskQueueVersionSelection{Unversioned: true},
+	})
+	if info != nil || status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "partition was not loaded" {
+		return nil, fmt.Errorf("expected cold partition 2 before first poll, got %v %v", info, err)
+	}
+	sibling := *c
+	sibling.name = "/_sys/" + c.race.queue + "/2"
+	return &sibling, nil
+}
+
+func (c *redirectChild) checkColdDelivery(ctx context.Context, before string, version int64) error {
+	after, v, err := c.race.snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	if after != before || v != version {
+		return fmt.Errorf("cold delivery changed persisted routing or expected version %d, got %d", version, v)
+	}
+	fields := strings.SplitN(after, "|", 4)
+	if len(fields) != 4 || fields[1] != "Proto3" {
+		return fmt.Errorf("unexpected user-data snapshot encoding %v", fields[1])
+	}
+	raw, err := hex.DecodeString(fields[2])
+	if err != nil {
+		return err
+	}
+	data := &persistence.TaskQueueUserData{}
+	if err := proto.Unmarshal(raw, data); err != nil {
+		return err
+	}
+	got, err := c.client.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{
+		NamespaceId: c.namespaceID, TaskQueue: c.name, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW,
+		LastKnownEphemeralDataVersion: -1, OnlyIfLoaded: true,
+	})
+	if err != nil {
+		return err
+	}
+	if got.GetUserData().GetVersion() != version || !proto.Equal(got.GetUserData().GetData(), data) {
+		return fmt.Errorf("cold partition %s differs from persisted version %d", c.name, version)
+	}
+	fmt.Printf("cold partition %s first poll matched persisted routing version %d\n", c.name, version)
 	return nil
 }
 

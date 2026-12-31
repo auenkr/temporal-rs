@@ -234,8 +234,29 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 				return fmt.Errorf("redirect poll %s expected terminal, got %v", id, err)
 			}
 		}
+		warm := child
+		var persisted string
+		if warm != nil {
+			if err := warm.rootTask(ctx, queued.GetID()); err != nil {
+				return err
+			}
+			persisted, _, err = race.snapshot(ctx)
+			if err != nil {
+				return err
+			}
+			child, err = warm.coldSibling(ctx)
+			if err != nil {
+				return err
+			}
+		}
 		if err := deliver(race.queue, "terminal", queued, true); err != nil {
 			return fmt.Errorf("redirect persisted task: %w", err)
+		}
+		if warm != nil {
+			if err := child.checkColdDelivery(ctx, persisted, 6); err != nil {
+				return err
+			}
+			child = warm
 		}
 		if err := race.removeBridge(ctx, e); err != nil {
 			return err
