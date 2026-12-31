@@ -9,6 +9,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	details "go.temporal.io/api/errordetails/v1"
+	"go.temporal.io/api/serviceerror"
 	updatepb "go.temporal.io/api/update/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -202,11 +203,16 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 	if err := checkCompletedWorkflowRows(ctx, second, req.Namespace, run.WorkflowId, start.RequestId, run.RunId, len(h.Events)); err != nil {
 		return err
 	}
-	poll.UpdateRef.UpdateId = "missing-\"probe\""
-	_, err = second.PollWorkflowExecutionUpdate(ctx, poll)
-	fmt.Printf("Missing update error accepted=%t: %v\n", accepted, err)
-	if status.Code(err) != codes.NotFound {
-		return fmt.Errorf("unknown ID: %v", err)
+	for _, missing := range []string{"missing", "missing-\"probe\"\\\n\x07", "missing-雪"} {
+		poll.UpdateRef.UpdateId = missing
+		want := serviceerror.ToStatus(serviceerror.NewNotFoundf("update %q not found", missing)).Proto()
+		for i, api := range []wf.WorkflowServiceClient{first, second} {
+			resp, err := api.PollWorkflowExecutionUpdate(ctx, poll)
+			if resp != nil || err == nil || !proto.Equal(status.Convert(err).Proto(), want) {
+				return fmt.Errorf("missing update %q listener=%d got %v %v want %v", missing, i, resp, err, want)
+			}
+		}
 	}
+	fmt.Printf("Missing update statuses accepted=%t exact=6\n", accepted)
 	return nil
 }
