@@ -1,0 +1,131 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+const signalRustAddress = "127.0.0.1:9233"
+
+// Keep the original Go Frontend and a single History process throughout.
+func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []string) (err error) {
+	held := os.Getenv("EVALS_MIXED_HELD_UPDATE") == "true"
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" ||
+		os.Getenv("DBNAME") != "temporal_business_ids" || os.Getenv("VISIBILITY_DBNAME") != "temporal_visibility_business_ids" ||
+		(!held && os.Getenv("EVALS_SWS_CONCURRENT") != "true") {
+		return fmt.Errorf("mixed workflow retries require disposable concurrent Actions fixture")
+	}
+	pids := c.PIDs()
+	conn, err := grpc.NewClient("passthrough:///"+cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	api := wf.NewWorkflowServiceClient(conn)
+	ns := "sws-" + uuid.NewString()
+	names := []string{ns}
+	if !held {
+		names = append(names, backoffNamespace)
+	}
+	for _, name := range names {
+		if _, err := api.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+			Namespace: name, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
+		}); err != nil {
+			return err
+		}
+	}
+	second := restoreCluster{
+		name:   "sws",
+		config: filepath.Join("..", "rust", "crates", "temporal-config", "src", "config_template_embedded.yaml"),
+		env: append(env[:len(env):len(env)], "FRONTEND_GRPC_PORT=9233", "FRONTEND_MEMBERSHIP_PORT=9933",
+			"FRONTEND_HTTP_PORT=9243", "CLUSTER_RPC_ADDRESS="+cluster.FrontendAddress, "CLUSTER_HTTP_ADDRESS=127.0.0.1:7243"),
+	}
+	cmd, err := second.launch(ctx, os.Getenv("NAMESPACE_FRONTEND"), "rust", "frontend")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, stopRestoreServer(cmd)) }()
+	if err := c.ExpectSecondFrontend(ctx, signalRustAddress); err != nil {
+		return err
+	}
+	verify := func() error {
+		for role, pid := range map[string]int{"frontend": pids["frontend"], "history": pids["history"]} {
+			if c.PIDs()[role] != pid {
+				return fmt.Errorf("%s process changed", role)
+			}
+			if role == "history" && os.Getenv("CHASM_RUST_HISTORY") == "true" {
+				if err := verifyRustProcess(role, pid); err != nil {
+					return err
+				}
+				continue
+			}
+			binary, err := os.Stat(os.Getenv("GO_SERVER"))
+			if err != nil {
+				return err
+			}
+			process, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+			if err != nil || !os.SameFile(binary, process) {
+				return fmt.Errorf("expected Go %s pid %d: %v", role, pid, err)
+			}
+		}
+		return verifyRustProcess("frontend", cmd.Process.Pid)
+	}
+	if err := verify(); err != nil {
+		return err
+	}
+	scenario := "SignalWithStart"
+	if held {
+		scenario = "Update-with-Start"
+		for _, creator := range []string{cluster.Go, cluster.Rust} {
+			if err := runHeldUpdate(ctx, api, ns, creator, true); err != nil {
+				return fmt.Errorf("mixed held update creator=%s: %w", creator, err)
+			}
+		}
+	} else if os.Getenv("EVALS_SWS_DISTINCT") == "true" {
+		for _, name := range []string{ns, backoffNamespace} {
+			if err := distinctSignalCreate(ctx, api, name); err != nil {
+				return fmt.Errorf("distinct SignalWithStart namespace=%s: %w", name, err)
+			}
+		}
+	} else if err := createDelayedWithSignal(ctx, api, ns, "mixed"); err != nil {
+		return err
+	}
+	if err := verify(); err != nil {
+		return err
+	}
+	fmt.Printf("Mixed %s verified go=%d rust=%d history=%d rust_history=%s\n",
+		scenario, pids["frontend"], cmd.Process.Pid, pids["history"], os.Getenv("CHASM_RUST_HISTORY"))
+	return nil
+}
+
+// Compare the entire closed history through both listeners, including the
+// implicit current run on Rust and the explicit run on Go.
+func mixedSignalReadback(ctx context.Context, api wf.WorkflowServiceClient, ns string, run *commonpb.WorkflowExecution, events int) error {
+	conn, err := grpc.NewClient("passthrough:///"+signalRustAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	goHistory, err := fullLocalHistory(ctx, api, ns, run)
+	if err != nil {
+		return err
+	}
+	rustHistory, err := fullLocalHistory(ctx, wf.NewWorkflowServiceClient(conn), ns, &commonpb.WorkflowExecution{WorkflowId: run.WorkflowId})
+	if err != nil || len(goHistory.GetEvents()) != events || !proto.Equal(goHistory, rustHistory) {
+		return fmt.Errorf("mixed readback go=%v rust=%v err=%v", goHistory, rustHistory, err)
+	}
+	return nil
+}

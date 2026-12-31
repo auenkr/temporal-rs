@@ -7,7 +7,7 @@ use crate::constants::EMPTY_VERSION;
 use crate::history_builder::EventAttributes as _;
 use crate::time::{Duration, Time, from_proto_duration, sub, to_proto_duration};
 use crate::workflow::update::AbortReason;
-use temporal_common::{payload, retry_policy, timestamp};
+use temporal_common::{enums::GoEnum, payload, retry_policy, timestamp};
 use temporal_dynamicconfig::keys;
 use temporal_namespace::Namespace;
 use temporal_persistence::PersistenceError;
@@ -371,25 +371,26 @@ impl WorkflowApi {
         namespace: &str,
         workflow_id: &str,
         current: &CurrentWorkflowConditionFailed,
-        reuse: Reuse,
-        conflict: Conflict,
+        reuse: i32,
+        conflict: i32,
     ) -> Result<Duplicate> {
         match State::try_from(current.state) {
-            Ok(State::Created | State::Running) => match conflict {
-                Conflict::Fail => Err(already_started(
+            Ok(State::Created | State::Running) => match Conflict::try_from(conflict) {
+                Ok(Conflict::Fail) => Err(already_started(
                     format!(
                         "Workflow execution is already running. WorkflowId: {workflow_id}, RunId: {}.",
                         current.run_id
                     ),
                     current,
                 )),
-                Conflict::UseExisting => Ok(Duplicate::UseExisting),
-                Conflict::TerminateExisting => {
+                Ok(Conflict::UseExisting) => Ok(Duplicate::UseExisting),
+                Ok(Conflict::TerminateExisting) => {
                     self.check_start_rate(now, namespace, workflow_id, current, "restarts")?;
                     Ok(Duplicate::Terminate)
                 }
-                Conflict::Unspecified => Err(Error::internal(format!(
-                    "Failed to process start workflow id conflict policy: {conflict:?}."
+                _ => Err(Error::internal(format!(
+                    "Failed to process start workflow id conflict policy: {}.",
+                    Conflict::go_name_of(conflict)
                 ))),
             },
             Ok(State::Completed) => {
@@ -409,17 +410,17 @@ impl WorkflowApi {
         namespace: &str,
         workflow_id: &str,
         current: &CurrentWorkflowConditionFailed,
-        reuse: Reuse,
+        reuse: i32,
     ) -> Result<()> {
         let failed = matches!(
             Status::try_from(current.status),
             Ok(Status::Failed | Status::Canceled | Status::Terminated | Status::TimedOut)
         );
         let run_id = &current.run_id;
-        match reuse {
-            Reuse::AllowDuplicate => {}
-            Reuse::AllowDuplicateFailedOnly if failed => {}
-            Reuse::AllowDuplicateFailedOnly => {
+        match Reuse::try_from(reuse) {
+            Ok(Reuse::AllowDuplicate) => {}
+            Ok(Reuse::AllowDuplicateFailedOnly) if failed => {}
+            Ok(Reuse::AllowDuplicateFailedOnly) => {
                 return Err(already_started(
                     format!(
                         "Workflow execution already finished successfully. WorkflowId: {workflow_id}, RunId: {run_id}. Workflow Id reuse policy: allow duplicate workflow Id if last run failed."
@@ -427,7 +428,7 @@ impl WorkflowApi {
                     current,
                 ));
             }
-            Reuse::RejectDuplicate => {
+            Ok(Reuse::RejectDuplicate) => {
                 return Err(already_started(
                     format!(
                         "Workflow execution already finished. WorkflowId: {workflow_id}, RunId: {run_id}. Workflow Id reuse policy: reject duplicate workflow Id."
@@ -437,7 +438,8 @@ impl WorkflowApi {
             }
             _ => {
                 return Err(Error::internal(format!(
-                    "Failed to process start workflow id reuse policy: {reuse:?}."
+                    "Failed to process start workflow id reuse policy: {}.",
+                    Reuse::go_name_of(reuse)
                 )));
             }
         }
@@ -525,8 +527,8 @@ impl WorkflowApi {
         let workflow_id = request.workflow_id.clone();
         let request_id = request.request_id.clone();
         let on_conflict = request.on_conflict_options;
-        let conflict = request.workflow_id_conflict_policy();
-        let reuse = request.workflow_id_reuse_policy();
+        let conflict = request.workflow_id_conflict_policy;
+        let reuse = request.workflow_id_reuse_policy;
         let run_key = |run_id: &str| WorkflowKey::new(&input.namespace_id, &workflow_id, run_id);
         let pointer = self
             .cache

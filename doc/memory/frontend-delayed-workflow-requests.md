@@ -135,3 +135,162 @@ across both settings and all four Frontend/History pairs. These timings
 are observations, not a latency guarantee. Go formatting and vet passed.
 No production change was indicated. Concurrent retries and disabling
 request ID deduplication were outside this run.
+
+## Concurrent SignalWithStart creation retries
+
+Add EVALS_SWS_CONCURRENT=true to the creation fixture above. The normal
+visibility client serializes requests at 200 ms intervals, so the creation
+burst uses a separate gRPC connection warmed with GetSystemInfo. Four
+goroutines clone the same request, including workflow ID and request ID,
+then leave a common barrier. The client disables configured gRPC retries.
+There is no application retry around a failed burst. Normal inter-service
+retry behavior remains enabled.
+
+Require the last client OutPayload observation to precede the earliest
+InHeader or InPayload across the four calls. This measures overlapping
+client RPCs on one multiplexed connection. It cannot show simultaneous
+History transactions or identify which call committed first. Each burst
+targets one Frontend implementation. The fixture repeats the burst with
+the other Frontend on fresh IDs.
+
+Require identical complete creation responses, including Started=true,
+first run ID and signal link. Keep the open and closed sequential replay
+checks and the real ten-second timer and worker checks. After completion,
+query the disposable PostgreSQL database by namespace and workflow ID.
+Require one executions row, next_event_id=7, and a matching completed
+current_executions pointer with the original create_request_id. The
+six-event history has exactly one signal and one workflow task.
+
+[Focused run 52989774374](https://github.com/auenkr/temporal-rs/actions/runs/52989774374)
+used verification commit 96d265522 to check out d98481362. All eight
+bursts across four Frontend/History pairs and both namespace settings
+passed. The four requests in each burst shared 8.567227 to 24.085726 ms
+of measured client overlap. All 32 responses agreed within their bursts.
+Each ID had one completed PostgreSQL execution, one matching current
+pointer, one signal and a six-event history. First tasks were scheduled
+10.001512353 to 10.003486140 seconds after workflow start. Open and
+closed replay, formatting and Go vet passed. No production changes were
+indicated. This does not test different Frontends concurrently handling
+the same workflow ID.
+
+## Concurrent retries split between live Frontends
+
+Set EVALS_SWS_MIXED=true, EVALS_SWS_CONCURRENT=true and
+DYNAMIC_CONFIG=config/signal-with-start-backoff.yaml in the focused
+terminal_business_ids matrix. This namespace-smoke mode runs directly
+after cluster startup, skipping the single-Frontend replacement cases.
+The Go public listener stays on 7233. The production Rust Frontend
+uses gRPC 9233, membership 9933 and HTTP 9243 on the same loopback
+host and shares the cluster's persistence and one History service.
+
+ExpectSecondFrontend requires both WorkflowService health probes to
+serve and both Admin DescribeCluster calls to report the same two
+Frontend listeners and single History, Matching and Worker members.
+Check the live server binaries and PIDs before and after both namespace
+cases. Two warmed gRPC channels use explicit passthrough targets.
+Call indexes 0 and 2 target Go, 1 and 3 target Rust. Each RPC's gRPC
+peer address must equal its assigned listener. Four client payloads
+must be sent before the first reply is observed.
+
+The concurrent response, open and closed replay, timer, worker and SQL
+checks above still apply. Replay and task completion go through Go.
+After replay, the explicit run history on Go must equal the entire
+six-event current run history on Rust. These are concurrent public
+requests. The test does not force simultaneous execution inside History.
+
+[Focused run 52991306679](https://github.com/auenkr/temporal-rs/actions/runs/52991306679)
+checked out fe7391b9b via 1c2893f3d. Both jobs passed membership and
+process checks. The 16 concurrent calls split evenly between the two
+listeners. All four replies per burst were identical with Started=true.
+Every burst produced one completed execution, one matching current
+pointer, one signal and identical six-event histories on both listeners.
+Sequential replay during backoff and after closure also passed.
+
+| Shared History | Backoff | Four-call overlap (ms) | Start to first task scheduled (s) |
+| --- | --- | ---: | ---: |
+| Go | default | 7.235701 | 10.002650707 |
+| Go | enabled | 5.718498 | 10.002193502 |
+| Rust | default | 17.943351 | 10.003315066 |
+| Rust | enabled | 14.633649 | 10.002724355 |
+
+These are single observations per setting. Formatting and Go vet passed.
+No production or schema changes were needed.
+
+## Distinct request IDs on the same delayed workflow
+
+Add EVALS_SWS_DISTINCT=true to the mixed fixture. Four callers each
+provide a different request ID, identity, start input, signal name and
+signal input for one fresh workflow ID. Two calls target each listener.
+The first signal must belong to the sole Started=true response and its
+start input must be the one recorded. Require a common run and first
+execution run ID, plus a request-specific signal link in every response.
+Match the four recorded signals by request ID and verify each name,
+identity and payload once. Caller index does not establish commit order.
+
+Under the default setting, the first additional signal wakes the run.
+The expected prefix is Started, Signaled, Signaled, TaskScheduled,
+Signaled, Signaled. With backoff enabled the prefix is Started and four
+Signaled events. The timer then schedules the first task as event 6.
+In both cases the worker sees the entire prefix, starts task event 7
+and finishes with TaskCompleted and ExecutionCompleted at 8 and 9.
+
+Replay all four requests on their opposite listeners before polling and
+after completion. The creator's reply must retain Started=true. The
+others must retain Started=false. Each reply must match its original
+protobuf and each replay group must leave current history unchanged.
+Check both Frontends' final histories and one PostgreSQL execution with
+next_event_id=10 and the winning create_request_id on the current row.
+
+[Focused run 52992794662](https://github.com/auenkr/temporal-rs/actions/runs/52992794662)
+verified d1b6d81b5 via 6808cf68e. All four bursts passed with one
+durable run, four signals and nine events each. All 32 cross-listener
+replays matched. Go formatting and vet passed.
+
+| Shared History | Backoff | Common client overlap (ms) | TaskScheduled event | Elapsed | Signal caller order |
+| --- | --- | ---: | ---: | ---: | --- |
+| Go | default | 8.263081 | 4 | 9.624660 ms | 0, 2, 1, 3 |
+| Go | enabled | 6.349519 | 6 | 10.001898685 s | 0, 2, 3, 1 |
+| Rust | default | 15.616855 | 4 | 63.301819 ms | 2, 0, 3, 1 |
+| Rust | enabled | 13.985717 | 6 | 10.003134018 s | 0, 2, 1, 3 |
+
+Even callers used Go, odd callers Rust. All observed creators used Go
+Frontend. This verifies Rust as a concurrent signaler and as the peer
+replaying the winning request, but does not establish a Rust Frontend
+win in a distinct-ID mixed burst. The timing check measures client RPC
+overlap only. No production changes were indicated.
+
+## Controlled Rust creator for distinct IDs
+
+Add EVALS_SWS_RUST_FIRST=true to the mixed distinct-ID fixture. Caller
+1 sends its request to the Rust listener before any other call starts.
+The eval requires Started=true and verifies that the actual peer is
+127.0.0.1:9233. The Go listener must then read exactly Started and
+Signaled for that run with caller 1's start input, delay, signal input
+and request ID. Only after that read succeeds does the fixture release
+callers 0 and 2 through Go and caller 3 through Rust.
+
+All three subsequent payload sends must follow the creator response
+and precede the first of their own responses. Reported overlap refers
+only to these three client RPCs. This is controlled ordering and does
+not demonstrate Rust winning the earlier free race. Leaving the flag
+unset keeps the four-way release. Both modes check four distinct
+signals, a single Started=true, opposite-listener replays before and
+after completion, ordered task events, full history agreement and a
+single persisted run with the creator's request ID.
+
+[Focused run 52993997631](https://github.com/auenkr/temporal-rs/actions/runs/52993997631)
+checked out aea2ad92c via 36b936746. Rust caller 1 created all four
+runs under the gate. Go observed the two initial events before release
+in every case. Each run finished with four unique signals, nine events,
+one SQL execution and a matching current pointer. All 32 cross-Frontend
+replays matched. Formatting and Go vet passed.
+
+| History | Backoff | Three-call overlap (ms) | TaskScheduled event | Elapsed from start | Signal caller order |
+| --- | --- | ---: | ---: | ---: | --- |
+| Go | default | 4.589216 | 4 | 11.696557 ms | 1, 2, 0, 3 |
+| Go | enabled | 3.867532 | 6 | 10.002015086 s | 1, 0, 2, 3 |
+| Rust | default | 9.942918 | 4 | 20.233463 ms | 1, 2, 0, 3 |
+| Rust | enabled | 5.861865 | 6 | 10.002696624 s | 1, 0, 2, 3 |
+
+Only caller 1's position was forced. The other three callers' observed
+order is not a guarantee. No production, schema or default changes.

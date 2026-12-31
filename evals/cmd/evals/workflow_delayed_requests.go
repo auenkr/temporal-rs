@@ -188,21 +188,29 @@ func delayedRequestCase(ctx context.Context, api wf.WorkflowServiceClient, ns, i
 
 // Poll before the deadline so a missing timer cannot be hidden by another mutation.
 func checkBackoffTimer(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, run *commonpb.WorkflowExecution, queue *taskqueuepb.TaskQueue, before *historypb.History, delay time.Duration) error {
+	return finishSignalTask(ctx, api, ns, impl, run, queue, before, delay, 2)
+}
+
+// scheduled is the zero-based position of the only task schedule. For an
+// immediate wake-up it is already in before, followed by any later signals.
+func finishSignalTask(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, run *commonpb.WorkflowExecution, queue *taskqueuepb.TaskQueue, before *historypb.History, delay time.Duration, scheduled int) error {
 	const worker = "backoff-worker"
 	poll, cancel := context.WithTimeout(ctx, 40*time.Second)
 	task, err := api.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: queue, Identity: worker})
 	cancel()
 	events := task.GetHistory().GetEvents()
-	if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || len(events) != 4 ||
-		!proto.Equal(before, &historypb.History{Events: events[:2]}) ||
-		events[2].GetWorkflowTaskScheduledEventAttributes() == nil ||
-		events[3].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != events[2].EventId {
+	prefix := len(before.Events)
+	started := max(prefix, scheduled+1)
+	if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || len(events) != started+1 ||
+		!proto.Equal(before, &historypb.History{Events: events[:prefix]}) ||
+		events[scheduled].GetWorkflowTaskScheduledEventAttributes() == nil ||
+		events[started].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != events[scheduled].EventId {
 		return fmt.Errorf("timer task: %v %v", task, err)
 	}
-	elapsed := events[2].EventTime.AsTime().Sub(events[0].EventTime.AsTime())
+	elapsed := events[scheduled].EventTime.AsTime().Sub(events[0].EventTime.AsTime())
 	// Persisted timer deadlines have millisecond precision.
-	if elapsed < delay-time.Millisecond {
-		return fmt.Errorf("task scheduled after %s before delay %s", elapsed, delay)
+	if (scheduled == prefix && elapsed < delay-time.Millisecond) || (scheduled < prefix && elapsed >= delay) {
+		return fmt.Errorf("unexpected task schedule after %s for delay %s at index %d", elapsed, delay, scheduled)
 	}
 	cmd := &commandpb.Command{
 		CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
@@ -216,11 +224,12 @@ func checkBackoffTimer(ctx context.Context, api wf.WorkflowServiceClient, ns, im
 		return err
 	}
 	closed, err := fullLocalHistory(ctx, api, ns, run)
-	if err != nil || len(closed.GetEvents()) != 6 || !proto.Equal(task.History, &historypb.History{Events: closed.Events[:4]}) ||
-		closed.Events[4].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != events[3].EventId ||
-		closed.Events[5].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != closed.Events[4].EventId {
+	completed := len(events)
+	if err != nil || len(closed.GetEvents()) != completed+2 || !proto.Equal(task.History, &historypb.History{Events: closed.Events[:completed]}) ||
+		closed.Events[completed].GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() != events[started].EventId ||
+		closed.Events[completed+1].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != closed.Events[completed].EventId {
 		return fmt.Errorf("timer completion: %v %v", closed, err)
 	}
-	fmt.Printf("SignalWithStart timer frontend=%s duplicate=unchanged events=6 elapsed=%s\n", impl, elapsed)
+	fmt.Printf("SignalWithStart timer frontend=%s duplicate=unchanged events=%d elapsed=%s\n", impl, len(closed.Events), elapsed)
 	return nil
 }

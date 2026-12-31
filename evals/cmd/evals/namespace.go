@@ -57,6 +57,9 @@ func namespaceSmoke() (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, c.Stop()) }()
+	if os.Getenv("EVALS_SWS_MIXED") == "true" || os.Getenv("EVALS_MIXED_HELD_UPDATE") == "true" {
+		return mixedWorkflowFrontends(ctx, c, env)
+	}
 	if os.Getenv("CHASM_STARTUP") == "true" {
 		return c.VerifyFrontendStartup(ctx)
 	}

@@ -207,8 +207,8 @@ impl WorkflowApi {
                         namespace.name(),
                         workflow_id,
                         &record,
-                        request.workflow_id_reuse_policy(),
-                        request.workflow_id_conflict_policy(),
+                        request.workflow_id_reuse_policy,
+                        request.workflow_id_conflict_policy,
                     )
                     .map_err(start_error)?;
                 match policy {
