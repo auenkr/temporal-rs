@@ -1181,7 +1181,6 @@ impl WorkflowApi {
                 || !row.started_run_id.is_empty()
                 || row.clock.is_some()
                 || row.namespace_id != info.namespace_id
-                || row.namespace != namespace.name()
                 || row.started_workflow_id.is_empty()
                 || row.started_workflow_id == info.workflow_id
                 || row.workflow_type_name.is_empty()
@@ -1670,6 +1669,7 @@ impl WorkflowApi {
                                 StartChildWorkflowExecutionInitiatedEventAttributes::of(schedule)?;
                             if schedule.event_type()
                                 != EventType::StartChildWorkflowExecutionInitiated
+                                || attrs.namespace != namespace.name()
                                 || attrs.workflow_task_completed_event_id != done.event_id
                             {
                                 return Err(invalid());
