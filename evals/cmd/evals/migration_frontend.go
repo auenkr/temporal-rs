@@ -204,6 +204,9 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 		if err := captureMigrationPages(ctx, ns, query, phase, baseline); err != nil {
 			return err
 		}
+		if err := migrationWorkflowReplay(ctx, ns, phase, baseline); err != nil {
+			return err
+		}
 		if err := conn.Close(); err != nil {
 			return err
 		}
@@ -303,6 +306,31 @@ func captureMigrationPages(ctx context.Context, ns, query string, phase int, bas
 		prefix := []string{"go-rust", "rust-go"}[phase]
 		_, err := invoke("", prefix+"-first", 2, 0, 2)
 		return err
+	}
+	return nil
+}
+
+func migrationWorkflowReplay(ctx context.Context, ns string, phase int, baseline []migrationTarget) error {
+	var expected []map[string]string
+	for _, row := range baseline {
+		expected = append(expected, map[string]string{"business_id": row.id, "run_id": row.run})
+	}
+	for i, direction := range []string{"go-rust", "rust-go"} {
+		if phase != i && phase != i+1 {
+			continue
+		}
+		input, err := json.Marshal(map[string]any{"Namespace": ns, "Direction": direction, "Resume": phase == i+1, "Expected": expected})
+		if err != nil {
+			return err
+		}
+		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestMigrationHistoryReplay$", "-test.v", "-test.timeout=80s")
+		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+filepath.Join(os.Getenv("RESULTS"), "migration-capture", ns))
+		cmd.Stdin = bytes.NewReader(input)
+		log, err := cmd.CombinedOutput()
+		fmt.Print(string(log))
+		if err != nil {
+			return fmt.Errorf("migration history %s phase %d: %w", direction, phase, err)
+		}
 	}
 	return nil
 }
