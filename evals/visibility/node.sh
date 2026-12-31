@@ -8,7 +8,7 @@ if ! docker pull "$image"; then
   image=docker.elastic.co/elasticsearch/elasticsearch:8.5.0
   docker pull "$image"
 fi
-node=$(docker run -d --rm -p 127.0.0.1:19200:9200 \
+node=$(docker run -d -p 127.0.0.1:19200:9200 \
   -e discovery.type=single-node -e xpack.security.enabled=false \
   -e ingest.geoip.downloader.enabled=false -e 'ES_JAVA_OPTS=-Xms1g -Xmx1g' \
   -e cluster.routing.allocation.disk.watermark.low=512mb \
@@ -18,7 +18,7 @@ cleanup_node() {
   local exit_status=$?
   if [[ -n "${frontend_pid:-}" ]]; then touch results/frontend.stop; fi
   if [[ $exit_status != 0 ]]; then docker logs --tail 80 "$node" || true; fi
-  docker rm -f "$node" >/dev/null
+  docker rm -fv "$node" >/dev/null
 }
 trap cleanup_node EXIT
 for attempt in {1..90}; do
@@ -71,6 +71,17 @@ compare_frontends() {
 pg_history() {
   PGPASSWORD=disposable psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d history_eval "$@"
 }
+cp evals/visibility/dual.go.inc go/common/persistence/visibility/dual_eval_test.go
+(cd go && go test -timeout 60s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
+  -run '^TestHistoryDualReplay$' ./common/persistence/visibility | tee ../results/dual-go.log)
+grep -F 'PASS: TestHistoryDualReplay' results/dual-go.log
+pg_history -c 'CREATE DATABASE visibility_eval'
+pg_primary() {
+  PGPASSWORD=disposable psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d visibility_eval "$@"
+}
+pg_primary -q -f go/schema/postgresql/v12/visibility/schema.sql
+visibility_version=$(ls -d go/schema/postgresql/v12/visibility/versioned/v* | sort -V | tail -1)
+pg_primary -c "CREATE TABLE schema_version (version_partition int, db_name text, curr_version text); INSERT INTO schema_version VALUES (0, 'visibility_eval', '${visibility_version##*/v}')"
 pg_history -q -f go/schema/postgresql/v12/temporal/schema.sql
 schema_version=$(ls -d go/schema/postgresql/v12/temporal/versioned/v* | sort -V | tail -1)
 pg_history -c "CREATE TABLE schema_version (version_partition int, db_name text, curr_version text); INSERT INTO schema_version VALUES (0, 'history_eval', '${schema_version##*/v}')"
@@ -80,13 +91,31 @@ pg_history -Atc 'SELECT task_id FROM visibility_tasks WHERE shard_id=1 ORDER BY 
 test "$(wc -l <results/pending.ids)" -eq 2
 seed_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
 curl -fsS "$base/temporal_visibility_v1_eval_history_rust/_count" | jq -e '.count == 0'
+# Real transport failure. Keep the same container and index across the restart.
+docker stop "$node"
+(cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
+  elasticsearch_service::unavailable -- --exact --nocapture 2>&1 | tee ../results/history-outage.log)
+grep -F 'both tasks retained' results/history-outage.log
+pg_primary -Atc 'SELECT _version FROM executions_visibility WHERE status=1 ORDER BY _version' >results/primary.ids
+diff -u results/pending.ids results/primary.ids
+pg_history -Atc 'SELECT task_id FROM visibility_tasks WHERE shard_id=1 ORDER BY task_id' | diff -u results/pending.ids -
+outage_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
+test "$outage_range" -gt "$seed_range"
+docker start "$node"
+for attempt in {1..90}; do
+  if curl -fs --max-time 3 "$base/_cluster/health?wait_for_status=yellow&timeout=1s" | jq -e '.timed_out == false' >/dev/null; then break; fi
+  sleep 2
+done
+curl -fsS "$base/temporal_visibility_v1_eval_history_rust/_count" | jq -e '.count == 0'
 HISTORY_FRONTEND=1 compare_frontends history-frontend
 recovered_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
-test "$recovered_range" -gt "$seed_range"
+test "$recovered_range" -gt "$outage_range"
+test "$(pg_primary -Atc 'SELECT count(*) FROM executions_visibility')" -eq 2
+pg_primary -Atc "SELECT _version FROM executions_visibility WHERE workflow_id='wf' AND status=2 AND search_attributes->>'Keyword01'='blue' AND close_time IS NOT NULL" | grep -Fx "$(cat results/close.task)"
 test "$(pg_history -Atc 'SELECT count(*) FROM visibility_tasks WHERE shard_id=1')" -eq 0
 grep -Fx "$(cat results/start.task)" results/pending.ids
 grep -F "tasks=[$(paste -sd, results/pending.ids | sed 's/,/, /g')]" results/history-rust.log
-echo "PostgreSQL shard reacquired range $seed_range -> $recovered_range, pending visibility tasks 2 -> 0" | tee results/recovery.log
+echo "PostgreSQL shard reacquired range $seed_range -> $outage_range -> $recovered_range, pending visibility tasks 2 -> 0" | tee results/recovery.log
 # A new process must restore the committed checkpoint and advance without redelivery.
 (cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
   elasticsearch_service::settled -- --exact --nocapture | tee ../results/history-settled.log)

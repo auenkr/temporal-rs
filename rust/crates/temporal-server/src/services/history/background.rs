@@ -81,7 +81,14 @@ pub(super) async fn visibility(
     };
     let manager = if let Some((index, target)) = target {
         params.attributes = target.attributes;
-        temporal_persistence_visibility::elasticsearch::new_workflow_manager(
+        let primary = if shared.config.persistence.visibility_store_config().sql.is_some() {
+            Some(new_manager(&shared.config.persistence, &params, &limits)
+                .await
+                .map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let search = temporal_persistence_visibility::elasticsearch::new_workflow_manager(
             index.into(),
             target.processor,
             target.ack_timeout,
@@ -89,7 +96,18 @@ pub(super) async fn visibility(
             &params,
             &limits,
         )
-        .await
+        .await;
+        if let Some(primary) = primary {
+            Arc::new(temporal_persistence_visibility::DualManager::new(
+                primary,
+                search,
+                limits.read_from_secondary.clone(),
+                limits.secondary_writing_mode.clone(),
+                limits.shadow_read.clone(),
+            )) as Arc<dyn VisibilityManager>
+        } else {
+            search
+        }
     } else {
         new_manager(&shared.config.persistence, &params, &limits)
             .await

@@ -36,7 +36,7 @@ use temporal_searchattribute::{
     testing::{TestMapper, TestMapperProvider, TestProvider},
 };
 use temporal_server::services::history::{
-    ElasticsearchVisibility, ShardController, build_with_elasticsearch,
+    ElasticsearchVisibility, ShardController, build_with_elasticsearch_secondary,
 };
 const NS: &str = "07f740a0-f6bb-4157-a30f-22063109b9e6";
 const INDEX: &str = "temporal_visibility_v1_eval_history_rust";
@@ -80,6 +80,7 @@ impl Services for Startup {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
         let mut shared = shared.clone();
         let values = [
+            ("system.secondaryvisibilitywritingmode", "dual"),
             ("history.shardfirstupdateinterval", "0s"),
             ("history.shardupdatemininterval", "0s"),
             ("history.visibilityprocessorupdateackinterval", "100ms"),
@@ -116,7 +117,11 @@ impl Services for Startup {
                 })),
             },
         };
-        let (service, controller) = build_with_elasticsearch(&shared, target).await?;
+        let secondary = temporal_config::elasticsearch::Config {
+            indices: [("visibility".into(), INDEX.into())].into(),
+            ..Default::default()
+        };
+        let (service, controller) = build_with_elasticsearch_secondary(&shared, &secondary, target).await?;
         *self.controller.lock().unwrap() = Some(controller);
         Ok(service)
     }
@@ -309,7 +314,7 @@ async fn lifecycle(
         }
     }
 }
-async fn service(settled: bool) {
+async fn service(settled: bool, outage: bool) {
     assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(), "true");
     let mut cfg = config("history_eval");
     temporal_common::log::init(&cfg.log).unwrap();
@@ -329,17 +334,10 @@ async fn service(settled: bool) {
         max_idle_conns: 8,
         ..Default::default()
     });
-    cfg.persistence.visibility_store = "search".into();
-    cfg.persistence.data_stores.insert(
-        "search".into(),
-        DataStore {
-            elasticsearch: Some(temporal_config::elasticsearch::Config {
-                indices: [("visibility".into(), INDEX.into())].into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    );
+    cfg.persistence.visibility_store = "primary".into();
+    let mut primary = cfg.persistence.data_stores["db"].clone();
+    primary.sql.as_mut().unwrap().database_name = "visibility_eval".into();
+    cfg.persistence.data_stores.insert("primary".into(), primary);
     let db = managers(&cfg).await;
     let starts = pending(&db).await;
     let saved = db
@@ -358,6 +356,7 @@ async fn service(settled: bool) {
             "PostgreSQL tasks={:?}",
             starts.iter().map(|t| t.task_id).collect::<Vec<_>>()
         );
+        if outage {
         db.metadata_manager()
             .unwrap()
             .create_namespace(
@@ -385,6 +384,7 @@ async fn service(settled: bool) {
             )
             .await
             .unwrap();
+        }
     } else {
         assert!(starts.is_empty());
         assert!(old.is_some());
@@ -422,7 +422,13 @@ async fn service(settled: bool) {
     .unwrap();
     let shard = controller.shard(1).unwrap();
     assert!(shard.range_id() > saved.range_id);
-    if let Some(old) = old.filter(|_| settled) {
+    if outage {
+        eventually("secondary retry", async || {
+            let versions = target.versions.lock().unwrap();
+            starts.iter().all(|t| versions.iter().filter(|&&v| v == t.task_id).count() >= 2).then_some(())
+        }).await;
+        assert_eq!(pending(&db).await.len(), 2);
+    } else if let Some(old) = old.filter(|_| settled) {
         let high = checkpoint(&db, old).await;
         println!("settled visibility restored={old} advanced={high} deliveries=0");
     } else {
@@ -443,6 +449,11 @@ async fn service(settled: bool) {
         .unwrap();
     assert!(controller.shard_ids().is_empty());
     assert!(!shard.is_valid());
+    if outage {
+        assert_eq!(pending(&db).await.len(), 2);
+        println!("secondary unavailable, both tasks retained after retry and shutdown");
+        return;
+    }
     let versions = target.versions.lock().unwrap();
     if settled {
         assert!(versions.is_empty());
@@ -463,9 +474,13 @@ async fn service(settled: bool) {
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn recover() {
-    service(false).await;
+    service(false, false).await;
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn settled() {
-    service(true).await;
+    service(true, false).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn unavailable() {
+    service(false, true).await;
 }

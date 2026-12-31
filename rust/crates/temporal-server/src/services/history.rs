@@ -161,6 +161,29 @@ pub async fn build_with_elasticsearch(
     assemble(shared, Some((es.visibility_index(), target))).await
 }
 
+/// Explicitly pair a configured SQL primary with an injected Elasticsearch secondary.
+/// Ordinary configuration disallows mixed store types. The dynamic writing mode
+/// still defaults to `off`, and reads default to the SQL primary.
+pub async fn build_with_elasticsearch_secondary(
+    shared: &Shared,
+    secondary: &temporal_config::elasticsearch::Config,
+    target: ElasticsearchVisibility,
+) -> Result<(Box<dyn Service>, Arc<ShardController>), String> {
+    let persistence = &shared.config.persistence;
+    let primary = persistence.visibility_store_config();
+    if primary.sql.is_none()
+        || primary.elasticsearch.is_some()
+        || primary.cassandra.is_some()
+        || primary.custom_data_store_config.is_some()
+        || !persistence.secondary_visibility_store.is_empty()
+        || !secondary.secondary_visibility_index().is_empty()
+    {
+        return Err("History requires a SQL primary and one Elasticsearch secondary".into());
+    }
+    secondary.validate().map_err(|e| e.to_string())?;
+    assemble(shared, Some((secondary.visibility_index(), target))).await
+}
+
 async fn assemble(
     shared: &Shared,
     target: Option<(&str, ElasticsearchVisibility)>,
