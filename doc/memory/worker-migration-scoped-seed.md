@@ -1,0 +1,37 @@
+# Scoped sharded migration user-data seed
+
+Base 8233a16b6. At Go 6f1263af4e13f70502187053004d4680d582e043,
+service/worker/migration/sharded_parent_workflow.go reads namespace and
+target metadata locally, counts on first run and starts the task-queue
+user-data child. Count is already bound. The child calls
+ShardedSeedReplicationQueueWithUserDataEntries, implemented by the embedded
+activities.go method. The child's completion signal remains workflow work.
+
+The Rust service requires TEMPORAL_WORKER_MIGRATION_SEED_NAMESPACE to match
+the isolated evals-migration- global namespace and requires scoped target
+metadata. It accepts only the disposable temporal_glive_rust PostgreSQL store
+on loopback without connection attributes and requires global namespaces off.
+The activity writes to the local namespace replication queue. No replication
+consumer, remote client, workflow or shared poller is enabled by this switch.
+Only the sharded name is admitted on default and sharded queues.
+
+The provider uses DescribeNamespace, TaskManager and NamespaceReplicationQueue.
+It limits page requests with the Go defaults of 20 rows and one page per
+second. The fixture rejects negative values and page sizes or RPS over 1000.
+Heartbeats carry a base64 page token and the current zero-based index before
+publish. A retry may repeat that entry. This is at-least-once delivery.
+
+The focused comparison uses real Go peers and separate disposable PostgreSQL
+databases. It checks the activity input, owner, attempt, linked terminal
+history and non-retryable empty-namespace failure. A successful default call
+uses Go defaults. A sharded call uses page size two and five pages per second.
+Each must append three ordered namespace replication protobufs with the
+expected namespace ID, queue name, clock, type and visibility timestamp.
+Foreign namespace data must stay out. Rust also rejects cross-namespace
+requests. Rejected calls must append nothing.
+
+Remaining dependencies include the sharded parent and child workflow pollers,
+local activity dispatch for metadata, child completion signals, ShardedReplicateBatch
+with History injection, remote Admin verification, shard release signals,
+and tests for worker loss and resumption mid-publish. This comparison does
+not exercise remote delivery, queue consumption or production authorization.

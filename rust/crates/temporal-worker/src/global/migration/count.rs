@@ -52,6 +52,10 @@ impl Bindings {
                 self.activity(&mut registry, metadata, provider);
             }
             if queue == MIGRATION_SHARDED_ACTIVITY_TASK_QUEUE {
+                if let Some(provider) = &self.seed {
+                    self.activity(default, SEED, provider);
+                    self.activity(&mut registry, SEED, provider);
+                }
                 if let Some(provider) = &self.target {
                     self.activity(default, "ShardedDescribeTargetCluster", provider);
                     self.activity(&mut registry, "ShardedDescribeTargetCluster", provider);

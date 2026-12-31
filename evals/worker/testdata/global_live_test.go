@@ -36,6 +36,8 @@ func globalLiveDriver(ctx workflow.Context, in globalLiveInput) error {
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: in.Queue, StartToCloseTimeout: 15 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1}})
 	var args []any
 	switch strings.TrimPrefix(in.Method, "Sharded") {
+	case "SeedReplicationQueueWithUserDataEntries":
+		args = []any{migrationSeedInput(in.Queue, in.Namespace)}
 	case "DescribeTargetCluster":
 		args = []any{migration.DescribeTargetClusterRequest{TargetClusterName: in.Namespace}}
 	case "GetMetadata":
@@ -70,7 +72,7 @@ func TestRegisteredGlobalLive(t *testing.T) {
 
 	if kind == cluster.Rust {
 		ns = "evals-migration-" + uuid.NewString()
-		env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_METADATA=1", "TEMPORAL_WORKER_MIGRATION_TARGET=1", "TEMPORAL_WORKER_MIGRATION_COUNTS=1", "TEMPORAL_WORKER_MIGRATION_LIST=1", "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1")
+		env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_METADATA=1", "TEMPORAL_WORKER_MIGRATION_TARGET=1", "TEMPORAL_WORKER_MIGRATION_SEED_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_COUNTS=1", "TEMPORAL_WORKER_MIGRATION_LIST=1", "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1")
 	}
 	bins := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	impl := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": kind}
@@ -172,6 +174,12 @@ func TestRegisteredGlobalLive(t *testing.T) {
 				failure = "InvalidTargetShardCount"
 				message = fmt.Sprintf("target cluster %q has non-positive ShardCount (%d) in cluster metadata", target, count)
 			}
+		} else if method == seedMethod && target != ns {
+			failure = "InvalidArgument"
+			message = "invalid migration seed scope"
+			if target == "" {
+				message = "namespace is required"
+			}
 		} else if target != ns {
 			failure = "InvalidArgument"
 		} else if method == "dlq-read-tasks-activity" {
@@ -196,6 +204,12 @@ func TestRegisteredGlobalLive(t *testing.T) {
 					require.Len(t, a.Input.GetPayloads(), 1)
 					require.JSONEq(t, fmt.Sprintf(`{"TargetClusterName":%q}`, target), string(a.Input.Payloads[0].Data))
 				}
+				if method == seedMethod {
+					require.Len(t, a.Input.GetPayloads(), 1)
+					want, err := json.Marshal(migrationSeedInput(q, target))
+					require.NoError(t, err)
+					require.JSONEq(t, string(want), string(a.Input.Payloads[0].Data))
+				}
 				require.EqualValues(t, 1, a.RetryPolicy.MaximumAttempts)
 			}
 			if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
@@ -213,6 +227,10 @@ func TestRegisteredGlobalLive(t *testing.T) {
 				require.Equal(t, scheduled, a.ScheduledEventId)
 				require.Equal(t, started, a.StartedEventId)
 				require.Equal(t, owner, a.Identity)
+				if method == seedMethod {
+					require.Empty(t, a.Result.GetPayloads())
+					continue
+				}
 				require.Len(t, a.Result.GetPayloads(), 1)
 				body := a.Result.Payloads[0].Data
 				switch strings.TrimPrefix(method, "Sharded") {
@@ -248,7 +266,7 @@ func TestRegisteredGlobalLive(t *testing.T) {
 				require.Equal(t, owner, a.Identity)
 				require.Equal(t, failure, a.Failure.GetApplicationFailureInfo().GetType())
 				require.True(t, a.Failure.GetApplicationFailureInfo().GetNonRetryable())
-				if method == targetMethod {
+				if method == targetMethod || method == seedMethod {
 					require.Equal(t, message, a.Failure.Message)
 				} else if target == ns {
 					require.Equal(t, "GetDLQTasks failed", a.Failure.Message)
@@ -263,6 +281,8 @@ func TestRegisteredGlobalLive(t *testing.T) {
 		require.Greater(t, terminal, started)
 		if method == targetMethod {
 			rows = append(rows, fmt.Sprintf("%s|%s|%s|%s|%q|%d|%s", phase, q, method, owner, target, expectedCounts[target], failure))
+		} else if method == seedMethod && target == "" {
+			rows = append(rows, strings.Join([]string{q, method, owner, failure, message}, "|"))
 		} else if target == ns {
 			rows = append(rows, strings.Join([]string{q, method, owner, failure}, "|"))
 		}
@@ -331,7 +351,8 @@ func TestRegisteredGlobalLive(t *testing.T) {
 	phase = "retry"
 	checkTargets()
 	require.Equal(t, stored, migrationSnapshot(t, ctx, db, phase))
-	require.Len(t, rows, 39)
+	checkMigrationSeed(t, ctx, db, ns, nsID, kind == cluster.Rust, probe)
+	require.Len(t, rows, 43)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "trace"), []byte(strings.Join(rows, "\n")+"\n"), 0600))
 	require.NoError(t, c.StopService("worker"))
 }

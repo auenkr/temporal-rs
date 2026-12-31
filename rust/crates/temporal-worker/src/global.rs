@@ -199,6 +199,14 @@ impl Global {
         Ok(self)
     }
 
+    pub fn with_migration_seed(mut self, namespace: &str, provider: migration::Seed) -> Result<Self, String> {
+        let binding = self.migration.as_mut()
+            .filter(|b| b.target.is_some() && b.seed.is_none() && self.namespace == namespace)
+            .ok_or("migration seed requires the same scoped target namespace")?;
+        binding.seed = Some(Arc::new(provider));
+        Ok(self)
+    }
+
     /// Install only the local visibility reads, independently of deletion metadata.
     pub fn with_reclaim_visibility(mut self, reader: ReclaimVisibility) -> Result<Self, String> {
         if self.namespace != reader.namespace || self.reclaim_visibility.is_some() {
