@@ -2,6 +2,10 @@
 //! Claims use a shared directory or an explicitly selected loopback PostgreSQL store.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sqlx::{
+    Connection, PgConnection,
+    postgres::{PgConnectOptions, PgSslMode},
+};
 use std::{
     fs::{File, OpenOptions},
     io::Write,
@@ -10,78 +14,129 @@ use std::{
     time::Duration,
 };
 use temporal_workflow::{Error, Registry, value};
-use sqlx::{Connection,PgConnection,postgres::{PgConnectOptions,PgSslMode}};
 
 fn failed(message: &str) -> Error {
     Error::application(message, "UpdateWorkerSetSizeFailed", true)
 }
 
 #[derive(Clone)]
-enum Backend { Files(PathBuf), Postgres(SocketAddr) }
+enum Backend {
+    Files(PathBuf),
+    Postgres(SocketAddr),
+}
 
-enum Claim { File(PathBuf,File), Postgres(SocketAddr,String,String) }
-fn unavailable()->Error {failed("claim storage unavailable")}
-async fn connect(addr:SocketAddr)->Result<PgConnection,sqlx::Error>{
- let options=PgConnectOptions::new().host(&addr.ip().to_string()).port(addr.port()).username("postgres").database("postgres").ssl_mode(PgSslMode::Disable);
- PgConnection::connect_with(&options).await
+enum Claim {
+    File(PathBuf, File),
+    Postgres(SocketAddr, String, String),
+}
+fn unavailable() -> Error {
+    failed("claim storage unavailable")
+}
+async fn connect(addr: SocketAddr) -> Result<PgConnection, sqlx::Error> {
+    let options = PgConnectOptions::new()
+        .host(&addr.ip().to_string())
+        .port(addr.port())
+        .username("postgres")
+        .database("postgres")
+        .ssl_mode(PgSslMode::Disable);
+    PgConnection::connect_with(&options).await
 }
 impl Backend {
- async fn acquire(&self,service:&str,operation:Value)->Result<Claim,Error>{
- match self {
- Self::Files(root)=>{
- let path=root.join(format!("fixture-{service}.pending"));
- let storage=|_:std::io::Error|unavailable();
- let directory=File::open(root).map_err(storage)?;
- let mut claim=OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|if e.kind()==std::io::ErrorKind::AlreadyExists{failed("dispatch blocked")}else{storage(e)})?;
- writeln!(claim,"{operation}").map_err(storage)?;
- claim.sync_all().map_err(storage)?;directory.sync_all().map_err(storage)?;
- Ok(Claim::File(path,directory))
- }
- Self::Postgres(addr)=>{
- let target=format!("us-east-1/fixture/{service}");let owner=uuid::Uuid::new_v4().to_string();
- // A completed autocommit must precede HTTP. A lost commit response leaves
- // the row in place and never authorizes an external write.
- let rows=tokio::time::timeout(Duration::from_secs(3),async {
+    async fn acquire(&self, service: &str, operation: Value) -> Result<Claim, Error> {
+        match self {
+            Self::Files(root) => {
+                let path = root.join(format!("fixture-{service}.pending"));
+                let storage = |_: std::io::Error| unavailable();
+                let directory = File::open(root).map_err(storage)?;
+                let mut claim = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            failed("dispatch blocked")
+                        } else {
+                            storage(e)
+                        }
+                    })?;
+                writeln!(claim, "{operation}").map_err(storage)?;
+                claim.sync_all().map_err(storage)?;
+                directory.sync_all().map_err(storage)?;
+                Ok(Claim::File(path, directory))
+            }
+            Self::Postgres(addr) => {
+                let target = format!("us-east-1/fixture/{service}");
+                let owner = uuid::Uuid::new_v4().to_string();
+                // A completed autocommit must precede HTTP. A lost commit response leaves
+                // the row in place and never authorizes an external write.
+                let rows=tokio::time::timeout(Duration::from_secs(3),async {
  let mut db=connect(*addr).await?;
  sqlx::query("INSERT INTO eval_ecs_claims(target,owner,operation) VALUES ($1,$2,$3) ON CONFLICT(target) DO NOTHING").bind(&target).bind(&owner).bind(operation.to_string()).execute(&mut db).await
  }).await.map_err(|_|unavailable())?.map_err(|_|unavailable())?.rows_affected();
- if rows!=1{return Err(failed("dispatch blocked"));}
- Ok(Claim::Postgres(*addr,target,owner))
- }
- }
- }
+                if rows != 1 {
+                    return Err(failed("dispatch blocked"));
+                }
+                Ok(Claim::Postgres(*addr, target, owner))
+            }
+        }
+    }
 }
 impl Claim {
- async fn acknowledge(self)->Result<(),Error>{
- match self {
- Self::File(path,directory)=>{std::fs::remove_file(path).map_err(|_|unavailable())?;directory.sync_all().map_err(|_|unavailable())?;}
- Self::Postgres(addr,target,owner)=>{
- let rows=tokio::time::timeout(Duration::from_secs(3),async {
- let mut db=connect(addr).await?;
- sqlx::query("DELETE FROM eval_ecs_claims WHERE target=$1 AND owner=$2").bind(target).bind(owner).execute(&mut db).await
- }).await.map_err(|_|unavailable())?.map_err(|_|unavailable())?.rows_affected();
- if rows!=1{return Err(unavailable());}
- }
- }
- Ok(())
- }
+    async fn acknowledge(self) -> Result<(), Error> {
+        match self {
+            Self::File(path, directory) => {
+                std::fs::remove_file(path).map_err(|_| unavailable())?;
+                directory.sync_all().map_err(|_| unavailable())?;
+            }
+            Self::Postgres(addr, target, owner) => {
+                let rows = tokio::time::timeout(Duration::from_secs(3), async {
+                    let mut db = connect(addr).await?;
+                    sqlx::query("DELETE FROM eval_ecs_claims WHERE target=$1 AND owner=$2")
+                        .bind(target)
+                        .bind(owner)
+                        .execute(&mut db)
+                        .await
+                })
+                .await
+                .map_err(|_| unavailable())?
+                .map_err(|_| unavailable())?
+                .rows_affected();
+                if rows != 1 {
+                    return Err(unavailable());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Explicit alternative to directory claims. The fixture database is private
 /// to the loopback network namespace and must already contain eval_ecs_claims.
-pub fn register_postgres(registry:&mut Registry,endpoint:SocketAddr,store:SocketAddr)->Result<(),Error>{
- if !store.ip().is_loopback(){return Err(failed("invalid loopback configuration"));}
- register_backend(registry,endpoint,Backend::Postgres(store))
+pub fn register_postgres(
+    registry: &mut Registry,
+    endpoint: SocketAddr,
+    store: SocketAddr,
+) -> Result<(), Error> {
+    if !store.ip().is_loopback() {
+        return Err(failed("invalid loopback configuration"));
+    }
+    register_backend(registry, endpoint, Backend::Postgres(store))
 }
 
 /// No shared queue registration. Only the fixed fixture cluster and services
 /// are accepted. An unresolved claim is never cleared by a read or a timeout.
 pub fn register(registry: &mut Registry, endpoint: SocketAddr, root: PathBuf) -> Result<(), Error> {
-    if !root.is_dir(){return Err(failed("invalid loopback configuration"));}
- register_backend(registry,endpoint,Backend::Files(root))
+    if !root.is_dir() {
+        return Err(failed("invalid loopback configuration"));
+    }
+    register_backend(registry, endpoint, Backend::Files(root))
 }
-fn register_backend(registry:&mut Registry,endpoint:SocketAddr,backend:Backend)->Result<(),Error>{
- if !endpoint.ip().is_loopback() {
+fn register_backend(
+    registry: &mut Registry,
+    endpoint: SocketAddr,
+    backend: Backend,
+) -> Result<(), Error> {
+    if !endpoint.ip().is_loopback() {
         return Err(failed("invalid loopback configuration"));
     }
     let client = reqwest::Client::builder()
@@ -92,7 +147,7 @@ fn register_backend(registry:&mut Registry,endpoint:SocketAddr,backend:Backend)-
         .build()
         .map_err(|_| failed("client setup"))?;
     registry.activity("UpdateWorkerSetSize", move |ctx, input| {
-        let backend=backend.clone();
+        let backend = backend.clone();
         let client = client.clone();
         async move {
             let bad = || failed("invalid loopback activity");
@@ -120,8 +175,19 @@ fn register_backend(registry:&mut Registry,endpoint:SocketAddr,backend:Backend)-
                 .as_u64()
                 .filter(|n| *n <= i32::MAX as u64)
                 .ok_or_else(bad)?;
-let info=&ctx.info;
- let claim=backend.acquire(service,json!([info.namespace,info.workflow_execution.workflow_id,info.workflow_execution.run_id,info.activity_id,size])).await?;
+            let info = &ctx.info;
+            let claim = backend
+                .acquire(
+                    service,
+                    json!([
+                        info.namespace,
+                        info.workflow_execution.workflow_id,
+                        info.workflow_execution.run_id,
+                        info.activity_id,
+                        size
+                    ]),
+                )
+                .await?;
             let unknown = || failed("unknown outcome");
             let response = client
                 .post(format!("http://{endpoint}/"))
@@ -158,10 +224,12 @@ async fn deliver() {
     use temporal_workflow::{ActivityContext, ActivityInfo};
     let env = |key| std::env::var(key).unwrap();
     let mut registry = Registry::new();
-let endpoint=env("ENDPOINT").parse().unwrap();
- if let Ok(store)=std::env::var("PG_CLAIMS"){
- register_postgres(&mut registry,endpoint,store.parse().unwrap()).unwrap();
- }else{register(&mut registry,endpoint,env("CLAIMS").into()).unwrap();}
+    let endpoint = env("ENDPOINT").parse().unwrap();
+    if let Ok(store) = std::env::var("PG_CLAIMS") {
+        register_postgres(&mut registry, endpoint, store.parse().unwrap()).unwrap();
+    } else {
+        register(&mut registry, endpoint, env("CLAIMS").into()).unwrap();
+    }
     let now = chrono::Utc::now();
     let context = ActivityContext {
         info: ActivityInfo {
@@ -187,19 +255,26 @@ let endpoint=env("ENDPOINT").parse().unwrap();
     };
     let config = json!({"cluster":"fixture","service":env("SERVICE"),"region":"us-east-1"});
     let request = json!({"deployment_name":"demo","updated_size":env("SIZE").parse::<u32>().unwrap(),"compute_config":{"provider_type":"aws-ecs","config":{"metadata":{"encoding":STANDARD.encode("json/plain")},"data":STANDARD.encode(config.to_string())}}});
-if env("EXPECTED")=="race"{
- use std::io::Read;
- std::io::stdin().read_exact(&mut [0u8;1]).unwrap();
- }
- let result = registry
+    if env("EXPECTED") == "race" {
+        use std::io::Read;
+        println!("race ready");
+        std::io::stdout().flush().unwrap();
+        std::io::stdin().read_exact(&mut [0u8; 1]).unwrap();
+    }
+    let result = registry
         .dispatch_for_test(context, Some(value::single(value::json(&request))))
         .await
         .unwrap();
     let expected = env("EXPECTED");
-    if expected=="race"{
- let err=result.unwrap_err();
- if err==failed("unknown outcome"){println!("race winner");}else{assert_eq!(err,failed("dispatch blocked"));println!("race blocked");}
- }else if expected == "ok" {
+    if expected == "race" {
+        let err = result.unwrap_err();
+        if err == failed("unknown outcome") {
+            println!("race winner");
+        } else {
+            assert_eq!(err, failed("dispatch blocked"));
+            println!("race blocked");
+        }
+    } else if expected == "ok" {
         assert_eq!(result, Ok(None));
     } else {
         assert_eq!(result, Err(failed(&expected)));
