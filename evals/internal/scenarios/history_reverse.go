@@ -113,7 +113,7 @@ func HistoryReverse(original string) Scenario {
 		var liveToken []byte
 		var saved, relayed []byte
 		var verifyChain func() error
-		var verifyReset func() error
+		var verifyReset, verifyDeletedBase func() error
 		for phase, side := range []string{original, original, cluster.Go, original} {
 			if phase > 0 {
 				if err := env.Cluster.SwapHistory(ctx, side); err != nil {
@@ -231,13 +231,21 @@ func HistoryReverse(original string) Scenario {
 					return fmt.Errorf("reverse reset phase %d: %w", phase, err)
 				}
 				fmt.Printf("reverse reset phase=%d history=%s shared=3 replay=ok\n", phase, side)
+				if err := verifyDeletedBase(); err != nil {
+					return fmt.Errorf("reverse deleted base phase %d: %w", phase, err)
+				}
+				fmt.Printf("reverse deleted base phase=%d history=%s old=NotFound shared=3 replay=ok\n", phase, side)
 				if err := verifyChain(); err != nil {
 					return fmt.Errorf("reverse continue phase %d: %w", phase, err)
 				}
 				fmt.Printf("reverse continue phase=%d history=%s original=isolated successor=verified replay=ok\n", phase, side)
 			}
 			if phase == 1 || phase == 2 {
-				verifyReset, err = prepareReverseReset(ctx, env, reverse)
+				verifyReset, err = prepareReverseReset(ctx, env, reverse, "")
+				if err != nil {
+					return err
+				}
+				verifyDeletedBase, err = prepareReverseReset(ctx, env, reverse, ns.GetNamespaceInfo().GetId())
 				if err != nil {
 					return err
 				}
