@@ -1,6 +1,7 @@
 package s3store
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,11 +13,16 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/require"
+	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	archiverpb "go.temporal.io/server/api/archiver/v1"
 	"go.temporal.io/server/common/archiver"
+	"go.temporal.io/server/common/codec"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/searchattribute"
+	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -80,6 +86,7 @@ func TestRustS3Pages(t *testing.T) {
 	uri, err := archiver.NewURI("s3://bucket/archive")
 	require.NoError(t, err)
 	checkWriterRetry(t, store, uri, dir)
+	checkHistoryParts(t, store.s3cli, uri, dir)
 	page := func(query string, size int, token []byte, want ...string) []byte {
 		t.Helper()
 		response, err := store.Query(t.Context(), uri, &archiver.QueryVisibilityRequest{
@@ -273,6 +280,81 @@ func TestRustS3Concurrent(t *testing.T) {
 				require.NoError(t, store.Archive(t.Context(), uri, latest, option))
 				check(true, count)
 			}
+		}
+	}
+}
+
+func checkHistoryParts(t *testing.T, client S3API, uri archiver.URI, dir string) {
+	t.Helper()
+	var batches []*historypb.History
+	for id := int64(1); id <= 5; id++ {
+		event := &historypb.HistoryEvent{EventId: id, Version: 10}
+		if id < 5 {
+			event.Attributes = &historypb.HistoryEvent_MarkerRecordedEventAttributes{
+				MarkerRecordedEventAttributes: &historypb.MarkerRecordedEventAttributes{MarkerName: strings.Repeat("x", 1100000)},
+			}
+		}
+		batches = append(batches, &historypb.History{Events: []*historypb.HistoryEvent{event}})
+	}
+	manager := persistence.NewMockExecutionManager(gomock.NewController(t))
+	manager.EXPECT().ReadHistoryBranchByBatch(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *persistence.ReadHistoryBranchRequest) (*persistence.ReadHistoryBranchByBatchResponse, error) {
+			if req.MinEventID > 5 {
+				return nil, serviceerror.NewNotFound("end")
+			}
+			return &persistence.ReadHistoryBranchByBatchResponse{History: batches[req.MinEventID-1:]}, nil
+		}).AnyTimes()
+	store := &historyArchiver{executionManager: manager, s3cli: client, logger: log.NewNoopLogger(), metricsHandler: metrics.NoopMetricsHandler}
+	req := &archiver.ArchiveHistoryRequest{
+		NamespaceID: "ns", Namespace: "fixture", WorkflowID: "parts/雪", RunID: "go-parts",
+		BranchToken: []byte("branch"), CloseFailoverVersion: 10, NextEventID: 6,
+	}
+	read := &archiver.GetHistoryRequest{
+		NamespaceID: req.NamespaceID, WorkflowID: req.WorkflowID, RunID: req.RunID,
+		CloseFailoverVersion: &req.CloseFailoverVersion, PageSize: 1,
+	}
+	if os.Getenv("READ_RUST") == "" {
+		data, err := Encode(&archiverpb.HistoryBlob{Body: batches})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "parts.json"), data, 0600))
+		require.Error(t, store.Archive(t.Context(), uri, req))
+		page, err := store.Get(t.Context(), uri, read)
+		require.NoError(t, err)
+		require.Len(t, page.HistoryBatches, 2)
+		require.NotEmpty(t, page.NextPageToken)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "parts.go"), page.NextPageToken, 0600))
+		return
+	}
+	for _, run := range []string{"go-parts", "rust-parts"} {
+		req.RunID, read.RunID = run, run
+		if run == "rust-parts" {
+			require.NoError(t, store.Archive(t.Context(), uri, req))
+		}
+		require.NoError(t, store.Archive(t.Context(), uri, req))
+		attempts, err := os.ReadFile(filepath.Join(dir, run+".parts"))
+		require.NoError(t, err)
+		require.Equal(t, "0,1,1,2", string(attempts))
+		iterator := archiver.NewHistoryIterator(req, manager, targetHistoryBlobSize)
+		for i := 0; i < 3; i++ {
+			want, err := iterator.Next(t.Context())
+			require.NoError(t, err)
+			key := constructHistoryKey(uri.Path(), req.NamespaceID, req.WorkflowID, run, 10, i)
+			data, err := Download(t.Context(), client, uri, key)
+			require.NoError(t, err)
+			got := &archiverpb.HistoryBlob{}
+			require.NoError(t, codec.NewJSONPBEncoder().Decode(data, got))
+			require.True(t, proto.Equal(want, got), key)
+		}
+		require.False(t, iterator.HasNext())
+		read.NextPageToken, err = os.ReadFile(filepath.Join(dir, "parts.rust"))
+		require.NoError(t, err)
+		read.PageSize = 3
+		page, err := store.Get(t.Context(), uri, read)
+		require.NoError(t, err)
+		require.Empty(t, page.NextPageToken)
+		require.Len(t, page.HistoryBatches, 3)
+		for i, batch := range page.HistoryBatches {
+			require.True(t, proto.Equal(batch, batches[i+2]))
 		}
 	}
 }

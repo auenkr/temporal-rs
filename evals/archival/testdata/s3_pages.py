@@ -51,7 +51,7 @@ class Storage(BaseHTTPRequestHandler):
     def do_HEAD(self):
         key = unquote(urlsplit(self.path).path)[8:]
         run = key.split('/')[-1]
-        if run not in ('hash-go', 'hash-rust') and not run.startswith('race-'):
+        if not key.startswith("archive/ns/history/") and run not in ('hash-go', 'hash-rust') and not run.startswith('race-'):
             self.send_error(403)
             return
         self.send_response(200 if key in objects else 404)
@@ -62,6 +62,25 @@ class Storage(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         path = unquote(urlsplit(self.path).path)
+        if path.startswith('/bucket/archive/ns/history/'):
+            key = path[8:]
+            run, version, index = key.rsplit('/', 3)[1:]
+            data = self.rfile.read(int(self.headers['Content-Length']))
+            with changed:
+                writes = attempts.setdefault(run, [])
+                writes.append(index)
+                (root / (run + '.parts')).write_text(','.join(writes))
+                if index == '1' and writes.count(index) == 1:
+                    self.send_error(400, 'injected second history part failure')
+                    return
+                if key in objects:
+                    self.send_error(409, 'duplicate history PUT')
+                    return
+                objects[key] = data
+            self.send_response(200)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if not path.startswith('/bucket/archive/retry/visibility/'):
             self.send_error(400)
             return
