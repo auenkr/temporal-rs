@@ -8,6 +8,11 @@ for replacing History in a live global namespace.
 
 ## P0 — Ownership, replay and production dependencies
 
+Use the [offline reader check](history-reader-readiness.md) for each
+destination. The paired comparison verified missing and established
+readers. A live cutover still needs independent per-shard boundaries
+and evidence for history predating reader creation.
+
 | Verified coverage | Remaining work before relying on it |
 | --- | --- |
 | [x] [Native HistoryV2](history-native-stream.md) and [post-ACK restart](history-stream-postack.md) cover established readers, source and receiver replacement, lost ACKs and cold readback. | [ ] Confirm each source shard has a durable reader for its destination before cutover. With no queue or reader, both implementations can start at the shard end. Establish a backfill path for earlier tasks. See [failback epochs](m3-failback-epoch.md). |
