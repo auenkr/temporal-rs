@@ -3,7 +3,7 @@ use super::{ActivityService, Context, NexusOperationService, WorkflowHandler};
 use crate::errors;
 use prost::Message;
 use std::sync::Arc;
-use temporal_common::{enums::GoEnum, error::ServiceError, farm, go, payload, timestamp};
+use temporal_common::{clock, enums::GoEnum, error::ServiceError, farm, payload, timestamp};
 use temporal_proto::temporal::{
     api::{
         activity::v1::ActivityExecutionListInfo,
@@ -132,15 +132,9 @@ fn times(
     let duration = close
         .zip(info.start_time.filter(nonzero))
         .map(|(end, start)| {
-            let delta = timestamp::from_proto_timestamp(Some(&end))
-                - timestamp::from_proto_timestamp(Some(&start));
-            // Go's Time.Sub preserves clock skew and saturates at signed nanoseconds.
-            let bound = if delta.num_seconds() < 0 {
-                i64::MIN
-            } else {
-                i64::MAX
-            };
-            timestamp::to_proto_duration(go::Duration(delta.num_nanoseconds().unwrap_or(bound)))
+            let end = timestamp::from_proto_timestamp(Some(&end));
+            let start = timestamp::from_proto_timestamp(Some(&start));
+            timestamp::to_proto_duration(clock::sub(end, start))
         });
     (close, duration)
 }
@@ -611,6 +605,7 @@ impl WorkflowHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use temporal_common::go;
 
     #[test]
     fn signed_visibility_duration() {

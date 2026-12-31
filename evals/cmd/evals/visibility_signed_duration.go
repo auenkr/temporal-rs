@@ -82,6 +82,31 @@ func (p *terminalProjection) checkSignedDuration(ctx context.Context, api wf.Wor
 	if err := want.compare(&terminalProjection{activity: activities, nexus: operations}); err != nil {
 		return fmt.Errorf("%s signed durations: %w", impl, err)
 	}
+	// Describe reads History. The visibility-only skew must not leak into it.
+	act, err := api.DescribeActivityExecution(ctx, &wf.DescribeActivityExecutionRequest{
+		Namespace: ns, ActivityId: a.ActivityId, RunId: a.RunId,
+	})
+	if err != nil || act.GetRunId() != a.RunId || !historyDuration(act.GetInfo()) {
+		return fmt.Errorf("%s activity History duration: %v %v", impl, act, err)
+	}
+	op, err := api.DescribeNexusOperationExecution(ctx, &wf.DescribeNexusOperationExecutionRequest{
+		Namespace: ns, OperationId: n.OperationId, RunId: n.RunId,
+	})
+	if err != nil || op.GetRunId() != n.RunId || !historyDuration(op.GetInfo()) {
+		return fmt.Errorf("%s Nexus History duration: %v %v", impl, op, err)
+	}
 	fmt.Printf("Signed visibility frontend=%s activity=%s nexus=%s\n", impl, a.ExecutionDuration.AsDuration(), n.ExecutionDuration.AsDuration())
 	return nil
+}
+
+func historyDuration(info interface {
+	GetScheduleTime() *timestamppb.Timestamp
+	GetCloseTime() *timestamppb.Timestamp
+	GetExecutionDuration() *durationpb.Duration
+}) bool {
+	if info.GetScheduleTime() == nil || info.GetCloseTime() == nil {
+		return false
+	}
+	delta := info.GetCloseTime().AsTime().Sub(info.GetScheduleTime().AsTime())
+	return delta >= 0 && proto.Equal(info.GetExecutionDuration(), durationpb.New(delta))
 }

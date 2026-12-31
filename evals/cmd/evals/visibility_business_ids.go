@@ -253,6 +253,16 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 			return err
 		}
 	}
+	var delayed *commonpb.WorkflowExecution
+	if os.Getenv("EVALS_WORKFLOW_DURATION") == "true" {
+		delayed, err = closeBeforeExecution(ctx, firstAPI, ns)
+		if err != nil {
+			return err
+		}
+		if err := checkWorkflowDuration(ctx, firstAPI, ns, first, delayed); err != nil {
+			return err
+		}
+	}
 	before := c.PIDs()
 	fmt.Printf("%s frontend verified shared ID target-0: workflow=%s activity=%s nexus=%s\n", first, run, targets.activity[0], targets.nexus[0])
 	secondConn, err := swap(second)
@@ -262,6 +272,11 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	defer secondConn.Close()
 	after := c.PIDs()
 	secondAPI := wf.NewWorkflowServiceClient(secondConn)
+	if delayed != nil {
+		if err := checkWorkflowDuration(ctx, secondAPI, ns, second, delayed); err != nil {
+			return err
+		}
+	}
 	if err := checkBusinessIDs(ctx, secondAPI, ns, run, targets); err != nil {
 		return fmt.Errorf("%s frontend: %w", second, err)
 	}
