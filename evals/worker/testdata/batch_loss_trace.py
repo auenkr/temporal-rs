@@ -65,3 +65,13 @@ replace(rpc, site, '''if initial_ms == 400 {
                 std::process::id(), attempt, delay.as_millis(), deadline.saturating_duration_since(Instant::now()).as_millis());
         }
         if Instant::now() + delay >= deadline {''')
+
+# A failed RPC may reuse the last dial error. Observe the separate connection
+# loop without adding a dial, changing a sleep, or drawing jitter twice.
+link = Path('rust/crates/temporal-rpc/src/client/link.rs')
+replace(link, 'match link.dialer.dial(&link.address).await {', '''
+        let dial_result = link.dialer.dial(&link.address).await;
+        eprintln!("batch-loss ms={} pid={} endpoint={} failures={} connected={}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
+            std::process::id(), link.address, failures, dial_result.is_ok());
+        match dial_result {''')

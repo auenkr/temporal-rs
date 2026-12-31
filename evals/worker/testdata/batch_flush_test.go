@@ -476,8 +476,13 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 		}
 	}
 	race := mode == "stop" && impl == cluster.Go
+	traceLoss := mode == "loss" && os.Getenv("BATCH_LOSS_TRACE") == "1" && !f.exists("held")
 	if !f.exists("held") && !race && mode != "losscrash" {
-		t.Fatalf("%s lost its %s checkpoint: no heartbeat before the failure, saved %s", impl, mode, savedData)
+		// Keep this arm red, but let the diagnostic observe the actual retry.
+		t.Errorf("%s lost its %s checkpoint: no heartbeat before the failure, saved %s", impl, mode, savedData)
+		if !traceLoss {
+			t.FailNow()
+		}
 	}
 	var held []byte
 	if f.exists("held") {
@@ -489,7 +494,7 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 		}
 	}
 	outcome := "kept"
-	if mode == "losscrash" {
+	if mode == "losscrash" || traceLoss {
 		// The Worker had newer details. What it sent last was its first heartbeat.
 		var err error
 		held, err = os.ReadFile(filepath.Join(dir, "first"))
