@@ -6,8 +6,12 @@ on:
         description: Drop traffic during both cutovers
         type: boolean
         default: false
+      reset:
+        description: Reset the SDK socket before selected signal replies
+        type: boolean
+        default: false
   push:
-    branches: [wip/frontend-interrupt-cabaf5ec7]
+    branches: [wip/frontend-reset-2b2e3db64]
     paths:
       - .github/workflows/frontend-rolling-network.yml
       - evals/scripts/rolling-network.py
@@ -28,7 +32,8 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       ROLLING_VETH: '1'
-      ROLLING_INTERRUPT: ${{ (github.event_name == 'push' || inputs.interrupt) && '1' || '0' }}
+      ROLLING_INTERRUPT: ${{ inputs.interrupt && '1' || '0' }}
+      ROLLING_RESET: ${{ (github.event_name == 'push' || inputs.reset) && '1' || '0' }}
       EVALS_UNMODIFIED_GO: '1'
       SQL_HOST: 127.0.0.1
       SQL_PORT: 5432
@@ -63,6 +68,7 @@ jobs:
         shell: bash
         run: |
           source scripts/frontend-databases.sh
+          if [[ "$ROLLING_RESET" == 1 && "$ROLLING_INTERRUPT" == 1 ]]; then exit 1; fi
           root="$RESULTS"
           mkdir -p "$root"
           sudo ip netns add rolling
@@ -80,13 +86,13 @@ jobs:
           # Each direction exits the relay namespace once.
           mode=netem
           if ! sudo ip netns exec rolling tc qdisc add dev rolling-peer root netem delay 5ms; then
-            if [[ "$ROLLING_INTERRUPT" == 1 ]]; then exit 1; fi
+            if [[ "$ROLLING_INTERRUPT" == 1 || "$ROLLING_RESET" == 1 ]]; then exit 1; fi
             mode=sleep
           fi
           echo "delay mode=$mode" | tee "$root/network.log"
           python3 scripts/rolling-network.py host none > "$root/host.log" 2>&1 &
           host_pid=$!
-          sudo ip netns exec rolling python3 scripts/rolling-network.py namespace "$mode" > "$root/relay.log" 2>&1 &
+          sudo ip netns exec rolling python3 scripts/rolling-network.py namespace "$mode" "$ROLLING_RESET" > "$root/relay.log" 2>&1 &
           for log in host relay; do
             for attempt in {1..50}; do
               if grep -q ready "$root/$log.log"; then break; fi

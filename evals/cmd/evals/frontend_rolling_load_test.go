@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,12 +20,15 @@ import (
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	grpcpeer "google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 )
 
 func rollingWorkflow(ctx workflow.Context) (string, error) {
@@ -86,7 +90,9 @@ func (s *rollingSample) drive(ctx context.Context, origin, due time.Time, ns str
 				defer finish()
 			}
 			_, err = peer.WorkflowService().SignalWorkflowExecution(attempt, req, grpc.Peer(&socket))
-			if err != nil && attempt.Err() == context.DeadlineExceeded && call.Err() == nil {
+			var unavailable *serviceerror.Unavailable
+			reset := os.Getenv("ROLLING_RESET") == "1" && (errors.As(err, &unavailable) || status.Code(err) == codes.Unavailable)
+			if err != nil && (attempt.Err() == context.DeadlineExceeded || reset) && call.Err() == nil {
 				s.Retried[i] = true
 				socket = grpcpeer.Peer{}
 				_, err = peer.WorkflowService().SignalWorkflowExecution(call, req, grpc.Peer(&socket))
@@ -266,6 +272,14 @@ func TestFrontendRollingLoad(t *testing.T) {
 			}
 			s := &samples[i]
 			s.ID, s.RequestID = fmt.Sprintf("%s-%03d", ns, i), uuid.NewString()
+			if os.Getenv("ROLLING_RESET") == "1" {
+				// First signal about 0.45s after upgrade and rollback.
+				if i == 68 || i == 308 {
+					s.RequestID = "reset-" + s.RequestID
+				} else {
+					s.RequestID = "track-" + s.RequestID
+				}
+			}
 			pending.Go(func() {
 				if err := s.drive(ctx, origin, due, ns, peers, &phase); err != nil {
 					failures <- err

@@ -4,10 +4,47 @@ import json
 import os
 import pathlib
 import re
+import socket
+import struct
 import sys
+import time
 
 HOST = "192.0.2.1"
 RELAY = "192.0.2.2"
+reset_ids = set()
+
+
+async def frames(reader, writer, requests, downstream):
+    """Observe uncompressed h2c on the namespace side of the test relay."""
+    sending = writer is not downstream
+    port = downstream.get_extra_info("sockname")[1]
+    peer = downstream.get_extra_info("peername")[1]
+    if sending:
+        writer.write(await reader.readexactly(24))  # HTTP/2 connection preface
+    while True:
+        header = await reader.readexactly(9)
+        size = int.from_bytes(header[:3], "big")
+        kind = header[3]
+        stream = int.from_bytes(header[5:], "big")
+        data = await reader.readexactly(size)
+        if sending and kind == 0:
+            match = re.search(rb"(?:reset|track)-[0-9a-f-]{36}", data)
+            if match:
+                key = match[0].decode()
+                print("send", key, port, peer, time.time_ns() // 1000, flush=True)
+                if key.startswith("reset-") and key not in reset_ids:
+                    requests[stream] = key
+        if not sending and kind == 1 and stream in requests:
+            key = requests.pop(stream)
+            if key not in reset_ids:
+                reset_ids.add(key)
+                sock = downstream.get_extra_info("socket")
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                downstream.transport.abort()
+                print("reset", key, port, peer, time.time_ns() // 1000, flush=True)
+                return
+        writer.write(header + data)
+        await writer.drain()
 
 
 async def pump(reader, writer, delay):
@@ -25,8 +62,13 @@ async def forward(reader, writer, through_namespace, delay):
     upstream = None
     try:
         other, upstream = await asyncio.open_connection(*target)
-        tasks = [asyncio.create_task(pump(reader, upstream, delay)),
-                 asyncio.create_task(pump(other, writer, delay))]
+        if through_namespace and sys.argv[3] == "1":
+            requests = {}
+            tasks = [asyncio.create_task(frames(reader, upstream, requests, writer)),
+                     asyncio.create_task(frames(other, writer, requests, writer))]
+        else:
+            tasks = [asyncio.create_task(pump(reader, upstream, delay)),
+                     asyncio.create_task(pump(other, writer, delay))]
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     except OSError:
         # The primary Frontend intentionally disappears during the rollout.
@@ -69,6 +111,42 @@ def report(root):
     summarize(root, "matched-first", rows[72:296], (1,))
     if os.getenv("ROLLING_INTERRUPT") == "1":
         recovery(root, rows)
+    if os.getenv("ROLLING_RESET") == "1":
+        resets(root, rows)
+
+
+def resets(root, rows):
+    events = {r["RequestID"]: [] for r in rows}
+    assert len(events) == 480
+    for line in (root.parents[1] / "relay.log").read_text().splitlines():
+        if line.startswith(("send ", "reset ")):
+            action, key, port, peer, stamp = line.split()
+            if key in events:
+                events[key].append((action, int(port), int(peer), int(stamp)))
+    explicit = extra = 0
+    for slot, row in enumerate(rows):
+        key = row["RequestID"]
+        history = events[key]
+        assert len(history) >= 2, (slot, history)
+        for i in (1, 2):
+            sent = row["SentUS"][i]
+            end = sent + row["LatencyUS"][i]
+            group = [e for e in history if sent <= e[3] <= end + 2]
+            sends = [e for e in group if e[0] == "send"]
+            assert sends and all(e[1] == (9233 if row["Phase"][i] == 1 else 7233)
+                                 for e in group), (slot, i, history)
+            explicit += int(row["Retried"][i])
+            extra += len(sends) - 1
+            if slot in (68, 308) and i == 1:
+                assert row["Phase"][i] == (1 if slot == 68 else 2)
+                assert [e[0] for e in group[:3]] == ["send", "reset", "send"], group
+                assert group[0][2] == group[1][2] != group[2][2], group
+                print(root, "reset-slot", slot, "sends", len(sends), "explicit",
+                      row["Retried"][i], "retry-us", group[2][3]-group[1][3],
+                      "ack-us", end-group[1][3])
+            else:
+                assert len(group) == len(sends), group
+    print(root, "additional sends", extra, "fixture retries", explicit)
 
 
 def recovery(root, rows):
