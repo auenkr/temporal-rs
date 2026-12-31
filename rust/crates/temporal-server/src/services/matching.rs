@@ -15,6 +15,7 @@ use temporal_persistence::manager::NamespaceReplicationQueue;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingServiceServer;
 use temporal_rpc::trailers::{BaggageLayer, WithBaggage};
+use temporal_validation::search_attributes::Translator;
 
 use crate::startup::Shared;
 use crate::startup::{Listener, Service};
@@ -37,12 +38,16 @@ pub fn server<V: DeploymentVisibility + ?Sized + 'static>(
     shared: &Shared,
     visibility: Arc<V>,
 ) -> Result<Server, String> {
-    Ok(parts(shared, visibility, None)?.0)
+    let translator = temporal_validation::search_attributes::testing::translator(
+        temporal_searchattribute::NoopMapper,
+    );
+    Ok(parts(shared, visibility, translator, None)?.0)
 }
 
 fn parts<V: DeploymentVisibility + ?Sized + 'static>(
     shared: &Shared,
     visibility: Arc<V>,
+    search_attributes: Translator,
     replication: Option<NamespaceReplicationQueue>,
 ) -> Result<(Server, Arc<Engine>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
@@ -76,6 +81,7 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(
         .nexus_endpoint_manager()
         .map_err(|e| e.to_string())?;
     let services = NodeServices::new(ServiceParts {
+        search_attributes,
         namespaces: shared.namespaces.clone(),
         current_cluster: shared.cluster.current_cluster_name().into(),
         tasks: Arc::new(tasks),
@@ -130,7 +136,7 @@ impl ChasmRegistry for WorkflowExecutions {
     }
 }
 
-async fn visibility(shared: &Shared) -> Result<Arc<dyn VisibilityManager>, String> {
+async fn visibility(shared: &Shared) -> Result<(Arc<dyn VisibilityManager>, Translator), String> {
     let config = &shared.dynamic_config;
     let persistence = &shared.config.persistence;
     let metadata = shared
@@ -168,9 +174,15 @@ async fn visibility(shared: &Shared) -> Result<Arc<dyn VisibilityManager>, Strin
         shadow_read: keys::VISIBILITY_ENABLE_SHADOW_READ_MODE.get(config),
         secondary_writing_mode: keys::SECONDARY_VISIBILITY_WRITING_MODE.get(config),
     };
-    new_manager(persistence, &params, &limits)
+    let manager = new_manager(persistence, &params, &limits)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let translator = Translator {
+        provider,
+        mappers,
+        visibility: manager.clone(),
+    };
+    Ok((manager, translator))
 }
 
 use temporal_matching::partition_engine::ManagedPartition;
@@ -187,14 +199,14 @@ struct Matching {
 }
 
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
-    let visibility = visibility(shared).await?;
+    let (visibility, translator) = visibility(shared).await?;
     let replication = if shared.cluster.is_global_namespace_enabled() {
         let queue = shared.persistence.namespace_replication_queue().await;
         Some(queue.map_err(|e| e.to_string())?)
     } else {
         None
     };
-    let (server, engine) = parts(shared, visibility.clone(), replication)?;
+    let (server, engine) = parts(shared, visibility.clone(), translator, replication)?;
     let (health, reporter) = health_reporter();
     let service = Matching {
         stop: CancellationToken::new(),

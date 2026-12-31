@@ -4235,6 +4235,7 @@ dependencies = [
  "temporal-rpc",
  "temporal-sqlparser",
  "temporal-streambatcher",
+ "temporal-validation",
  "temporal-worker",
  "temporal-worker-versioning",
  "thiserror",
