@@ -28,9 +28,10 @@ import (
 )
 
 type middleOutage struct {
-	runID      string
-	afterFirst bool
-	hits       atomic.Int32
+	runID       string
+	afterFirst  bool
+	hits        atomic.Int32
+	interrupted chan struct{}
 }
 
 // The forward relay drops nodes. The optional reverse relay gates delivery
@@ -219,7 +220,12 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			req.MaximumPageSize = 1
 			if outage := r.middleOutage.Load(); outage != nil && req.Execution.RunId == outage.runID && req.EndEventId == 0 {
 				if !outage.afterFirst || len(req.NextPageToken) != 0 {
-					outage.hits.Add(1)
+					if outage.hits.Add(1) == 2 && outage.interrupted != nil {
+						// Hold the retry in flight until the receiver is killed.
+						<-ctx.Done()
+						close(outage.interrupted)
+						return ctx.Err()
+					}
 					if outage.afterFirst {
 						return status.Error(codes.Unavailable, "middle history page unavailable")
 					}

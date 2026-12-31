@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	admin "go.temporal.io/server/api/adminservice/v1"
@@ -77,7 +78,8 @@ func queuedUpdateRecovery(ctx context.Context, active, standby *restoreCluster, 
 		return err
 	}
 	probe.id = id
-	restartPending := os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-three-runs-queue-outage"
+	crash := os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-three-runs-queue-crash"
+	restartPending := crash || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-three-runs-queue-outage"
 	query := snapshotQuery(ctx, ns, chain[2].run)
 	if restartPending {
 		// Count committed publications, including any that might later be replaced.
@@ -99,7 +101,8 @@ CREATE TRIGGER queued_owner AFTER INSERT ON current_executions FOR EACH ROW
 	checkPublications := func(want string) error {
 		counts, err := query(`SELECT count(*), count(*) FILTER (WHERE relation_name='executions'),
 count(*) FILTER (WHERE relation_name='current_executions'),
-count(*) FILTER (WHERE run_id=decode(replace(:'run','-',''),'hex')) FROM queued_update_publications;`)
+count(*) FILTER (WHERE run_id=decode(replace(:'run','-',''),'hex')),
+count(DISTINCT xmin::text) FROM queued_update_publications;`)
 		if err != nil || counts != want {
 			return fmt.Errorf("publication counts %q want %q: %v", counts, want, err)
 		}
@@ -109,19 +112,10 @@ count(*) FILTER (WHERE run_id=decode(replace(:'run','-',''),'hex')) FROM queued_
 	if rust {
 		binary = os.Getenv("RUST_SERVER")
 	}
-	restart := func(label string) (int32, error) {
-		if err := stopRestoreServer(standby.peers[0]); err != nil {
-			return 0, err
-		}
-		streams := probe.streams.Load()
-		peer, err := standby.launch(ctx, binary, label, "history")
-		if err != nil {
-			return 0, err
-		}
-		standby.peers[0] = peer
-		return streams, nil
-	}
 	outage := &middleOutage{runID: chain[1].run.RunId}
+	if crash && rust {
+		outage.interrupted = make(chan struct{})
+	}
 	relay.middleOutage.Store(outage)
 	defer relay.middleOutage.Store(nil)
 	close(probe.ready)
@@ -143,9 +137,47 @@ count(*) FILTER (WHERE run_id=decode(replace(:'run','-',''),'hex')) FROM queued_
 			}
 		}
 		if restartPending {
-			return checkPublications("0|0|0|0")
+			return checkPublications("0|0|0|0|0")
 		}
 		return nil
+	}
+	restart := func(label string, pending bool) (int32, error) {
+		cmd := standby.peers[0]
+		if crash {
+			if pending {
+				select {
+				case <-outage.interrupted:
+					return 0, fmt.Errorf("middle read ended before receiver crash")
+				default:
+				}
+			}
+			if err := cmd.Process.Kill(); err != nil {
+				return 0, err
+			}
+			if err := cmd.Wait(); err == nil || cmd.ProcessState == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				return 0, fmt.Errorf("expected receiver SIGKILL: %v", err)
+			}
+			if pending {
+				select {
+				case <-outage.interrupted:
+				case <-time.After(10 * time.Second):
+					return 0, fmt.Errorf("middle read remained open after receiver crash")
+				}
+				if err := checkPending(); err != nil {
+					return 0, err
+				}
+			}
+			fmt.Printf("receiver SIGKILL pid=%d pending=%t task=%d\n", cmd.Process.Pid, pending, id)
+		} else if err := stopRestoreServer(cmd); err != nil {
+			return 0, err
+		}
+		streams := probe.streams.Load()
+		peer, err := standby.launch(ctx, binary, label, "history")
+		if err != nil {
+			return 0, err
+		}
+		standby.peers[0] = peer
+		return streams, nil
 	}
 	var pendingStreams int32
 	if rust {
@@ -161,7 +193,7 @@ count(*) FILTER (WHERE run_id=decode(replace(:'run','-',''),'hex')) FROM queued_
 			return err
 		}
 		if restartPending {
-			pendingStreams, err = restart("update-queue-pending")
+			pendingStreams, err = restart("update-queue-pending", true)
 			if err != nil {
 				return err
 			}
@@ -204,12 +236,12 @@ count(*) FILTER (WHERE run_id=decode(replace(:'run','-',''),'hex')) FROM queued_
 		return fmt.Errorf("missing terminal storage: %v", err)
 	}
 	if restartPending {
-		if err := checkPublications("2|1|1|2"); err != nil {
+		if err := checkPublications("2|1|1|2|1"); err != nil {
 			return err
 		}
 	}
 	deliveries, reads := probe.deliveries.Load(), relay.stateReads.Load()
-	streams, err := restart("update-queue-restart")
+	streams, err := restart("update-queue-restart", false)
 	if err != nil {
 		return err
 	}
@@ -224,7 +256,7 @@ count(*) FILTER (WHERE run_id=decode(replace(:'run','-',''),'hex')) FROM queued_
 		return fmt.Errorf("restart changed storage or repeated terminal work: %v", err)
 	}
 	if restartPending {
-		if err := checkPublications("2|1|1|2"); err != nil {
+		if err := checkPublications("2|1|1|2|1"); err != nil {
 			return err
 		}
 		fmt.Println("verified single terminal execution and owner publication across restart")

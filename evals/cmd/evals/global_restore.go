@@ -459,7 +459,7 @@ func globalRestore() (err error) {
 		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
 			relay.adminRounds = make(chan *adminRound)
 			switch os.Getenv("SNAPSHOT_TOKEN_CASE") {
-			case "update-three-runs-queue", "update-three-runs-queue-outage":
+			case "update-three-runs-queue", "update-three-runs-queue-outage", "update-three-runs-queue-crash":
 				relay.updateQueue = &updateQueueProbe{ready: make(chan struct{})}
 			}
 		}
