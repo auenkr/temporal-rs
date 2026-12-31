@@ -604,6 +604,9 @@ The mixed registrations were at 07:51:20.014422820 and 07:52:40.012857894 UTC.
 
 ## Receiver provenance and registration replay
 
+See the [durable scheduler lookup assessment](scheduler-registration-lookup.md)
+for the owner routing, dispatch validation and replay requirements.
+
 There is no verified scheduler-origin field on the current start path.
 Pinned Go's invoker_tasks.go sends a public StartWorkflowExecution. Frontend
 validates the internal callback namespace and business ID, then forwards a
