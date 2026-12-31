@@ -132,7 +132,7 @@ impl RootBatch {
     ) -> Result<Self> {
         let invalid = || Error::invalid_argument("invalid snapshot update chain");
         let (done, accepted, completed, close) = match (last, batch) {
-            (6 | 7, [done, accepted, result @ .., close]) if done.event_id == 4 => {
+            (6..=8, [done, accepted, result @ .., close]) if done.event_id == 4 => {
                 (done, accepted, result, close)
             }
             (9 | 10, [done, accepted, schedule]) if done.event_id == 4 => {
@@ -165,39 +165,47 @@ impl RootBatch {
             return Err(invalid());
         }
         Self::TaskCompletion.check_completion(done)?;
-        let acceptance = WorkflowExecutionUpdateAcceptedEventAttributes::of(accepted)?;
-        let request = acceptance.accepted_request.as_ref().ok_or_else(invalid)?;
-        let meta = request.meta.as_ref().ok_or_else(invalid)?;
-        let input = request.input.as_ref().ok_or_else(invalid)?;
         let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
-        if meta.update_id.is_empty()
-            || meta.update_id != acceptance.protocol_instance_id
-            || acceptance.accepted_request_message_id.is_empty()
-            || acceptance.accepted_request_sequencing_event_id != 2
-            || input.name.is_empty()
-            || !request.completion_callbacks.is_empty()
-            || !request.request_id.is_empty()
-            || request.propagated_nexus_serialization_context.is_some()
-            || end.workflow_task_completed_event_id != done.event_id
+        if end.workflow_task_completed_event_id != done.event_id
             || !end.new_execution_run_id.is_empty()
         {
             return Err(invalid());
         }
-        match completed {
-            [] => Ok(Self::Closed),
-            [event] if event.event_type() == EventType::WorkflowExecutionUpdateCompleted => {
-                let result = WorkflowExecutionUpdateCompletedEventAttributes::of(event)?;
-                let outcome = result.outcome.as_ref().ok_or_else(invalid)?;
-                if result.accepted_event_id != accepted.event_id
-                    || result.meta != request.meta
-                    || outcome.value.is_none()
-                {
-                    return Err(invalid());
+        let mut pending = std::collections::HashMap::new();
+        let mut ids = std::collections::HashSet::new();
+        for event in std::iter::once(accepted).chain(completed) {
+            match event.event_type() {
+                EventType::WorkflowExecutionUpdateAccepted if event.event_id == 5 || last == 8 => {
+                    let acceptance = WorkflowExecutionUpdateAcceptedEventAttributes::of(event)?;
+                    let request = acceptance.accepted_request.as_ref().ok_or_else(invalid)?;
+                    let meta = request.meta.as_ref().ok_or_else(invalid)?;
+                    let input = request.input.as_ref().ok_or_else(invalid)?;
+                    if meta.update_id.is_empty()
+                        || meta.update_id != acceptance.protocol_instance_id
+                        || !ids.insert(&meta.update_id)
+                        || acceptance.accepted_request_message_id.is_empty()
+                        || acceptance.accepted_request_sequencing_event_id != 2
+                        || input.name.is_empty()
+                        || !request.completion_callbacks.is_empty()
+                        || !request.request_id.is_empty()
+                        || request.propagated_nexus_serialization_context.is_some()
+                    {
+                        return Err(invalid());
+                    }
+                    pending.insert(event.event_id, meta);
                 }
-                Ok(Self::Closed)
+                EventType::WorkflowExecutionUpdateCompleted => {
+                    let result = WorkflowExecutionUpdateCompletedEventAttributes::of(event)?;
+                    let outcome = result.outcome.as_ref().ok_or_else(invalid)?;
+                    let meta = pending.remove(&result.accepted_event_id).ok_or_else(invalid)?;
+                    if result.meta.as_ref() != Some(meta) || outcome.value.is_none() {
+                        return Err(invalid());
+                    }
+                }
+                _ => return Err(invalid()),
             }
-            _ => Err(invalid()),
         }
+        Ok(Self::Closed)
     }
 
     fn outgoing_signal(
@@ -1509,12 +1517,13 @@ impl WorkflowApi {
                 || info.child_execution_count != 0
                 || !snapshot.signal_requested_ids.is_empty()
                 || status != WorkflowExecutionStatus::Completed
-                || !matches!(last.event_id, 6 | 7 | 9 | 10)
+                || !matches!(last.event_id, 6..=10)
             {
                 return Err(Error::NotPorted("unsupported update snapshot"));
             }
-            if info.update_count != 1
-                || info.update_infos.len() != 1
+            let expected_updates = if last.event_id == 8 { 2 } else { 1 };
+            if info.update_count != expected_updates
+                || info.update_infos.len() != info.update_count as usize
                 || info.root_workflow_id != info.workflow_id
                 || info.root_run_id != execution.run_id
                 || !info.parent_run_id.is_empty()
