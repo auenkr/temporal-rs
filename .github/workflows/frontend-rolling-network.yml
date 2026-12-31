@@ -26,12 +26,34 @@ on:
         description: Stop disposable PostgreSQL between signal response loss and retry
         type: boolean
         default: false
+      postgres_crash:
+        description: SIGKILL disposable PostgreSQL and verify WAL recovery before retry
+        type: boolean
+        default: false
+      overlapping_crash:
+        description: Kill History during PostgreSQL outage and replace after WAL recovery
+        type: boolean
+        default: false
+      early_history:
+        description: Launch replacement History during PostgreSQL outage
+        type: boolean
+        default: false
+      startup_timeout:
+        description: Hold PostgreSQL down beyond the SQLx acquisition deadline
+        type: boolean
+        default: false
+      stop_startup:
+        description: Stop a pending History startup while SQL is still unavailable
+        type: boolean
+        default: false
   push:
-    branches: [wip/rollout-postgres-501e45f97]
+    branches: [wip/rollout-stop-4120c577a]
     paths:
       - .github/workflows/frontend-rolling-network.yml
       - evals/scripts/rolling-network.py
       - evals/cmd/evals/frontend_rolling_load_test.go
+      - evals/internal/cluster/early_history.go
+      - rust/crates/temporal-server/src/startup/mod.rs
 permissions:
   contents: read
 jobs:
@@ -50,10 +72,15 @@ jobs:
       ROLLING_VETH: '1'
       ROLLING_INTERRUPT: ${{ inputs.interrupt && '1' || '0' }}
       ROLLING_RESET: ${{ inputs.reset && '1' || '0' }}
-      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart || inputs.history_crash || inputs.postgres_restart) && '1' || '0' }}
+      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart || inputs.history_crash || inputs.postgres_restart || inputs.postgres_crash || inputs.overlapping_crash || inputs.early_history || inputs.startup_timeout || inputs.stop_startup) && '1' || '0' }}
       ROLLING_HISTORY: ${{ (inputs.history_restart || inputs.history_crash) && '1' || '0' }}
       ROLLING_CRASH: ${{ inputs.history_crash && '1' || '0' }}
-      ROLLING_POSTGRES: ${{ (github.event_name == 'push' || inputs.postgres_restart) && '1' || '0' }}
+      ROLLING_POSTGRES: ${{ (github.event_name == 'push' || inputs.postgres_restart || inputs.postgres_crash || inputs.overlapping_crash || inputs.early_history || inputs.startup_timeout || inputs.stop_startup) && '1' || '0' }}
+      ROLLING_PG_CRASH: ${{ (github.event_name == 'push' || inputs.postgres_crash || inputs.overlapping_crash || inputs.early_history || inputs.startup_timeout || inputs.stop_startup) && '1' || '0' }}
+      ROLLING_OVERLAP: ${{ (github.event_name == 'push' || inputs.overlapping_crash || inputs.early_history || inputs.startup_timeout || inputs.stop_startup) && '1' || '0' }}
+      ROLLING_EARLY: ${{ (github.event_name == 'push' || inputs.early_history || inputs.startup_timeout || inputs.stop_startup) && '1' || '0' }}
+      ROLLING_TIMEOUT: ${{ inputs.startup_timeout && '1' || '0' }}
+      ROLLING_STOP: ${{ (github.event_name == 'push' || inputs.stop_startup) && '1' || '0' }}
       EVALS_UNMODIFIED_GO: '1'
       SQL_HOST: 127.0.0.1
       SQL_PORT: 5432
@@ -81,6 +108,10 @@ jobs:
       - working-directory: rust
         run: rustup toolchain install --no-self-update
       - uses: ./.github/actions/rust-release
+      - name: Check server startup formatting
+        if: env.ROLLING_STOP == '1'
+        working-directory: rust
+        run: cargo fmt -p temporal-server -- --check
       - name: Route both SDK endpoints across an isolated veth pair
         working-directory: evals
         env:
@@ -91,6 +122,7 @@ jobs:
           source scripts/frontend-databases.sh
           if (( ROLLING_RESET + ROLLING_INTERRUPT + ROLLING_COMMIT > 1 )); then exit 1; fi
           if (( ROLLING_HISTORY + ROLLING_POSTGRES > 1 )); then exit 1; fi
+          if (( ROLLING_TIMEOUT + ROLLING_STOP > 1 )); then exit 1; fi
           root="$RESULTS"
           mkdir -p "$root"
           sudo ip netns add rolling
@@ -127,11 +159,41 @@ jobs:
             export ROLLING_PAIR="${trial%/*}"
             export ROLLING_CANDIDATE="$arm" RESULTS="$root/$trial"
             mkdir -p "$RESULTS"
-            frontend_databases "frontend_rolling${ROLLING_PAIR:+_$ROLLING_PAIR}" "$arm"
+            if [[ "$ROLLING_OVERLAP" == 1 ]]; then
+              # Both directions cross implementations. The arm selects replacement History.
+              export ROLLING_CANDIDATE=rust ROLLING_RECOVER="$arm"
+              frontend_databases "frontend_rolling_${ROLLING_PAIR}_recover_$arm" rust
+            else
+              frontend_databases "frontend_rolling${ROLLING_PAIR:+_$ROLLING_PAIR}" "$arm"
+            fi
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             if [[ "$ROLLING_POSTGRES" == 1 ]]; then
               go test ./cmd/evals -count=1 -v -timeout 8m -run '^TestFrontendCommittedPostgresRestart$' 2>&1 | tee "$RESULTS/test.log"
               grep -F 'postgres-restart' "$RESULTS/test.log"
+              if [[ "$ROLLING_OVERLAP" == 1 ]]; then
+                grep -F "overlap replacement=$arm" "$RESULTS/test.log"
+                if [[ "$ROLLING_EARLY" == 1 ]]; then
+                  grep -F "offline history=$arm" "$RESULTS/test.log"
+                  grep -F "ready history=$arm" "$RESULTS/test.log"
+                  if [[ "$ROLLING_STOP" == 1 ]]; then
+                    grep -F 'restarted=true' "$RESULTS/test.log"
+                    if [[ "$arm" == rust ]]; then
+                      grep -F 'clean History SIGTERM exit-us=' "$RESULTS/test.log"
+                      grep -F 'Stopping during schema verification' "$RESULTS/05-history-rust.log"
+                    else
+                      grep -Fi 'schema version compatibility check failed' "$RESULTS/05-history-go.log"
+                    fi
+                  fi
+                  if [[ "$ROLLING_TIMEOUT" == 1 ]]; then
+                    grep -F 'early exit code=' "$RESULTS/test.log"
+                    grep -F 'restarted=true' "$RESULTS/test.log"
+                    grep -Fi 'schema version compatibility check failed' "$RESULTS/05-history-$arm.log"
+                  fi
+                fi
+              fi
+              if [[ "$ROLLING_PG_CRASH" == 1 ]]; then
+                grep -F 'postgres SIGKILL exit=137' "$RESULTS/test.log"
+              fi
               python3 scripts/rolling-network.py restart "$RESULTS" | tee "$RESULTS/timing.txt"
               continue
             fi
@@ -158,7 +220,7 @@ jobs:
       - name: Check formatting
         if: always()
         run: |
-          gofmt -d evals/cmd/evals/frontend_rolling_load_test.go | tee "$RUNNER_TEMP/rolling.diff"
+          gofmt -d evals/cmd/evals/frontend_rolling_load_test.go evals/internal/cluster/early_history.go | tee "$RUNNER_TEMP/rolling.diff"
           test ! -s "$RUNNER_TEMP/rolling.diff"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()

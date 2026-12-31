@@ -1,0 +1,14 @@
+# SIGTERM during History startup with PostgreSQL unavailable
+
+[Baseline 53017696573](https://github.com/auenkr/temporal-rs/actions/runs/53017696573) used the production release and pinned Go binaries from [CI 52992704569](https://github.com/auenkr/temporal-rs/actions/runs/52992704569) at 5a88fb6e3. The Rust tree is identical to 4120c577a. With a refused loopback port, Go exited with status 1 after 32 ms. Rust received SIGTERM at 2.000 seconds but exited with status 1 at 30.028 seconds when SQLx timed out. This left the supervisor waiting about 28 seconds after the stop request.
+
+The [shared startup path](../../rust/crates/temporal-server/src/startup/mod.rs) installed signal handlers early but only polled the stop future after server construction and startup. At d7a65f3a9 it selects between stop and schema verification before building services. A stop drops pending verification and returns success. The same pinned stop future remains available for normal draining after startup. The [SQL acquisition policy](frontend-history-sql-startup-policy.md) is unchanged. This change covers the shared schema verification phase. Other initialization phases still run to their existing completion points.
+
+[Focused release run 53017892862](https://github.com/auenkr/temporal-rs/actions/runs/53017892862) passed all eight isolated trials. [Artifact](https://github.com/auenkr/temporal-rs/actions/runs/53017892862/artifacts/18353001172) contains process logs, relay events, WAL recovery and signal ledgers. Select stop_startup alone in Frontend rolling network.
+
+- During each 17-second outage the harness attempted an orderly stop at two seconds if the early child was still running. All four Go processes had already failed the schema check with status 1 after 31–33 ms. These trials do not measure Go signal handling.
+- All four Rust processes logged cancellation during schema verification and exited with status 0. SIGTERM to observed exit took 966, 1006, 899 and 925 microseconds. The regression check allows two seconds. No forced termination was needed for the pending process.
+- All 169 History health probes per trial were unreachable during the outage. After WAL and SQL validation, a fresh launch passed cluster readiness in 5.316–5.322 seconds across both implementations.
+- Both Frontend directions and all original and replacement History pairings recovered event 3 before retry. Each same-ID retry preserved one signal row and next event ID 4. Completed histories contained one signal, one timer start and fire, and one successful completion.
+
+Only the disposable runner's PostgreSQL and original History process were killed to set up the outage. Readiness and timing observations cover a refused connection and single pending workflow per trial. No production rollout or full CI was performed.

@@ -159,9 +159,32 @@ pub async fn run_until(
         claim_mapper,
         allow_no_auth,
     };
-    let server = Server::new(config, names, access, services)
+    let creation_error = |e: String| format!("Unable to create server. Error: {e}.");
+    reject_unsupported(&config).map_err(creation_error)?;
+    // SQL pool acquisition can retry for the entire startup probe window.
+    // At this point no services have been built that would need draining.
+    tokio::pin!(stop);
+    let database = tokio::select! {
+        _ = &mut stop => {
+            tracing::info!("Stopping during schema verification");
+            return Ok(());
+        }
+        result = persistence::verify_versions(&config.persistence, names) => {
+            result.map_err(creation_error)?
+        }
+    };
+    // A metadata read can wait on a database lock beyond the pool deadline.
+    // Finish this cancellable phase before building any service or listener.
+    let process = tokio::select! {
+        _ = &mut stop => {
+            tracing::info!("Stopping during cluster metadata initialization");
+            return Ok(());
+        }
+        result = Process::prepare(config, access) => result.map_err(creation_error)?,
+    };
+    let server = Server::new(process, names, services, database)
         .await
-        .map_err(|e| format!("Unable to create server. Error: {e}."))?;
+        .map_err(creation_error)?;
     server
         .start()
         .await
@@ -203,15 +226,8 @@ struct Server {
     _database: Option<Arc<Db>>,
 }
 
-impl Server {
-    async fn new(
-        mut config: Config,
-        names: &[ServiceName],
-        access: Access,
-        services: &dyn Services,
-    ) -> Result<Self, String> {
-        reject_unsupported(&config)?;
-        let database = persistence::verify_versions(&config.persistence, names).await?;
+impl Process {
+    async fn prepare(mut config: Config, access: Access) -> Result<Self, String> {
         let metrics = metrics(&config)?;
         count_conflicts_in(metrics.clone());
         let dynamic_config: Arc<dyn Client> = match &config.dynamic_config_client {
@@ -225,13 +241,23 @@ impl Server {
         let tls = TlsProvider::new(config.global.tls.clone(), &metrics)?;
         cluster::prepare(&mut config, &metrics).await?;
 
-        let process = Process {
+        Ok(Self {
             config: Arc::new(config),
             metrics,
             dynamic_config,
             tls,
             access,
-        };
+        })
+    }
+}
+
+impl Server {
+    async fn new(
+        process: Process,
+        names: &[ServiceName],
+        services: &dyn Services,
+        database: Option<Arc<Db>>,
+    ) -> Result<Self, String> {
         let mut built = Vec::new();
         for name in START_ORDER {
             if names.contains(&name) {

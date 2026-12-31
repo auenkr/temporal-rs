@@ -127,6 +127,13 @@ def restart_report(root):
     sent, held, reset, retry = [e[2] for e in events]
     assert sent <= held < row["ObservedUS"] < reset < proof["stopping"]
     assert proof["stopping"] < proof["reloaded"] < retry < proof["ack"]
+    if os.getenv("ROLLING_OVERLAP") == "1":
+        killed, recovered = proof["historyKilled"], proof["storeRecovered"]
+        assert proof["stopping"] < killed < recovered < proof["reloaded"]
+        hold = 35 if os.getenv("ROLLING_TIMEOUT") == "1" else 17
+        assert recovered - killed >= hold * 1_000_000
+        print(root, "history-to-sql-us", recovered-killed,
+              "sql-to-reread-us", proof["reloaded"]-recovered)
     assert row["CommittedEvent"] > 0 and row["Signals"] == 1
     print(root, "durable", old, new, "restart-read-us", proof["reloaded"]-proof["stopping"],
           "retry-ack-us", proof["ack"]-retry)
