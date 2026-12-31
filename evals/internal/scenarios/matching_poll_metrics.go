@@ -15,6 +15,7 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	wf "go.temporal.io/api/workflowservice/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
@@ -275,9 +276,7 @@ func (c *pollClient) comparePollMetrics(ctx context.Context, impl, baseline, rol
 	return nil
 }
 
-// Require positive observations on the baseline too. Compare timer sample counts
-// and labels across implementations, leaving elapsed time out of the comparison.
-func (c *pollClient) pollSeries(ctx context.Context, phase int, role string) (map[string]float64, error) {
+func scrapePollMetrics(ctx context.Context, role string) (map[string]*dto.MetricFamily, error) {
 	endpoint := pollMetricsEndpoint(role)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -292,7 +291,40 @@ func (c *pollClient) pollSeries(ctx context.Context, phase int, role string) (ma
 		return nil, fmt.Errorf("Matching metrics status %d", resp.StatusCode)
 	}
 	var parser expfmt.TextParser
-	families, err := parser.TextToMetricFamilies(resp.Body)
+	return parser.TextToMetricFamilies(resp.Body)
+}
+
+// The resolver can report the new root while the child's cached connection
+// is still backing off. Only the child fetches user data in this namespace.
+func (c *pollClient) waitForRootConnection(ctx context.Context) error {
+	return eventually(ctx, 30*time.Second, func() error {
+		families, err := scrapePollMetrics(ctx, "root")
+		if err != nil {
+			return err
+		}
+		for _, sample := range families["service_requests"].GetMetric() {
+			var namespace, operation string
+			for _, label := range sample.GetLabel() {
+				switch label.GetName() {
+				case "namespace":
+					namespace = label.GetValue()
+				case "operation":
+					operation = label.GetValue()
+				}
+			}
+			if namespace == strings.ReplaceAll(c.namespace, "-", "_") && operation == "GetTaskQueueUserData" && sample.GetCounter().GetValue() > 0 {
+				fmt.Println("replacement root received child user data request", namespace)
+				return nil
+			}
+		}
+		return fmt.Errorf("no child user data request reached the replacement root for %s", c.namespace)
+	})
+}
+
+// Require positive observations on the baseline too. Compare timer sample counts
+// and labels across implementations, leaving elapsed time out of the comparison.
+func (c *pollClient) pollSeries(ctx context.Context, phase int, role string) (map[string]float64, error) {
+	families, err := scrapePollMetrics(ctx, role)
 	if err != nil {
 		return nil, err
 	}

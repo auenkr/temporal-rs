@@ -270,6 +270,11 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 		if err := eventually(ctx, 45*time.Second, checkOwners); err != nil {
 			return err
 		}
+		if drainingPollRoot() {
+			if err := client.waitForRootConnection(ctx); err != nil {
+				return err
+			}
+		}
 		for _, worker := range workers {
 			probe := worker.child
 			if drainingPollRoot() {
