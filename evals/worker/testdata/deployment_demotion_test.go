@@ -33,20 +33,32 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	const key = "provider.build"
 	const nextKey = "provider.next"
 	replace := os.Getenv("DEPLOYMENT_REPLACE_RAMP") == "1"
+	versioned := os.Getenv("DEPLOYMENT_VERSIONED_CURRENT") == "1"
+	currentKey, revision := "__unversioned__", int64(2)
+	currentID := wd.GenerateVersionWorkflowID("provider", "current")
 	ids := []string{parent, version}
 	nextID := wd.GenerateVersionWorkflowID("provider", "next")
 	families := []string{"provider-a", "provider-z"}
+	builds := []string{}
 	if replace {
+		builds = append(builds, "next")
+	}
+	if versioned {
+		builds = append(builds, "current")
+		currentKey, revision = "provider.current", 3
+	}
+	for _, build := range builds {
 		for _, q := range families {
-			defer poll(q, "next").Stop()
+			defer poll(q, build).Stop()
 			require.Eventually(t, func() bool {
 				r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
 				stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["provider"]
-				return err == nil && stored.GetVersions()["next"].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE
+				return err == nil && stored.GetVersions()[build].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE
 			}, 45*time.Second, time.Second)
 		}
-		first[nextID] = stateFirstRun(t, ctx, c, nextID)
-		ids = append(ids, nextID)
+		id := wd.GenerateVersionWorkflowID("provider", build)
+		first[id] = stateFirstRun(t, ctx, c, id)
+		ids = append(ids, id)
 	}
 	identity := func() string {
 		host, err := os.Hostname()
@@ -79,7 +91,7 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	}
 	set := func(next, previous string) {
 		before := state()
-		if replace {
+		if replace && next != "provider.current" {
 			percentage := float32(25)
 			if next == nextKey {
 				percentage = 50
@@ -108,18 +120,23 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 		require.NotEqual(t, before.ConflictToken, out.ConflictToken)
 		require.Equal(t, out.ConflictToken, state().ConflictToken)
 	}
+	var protected *d.WorkerDeploymentVersionSummary
 	settled := func(current string, status e.WorkerDeploymentVersionStatus, rev int64) {
 		for _, q := range families {
 			check(q, status, rev)
 			if replace {
 				build, pct := "build", float32(25)
-				if rev == 2 {
+				if rev == revision {
 					build, pct = "next", 50
 				}
 				require.Eventually(t, func() bool {
 					r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
 					stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["provider"]
 					rc := stored.GetRoutingConfig()
+					if versioned && (rc.GetCurrentDeploymentVersion().GetBuildId() != "current" ||
+						stored.GetVersions()["current"].GetStatus() != e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT) {
+						return false
+					}
 					return err == nil && rc.GetRevisionNumber() == rev && rc.GetRampingDeploymentVersion().GetBuildId() == build &&
 						rc.GetRampingVersionPercentage() == pct && stored.GetVersions()[build].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING &&
 						stored.GetVersions()["build"].GetStatus() == status
@@ -128,7 +145,10 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 		}
 		require.Eventually(t, func() bool {
 			s := state()
-			if replace && rev == 2 {
+			if versioned && !proto.Equal(protected, s.Versions[currentKey]) {
+				return false
+			}
+			if replace && rev == revision {
 				old := s.Versions[key]
 				if s.RoutingConfig.RampingVersion != nextKey || s.RoutingConfig.RampingVersionPercentage != 50 ||
 					s.Versions[nextKey].GetStatus() != e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING || old.GetRampingSinceTime() != nil ||
@@ -141,24 +161,40 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 		}, 30*time.Second, time.Second)
 	}
 	var pinned client.WorkflowRun
-	visible := func(count int64) {
+	visible := func(build string, count int64) {
 		require.Eventually(t, func() bool {
 			r, err := c.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{
-				Namespace: ns, Query: "TemporalWorkerDeploymentVersion = 'provider:build' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'",
+				Namespace: ns, Query: "TemporalWorkerDeploymentVersion = 'provider:" + build + "' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'",
 			})
 			return err == nil && r.Count == count
 		}, 30*time.Second, time.Second)
 	}
+	var heldCurrent client.WorkflowRun
+	if versioned {
+		set(currentKey, "__unversioned__")
+		require.Eventually(t, func() bool {
+			s := state()
+			return s.Versions[currentKey].GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT && len(s.PropagatingRevisions) == 0
+		}, 30*time.Second, time.Second)
+		protected = state().Versions[currentKey]
+		var err error
+		heldCurrent, err = c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+			ID: "held-current-ramp", TaskQueue: families[1],
+			VersioningOverride: &client.PinnedVersioningOverride{Version: worker.WorkerDeploymentVersion{DeploymentName: "provider", BuildID: "current"}},
+		}, heldRamp)
+		require.NoError(t, err)
+		visible("current", 1)
+	}
 	if replace {
 		set(key, "")
-		settled("__unversioned__", e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING, 1)
+		settled(currentKey, e.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING, revision-1)
 		var err error
 		pinned, err = c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 			ID: "held-ramp", TaskQueue: families[0],
 			VersioningOverride: &client.PinnedVersioningOverride{Version: worker.WorkerDeploymentVersion{DeploymentName: "provider", BuildID: "build"}},
 		}, heldRamp)
 		require.NoError(t, err)
-		visible(1)
+		visible("build", 1)
 	} else {
 		set(key, "__unversioned__")
 		settled(key, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 1)
@@ -170,38 +206,46 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	} else {
 		set("__unversioned__", key)
 	}
-	settled("__unversioned__", e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, 2)
+	settled(currentKey, e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, revision)
 	if replace {
 		firstCheck := naturalDrain(t, ctx, c, version, swap, e.VERSION_DRAINAGE_STATUS_DRAINING)
 		require.Equal(t, identity(), firstCheck)
 		require.NotEqual(t, owner, firstCheck)
-		visible(1)
+		visible("build", 1)
 		require.Eventually(t, func() bool {
 			info := state().Versions[key].GetDrainageInfo()
 			return info.GetLastCheckedTime() != nil && !proto.Equal(info.GetLastCheckedTime(), info.GetLastChangedTime())
 		}, 30*time.Second, time.Second)
-		settled("__unversioned__", e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, 2)
+		settled(currentKey, e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, revision)
 		require.NoError(t, c.TerminateWorkflow(ctx, pinned.GetID(), pinned.GetRunID(), "release old ramp"))
-		visible(0)
+		visible("build", 0)
 	}
 	drainer := naturalDrain(t, ctx, c, version, swap, e.VERSION_DRAINAGE_STATUS_DRAINED)
 	require.Equal(t, identity(), drainer)
 	if !replace {
 		require.NotEqual(t, owner, drainer)
 	}
-	settled("__unversioned__", e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED, 2)
+	settled(currentKey, e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED, revision)
+	if versioned {
+		visible("current", 1)
+		desc, err := c.DescribeWorkflowExecution(ctx, heldCurrent.GetID(), heldCurrent.GetRunID())
+		require.NoError(t, err)
+		require.Equal(t, e.WORKFLOW_EXECUTION_STATUS_RUNNING, desc.WorkflowExecutionInfo.Status)
+		require.NoError(t, c.TerminateWorkflow(ctx, heldCurrent.GetID(), heldCurrent.GetRunID(), "end control"))
+	}
 
 	// Follow both continue-as-new chains. Replay the sender and receiver with
 	// the flag off so the recorded decision must control the command stream.
 	var sent, received int
-	var writes, acks []string
+	var writes, acks, checked []string
 	var signal d.DemoteVersionSignalArgs
 	for index, id := range ids {
 		for cursor := first[id]; cursor != ""; {
 			it := c.GetWorkflowHistory(ctx, id, cursor, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 			var history h.History
 			var capture bool
-			var write, activation int64
+			var write, activation, queueCheck int64
+			var eligible bool
 			var activated bool
 			tasks := map[int64]string{}
 			cursor = ""
@@ -225,8 +269,8 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 					require.NotNil(t, a.Header)
 					require.Empty(t, a.Header.Fields)
 					require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &signal))
-					require.Equal(t, int64(2), signal.RoutingConfig.RevisionNumber)
-					require.Equal(t, "__unversioned__", signal.RoutingConfig.CurrentVersion)
+					require.Equal(t, revision, signal.RoutingConfig.RevisionNumber)
+					require.Equal(t, currentKey, signal.RoutingConfig.CurrentVersion)
 					if replace {
 						require.True(t, activated)
 						require.Equal(t, nextKey, signal.RoutingConfig.RampingVersion)
@@ -247,7 +291,7 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 					case "propagation-complete":
 						var done d.PropagationCompletionInfo
 						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &done))
-						if done.RevisionNumber == 2 {
+						if done.RevisionNumber == revision {
 							require.Equal(t, parent, id)
 							acks = append(acks, done.BuildId)
 						}
@@ -255,20 +299,39 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 				}
 				if a := event.GetActivityTaskScheduledEventAttributes(); a != nil {
 					switch a.ActivityType.Name {
+					case "IsVersionMissingTaskQueues":
+						require.True(t, versioned)
+						var req d.IsVersionMissingTaskQueuesArgs
+						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
+						require.Equal(t, currentKey, req.PrevCurrentVersion)
+						checked = append(checked, req.NewCurrentVersion)
+						queueCheck = event.EventId
+						eligible = false
 					case "SyncWorkerDeploymentVersion":
 						var req d.SyncVersionStateActivityArgs
 						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
-						if replace && req.GetUpdateArgs().GetRoutingConfig().GetRevisionNumber() == 2 {
+						if versioned && req.Version != currentKey {
+							require.True(t, eligible)
+						}
+						if replace && req.GetUpdateArgs().GetRoutingConfig().GetRevisionNumber() == revision {
 							require.Equal(t, nextKey, req.Version)
 							require.Zero(t, activation)
 							activation = event.EventId
 						} else {
-							require.Equal(t, int64(1), req.GetUpdateArgs().GetRoutingConfig().GetRevisionNumber())
+							if versioned && req.Version == currentKey {
+								require.Equal(t, int64(1), req.GetUpdateArgs().GetRoutingConfig().GetRevisionNumber())
+							} else {
+								require.Equal(t, revision-1, req.GetUpdateArgs().GetRoutingConfig().GetRevisionNumber())
+							}
 						}
 					case "SyncDeploymentVersionUserData":
 						var req d.SyncDeploymentVersionUserDataRequest
 						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
-						if req.GetUpdateRoutingConfig().GetRevisionNumber() == 2 {
+						if versioned && id == currentID {
+							require.Equal(t, int64(1), req.GetUpdateRoutingConfig().GetRevisionNumber())
+							capture = true
+						}
+						if req.GetUpdateRoutingConfig().GetRevisionNumber() == revision {
 							if replace && id == nextID {
 								capture = true
 							} else {
@@ -283,6 +346,12 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 					}
 				}
 				if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
+					if a.ScheduledEventId == queueCheck {
+						var result d.IsVersionMissingTaskQueuesResult
+						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Result, &result))
+						require.False(t, result.IsMissingTaskQueues)
+						eligible = true
+					}
 					if a.ScheduledEventId == activation {
 						require.Equal(t, owner, a.Identity)
 						activated = true
@@ -307,7 +376,13 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 		}
 	}
 	require.Equal(t, []int{1, 1}, []int{sent, received})
-	require.ElementsMatch(t, ids[1:], writes)
+	targets := ids[1:]
+	if versioned {
+		targets = targets[:2]
+		require.Equal(t, []string{key, nextKey}, checked)
+		t.Log("verified current protected=true pinned=1 queue-checks=2")
+	}
+	require.ElementsMatch(t, targets, writes)
 	want := []string{"build"}
 	if replace {
 		want = append(want, "next")
@@ -316,7 +391,7 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 	if replace {
 		t.Log("verified replacement ramp=25->50 writes=2 acknowledgements=2 pinned=1->0")
 	}
-	t.Logf("verified demotion signal=1 received=1 revision=2 drained=true writer=%s drainer=%s", owner, drainer)
+	t.Logf("verified demotion signal=1 received=1 revision=%d drained=true writer=%s drainer=%s", revision, owner, drainer)
 }
 
 func demotionVersion(ctx workflow.Context, args *d.WorkerDeploymentVersionWorkflowArgs) error {

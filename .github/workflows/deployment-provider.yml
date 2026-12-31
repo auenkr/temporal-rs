@@ -2,6 +2,10 @@ name: Isolated deployment provider
 on:
   workflow_dispatch:
     inputs:
+      versioned_current:
+        description: Replace the ramp while a third build remains current and pinned
+        type: boolean
+        default: false
       replace_ramp:
         description: Replace a versioned ramp and hold the previous build pinned through demotion
         type: boolean
@@ -52,8 +56,9 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       DEPLOYMENT_PINNED: ${{ inputs.pinned && '1' || '0' }}
-      DEPLOYMENT_DEMOTION: ${{ (inputs.demotion || inputs.replace_ramp) && '1' || '0' }}
-      DEPLOYMENT_REPLACE_RAMP: ${{ inputs.replace_ramp && '1' || '0' }}
+      DEPLOYMENT_VERSIONED_CURRENT: ${{ inputs.versioned_current && '1' || '0' }}
+      DEPLOYMENT_DEMOTION: ${{ (inputs.demotion || inputs.replace_ramp || inputs.versioned_current) && '1' || '0' }}
+      DEPLOYMENT_REPLACE_RAMP: ${{ (inputs.replace_ramp || inputs.versioned_current) && '1' || '0' }}
       DEPLOYMENT_EVICTION: ${{ inputs.eviction && '1' || '0' }}
       DEPLOYMENT_CONTROLLER_RESTART: ${{ inputs.interrupt && '0' || '1' }}
       DEPLOYMENT_DELETE: '1'
@@ -116,7 +121,12 @@ jobs:
             ../bin/provider.test -test.v -test.timeout=13m -test.run '^TestDeploymentProvider$' | tee "$RESULTS/provider.log"
             grep -F -- '--- PASS: TestDeploymentProvider' "$RESULTS/provider.log"
             if [[ "$DEPLOYMENT_DEMOTION" == 1 ]]; then
-              grep -F 'verified demotion signal=1 received=1 revision=2 drained=true' "$RESULTS/provider.log"
+              local revision=2
+              if [[ "$DEPLOYMENT_VERSIONED_CURRENT" == 1 ]]; then
+                revision=3
+                grep -F 'verified current protected=true pinned=1 queue-checks=2' "$RESULTS/provider.log"
+              fi
+              grep -F "verified demotion signal=1 received=1 revision=$revision drained=true" "$RESULTS/provider.log"
               if [[ "$DEPLOYMENT_REPLACE_RAMP" == 1 ]]; then
                 grep -F 'verified replacement ramp=25->50 writes=2 acknowledgements=2 pinned=1->0' "$RESULTS/provider.log"
               fi
@@ -166,13 +176,13 @@ jobs:
             done
           done
       - name: Replay captured deployment histories with the Rust registry
-        if: inputs.eviction || inputs.demotion || inputs.replace_ramp
+        if: inputs.eviction || inputs.demotion || inputs.replace_ramp || inputs.versioned_current
         working-directory: rust
         run: |
           set -eo pipefail
           cat evals/deployment_eviction.rs >> crates/temporal-worker/src/deployment/workflow.rs
           cargo test -p temporal-worker --locked --features sdk --lib replay_eviction_histories -- --nocapture | tee "$RESULTS/replay.log"
-          test "$(grep -c '^replayed ' "$RESULTS/replay.log")" = ${{ inputs.replace_ramp && 6 || inputs.demotion && 4 || inputs.interrupt && 8 || 6 }}
+          test "$(grep -c '^replayed ' "$RESULTS/replay.log")" = ${{ inputs.versioned_current && 8 || inputs.replace_ramp && 6 || inputs.demotion && 4 || inputs.interrupt && 8 || 6 }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
