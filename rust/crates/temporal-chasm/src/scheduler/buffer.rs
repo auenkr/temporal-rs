@@ -64,10 +64,17 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     let time = |start: &BufferedStart| from_proto_timestamp(start.actual_time.as_ref());
     let first = match starts.as_slice() {
         [only] if timers => time(only),
-        [leader, _, incoming] if timers && incoming.attempt == 0
-            && incoming.run_id.is_empty() && incoming.start_time.is_none()
-            && !incoming.has_callback && incoming.completed.is_none()
-            && full_slot(&starts[..2], time(incoming)) => time(leader),
+        [leader, _, incoming]
+            if timers
+                && incoming.attempt == 0
+                && incoming.run_id.is_empty()
+                && incoming.start_time.is_none()
+                && !incoming.has_callback
+                && incoming.completed.is_none()
+                && full_slot(&starts[..2], time(incoming)) =>
+        {
+            time(leader)
+        }
         [left, right] if (time(left) - time(right)).abs() == chrono::Duration::seconds(period) => {
             time(left).min(time(right))
         }
