@@ -168,8 +168,11 @@ async fn delete(
             return Ok(None);
         }
         let drained = v.data.status == Status::Drained as i32
-            && v.data.drainage_info.is_some_and(|info| info.status == VersionDrainageStatus::Drained as i32);
-        let legacy_delete = v.scoped_v1 && !args.skip_drainage
+            && v.data
+                .drainage_info
+                .is_some_and(|info| info.status == VersionDrainageStatus::Drained as i32);
+        let legacy_delete = v.scoped_v1
+            && !args.skip_drainage
             && (draining(&v.data) || (drained && args.async_propagation));
         if !v.revisioned && !legacy_delete {
             return Err(unsupported("legacy deletion"));

@@ -744,7 +744,10 @@ fn validate_delete(s: &State, args: &DeleteVersionArgs) -> Result<(), Error> {
             false,
         ));
     }
-    if s.revision == 1 && !args.server_delete && d.versions[&args.version].status != Status::Drained as i32 {
+    if s.revision == 1
+        && !args.server_delete
+        && d.versions[&args.version].status != Status::Drained as i32
+    {
         return Err(unsupported());
     }
     if !args.server_delete && !d.manager_identity.is_empty() && d.manager_identity != args.identity

@@ -847,7 +847,9 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 			require.Eventually(t, func() bool {
 				cursor := run(id)
 				hist, rev, next := legacyHistory(t, ctx, c, id, cursor)
-				if rev != 1 || next != "" { return false }
+				if rev != 1 || next != "" {
+					return false
+				}
 				input := hist.Events[0].GetWorkflowExecutionStartedEventAttributes().Input
 				directRuns[id] = cursor
 				if id == parent {
@@ -865,11 +867,15 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 		for _, key := range []string{"provider.next", "provider.build"} {
 			u, err := c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: parent, UpdateName: wd.DeleteVersion, WaitForStage: client.WorkflowUpdateStageCompleted,
 				Args: []any{&d.DeleteVersionArgs{Identity: "legacy-operator", Version: key}}})
-			if err == nil { err = u.Get(ctx, nil) }
+			if err == nil {
+				err = u.Get(ctx, nil)
+			}
 			require.ErrorContains(t, err, "current or ramping")
 			require.True(t, proto.Equal(protected, state()))
 		}
-		for id, cursor := range directRuns { require.Equal(t, cursor, run(id)) }
+		for id, cursor := range directRuns {
+			require.Equal(t, cursor, run(id))
+		}
 		update(wd.DeleteVersion, &d.DeleteVersionArgs{Identity: "legacy-operator", Version: "provider.current"}, nil)
 	} else {
 		update(wd.RegisterWorkerInWorkerDeployment, legacyRegistration("after-drain", "after-drain"), nil)
@@ -880,11 +886,11 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 	if direct {
 		require.Equal(t, "legacy-operator", state().LastModifierIdentity)
 	} else {
-	require.Contains(t, state().Versions, "provider.after-drain")
-	require.Eventually(t, func() bool {
-		r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: "after-drain", TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
-		return err == nil && r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["provider"].GetVersions()["after-drain"] != nil
-	}, 30*time.Second, time.Second)
+		require.Contains(t, state().Versions, "provider.after-drain")
+		require.Eventually(t, func() bool {
+			r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: "after-drain", TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
+			return err == nil && r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["provider"].GetVersions()["after-drain"] != nil
+		}, 30*time.Second, time.Second)
 
 	}
 
@@ -913,7 +919,9 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 			for _, ev := range hist.Events {
 				if a := ev.GetActivityTaskStartedEventAttributes(); a != nil {
 					require.Equal(t, int32(1), a.Attempt)
-					if isDirect { require.Equal(t, identity, a.Identity) }
+					if isDirect {
+						require.Equal(t, identity, a.Identity)
+					}
 				}
 				if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
 					activities = append(activities, a.ActivityType.Name)
@@ -948,7 +956,9 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 							require.True(t, req.ForgetVersion)
 							require.Equal(t, "current", req.Version.BuildId)
 							var names []string
-							for _, entry := range req.Sync { names = append(names, entry.Name) }
+							for _, entry := range req.Sync {
+								names = append(names, entry.Name)
+							}
 							require.ElementsMatch(t, families, names)
 						}
 						if rev == 1 && req.UpsertVersionData != nil {
