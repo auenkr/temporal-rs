@@ -194,6 +194,10 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if err != nil {
 		return err
 	}
+	if os.Getenv("RAW_MULTI_READY") == "true" {
+		standby, active := reverseCounts()
+		c.env = append(c.env, fmt.Sprintf("NUM_HISTORY_SHARDS=%d", map[string]int{"active": active, "standby": standby}[c.name]))
+	}
 	if unequalCleanup() {
 		count := map[string]string{"active": "4", "standby": "8", "replica": "2"}[c.name]
 		c.env = append(c.env, "NUM_HISTORY_SHARDS="+count)
@@ -1548,8 +1552,10 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 // queue. Require a fresh acknowledgement from every shard before writing.
 // After the swap this also proves the reverse direction of the Rust bridge.
 func waitForReplicationAcks(ctx context.Context, remote string, since, writeEpoch time.Time) error {
+	standby, expected := reverseCounts()
 	address := "127.0.0.1:7234"
 	if remote == "active" {
+		expected = standby
 		address = "127.0.0.1:8234"
 	}
 	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -1564,8 +1570,8 @@ func waitForReplicationAcks(ctx context.Context, remote string, since, writeEpoc
 		if err != nil {
 			return err
 		}
-		if len(resp.Shards) != 4 {
-			return fmt.Errorf("expected four active shards, got %d", len(resp.Shards))
+		if len(resp.Shards) != expected {
+			return fmt.Errorf("expected %d local shards, got %d", expected, len(resp.Shards))
 		}
 		// Go TrackTasks ignores repeated watermarks. Idle shards retain their
 		// timestamp while the shard receiving a workflow advances.

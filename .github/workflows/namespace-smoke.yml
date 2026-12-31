@@ -480,7 +480,8 @@ jobs:
           RAW_RELAY_RESTART: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relay') }}
           RAW_BOTH_RELAYS: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays') }}
           RAW_READINESS: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready') }}
-          RAW_MULTI_READY: ${{ inputs.fixture == 'raw-terminal-restart-source-joint-relays-ready-multi' }}
+          RAW_MULTI_READY: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source-joint-relays-ready-multi') }}
+          RAW_MAPPING: ${{ endsWith(inputs.fixture, '-2to4') && '2to4' || endsWith(inputs.fixture, '-4to2') && '4to2' || '' }}
           DELAYED_COMPLETION: ${{ inputs.history_case == 'delayed_completion' || inputs.history_case == 'delayed_markers' }}
           DELAYED_MARKERS: ${{ inputs.history_case == 'delayed_markers' }}
           DIVERGENT_RESET: ${{ inputs.divergent_reset || inputs.reset_cut || inputs.reset_atomic }}

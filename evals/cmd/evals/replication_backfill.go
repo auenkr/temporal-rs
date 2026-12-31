@@ -297,6 +297,19 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		return ctx.Err()
 	}
 	firstShard := strings.Join(md.Get("temporal-server-shard-id"), "") == "1"
+	var reverseShard int
+	if r.reverseReport != nil || (r.terminal != nil && os.Getenv("RAW_MULTI_READY") == "true") {
+		source, err := strconv.Atoi(strings.Join(md.Get("temporal-server-shard-id"), ""))
+		target, parseErr := strconv.Atoi(strings.Join(md.Get("temporal-client-shard-id"), ""))
+		slot := max(source, target)
+		if err != nil || parseErr != nil || slot < 1 || slot > 4 || rawPairs(r.reverseReport != nil)[slot-1] != (rawPair{source, target}) {
+			return fmt.Errorf("unexpected replication mapping %d -> %d", source, target)
+		}
+		firstShard = slot == 1
+		if r.reverseReport != nil && (firstShard || os.Getenv("RAW_MULTI_READY") == "true") {
+			reverseShard = slot
+		}
+	}
 	if r.updateQueue != nil && firstShard {
 		select {
 		case <-ctx.Done():
@@ -329,13 +342,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		connection = r.outbound.next.Add(1)
 	}
 	var stream int32
-	var reverseShard int
-	if r.reverseReport != nil && (firstShard || os.Getenv("RAW_MULTI_READY") == "true") {
-		server := strings.Join(md.Get("temporal-server-shard-id"), "")
-		reverseShard, err = strconv.Atoi(server)
-		if err != nil || reverseShard < 1 || reverseShard > 4 || server != strings.Join(md.Get("temporal-client-shard-id"), "") {
-			return fmt.Errorf("unexpected reverse shard mapping %s", server)
-		}
+	if reverseShard != 0 {
 		stream = r.streams.Add(1)
 		r.reverseReport(rawReport{Kind: "reverse-open", Stream: stream, Shard: reverseShard})
 		defer r.reverseReport(rawReport{Kind: "reverse-close", Stream: stream, Shard: reverseShard})

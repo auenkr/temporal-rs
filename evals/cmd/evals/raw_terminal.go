@@ -126,6 +126,15 @@ func (p *rawTerminal) restart(ctx context.Context, peer *restoreCluster) error {
 		if r := p.reverse; r != nil {
 			initial := r.ack.Load()
 			if err := awaitRestore(ctx, "fresh reverse acknowledgement", func(context.Context) error {
+				if os.Getenv("RAW_MULTI_READY") == "true" {
+					for slot, pair := range rawPairs(true) {
+						live := r.lane(slot + 1).live.Load()
+						if live == nil || live.ack.Load() <= 0 {
+							return fmt.Errorf("no live reverse acknowledgement for %v", pair)
+						}
+					}
+					fmt.Printf("reverse owner=%d observed pairs=%v\n", i, rawPairs(true))
+				}
 				if r.ack.Load() <= 0 {
 					return fmt.Errorf("no reverse acknowledgement on relay pid=%d", r.cmd.Process.Pid)
 				}

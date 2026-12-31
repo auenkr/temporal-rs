@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/dgryski/go-farm"
@@ -11,11 +12,49 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
+	server "go.temporal.io/server/common"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 )
 
-// Use one database snapshot, with a distinct stream and task per shard.
+func reverseCounts() (int, int) {
+	switch os.Getenv("RAW_MAPPING") {
+	case "2to4":
+		return 2, 4
+	case "4to2":
+		return 4, 2
+	default:
+		return 4, 4
+	}
+}
+
+type rawPair struct{ source, target int }
+
+// The larger cluster's shard uniquely identifies a stream in either direction.
+func rawPairs(reverse bool) [4]rawPair {
+	sources, targets := reverseCounts()
+	if !reverse {
+		sources, targets = targets, sources
+	}
+	var pairs [4]rawPair
+	for source := 1; source <= sources; source++ {
+		for _, target := range server.MapShardID(int32(sources), int32(targets), int32(source)) {
+			pairs[max(source, int(target))-1] = rawPair{source, int(target)}
+		}
+	}
+	return pairs
+}
+
+func (r *rawProcess) allReady(samples [4]reverseSample) bool {
+	for i, sample := range samples {
+		if !sample.ready(r.targets[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Use one database snapshot, with a distinct stream and task per pair.
 // Do not compare positions from different queues, even when IDs coincide.
 func (r *rawProcess) sampleAll(ctx context.Context, standby *restoreCluster) ([4]reverseSample, bool, error) {
 	var samples [4]reverseSample
@@ -32,27 +71,28 @@ func (r *rawProcess) sampleAll(ctx context.Context, standby *restoreCluster) ([4
 		return samples, false, err
 	}
 	lines := strings.Fields(rows)
-	if len(lines) != len(samples) {
-		return samples, false, fmt.Errorf("expected four standby shard rows, got %d", len(lines))
+	sources, _ := reverseCounts()
+	if len(lines) != sources {
+		return samples, false, fmt.Errorf("expected %d standby shard rows, got %d", sources, len(lines))
 	}
+	var shards [4]pb.ShardInfo
 	for i, row := range lines {
 		data, err := hex.DecodeString(row)
-		var shard pb.ShardInfo
-		if err != nil || proto.Unmarshal(data, &shard) != nil {
+		if err != nil || proto.Unmarshal(data, &shards[i]) != nil {
 			return samples, false, fmt.Errorf("invalid standby shard %d", i+1)
 		}
-		scopes := shard.QueueStates[3].GetReaderStates()[1<<32|int64(i+1)].GetScopes()
+	}
+	for i, pair := range rawPairs(true) {
+		scopes := shards[pair.source-1].QueueStates[3].GetReaderStates()[1<<32|int64(pair.target)].GetScopes()
 		if len(scopes) != 1 {
-			return samples, false, fmt.Errorf("shard %d has %d reverse reader scopes", i+1, len(scopes))
+			return samples, false, fmt.Errorf("pair %v has %d reverse reader scopes", pair, len(scopes))
 		}
 		samples[i].persisted = scopes[0].GetRange().GetInclusiveMin().GetTaskId()
 	}
-	ready := true
 	for i, stream := range streams {
 		samples[i].fresh = stream != nil && r.lane(i+1).live.Load() == stream
-		ready = ready && samples[i].ready(r.targets[i])
 	}
-	return samples, ready, nil
+	return samples, r.allReady(samples), nil
 }
 
 func (r *rawProcess) waitAll(ctx context.Context, standby *restoreCluster, held bool) error {
@@ -73,7 +113,17 @@ func (r *rawProcess) waitAll(ctx context.Context, standby *restoreCluster, held 
 		if ready == held || standby.terminal.unsafe.Load() {
 			return fmt.Errorf("unexpected aggregate readiness %t while held=%t", ready, held)
 		}
-		fmt.Printf("reverse multi pid=%d held=%t targets=%v samples=%+v ready=%t\n", r.cmd.Process.Pid, held, r.targets, samples, ready)
+		if ready {
+			for i := range samples {
+				missing, stale := samples, samples
+				missing[i].persisted = 0
+				stale[i].fresh = false
+				if r.allReady(missing) || r.allReady(stale) {
+					return fmt.Errorf("accepted missing or stale pair %d", i+1)
+				}
+			}
+		}
+		fmt.Printf("reverse multi pid=%d pairs=%v held=%t targets=%v samples=%+v ready=%t\n", r.cmd.Process.Pid, rawPairs(true), held, r.targets, samples, ready)
 		return nil
 	})
 }
