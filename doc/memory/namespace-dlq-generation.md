@@ -169,3 +169,58 @@ and reference records before reassessment. No window authorizes replay.
 passed at `6edfcbc56` with 15 blocked and three indeterminate. Every
 report denied replay and listed every omitted field as indeterminate.
 The job used the saved summaries without opening a queue.
+
+### Minimum durable writer evidence
+
+For each database and queue identity, retain the following across drains,
+restarts, failover and downgrade. These are evidence requirements for the
+existing checker inputs. The checker does not independently collect them.
+
+1. **Writer coverage** — A versioned inventory of every enqueue path,
+   binary and rollback target, with the interval in which each could write.
+   Bind each to the same allocator or an effective fence, including direct
+   inserts, old connections and restore tools. A current configuration
+   snapshot cannot exclude an earlier interval of bypass.
+2. **Durable history** — Retain the initial floor and its provenance, then
+   a nondecreasing allocation record tied to commits and the actual stored
+   IDs. Preserve evidence of issued reservations, even after deletion, if
+   those IDs could escape before commit. Distinguish aborted private
+   reservations from externally issued references. Record any mismatch
+   between a proposed, reported and stored ID.
+3. **Ordering and recovery** — Establish that later IDs cannot become
+   visible before earlier pending inserts. Preserve the enforcement version,
+   commit boundary and recovery position with the floor. After restore,
+   account for IDs observed beyond the backup before resuming. A counter
+   value by itself cannot establish uninterrupted enforcement.
+4. **Separate reference evidence** — Retain evidence of retirement or
+   fencing for all cursors, purge bounds and pending administration across
+   cutover. Writer evidence alone cannot establish this. Keep unknowns
+   indeterminate and known outstanding references blocked.
+
+The [fixture-only allocator](../../evals/scripts/testdata/namespace-dlq/writer_test.go)
+uses a new SQLite file under Go's test directory. It accepts no connection
+settings. The new writer is an explicit SQL insert from the counter.
+Legacy and rollback writes use the pinned Go persistence API. The fixture
+models binary rollback by reopening that API after a drain. It tests a
+transactional counter and an AFTER INSERT trigger for queue type -1 only.
+The counter starts from a known history of IDs 0 and 1, independent of
+the now empty table. This setup is intentionally limited to serialized
+operations. It cannot establish concurrent commit order, safe restoration,
+production trigger viability or Rust server behavior.
+
+[Focused Actions run 53023686060](https://github.com/auenkr/temporal-rs/actions/runs/53023686060)
+passed both jobs at `eb7ac60d4`. After a private aborted insert, the
+fixture writer committed 2 and Go committed 3. Go read both payloads in
+order. After draining and reopening, Go stored 4 under enforcement and
+the old bound 1 preserved that row. After another drain and removal of
+the fixture trigger, the same Go writer stored 0 while the counter still
+said 4. The earlier cursor after 0 skipped that row and range deletion
+through 1 removed it. Go returned 1 from EnqueueMessageToDLQ for all
+three empty-queue writes whose stored IDs were 0, 4 and 0 respectively.
+The API return value alone cannot attest the durable floor.
+
+The separate offline cases used cursor 0 and bound 1 with next ID 5.
+Both were blocked. A bypassing rollback writer blocked the check and
+unknown rollback enforcement remained indeterminate. The frozen results
+remained 15 blocked and three indeterminate. None of these observations
+authorize replay or close the production rollout gate.
