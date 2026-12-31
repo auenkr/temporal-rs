@@ -326,3 +326,13 @@ skips. Release completed all four runs in nominal order with each successor
 linked to its predecessor's close time. Tick five retained the same four
 distinct run IDs, zero budget and four token increments. This verifies the
 bounded timer fixture, not unrestricted production BUFFER_ALL schedules.
+
+## BUFFER_ALL restart with excess waiters
+
+`scheduler_timer_all_limited` separates four timer arrivals from a two-action
+budget. Restart History with an active leader and two deferred requests,
+then append another while one action remains. Go's `processBuffer` checks
+`useScheduledAction(true)` at selection, not enqueue. After the last funded
+run completes, excess automatic starts are discarded without another token
+increment or overlap skip. Rust limits this admission to the instrumented
+`chain-timers-all-limited-` fixture and retains the existing four-entry cap.

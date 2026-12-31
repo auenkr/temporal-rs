@@ -154,7 +154,7 @@ pub fn can_start(input: &SchedulerMigrationState) -> bool {
         return false;
     }
     let budget = if buffer::fifo(s) {
-        buffer::FIFO_BUDGET
+        buffer::fifo_budget(s)
     } else if pair {
         2
     } else {

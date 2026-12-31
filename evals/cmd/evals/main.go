@@ -675,6 +675,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_patch" {
 		selected = scenarios.SchedulerPatch(impl["history"])
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_timer_all_limited" {
+		selected = []scenarios.Scenario{scenarios.SchedulerTimerAllLimited(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_timer_all" {
 		selected = []scenarios.Scenario{scenarios.SchedulerTimerAll(impl["history"])}
 	}

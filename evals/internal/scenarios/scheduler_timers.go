@@ -43,6 +43,10 @@ func SchedulerTimerAll(original string) Scenario {
 	return schedulerScenario(original, "scheduler_timer_all")
 }
 
+func SchedulerTimerAllLimited(original string) Scenario {
+	return schedulerScenario(original, "scheduler_timer_all_limited")
+}
+
 func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, owners [2]string, name string) error {
 	handoffTick, releaseTick := 1, 2
 	if name == "scheduler_timer_queued" {
@@ -52,12 +56,19 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 		releaseTick = 4
 	}
 	budget, policy := 2, enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE
-	if name == "scheduler_timer_all" {
+	if name == "scheduler_timer_all" || name == "scheduler_timer_all_limited" {
 		handoffTick, releaseTick = 3, 4
-		budget, policy = 4, enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL
+		policy = enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL
+		if name == "scheduler_timer_all" {
+			budget = 4
+		}
 	}
 	overlap := name == "scheduler_timer_overlap" || releaseTick > 2
-	skips := func(tick int) int64 { return int64(max(0, min(tick, releaseTick)-budget)) }
+	capacity := budget
+	if policy == enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL {
+		capacity = releaseTick
+	}
+	skips := func(tick int) int64 { return int64(max(0, min(tick, releaseTick)-capacity)) }
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
 	s.Schedule.State.Paused = false
@@ -82,7 +93,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 	}
 	var first time.Time
 	runs := make([]string, budget)
-	waiters := make([]*schedulespb.BufferedStart, 0, budget-1)
+	waiters := make([]*schedulespb.BufferedStart, 0, capacity-1)
 	armed := func(at time.Time) error {
 		generator, meta, err := readGenerator(ctx, ns, id)
 		if err != nil {
@@ -99,6 +110,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 		generated := min(tick, budget)
 		count := generated
 		if blocked {
+			generated = min(tick, capacity)
 			count = 1
 		}
 		generator, _, err := readGenerator(ctx, ns, id)
@@ -208,6 +220,9 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 					blocked = false
 					if err := eventually(ctx, 15*time.Second, func() error { return check(tick) }); err != nil {
 						return err
+					}
+					if capacity > budget {
+						fmt.Printf("scheduler exhausted owner=%s queued=%d selected=%d discarded=%d skipped=%d\n", owner, len(waiters), budget-1, len(waiters)-(budget-1), skips(tick))
 					}
 				}
 				fmt.Printf("scheduler timers from=%s to=%s owner=%s tick=%d at=%s remaining=%d runs=%v\n", owners[0], owners[1], owner, tick, at.Format(time.RFC3339), max(budget-tick, 0), runs)
