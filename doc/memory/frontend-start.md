@@ -15,3 +15,123 @@ Actions 51995077511 at `08dc30400` passed `frontend_start` and `frontend_start_l
 Each side withheld six successes covering generated and caller-supplied IDs for start with a callback, signal on that running execution and signal creating a new execution. Every pair had one withheld success and one successful replay with identical request ID, run ID and Started flag. The four runs each had one start and one signal. Both callback-bearing starts had one standby callback with matching persisted request ID and aggregate count and size, checked directly in PostgreSQL. No additional Frontend discrepancy surfaced.
 
 This models losing a committed result through a retryable status. It does not sever a TCP connection or identify which client or handler retry layer performed the replay. The separate Rust chain test forces the handler layer. The callback assertion covers registration, not delivery.
+
+## Update IDs after a lost committed reply
+
+Pinned Go `6f1263af4` reuses the same request in the retry interceptor.
+prepareUpdateWorkflowRequest assigns a UUID to an empty Meta.UpdateId.
+For ExecuteMultiOperation, prepareStartWorkflowRequest also fills the
+nested StartWorkflow request ID. Rust cloned the initial empty fields
+for each handler attempt. A retry after a successful History response
+could execute a second update.
+
+[Baseline 53041215380](https://github.com/auenkr/temporal-rs/actions/runs/53041215380)
+ran `b3c2de5b2` with driver `3aef9d434` and pinned Go History. Each
+Frontend received three public calls with client retries disabled.
+The Actions overlay in evals/scripts/frontend-update-retry.py records
+IDs after a successful History reply and substitutes Unavailable on
+the first success of each armed call. The workflow adds one per update.
+Go returned 1, 2, 3. Rust returned 2, 4, 5 and recorded five acceptance
+and completion pairs. Under USE_EXISTING the nested start and update
+IDs both changed on retry. The standalone generated update ID also
+changed. The explicit ID remained stable on both Frontends.
+
+Rust now generates the nested start ID once after authorization. A
+per-RPC extension holds the generated update UUID across handler attempts.
+The handler consumes it only after checking the caller-supplied ID length
+and serialization context. Absent metadata remains invalid. Direct
+handler calls without the chain retain the local UUID fallback.
+
+For replay, enable EVALS_MIXED_HELD_UPDATE and EVALS_UPDATE_RETRY_IDS,
+apply the Actions-only overlay before building both servers and run
+namespace-smoke. The two listeners run sequential cases in a disposable
+cluster. The harness arms the file only during one call, checks two
+successful History attempts, disarms and replays the resulting ID through
+the opposite Frontend. Require equal public update responses, linked
+acceptances and completions, workflow result 3 and a single completed
+execution with the initial generated start ID. This isolates local
+Frontend handler retries after History success. It does not simulate
+a network partition or make separate empty-ID client RPCs idempotent.
+Clients retrying across RPCs must still provide stable IDs.
+
+[Fixed run 53042012744](https://github.com/auenkr/temporal-rs/actions/runs/53042012744)
+passed candidate `374ad7063` using driver `06814f9c6` on
+`wip/dec31-check-update-fixed` with only terminal_business_ids enabled.
+Go and Rust History each served both Frontends. All 12 induced losses
+kept stable IDs. Each workflow returned 1, 2, 3 and closed with exactly
+three accepted and completed updates. The opposite listener replayed
+every update successfully. All 14 focused Rust tests passed after
+removing the Rust overlay. The runner reported two rustfmt line wraps,
+applied with these notes. No History or persistence changes were needed.
+
+## Signal IDs after a lost Frontend handler reply
+
+[Focused run 53043471690](https://github.com/auenkr/temporal-rs/actions/runs/53043471690)
+passed candidate `51176a34d` with driver `3eadecfa0` on
+`wip/dec31-check-signal-retry` using only terminal_business_ids. Jobs
+164248312603 and 164248313000 used Go and Rust History respectively.
+Each kept both Frontends alive. Count the 32 attempt pairs once since
+the driver's grep repeats summary lines. Success includes an explicitly
+checked behavioral difference with pinned Go `6f1263af4`.
+
+Enable EVALS_MIXED_HELD_UPDATE and EVALS_SIGNAL_RETRY_IDS and apply
+evals/scripts/frontend-signal-retry.py before building in Actions.
+The raw clients disable retries. Inside each public Frontend handler,
+record the ID after History success and return Unavailable on the first
+armed success. Require two attempts, a link identifying the final ID and
+run, and matching full histories from both listeners. The workflows use
+unpolled queues. Counts measure recorded signals, not worker processing.
+
+* All 16 supplied IDs, including non-UUID caller prefixes, survived both
+  attempts unchanged and had one event each.
+* Both Frontends forward an empty ordinary SignalWorkflowExecution ID
+  unchanged. History only deduplicates nonempty IDs. Each of the four
+  calls recorded two signals. Clients requiring deduplication must set IDs.
+* With no indexed fields, SignalWithStart generated a stable ID for each
+  create and existing-run call. All eight had one signal apiece.
+* With TemporalChangeVersion set on the existing run and an omitted ID,
+  Go clones the request before ValidateSignalWithStartRequest generates a
+  UUID. The handler retry clones the original again and records a second
+  signal with a new UUID. Rust generates once after authorization, so one
+  signal is recorded. Both History owners reproduced the same difference.
+  Keep Rust's existing duplicate protection. Matching this Go behavior
+  would introduce duplicate delivery. Supply a stable ID for equivalent
+  behavior across Frontends. This experiment does not cover independent
+  client retries, transport disconnects or indexed creation.
+
+## Separate signal retries after Frontend replacement
+
+Enable EVALS_MIXED_HELD_UPDATE and EVALS_SIGNAL_REPLACEMENT in the
+isolated Actions cluster. This uses unmodified service binaries. A client
+interceptor captures each decoded success, clears the response and returns
+Unavailable to the caller. Disable gRPC retries. For each initiating
+Frontend, use two unpolled workflows, one with TemporalChangeVersion and
+one without. Send SignalWithStart to create, SignalWithStart to signal the
+existing run and an ordinary SignalWorkflowExecution to its workflow ID.
+Each logical operation has a distinct nonempty caller request ID.
+
+Before killing the initiating Frontend, read each current run through the
+other listener. Require one workflow start and one matching event per
+request ID. Reap the process, restart the same implementation and verify
+its PID changed while History stayed up. Replay the original requests
+on fresh connections through the opposite implementation first and
+through the restarted listener second. Compare the full responses,
+including run, chain, Started and signal links, with the withheld
+successes. Compare the full current histories with their pre-crash copies.
+
+Generate and retain an ID before the first attempt, reuse that ID and
+request on ambiguous failure and choose a new ID for each intended signal.
+An ordinary signal can target a specific run if the caller already knows
+it. This fixture uses workflow ID alone and keeps that run open. It does
+not establish deduplication across a new run, after closure or after
+History replacement. It measures recorded events, not application side
+effects. The loss is injected after decoding, not by a broken network.
+
+[Focused Actions 53044557028](https://github.com/auenkr/temporal-rs/actions/runs/53044557028)
+passed candidate `144149a3a` with driver `ec6b767d9` on
+`wip/dec31-check-signal-replace` using only terminal_business_ids.
+Job 164251906119 retained Go History PID 18805. Job 164251906561 retained
+Rust History PID 19036. Each job replaced both Frontends in turn. Across
+four replacements, 24 withheld replies and 48 separate retries left eight
+runs with 24 signals and zero duplicates. All response comparisons passed.
+The driver echoes result markers with grep. No production fix was required.

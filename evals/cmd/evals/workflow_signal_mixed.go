@@ -125,8 +125,12 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 			creators = []string{"race"}
 		}
 		var loss *admissionLoss
-		if os.Getenv("EVALS_ADMITTED_FRONTEND_LOSS") == "true" {
-			if replace != nil || os.Getenv("EVALS_CANCEL_UPDATE_START") != "true" || os.Getenv("EVALS_MULTI_WAITS") != "true" {
+		signalLoss := os.Getenv("EVALS_SIGNAL_REPLACEMENT") == "true"
+		if signalLoss && (replace != nil || os.Getenv("EVALS_ADMITTED_FRONTEND_LOSS") == "true") {
+			return fmt.Errorf("signal replacement requires an isolated Frontend loss")
+		}
+		if signalLoss || os.Getenv("EVALS_ADMITTED_FRONTEND_LOSS") == "true" {
+			if !signalLoss && (replace != nil || os.Getenv("EVALS_CANCEL_UPDATE_START") != "true" || os.Getenv("EVALS_MULTI_WAITS") != "true") {
 				return fmt.Errorf("frontend loss requires the isolated multi-wait probe and stable History")
 			}
 			loss = &admissionLoss{}
@@ -226,6 +230,12 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 			}
 		}
 		for _, creator := range creators {
+			if signalLoss {
+				if err := signalReplacement(ctx, ns, creator, loss); err != nil {
+					return fmt.Errorf("signal replacement %s: %w", creator, err)
+				}
+				continue
+			}
 			if err := runHeldUpdate(ctx, api, ns, creator, true, replace, loss); err != nil {
 				return fmt.Errorf("mixed held update creator=%s: %w", creator, err)
 			}
