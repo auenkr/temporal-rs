@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,6 +33,10 @@ func cancelUpdateStart(ctx context.Context, c client.Client, first, second wf.Wo
 		update.WaitPolicy.LifecycleStage = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED
 		if err := cancelUpdateAt(ctx, c, first, second, req, accepted, startWorker); err != nil {
 			return fmt.Errorf("cancel frontend=%s accepted=%t: %w", impl, accepted, err)
+		}
+		if os.Getenv("EVALS_MULTI_WAITS") == "true" {
+			fmt.Printf("Multi wait frontend=%s accepted=%t canceled=1 pending=0 outcomes=1,2\n", impl, accepted)
+			continue
 		}
 		fmt.Printf("Update cancellation frontend=%s accepted=%t error=Canceled runs=1 outcome=1 corrected=true replay=true\n", impl, accepted)
 	}
@@ -107,10 +112,21 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 	if accepted != (acceptance != 0) || (!accepted && len(before.Events) != 2) {
 		return fmt.Errorf("unexpected cancellation barrier: %v", before)
 	}
+	probe := os.Getenv("EVALS_MULTI_WAITS") == "true"
+	if probe {
+		if err := observeUpdateWait(ctx, id, 1, false); err != nil {
+			return err
+		}
+	}
 	cancel()
 	lost := <-done
 	if lost.resp != nil || status.Code(lost.err) != codes.Canceled {
 		return fmt.Errorf("expected canceled RPC: %v %v", lost.resp, lost.err)
+	}
+	if probe {
+		if err := observeUpdateWait(ctx, id, 1, true); err != nil {
+			return err
+		}
 	}
 	again, err := first.PollWorkflowExecutionUpdate(ctx, poll)
 	if err != nil || !proto.Equal(observed, again) {
@@ -152,13 +168,40 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 		return err
 	}
 	var outcome *updatepb.Outcome
+	var laterID string
+	var laterOutcome *updatepb.Outcome
+	wantCount := 1
 	for i, api := range []wf.WorkflowServiceClient{second, first} {
 		if i == 1 {
+			if probe {
+				later := proto.CloneOf(update)
+				laterID = uuid.NewString()
+				later.Request.Meta.UpdateId = laterID
+				later.WorkflowExecution = proto.CloneOf(run)
+				later.WaitPolicy.LifecycleStage = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED
+				attached, err := first.UpdateWorkflowExecution(ctx, later)
+				if err != nil || attached.GetStage() != enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED {
+					return fmt.Errorf("later acceptance: %v %v", attached, err)
+				}
+				if err := c.SignalWorkflow(ctx, run.WorkflowId, run.RunId, "release", true); err != nil {
+					return err
+				}
+				later.WaitPolicy.LifecycleStage = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED
+				completed, err := second.UpdateWorkflowExecution(ctx, later)
+				var value int
+				if err != nil || completed.GetStage() != enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED ||
+					completed.GetUpdateRef().GetUpdateId() != laterID || !proto.Equal(completed.GetUpdateRef().GetWorkflowExecution(), run) ||
+					converter.GetDefaultDataConverter().FromPayloads(completed.GetOutcome().GetSuccess(), &value) != nil || value != 2 {
+					return fmt.Errorf("later completion: %v %v", completed, err)
+				}
+				laterOutcome = completed.Outcome
+				wantCount = 2
+			}
 			if err := c.SignalWorkflow(ctx, run.WorkflowId, run.RunId, "finish", true); err != nil {
 				return err
 			}
 			var count int
-			if err := c.GetWorkflow(ctx, run.WorkflowId, run.RunId).Get(ctx, &count); err != nil || count != 1 {
+			if err := c.GetWorkflow(ctx, run.WorkflowId, run.RunId).Get(ctx, &count); err != nil || count != wantCount {
 				return fmt.Errorf("handler count=%d: %v", count, err)
 			}
 		}
@@ -181,24 +224,29 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 	if err != nil {
 		return err
 	}
-	accepts, completions := 0, 0
+	remaining := map[string]*updatepb.Outcome{id: outcome}
+	if probe {
+		remaining[laterID] = laterOutcome
+	}
+	acceptedIDs := make(map[string]int64)
 	for _, event := range h.Events {
 		if a := event.GetWorkflowExecutionUpdateAcceptedEventAttributes(); a != nil {
-			accepts++
-			if a.ProtocolInstanceId != id || (acceptance != 0 && acceptance != event.EventId) {
-				return fmt.Errorf("acceptance changed: %v", event)
+			key := a.ProtocolInstanceId
+			if remaining[key] == nil || acceptedIDs[key] != 0 || (key == id && acceptance != 0 && acceptance != event.EventId) {
+				return fmt.Errorf("unexpected acceptance: %v", event)
 			}
-			acceptance = event.EventId
+			acceptedIDs[key] = event.EventId
 		}
 		if d := event.GetWorkflowExecutionUpdateCompletedEventAttributes(); d != nil {
-			completions++
-			if d.AcceptedEventId != acceptance || d.GetMeta().GetUpdateId() != id || !proto.Equal(d.Outcome, outcome) {
-				return fmt.Errorf("completion changed: %v", event)
+			key := d.GetMeta().GetUpdateId()
+			if acceptedIDs[key] == 0 || d.AcceptedEventId != acceptedIDs[key] || remaining[key] == nil || !proto.Equal(d.Outcome, remaining[key]) {
+				return fmt.Errorf("unexpected completion: %v", event)
 			}
+			delete(remaining, key)
 		}
 	}
-	if accepts != 1 || completions != 1 {
-		return fmt.Errorf("accepts=%d completions=%d", accepts, completions)
+	if len(remaining) != 0 || len(acceptedIDs) != wantCount {
+		return fmt.Errorf("accepted=%v unfinished=%v", acceptedIDs, remaining)
 	}
 	if err := checkCompletedWorkflowRows(ctx, second, req.Namespace, run.WorkflowId, start.RequestId, run.RunId, len(h.Events)); err != nil {
 		return err
