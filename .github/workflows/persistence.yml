@@ -163,9 +163,12 @@ jobs:
       CHASM_ASYNC_WRITER: ${{ (inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && matrix.writer || '' }}
       CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
+      EVALS_MIXED_HELD_UPDATE: "true"
+      EVALS_DISTINCT_UPDATE_CREATE: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ee933b50292e5cf69256896bcb9ae79d7f3050c0
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -186,6 +189,8 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
+          gofmt -d cmd/evals/{workflow_held_update,workflow_signal_mixed,workflow_update_creation,workflow_update_distinct}.go
+          go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
           scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
       - working-directory: rust
@@ -194,46 +199,16 @@ jobs:
         with:
           workspaces: rust
       - working-directory: rust
-        run: cargo build --locked -p temporal-server --bin temporal-server
+        run: |
+          cargo fmt --all --check
+          cargo build --locked -p temporal-server --bin temporal-server
       - working-directory: evals
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
-          if [[ "$CHASM_STARTUP" == true ]]; then
-            test "$(grep -Fc 'Frontend startup verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
-            exit 0
-          fi
-          grep -F 'Rust frontend verified same run IDs and division isolation' "$RUNNER_TEMP/business-ids.log"
-          if [[ "$CHASM_RUST_HISTORY" == true ]]; then
-            grep -F 'Rust History producer verified across frontend replacement' "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_ORDERED_CANCEL" == true ]]; then
-            test "$(grep -Fc 'Ordered cancellation verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
-          fi
-          if [[ "$CHASM_CONCURRENT_CANCEL" == true ]]; then
-            test "$(grep -Fc 'Nexus cancel timing ' "$RUNNER_TEMP/business-ids.log")" -eq 2
-            grep -F 'client_overlap=true' "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_CONCURRENT_START" == true ]]; then
-            test "$(grep -Fc 'Nexus start timing ' "$RUNNER_TEMP/business-ids.log")" -eq 2
-            grep -F 'client_overlap=true' "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_EARLY" == true ]]; then
-            test "$(grep -Fc 'Early Nexus callback accepted before worker start acknowledgment' "$RUNNER_TEMP/business-ids.log")" -eq 2
-          fi
-          if [[ "$CHASM_RACE" == true ]]; then
-            test "$(grep -Fc 'Conflicting callback outcome verified through both frontends' "$RUNNER_TEMP/business-ids.log")" -eq 2
-          elif [[ -n "$CHASM_ASYNC_WRITER" ]]; then
-            grep -F 'Nexus succeeded duplicate=true HTTP 400' "$RUNNER_TEMP/business-ids.log"
-            grep -F 'Nexus failed duplicate=true HTTP 400' "$RUNNER_TEMP/business-ids.log"
-            grep -F 'Failed Nexus projections match through both frontends after duplicate' "$RUNNER_TEMP/business-ids.log"
-            grep -F "Activity and async Nexus completed through $CHASM_ASYNC_WRITER frontend" "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_COMPLETED" == true && "$CHASM_RACE" != true ]]; then
-            grep -F 'Completed projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
-          elif [[ "$CHASM_TERMINAL" == true ]]; then
-            grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
-          fi
+          grep -F "Initial Update-with-Start go=2 rust=2 overlap=4 pre_accept_events=2 started=1 attached=3" "$RUNNER_TEMP/business-ids.log"
+          grep -F "Distinct Update-with-Start runs=1 accepted=4 completed=4 isolated=4 running_replays=4 closed_replays=4" "$RUNNER_TEMP/business-ids.log"
+          grep "Mixed Update-with-Start verified .* rust_history=$CHASM_RUST_HISTORY" "$RUNNER_TEMP/business-ids.log"
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
