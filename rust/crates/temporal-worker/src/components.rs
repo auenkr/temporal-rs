@@ -35,6 +35,8 @@ use crate::{
     scheduler,
 };
 
+mod controller;
+pub use controller::CleanupController;
 mod deployment;
 pub use deployment::MockDeploymentStarts;
 const DEPLOYMENT: &str = "deployment-startup-probe";

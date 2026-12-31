@@ -18,6 +18,7 @@ import (
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	e "go.temporal.io/api/enums/v1"
 	query "go.temporal.io/api/query/v1"
+	h "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	tq "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -32,6 +33,7 @@ import (
 	history "go.temporal.io/server/api/historyservice/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	internal "go.temporal.io/server/api/taskqueue/v1"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
 	wd "go.temporal.io/server/service/worker/workerdeployment"
 	"google.golang.org/grpc"
@@ -229,6 +231,10 @@ func TestDeploymentProvider(t *testing.T) {
 		if os.Getenv("DEPLOYMENT_DELETE") == "1" {
 			env = append(env, "TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL="+target)
 		}
+	}
+	if os.Getenv("CONTROLLER_LIFECYCLE") == "1" && owner == cluster.Rust {
+		require.Equal(t, "1", os.Getenv("DEPLOYMENT_CONTROLLER_CLEANUP"))
+		env = append(env, "TEMPORAL_WORKER_CONTROLLER_CLEANUP_EVAL="+target)
 	}
 	services := map[string]string{"frontend": frontend, "matching": cluster.Go, "history": cluster.Go, "worker": owner}
 	if legacy {
@@ -755,10 +761,22 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 	require.NoError(t, driver.Start())
 	defer driver.Stop()
 	const cq = "eval-cleanup-controller"
-	cw := worker.New(c, cq, worker.Options{})
-	cw.RegisterWorkflowWithOptions(spareController, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
-	require.NoError(t, cw.Start())
-	defer cw.Stop()
+	live := os.Getenv("CONTROLLER_LIFECYCLE") == "1"
+	var cw worker.Worker
+	startController := func(phase string) {
+		cw = worker.New(c, cq, worker.Options{Identity: "go-cleanup-"+phase})
+		handler := spareController
+		if live { handler = cleanupLifecycle }
+		cw.RegisterWorkflowWithOptions(handler, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
+		require.NoError(t, cw.Start())
+	}
+	if !live || owner == cluster.Go {
+		startController("before")
+		defer func() { if cw != nil { cw.Stop() } }()
+	}
+	if live {
+		require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "namespace-id"), []byte(nsID), 0600))
+	}
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	defer conn.Close()
@@ -782,13 +800,24 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 		v := &deploymentpb.WorkerDeploymentVersion{DeploymentName: name, BuildId: "rollback"}
 		controllerID := wciclient.GenerateWorkerControllerInstanceWorkflowID(v)
 		spec := &wci.WorkerControllerInstanceSpec{ScalingGroupSpecs: map[string]wci.ScalingGroupSpec{"primary": {TaskTypes: []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW}, Compute: wci.ComputeProviderSpec{ProviderType: wci.ComputeProviderTypeTestInvoke}}}}
+		state := &wci.WorkerControllerInstanceLocalState{Spec: spec, ValidationStatus: wci.NewValidationStatusSuccess(time.Now().UTC())}
+		if live { state = nil }
 		cr, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: controllerID, TaskQueue: cq}, wci.WorkerControllerInstanceWorkflowType, &wci.WorkerControllerInstanceWorkflowArgs{
 			NamespaceName: ns, NamespaceId: nsID, DeploymentName: name, BuildId: v.BuildId,
-			State: &wci.WorkerControllerInstanceLocalState{Spec: spec, ValidationStatus: wci.NewValidationStatusSuccess(time.Now().UTC())},
+			State: state,
 		})
 		require.NoError(t, err)
-		_, err = c.QueryWorkflow(ctx, controllerID, cr.GetRunID(), wci.QueryDescribeWorkerControllerInstance)
+		answer, err := c.QueryWorkflow(ctx, controllerID, cr.GetRunID(), wci.QueryDescribeWorkerControllerInstance)
 		require.NoError(t, err)
+		if live {
+			var desc wci.QueryDescribeWorkerControllerInstanceResponse
+			require.NoError(t, answer.Get(&desc))
+			require.Equal(t, name, desc.DeploymentName)
+			require.Equal(t, v.BuildId, desc.DeploymentBuildID)
+			require.NotEmpty(t, desc.ConflictToken)
+			require.NotNil(t, desc.CreateTime)
+			require.Nil(t, desc.Spec)
+		}
 		if name == "before" && owner == cluster.Rust {
 			wrong := wd.GenerateDeploymentWorkflowID("wrong")
 			badRun := start(name, wrong)
@@ -797,6 +826,7 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 			require.NoError(t, err)
 		}
 		if name == "after" {
+			if live && cw != nil { cw.Stop(); cw = nil }
 			require.NoError(t, servers.StopService("worker"))
 		}
 		run := start(name, id)
@@ -805,6 +835,7 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 				desc, err := c.DescribeWorkflowExecution(ctx, id, run)
 				return err == nil && len(desc.PendingActivities) == 1 && desc.PendingActivities[0].State == e.PENDING_ACTIVITY_STATE_SCHEDULED
 			}, 15*time.Second, 250*time.Millisecond)
+			if live && owner == cluster.Go { startController("after") }
 			require.NoError(t, servers.StartService(ctx, "worker"))
 			require.NotEqual(t, initial["worker"], servers.PIDs()["worker"])
 			for _, service := range []string{"history", "matching", "frontend"} {
@@ -816,6 +847,9 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 		require.NoError(t, err)
 		require.NoError(t, c.GetWorkflow(ctx, id, run).Get(ctx, nil))
 		require.NoError(t, cr.Get(ctx, nil))
+		if live {
+			verifyCleanupController(t, ctx, c, cr, name, ns, owner, initial["worker"], pid)
+		}
 		var starts, completions, deletes int
 		for workflowID, runID := range map[string]string{id: run, controllerID: cr.GetRunID()} {
 			it := c.GetWorkflowHistory(ctx, workflowID, runID, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
@@ -850,4 +884,59 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 		t.Logf("controller rollback phase=%s pid=%d controller=%s deletes=%d completions=%d", name, pid, cr.GetRunID(), deletes, completions)
 	}
 	t.Logf("verified controller cleanup worker=%s phases=2 repeats=2", owner)
+}
+
+func cleanupLifecycle(ctx workflow.Context, args *wci.WorkerControllerInstanceWorkflowArgs) error {
+	return controller.Workflow(ctx, func() controller.WorkerControllerInstanceWorkflowVersion {
+		return controller.CheckWorkerControllerEnabledVersion
+	}, func() bool { return false }, func() int { return 100 }, func() time.Duration { return 6*time.Hour }, args, &controller.Activities{})
+}
+
+func verifyCleanupController(t *testing.T, ctx context.Context, c client.Client, cr client.WorkflowRun, phase, ns, owner string, initial, pid int) {
+	t.Helper()
+	it := c.GetWorkflowHistory(ctx, cr.GetID(), cr.GetRunID(), false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	hist := &h.History{}
+	var tasks []string
+	var timers, canceled []int64
+	var completed int
+	for it.HasNext() {
+		ev, err := it.Next()
+		require.NoError(t, err)
+		hist.Events = append(hist.Events, ev)
+		require.Nil(t, ev.GetActivityTaskScheduledEventAttributes())
+		require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
+		require.Nil(t, ev.GetTimerFiredEventAttributes())
+		if a := ev.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+			tasks = append(tasks, a.Identity)
+		}
+		if a := ev.GetTimerStartedEventAttributes(); a != nil {
+			timers = append(timers, ev.EventId)
+		}
+		if a := ev.GetTimerCanceledEventAttributes(); a != nil {
+			canceled = append(canceled, a.StartedEventId)
+		}
+		if a := ev.GetWorkflowExecutionUpdateCompletedEventAttributes(); a != nil {
+			require.NotNil(t, a.Outcome.GetSuccess())
+			completed++
+		}
+	}
+	require.Equal(t, 1, completed)
+	require.Len(t, timers, 2)
+	require.ElementsMatch(t, timers, canceled)
+	require.GreaterOrEqual(t, len(tasks), 2)
+	first, last := "go-cleanup-before", "go-cleanup-"+phase
+	if owner == cluster.Rust {
+		first = fmt.Sprintf("temporal-system@rust-worker-%d@%s-controller", initial, ns)
+		last = fmt.Sprintf("temporal-system@rust-worker-%d@%s-controller", pid, ns)
+	}
+	require.Equal(t, first, tasks[0])
+	require.Equal(t, last, tasks[len(tasks)-1])
+	require.NotNil(t, hist.Events[len(hist.Events)-1].GetWorkflowExecutionCompletedEventAttributes())
+	data, err := proto.Marshal(hist)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), phase+".pb"), data, 0600))
+	replayer := worker.NewWorkflowReplayer()
+	replayer.RegisterWorkflowWithOptions(cleanupLifecycle, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
+	require.NoError(t, replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), hist))
+	t.Logf("controller lifecycle phase=%s tasks=%v canceled=%v", phase, tasks, canceled)
 }
