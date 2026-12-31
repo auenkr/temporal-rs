@@ -72,3 +72,41 @@ replacements covered 48 workflows and 96 retries. Both Go and Rust stored
 IDs consistent with the default, global disable, namespace disable over
 true and namespace enable over false. The other-namespace fallback was
 checked by the Go resolver test only. No production endpoint was queried.
+
+## In-process namespace changes
+
+Use `EVALS_RESET_RELOAD=true` with the mixed held-update fixture instead
+of the swap mode. In each isolated Actions job, copy `config/reset-ns-off.yaml`
+to `$RUNNER_TEMP/reset-reload.yaml` and export that path as `DYNAMIC_CONFIG`
+before `namespace-smoke`. The fixture atomically replaces only that temporary
+file, enabling then disabling the `reset-export` rule while leaving the
+global value true. `reset-control` has no override. Both embedded server
+templates configure 60-second file polling.
+
+`exported` describes the file just written. `applied` describes what History
+stored on a fresh disposable reset. The eval checks the current successor's
+creation ID against the reset and original start IDs about every five seconds.
+These writes belong to the isolated test only. Never use a reset to probe
+production. The read-only diagnostic still cannot observe a host's in-memory
+configuration. A matching retry alone says nothing about reload because
+the server checks the existing creation ID before evaluating a new write.
+
+[Focused Actions run 53050403882](https://github.com/auenkr/temporal-rs/actions/runs/53050403882)
+passed both jobs on `ff41c236d` with driver `c458b1250`. History and both
+Frontends retained their PIDs. All four immediate observations showed the
+old setting. Times below are the first matching observations after each
+file rename, subject to sampling and RPC latency. They are not deadlines.
+
+| History | Disabled to enabled | Enabled to disabled |
+| --- | ---: | ---: |
+| Go | 55.743 s | 60.776 s |
+| Rust | 55.835 s | 61.001 s |
+
+Neither service needed a restart for valid namespace edits at the existing
+watched path. Allow for polling before relying on the export. A change to
+the startup file path or poll interval was outside this test. The control
+namespace stayed enabled. Across 32 same-ID retries, both owners preserved
+previously recorded reset IDs after disable. Enabling did not repair missing
+IDs. An older untagged successor was superseded once, then the next retry
+reused the new tagged successor. Fresh disabled resets produced another
+successor on each retry. No server change was needed.
