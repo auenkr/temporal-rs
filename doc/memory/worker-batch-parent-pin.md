@@ -1,0 +1,18 @@
+# Admission-time deployment pins on the shared batch queue
+
+[Focused Actions 52935084771](https://github.com/auenkr/temporal-rs/actions/runs/52935084771) passed on `4ec262e92604644cd43dfa9e8b2ba3b9bc8276fc` above `2afbfc99e`. Select only `pinned_parent=true` in worker-query-ledger.yml. Existing deployment routing isolated the parent in this experiment. Neither production Frontend currently requests that routing.
+
+## Evidence
+
+A runner-only Go build overlay adds a persistent pinned VersioningOverride for eval-job immediately before StartBatchOperation sends the workflow start to History. Only the Go Frontend ran that binary. Describe and Stop were unchanged. The standard batch workflow type, division and temporal-sys-per-ns-tq stayed intact. DescribeWorkflowExecution confirmed batchprobe:v1 at admission. Go History, Matching and the original Go system Worker handled registration. The Go SDK coordinator used pinned deployment options with sticky caching disabled. The isolated child retained its existing separate queue.
+
+After the first acknowledged cancellation, the coordinator stopped. Each arm restarted the stock system Worker as either Go or Rust worker-batch and checked its executable. The child finished while the coordinator was absent. The parent task remained scheduled for the ten-second observation window and Describe reported Running 0/0. Only eval-coordinator and the fresh same-version eval-drain started parent tasks across the whole history. Neither arm recorded a failed or timed-out workflow task. No legacy activity ran on the pinned parent.
+
+Both parents completed at 2/2 with one child and one attributed request per target. With the coordinator removed, both stock Workers completed a fresh unpinned rollback-job via one BatchActivityWithProtobuf, zero children, two successes and zero errors in the result and public counts. A separate Go arm stopped the batch with the coordinator offline after the first acknowledgment. Parent and child terminated, one target recorded a request and Describe reported Failed 0/0.
+
+## Deployment requirements and limits
+
+- Register compatible pollers and verify version membership on the namespace queue before admission. History validates membership in go/service/history/api/startworkflow/api.go. The fixture retries only the missing-pin membership diagnostic during registration. Never silently fall back to unversioned admission for a job requiring the new commands.
+- Implement equivalent admission in both go/service/frontend/workflow_handler.go and rust/crates/temporal-frontend/src/workflow_handler/batch.rs. Select eligible jobs consistently and persist the pin with the first start. Leave unrelated system traffic and legacy batches unversioned. A later override can race the first task. A queue-wide ramp would affect other system workflows.
+- Roll back new admission separately from serving existing pins. Keep the exact compatible version available until its outstanding parents drain or operators stop them. Removing it leaves pending work. Clearing its pin exposes the [known replay failure](worker-batch-parent-replay.md). Do not reuse this build ID for incompatible code.
+- This was a bounded takeover test with Go registration and Go management, followed by fresh unpinned admission after drain. Rust registration, Rust pinned admission, mixed Frontend retries, simultaneous rollback traffic and prolonged deployment outages remain unverified. The [earlier management test](worker-batch-child-coordinator.md) exercised both Frontends without pins. The explicit pair does not establish query recovery or live partial progress. Keep production defaults and strict count checks unchanged.
