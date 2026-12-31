@@ -300,3 +300,27 @@ late success on the original token. PostgreSQL still showed an empty
 Invoker and no last result or failure. Final Go Describe showed zero
 actions, zero remaining budget and no running or recent actions.
 Production code and trusted receiver registration guards were unchanged.
+
+## External cancellation after start retry exhaustion
+
+The focused `scheduler_external_cancel` case sends a run-specific
+`RequestCancelWorkflowExecution` through Go Frontend after retirement.
+[Run 52996606449](https://github.com/auenkr/temporal-rs/actions/runs/52996606449)
+passed pinned Go but Rust rejected the write with `a write requiring the CHASM runtime`.
+Under `eval-scheduler-chain` only, Rust now uses the existing scheduler
+overlap validation for client cancellation of the retry-limit fixture.
+It checks the namespace and exact run and requires a single standby
+scheduler callback. Production defaults and receiver registration stay gated.
+
+[Run 53001787177](https://github.com/auenkr/temporal-rs/actions/runs/53001787177)
+passed at `26e8707de`. The target remained running with zero callback
+attempts until worker acknowledgment. After History restarted, history
+contained exactly one cancellation request with the supplied identity
+and reason. The worker then canceled with the expected details.
+
+Pinned Go and mixed owners each retained ten start calls, one target,
+zero actions and zero budget. The mixed callback succeeded once at
+17:10:33.006603599 UTC on 2026-12-31. Rust restart, Go takeover and
+conflicting success replays preserved its full state and delivery time.
+The retired Invoker stayed empty and final Go Describe showed no running
+or recent actions.
