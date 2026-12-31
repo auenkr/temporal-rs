@@ -351,3 +351,42 @@ Each replacement restored event 5 before retry. Each unchanged retry
 attached to the original update. Each workflow returned 1 with a single
 durable run, one acceptance and completion, and matching closed replays.
 Go vet, Rust formatting and the locked server build passed.
+
+## Rejected updates and callback-specific response links
+
+Go pin `6f1263af4e13f70502187053004d4680d582e043` selects links in
+`service/history/api/updateworkflow/api.go` (captureRequestIDLink,
+responseLink and CreateCompletedResponse). Resolve existing request IDs
+from the CHASM update attachment map first, then from legacy workflow
+request IDs without attach_time, as in `service/history/workflow/util.go`.
+Capture this while the workflow lease is held. A request still awaiting
+acceptance may project its event type. Rejection overrides that projection.
+A fresh request after completion cannot project a new attachment.
+
+| Request | Expected response link |
+| --- | --- |
+| Validator rejection with or without callbacks | Workflow with reason `Update rejected`, no event |
+| Original callback request | Request ID referencing UpdateAccepted |
+| Later callback attachment | Request ID referencing OptionsUpdated |
+| Same request ID without callbacks | Numeric acceptance event, no request reference |
+| New callback request after completion | Numeric acceptance event, no request reference |
+| Stage before acceptance | No link |
+
+Use the disposable mixed PostgreSQL fixture with
+`EVALS_MIXED_HELD_UPDATE=true`, `EVALS_SWAP_ACCEPTED_HISTORY=true`,
+`EVALS_UPDATE_LINKS=true` and `DYNAMIC_CONFIG=config/callback-handoff.yaml`.
+The public RPC under test is UpdateWorkflowExecution on a running workflow.
+Check the original and attached request IDs against history on both sides
+of the swap. Retry rejected requests through the other listener. Check
+completed and closed replays and observe both registered HTTP paths on
+127.0.0.1:18988. Production callback settings remain unchanged.
+
+[Focused run 53012631775](https://github.com/auenkr/temporal-rs/actions/runs/53012631775)
+on verification commit `af166371d` tested `3d2defa94`. Go-first job
+164146000825 and Rust-first job 164146000854 passed all four handoffs.
+The acceptance event was 8 or 11 depending on workflow task scheduling,
+and stayed unchanged across each replacement. All four cases observed
+the expected workflow, request and event links, two callback paths and
+matching outcomes. The pre-acceptance stage rule and legacy fallback were
+checked in source only. This test does not simulate a crash during HTTP
+delivery. The original omissions were identified by source comparison.
