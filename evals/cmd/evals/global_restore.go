@@ -601,7 +601,7 @@ func globalRestore() (err error) {
 		if continuity.stall == nil || len(continuity.runs) != 2 || os.Getenv("READER_REVERSE") != "true" {
 			return fmt.Errorf("expected disposable reverse reader fixture")
 		}
-		continuity.loss = &reverseLoss{run: continuity.runs[0].RunId, disconnect: make(chan struct{})}
+		continuity.loss = &reverseLoss{run: continuity.runs[0].RunId, disconnect: make(chan struct{}), repeat: os.Getenv("READER_EFFECT") == "true"}
 		observer := &gapRelay{source: standby.conn, loss: continuity.loss}
 		address, stop, err := observer.listen()
 		if err != nil {

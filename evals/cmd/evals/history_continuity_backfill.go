@@ -137,6 +137,9 @@ FROM k`, id[:], pair.SourceNext, run.WorkflowId))
 		}
 	}
 	fmt.Println("backfill continuity and duplicate import verified")
+	if f.loss != nil && f.loss.repeat {
+		return f.workerEffects(ctx, active, standby)
+	}
 	return nil
 }
 

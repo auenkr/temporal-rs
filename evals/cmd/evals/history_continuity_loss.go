@@ -15,6 +15,9 @@ import (
 type reverseLoss struct {
 	mu             sync.Mutex
 	run            string
+	repeat         bool
+	second         int32
+	secondLost     int64
 	disconnect     chan struct{}
 	first          *rep.ReplicationTask
 	stream, replay int32
@@ -37,12 +40,16 @@ func (p *reverseLoss) observe(stream int32, task *rep.ReplicationTask) {
 	if task.SourceTaskId != p.first.SourceTaskId {
 		return
 	}
-	if p.lost == 0 || stream <= p.stream || p.replay != 0 || task.Priority != p.first.Priority ||
+	if p.lost == 0 || stream <= p.stream || stream <= p.second || p.replay != 0 || task.Priority != p.first.Priority ||
 		!proto.Equal(task.GetHistoryTaskAttributes(), p.first.GetHistoryTaskAttributes()) {
 		p.failure = fmt.Errorf("unexpected reverse replay stream=%d first=%d replay=%d", stream, p.stream, p.replay)
 		return
 	}
-	p.replay = stream
+	if p.repeat && p.second == 0 {
+		p.second = stream
+	} else {
+		p.replay = stream
+	}
 }
 
 func (p *reverseLoss) drop(stream int32, ack int64) bool {
@@ -53,6 +60,10 @@ func (p *reverseLoss) drop(stream int32, ack int64) bool {
 	}
 	if stream == p.stream {
 		p.lost = ack
+		return true
+	}
+	if p.repeat && stream == p.second {
+		p.secondLost = ack
 		return true
 	}
 	if p.sent == 0 && stream == p.replay {
@@ -111,6 +122,12 @@ func (p *reverseLoss) verify(ctx context.Context, old *restoreCluster, next int6
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.repeat {
+		if p.secondLost <= p.first.SourceTaskId || p.second <= p.stream || p.replay <= p.second {
+			return fmt.Errorf("expected two lost ACKs streams=%d,%d,%d second=%d", p.stream, p.second, p.replay, p.secondLost)
+		}
+		fmt.Printf("reverse repeated loss streams=%d,%d,%d dropped=%d,%d\n", p.stream, p.second, p.replay, p.lost, p.secondLost)
+	}
 	if p.failure != nil || p.replay <= p.stream || p.sent <= p.first.SourceTaskId {
 		return fmt.Errorf("reverse streams=%d,%d lost=%d sent=%d: %v", p.stream, p.replay, p.lost, p.sent, p.failure)
 	}
