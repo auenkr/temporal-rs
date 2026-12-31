@@ -427,13 +427,15 @@ async fn check_ramp_queues(ctx: &Context, current: &str, next: &str) -> Result<(
         )
         .get()
         .await?;
-    let result: IsVersionMissingTaskQueuesResult = decode(raw.as_ref())
-        .map_err(|e| Error::application(e.to_string(), "Internal", false))?;
+    let result: IsVersionMissingTaskQueuesResult =
+        decode(raw.as_ref()).map_err(|e| Error::application(e.to_string(), "Internal", false))?;
     if result.is_missing_task_queues {
         let id = versions::from_string_v31(next).map_err(|_| unsupported())?;
         let version = versions::to_string_v32(id.as_ref());
         return Err(Error::application(
-            format!("proposed ramping version '{version}' is missing active task queues from the current version; these would become unversioned if it is set as the ramping version"),
+            format!(
+                "proposed ramping version '{version}' is missing active task queues from the current version; these would become unversioned if it is set as the ramping version"
+            ),
             "FailedPrecondition",
             false,
         ));

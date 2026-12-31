@@ -207,6 +207,21 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 		set("__unversioned__", key)
 	}
 	settled(currentKey, e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, revision)
+	if versioned {
+		before := state()
+		for _, active := range []string{currentKey, nextKey} {
+			u, err := c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+				WorkflowID: parent, UpdateName: wd.DeleteVersion, WaitForStage: client.WorkflowUpdateStageCompleted,
+				Args: []any{&d.DeleteVersionArgs{Identity: "operator", Version: active}},
+			})
+			if err == nil {
+				err = u.Get(ctx, nil)
+			}
+			require.ErrorContains(t, err, "current or ramping")
+		}
+		require.True(t, proto.Equal(before, state()))
+		t.Log("verified deletion refused for current and replacement")
+	}
 	if replace {
 		firstCheck := naturalDrain(t, ctx, c, version, swap, e.VERSION_DRAINAGE_STATUS_DRAINING)
 		require.Equal(t, identity(), firstCheck)
@@ -253,7 +268,20 @@ func checkDemotion(t *testing.T, ctx context.Context, c client.Client, servers *
 				event, err := it.Next()
 				require.NoError(t, err)
 				history.Events = append(history.Events, event)
-				require.Nil(t, event.GetWorkflowTaskFailedEventAttributes())
+				if failure := event.GetWorkflowTaskFailedEventAttributes(); failure != nil {
+					for it.HasNext() {
+						next, err := it.Next()
+						require.NoError(t, err)
+						history.Events = append(history.Events, next)
+					}
+					for _, item := range history.Events {
+						t.Logf("%s event=%d type=%s signal=%s", id, item.EventId, item.EventType, item.GetWorkflowExecutionSignaledEventAttributes().GetSignalName())
+					}
+					data, err := proto.Marshal(&history)
+					require.NoError(t, err)
+					require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "failed-task.pb"), data, 0600))
+					t.Fatalf("workflow task failed on %s: %v", id, failure)
+				}
 				require.Nil(t, event.GetActivityTaskFailedEventAttributes())
 				require.Nil(t, event.GetSignalExternalWorkflowExecutionFailedEventAttributes())
 				if a := event.GetWorkflowExecutionContinuedAsNewEventAttributes(); a != nil {
