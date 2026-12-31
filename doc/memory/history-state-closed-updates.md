@@ -78,10 +78,31 @@ Active and standby polls matched per ID. Replay preserved history, owner,
 branch and both pointers with one fetch. Rust rejected swapped pointers
 before publication and on replay and kept standby writes blocked.
 
+## Three and four updates with reverse-order completions
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-batch`.
+Pinned Go accepts IDs at events 5 through 7 or 8 in batch 4. The third
+request fails first, then the first succeeds. Their completion pointers
+are respectively 8 and 9 for three IDs or 9 and 10 for four IDs. The
+second and optional fourth keep acceptance pointers 6 and 8 and poll
+as interrupted. Completion order cannot determine the owning ID.
+
+Rust limits this single-task recovery path to four IDs. This is a scoped
+recovery bound, not a Go service limit. For N IDs, the close event must
+fall between 5 + N and 5 + 2N. The second-task exception remains limited
+to one ID. Each completion consumes its acceptance once and must match its
+metadata. The full reconstructed map must match before publication.
+
+[Focused run 52931866133](https://github.com/auenkr/temporal-rs/actions/runs/52931866133)
+at `af3fc9491` passed 27 Rust tests and all eight Go/Rust comparisons.
+Both deliveries preserved per-ID polling, pointers, ownership, history and
+branch with one successful fetch. Rust rejected a fifth entry before fetch,
+swapped completions before publication and on replay, and standby writes.
+
 ## Remaining recovery priorities
 
-1. Multiple completions, larger batches and linked runs. Test reused IDs
-   and stale predecessors without changing the current owner.
+1. Multiple updates spanning tasks and linked runs. Test reused IDs and
+   stale predecessors without changing the current owner.
 2. Reset admissions, callbacks and Nexus context. Go can omit the accepted
    request after an admission event. Require that durable evidence before
    accepting a missing request or restoring callback state.
