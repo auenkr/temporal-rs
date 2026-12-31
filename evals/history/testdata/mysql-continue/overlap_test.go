@@ -19,6 +19,7 @@ type gatedDB struct {
 	sqlplugin.DB
 	gate int32
 	loseAck bool
+	abortCommit bool
 }
 
 type gatedTx struct {
@@ -26,6 +27,7 @@ type gatedTx struct {
 	shard int32
 	gate int32
 	loseAck bool
+	abortCommit bool
 }
 
 func (db *gatedDB) BeginTx(ctx context.Context) (sqlplugin.Tx, error) {
@@ -33,7 +35,7 @@ func (db *gatedDB) BeginTx(ctx context.Context) (sqlplugin.Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &gatedTx{Tx: tx, gate: db.gate, loseAck: db.loseAck}, nil
+	return &gatedTx{Tx: tx, gate: db.gate, loseAck: db.loseAck, abortCommit: db.abortCommit}, nil
 }
 
 func (tx *gatedTx) ReadLockShards(ctx context.Context, f sqlplugin.ShardsFilter) (int64, error) {
@@ -45,6 +47,12 @@ func (tx *gatedTx) ReadLockShards(ctx context.Context, f sqlplugin.ShardsFilter)
 }
 
 func (tx *gatedTx) Commit() error {
+	if tx.shard != 0 && tx.abortCommit {
+		if err := tx.Rollback(); err != nil {
+			return err
+		}
+		return fmt.Errorf("injected mutable state commit failure")
+	}
 	if tx.shard != 0 && tx.loseAck {
 		if err := tx.Tx.Commit(); err != nil {
 			return err

@@ -113,6 +113,9 @@ func runWorkflowStore(t *testing.T, plugin string) {
 	if os.Getenv("SQL_ROLLBACK") == "true" {
 		conflictRollback(t, db, store, seed)
 		updateBoundary(t, db, store, seed)
+		aborted, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn, abortCommit: true}, logger, serializer)
+		require.NoError(t, err)
+		commitRecovery(t, db, store, aborted, seed)
 		return
 	}
 	if os.Getenv("STALE_WRITES") == "true" {

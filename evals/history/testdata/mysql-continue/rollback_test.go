@@ -198,3 +198,66 @@ func updateBoundary(t *testing.T, db *sql.DB, store p.ExecutionStore,
 		}
 	}
 }
+
+// Each lane uses one shard throughout the failed attempt and cross-store retry.
+func commitRecovery(t *testing.T, db *sql.DB, store, aborted p.ExecutionStore,
+	seed func(int32, int64, int64) *p.InternalUpdateWorkflowExecutionRequest,
+) {
+	ctx := t.Context()
+	for _, base := range []int32{170, 180} {
+		for shard := base; shard <= base+2; shard++ {
+			_, err := db.ExecContext(ctx, storeQuery(db, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')"), shard, []byte{0})
+			require.NoError(t, err)
+			req := seed(shard, 10, 0)
+			req.UpdateWorkflowMutation.DBRecordVersion = 2
+			req.UpdateWorkflowMutation.UpsertSignalRequestedIDs = map[string]struct{}{"recovered": {}}
+			req.UpdateWorkflowMutation.Tasks = map[tasks.Category][]p.InternalHistoryTask{tasks.CategoryReplication: {{
+				Key: tasks.NewImmediateKey(42), Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{42}},
+			}}}
+			if base == 170 {
+				req.NewWorkflowSnapshot, req.NewWorkflowNewEvents = nil, nil
+			}
+			if shard == base {
+				require.NoError(t, store.UpdateWorkflowExecution(ctx, req))
+				continue
+			}
+			runRust := func() {
+				require.NoError(t, os.WriteFile(marker(shard, "start"), nil, 0600))
+				awaitFile(t, shard, "done")
+			}
+			before := readRows(t, db, "executions", shard)
+			pointer := readRows(t, db, "current_executions", shard)
+			if shard == base+1 {
+				err := aborted.UpdateWorkflowExecution(ctx, req)
+				require.ErrorAs(t, err, new(*serviceerror.Unavailable))
+				require.ErrorContains(t, err, "injected mutable state commit failure")
+			} else {
+				runRust()
+			}
+			require.Equal(t, before, readRows(t, db, "executions", shard))
+			require.Equal(t, pointer, readRows(t, db, "current_executions", shard))
+			for _, table := range []string{"history_node", "history_tree"} {
+				require.Equal(t, readRows(t, db, table, base), readRows(t, db, table, shard))
+			}
+			require.Len(t, readRows(t, db, "history_node", shard), 1+len(req.NewWorkflowNewEvents))
+			for _, table := range []string{"signals_requested_sets", "replication_tasks"} {
+				require.Empty(t, readRows(t, db, table, shard))
+			}
+			_, err = db.ExecContext(ctx, storeQuery(db, "UPDATE shards SET range_id=11 WHERE shard_id=?"), shard)
+			require.NoError(t, err)
+			if shard == base+1 {
+				runRust()
+			} else {
+				req.RangeID = 11
+				require.NoError(t, store.UpdateWorkflowExecution(ctx, req))
+			}
+			compare(t, db, base, shard, false)
+			for _, table := range []string{"signals_requested_sets", "replication_tasks"} {
+				want := readRows(t, db, table, base)
+				require.Len(t, want, 1)
+				require.Equal(t, want, readRows(t, db, table, shard))
+			}
+			t.Logf("shard=%d mixed retry after commit failure matched single Go write", shard)
+		}
+	}
+}

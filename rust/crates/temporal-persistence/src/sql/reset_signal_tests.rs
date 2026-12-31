@@ -583,6 +583,7 @@ async fn load_writer(
 // acknowledge their commits normally, even on the ordinary append-first path.
 tokio::task_local! {
     pub(super) static LOSE_CONTINUE_ACK: ();
+    pub(super) static ABORT_UPDATE_COMMIT: ();
 }
 
 async fn lost_continue_response(store: &SqlExecutionStore, shard: i32) {
@@ -919,5 +920,29 @@ async fn sql_conflict_rollback() {
             }
             std::fs::write(gate.with_extension("done"), []).unwrap();
         }
+    }
+    for shard in [171, 172, 181, 182] {
+        let gate = dir.join(shard.to_string());
+        wait_for_gate(&gate.with_extension("start")).await;
+        let retry = shard % 10 == 1;
+        let (_, _, mut request) = continue_fixture(shard, if retry { 11 } else { 10 }, 0);
+        if shard < 180 {
+            request.new_workflow_snapshot = None;
+            request.new_workflow_new_events.clear();
+        }
+        let mutation = &mut request.update_workflow_mutation;
+        mutation.upsert_signal_requested_ids.insert("recovered".into());
+        mutation.tasks = task(42);
+        let update = store.update_workflow_execution(&request);
+        if retry {
+            update.await.unwrap();
+        } else {
+            let error = ABORT_UPDATE_COMMIT.scope((), update).await.unwrap_err();
+            assert!(matches!(
+                error,
+                PersistenceError::Unavailable(ref msg) if msg.contains("injected mutable state commit failure")
+            ));
+        }
+        std::fs::write(gate.with_extension("done"), []).unwrap();
     }
 }
