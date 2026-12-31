@@ -15,7 +15,7 @@ func SchedulerTimerCancel(original string) Scenario {
 }
 
 func cancelTimerWorkflow(ctx workflow.Context, input string) (string, error) {
-	if err := workflow.Sleep(ctx, time.Second); err != nil {
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	return bufferedWorkflow(ctx, input)
