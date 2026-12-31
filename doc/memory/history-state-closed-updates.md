@@ -193,12 +193,33 @@ against the successor UUID and task completion. If the successor already
 exists, verify its first run, continuation source and workflow initiator.
 The existing predecessor check covers the opposite delivery order.
 
+## Direct Continue-As-New successor with independent updates
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-successor`.
+The original run's interrupted ID retains acceptance 6. The successor
+admits that same ID with a new request, accepts it at 5 and succeeds at
+7 in batch 4. A successor-only ID retains acceptance 6 and polls as
+interrupted. Explicit polls for IDs unique to the other run return NotFound.
+
+[Initial comparison](https://github.com/auenkr/temporal-rs/actions/runs/52939009055)
+passed on Go receivers. Rust failed at the second history batch. Pinned
+Go's workflow task state machine flushes the schedule and start together
+when committing a speculative task. For a delayed direct successor, Rust
+now validates schedule 2 and start 3 in sequence and keeps their shared
+batch intact. The successor must be a completed workflow-initiated run
+whose predecessor is the first run. The four-ID limit applies per run.
+
+[Focused run 52941484471](https://github.com/auenkr/temporal-rs/actions/runs/52941484471)
+at `d8b13864d` passed 27 Rust tests and eight Go/Rust comparisons in
+both delivery orders. Active and standby outcomes agreed. Duplicate
+delivery and late predecessor replay preserved both histories, pointer
+maps and successor ownership. Rust rejected a copied predecessor pointer
+and forged first-run identity before publication and on replay.
+
 ## Remaining recovery priorities
 
-1. Successors with their own updates remain guarded. Establish independent
-   admission and polling for reused IDs on both runs before expanding
-   ancestry checks. These comparisons use explicit run IDs and do not
-   establish omitted-run lookup, retry chains or cron behavior.
+1. These comparisons use explicit run IDs. Omitted-run lookup, intermediate
+   continuations with updates, retry chains and cron remain unverified.
 2. Reset admissions, callbacks and Nexus context. Go can omit the accepted
    request after an admission event. Require that durable evidence before
    accepting a missing request or restoring callback state.
