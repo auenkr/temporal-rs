@@ -62,3 +62,33 @@ replies returned NotFound. All eight HTTP deadline controls returned
 504 within 3 ms of the advertised time. All twelve duplicate submissions
 returned NotFound. Both workflows recovered and completed. No further
 Frontend change was indicated.
+
+## History and Matching substitutions
+
+Commit 2c1f02529 extends the live comparison to all eight combinations
+of Frontend, History and Matching. Each History/Matching pair gets a
+Go and Rust Frontend with separate PostgreSQL databases. The system
+Worker is stopped before the SDK Worker starts. The eval verifies
+service executables and records the queue from the poll that delivered
+each held query. The first four deliveries must use a nonempty queue
+other than the normal queue. The final two must use the normal queue
+after explicit reset. Only the Go History and Go Matching baseline
+replaces its listener for the synthetic peer checks.
+
+In the artifact, directory names give History first and Matching
+second. The trace filename gives Frontend. Compare gateway-delivery,
+gateway-cancel and gateway-stall for the same answer across traces.
+The 350 ms cancellation sample and the deadline samples bound observed
+cleanup. They do not establish an exact time at which a reply stops
+being accepted or cover forwarding between multiple Matching hosts.
+
+[Actions 52933596492](https://github.com/auenkr/temporal-rs/actions/runs/52933596492)
+passed all eight arms at 2c1f02529. [Artifact 18317585442](https://github.com/auenkr/temporal-rs/actions/runs/52933596492/artifacts/18317585442)
+contains the traces and reports. There were 32 sticky and 16 normal
+deliveries. After caller cancellation all eight sticky answers succeeded
+and all eight normal answers returned NotFound. The 32 HTTP deadline
+responses were 504 code 4 at 250–252 or 750–752 ms. The 16 sticky
+answers released inside the dispatch window succeeded. Eight expired
+sticky and eight normal answers returned NotFound. All 48 duplicates
+returned NotFound and all eight workflows completed. No discrepancy
+followed a Frontend, History or Matching substitution.
