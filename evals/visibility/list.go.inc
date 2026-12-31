@@ -13,15 +13,15 @@ import (
 	"strings"
 	"time"
 
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
-    commonpb "go.temporal.io/api/common/v1"
-    "google.golang.org/protobuf/proto"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/persistence/visibility/store"
 	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/client"
 	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/esconfig"
+	"google.golang.org/protobuf/proto"
 )
 
 const listIndex = "temporal_visibility_v1_eval_list"
@@ -103,7 +103,9 @@ func (s *ESVisibilitySuite) TestListNode() {
 		}
 		w := capturedWrite(s.T(), language, listIndex, row, int64(100+i))
 		d := w.Request.Doc
-        memo,err:=proto.Marshal(&commonpb.Memo{Fields:map[string]*commonpb.Payload{"note":{Data:[]byte("memo-"+id)}}});s.NoError(err);d["Memo"]=memo
+		memo, err := proto.Marshal(&commonpb.Memo{Fields: map[string]*commonpb.Payload{"note": {Data: []byte("memo-" + id)}}})
+		s.NoError(err)
+		d["Memo"] = memo
 		w.Request.ID = GetDocID("wf-"+id, id)
 		d["WorkflowId"] = "wf-" + id
 		d["RunId"] = id

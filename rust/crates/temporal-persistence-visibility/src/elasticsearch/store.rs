@@ -157,8 +157,13 @@ pub async fn new_workflow_manager(
     config: &crate::ManagerConfig,
 ) -> Arc<dyn temporal_persistence_visibility_manager::VisibilityManager> {
     let reader = WorkflowList::new(http, params.attributes.clone(), params.metrics.clone());
-    let store = WriteStore::start(index, params.attributes.types.clone(), processor, ack_timeout)
-        .await
-        .with_workflow_list(reader);
+    let store = WriteStore::start(
+        index,
+        params.attributes.types.clone(),
+        processor,
+        ack_timeout,
+    )
+    .await
+    .with_workflow_list(reader);
     Arc::new(crate::Manager::new(Arc::new(store), params, config))
 }
