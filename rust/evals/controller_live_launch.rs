@@ -108,10 +108,11 @@ fn register_resize(registry: &mut Registry) {
         let size = req["updated_size"]
             .as_i64()
             .ok_or_else(|| invalid("missing size"))?;
+        let guard = ctx.info.workflow_type == "EvalReceiptDriver";
         if ctx.info.workflow_execution.workflow_id != "eval-resize"
             || ctx.info.task_queue != cleanup::QUEUE
-            || ctx.info.workflow_type != "EvalResizeDriver"
-            || ctx.info.activity_id != size.to_string()
+            || (!guard && ctx.info.workflow_type != "EvalResizeDriver")
+            || (ctx.info.activity_id != size.to_string() && !(guard && ctx.info.activity_id == format!("later-{size}")))
             || !matches!(size, 7 | 2)
             || req["deployment_name"] != "demo"
             || cfg["provider_type"] != "eval-set"
@@ -122,7 +123,8 @@ fn register_resize(registry: &mut Registry) {
         let bytes = STANDARD
             .decode(cfg["config"]["data"].as_str().unwrap_or_default())
             .map_err(invalid)?;
-        if serde_json::from_slice::<Value>(&bytes).map_err(invalid)? != json!({"service":"fixture"})
+        let expected = if guard {json!({"service":"fixture","receipts":"enabled"})} else {json!({"service":"fixture"})};
+        if serde_json::from_slice::<Value>(&bytes).map_err(invalid)? != expected
         {
             return Err(invalid("bad service"));
         }
@@ -139,7 +141,14 @@ fn register_resize(registry: &mut Registry) {
                 .map_err(|e| failure(e.to_string()))?;
         conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(|e| failure(e.to_string()))?;
-        writeln!(conn, "rust-set {size}").map_err(|e| failure(e.to_string()))?;
+        let request = if guard {
+ let info=&ctx.info;
+ let exec=&info.workflow_execution;
+ let raw=serde_json::to_vec(&[&info.namespace,&exec.workflow_id,&exec.run_id,&info.activity_id,&size.to_string(),&info.attempt.to_string()]).map_err(invalid)?;
+ let frame=raw.iter().map(|b| format!("{b:02x}")).collect::<String>();
+ format!("rust-guard {frame}")
+ }else{format!("rust-set {size}")};
+ writeln!(conn,"{request}").map_err(|e| failure(e.to_string()))?;
         let mut reply = String::new();
         std::io::BufReader::new(conn)
             .read_line(&mut reply)
