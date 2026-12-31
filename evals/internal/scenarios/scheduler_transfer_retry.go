@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/common"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -78,6 +81,71 @@ func checkTransferRetryTimer(ctx context.Context, ns, id string, start *schedule
 		return fmt.Errorf("expected one retry timer at %v: %v", start.BackoffTime, attrs)
 	}
 	return nil
+}
+
+// The original History has exited with a synced claim. Let Go advance the
+// paused schedule without allowing the outstanding transfer to dispatch.
+func advanceClaimSource(ctx context.Context, env *Env, ns, id, root string, pending *schedulespb.BufferedStart) error {
+	version := func() (int64, error) {
+		row, err := executionRows(ctx, ns, id, root, `SELECT db_record_version FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid);`)
+		if err != nil {
+			return 0, err
+		}
+		return strconv.ParseInt(row, 10, 64)
+	}
+	task, err := readPendingSchedulerTask(ctx, ns, id, true)
+	if err != nil {
+		return err
+	}
+	env.Cluster.BlockSchedulerDispatch = true
+	defer func() { env.Cluster.BlockSchedulerDispatch = false }()
+	if err := env.Cluster.RecoverHistory(ctx, cluster.Go); err != nil {
+		return err
+	}
+	if err := eventually(ctx, 30*time.Second, func() error {
+		if !env.Cluster.SchedulerDispatchBlocked(pending.RequestId, pending.WorkflowId) {
+			return fmt.Errorf("waiting for Go to block transfer %d", task.GetTaskId())
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	before, err := version()
+	if err != nil {
+		return err
+	}
+	const note = "paused during claim recovery"
+	_, err = schedulerpb.NewSchedulerServiceClient(conn).PatchSchedule(ctx, &schedulerpb.PatchScheduleRequest{
+		NamespaceId: ns, FrontendRequest: &workflowservice.PatchScheduleRequest{
+			Namespace: env.Namespace, ScheduleId: id, RequestId: uuid.NewString(),
+			Patch: &schedulepb.SchedulePatch{Pause: note},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if err := env.Cluster.CrashService("history"); err != nil {
+		return err
+	}
+	after, err := version()
+	if err != nil || after <= before {
+		return fmt.Errorf("expected newer source version after %d, got %d: %v", before, after, err)
+	}
+	_, state, err := schedulerRoot(ctx, ns, id, true)
+	if err != nil || !state.GetSchedule().GetState().GetPaused() || state.GetSchedule().GetState().GetNotes() != note {
+		return fmt.Errorf("Go pause patch missing: %v", err)
+	}
+	live, err := readPendingSchedulerTask(ctx, ns, id, true)
+	if err != nil || !proto.Equal(task, live) || task.GetRunId() != root {
+		return fmt.Errorf("Go patch changed transfer %d: %v", task.GetTaskId(), err)
+	}
+	fmt.Printf("scheduler claim advanced source=%s transfer=%d versions=%d->%d\n", root, task.GetTaskId(), before, after)
+	return schedulerTargetCount(ctx, ns, id, 0)
 }
 
 // Lose the response inside the start client, before the Invoker classifies
@@ -146,6 +214,11 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 						return err
 					}
 					fmt.Printf("scheduler claim crashed pid=%d reserved=%s targets=0\n", pid, reserved)
+					if os.Getenv("SCHEDULER_CLAIM_ADVANCE") == "1" {
+						if err := advanceClaimSource(ctx, env, ns, id, root, previous); err != nil {
+							return fmt.Errorf("advance claimed transfer: %w", err)
+						}
+					}
 					env.Cluster.SchedulerClaimPhase = "recover"
 					if err := env.Cluster.RecoverHistory(ctx, original); err != nil {
 						return err

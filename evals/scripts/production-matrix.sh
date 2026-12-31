@@ -135,6 +135,11 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
   if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_retry ]]; then
     if [[ ${SCHEDULER_FIRST_GRANT:-} == 1 ]]; then
       if [[ ${SCHEDULER_CLAIM_RECOVERY:-} == 1 ]]; then
+        if [[ ${SCHEDULER_CLAIM_ADVANCE:-} == 1 ]]; then
+          grep -rh '^scheduler recovery versions ' "$RESULTS/rust_history-logs" |
+            tee "$RESULTS/scheduler-claim-versions.txt" |
+            awk 'END { exit (NR != 1 || NF != 5 || $4 <= 0 || $5 <= $4) }'
+        fi
         grep -rh '^scheduler recovery fenced ' "$RESULTS/rust_history-logs" |
           awk 'END { exit (NR != 1) }'
       fi

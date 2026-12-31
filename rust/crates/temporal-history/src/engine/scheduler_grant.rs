@@ -37,6 +37,10 @@ pub(super) fn recovering() -> bool {
     std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("recover")
 }
 
+pub(super) fn stale_source_version() -> Result<i64> {
+    Ok(read("issued")?.source_version.saturating_sub(1))
+}
+
 fn directory() -> Result<PathBuf> {
     std::env::var_os("EVALS_SCHEDULER_GRANT_DIR")
         .map(PathBuf::from)

@@ -722,12 +722,22 @@ impl WorkflowApi {
                             Err(err) => return Err(Error::unavailable(err.to_string())),
                             Ok(_) => return Err(Error::internal("inactive claim accepted")),
                         }
-                        if self.issue_scheduler_grant(
-                            key, bound.clone(), version, task.task_id.saturating_sub(1), c,
-                        ).is_ok() {
-                            return Err(Error::internal("stale scheduler transfer accepted"));
+                        for (snapshot, transfer) in [
+                            (version, task.task_id.saturating_sub(1)),
+                            (super::scheduler_grant::stale_source_version()?, task.task_id),
+                        ] {
+                            if self
+                                .issue_scheduler_grant(key, bound.clone(), snapshot, transfer, c)
+                                .is_ok()
+                            {
+                                return Err(Error::internal("stale scheduler transfer accepted"));
+                            }
                         }
-                        scheduler_marker!("scheduler recovery fenced {} {}", bound.request_id, task.task_id);
+                        scheduler_marker!(
+                            "scheduler recovery fenced {} {}",
+                            bound.request_id,
+                            task.task_id
+                        );
                     }
                     self.issue_scheduler_grant(key, bound.clone(), version, task.task_id, c)?;
                     let mut altered = bound.clone();
