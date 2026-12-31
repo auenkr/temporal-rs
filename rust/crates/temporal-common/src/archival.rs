@@ -35,8 +35,16 @@ pub struct HistoryPage {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
 struct Token {
+    #[serde(alias = "closeFailoverVersion")]
     close_failover_version: i64,
+    #[serde(alias = "nextBatchIdx", deserialize_with = "batch_index")]
     next_batch_idx: usize,
+}
+
+// Go's encoding/json leaves a zero-initialized integer unchanged on null.
+fn batch_index<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let index = Option::<usize>::deserialize(deserializer)?;
+    Ok(index.unwrap_or_default())
 }
 
 fn internal(error: impl ToString) -> ServiceError {
@@ -228,9 +236,9 @@ fn valid_namespace(namespace: &str) -> bool {
 
 #[derive(Serialize, Deserialize)]
 struct VisibilityToken {
-    #[serde(rename = "LastCloseTime")]
+    #[serde(rename = "LastCloseTime", alias = "lastCloseTime")]
     close: String,
-    #[serde(rename = "LastRunID")]
+    #[serde(rename = "LastRunID", alias = "lastRunID", alias = "lastRunId")]
     run_id: String,
 }
 

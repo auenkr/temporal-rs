@@ -94,7 +94,7 @@ impl Filter {
                 self.empty |= *self.status.get_or_insert(status) != status;
             }
             "CloseTime" => {
-                let time = close_time(literal)?;
+                let time = filestore_close_time(literal)?;
                 let tick = TimeDelta::nanoseconds(1);
                 match op {
                     "=" => {
@@ -133,6 +133,16 @@ pub(super) fn unquote(literal: &str) -> Result<&str, String> {
         .strip_prefix('\'')
         .and_then(|text| text.strip_suffix('\''))
         .ok_or_else(|| format!("value {literal} is not a string value"))
+}
+
+fn filestore_close_time(literal: &str) -> Result<DateTime<Utc>, String> {
+    // Go's time.Parse(time.RFC3339, ...) accepts a single-digit hour.
+    if let Ok(text) = unquote(literal)
+        && let Some([b'T', b'0'..=b'9', b':']) = text.as_bytes().get(10..13)
+    {
+        return close_time(&literal.replacen('T', "T0", 1));
+    }
+    close_time(literal)
 }
 
 pub(super) fn close_time(literal: &str) -> Result<DateTime<Utc>, String> {
