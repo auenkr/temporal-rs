@@ -45,6 +45,11 @@ jobs:
           }
           compare
           test -s "$ARCHIVE_DIR/go.token"
+          s3_source="$PWD/evals/archival/testdata/s3_time_test.go"
+          s3_target="$PWD/go/common/archiver/s3store/rust_time_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$s3_target" "$s3_source" > "$RUNNER_TEMP/s3-overlay.json"
+          (cd go && go test -overlay "$RUNNER_TEMP/s3-overlay.json" -count=1 -run '^TestRustS3Time$' ./common/archiver/s3store)
+          test -z "$(gofmt -l "$s3_source")"
           (cd rust && rustup toolchain install --no-self-update && cargo test --locked -p temporal-common --test archival -- --ignored)
           test -s "$ARCHIVE_DIR/rust.token"
           READ_RUST=rust compare

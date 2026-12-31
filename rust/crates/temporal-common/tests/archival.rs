@@ -3,6 +3,36 @@ use std::{env, fs, path::PathBuf};
 use temporal_common::archival::{ArchiveRequest, HistoryRequest, read_history_page, write_history};
 
 #[test]
+#[ignore = "requires pinned Go S3 parser fixtures"]
+fn s3_time_prefixes() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Case {
+        query: String,
+        prefix: String,
+        error: String,
+    }
+
+    let root = PathBuf::from(env::var_os("ARCHIVE_DIR").unwrap());
+    let data = fs::read(root.join("s3-time.json")).unwrap();
+    let cases: Vec<Case> = serde_json::from_slice(&data).unwrap();
+    assert_eq!(cases.len(), 12);
+    let mut differences = Vec::new();
+    for case in cases {
+        let actual = temporal_common::archival::visibility_prefix(&case.query);
+        let expected = if case.error.is_empty() {
+            Ok(case.prefix)
+        } else {
+            Err(case.error)
+        };
+        if actual != expected {
+            differences.push((case.query, expected, actual));
+        }
+    }
+    assert!(differences.is_empty(), "{differences:#?}");
+}
+
+#[test]
 #[ignore = "requires pinned Go filestore fixtures"]
 fn cross_read_visibility() {
     use temporal_common::archival::{read_visibility_page, write_visibility};
