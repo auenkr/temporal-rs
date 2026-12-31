@@ -7,6 +7,10 @@ on:
         type: choice
         options: [matching, history, rollback]
         default: matching
+      rollback_cancel:
+        description: Commit workflow activity cancellation during retry backoff before rollback
+        type: boolean
+        default: false
       rollback_expired:
         description: Hold History offline past both retry and schedule-to-close deadlines
         type: boolean
@@ -114,6 +118,7 @@ jobs:
       ACTIVITY_MATCHING_START: ${{ inputs.probe == 'matching' }}
       ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
+      ROLLBACK_CANCEL: ${{ inputs.probe == 'rollback' && inputs.rollback_cancel }}
       ROLLBACK_OVERDUE: ${{ inputs.probe == 'rollback' && (inputs.rollback_overdue || inputs.rollback_expired) }}
       ROLLBACK_EXPIRED: ${{ inputs.probe == 'rollback' && inputs.rollback_expired }}
       READER_STAMP: ${{ matrix.stamp }}
@@ -160,7 +165,9 @@ jobs:
           outcome=passed
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/control.log" || outcome=failed
           if [[ "$ACTIVITY_RETRY_ROLLBACK" == true ]]; then
-            if [[ "$ROLLBACK_EXPIRED" == true ]]; then
+            if [[ "$ROLLBACK_CANCEL" == true ]]; then
+              grep -F 'rollback cancellation verified' "$RESULTS/control.log"
+            elif [[ "$ROLLBACK_EXPIRED" == true ]]; then
               grep -F 'rollback timeout verified' "$RESULTS/control.log"
             else
               grep -F 'retry timing verified stamp=1' "$RESULTS/control.log"

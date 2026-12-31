@@ -135,6 +135,15 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 				return fmt.Errorf("retry already due before rollback")
 			}
 			overdue := os.Getenv("ROLLBACK_OVERDUE") == "true"
+			if os.Getenv("ROLLBACK_CANCEL") == "true" {
+				if overdue {
+					return fmt.Errorf("cancellation requires rollback before retry expiry")
+				}
+				if err := fixture.cancelPendingRetry(ctx, standby, active, timing.due); err != nil {
+					return err
+				}
+				return move(name, ns, 0, 11)
+			}
 			if overdue {
 				var err error
 				restartPassive, err = standby.stopThroughRetry(ctx, timing)
