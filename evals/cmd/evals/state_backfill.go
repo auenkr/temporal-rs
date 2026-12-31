@@ -201,7 +201,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	splitCompletions := tail == "update-completions-three" || tail == "update-completions-four"
 	splitBatch := splitCompletions || distributed || tail == "update-batch-split-three" || tail == "update-batch-split-four"
 	splitUpdate := splitBatch || tail == "update-split-success" || tail == "update-split-failure" || tail == "update-split-interrupted"
-	batchUpdates := splitBatch || tail == "update-batch-three" || tail == "update-batch-four"
+	updateChain := tail == "update-chain-forward" || tail == "update-chain-reverse"
+	batchUpdates := updateChain || splitBatch || tail == "update-batch-three" || tail == "update-batch-four"
 	mixedUpdates := batchUpdates || tail == "update-mixed-success" || tail == "update-mixed-failure"
 	if mixedUpdates || interrupted || splitUpdate || tail == "update-success" || tail == "update-failure" {
 		req := smokeStartRequest(name)
@@ -359,15 +360,49 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				completionID, batchID = int64(8+len(inputs)), scheduled+2
 			}
 		}
-		reply.Commands = append(reply.Commands, &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
-			Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}})
+		finish := &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+			Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}}
+		closeCommand := finish
+		if updateChain {
+			closeCommand = &command.Command{CommandType: enums.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION, Attributes: &command.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+				ContinueAsNewWorkflowExecutionCommandAttributes: &command.ContinueAsNewWorkflowExecutionCommandAttributes{WorkflowType: req.WorkflowType, TaskQueue: req.TaskQueue, Input: successorInput(), WorkflowTaskTimeout: req.WorkflowTaskTimeout},
+			}}
+		}
+		reply.Commands = append(reply.Commands, closeCommand)
 		if _, err := active.workflow.RespondWorkflowTaskCompleted(local, reply); err != nil {
 			return fmt.Errorf("complete snapshot update: %w", err)
 		}
 		events, err := fullLocalHistory(local, active.workflow, name, run)
 		closeID := completionID + int64(len(responses))
-		if err != nil || int64(len(events.GetEvents())) != closeID || events.Events[closeID-1].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != batchID {
+		if err != nil || int64(len(events.GetEvents())) != closeID {
 			return fmt.Errorf("unexpected update history: %v %v", events, err)
+		}
+		var nextRun snapshotRun
+		end := events.Events[closeID-1]
+		if updateChain {
+			link := end.GetWorkflowExecutionContinuedAsNewEventAttributes()
+			if link.GetWorkflowTaskCompletedEventId() != batchID || link.NewExecutionRunId == "" || link.NewExecutionRunId == run.RunId {
+				return fmt.Errorf("invalid continuation: %v", link)
+			}
+			superseded[run.RunId] = true
+			nextRun.run = &common.WorkflowExecution{WorkflowId: run.WorkflowId, RunId: link.NewExecutionRunId}
+			task, err := active.workflow.PollWorkflowTaskQueue(local, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+			if err != nil || !proto.Equal(task.GetWorkflowExecution(), nextRun.run) || len(task.GetMessages()) != 0 {
+				return fmt.Errorf("unexpected successor task: %v %v", task, err)
+			}
+			if _, err := active.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken, Commands: []*command.Command{finish}}); err != nil {
+				return err
+			}
+			nextRun.events, err = fullLocalHistory(local, active.workflow, name, nextRun.run)
+			if err != nil || len(nextRun.events.GetEvents()) != 5 || nextRun.events.Events[0].GetWorkflowExecutionStartedEventAttributes().GetContinuedExecutionRunId() != run.RunId {
+				return fmt.Errorf("unexpected successor history: %v %v", nextRun.events, err)
+			}
+			nextRun.state, err = read(ctx, source, nextRun.run)
+			if err != nil || nextRun.state.GetExecutionInfo().GetFirstExecutionRunId() != run.RunId || nextRun.state.ExecutionInfo.UpdateCount != 0 || len(nextRun.state.ExecutionInfo.UpdateInfos) != 0 {
+				return fmt.Errorf("unexpected successor state: %v", err)
+			}
+		} else if end.GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != batchID {
+			return fmt.Errorf("invalid workflow completion: %v", end)
 		}
 		if splitUpdate {
 			scheduled := batchID - 2
@@ -434,6 +469,20 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			}
 			return nil
 		}
+		checkSuccessor := func(client hs.HistoryServiceClient) error {
+			for key := range expected {
+				ref := &update.UpdateRef{WorkflowExecution: nextRun.run, UpdateId: key}
+				if _, err := client.PollWorkflowExecutionUpdate(ctx, &hs.PollWorkflowExecutionUpdateRequest{NamespaceId: ns, Request: &wf.PollWorkflowExecutionUpdateRequest{Namespace: name, UpdateRef: ref}}); status.Code(err) != codes.NotFound {
+					return fmt.Errorf("successor inherited update %s: %v", key, err)
+				}
+			}
+			return nil
+		}
+		if updateChain {
+			if err := checkSuccessor(source); err != nil {
+				return err
+			}
+		}
 		if err := checkPoll(source); err != nil {
 			return fmt.Errorf("active: %w", err)
 		}
@@ -454,6 +503,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			} else {
 				bad.UpdateInfos[id].GetCompletion().EventBatchId = wrongBatch
 			}
+		}
+		breakLink := func(bad *pb.WorkflowExecutionInfo) {
+			bad.NewExecutionRunId = uuid.NewString()
+			bad.SuccessorRunId = bad.NewExecutionRunId
 		}
 		if rust {
 			if len(inputs) == 4 {
@@ -480,6 +533,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					bad.UpdateInfos[uuid.NewString()] = bad.UpdateInfos[id]
 					delete(bad.UpdateInfos, id)
 				},
+			}
+			if updateChain {
+				mutations["successor"] = breakLink
 			}
 			if splitBatch {
 				mutations["stale batch"] = func(bad *pb.WorkflowExecutionInfo) {
@@ -509,8 +565,31 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			}
 		}
 		before := relay.stateReads.Load()
+		hasNext := false
 		for replay := range 2 {
+			if updateChain && !hasNext && (tail == "update-chain-reverse" || replay == 1) {
+				for range 2 {
+					if err := send(nextRun.state); err != nil {
+						return fmt.Errorf("replicate successor: %w", err)
+					}
+					if err := verify(nextRun.run, nextRun.events, 1); err != nil {
+						return err
+					}
+					if err := checkSuccessor(target); err != nil {
+						return err
+					}
+				}
+				hasNext = true
+				before++
+			}
 			if replay == 1 && rust {
+				if updateChain {
+					bad := proto.Clone(state).(*pb.WorkflowMutableState)
+					breakLink(bad.ExecutionInfo)
+					if err := send(bad); status.Code(err) != codes.InvalidArgument {
+						return fmt.Errorf("expected changed successor rejection: %v", err)
+					}
+				}
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
 				corruptPointer(bad.ExecutionInfo)
 				if err := send(bad); status.Code(err) != codes.InvalidArgument {
@@ -531,6 +610,14 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			for key, want := range info.UpdateInfos {
 				if !proto.Equal(got.UpdateInfos[key], want) {
 					return fmt.Errorf("changed update pointer for %s: %v", key, got.UpdateInfos[key])
+				}
+			}
+			if hasNext {
+				if err := verify(nextRun.run, nextRun.events, 1); err != nil {
+					return err
+				}
+				if err := checkSuccessor(target); err != nil {
+					return err
 				}
 			}
 			if err := checkPoll(target); err != nil {

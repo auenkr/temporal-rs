@@ -119,6 +119,15 @@ impl WorkflowApi {
                 .into());
             }
             let stored = state.execution_info();
+            if !stored.update_infos.is_empty()
+                && state.execution_state().state() == State::Completed
+                && (info.first_execution_run_id != stored.first_execution_run_id
+                    || info.new_execution_run_id != stored.new_execution_run_id
+                    || info.successor_run_id != stored.successor_run_id
+                    || execution.status() != state.execution_state().status())
+            {
+                return Err(Error::invalid_argument("update replay ancestry mismatch"));
+            }
             if state.execution_state().state() == State::Completed
                 && (info.update_count != stored.update_count
                     || info.update_infos != stored.update_infos)

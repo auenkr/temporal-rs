@@ -129,8 +129,9 @@ impl RootBatch {
         batch: &[Stored<HistoryEvent>],
         prior: &[Vec<Stored<HistoryEvent>>],
         last: i64,
-        count: usize,
+        info: &WorkflowExecutionInfo,
     ) -> Result<Self> {
+        let count = info.update_infos.len();
         let invalid = || Error::invalid_argument("invalid snapshot update chain");
         let [done, events @ .., close] = batch else {
             return Err(invalid());
@@ -157,7 +158,7 @@ impl RootBatch {
             WorkflowTaskScheduledEventAttributes::of(close)?;
             return Ok(Self::TaskStart);
         }
-        if close.event_id != last || close.event_type() != EventType::WorkflowExecutionCompleted {
+        if close.event_id != last {
             return Err(invalid());
         }
         let earlier: &[Stored<HistoryEvent>] = if done.event_id == 4 {
@@ -180,10 +181,24 @@ impl RootBatch {
             }
             updates
         };
-        let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
-        if end.workflow_task_completed_event_id != done.event_id
-            || !end.new_execution_run_id.is_empty()
-        {
+        let (completion, next) = match close.event_type() {
+            EventType::WorkflowExecutionCompleted if info.new_execution_run_id.is_empty() => {
+                let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
+                (
+                    end.workflow_task_completed_event_id,
+                    &end.new_execution_run_id,
+                )
+            }
+            EventType::WorkflowExecutionContinuedAsNew if !info.new_execution_run_id.is_empty() => {
+                let end = WorkflowExecutionContinuedAsNewEventAttributes::of(close)?;
+                (
+                    end.workflow_task_completed_event_id,
+                    &end.new_execution_run_id,
+                )
+            }
+            _ => return Err(invalid()),
+        };
+        if completion != done.event_id || next != &info.new_execution_run_id {
             return Err(invalid());
         }
         let mut pending = std::collections::HashMap::new();
@@ -1528,9 +1543,11 @@ impl WorkflowApi {
             && matches!(last.event_id, 5 | 6 | 9)
             && info.cancel_requested == (last.event_id != 5);
         let update = !info.update_infos.is_empty() || info.update_count != 0;
+        let continued_update = update && linked && status == WorkflowExecutionStatus::ContinuedAsNew;
         if update {
             if fork
-                || chain
+                || successor
+                || (chain && !continued_update)
                 || scheduled
                 || child
                 || pending_work
@@ -1543,7 +1560,7 @@ impl WorkflowApi {
                 || info.user_timer_count != 0
                 || info.child_execution_count != 0
                 || !snapshot.signal_requested_ids.is_empty()
-                || status != WorkflowExecutionStatus::Completed
+                || (!continued_update && status != WorkflowExecutionStatus::Completed)
             {
                 return Err(Error::NotPorted("unsupported update snapshot"));
             }
@@ -1720,12 +1737,7 @@ impl WorkflowApi {
                     expected += 1;
                 }
                 phase = if update && phase == RootBatch::TaskCompletion {
-                    RootBatch::closed_update(
-                        &batch,
-                        &batches,
-                        last.event_id,
-                        info.update_infos.len(),
-                    )?
+                    RootBatch::closed_update(&batch, &batches, last.event_id, info)?
                 } else if phase == RootBatch::ChildStarted {
                     let invalid = || Error::invalid_argument("invalid child start batch");
                     let [started, schedule] = batch.as_slice() else {
@@ -2286,6 +2298,11 @@ impl WorkflowApi {
                     }
             };
             let follows_child = |next: &WorkflowExecutionStartedEventAttributes| {
+                if continued_update {
+                    return next.continued_execution_run_id == execution.run_id
+                        && next.initiator() == ContinueAsNewInitiator::Workflow
+                        && next.parent_workflow_execution.is_none();
+                }
                 if retrying_child || pending_retry {
                     return follows_retry(next);
                 }
@@ -2309,7 +2326,11 @@ impl WorkflowApi {
                     .and_then(|batch| batch.last())
                     .is_some_and(|close| follows_cron_completion(info, close, next))
             };
-            let check_next = retrying_child || recurring_child || pending_retry || pending_cron;
+            let check_next = retrying_child
+                || recurring_child
+                || pending_retry
+                || pending_cron
+                || continued_update;
             if linked_child || (check_next && linked) {
                 let next = WorkflowKeyRequest {
                     shard_id: shard.shard_id(),
