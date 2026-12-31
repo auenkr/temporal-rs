@@ -1,0 +1,28 @@
+name: Combined integration Go harness verification
+on:
+  push:
+    branches: [wip/dec31-go-harness-e1cbb7b8d]
+permissions:
+  contents: read
+jobs:
+  harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 87e2e07ca1afb11ffd88a8134b49faddaa3edb59
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - working-directory: evals
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git rev-parse HEAD:rust
+          test -z "$(gofmt -l . | tee /dev/stderr)"
+          go vet ./...
+          go test -v ./...
