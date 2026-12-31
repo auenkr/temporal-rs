@@ -106,6 +106,27 @@ impl MutableState {
                 && event.event_type() == EventType::ActivityTaskScheduled
             {
                 self.apply_activity_task_scheduled(batch_id, event)?;
+                if let Some(row) = snapshot.activity_infos.get(&event.event_id)
+                    && row.started_event_id == crate::constants::TRANSIENT_EVENT_ID
+                {
+                    self.pending.change_activity(event.event_id, |activity| {
+                        activity.attempt = row.attempt;
+                        activity.scheduled_time = row.scheduled_time;
+                        activity.started_event_id = row.started_event_id;
+                        activity.start_version = row.start_version;
+                        activity.started_time = row.started_time;
+                        activity.started_identity.clone_from(&row.started_identity);
+                        activity.started_clock = row.started_clock;
+                        activity.request_id.clone_from(&row.request_id);
+                        activity.last_heartbeat_details = row.last_heartbeat_details.clone();
+                        activity.last_heartbeat_update_time = row.last_heartbeat_update_time;
+                        activity.retry_last_failure = row.retry_last_failure.clone();
+                        activity.retry_last_worker_identity =
+                            row.retry_last_worker_identity.clone();
+                        activity.timer_task_status = row.timer_task_status;
+                        activity.stamp = row.stamp;
+                    })?;
+                }
                 let activity = self.pending.activity(event.event_id);
                 if activity.is_none() || activity != snapshot.activity_infos.get(&event.event_id) {
                     return Err(Error::invalid_argument("snapshot activity mismatch"));

@@ -40,6 +40,7 @@ enum RootBatch {
     OutgoingResult,
     OutgoingTimeout,
     OutgoingClosed,
+    ActivityTermination,
     ActivityClosed,
     Closed,
 }
@@ -1113,6 +1114,7 @@ impl WorkflowApi {
             None
         };
         let activity = !snapshot.activity_infos.is_empty();
+        let started_activity = activity && status == WorkflowExecutionStatus::Terminated;
         if activity {
             if fork
                 || chain
@@ -1124,24 +1126,58 @@ impl WorkflowApi {
                 || info.signal_count != 0
                 || outgoing.is_some()
                 || !snapshot.signal_requested_ids.is_empty()
-                || status != WorkflowExecutionStatus::Completed
+                || (!started_activity && status != WorkflowExecutionStatus::Completed)
                 || last.event_id != 6
             {
                 return Err(Error::NotPorted("unsupported pending activity snapshot"));
             }
             let invalid = || Error::invalid_argument("invalid pending activity evidence");
             let pending = snapshot.activity_infos.get(&5).ok_or_else(invalid)?;
+            if started_activity {
+                let first = pending.first_scheduled_time.ok_or_else(invalid)?;
+                let scheduled = pending.scheduled_time.ok_or_else(invalid)?;
+                let started = pending.started_time.ok_or_else(invalid)?;
+                let heartbeat = pending.last_heartbeat_update_time.ok_or_else(invalid)?;
+                let close = info.close_time.ok_or_else(invalid)?;
+                let failure = pending.retry_last_failure.as_ref();
+                if pending.started_event_id != crate::constants::TRANSIENT_EVENT_ID
+                    || pending.start_version != last.version
+                    || !pending.has_retry_policy
+                    || !(1..=pending.retry_maximum_attempts).contains(&pending.attempt)
+                    || pending.started_identity.is_empty()
+                    || !uuid::Uuid::parse_str(&pending.request_id).is_ok_and(|id| !id.is_nil())
+                    || pending.last_heartbeat_details.is_none()
+                    || pending.timer_task_status & !7 != 0
+                    || ![first, scheduled, started, heartbeat, close]
+                        .is_sorted_by_key(|time| (time.seconds, time.nanos))
+                    || (pending.attempt == 1
+                        && (scheduled != first
+                            || failure.is_some()
+                            || !pending.retry_last_worker_identity.is_empty()
+                            || pending.stamp != 0))
+                    || (pending.attempt > 1
+                        && (scheduled == first
+                            || !application_failure(failure)
+                            || !is_retryable(failure, &pending.retry_non_retryable_error_types)
+                            || pending.retry_last_worker_identity.is_empty()
+                            || pending.stamp != 0 && pending.stamp != pending.attempt - 1))
+                {
+                    return Err(invalid());
+                }
+            } else if pending.attempt != 1
+                || pending.started_event_id != 0
+                || pending.timer_task_status != 0
+            {
+                return Err(invalid());
+            }
             if snapshot.activity_infos.len() != 1
                 || info.activity_count != 1
                 || pending.scheduled_event_id != 5
                 || pending.scheduled_event_batch_id != 4
                 || pending.version != last.version
-                || pending.attempt != 1
-                || pending.started_event_id != 0
                 || pending.cancel_requested
                 || pending.activity_id.is_empty()
                 || pending.task_queue.is_empty()
-                || pending.timer_task_status != 0
                 || pending.last_update_versioned_transition.is_some()
             {
                 return Err(invalid());
@@ -1325,13 +1361,15 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if activity && phase == RootBatch::TaskCompletion {
+                phase = if phase == RootBatch::ActivityTermination {
+                    RootBatch::Termination.validate(&batch, status, last.event_id, "")?;
+                    RootBatch::ActivityClosed
+                } else if activity && phase == RootBatch::TaskCompletion {
                     let invalid = || Error::invalid_argument("invalid activity close batch");
-                    let [done, schedule, close] = batch.as_slice() else {
+                    let [done, schedule, tail @ ..] = batch.as_slice() else {
                         return Err(invalid());
                     };
                     let attrs = ActivityTaskScheduledEventAttributes::of(schedule)?;
-                    let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
                     if done.event_id != 4
                         || done.event_type() != EventType::WorkflowTaskCompleted
                         || schedule.event_type() != EventType::ActivityTaskScheduled
@@ -1342,14 +1380,24 @@ impl WorkflowApi {
                             .is_none_or(|kind| kind.name.is_empty())
                         || attrs.session_options.is_some()
                         || attrs.use_workflow_build_id
-                        || close.event_type() != EventType::WorkflowExecutionCompleted
-                        || end.workflow_task_completed_event_id != done.event_id
-                        || !end.new_execution_run_id.is_empty()
                     {
                         return Err(invalid());
                     }
                     phase.check_completion(done)?;
-                    RootBatch::ActivityClosed
+                    match tail {
+                        [] if started_activity => RootBatch::ActivityTermination,
+                        [close] if !started_activity => {
+                            let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
+                            if close.event_type() != EventType::WorkflowExecutionCompleted
+                                || end.workflow_task_completed_event_id != done.event_id
+                                || !end.new_execution_run_id.is_empty()
+                            {
+                                return Err(invalid());
+                            }
+                            RootBatch::ActivityClosed
+                        }
+                        _ => return Err(invalid()),
+                    }
                 } else if outgoing_timeout && phase == RootBatch::RunTimeout {
                     RootBatch::TaskStart.validate(&batch, status, last.event_id, "")?
                 } else if phase == RootBatch::OutgoingTimeout {
@@ -1449,7 +1497,11 @@ impl WorkflowApi {
                 } else {
                     phase.validate(
                         &batch,
-                        execution.status(),
+                        if started_activity {
+                            WorkflowExecutionStatus::Completed
+                        } else {
+                            execution.status()
+                        },
                         last.event_id,
                         &info.new_execution_run_id,
                     )?
