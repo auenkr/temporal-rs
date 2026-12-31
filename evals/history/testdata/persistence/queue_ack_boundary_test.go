@@ -12,10 +12,7 @@ import (
 	p "go.temporal.io/server/common/persistence"
 )
 
-func TestRustPostgresQueueAckBoundary(t *testing.T) {
-	if os.Getenv("RUST_STORE_DB") != "postgresql" {
-		t.Skip("PostgreSQL BIGINT overflow semantics")
-	}
+func TestRustQueueAckBoundary(t *testing.T) {
 	f := newDLQFixture(t, unprotected).reset(t)
 	goQueue, err := f.env.factory.goFactory.NewQueue(p.NamespaceReplicationQueueType)
 	require.NoError(t, err)
@@ -36,9 +33,37 @@ func TestRustPostgresQueueAckBoundary(t *testing.T) {
 	metadata.Blob.Data = []byte("stale")
 	for _, writer := range []p.Queue{goQueue, f.store} {
 		require.ErrorAs(t, writer.UpdateAckLevel(f.ctx, metadata), new(*serviceerror.Unavailable))
+		for _, reader := range []p.Queue{goQueue, f.store} {
+			got, err := reader.GetAckLevels(f.ctx)
+			require.NoError(t, err)
+			require.Equal(t, before.Version, got.Version)
+			require.Equal(t, before.Blob.Data, got.Blob.Data)
+		}
 	}
 	before.Blob.Data = []byte("last valid write")
 	require.NoError(t, f.store.UpdateAckLevel(f.ctx, before))
+	if os.Getenv("RUST_STORE_DB") == "sqlite" {
+		// SQLite commits the payload and promotes the counter to REAL.
+		// Repair only that counter so each reader can inspect the payload
+		// and the next writer starts at the same boundary.
+		for i, writer := range []p.Queue{goQueue, f.store} {
+			metadata.Blob.Data = []byte{byte(i + 1)}
+			require.NoError(t, writer.UpdateAckLevel(f.ctx, metadata))
+			for _, reader := range []p.Queue{goQueue, f.store} {
+				_, err := reader.GetAckLevels(f.ctx)
+				require.ErrorAs(t, err, new(*serviceerror.Unavailable))
+			}
+			require.NoError(t, f.admin.Exec(`UPDATE queue_metadata SET version = 9223372036854775807
+				WHERE queue_type = 1 AND typeof(version) = 'real' AND version > 9223372036854775807`))
+			for _, reader := range []p.Queue{goQueue, f.store} {
+				got, err := reader.GetAckLevels(f.ctx)
+				require.NoError(t, err)
+				require.Equal(t, int64(math.MaxInt64), got.Version)
+				require.Equal(t, metadata.Blob.Data, got.Blob.Data)
+			}
+		}
+		return
+	}
 	metadata.Blob.Data = []byte("must roll back")
 	for _, writer := range []p.Queue{goQueue, f.store} {
 		require.ErrorAs(t, writer.UpdateAckLevel(f.ctx, metadata), new(*serviceerror.Unavailable))
