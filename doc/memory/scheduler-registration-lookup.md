@@ -213,3 +213,36 @@ passed after formatting the generator condition on the runner. The same
 formatting was applied afterward. Production registration and dispatcher
 gates remain unchanged. This case does not cover terminal errors, retry
 exhaustion, multiple simultaneous pending actions or arbitrary schedules.
+
+## Terminal start rejection and transfer exhaustion
+
+[Focused Evals 52980701391](https://github.com/auenkr/temporal-rs/actions/runs/52980701391)
+passed `scheduler_transfer_limit` at `c417f6451` on PostgreSQL, one
+iteration each for pinned Go and Go→Rust→Rust→Go History. Go Frontend
+counted start RPCs independently of the History transfer logs. The
+existing Rust retry policy matched Go, so only eval code changed.
+
+* For terminal rejection, the Go seed returned Unavailable before the
+  first RPC to hand over a durable pending retry without a target.
+  The next owner made one RPC. Go Frontend injected InvalidArgument for
+  `sched-auto-d3ac98ee-8a3e-582b-a9d8-a5502c562e77` in the mixed run.
+  Rust dropped the start. A Rust restart and Go takeover found no
+  buffered start, timer, execute task, additional RPC or target.
+* For exhaustion, the client lost each successful start response. The
+  Go seed lost one, the first Rust process lost four and the restarted
+  Rust process lost five. At restart the pending attempt was 6 with
+  the original retry deadline. Each failure retained one processBuffer
+  timer and no eligible execute task. After call 10 the Invoker persisted
+  attempt 11 and waited through its final backoff. It then retired the
+  start without making call 11. The subsequent Go owner found the same
+  empty Invoker and ten total RPCs. The initial and maximum delay were
+  both 13 seconds before jitter.
+
+The exhausted request `sched-auto-53c14d41-0237-5d7a-acf0-6f38b42470a1`
+produced exactly one target, `01a2cc91-31a6-7cb9-926f-6bbaa1ddafb4`.
+The target stayed open. Its single callback kept its original registration
+and standby status with zero delivery attempts. This exercises transfer
+failure, not callback delivery or eventual closure of that target. In
+both cases selection consumed the only budget slot and no successful
+start was acknowledged, so action count and remaining budget stayed zero.
+The tracked-start feature guard and production defaults are unchanged.
