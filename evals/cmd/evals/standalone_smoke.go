@@ -25,6 +25,7 @@ type standaloneTargets struct {
 	completionQueue string
 	failedNexus     bool
 	raceCallbacks   bool
+	earlyCallback   bool
 	callbackToken   string
 }
 

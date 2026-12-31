@@ -69,7 +69,11 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	}); err != nil {
 		return err
 	}
-	targets := standaloneTargets{failedNexus: failed, raceCallbacks: os.Getenv("CHASM_RACE") == "true"}
+	targets := standaloneTargets{
+		failedNexus:   failed,
+		raceCallbacks: os.Getenv("CHASM_RACE") == "true",
+		earlyCallback: os.Getenv("CHASM_EARLY") == "true",
+	}
 	completed := os.Getenv("CHASM_COMPLETED") == "true"
 	if completed {
 		targets.completionQueue = "complete-" + uuid.NewString()

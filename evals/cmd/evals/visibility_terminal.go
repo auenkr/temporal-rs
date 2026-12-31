@@ -66,7 +66,13 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 		}
 		return nil
 	}
-	if writer == "" {
+	if s.earlyCallback && writer == "rust" {
+		api, err = handoff()
+		if err != nil {
+			return err
+		}
+	}
+	if writer == "" || s.earlyCallback {
 		if err := completeActivity(); err != nil {
 			return err
 		}
@@ -85,6 +91,22 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 		success.Variant = &nexuspb.StartOperationResponse_AsyncSuccess{
 			AsyncSuccess: &nexuspb.StartOperationResponse_Async{OperationToken: visibilityOperationToken},
 		}
+		for key, value := range start.GetCallbackHeader() {
+			if strings.EqualFold(key, "Temporal-Callback-Token") {
+				s.callbackToken = value
+			}
+		}
+		if s.callbackToken == "" {
+			return fmt.Errorf("missing standalone callback token")
+		}
+	}
+	// Hold the worker response until the HTTP callback has returned. No
+	// asynchronous start acknowledgment can have reached History yet.
+	if s.earlyCallback {
+		if err := s.deliverCallback(ctx, ns, false); err != nil {
+			return err
+		}
+		fmt.Println("Early Nexus callback accepted before worker start acknowledgment")
 	}
 	if _, err := api.RespondNexusTaskCompleted(ctx, &wf.RespondNexusTaskCompletedRequest{
 		Namespace: ns, Identity: worker, TaskToken: n.TaskToken, PollerGroupId: n.PollerGroupId,
@@ -95,20 +117,17 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 	if writer == "" {
 		return nil
 	}
+	if s.earlyCallback {
+		if !s.failedNexus {
+			fmt.Printf("Activity and async Nexus completed through %s frontend\n", writer)
+		}
+		return nil
+	}
 	started, err := api.PollNexusOperationExecution(ctx, &wf.PollNexusOperationExecutionRequest{
 		Namespace: ns, OperationId: "target-0", RunId: s.nexus[0], WaitStage: enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED,
 	})
 	if err != nil || started.GetRunId() != s.nexus[0] || started.GetWaitStage() != enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED || started.GetOperationToken() != visibilityOperationToken {
 		return fmt.Errorf("async start not persisted: %v %v", started, err)
-	}
-	var token string
-	for key, value := range start.GetCallbackHeader() {
-		if strings.EqualFold(key, "Temporal-Callback-Token") {
-			token = value
-		}
-	}
-	if token == "" {
-		return fmt.Errorf("missing standalone callback token")
 	}
 	if writer == "rust" {
 		api, err = handoff()
@@ -120,7 +139,6 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 		return err
 	}
 	fmt.Printf("Activity result accepted by %s frontend\n", writer)
-	s.callbackToken = token
 	if s.raceCallbacks {
 		return s.raceNexusCallbacks(ctx, ns)
 	}
@@ -299,7 +317,7 @@ func (s *standaloneTargets) closedPair(ctx context.Context, api wf.WorkflowServi
 			out.activity, out.nexus = a, n
 		}
 	}
-	if s.raceCallbacks {
+	if s.raceCallbacks || s.earlyCallback {
 		loser := "Failed"
 		if s.failedNexus {
 			loser = "Completed"

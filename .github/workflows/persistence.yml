@@ -6,6 +6,10 @@ on:
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
     inputs:
+      early_business_ids:
+        description: Deliver asynchronous Nexus success and failure before start acknowledgment
+        type: boolean
+        default: false
       race_business_ids:
         description: Race conflicting standalone Nexus callbacks through Go and Rust Frontend and History
         type: boolean
@@ -109,12 +113,12 @@ concurrency:
 
 jobs:
   live-business-ids:
-    if: inputs.live_business_ids || inputs.rust_history_business_ids || inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids
+    if: inputs.live_business_ids || inputs.rust_history_business_ids || inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids
     strategy:
       fail-fast: false
       matrix:
-        writer: ${{ fromJSON((inputs.async_business_ids || inputs.race_business_ids) && '["go","rust"]' || '["go"]') }}
-        history: ${{ fromJSON((inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids) && '["go","rust"]' || inputs.rust_history_business_ids && '["rust"]' || '["go"]') }}
+        writer: ${{ fromJSON((inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids) && '["go","rust"]' || '["go"]') }}
+        history: ${{ fromJSON((inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids) && '["go","rust"]' || inputs.rust_history_business_ids && '["rust"]' || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -140,9 +144,10 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       CHASM_BUSINESS_IDS: 'true'
       CHASM_RUST_HISTORY: ${{ matrix.history == 'rust' }}
+      CHASM_EARLY: ${{ inputs.early_business_ids }}
       CHASM_RACE: ${{ inputs.race_business_ids }}
-      CHASM_ASYNC_WRITER: ${{ (inputs.async_business_ids || inputs.race_business_ids) && matrix.writer || '' }}
-      CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids }}
+      CHASM_ASYNC_WRITER: ${{ (inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids) && matrix.writer || '' }}
+      CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -179,6 +184,9 @@ jobs:
           grep -F 'Rust frontend verified same run IDs and division isolation' "$RUNNER_TEMP/business-ids.log"
           if [[ "$CHASM_RUST_HISTORY" == true ]]; then
             grep -F 'Rust History producer verified across frontend replacement' "$RUNNER_TEMP/business-ids.log"
+          fi
+          if [[ "$CHASM_EARLY" == true ]]; then
+            test "$(grep -Fc 'Early Nexus callback accepted before worker start acknowledgment' "$RUNNER_TEMP/business-ids.log")" -eq 2
           fi
           if [[ "$CHASM_RACE" == true ]]; then
             test "$(grep -Fc 'Conflicting callback outcome verified through both frontends' "$RUNNER_TEMP/business-ids.log")" -eq 2
@@ -288,7 +296,7 @@ jobs:
           !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter && !inputs.visibility_keyword_lists &&
           !inputs.visibility_write_order && !inputs.mysql_chasm_write_order && !inputs.mysql_chasm_manager &&
           !inputs.chasm_business_ids && !inputs.live_business_ids && !inputs.rust_history_business_ids &&
-          !inputs.terminal_business_ids && !inputs.completed_business_ids && !inputs.async_business_ids && !inputs.race_business_ids }}
+          !inputs.terminal_business_ids && !inputs.completed_business_ids && !inputs.async_business_ids && !inputs.race_business_ids && !inputs.early_business_ids }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-persistence temporal-persistence-interop
