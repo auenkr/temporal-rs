@@ -18,3 +18,26 @@ This covers default overwrites. Publication is not atomic. The caller
 must retry the same record after failure. Rust reports upload failures
 as Unavailable. This fixture does not establish per-error retry policy,
 optional metadata hash deduplication, S3 history writes or live AWS behavior.
+
+## Optional content-aware writes
+
+[Run 53044387372](https://github.com/auenkr/temporal-rs/actions/runs/53044387372)
+passed at 1b43b6e48. History now passes the namespace setting
+`history.enablevisibilityarchivalrecorddeduplication` to the S3 writer.
+It defaults to false. The ordinary archive API retains unconditional PUTs.
+
+When enabled, each key gets an independent HEAD. A missing object or
+nonmatching metadata requires PUT. Other lookup failures stop the write.
+The metadata key `temporal-visibility-record-sha256` contains lowercase hex
+SHA-256 over deterministic protobuf bytes. Generated Rust BTreeMaps keep
+search attributes sorted. Hashing JSON would depend on serializer output.
+
+The loopback test enables the option directly on both providers. Pinned Go
+checks metadata and protobuf equality for both handoffs. Including the
+injected failed PUT, each run reaches three attempts before handoff, five
+after repairing only the two missing keys, and nine after changing history
+length from 42 to 43. Identical retries add zero PUTs. The default control
+reaches eleven attempts after two four-key replays and requires no HEAD.
+The check and write are separate operations, so concurrent writers may
+still upload duplicate content. Live namespace reconfiguration and cloud
+permissions are outside this test.
