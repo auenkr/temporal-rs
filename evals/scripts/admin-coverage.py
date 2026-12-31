@@ -68,7 +68,8 @@ for operation, order in [(op, owners) for op in ('Merge', 'Purge') for owners in
         name = f'admin_remote/dlq-{operation.lower()}-{order[0]}-{order[1]}-{index}/{owner}'
         before, after = proofs[name]
         pid, exe, inode = before
-        expected_calls = Counter({(prefix + 'GetDLQMessages', 'OK'): 1})
+        expected_calls = Counter({(prefix + 'GetDLQMessages', 'OK'): 2,
+                                  (prefix + 'GetDLQMessages', 'Internal'): 1})
         if index == 0:
             expected_calls[prefix + operation + 'DLQMessages', 'OK'] += 1
         if before != after or pid <= 0 or inode <= 0 or pid in processes or calls[name] != expected_calls:

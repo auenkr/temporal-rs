@@ -28,6 +28,8 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/resolver"
 	"go.temporal.io/server/service/history/tasks"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -202,6 +204,7 @@ FROM queue_metadata JOIN queue USING (queue_type) WHERE queue_type = -1 ORDER BY
 		}
 		marker := "refill-" + uuid.NewString()
 		var original string
+		var cursor []byte
 		for index, owner := range test.order {
 			label := fmt.Sprintf("dlq-%s-%s-%s-%d", test.operation, test.order[0], test.order[1], index)
 			binary := os.Getenv("GO_SERVER")
@@ -245,9 +248,34 @@ FROM queue_metadata JOIN queue USING (queue_type) WHERE queue_type = -1 ORDER BY
 					return fmt.Errorf("%s missing refill snapshot: %v", label, err)
 				}
 			}
+			// A rejected cursor must leave the same refill available for a corrected read.
+			bad := []byte{0, 17, 255}
+			_, err = client.GetDLQMessages(ctx, &admin.GetDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 2, MaximumPageSize: 1, NextPageToken: bad})
+			if status.Code(err) != codes.Internal || status.Convert(err).Message() != fmt.Sprintf("invalid next page token %v", bad) {
+				return fmt.Errorf("%s %s malformed refill cursor: %v", label, owner, err)
+			}
 			page, err := client.GetDLQMessages(ctx, &admin.GetDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 2, MaximumPageSize: 10})
 			if err != nil || int64(len(page.GetReplicationTasks())) != 2-ack || len(page.NextPageToken) != 0 {
 				return fmt.Errorf("%s %s refill page: %v, %v", label, owner, page, err)
+			}
+			// Resume the first owner's page on each replacement, including the
+			// empty continuation when only ID 2 was visible above the ack.
+			if index == 0 {
+				first, err := client.GetDLQMessages(ctx, &admin.GetDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 2, MaximumPageSize: 1})
+				if err != nil || len(first.GetReplicationTasks()) != 1 || !proto.Equal(first.ReplicationTasks[0], page.ReplicationTasks[0]) || len(first.NextPageToken) != 8 {
+					return fmt.Errorf("%s first refill page: %v, %v", label, first, err)
+				}
+				cursor = first.NextPageToken
+			} else {
+				rest, err := client.GetDLQMessages(ctx, &admin.GetDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 2, MaximumPageSize: 10, NextPageToken: cursor})
+				if err != nil || len(rest.GetReplicationTasks()) != len(page.ReplicationTasks)-1 || len(rest.NextPageToken) != 0 {
+					return fmt.Errorf("%s resumed refill page: %v, %v", label, rest, err)
+				}
+				for i, task := range rest.ReplicationTasks {
+					if !proto.Equal(task, page.ReplicationTasks[i+1]) {
+						return fmt.Errorf("%s unexpected resumed task at %d", label, i)
+					}
+				}
 			}
 			if err := window(false); err != nil {
 				return err

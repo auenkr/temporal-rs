@@ -287,7 +287,9 @@ impl Queue for SqlQueue {
             first_message_id
         } else {
             token::decode_i64(page_token).map_err(|_| {
-                PersistenceError::Internal(format!("invalid next page token {page_token:?}"))
+                // Go formats a byte slice with %v, separating decimal bytes with spaces.
+                let bytes = format!("{page_token:?}").replace(',', "");
+                PersistenceError::Internal(format!("invalid next page token {bytes}"))
             })?
         };
         let messages = self
