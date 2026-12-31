@@ -81,3 +81,27 @@ workflow/run pairs exactly once, in the same order and with matching start
 and close times at microsecond precision. Each process also returned no rows
 and no cursor for a missing type. The test exercises the Frontend RPC and SQL
 visibility directly. It does not run replication activities or migrate data.
+
+## Pinned ListWorkflows activity restart across Frontend replacement
+
+[Actions 53050305171](https://github.com/auenkr/temporal-rs/actions/runs/53050305171)
+passed at c4af60a33 with `reset_fences=migration_frontend` on PostgreSQL 17.5.
+The job builds an isolated Go test binary in the pinned migration package.
+Each invocation calls the actual `activities.ListWorkflows` with a loopback
+Frontend client. No shared task queue poller or downstream replication client
+is attached to the probe. The migration-frontend-probe artifact contains the
+captured activity payloads under results/migration-capture and a PID log.
+
+For each direction the first process saved two targets and a cursor before
+Frontend replacement. Two fresh processes independently read that checkpoint
+and obtained byte-identical one-target payloads including the cursor. The
+second result alone fed the three-target page and subsequent empty page.
+All ten process IDs were distinct. Both traversals matched the six seeded
+workflow/run pairs in order, omitted the excluded type, used workflow
+archetype zero and matched the last present start and close times per page.
+Terminal payloads had an empty execution list, null cursor and zero times.
+
+This verifies process restart from a captured activity result. The fixture
+does not exercise Temporal's activity scheduling or retry policy, workflow
+history recovery, or replication delivery. Namespace replication providers
+and service defaults remain unchanged.

@@ -1,14 +1,14 @@
 package main
 
 import (
-	"context"
 	"bytes"
+	"context"
 	"encoding/json"
-	"os/exec"
-	"path/filepath"
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -212,7 +212,7 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 }
 
 type migrationTarget struct {
-	id, run string
+	id, run      string
 	start, close int64
 }
 
@@ -220,40 +220,59 @@ type migrationTarget struct {
 // A checkpoint is the previous completed activity payload, including its cursor.
 func captureMigrationPages(ctx context.Context, ns, query string, phase int, baseline []migrationTarget) error {
 	dir := filepath.Join(os.Getenv("RESULTS"), "migration-capture", ns)
-	if err := os.MkdirAll(dir, 0700); err != nil { return err }
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
 	type capturedPage struct {
 		Executions []struct {
-			ID string `json:"business_id"`
-			Run string `json:"run_id"`
+			ID        string `json:"business_id"`
+			Run       string `json:"run_id"`
 			Archetype uint32 `json:"archetype_id"`
 		}
-		NextPageToken []byte
+		NextPageToken                []byte
 		LastStartTime, LastCloseTime time.Time
 	}
 	invoke := func(previous, output string, size int32, from, to int) ([]byte, error) {
 		select {
-		case <-ctx.Done(): return nil, ctx.Err()
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		case <-time.After(250 * time.Millisecond):
 		}
 		input, err := json.Marshal(map[string]any{"Namespace": ns, "Query": query, "Previous": previous, "Output": output, "Size": size})
-		if err != nil { return nil, err }
+		if err != nil {
+			return nil, err
+		}
 		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestCapturedMigrationList$", "-test.timeout=20s")
 		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+dir)
 		cmd.Stdin = bytes.NewReader(input)
-		if log, err := cmd.CombinedOutput(); err != nil { return nil, fmt.Errorf("list activity %s: %w: %s", output, err, log) }
+		if log, err := cmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("list activity %s: %w: %s", output, err, log)
+		}
 		data, err := os.ReadFile(filepath.Join(dir, output+".json"))
-		if err != nil { return nil, err }
+		if err != nil {
+			return nil, err
+		}
 		var page capturedPage
-		if err := json.Unmarshal(data, &page); err != nil { return nil, err }
-		if len(page.Executions) != to-from || (len(page.NextPageToken)>0) != (to>from) { return nil, fmt.Errorf("unexpected activity page %s: %s", output, data) }
+		if err := json.Unmarshal(data, &page); err != nil {
+			return nil, err
+		}
+		if len(page.Executions) != to-from || (len(page.NextPageToken) > 0) != (to > from) {
+			return nil, fmt.Errorf("unexpected activity page %s: %s", output, data)
+		}
 		var start, close time.Time
 		for i, row := range page.Executions {
 			want := baseline[from+i]
-			if row.ID != want.id || row.Run != want.run || row.Archetype != 0 { return nil, fmt.Errorf("activity target mismatch %s index %d: %v want %v", output, i, row, want) }
+			if row.ID != want.id || row.Run != want.run || row.Archetype != 0 {
+				return nil, fmt.Errorf("activity target mismatch %s index %d: %v want %v", output, i, row, want)
+			}
 			start = time.UnixMicro(want.start)
-			if want.close != 0 { close = time.UnixMicro(want.close) }
+			if want.close != 0 {
+				close = time.UnixMicro(want.close)
+			}
 		}
-		if !start.Equal(page.LastStartTime) || !close.Equal(page.LastCloseTime) { return nil, fmt.Errorf("activity watermark mismatch %s: %s", output, data) }
+		if !start.Equal(page.LastStartTime) || !close.Equal(page.LastCloseTime) {
+			return nil, fmt.Errorf("activity watermark mismatch %s: %s", output, data)
+		}
 		fmt.Printf("ListWorkflows capture=%s pid=%d rows=%d cursor=%d\n", output, cmd.Process.Pid, len(page.Executions), len(page.NextPageToken))
 		return data, nil
 	}
@@ -262,12 +281,22 @@ func captureMigrationPages(ctx context.Context, ns, query string, phase int, bas
 		// Restart twice from the same saved first page. Only the replay is
 		// used for continuation, so the abandoned result cannot inflate totals.
 		attempt, err := invoke(prefix+"-first", prefix+"-attempt", 1, 2, 3)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		replay, err := invoke(prefix+"-first", prefix+"-replay", 1, 2, 3)
-		if err != nil { return err }
-		if !bytes.Equal(attempt, replay) { return fmt.Errorf("%s restart changed the activity payload", prefix) }
-		if _, err := invoke(prefix+"-replay", prefix+"-last", 3, 3, 6); err != nil { return err }
-		if _, err := invoke(prefix+"-last", prefix+"-end", 1000, 6, 6); err != nil { return err }
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(attempt, replay) {
+			return fmt.Errorf("%s restart changed the activity payload", prefix)
+		}
+		if _, err := invoke(prefix+"-replay", prefix+"-last", 3, 3, 6); err != nil {
+			return err
+		}
+		if _, err := invoke(prefix+"-last", prefix+"-end", 1000, 6, 6); err != nil {
+			return err
+		}
 		fmt.Printf("Migration activity verified %s targets=6 restart=identical terminal=empty\n", prefix)
 	}
 	if phase < 2 {
