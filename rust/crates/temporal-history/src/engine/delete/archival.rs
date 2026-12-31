@@ -1,5 +1,8 @@
 use temporal_common::archival::ArchiveRequest;
-use temporal_dynamicconfig::keys::DISABLE_FETCH_RELOCATABLE_ATTRIBUTES_FROM_VISIBILITY;
+use temporal_dynamicconfig::keys::{
+    DISABLE_FETCH_RELOCATABLE_ATTRIBUTES_FROM_VISIBILITY,
+    ENABLE_VISIBILITY_ARCHIVAL_RECORD_DEDUPLICATION,
+};
 use temporal_persistence::archival::{HistoryProvider, VisibilityProvider};
 use temporal_persistence::manager::ExecutionManager;
 use temporal_persistence_visibility_manager::{GetWorkflowExecutionRequest, VisibilityManager};
@@ -32,6 +35,7 @@ impl WorkflowApi {
 pub(super) struct ArchivePlan {
     history_uri: Option<String>,
     visibility: Option<(String, VisibilityRecord)>,
+    deduplicate: bool,
     branch: Vec<u8>,
     version: i64,
     next_event_id: i64,
@@ -126,6 +130,9 @@ impl ArchivePlan {
         Ok(Self {
             history_uri,
             visibility,
+            deduplicate: ENABLE_VISIBILITY_ARCHIVAL_RECORD_DEDUPLICATION
+                .get(&api.dynamic)
+                .value(namespace.name()),
             branch: state.current_branch_token()?.to_vec(),
             version: state.close_version()?,
             next_event_id: state.next_event_id(),
@@ -158,7 +165,7 @@ impl ArchivePlan {
         if let Some((uri, record)) = &self.visibility {
             visibility_provider
                 .ok_or(Error::NotPorted("visibility archival"))?
-                .archive(uri, record.clone())
+                .archive_with_deduplication(uri, record.clone(), self.deduplicate)
                 .await
                 .map_err(|error| Error::unavailable(format!("visibility archival: {error}")))?;
         }
