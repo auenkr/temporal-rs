@@ -118,8 +118,12 @@ impl HistoryProvider {
         branch_token: Vec<u8>,
         page_size: i32,
     ) -> Result<(), ServiceError> {
-        let directory = self.resolve(uri)?;
-        let (file_mode, dir_mode) = self.modes.expect("resolved filestore");
+        let bucket = self.bucket(uri)?;
+        let directory = if bucket.is_none() {
+            Some(self.resolve(uri)?)
+        } else {
+            None
+        };
         if page_size <= 0 || request.next_event_id <= 1 {
             return Err(ServiceError::invalid_argument("invalid archive request"));
         }
@@ -154,11 +158,18 @@ impl HistoryProvider {
             }
             read.next_page_token = page.next_page_token;
         }
+        if let Some(bucket) = bucket {
+            return bucket.archive_history(request, batches).await;
+        }
+        let directory = directory.expect("resolved filestore");
+        let (file_mode, dir_mode) = self.modes.expect("resolved filestore");
+        let namespace = request.namespace.to_owned();
         let namespace_id = request.namespace_id.to_owned();
         let workflow_id = request.workflow_id.to_owned();
         let run_id = request.run_id.to_owned();
         tokio::task::spawn_blocking(move || {
             let request = ArchiveRequest {
+                namespace: &namespace,
                 namespace_id: &namespace_id,
                 workflow_id: &workflow_id,
                 run_id: &run_id,

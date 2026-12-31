@@ -73,6 +73,7 @@ pub fn decode_history(value: Value) -> Result<History, ServiceError> {
 }
 
 pub struct ArchiveRequest<'a> {
+    pub namespace: &'a str,
     pub namespace_id: &'a str,
     pub workflow_id: &'a str,
     pub run_id: &'a str,
@@ -120,9 +121,12 @@ static VISIBILITY: LazyLock<MessageDescriptor> = LazyLock::new(|| {
         .expect("visibility descriptor")
 });
 
-pub fn encode_visibility(record: &VisibilityRecord) -> Result<Vec<u8>, ServiceError> {
-    let message = DynamicMessage::decode(VISIBILITY.clone(), record.encode_to_vec().as_slice())
-        .map_err(internal)?;
+pub fn encode_archive<T: Message + Name>(record: &T) -> Result<Vec<u8>, ServiceError> {
+    let descriptor = POOL
+        .get_message_by_name(&T::full_name())
+        .ok_or_else(|| internal("missing archive descriptor"))?;
+    let bytes = record.encode_to_vec();
+    let message = DynamicMessage::decode(descriptor, bytes.as_slice()).map_err(internal)?;
     serde_json::to_vec(&message).map_err(internal)
 }
 

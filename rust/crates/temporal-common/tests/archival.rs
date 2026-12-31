@@ -204,6 +204,7 @@ fn interrupted_history_read() {
     assert!(tail.next_page_token.is_none());
 
     let archive = ArchiveRequest {
+        namespace: "fixture",
         namespace_id: request.namespace_id,
         workflow_id: request.workflow_id,
         run_id: request.run_id,
@@ -276,6 +277,7 @@ fn cross_read_history() {
     batches.extend(last.batches);
     let output = directory.join("rust");
     let mut archive = ArchiveRequest {
+        namespace: "fixture",
         namespace_id: request.namespace_id,
         workflow_id: request.workflow_id,
         run_id: request.run_id,

@@ -70,6 +70,7 @@ async fn archive_task_guards() {
     let provider = Some(&history);
     let output = directory.join("task");
     let plan = ArchivePlan {
+        namespace: "fixture".into(),
         history_uri: Some(format!("file://{}", output.display())),
         visibility: None,
         deduplicate: false,

@@ -12,7 +12,10 @@ use temporal_common::{
     error::ServiceError,
 };
 use temporal_config::S3Archiver;
-use temporal_proto::temporal::server::api::archiver::v1::{HistoryBlob, VisibilityRecord};
+use temporal_proto::temporal::api::history::v1::History;
+use temporal_proto::temporal::server::api::archiver::v1::{
+    HistoryBlob, HistoryBlobHeader, VisibilityRecord,
+};
 
 const RECORD_HASH: &str = "temporal-visibility-record-sha256";
 const MISSING: &str = "requested workflow history does not exist";
@@ -78,6 +81,102 @@ pub(super) struct Bucket<'a> {
 }
 
 impl<'a> Bucket<'a> {
+    pub(super) async fn archive_history(
+        &self,
+        request: &temporal_common::archival::ArchiveRequest<'_>,
+        batches: Vec<History>,
+    ) -> Result<(), ServiceError> {
+        use temporal_common::archival::encode_archive;
+
+        let ids = [
+            request.namespace,
+            request.namespace_id,
+            request.workflow_id,
+            request.run_id,
+        ];
+        if ids.contains(&"") {
+            return Err(ServiceError::invalid_argument("invalid archive request"));
+        }
+        let version = request.close_failover_version;
+        let last = batches.last().and_then(|batch| batch.events.last());
+        if !last.is_some_and(|event| {
+            event.version == version && event.event_id + 1 == request.next_event_id
+        }) {
+            return Err(ServiceError::invalid_argument("history was mutated"));
+        }
+        let prefix = format!(
+            "{}/{}/history/{}/{}/{version}",
+            self.path, request.namespace_id, request.workflow_id, request.run_id
+        );
+        let mut batches = batches.into_iter().peekable();
+        let mut index = 0;
+        while batches.peek().is_some() {
+            let key = format!("{}/{index}", prefix.trim_start_matches('/'));
+            index += 1;
+            let head = self.client.head_object().bucket(&self.name).key(&key);
+            let stored: Option<HistoryBlob> = match head.send().await {
+                Ok(_) => Some(decode_archive(&self.download(&key).await?)?),
+                Err(error) => {
+                    if !error.as_service_error().is_some_and(|e| e.is_not_found()) {
+                        return Err(ServiceError::unavailable("S3 history metadata failed"));
+                    }
+                    None
+                }
+            };
+            let mut body = Vec::new();
+            if let Some(part) = &stored {
+                // A different encoder can cross the size target one batch earlier or later.
+                // Validate the actual stored boundary before advancing past this key.
+                body.extend(batches.by_ref().take(part.body.len()));
+            } else {
+                let mut size = 0;
+                for batch in batches.by_ref() {
+                    size += encode_archive(&batch)?.len();
+                    body.push(batch);
+                    if size >= 2 * 1024 * 1024 {
+                        break;
+                    }
+                }
+            }
+            let mut events = body.iter().flat_map(|batch| &batch.events);
+            let first = events
+                .next()
+                .ok_or_else(|| ServiceError::invalid_argument("empty history blob"))?;
+            let last = events.next_back().unwrap_or(first);
+            let header = HistoryBlobHeader {
+                namespace: request.namespace.into(),
+                namespace_id: request.namespace_id.into(),
+                workflow_id: request.workflow_id.into(),
+                run_id: request.run_id.into(),
+                is_last: batches.peek().is_none(),
+                first_failover_version: first.version,
+                last_failover_version: last.version,
+                first_event_id: first.event_id,
+                last_event_id: last.event_id,
+                event_count: last.event_id - first.event_id + 1,
+            };
+            let blob = HistoryBlob {
+                header: Some(header),
+                body,
+            };
+            if let Some(part) = stored {
+                if part != blob {
+                    return Err(ServiceError::internal("conflicting S3 history part"));
+                }
+                continue;
+            }
+            self.client
+                .put_object()
+                .bucket(&self.name)
+                .key(key)
+                .body(encode_archive(&blob)?.into())
+                .send()
+                .await
+                .map_err(|_| ServiceError::unavailable("S3 history upload failed"))?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn archive_visibility(
         &self,
         record: &VisibilityRecord,
@@ -102,7 +201,7 @@ impl<'a> Bucket<'a> {
         };
         let close = stamp(record.close_time)?;
         let start = stamp(record.start_time)?;
-        let data = temporal_common::archival::encode_visibility(record)?;
+        let data = temporal_common::archival::encode_archive(record)?;
         // Generated protobuf maps are ordered, matching Go deterministic marshaling.
         let hash = deduplicate.then(|| format!("{:x}", Sha256::digest(record.encode_to_vec())));
         for (primary, value) in [

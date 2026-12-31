@@ -63,6 +63,7 @@ async fn archive_sqlite_pages() {
     );
     let branch = new_history_branch(Uuid::new_v4().to_string(), None, Vec::new());
     let request = ArchiveRequest {
+        namespace: "fixture",
         namespace_id: "ns",
         workflow_id: "workflow/雪",
         run_id: "run",
@@ -104,6 +105,9 @@ async fn archive_sqlite_pages() {
         }
     }
     assert_eq!(read_history_page(&output, &read).unwrap().batches, batches);
+    for name in ["parts", "edges"] {
+        check_history_parts(&manager, &directory, name).await;
+    }
 }
 
 #[tokio::test]
@@ -132,6 +136,30 @@ async fn mixed_s3_pages() {
     let data = fs::read(root.join("retry.json")).unwrap();
     let mut record: temporal_proto::temporal::server::api::archiver::v1::VisibilityRecord =
         temporal_common::archival::decode_archive(&data).unwrap();
+    if env::var_os("S3_RACE").is_some() {
+        for length in [42, 43] {
+            record.run_id = format!("race-mixed-{length}");
+            record.history_length = length;
+            provider
+                .archive_with_deduplication(uri, record.clone(), true)
+                .await
+                .unwrap();
+            let signal = root.join(format!("{}.retry", record.run_id));
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while !signal.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            provider
+                .archive_with_deduplication(uri, record.clone(), true)
+                .await
+                .unwrap();
+            fs::write(root.join(format!("{}.done", record.run_id)), b"done").unwrap();
+        }
+        return;
+    }
     provider.archive(uri, record.clone()).await.unwrap();
     provider.archive(uri, record.clone()).await.unwrap();
     let puts = |run: &str| fs::read_to_string(root.join(format!("{run}.puts"))).unwrap();
@@ -185,4 +213,113 @@ async fn mixed_s3_pages() {
     assert_eq!(last.records.len(), 1);
     assert_eq!(last.records[0].run_id, "c");
     assert!(last.next_page_token.is_empty());
+}
+
+async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path, name: &str) {
+    use std::fs;
+    use temporal_proto::temporal::server::api::archiver::v1::HistoryBlob;
+
+    let endpoint = env::var("S3_FIXTURE").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    let provider = HistoryProvider::register(&ArchivalTarget {
+        state: ARCHIVAL_ENABLED.into(),
+        provider: Some(ArchiverProvider {
+            s3store: Some(temporal_config::S3Archiver {
+                endpoint: Some(endpoint),
+                region: "us-east-1".into(),
+                s3_force_path_style: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let data = fs::read(root.join(format!("{name}.json"))).unwrap();
+    let blob: HistoryBlob = temporal_common::archival::decode_archive(&data).unwrap();
+    let branch = new_history_branch(Uuid::new_v4().to_string(), None, Vec::new());
+    for (index, batch) in blob.body.iter().enumerate() {
+        let append = AppendHistoryNodesRequest {
+            shard_id: 1,
+            is_new_branch: index == 0,
+            info: String::new(),
+            branch_token: branch.clone(),
+            events: batch.events.iter().cloned().map(Stored::new).collect(),
+            prev_transaction_id: index as i64,
+            transaction_id: index as i64 + 1,
+        };
+        manager.append_history_nodes(&append).await.unwrap();
+    }
+    let uri = "s3://bucket/archive";
+    let token = fs::read(root.join(format!("{name}.go"))).unwrap();
+    if name == "edges" {
+        for run_id in ["shifted", "conflict"] {
+            let request = ArchiveRequest {
+                namespace: "fixture",
+                namespace_id: "ns",
+                workflow_id: "parts/雪",
+                run_id,
+                close_failover_version: 10,
+                next_event_id: blob.body.len() as i64 + 1,
+            };
+            let result = provider
+                .archive(uri, manager, &request, 1, branch.clone(), 2)
+                .await;
+            if run_id == "conflict" {
+                assert!(result.is_err());
+                assert_eq!(fs::read(root.join("conflict.parts")).unwrap(), b"0");
+                continue;
+            }
+            result.unwrap();
+            let read = HistoryRequest {
+                namespace_id: request.namespace_id,
+                workflow_id: request.workflow_id,
+                run_id,
+                close_failover_version: Some(10),
+                next_page_token: None,
+                page_size: 10,
+            };
+            let all = provider.read(uri.into(), read).await.unwrap();
+            assert!(all.batches == blob.body);
+            assert!(all.next_page_token.is_none());
+        }
+    }
+    for writer in ["go", "rust"] {
+        let run = format!("{writer}-{name}");
+        let run_id = run.as_str();
+        let request = ArchiveRequest {
+            namespace: "fixture",
+            namespace_id: "ns",
+            workflow_id: "parts/雪",
+            run_id,
+            close_failover_version: 10,
+            next_event_id: blob.body.len() as i64 + 1,
+        };
+        let result = provider
+            .archive(uri, manager, &request, 1, branch.clone(), 1)
+            .await;
+        let mut read = HistoryRequest {
+            namespace_id: "ns",
+            workflow_id: "parts/雪",
+            run_id,
+            close_failover_version: Some(10),
+            next_page_token: None,
+            page_size: 1,
+        };
+        if writer == "go" {
+            result.unwrap();
+            read.next_page_token = Some(&token);
+            read.page_size = blob.body.len() as i64 - 2;
+            let tail = provider.read(uri.into(), read).await.unwrap();
+            assert!(tail.batches == blob.body[2..]);
+            assert!(tail.next_page_token.is_none());
+        } else {
+            assert!(matches!(result.unwrap_err().kind(), ErrorKind::Unavailable));
+            let first = provider.read(uri.into(), read).await.unwrap();
+            assert!(first.batches == blob.body[..2]);
+            let cursor = first.next_page_token.unwrap();
+            assert_eq!(cursor, token);
+            fs::write(root.join(format!("{name}.rust")), cursor).unwrap();
+        }
+    }
 }

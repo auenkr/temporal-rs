@@ -41,3 +41,21 @@ reaches eleven attempts after two four-key replays and requires no HEAD.
 The check and write are separate operations, so concurrent writers may
 still upload duplicate content. Live namespace reconfiguration and cloud
 permissions are outside this test.
+
+## Concurrent writers
+
+[Run 53045355862](https://github.com/auenkr/temporal-rs/actions/runs/53045355862)
+passed at 035654661. TestRustS3Concurrent compares Go/Go and Go/Rust
+using the same loopback fixture. A per-key barrier prevents either PUT
+from committing before both writers have observed a missing key. For
+changed records the fake store orders the writes so history length 42
+wins both close indexes and 43 wins both start indexes. This is an
+induced interleaving, not an S3 conflict resolution guarantee.
+
+Each pair issued eight initial PUTs, even with identical records. For
+identical records, retries issued none. For different records, the test
+explicitly chose length 43 for replay. Go repaired the control and Rust
+repaired the mixed case with two PUTs each. Go checked all four decoded
+records and their metadata hashes before and after repair. Further Go
+replays issued no PUTs. No production change was needed. Callers still
+need to choose the authoritative record and retry after writers quiesce.

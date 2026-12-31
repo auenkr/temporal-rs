@@ -33,6 +33,7 @@ impl WorkflowApi {
 
 #[derive(Clone, PartialEq)]
 pub(super) struct ArchivePlan {
+    namespace: String,
     history_uri: Option<String>,
     visibility: Option<(String, VisibilityRecord)>,
     deduplicate: bool,
@@ -128,6 +129,7 @@ impl ArchivePlan {
             return Err(Error::unavailable("archive targets changed"));
         }
         Ok(Self {
+            namespace: namespace.name().into(),
             history_uri,
             visibility,
             deduplicate: ENABLE_VISIBILITY_ARCHIVAL_RECORD_DEDUPLICATION
@@ -151,6 +153,7 @@ impl ArchivePlan {
         if let Some(uri) = &self.history_uri {
             let provider = provider.ok_or(Error::NotPorted("history archival provider"))?;
             let request = ArchiveRequest {
+                namespace: &self.namespace,
                 namespace_id: &key.namespace_id,
                 workflow_id: &key.workflow_id,
                 run_id: &key.run_id,
