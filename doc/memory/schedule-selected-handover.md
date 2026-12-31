@@ -650,3 +650,30 @@ passed at `8e0265607`. Go→Go, Go→Rust and Rust→Go each logged one receiver
 rejection and retained `attempts=1 tasks=0 effects=0` after 25 seconds and
 the final Go restart. The Rust log's InvalidArgument reference
 `121cc5e5-c2db-4fb8-a18d-950455b870f7` matched the persisted opaque failure.
+
+## Repeated transient delivery errors: interval cap, not exhaustion
+
+Pinned Go chasm/lib/callback/config.go sets a 1s initial interval, 1h
+maximum interval, no expiration and no attempt limit. statemachine.go
+passes zero elapsed time and the recorded attempt to ComputeNextDelay.
+The exponential policy doubles, caps the interval, then jitters downward
+by up to 20%. Rust's engine/callback.rs also disables expiration. Do not
+turn reaching the maximum interval into a terminal failure.
+
+`scheduler_delivery_repeated` overrides only the disposable Actions config
+to 12s initial and 18s maximum. First fail once, replace History while
+backing off, then fail twice on that owner. Check 9.6–12s then 14.4–18s
+twice, a fresh opaque retryable failure on each attempt, stable registration,
+no early retry and no receiver mutation. Replace History during the third
+backoff with the fault removed. Require success on attempt four, clearing
+the failure and deadline, and a single result after conflicting replay.
+Rust previously stored raw RPC statuses for transient internal failures;
+the same reference-ID handling now covers both internal error branches.
+
+[Focused run 52941574890](https://github.com/auenkr/temporal-rs/actions/runs/52941574890)
+passed at `acae60290`. Persisted delays in seconds were 11.380 / 16.242 /
+15.677 for Go→Go→Go, 11.835 / 16.897 / 16.099 for Go→Rust→Go, and 9.704 /
+16.804 / 16.696 for Rust→Go→Rust. All nine failures had distinct references.
+Each fourth attempt succeeded with no remaining failure or retry timestamp.
+Final Go rechecks retained one execution and the original payload. No
+production policy, default or activation guard changed.
