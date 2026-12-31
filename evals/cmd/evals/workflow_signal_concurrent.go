@@ -140,10 +140,14 @@ func signalBurst(ctx context.Context, requests [4]*wf.SignalWithStartWorkflowExe
 }
 
 func checkSignalCreateRows(ctx context.Context, api wf.WorkflowServiceClient, req *wf.SignalWithStartWorkflowExecutionRequest, runID string, events int) error {
+	return checkCompletedWorkflowRows(ctx, api, req.Namespace, req.WorkflowId, req.RequestId, runID, events)
+}
+
+func checkCompletedWorkflowRows(ctx context.Context, api wf.WorkflowServiceClient, namespace, workflowID, requestID, runID string, events int) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "temporal_business_ids" {
 		return fmt.Errorf("concurrent creation requires disposable Actions persistence")
 	}
-	ns, err := api.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: req.Namespace})
+	ns, err := api.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: namespace})
 	if err != nil {
 		return err
 	}
@@ -163,9 +167,9 @@ func checkSignalCreateRows(ctx context.Context, api wf.WorkflowServiceClient, re
 		AND c.run_id=e.run_id AND c.create_request_id=$4 AND c.status=$5)
 		FROM executions e LEFT JOIN current_executions c USING (shard_id, namespace_id, workflow_id)
 		WHERE e.namespace_id=uuid_send($1::text::uuid) AND e.workflow_id=$2`,
-		ns.GetNamespaceInfo().GetId(), req.WorkflowId, runID, req.RequestId, int32(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED), events+1).Scan(&runs, &matches)
+		ns.GetNamespaceInfo().GetId(), workflowID, runID, requestID, int32(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED), events+1).Scan(&runs, &matches)
 	if err != nil || runs != 1 || matches != 1 {
-		return fmt.Errorf("workflow %s expected only completed run %s: runs=%d matches=%d err=%v", req.WorkflowId, runID, runs, matches, err)
+		return fmt.Errorf("workflow %s expected only completed run %s: runs=%d matches=%d err=%v", workflowID, runID, runs, matches, err)
 	}
 	return nil
 }
