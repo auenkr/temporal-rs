@@ -583,3 +583,38 @@ Incrementing stamps on the failure-handling owner invalidated the old
 task in this control. No production setting or service code changed.
 All four jobs preserved stale completion rejection, single committed
 completion and the keyed effect across repeated reverse ACK loss.
+
+## Mixed History promotion with a queued transfer
+
+Use history-tiered-ack.yml with reader_queued_swap=true. The default
+runs both directions sequentially. Select initial_sender=rust or go for
+one direction. These disposable namespace promotions keep Go Matching
+and Frontend fixed. Before failure the probe requires a durable stamp-0
+Matching entry for the started activity. It reuses an existing transfer
+or adds one through standby Matching to reproduce the race. In this mode
+created_offset describes the stale entry. Polling begins immediately
+after checking persistence, without waiting for the new transfer.
+
+| History promotion | Stale creation vs due | Timer vs due | Attempt 2 start vs due | Delivery vs due |
+| --- | ---: | ---: | ---: | ---: |
+| [Go → Rust](https://github.com/auenkr/temporal-rs/actions/runs/53036329970/job/164224787609) | −35.044 s | +104 µs | +5.583 ms | +13.156 ms |
+| [Rust → Go](https://github.com/auenkr/temporal-rs/actions/runs/53038256347) | −37.159 s | +686 µs | +3.278 ms | +9.172 ms |
+
+Both persisted the failure RPC time plus 35 seconds and one retry timer
+for event 5, attempt 2, stamp 1. Database clocks fell within the runner
+sample window. The initial Rust → Go job also met timing but hit a refused
+History connection in the later ownership probe. After reverse restart,
+wait for a successful former-owner history read before requiring the
+typed NamespaceNotActive rejection. A durable checkpoint alone cannot
+prove Frontend has reconnected.
+
+For this handoff, enable system.enableActivityRetryStampIncrement on
+both potential owners before failure. Confirm replicated started state
+and heartbeat, fence the former owner, and check the new stamp and timer
+before relying on backoff. Retain worker idempotency keyed by run and
+activity across attempts. Both workers recorded a call, while the keyed
+effect occurred once. Stale tokens were rejected and both histories
+retained one completion after repeated reverse ACK loss and restart.
+This covers sequential promotion with Go Matching only. It does not
+establish concurrent ownership safety or exactly-once external effects.
+Service defaults and Rust timing checks remain unchanged.
