@@ -305,3 +305,15 @@ tick-two waiter. Ticks three and four raised skips to one and two without
 changing that waiter or consuming the remaining action. Release ran the
 original waiter once. Tick five retained exactly two completed executions,
 zero remaining actions and two token increments. The candidate took 210 s.
+
+## BUFFER_ALL timer queue
+
+`scheduler_timer_all` holds the first workflow active, snapshots two
+deferred requests before switching History, and appends a third after the
+swap. All three use the token after the first selection. Pinned Go defers
+each without charging it, then reconsiders the queue on each completion.
+Only its head starts; the rest stay deferred. The instrumented
+`chain-timers-all-` fixture admits four consecutive 20-second actions and
+checks generation identities even as completion sorting rotates the queue.
+The eval checks FIFO order, predecessor close times, distinct run IDs,
+exact target counts, budget, conflict token and an exhausted fifth wake.
