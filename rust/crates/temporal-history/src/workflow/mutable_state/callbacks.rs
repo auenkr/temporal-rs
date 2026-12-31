@@ -66,11 +66,32 @@ impl MutableState {
         let Some(callback) = &cb.callback else {
             return Ok(false);
         };
-        Ok(stored.len() == 1
-            && cb.request_id == request_id
-            && cb.status() == CallbackStatus::Standby
-            && destination(cb)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
-            && callbacks == [temporal_chasm::callback::to_api(callback)?])
+        if stored.len() != 1
+            || cb.request_id != request_id
+            || cb.status() != CallbackStatus::Standby
+            || destination(cb)? != temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
+        {
+            return Ok(false);
+        }
+        let original = temporal_chasm::callback::to_api(callback)?;
+        if callbacks == std::slice::from_ref(&original) {
+            return Ok(true);
+        }
+        // Go's Node.structuredRef includes the last execution transition.
+        // A Rust sender reconstructs the same root without that watermark.
+        // Derive the only alternate encoding from storage, never the caller.
+        let Some(common::callback::Variant::Nexus(nexus)) = original.variant else {
+            return Ok(false);
+        };
+        if nexus.header.len() != 1 || !original.links.is_empty() {
+            return Ok(false);
+        }
+        let token = scheduler_token(self.namespace().id(), request_id, &nexus.header)?;
+        let mut root =
+            temporal_chasm::component_ref::ComponentRef::deserialize(&token.component_ref)?;
+        root.execution_last_update = None;
+        let canonical = temporal_chasm::nexus::generate_callback(root.serialize(), request_id, true);
+        Ok(callbacks == [canonical])
     }
 
     /// Describe only workflow-close registrations. Update callbacks have a different

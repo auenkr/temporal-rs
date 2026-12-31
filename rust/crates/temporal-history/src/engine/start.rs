@@ -563,7 +563,7 @@ impl WorkflowApi {
             let mut lease = self.request_lease(&shard, run_key(&current.run_id)).await?;
             let state = lease.state().expect("loaded");
             let matches = state.execution_state().run_id == current.run_id
-                && state.execution_info().first_execution_run_id == current.run_id
+                && first_run_id(shard.as_ref(), state).await? == current.run_id
                 && state.scheduler_registration_matches(
                     &request_id,
                     &request.completion_callbacks,
