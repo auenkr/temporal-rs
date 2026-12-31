@@ -391,3 +391,25 @@ versions. Both offline continuity checks passed without diagnostic changes.
 The fixture uses bounded interleaved writes, a held stream and available
 Admin APIs. It does not cover unbounded traffic, failover, or simultaneous
 independent importers.
+
+## Standby shard takeover before same-branch commit
+
+[Actions 53024688958](https://github.com/auenkr/temporal-rs/actions/runs/53024688958)
+at `ec3782ffc` passed the disposable `reader_owner=true` comparison.
+The standby History process was killed after staging nodes 3 and 4 on
+the original branch, while the execution still had next_event_id 3.
+Native delivery remained paused. Go → Go, Rust → Rust, Go → Rust and
+Rust → Go each acquired shard 1 with a distinct PID and range 1 → 2.
+The original commit token worked on every replacement.
+
+Both Rust replacements also rejected a copy carrying an unrelated branch
+ID in the same tree with InvalidArgument. The execution, current pointer,
+tree and staged node row versions survived takeover and rejection intact.
+The conflicting input was tested only against Rust. Go provided the
+successful commit and replay baseline.
+
+After release the reader passed 1048617. All four jobs recovered exactly
+five ordered signals in seven events, preserved both controls and passed
+duplicate import and offline continuity checks. The diagnostic remains
+read-only. This covers standby process replacement between acknowledged
+staging and commit, excluding namespace failover and concurrent owners.
