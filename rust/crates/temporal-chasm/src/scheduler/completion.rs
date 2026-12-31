@@ -111,9 +111,13 @@ pub fn handle_completion(
     #[cfg(not(feature = "eval-scheduler-chain"))]
     let manual_success = false;
     #[cfg(feature = "eval-scheduler-chain")]
-    let manual_success =
-        status == Status::Completed && (buffer::supported(ctx.data(root)?, ctx.data(inv)?)
-            || outbound::due(ctx.data(root)?, ctx.data(inv)?));
+    let canceled_leader = status == Status::Canceled && buffer::cancel_other(ctx.data(root)?)
+        && buffer::automatic(ctx.data(root)?, ctx.data(inv)?)
+        && buffer::cancel_pair(ctx.data(inv)?).is_some_and(|leader| leader.request_id == id);
+    #[cfg(feature = "eval-scheduler-chain")]
+    let manual_success = canceled_leader || (status == Status::Completed
+        && (buffer::supported(ctx.data(root)?, ctx.data(inv)?)
+            || outbound::due(ctx.data(root)?, ctx.data(inv)?)));
     let s = ctx.data_mut(root)?;
     let schedule = s
         .schedule
@@ -169,6 +173,10 @@ pub fn handle_completion(
             Outcome::Failure(f) => last.failure = Some(f),
         }
         let i = ctx.data_mut(inv)?;
+        #[cfg(feature = "eval-scheduler-chain")]
+        if canceled_leader {
+            i.cancel_workflows.clear();
+        }
         let b = i
             .buffered_starts
             .iter_mut()

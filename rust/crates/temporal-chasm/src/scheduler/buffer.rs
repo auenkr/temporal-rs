@@ -34,6 +34,22 @@ pub(super) fn fifo(s: &SchedulerState) -> bool {
     s.schedule_id.starts_with("chain-timers-all-")
 }
 
+pub(super) fn cancel_other(s: &SchedulerState) -> bool {
+    s.schedule_id.starts_with("chain-timers-cancel-")
+}
+
+pub(super) fn cancel_pair(inv: &InvokerState) -> Option<&BufferedStart> {
+    let [leader, waiting] = inv.buffered_starts.as_slice() else {
+        return None;
+    };
+    (leader.attempt == 1 && leader.has_callback && leader.completed.is_none()
+        && !leader.run_id.is_empty() && leader.start_time.is_some()
+        && waiting.attempt == -1 && waiting.run_id.is_empty() && waiting.start_time.is_none()
+        && !waiting.has_callback && waiting.completed.is_none()
+        && from_proto_timestamp(leader.actual_time.as_ref()) < from_proto_timestamp(waiting.actual_time.as_ref()))
+        .then_some(leader)
+}
+
 pub(super) fn fifo_append(starts: &[BufferedStart], fire: chrono::DateTime<chrono::Utc>) -> bool {
     let Some((leader, waiting)) = starts.split_first() else {
         return true;
@@ -63,7 +79,6 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     let period = if timers { TIMER_SECONDS } else { 3600 };
     if !(timers || s.schedule_id.starts_with("chain-hourly-"))
         || !outbound::supported(s, period)
-        || !inv.cancel_workflows.is_empty()
         || !inv.terminate_workflows.is_empty()
     {
         return false;
@@ -76,9 +91,17 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     };
     let (policy, budget) = if fifo(s) {
         (ScheduleOverlapPolicy::BufferAll as i32, fifo_budget(s))
+    } else if cancel_other(s) {
+        (ScheduleOverlapPolicy::CancelOther as i32, 2)
     } else {
         (ScheduleOverlapPolicy::BufferOne as i32, 2)
     };
+    if !inv.cancel_workflows.is_empty() && !(cancel_other(s)
+        && matches!(inv.cancel_workflows.as_slice(), [target] if cancel_pair(inv).is_some_and(|leader|
+            leader.workflow_id == target.workflow_id && leader.run_id == target.run_id)))
+    {
+        return false;
+    }
     if state.paused
         || !state.limited_actions
         || !schedule.policies.as_ref().is_some_and(|p| p.overlap_policy == policy)
@@ -105,7 +128,7 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
             times[0]
         }
         [only] if timers => time(only),
-        [leader, _, incoming] if timers && incoming.attempt == 0
+        [leader, _, incoming] if timers && !cancel_other(s) && incoming.attempt == 0
             && incoming.run_id.is_empty() && incoming.start_time.is_none()
             && !incoming.has_callback && incoming.completed.is_none()
             && full_slot(&starts[..2], time(incoming)) => time(leader),
@@ -228,6 +251,7 @@ impl PureTaskHandler for Process {
             return Err(invalid());
         }
         let scheduler = ctx.data(root)?;
+        let cancel = charge && cancel_other(scheduler);
         let exhausted = charge && fifo(scheduler)
             && scheduler.schedule.as_ref().and_then(|schedule| schedule.state.as_ref())
                 .is_some_and(|state| state.remaining_actions == 0);
@@ -252,7 +276,7 @@ impl PureTaskHandler for Process {
                 b.attempt = 1;
                 busy = true;
                 dispatch = true;
-            } else if b.overlap_policy == ScheduleOverlapPolicy::BufferAll as i32 {
+            } else if cancel || b.overlap_policy == ScheduleOverlapPolicy::BufferAll as i32 {
                 b.attempt = -1;
             } else if !deferred && b.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32 {
                 // Go applies the incoming trigger's policy. SKIP never consumes the slot.
@@ -265,6 +289,18 @@ impl PureTaskHandler for Process {
             true
         });
         i.last_processed_time = Some(now);
+        if cancel && !dispatch {
+            let leader = cancel_pair(i).ok_or_else(invalid)?;
+            let target = temporal_proto::temporal::api::common::v1::WorkflowExecution {
+                workflow_id: leader.workflow_id.clone(),
+                run_id: leader.run_id.clone(),
+            };
+            if !i.cancel_workflows.is_empty() {
+                return Err(invalid());
+            }
+            i.cancel_workflows.push(target);
+            return ctx.add_task::<Execute>(h, TaskAttributes::immediate(), InvokerExecuteTask::default());
+        }
         let info = ctx.data_mut(root)?.info.as_mut().ok_or_else(invalid)?;
         info.overlap_skipped = info
             .overlap_skipped

@@ -1,5 +1,6 @@
 //! Scheduler reservations, paused generators and completion callbacks.
 use super::chasm_backend::Backend;
+use crate::engine::scheduler::SchedulerDispatch;
 use super::*;
 use temporal_chasm::{
     component_ref::ComponentRef,
@@ -384,12 +385,24 @@ impl MutableState {
     ) -> Result<
         Vec<temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest>,
     > {
+        match self.scheduler_dispatch(task, metrics)? {
+            SchedulerDispatch::Starts(starts) => Ok(starts),
+            #[cfg(feature = "eval-scheduler-chain")]
+            SchedulerDispatch::Cancel(_) => Ok(Vec::new()),
+        }
+    }
+
+    pub(crate) fn scheduler_dispatch(
+        &mut self,
+        task: &crate::tasks::Chasm,
+        metrics: &Handler,
+    ) -> Result<SchedulerDispatch> {
         use temporal_chasm::{
             live::SideEffectTaskState,
             task::{TaskAttributes, TaskInvocation},
         };
         if !self.is_running() {
-            return Ok(Vec::new());
+            return Ok(SchedulerDispatch::Starts(Vec::new()));
         }
         let transfer = task.category == Category::TRANSFER && task.destination.is_empty();
         let reverse = transfer
@@ -424,14 +437,14 @@ impl MutableState {
         if tree.check_side_effect_task(&backend, &task.info, &invocation)?
             != SideEffectTaskState::Valid
         {
-            return Ok(Vec::new());
+            return Ok(SchedulerDispatch::Starts(Vec::new()));
         }
         Ok(tree.read(
             &backend,
             &ComponentRef::default(),
             |ctx, root: temporal_chasm::component::Handle<scheduler::Scheduler>| {
                 if reverse {
-                    return Ok(vec![scheduler::reverse::request(ctx, root)?]);
+                    return Ok(SchedulerDispatch::Starts(vec![scheduler::reverse::request(ctx, root)?]));
                 }
                 #[cfg(feature = "eval-scheduler-chain")]
                 if ctx
@@ -441,14 +454,17 @@ impl MutableState {
                     .and_then(scheduler::active::period)
                     .is_none()
                 {
-                    return Ok(vec![scheduler::outbound::request(ctx, root, transfer)?]);
+                    if transfer && let Some(request) = scheduler::outbound::cancellation(ctx, root)? {
+                        return Ok(SchedulerDispatch::Cancel(request));
+                    }
+                    return Ok(SchedulerDispatch::Starts(vec![scheduler::outbound::request(ctx, root, transfer)?]));
                 }
                 if !transfer {
                     return Err(temporal_common::error::ServiceError::failed_precondition(
                         "expected transfer task",
                     ));
                 }
-                scheduler::active::requests(ctx, root)
+                scheduler::active::requests(ctx, root).map(SchedulerDispatch::Starts)
             },
         )?)
     }
@@ -486,6 +502,30 @@ impl MutableState {
             &ComponentRef::default(),
             Intent::Progress,
             |ctx, root| scheduler::retry::record(ctx, root, outcomes),
+        )?;
+        if changed {
+            Self::commit_tree(tree, &mut backend)?;
+        }
+        Ok(changed)
+    }
+
+    #[cfg(feature = "eval-scheduler-chain")]
+    pub(crate) fn acknowledge_scheduler_cancel(
+        &mut self,
+        request: &temporal_proto::temporal::api::workflowservice::v1::RequestCancelWorkflowExecutionRequest,
+        metrics: &Handler,
+    ) -> Result<bool> {
+        if !self.is_running() {
+            return Ok(false);
+        }
+        let nodes = self.chasm_nodes.clone();
+        let mut backend = Backend { state: self, metrics, tasks: Vec::new() };
+        let mut tree = Tree::load(registry()?, &backend, nodes)?;
+        let changed = tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            |ctx, root| scheduler::outbound::acknowledge_cancel(ctx, root, request),
         )?;
         if changed {
             Self::commit_tree(tree, &mut backend)?;

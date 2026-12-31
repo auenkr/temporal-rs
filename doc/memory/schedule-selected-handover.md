@@ -357,3 +357,14 @@ a third with one action remaining. The original FIFO head ran once and
 both excess requests were discarded without overlap skips. Tick five
 confirmed zero budget, two token increments, no queued work and exactly
 two distinct completed executions. No Rust or production changes were needed.
+
+## CANCEL_OTHER during a mixed History takeover
+
+`scheduler_timer_cancel` holds the worker until the second owner records
+the cancellation request. Pinned Go targets the original run through
+`FirstExecutionRunId`, not an unqualified current workflow. The invoker
+persists the cancel target and a deferred replacement. Acknowledging the
+RPC clears the target but must not start the replacement: only the canceled
+callback releases it. The instrumented `chain-timers-cancel-` case uses two
+20-second actions. Check history for one scheduler cancellation request,
+the canceled close and a subsequent replacement start, then an exhausted wake.
