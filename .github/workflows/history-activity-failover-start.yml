@@ -10,7 +10,7 @@ on:
       cancellation_stream:
         description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
         type: choice
-        options: ['off', compare, immediate, ready]
+        options: ['off', compare, immediate, ready, durable, prevention]
         default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
@@ -108,7 +108,10 @@ jobs:
             || inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
             || inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
         stamp: ${{ fromJSON(inputs.probe == 'rollback' && '["increment"]' || inputs.stamps) }}
-        recovery: ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'compare' && '["immediate","ready"]' || inputs.probe == 'rollback' && format('[{0}]', toJSON(inputs.cancellation_stream)) || '["off"]') }}
+        recovery: >-
+          ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'compare' && '["immediate","ready"]'
+            || inputs.probe == 'rollback' && inputs.cancellation_stream == 'prevention' && '["immediate","durable"]'
+            || inputs.probe == 'rollback' && format('[{0}]', toJSON(inputs.cancellation_stream)) || '["off"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -162,6 +165,9 @@ jobs:
           mkdir -p "$RESULTS"
           echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA $RESTORE_RUST_PEERS $ACTIVITY_RETRY_STAMP partitions=$MATCHING_PARTITIONS" > "$RESULTS/revision.txt"
           printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          if [[ "$CANCEL_STREAM" == durable ]]; then
+            printf 'history.shardFirstUpdateInterval:\n  - value: 0s\nhistory.shardUpdateMinInterval:\n  - value: 0s\n' >> "$DYNAMIC_CONFIG"
+          fi
           if [[ "$ACTIVITY_MATCHING_START" == true ]]; then
             printf 'matching.numTaskqueueWritePartitions:\n  - value: %s\nmatching.numTaskqueueReadPartitions:\n  - value: %s\n' "$MATCHING_PARTITIONS" "$MATCHING_PARTITIONS" >> "$DYNAMIC_CONFIG"
           elif [[ "$MATCHING_PARTITIONS" != 1 ]]; then

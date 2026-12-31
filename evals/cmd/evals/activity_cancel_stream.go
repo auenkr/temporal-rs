@@ -66,7 +66,10 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 	}
 	next, readerErr := reverseReaderNext(ctx)
 	fmt.Printf("cancel durable task=%d events=[11,14) next=%d readerErr=%v\n", task, next, readerErr)
-	if t.mode == "immediate" {
+	if t.mode == "durable" && (readerErr != nil || next <= 0 || next > task) {
+		return fmt.Errorf("unsafe restart checkpoint %d for task %d: %v", next, task, readerErr)
+	}
+	if t.mode != "ready" {
 		close(t.release)
 	}
 	var previous int32
@@ -105,7 +108,7 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		if err != nil {
 			return err
 		}
-		if delivered == 0 || len(h.Events) != 13 {
+		if delivered != 1 || len(h.Events) != 13 || (t.mode == "durable" && (readerErr != nil || next <= task)) {
 			return fmt.Errorf("cancel recovery incomplete task=%d durable=%d readerErr=%v delivered=%d passive=%d", task, next, readerErr, delivered, len(h.Events))
 		}
 		return f.checkCanceledHistory(call, passive)

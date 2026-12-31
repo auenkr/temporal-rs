@@ -599,7 +599,7 @@ func globalRestore() (err error) {
 		}
 	}
 	var outboundAddress string
-	if mode := os.Getenv("CANCEL_STREAM"); mode == "immediate" || mode == "ready" {
+	if mode := os.Getenv("CANCEL_STREAM"); mode == "immediate" || mode == "ready" || mode == "durable" {
 		standby.cancelStream = &cancelStreamTrace{mode: mode, release: make(chan struct{})}
 		observer := &gapRelay{source: standby.conn, cancelStream: standby.cancelStream}
 		address, stop, err := observer.listen()

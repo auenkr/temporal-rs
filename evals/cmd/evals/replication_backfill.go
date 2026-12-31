@@ -345,6 +345,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if down.RecvMsg(req) != nil {
 				return
 			}
+			if trace != nil {
+				state := req.GetSyncReplicationState()
+				fmt.Printf("cancel receiver stream=%d base=%d high=%d\n", stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				if up.Send(req) != nil {
+					return
+				}
+				trace.acknowledge(stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				continue
+			}
 			if r.loss != nil && firstShard {
 				state := req.GetSyncReplicationState()
 				ack := max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
@@ -468,10 +477,6 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if up.Send(req) != nil {
 				return
 			}
-			if trace != nil {
-				state := req.GetSyncReplicationState()
-				trace.acknowledge(stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
-			}
 		}
 	}()
 	var pending []*replicationspb.ReplicationTask
@@ -487,6 +492,19 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				r.cleanup.cold.streamEnded(stream, err)
 			}
 			return err
+		}
+		if trace != nil {
+			batch := resp.GetMessages()
+			fmt.Printf("cancel sender stream=%d exclusive=%d priority=%v tasks=%d\n", stream, batch.GetExclusiveHighWatermark(), batch.GetPriority(), len(batch.GetReplicationTasks()))
+			if err := down.SendMsg(resp); err != nil {
+				return err
+			}
+			for _, task := range batch.GetReplicationTasks() {
+				if run := task.GetHistoryTaskAttributes().GetRunId(); run != "" {
+					trace.deliver(stream, run, task.SourceTaskId)
+				}
+			}
+			continue
 		}
 		if r.loss != nil && firstShard {
 			for _, task := range resp.GetMessages().GetReplicationTasks() {
@@ -950,14 +968,6 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		if err := down.SendMsg(resp); err != nil {
 			return err
-		}
-		if batch := resp.GetMessages(); trace != nil && batch != nil {
-			fmt.Printf("cancel frame stream=%d exclusive=%d priority=%v tasks=%d\n", stream, batch.ExclusiveHighWatermark, batch.Priority, len(batch.ReplicationTasks))
-			for _, task := range batch.ReplicationTasks {
-				if run := task.GetHistoryTaskAttributes().GetRunId(); run != "" {
-					trace.deliver(stream, run, task.SourceTaskId)
-				}
-			}
 		}
 	}
 }
