@@ -128,3 +128,34 @@ on verification commit `e5bd9968d` tested candidate `ca270085a`. Go History
 directions. Each of the four bursts had two retries per listener, one
 persisted run, one acceptance, one completion and two matching closed
 replays. No production divergence was observed.
+
+## Initial Update-with-Start creation before acceptance
+
+Add `EVALS_RACE_UPDATE_CREATE=true` to the mixed held-update fixture.
+On a fresh workflow ID and unpolled queue, send four clones of the same
+ExecuteMultiOperation request with FAIL conflict policy and ACCEPTED wait
+stage. Both direct connections are warmed. Check two actual peers per
+Frontend, four outbound payloads before worker start, and no first reply
+until after the worker start call begins. Before enabling the worker,
+read the current history through both listeners. Require identical start
+and workflow-task-scheduled events with no acceptance.
+
+Pinned Go distinguishes the creator from callers attaching to a running
+update in `service/history/api/multioperation/api.go`. Only the creator
+reports Started and the first execution run ID. Require three identical
+attached responses with empty first execution run IDs, the same run ID,
+running status, start link and accepted update response as the creator.
+Then use the held-update checks above for four COMPLETED waiters, the
+single outcome, both closed replays, history and PostgreSQL rows.
+
+This is a free race. Outbound transport overlap before worker startup
+does not establish the order of History locks or prove every request
+reached History before its first transaction committed.
+
+[Focused run 53001272218](https://github.com/auenkr/temporal-rs/actions/runs/53001272218)
+used verification commit `516177511` and candidate `be51ae958`. Pinned Go
+History job 164107827168 and Rust History job 164107826815 both passed.
+Each observed one creator, three attachments, a single durable run, one
+accepted and completed update and equal closed replays. The Go listener
+(7233) won both races. Rust participated in both initial bursts but did
+not win either. No production mismatch was observed.
