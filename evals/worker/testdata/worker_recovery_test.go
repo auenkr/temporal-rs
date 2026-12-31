@@ -126,8 +126,10 @@ func TestWorkerRecovery(t *testing.T) {
 	api := cli.WorkflowService()
 	mode := os.Getenv("BATCH_INPUT")
 	explicit := mode == "explicit" || mode == "race"
+	linked := mode == "linked" || mode == "compete"
+	var ledgerRun string
 	var admin adminservice.AdminServiceClient
-	if !explicit {
+	if !explicit && !linked {
 		conn, err := grpc.NewClient("passthrough:///"+cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		must(err)
 		defer conn.Close()
@@ -141,6 +143,21 @@ func TestWorkerRecovery(t *testing.T) {
 	}
 	request := func(x pair) string { return uuid.NewSHA1(uuid.Nil, []byte("job:cancel:"+x.W+":"+x.R)).String() }
 	winner := func(x pair) string {
+		if linked {
+			it := cli.GetWorkflowHistory(ctx, x.W, x.R, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			for it.HasNext() {
+				e, err := it.Next()
+				must(err)
+				if e.GetWorkflowExecutionCancelRequestedEventAttributes() == nil || len(e.Links) != 1 {
+					continue
+				}
+				l := e.Links[0].GetWorkflowEvent()
+				if l.GetNamespace() == ns && l.GetWorkflowId() == "ledger" && l.GetRunId() == ledgerRun && ledgerRun != "" {
+					return request(x)
+				}
+			}
+			return ""
+		}
 		state, err := admin.DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: x.W, RunId: x.R}, Archetype: "workflow.workflow"})
 		must(err)
 		info := state.GetDatabaseMutableState().GetExecutionInfo()
@@ -210,8 +227,12 @@ func TestWorkerRecovery(t *testing.T) {
 			}
 			delete(want, x)
 		}
-		_, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "ledger", TaskQueue: "unpolled"}, "Ledger", m)
+		ledger, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "ledger", TaskQueue: "unpolled"}, "Ledger", m)
 		must(err)
+		if linked {
+			ledgerRun = ledger.GetRunID()
+			must(os.WriteFile(filepath.Join(dir, "manifest-run"), []byte(ledgerRun), 0600))
+		}
 		_, err = api.RequestCancelWorkflowExecution(ctx, &workflowservice.RequestCancelWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: "control", RunId: m.Control.R}, Identity: "batch-canceler", Reason: "batch", RequestId: "independent"})
 		must(err)
 		batch := &workflowservice.StartBatchOperationRequest{Namespace: ns, JobId: "job", Reason: "batch", VisibilityQuery: query, MaxOperationsPerSecond: 1,
@@ -272,6 +293,11 @@ func TestWorkerRecovery(t *testing.T) {
 		}
 		return m, saved
 	}
+	if linked {
+		d, err := cli.DescribeWorkflowExecution(ctx, "ledger", "")
+		must(err)
+		ledgerRun = d.WorkflowExecutionInfo.Execution.RunId
+	}
 	m, saved := read()
 	if len(m.Items) != 11 || !checkpoint() || !slices.Equal(list(), m.Items[3:]) {
 		t.Fatal("expected three closed and eight remaining")
@@ -294,10 +320,20 @@ func TestWorkerRecovery(t *testing.T) {
 		if len(saved) != 2 || !saved[m.Items[0]] || !saved[m.Items[1]] {
 			t.Fatal("expected two saved credits")
 		}
-		if winner(m.Control) != "independent" || winner(m.Control) == request(m.Control) {
+		if (!linked && winner(m.Control) != "independent") || winner(m.Control) == request(m.Control) {
 			t.Fatal("unrelated cancellation misattributed")
 		}
 		credit(m.Items[2])
+		if mode == "compete" {
+			x := m.Items[10]
+			r := &workflowservice.RequestCancelWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: x.W, RunId: x.R}, Identity: "batch-canceler", Reason: "batch", RequestId: "independent"}
+			_, err := api.RequestCancelWorkflowExecution(ctx, r)
+			must(err)
+			if err := cli.GetWorkflow(ctx, x.W, x.R).Get(ctx, nil); !temporal.IsCanceledError(err) || winner(x) != "" {
+				t.Fatalf("independent close missing or attributed: %v", err)
+			}
+			wait("competing close visible", func() bool { return len(list()) == 7 })
+		}
 		t.Logf("reloaded frozen=11 saved=2 fresh=8 recovered=%v", m.Items[2])
 	}
 	must(os.WriteFile(filepath.Join(dir, "loaded"), nil, 0600))
@@ -378,6 +414,12 @@ func TestWorkerRecovery(t *testing.T) {
 		if explicit || x == m.Control {
 			continue
 		}
+		if mode == "compete" && i == 10 {
+			if winner(x) != "" {
+				t.Fatal("credited competing caller")
+			}
+			continue
+		}
 		if winner(x) != request(x) {
 			t.Fatalf("wrong winner %v", x)
 		}
@@ -390,6 +432,20 @@ func TestWorkerRecovery(t *testing.T) {
 		return
 	}
 	_, final := read()
+	if linked {
+		want := 11
+		if mode == "compete" {
+			want--
+			if final[m.Items[10]] {
+				t.Fatal("competing member in ledger")
+			}
+		}
+		if len(final) != want || final[m.Control] || result.ErrorCount != 0 || int(desc.CompleteOperationCount) != result.SuccessCount {
+			t.Fatalf("ledger=%v result=%+v public=%v", final, result, desc)
+		}
+		t.Logf("first=%s mode=%s attempt=2 raw=%d attributed=%d control=0 independent=0 strict_count_pass=%t", first, mode, result.SuccessCount, len(final), result.SuccessCount == want)
+		return
+	}
 	if len(final) != 11 || final[m.Control] {
 		t.Fatalf("unexpected ledger %v", final)
 	}

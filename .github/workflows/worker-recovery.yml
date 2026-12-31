@@ -2,6 +2,10 @@ name: Live Worker and batch coordinator recovery
 on:
   workflow_dispatch:
     inputs:
+      linked:
+        description: Compare public cancellation links with and without a competing caller
+        type: boolean
+        default: false
       conversion:
         description: Test public query conversion and independent cancellation races
         type: boolean
@@ -47,6 +51,9 @@ jobs:
           src="$PWD/service/frontend/workflow_handler.go"
           sed '/_, err = wh.historyClient.RequestCancelWorkflowExecution(ctx,/i\ if err := recoveryGate(ctx, request); err != nil { return nil, err }' "$src" > "$RUNNER_TEMP/frontend.go"
           test "$(grep -c 'recoveryGate(ctx, request)' "$RUNNER_TEMP/frontend.go")" = 1
+          sed -i '/^func .* RequestCancelWorkflowExecution(/,/^}/ { /if err := wh.linkValidator.Validate/i\ if err := recoveryLink(request); err != nil { return nil, err }
+          }' "$RUNNER_TEMP/frontend.go"
+          test "$(grep -c 'recoveryLink(request)' "$RUNNER_TEMP/frontend.go")" = 1
           printf '{"Replace":{"%s":"%s","%s":"%s"}}' "$src" "$RUNNER_TEMP/frontend.go" \
             "$PWD/service/frontend/recovery_gate.go" "$GITHUB_WORKSPACE/evals/worker/testdata/recovery_gate.go" > "$RUNNER_TEMP/overlay.json"
           go build -overlay "$RUNNER_TEMP/overlay.json" -o "$GO_SERVER" ./cmd/server
@@ -69,11 +76,13 @@ jobs:
         working-directory: evals
         env:
           CONVERSION: ${{ inputs.conversion }}
+          LINKED: ${{ inputs.linked }}
         run: |
           set -euo pipefail
           failed=0
           modes=(query)
           if [[ "$CONVERSION" == true ]]; then modes=(explicit race); fi
+          if [[ "$LINKED" == true ]]; then modes=(linked compete); fi
           for mode in "${modes[@]}"; do
             export BATCH_INPUT="$mode"
             for first in go rust; do
@@ -81,7 +90,11 @@ jobs:
               bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
               ../bin/recovery.test -test.v -test.timeout=7m -test.run='^TestWorkerRecovery$' | tee "$RUNNER_TEMP/$first.log" || failed=1
               grep -F -- '--- PASS: TestWorkerRecovery (' "$RUNNER_TEMP/$first.log" || failed=1
-              if [[ "$mode" == query ]]; then
+              if [[ "$LINKED" == true ]]; then
+                expected=11
+                if [[ "$mode" == compete ]]; then expected=10; fi
+                grep -E "first=$first mode=$mode attempt=2 raw=[0-9]+ attributed=$expected control=0 independent=0" "$RUNNER_TEMP/$first.log" || failed=1
+              elif [[ "$mode" == query ]]; then
                 grep -F "first=$first attempt=2 raw=" "$RUNNER_TEMP/$first.log" || failed=1
               else
                 grep -F "first=$first mode=$mode attempt=2 worker=11 public=11 errors=0" "$RUNNER_TEMP/$first.log" || failed=1
