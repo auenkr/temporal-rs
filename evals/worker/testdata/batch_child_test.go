@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"path/filepath"
 	"testing"
 	"time"
@@ -27,6 +28,8 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
+const childSelector = `WorkflowId IN ('first','second')`
+
 const childQueue = "eval-batch-child-v1"
 
 type childMember struct{ ID, Run string }
@@ -39,12 +42,25 @@ func receiptWait(ctx workflow.Context) error {
 func childCoordinator(ctx workflow.Context, input *batchspb.BatchOperationInput) (batcher.HeartBeatDetails, error) {
 	var result batcher.HeartBeatDetails
 	req := input.Request
-	if req.GetCancellationOperation() == nil || len(req.TargetExecutions) != 2 || req.JobId != "eval-job" {
+	if req.GetCancellationOperation() == nil || req.JobId != "eval-job" {
 		return result, fmt.Errorf("unexpected batch")
 	}
 	var members []childMember
 	for _, x := range req.TargetExecutions {
 		members = append(members, childMember{x.BusinessId, x.RunId})
+	}
+	if req.VisibilityQuery != "" {
+		if len(members) != 0 || req.VisibilityQuery != childSelector {
+			return result, fmt.Errorf("unexpected selector")
+		}
+		// Persist the selected run pairs as an activity result before any cancellation.
+		opts := workflow.ActivityOptions{ScheduleToCloseTimeout: 30 * time.Second}
+		if err := workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, opts), "selectMembers", req.VisibilityQuery).Get(ctx, &members); err != nil {
+			return result, err
+		}
+	}
+	if len(members) != 2 {
+		return result, fmt.Errorf("expected two members, got %v", members)
 	}
 	opts := workflow.ChildWorkflowOptions{WorkflowID: "eval-child", TaskQueue: childQueue, ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_TERMINATE}
 	child := workflow.ExecuteChildWorkflow(workflow.WithChildOptions(ctx, opts), "eval-cancel-v1", members)
@@ -125,6 +141,9 @@ func TestBatchChild(t *testing.T) {
 				}
 			}
 			must(servers.SwapHistory(ctx, historySide))
+			if os.Getenv("QUERY_CHILD") == "true" {
+				modes = append(modes, "complete", "stop", "unpolled", "early", "early-unpolled")
+			}
 		} else {
 			modes = append(modes, "complete", "stop", "unpolled", "early", "early-unpolled")
 		}
@@ -197,6 +216,30 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, h
 			all = append(all, e)
 		}
 		return all, nil
+	}
+	queryCase := os.Getenv("QUERY_CHILD") == "true"
+	selectMembers := func(ctx context.Context, query string) ([]childMember, error) {
+		list := &workflowservice.ListWorkflowExecutionsRequest{Namespace: ns, PageSize: 1,
+			Query: "(" + query + ") AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')"}
+		var rows []childMember
+		for {
+			page, err := api.ListWorkflowExecutions(ctx, list)
+			if err != nil {
+				return nil, err
+			}
+			for _, row := range page.Executions {
+				rows = append(rows, childMember{row.Execution.WorkflowId, row.Execution.RunId})
+			}
+			if len(page.NextPageToken) == 0 {
+				break
+			}
+			list.NextPageToken = page.NextPageToken
+		}
+		sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
+		return rows, nil
+	}
+	if queryCase {
+		parent.RegisterActivityWithOptions(selectMembers, activity.RegisterOptions{Name: "selectMembers"})
 	}
 	verifyChildWins := func(ctx context.Context, members []childMember, run string) (int, error) {
 		h, err := history(ctx, childMember{"eval-child", run})
@@ -303,8 +346,6 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, h
 		must(err)
 		req.TargetExecutions = append(req.TargetExecutions, &commonpb.Execution{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: id, RunId: r.GetRunID()})
 	}
-	_, err = api.StartBatchOperation(ctx, req)
-	must(err)
 	wait := func(label string, ok func() bool) {
 		end := time.Now().Add(35 * time.Second)
 		for !ok() {
@@ -314,6 +355,33 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, h
 			time.Sleep(250 * time.Millisecond)
 		}
 	}
+	original := req.TargetExecutions
+	checkEligible := func(removed int) {
+		wait("eligible query membership", func() bool {
+			rows, err := selectMembers(ctx, childSelector)
+			must(err)
+			if len(rows) != 2-removed {
+				return false
+			}
+			for i, row := range rows {
+				x := original[i+removed]
+				if row.ID != x.BusinessId || row.Run != x.RunId {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	if queryCase {
+		control, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "other", TaskQueue: "eval-target"}, receiptWait)
+		must(err)
+		original = append(original, &commonpb.Execution{BusinessId: "other", RunId: control.GetRunID()})
+		req.TargetExecutions = nil
+		req.VisibilityQuery = childSelector
+		checkEligible(0)
+	}
+	_, err = api.StartBatchOperation(ctx, req)
+	must(err)
 	var childRun string
 	wait("child start", func() bool {
 		h, err := history(ctx, childMember{ID: req.JobId})
@@ -392,10 +460,13 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, h
 	describe := func(state enumspb.BatchOperationState, want int64) {
 		d, err := api.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace: ns, JobId: req.JobId})
 		must(err)
-		if d.State != state || len(d.Executions) != 2 || d.FailureOperationCount != 0 || d.OperationType != enumspb.BATCH_OPERATION_TYPE_CANCEL_WORKFLOW || d.CompleteOperationCount != want || d.TotalOperationCount != total {
+		if d.State != state || d.Query != req.VisibilityQuery || len(d.Executions) != len(req.TargetExecutions) || d.FailureOperationCount != 0 || d.OperationType != enumspb.BATCH_OPERATION_TYPE_CANCEL_WORKFLOW || d.CompleteOperationCount != want || d.TotalOperationCount != total {
 			t.Fatalf("unexpected batch %v", d)
 		}
 		t.Logf("describe state=%s complete=%d total=%d", state, d.CompleteOperationCount, d.TotalOperationCount)
+	}
+	if queryCase && !unpolled && !inflight {
+		checkEligible(1)
 	}
 	describe(enumspb.BATCH_OPERATION_STATE_RUNNING, partial)
 	if replacement != "" {
@@ -489,7 +560,7 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, h
 	if start.TaskQueue.Name != childQueue || start.ParentWorkflowExecution.GetWorkflowId() != req.JobId {
 		t.Fatalf("wrong child %v", start)
 	}
-	for i, x := range req.TargetExecutions {
+	for i, x := range original {
 		h, err := history(ctx, childMember{x.BusinessId, x.RunId})
 		must(err)
 		n := 0
@@ -504,6 +575,15 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, h
 		if (i < expected && n != 1) || (i >= expected && n != 0) {
 			t.Fatalf("target=%s requests=%d", x.BusinessId, n)
 		}
+	}
+	if queryCase {
+		checkEligible(expected)
+		d, err := c.DescribeWorkflowExecution(ctx, "other", original[2].RunId)
+		must(err)
+		if d.WorkflowExecutionInfo.Status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+			t.Fatal("untargeted control closed")
+		}
+		t.Logf("query history=%s frontend=%s mode=%s replacement=%s eligible=%d control=running", historySide, side, mode, replacement, 2-expected)
 	}
 	if replacement != "" {
 		t.Logf("replacement=%s-to-%s boundary=%s complete=%d total=%d requests=%d stranded=0", historySide, replacement, mode, partial, total, expected)

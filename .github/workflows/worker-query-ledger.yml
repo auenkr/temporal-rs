@@ -1,7 +1,14 @@
 name: Query ledger via Temporal service APIs
 on:
+  push:
+    branches: [t3/appointy-batch-progress-reporting]
+    paths: [evals/worker/testdata/batch_child_test.go]
   workflow_dispatch:
     inputs:
+      query_child:
+        description: Compare visibility-selected child cancellation counts across both service implementations
+        type: boolean
+        default: false
       child_progress:
         description: Verify cancellation progress across Go and Rust Frontends
         type: boolean
@@ -21,6 +28,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
+      QUERY_CHILD: ${{ github.event_name == 'push' || inputs.query_child }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -40,9 +48,9 @@ jobs:
           go-version-file: go/go.mod
           cache-dependency-path: evals/go.sum
       - uses: ./.github/actions/go-server-tools
-        if: ${{ !inputs.child_progress }}
+        if: ${{ !inputs.child_progress && env.QUERY_CHILD != 'true' }}
       - name: Instrument both History implementations and build Go with first heartbeat barriers
-        if: inputs.child_progress
+        if: inputs.child_progress || env.QUERY_CHILD == 'true'
         run: |
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           python3 evals/worker/testdata/child_heartbeat_gate.py
@@ -61,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          if [[ "${{ inputs.child_progress }}" == true ]]; then
+          if [[ "${{ inputs.child_progress }}" == true || "$QUERY_CHILD" == true ]]; then
             test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
             cp worker/testdata/batch_child_test.go cmd/evals/
             gofmt -d cmd/evals/batch_child_test.go
@@ -79,6 +87,9 @@ jobs:
               grep -F "replacement=$pair boundary=stop-first complete=0 total=0 requests=1 stranded=0" "$RUNNER_TEMP/child.log"
               grep -F "replacement=$pair boundary=heartbeat-first complete=1 total=2 requests=1 stranded=0" "$RUNNER_TEMP/child.log"
             done
+            if [[ "$QUERY_CHILD" == true ]]; then
+              test "$(grep -c 'query history=.* control=running' "$RUNNER_TEMP/child.log")" = 34
+            fi
             exit 0
           fi
           fixture=worker/testdata/query_ledger_test.go
