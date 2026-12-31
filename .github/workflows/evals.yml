@@ -81,6 +81,10 @@ on:
         description: Check namespace aliases in matching_query with raw internal history
         type: boolean
         default: false
+      matching_query_pages:
+        description: Check raw query pagination and upserts across namespaces
+        type: boolean
+        default: false
       matching_sdk_repoll:
         description: Measure SDK polls through traced matching_eviction
         type: boolean
@@ -275,11 +279,16 @@ jobs:
           submodules: true
           persist-credentials: false
       - name: Enable raw internal history for the query comparison
-        if: inputs.matching_query_raw
+        if: inputs.matching_query_raw || inputs.matching_query_pages
         run: |
           test "$EVALS_SCENARIO" = matching_query
           printf '\nhistory.sendRawHistoryBetweenInternalServices:\n  - value: true\n' >> "evals/$DYNAMIC_CONFIG"
           echo MATCHING_QUERY_RAW=true >> "$GITHUB_ENV"
+      - name: Split raw query history after three persistence batches
+        if: inputs.matching_query_pages
+        run: |
+          printf '\nmatching.historyMaxPageSize:\n  - value: 3\n' >> "evals/$DYNAMIC_CONFIG"
+          echo MATCHING_QUERY_PAGES=true >> "$GITHUB_ENV"
       - name: Prepare Matching trace
         if: inputs.matching_trace
         run: |
