@@ -407,49 +407,52 @@ impl Receiver {
                     .await?;
                     continue;
                 }
-                if let Some(SyncActivityTaskAttributes(activity)) = task.attributes {
-                    if workflow_shard(&activity.namespace_id, &activity.workflow_id, self.shards)
-                        != client.shard_id
-                    {
-                        return Err(Error::invalid_argument(
-                            "replicated activity belongs to another shard",
-                        ));
-                    }
-                    // A persistence wait must neither starve the Go sender's
-                    // liveness monitor nor expose this batch's candidate ACK.
-                    let mut apply = Box::pin(api.apply_stream_activity(activity));
-                    loop {
-                        tokio::select! {
-                            result = &mut apply => {
-                                result?;
-                                break;
+                let mut apply = Box::pin(async {
+                    match task.attributes {
+                        Some(SyncActivityTaskAttributes(activity)) => {
+                            if workflow_shard(&activity.namespace_id, &activity.workflow_id, self.shards)
+                                != client.shard_id
+                            {
+                                return Err(Error::invalid_argument(
+                                    "replicated activity belongs to another shard",
+                                ));
                             }
-                            _ = tokio::time::sleep(sync_interval), if committed.is_some() => {
-                                if !shard.is_valid() {
-                                    return Err(Error::unavailable("replication shard closed"));
-                                }
-                                if let Some(request) = &committed {
-                                    call.requests.send(request.clone()).await
-                                        .map_err(|_| Error::unavailable("replication stream closed"))?;
-                                }
+                            api.apply_stream_activity(activity).await
+                        }
+                        Some(HistoryTaskAttributes(history)) => {
+                            if workflow_shard(&history.namespace_id, &history.workflow_id, self.shards)
+                                != client.shard_id
+                            {
+                                return Err(Error::invalid_argument(
+                                    "replicated workflow belongs to another shard",
+                                ));
+                            }
+                            tracing::debug!(task_id = task.source_task_id, "applying stream history");
+                            api.apply_stream_history(remote, admin.as_ref(), history).await?;
+                            tracing::debug!(task_id = task.source_task_id, "applied stream history");
+                            Ok(())
+                        }
+                        _ => Err(Error::NotPorted("non-history replication task")),
+                    }
+                });
+                // Repeat only committed progress while either persistence write waits.
+                loop {
+                    tokio::select! {
+                        result = &mut apply => {
+                            result?;
+                            break;
+                        }
+                        _ = tokio::time::sleep(sync_interval), if committed.is_some() => {
+                            if !shard.is_valid() {
+                                return Err(Error::unavailable("replication shard closed"));
+                            }
+                            if let Some(request) = &committed {
+                                call.requests.send(request.clone()).await
+                                    .map_err(|_| Error::unavailable("replication stream closed"))?;
                             }
                         }
                     }
-                    continue;
                 }
-                let Some(HistoryTaskAttributes(history)) = task.attributes else {
-                    return Err(Error::NotPorted("non-history replication task"));
-                };
-                if workflow_shard(&history.namespace_id, &history.workflow_id, self.shards)
-                    != client.shard_id
-                {
-                    return Err(Error::invalid_argument(
-                        "replicated workflow belongs to another shard",
-                    ));
-                }
-                tracing::debug!(task_id = task.source_task_id, "applying stream history");
-                Box::pin(api.apply_stream_history(remote, admin.as_ref(), history)).await?;
-                tracing::debug!(task_id = task.source_task_id, "applied stream history");
             }
             // Do not advertise a watermark until every write in its batch has committed.
             if !shard.is_valid() {
