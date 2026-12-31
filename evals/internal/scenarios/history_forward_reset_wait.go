@@ -2,7 +2,9 @@ package scenarios
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -36,6 +38,8 @@ func prepareForwardResetWait(ctx context.Context, env *Env, ns string) (func() e
 		err     error
 	}
 	read := func(ctx context.Context, run string, token []byte, filter enumspb.HistoryEventFilterType, wait bool, opts ...grpc.DialOption) result {
+		// Each connection has its own trace lock, so concurrent calls need separate encoders.
+		ctx = context.WithValue(ctx, historyWindow{}, json.NewEncoder(os.Stdout))
 		conn, err := historyConn(ctx, opts...)
 		if err != nil {
 			return result{err: err}
