@@ -7,7 +7,7 @@ use temporal_common::{
     metrics::{CounterDef, Handler, Unit, tags},
 };
 use temporal_proto::temporal::api::enums::v1::{IndexedValueType, WorkflowExecutionStatus};
-use temporal_searchattribute::{Mapper, NameTypeMap, decode_value, encode_keyword, sadefs};
+use temporal_searchattribute::{Mapper, NameTypeMap, sadefs};
 use temporal_sqlparser::{Expr, FuncExpr, Literal, Order, Select};
 
 use super::{
@@ -631,12 +631,10 @@ fn execution_duration(value: &Value) -> Result<i64> {
     }
 }
 
-/// `time.Parse(time.RFC3339Nano, text)`, for which search attributes have a port.
+/// Go converts filter literals directly to UTC. Unlike a stored attribute,
+/// the original offset need not fit in a chrono FixedOffset (e.g. +24:00).
 fn datetime(text: &str) -> Option<DateTime<Utc>> {
-    match decode_value(&encode_keyword(text), IndexedValueType::Datetime, false) {
-        Ok(Some(temporal_searchattribute::Value::Datetime(time))) => Some(time.to_utc()),
-        _ => None,
-    }
+    crate::sql::CursorTime::parse_rfc3339_nano(text).ok()
 }
 
 /// `%q` of an expression.
