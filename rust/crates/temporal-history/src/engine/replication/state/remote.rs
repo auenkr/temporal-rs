@@ -1114,7 +1114,7 @@ impl WorkflowApi {
             None
         };
         let activity = !snapshot.activity_infos.is_empty();
-        let started_activity = activity && status == WorkflowExecutionStatus::Terminated;
+        let terminated_activity = activity && status == WorkflowExecutionStatus::Terminated;
         if activity {
             if fork
                 || chain
@@ -1126,33 +1126,53 @@ impl WorkflowApi {
                 || info.signal_count != 0
                 || outgoing.is_some()
                 || !snapshot.signal_requested_ids.is_empty()
-                || (!started_activity && status != WorkflowExecutionStatus::Completed)
+                || (!terminated_activity && status != WorkflowExecutionStatus::Completed)
                 || last.event_id != 6
             {
                 return Err(Error::NotPorted("unsupported pending activity snapshot"));
             }
             let invalid = || Error::invalid_argument("invalid pending activity evidence");
             let pending = snapshot.activity_infos.get(&5).ok_or_else(invalid)?;
-            if started_activity {
+            if terminated_activity {
                 let first = pending.first_scheduled_time.ok_or_else(invalid)?;
                 let scheduled = pending.scheduled_time.ok_or_else(invalid)?;
-                let started = pending.started_time.ok_or_else(invalid)?;
                 let heartbeat = pending.last_heartbeat_update_time.ok_or_else(invalid)?;
                 let close = info.close_time.ok_or_else(invalid)?;
                 let failure = pending.retry_last_failure.as_ref();
                 let previous = pending.last_attempt_complete_time;
                 let completed = previous.unwrap_or(first);
-                if pending.started_event_id != crate::constants::TRANSIENT_EVENT_ID
-                    || pending.start_version != last.version
-                    || !pending.has_retry_policy
+                if pending.started_event_id == 0 {
+                    use crate::workflow::activity::timer_task_status::SCHEDULE_TO_CLOSE;
+                    if pending.attempt <= 1
+                        || pending.start_version != crate::constants::EMPTY_VERSION
+                        || pending.started_time.is_some()
+                        || pending.started_clock.is_some()
+                        || !pending.request_id.is_empty()
+                        || pending.timer_task_status & !SCHEDULE_TO_CLOSE != 0
+                        || pending.retry_last_worker_identity != pending.started_identity
+                        || ![first, heartbeat, completed, close, scheduled]
+                            .is_sorted_by_key(|time| (time.seconds, time.nanos))
+                        || scheduled == close
+                    {
+                        return Err(invalid());
+                    }
+                } else {
+                    let started = pending.started_time.ok_or_else(invalid)?;
+                    if pending.started_event_id != crate::constants::TRANSIENT_EVENT_ID
+                        || pending.start_version != last.version
+                        || !uuid::Uuid::parse_str(&pending.request_id).is_ok_and(|id| !id.is_nil())
+                        || pending.timer_task_status & !7 != 0
+                        || ![first, completed, scheduled, started, heartbeat, close]
+                            .is_sorted_by_key(|time| (time.seconds, time.nanos))
+                    {
+                        return Err(invalid());
+                    }
+                }
+                if !pending.has_retry_policy
                     || !(1..=pending.retry_maximum_attempts).contains(&pending.attempt)
                     || pending.started_identity.is_empty()
-                    || !uuid::Uuid::parse_str(&pending.request_id).is_ok_and(|id| !id.is_nil())
                     || pending.last_heartbeat_details.is_none()
-                    || pending.timer_task_status & !7 != 0
                     || pending.retry_last_worker_identity.is_empty()
-                    || ![first, completed, scheduled, started, heartbeat, close]
-                        .is_sorted_by_key(|time| (time.seconds, time.nanos))
                     || (pending.attempt == 1
                         && (scheduled != first
                             || failure.is_some()
@@ -1388,8 +1408,8 @@ impl WorkflowApi {
                     }
                     phase.check_completion(done)?;
                     match tail {
-                        [] if started_activity => RootBatch::ActivityTermination,
-                        [close] if !started_activity => {
+                        [] if terminated_activity => RootBatch::ActivityTermination,
+                        [close] if !terminated_activity => {
                             let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
                             if close.event_type() != EventType::WorkflowExecutionCompleted
                                 || end.workflow_task_completed_event_id != done.event_id
@@ -1500,7 +1520,7 @@ impl WorkflowApi {
                 } else {
                     phase.validate(
                         &batch,
-                        if started_activity {
+                        if terminated_activity {
                             WorkflowExecutionStatus::Completed
                         } else {
                             execution.status()

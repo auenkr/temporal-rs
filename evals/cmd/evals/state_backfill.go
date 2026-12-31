@@ -166,9 +166,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
-	if tail == "activity-pending" || tail == "activity-started" || tail == "activity-retried" {
-		attempt := map[string]int32{"activity-started": 1, "activity-retried": 2}[tail]
-		run, events, err := closedActivitySnapshot(local, active, name, ns, attempt)
+	backoff := tail == "activity-backoff"
+	if backoff || tail == "activity-pending" || tail == "activity-started" || tail == "activity-retried" {
+		attempt := map[string]int32{"activity-started": 1, "activity-retried": 2, "activity-backoff": 1}[tail]
+		run, events, err := closedActivitySnapshot(local, active, name, ns, attempt, backoff)
 		if err != nil {
 			return err
 		}
@@ -177,9 +178,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		if err != nil || state.GetExecutionInfo().GetActivityCount() != 1 || len(state.ActivityInfos) != 1 || pending.GetScheduledEventId() != 5 ||
 			pending.ScheduledEventBatchId != 4 || pending.ActivityId != run.RunId || pending.RetryMaximumAttempts != 3 ||
 			(attempt == 0 && (pending.Attempt != 1 || pending.StartedEventId != 0 || pending.TimerTaskStatus != 0)) ||
-			(attempt > 0 && (pending.Attempt != attempt || pending.StartedEventId != server.TransientEventID || pending.StartedTime == nil || pending.LastHeartbeatUpdateTime == nil || !proto.Equal(pending.LastHeartbeatDetails, activityBeat(run, attempt)) ||
-				pending.RetryLastWorkerIdentity != pending.StartedIdentity || (attempt == 1 && (pending.RetryLastFailure != nil || pending.LastAttemptCompleteTime != nil)) ||
-				(attempt == 2 && (pending.LastAttemptCompleteTime == nil || pending.RetryLastFailure.GetApplicationFailureInfo().GetType() != "Transient" || pending.RetryLastFailure.Message != run.RunId)))) {
+			(backoff && (pending.Attempt != 2 || pending.StartedEventId != 0 || pending.StartVersion != 0 || pending.StartedTime != nil || pending.StartedClock != nil || pending.RequestId != "" || pending.TimerTaskStatus&^4 != 0 || !pending.ScheduledTime.AsTime().After(events.Events[5].EventTime.AsTime()))) ||
+			(attempt > 0 && !backoff && (pending.Attempt != attempt || pending.StartedEventId != server.TransientEventID || pending.StartedTime == nil)) ||
+			(attempt > 0 && (pending.LastHeartbeatUpdateTime == nil || !proto.Equal(pending.LastHeartbeatDetails, activityBeat(run, attempt)) || pending.StartedIdentity == "" || pending.RetryLastWorkerIdentity != pending.StartedIdentity)) ||
+			(attempt == 1 && !backoff && (pending.RetryLastFailure != nil || pending.LastAttemptCompleteTime != nil)) ||
+			((attempt == 2 || backoff) && (pending.LastAttemptCompleteTime == nil || pending.RetryLastFailure.GetApplicationFailureInfo().GetType() != "Transient" || pending.RetryLastFailure.Message != run.RunId)) {
 			return fmt.Errorf("unexpected source activity: %v %v", pending, err)
 		}
 		fmt.Printf("source pending activity: %v\n", pending)
@@ -194,7 +197,7 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		peers := os.Getenv("RESTORE_RUST_PEERS")
 		rustReceiver := peers == "receiver" || peers == "sender-rust"
 		if rustReceiver {
-			for label, mutate := range map[string]func(*pb.WorkflowMutableState){
+			mutations := map[string]func(*pb.WorkflowMutableState){
 				"batch":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].ScheduledEventBatchId++ },
 				"started": func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].StartedEventId = 6 },
 				"attempt": func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].Attempt = 4 },
@@ -202,8 +205,17 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				"queue":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].TaskQueue += "-wrong" },
 				"beat": func(bad *pb.WorkflowMutableState) {
 					bad.ActivityInfos[5].LastHeartbeatUpdateTime = bad.ActivityInfos[5].FirstScheduledTime
+					if backoff {
+						bad.ActivityInfos[5].LastHeartbeatUpdateTime = bad.ActivityInfos[5].ScheduledTime
+					}
 				},
-			} {
+			}
+			if backoff {
+				mutations["timer"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].TimerTaskStatus |= 1 }
+				mutations["failure"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].RetryLastFailure = nil }
+				mutations["request"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].RequestId = uuid.NewString() }
+			}
+			for label, mutate := range mutations {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
 				mutate(bad)
 				if err := send(bad); status.Code(err) != codes.InvalidArgument {
@@ -2079,7 +2091,7 @@ func activityBeat(run *common.WorkflowExecution, attempt int32) *common.Payloads
 	return &common.Payloads{Payloads: []*common.Payload{{Data: []byte(fmt.Sprintf("%s:%d", run.RunId, attempt))}}}
 }
 
-func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, ns string, attempts int32) (*common.WorkflowExecution, *history.History, error) {
+func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, ns string, attempts int32, backoff bool) (*common.WorkflowExecution, *history.History, error) {
 	req := smokeStartRequest(name)
 	req.WorkflowId = shardOnePrefixed(ns, "activity-snapshot-")
 	started, err := active.workflow.StartWorkflowExecution(ctx, req)
@@ -2103,6 +2115,9 @@ func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, n
 	if attempts > 0 {
 		commands = commands[:1]
 	}
+	if backoff {
+		attrs.RetryPolicy.InitialInterval = durationpb.New(15 * time.Second)
+	}
 	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands}); err != nil {
 		return nil, nil, err
 	}
@@ -2114,7 +2129,7 @@ func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, n
 		if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: poll.TaskToken, Identity: req.Identity, Details: activityBeat(run, attempt)}); err != nil {
 			return nil, nil, err
 		}
-		if attempt < attempts {
+		if attempt < attempts || backoff {
 			reason := &failure.Failure{Message: run.RunId, FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}
 			if _, err := active.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: poll.TaskToken, Identity: req.Identity, Failure: reason}); err != nil {
 				return nil, nil, err

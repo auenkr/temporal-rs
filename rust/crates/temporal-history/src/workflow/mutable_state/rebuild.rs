@@ -107,7 +107,8 @@ impl MutableState {
             {
                 self.apply_activity_task_scheduled(batch_id, event)?;
                 if let Some(row) = snapshot.activity_infos.get(&event.event_id)
-                    && row.started_event_id == crate::constants::TRANSIENT_EVENT_ID
+                    && (row.started_event_id == crate::constants::TRANSIENT_EVENT_ID
+                        || row.attempt > 1)
                 {
                     self.pending.change_activity(event.event_id, |activity| {
                         activity.attempt = row.attempt;
