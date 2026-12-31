@@ -47,6 +47,10 @@ func SchedulerTimerAllLimited(original string) Scenario {
 	return schedulerScenario(original, "scheduler_timer_all_limited")
 }
 
+func SchedulerTimerAllMixed(original string) Scenario {
+	return schedulerScenario(original, "scheduler_timer_all_mixed")
+}
+
 func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, owners [2]string, name string) error {
 	handoffTick, releaseTick := 1, 2
 	if name == "scheduler_timer_queued" {
@@ -56,7 +60,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 		releaseTick = 4
 	}
 	budget, policy := 2, enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE
-	if name == "scheduler_timer_all" || name == "scheduler_timer_all_limited" {
+	if name == "scheduler_timer_all" || name == "scheduler_timer_all_limited" || name == "scheduler_timer_all_mixed" {
 		handoffTick, releaseTick = 3, 4
 		policy = enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL
 		if name == "scheduler_timer_all" {
@@ -154,6 +158,9 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				}
 				continue
 			}
+			if overlap && index > 0 && (index > len(waiters) || start.RequestId != waiters[index-1].RequestId) {
+				return fmt.Errorf("tick %d selected request %s out of FIFO order at position %d", tick, start.RequestId, index)
+			}
 			if start.RunId == "" || runs[index] != "" && runs[index] != start.RunId || slices.Contains(runs[:index], start.RunId) {
 				return fmt.Errorf("tick %d unexpected run %v", tick, start)
 			}
@@ -222,7 +229,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 						return err
 					}
 					if capacity > budget {
-						fmt.Printf("scheduler exhausted owner=%s queued=%d selected=%d discarded=%d skipped=%d\n", owner, len(waiters), budget-1, len(waiters)-(budget-1), skips(tick))
+						fmt.Printf("scheduler exhausted owner=%s queued=%d selected=%d discarded=%d skipped=%d first=%s\n", owner, len(waiters), budget-1, len(waiters)-(budget-1), skips(tick), waiters[0].RequestId)
 					}
 				}
 				fmt.Printf("scheduler timers from=%s to=%s owner=%s tick=%d at=%s remaining=%d runs=%v\n", owners[0], owners[1], owner, tick, at.Format(time.RFC3339), max(budget-tick, 0), runs)

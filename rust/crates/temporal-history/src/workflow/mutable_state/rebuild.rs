@@ -1,7 +1,5 @@
 //! Mutable state from the events of a run (`mutable_state_rebuilder.go`).
 
-use std::collections::BTreeMap;
-
 use temporal_common::enums::GoEnum;
 use temporal_proto::temporal::api::common::v1::WorkflowExecution;
 use temporal_proto::temporal::api::history::v1::{
@@ -21,7 +19,7 @@ use temporal_proto::temporal::api::history::v1::{
     history_event::Attributes,
 };
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
-use temporal_proto::temporal::server::api::persistence::v1::SignalInfo;
+use temporal_proto::temporal::server::api::persistence::v1::WorkflowMutableState;
 use uuid::Uuid;
 
 use super::*;
@@ -48,15 +46,15 @@ impl MutableState {
         history: Vec<Vec<Stored<HistoryEvent>>>,
         new_run: NewRun,
     ) -> Result<Option<Self>> {
-        self.apply_events_with_closed_signal(request_id, history, new_run, None)
+        self.apply_events_with_closed_snapshot(request_id, history, new_run, None)
     }
 
-    pub(crate) fn apply_events_with_closed_signal(
+    pub(crate) fn apply_events_with_closed_snapshot(
         &mut self,
         request_id: &str,
         mut history: Vec<Vec<Stored<HistoryEvent>>>,
         new_run: NewRun,
-        closed_signal: Option<&BTreeMap<i64, SignalInfo>>,
+        closed: Option<&WorkflowMutableState>,
     ) -> Result<Option<Self>> {
         let mut new_run_id = String::new();
         let last = history.len().saturating_sub(1);
@@ -64,14 +62,26 @@ impl MutableState {
             if index == last {
                 new_run_id.clone_from(&new_run.run_id);
             }
-            self.apply_batch(request_id, batch, &mut new_run_id, closed_signal)?;
+            self.apply_batch(request_id, batch, &mut new_run_id, closed)?;
+        }
+        if let Some(snapshot) = closed {
+            let activities = self.pending.activities().items();
+            if activities.len() != snapshot.activity_infos.len()
+                || activities
+                    .iter()
+                    .any(|(id, row)| snapshot.activity_infos.get(id) != Some(&**row))
+            {
+                return Err(Error::invalid_argument("snapshot activity mismatch"));
+            }
         }
         let new_state = if new_run.history.is_empty() {
             None
         } else {
             Some(self.apply_new_run(&new_run_id, new_run.history)?)
         };
-        self.create_next_activity_timer()?;
+        if closed.is_none() {
+            self.create_next_activity_timer()?;
+        }
         self.create_next_user_timer()?;
         self.history = HistoryBuilder::immutable(history)?;
         Ok(new_state)
@@ -82,7 +92,7 @@ impl MutableState {
         request_id: &str,
         batch: &mut [Stored<HistoryEvent>],
         new_run_id: &mut String,
-        closed_signal: Option<&BTreeMap<i64, SignalInfo>>,
+        closed: Option<&WorkflowMutableState>,
     ) -> Result<()> {
         let [first, ..] = &*batch else {
             return Err(Error::internal("encounter history size being zero"));
@@ -100,7 +110,37 @@ impl MutableState {
         version_history::add_or_update_item(version_history::current_mut(histories)?, &item)?;
         self.execution_info.last_running_clock = last.task_id;
 
+        let closed_signal = closed.map(|snapshot| &snapshot.signal_infos);
         for event in batch {
+            if let Some(snapshot) = closed
+                && event.event_type() == EventType::ActivityTaskScheduled
+            {
+                self.apply_activity_task_scheduled(batch_id, event)?;
+                if let Some(row) = snapshot.activity_infos.get(&event.event_id) {
+                    self.pending.change_activity(event.event_id, |activity| {
+                        activity.timer_task_status = row.timer_task_status;
+                        if row.started_event_id == 0 && row.attempt == 1 {
+                            return;
+                        }
+                        activity.attempt = row.attempt;
+                        activity.scheduled_time = row.scheduled_time;
+                        activity.started_event_id = row.started_event_id;
+                        activity.start_version = row.start_version;
+                        activity.started_time = row.started_time;
+                        activity.started_identity.clone_from(&row.started_identity);
+                        activity.started_clock = row.started_clock;
+                        activity.request_id.clone_from(&row.request_id);
+                        activity.last_heartbeat_details = row.last_heartbeat_details.clone();
+                        activity.last_heartbeat_update_time = row.last_heartbeat_update_time;
+                        activity.retry_last_failure = row.retry_last_failure.clone();
+                        activity.last_attempt_complete_time = row.last_attempt_complete_time;
+                        activity.retry_last_worker_identity =
+                            row.retry_last_worker_identity.clone();
+                        activity.stamp = row.stamp;
+                    })?;
+                }
+                continue;
+            }
             if closed_signal.is_some()
                 && let Some(id) = ended_signal(event)
             {

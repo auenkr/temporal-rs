@@ -128,7 +128,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW:
 			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
-			if len(want.Events) != 2 && len(want.Events) != 3 && len(want.Events) != 5 {
+			activityClose := len(want.Events) >= 6 && int64(len(want.Events)-5) == state.ExecutionInfo.ActivityCount && want.Events[4].GetActivityTaskScheduledEventAttributes() != nil
+			if !activityClose && len(want.Events) != 2 && len(want.Events) != 3 && len(want.Events) != 5 {
 				return fmt.Errorf("unexpected termination length %d", len(want.Events))
 			}
 		default:
@@ -165,10 +166,170 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
+	activityChain := tail == "activity-chain"
+	activityRuns := map[string]bool{}
+	observeActivities := func() error {
+		db := &workerCluster{restoreCluster: standby}
+		if _, err := db.sql(ctx, `CREATE TABLE activity_work(kind text, data bytea);
+CREATE FUNCTION observe_activity_work() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO activity_work VALUES (TG_TABLE_NAME, NEW.data); RETURN NEW; END $$;
+CREATE TRIGGER observe_activity_transfer AFTER INSERT ON transfer_tasks FOR EACH ROW EXECUTE FUNCTION observe_activity_work();
+CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW EXECUTE FUNCTION observe_activity_work();`); err != nil {
+			return err
+		}
+		return nil
+	}
+	checkActivities := func() error {
+		db := &workerCluster{restoreCluster: standby}
+		rows, err := db.sql(ctx, `SELECT kind,encode(data,'hex') FROM activity_work`)
+		if err != nil {
+			return err
+		}
+		for _, row := range strings.Fields(rows) {
+			kind, encoded, _ := strings.Cut(row, "|")
+			data, err := hex.DecodeString(encoded)
+			if err != nil {
+				return err
+			}
+			if kind == "transfer_tasks" {
+				var task pb.TransferTaskInfo
+				if proto.Unmarshal(data, &task) != nil || (activityRuns[task.RunId] && task.TaskType == serverenums.TASK_TYPE_TRANSFER_ACTIVITY_TASK) {
+					return fmt.Errorf("unexpected activity transfer: %v", &task)
+				}
+			} else {
+				var task pb.TimerTaskInfo
+				if proto.Unmarshal(data, &task) != nil || (activityRuns[task.RunId] && (task.TaskType == serverenums.TASK_TYPE_ACTIVITY_TIMEOUT || task.TaskType == serverenums.TASK_TYPE_ACTIVITY_RETRY_TIMER)) {
+					return fmt.Errorf("unexpected activity timer: %v", &task)
+				}
+			}
+		}
+		fmt.Println("verified pending activity identity and retry policy without activity transfer or timer on replay")
+		return nil
+	}
+	mixed := tail == "activity-mixed"
+	cancelActivity := tail == "activity-cancel"
+	backoff := tail == "activity-backoff" || mixed
+	if cancelActivity || backoff || tail == "activity-pending" || tail == "activity-started" || tail == "activity-retried" {
+		attempt := map[string]int32{"activity-started": 1, "activity-retried": 2, "activity-backoff": 1, "activity-mixed": 1, "activity-cancel": 1}[tail]
+		count := 1
+		if mixed {
+			count = 3
+		}
+		run, events, err := closedActivitySnapshot(local, active, name, ns, attempt, backoff, count, cancelActivity)
+		if err != nil {
+			return err
+		}
+		state, err := read(ctx, source, run)
+		pending := state.GetActivityInfos()[5]
+		if err != nil || state.GetExecutionInfo().GetActivityCount() != int64(count) || len(state.ActivityInfos) != count || pending.GetScheduledEventId() != 5 ||
+			pending.ScheduledEventBatchId != 4 || pending.ActivityId != run.RunId || pending.RetryMaximumAttempts != 3 ||
+			pending.CancelRequested != cancelActivity || (cancelActivity && pending.CancelRequestId != 9) ||
+			(attempt == 0 && (pending.Attempt != 1 || pending.StartedEventId != 0 || pending.TimerTaskStatus != 0)) ||
+			(backoff && (pending.Attempt != 2 || pending.StartedEventId != 0 || pending.StartVersion != 0 || pending.StartedTime != nil || pending.StartedClock != nil || pending.RequestId != "" || pending.TimerTaskStatus&^4 != 0 || !pending.ScheduledTime.AsTime().After(events.Events[4+count].EventTime.AsTime()))) ||
+			(attempt > 0 && !backoff && (pending.Attempt != attempt || pending.StartedEventId != server.TransientEventID || pending.StartedTime == nil)) ||
+			(attempt > 0 && (pending.LastHeartbeatUpdateTime == nil || !proto.Equal(pending.LastHeartbeatDetails, activityBeat(run, attempt)) || pending.StartedIdentity == "" || pending.RetryLastWorkerIdentity != pending.StartedIdentity)) ||
+			(attempt == 1 && !backoff && (pending.RetryLastFailure != nil || pending.LastAttemptCompleteTime != nil)) ||
+			((attempt == 2 || backoff) && (pending.LastAttemptCompleteTime == nil || pending.RetryLastFailure.GetApplicationFailureInfo().GetType() != "Transient" || pending.RetryLastFailure.Message != run.RunId)) {
+			return fmt.Errorf("unexpected source activity: %v %v", pending, err)
+		}
+		if mixed {
+			running, queued := state.ActivityInfos[6], state.ActivityInfos[7]
+			if running.GetActivityId() != run.RunId+"-running" || running.StartedEventId != server.TransientEventID || running.Attempt != 1 || running.RetryLastFailure != nil || !proto.Equal(running.LastHeartbeatDetails, activityBeat(run, 6)) ||
+				queued.GetActivityId() != run.RunId+"-queued" || queued.Attempt != 1 || queued.StartedEventId != 0 || queued.LastHeartbeatDetails != nil || queued.RetryLastFailure != nil {
+				return fmt.Errorf("unexpected mixed progress: %v", state.ActivityInfos)
+			}
+		}
+		fmt.Printf("source pending activities: %v\n", state.ActivityInfos)
+		activityRuns[run.RunId] = true
+		if err := observeActivities(); err != nil {
+			return err
+		}
+		peers := os.Getenv("RESTORE_RUST_PEERS")
+		rustReceiver := peers == "receiver" || peers == "sender-rust"
+		if rustReceiver {
+			mutations := map[string]func(*pb.WorkflowMutableState){
+				"batch":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].ScheduledEventBatchId++ },
+				"started": func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].StartedEventId = 6 },
+				"attempt": func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].Attempt = 4 },
+				"extra":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[9] = bad.ActivityInfos[5] },
+				"queue":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].TaskQueue += "-wrong" },
+				"beat": func(bad *pb.WorkflowMutableState) {
+					bad.ActivityInfos[5].LastHeartbeatUpdateTime = bad.ActivityInfos[5].FirstScheduledTime
+					if backoff {
+						bad.ActivityInfos[5].LastHeartbeatUpdateTime = bad.ActivityInfos[5].ScheduledTime
+					}
+				},
+			}
+			if backoff {
+				mutations["timer"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].TimerTaskStatus |= 1 }
+				mutations["failure"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].RetryLastFailure = nil }
+				mutations["request"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].RequestId = uuid.NewString() }
+			}
+			if mixed {
+				mutations["missing"] = func(bad *pb.WorkflowMutableState) { delete(bad.ActivityInfos, 6) }
+				mutations["duplicate"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[7].ActivityId = pending.ActivityId }
+				mutations["queued"] = func(bad *pb.WorkflowMutableState) {
+					bad.ActivityInfos[7].LastHeartbeatDetails = pending.LastHeartbeatDetails
+				}
+			}
+			if cancelActivity {
+				mutations["cancel flag"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].CancelRequested = false }
+				mutations["cancel id"] = func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].CancelRequestId-- }
+			}
+			for label, mutate := range mutations {
+				bad := proto.Clone(state).(*pb.WorkflowMutableState)
+				mutate(bad)
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected activity %s rejection: %v", label, err)
+				}
+				if rows, err := snapshotStorage(ctx, ns, run); err != nil || rows != "" {
+					return fmt.Errorf("activity %s rejection published rows %q: %v", label, rows, err)
+				}
+			}
+		}
+		before := relay.stateReads.Load()
+		for replay := range 2 {
+			if replay == 1 && rustReceiver {
+				bad := proto.Clone(state).(*pb.WorkflowMutableState)
+				if cancelActivity {
+					bad.ActivityInfos[5].CancelRequested = false
+					bad.ActivityInfos[5].CancelRequestId = 0
+				} else if mixed {
+					bad.ActivityInfos[6].LastHeartbeatDetails = pending.LastHeartbeatDetails
+				} else {
+					bad.ActivityInfos[5].ActivityId = uuid.NewString()
+				}
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected changed activity replay rejection: %v", err)
+				}
+			}
+			if err := send(state); err != nil {
+				return err
+			}
+			if err := verify(run, events, 1); err != nil {
+				return err
+			}
+			stored, err := read(ctx, target, run)
+			if err != nil || stored.GetExecutionInfo().GetActivityCount() != int64(count) || len(stored.ActivityInfos) != count || relay.stateReads.Load() != before+1 {
+				return fmt.Errorf("activity replay mismatch: %v want %v: %v", stored.GetActivityInfos(), state.ActivityInfos, err)
+			}
+			for id, expected := range state.ActivityInfos {
+				if !proto.Equal(stored.ActivityInfos[id], expected) {
+					return fmt.Errorf("activity %d: got %v want %v", id, stored.ActivityInfos[id], expected)
+				}
+			}
+		}
+		return checkActivities()
+	}
 	outgoingUnlimited := tail == "signal-unlimited"
 	outgoingTimeout := tail == "signal-timeout"
+	outgoingCron := tail == "signal-cron-mixed" || tail == "signal-cron-result-timeout"
+	holdTransfers := outgoingTimeout || tail == "signal-cron-result-timeout"
+	if outgoingCron {
+		tail = strings.TrimPrefix(tail, "signal-")
+	}
 	outgoingRetry := tail == "signal-retry" || outgoingUnlimited
-	outgoingChain := tail == "signal-continued" || outgoingRetry || outgoingTimeout
+	outgoingChain := tail == "signal-continued" || outgoingRetry || outgoingTimeout || outgoingCron
 	standalone := tail == "signal-outgoing" || tail == "signal-mixed" || tail == "signal-failed"
 	var destination *common.WorkflowExecution
 	var initialDestination *history.History
@@ -196,7 +357,7 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 			return err
 		}
 	}
-	if outgoingTimeout {
+	if holdTransfers {
 		runID, err := uuid.Parse(destination.RunId)
 		if err != nil {
 			return err
@@ -423,7 +584,7 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 	cancellation := parentClose || tail == "external-canceled-tail" || tail == "requested-canceled-tail" || tail == "canceled-tail"
 	includeRoot := (cancellation && !retryChild && !cronChild) || tail == "terminated-tail" || tail == "timeout-root" || (expiry && tail != "cutoff-continue")
 	signalChain := tail == "signal-tail" || tail == "signal-workflow-tail" || tail == "signal-pending-tail"
-	focusedTail := outgoingChain || cron || expiry || includeRoot || retryChild || signalChain || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
+	focusedTail := activityChain || outgoingChain || cron || expiry || includeRoot || retryChild || signalChain || tail == "delayed-terminated-tail" || tail == "failed-tail" || tail == "timeout-tail" || tail == "timeout-retry" || tail == "timeout-exhausted"
 	var takeover []func() error
 	rootSizes := []int{1, 2, 3, 7, 17}
 	signaled := tail == "signal"
@@ -560,6 +721,12 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 		scenarios = append(scenarios, delivery{"continue", []int{0}})
 	}
 	outgoingIDs := map[uuid.UUID]string{}
+	activityRequests := map[string]string{}
+	if activityChain {
+		if err := observeActivities(); err != nil {
+			return err
+		}
+	}
 	for _, scenario := range scenarios {
 		kind := scenario.kind
 		if focusedTail {
@@ -589,7 +756,21 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 			return err
 		}
 		last := chain[len(chain)-1].run
-		checkSignals := func(item *snapshotRun, state *pb.WorkflowMutableState) error {
+		checkProgress := func(item *snapshotRun, state *pb.WorkflowMutableState) error {
+			if activityChain {
+				row := state.GetActivityInfos()[5]
+				if state.GetExecutionInfo().GetActivityCount() != 1 || len(state.ActivityInfos) != 1 || row.GetActivityId() != item.run.WorkflowId || row.ScheduledEventId != 5 || row.ScheduledEventBatchId != 4 ||
+					row.StartedEventId != server.TransientEventID || row.Attempt != 1 || row.RequestId == "" || row.CancelRequested || row.RetryLastFailure != nil || row.LastHeartbeatUpdateTime == nil ||
+					!proto.Equal(row.LastHeartbeatDetails, activityBeat(item.run, 1)) || !proto.Equal(row, item.state.ActivityInfos[5]) {
+					return fmt.Errorf("activity progress mismatch for %s: %v", item.run.RunId, row)
+				}
+				if owner := activityRequests[row.RequestId]; owner != "" && owner != item.run.RunId {
+					return fmt.Errorf("activity request reused by %s and %s", owner, item.run.RunId)
+				}
+				activityRequests[row.RequestId] = item.run.RunId
+				activityRuns[item.run.RunId] = true
+				return nil
+			}
 			if outgoingChain {
 				pending := state.GetSignalInfos()[5]
 				if outgoingRetry || (outgoingTimeout && len(chain) > 1) {
@@ -649,7 +830,7 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 			if err != nil {
 				return err
 			}
-			if err := checkSignals(item, item.state); err != nil {
+			if err := checkProgress(item, item.state); err != nil {
 				return err
 			}
 			if outgoingChain {
@@ -689,7 +870,7 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 				if err != nil {
 					return err
 				}
-				if err := checkSignals(item, stored); err != nil {
+				if err := checkProgress(item, stored); err != nil {
 					return err
 				}
 				if item.branches == nil {
@@ -700,6 +881,14 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 				if relay.stateReads.Load() != before+1 {
 					return fmt.Errorf("unexpected %s backfill count", kind)
 				}
+			}
+		}
+		peers := os.Getenv("RESTORE_RUST_PEERS")
+		if activityChain && (peers == "receiver" || peers == "sender-rust") {
+			bad := proto.Clone(chain[0].state).(*pb.WorkflowMutableState)
+			bad.ActivityInfos[5].LastHeartbeatDetails = chain[1].state.ActivityInfos[5].LastHeartbeatDetails
+			if err := send(bad); status.Code(err) != codes.InvalidArgument {
+				return fmt.Errorf("expected cross-run heartbeat rejection: %v", err)
 			}
 		}
 		check := func() error {
@@ -718,7 +907,7 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 				if err != nil || got.ExecutionInfo.FirstExecutionRunId != chain[0].run.RunId || got.ExecutionInfo.NewExecutionRunId != item.state.ExecutionInfo.NewExecutionRunId {
 					return fmt.Errorf("%s persisted links: %v", kind, err)
 				}
-				if err := checkSignals(item, got); err != nil {
+				if err := checkProgress(item, got); err != nil {
 					return err
 				}
 				if !proto.Equal(item.branches, got.ExecutionInfo.VersionHistories) || got.ExecutionInfo.Attempt != item.state.ExecutionInfo.Attempt {
@@ -814,8 +1003,14 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 		if relay.stateReads.Load() != baseReads+wantReads {
 			return fmt.Errorf("unexpected %s history reads %d", tail, relay.stateReads.Load()-baseReads)
 		}
+		if activityChain {
+			if len(activityRequests) != int(wantReads) {
+				return fmt.Errorf("unexpected activity request count %d", len(activityRequests))
+			}
+			return checkActivities()
+		}
 		if outgoingChain {
-			if outgoingTimeout {
+			if holdTransfers {
 				rows, err := activeDB.sql(ctx, `SELECT encode(data,'hex') FROM held_signals`)
 				if err != nil {
 					return err
@@ -1683,6 +1878,28 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) || len(task.GetTaskToken()) == 0 {
 			return nil, fmt.Errorf("%s poll %v: %v", kind, item.run, err)
 		}
+		if kind == "continue-activity-chain" {
+			attrs := &command.ScheduleActivityTaskCommandAttributes{
+				ActivityId: item.run.WorkflowId, ActivityType: &common.ActivityType{Name: "pending"}, TaskQueue: req.TaskQueue,
+				StartToCloseTimeout: durationpb.New(10 * time.Second), ScheduleToCloseTimeout: durationpb.New(time.Minute),
+				RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: 3},
+			}
+			schedule := &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs}}
+			if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: []*command.Command{schedule}, ForceCreateNewWorkflowTask: true}); err != nil {
+				return nil, err
+			}
+			poll, err := active.workflow.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+			if err != nil || !proto.Equal(poll.GetWorkflowExecution(), item.run) || poll.ActivityId != item.run.WorkflowId || poll.HeartbeatDetails != nil {
+				return nil, fmt.Errorf("activity chain poll: %v %v", poll, err)
+			}
+			if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: poll.TaskToken, Identity: req.Identity, Details: activityBeat(item.run, 1)}); err != nil {
+				return nil, err
+			}
+			task, err = active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+			if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) {
+				return nil, fmt.Errorf("activity chain close poll: %v", err)
+			}
+		}
 		var outcome *command.Command
 		switch {
 		case index == size-1 && (requested || kind == "continue-canceled" || cron):
@@ -1769,6 +1986,9 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 		item.events, err = fullLocalHistory(ctx, active.workflow, name, item.run)
 		count := 5 + len(signals)
+		if kind == "continue-activity-chain" {
+			count = 9
+		}
 		if destination != nil {
 			count++
 			if err != nil || len(item.events.GetEvents()) != count {
@@ -1876,7 +2096,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			}
 		} else if requested || kind == "continue-canceled" || cron {
 			closed := closeEvent.GetWorkflowExecutionCanceledEventAttributes()
-			if closed.GetWorkflowTaskCompletedEventId() != int64(count-1) || !proto.Equal(closed.GetDetails(), successorInput()) {
+			completion := int64(count - 1)
+			if destination != nil {
+				completion = 4
+			}
+			if closed.GetWorkflowTaskCompletedEventId() != completion || !proto.Equal(closed.GetDetails(), successorInput()) {
 				return nil, fmt.Errorf("unexpected canceled terminal event %v", closeEvent)
 			}
 		} else if kind == "continue-failed" {
@@ -1970,6 +2194,105 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 	}
 	return chain, nil
+}
+
+func activityBeat(run *common.WorkflowExecution, attempt int32) *common.Payloads {
+	return &common.Payloads{Payloads: []*common.Payload{{Data: []byte(fmt.Sprintf("%s:%d", run.RunId, attempt))}}}
+}
+
+func closedActivitySnapshot(ctx context.Context, active *restoreCluster, name, ns string, attempts int32, backoff bool, count int, cancelActivity bool) (*common.WorkflowExecution, *history.History, error) {
+	req := smokeStartRequest(name)
+	req.WorkflowId = shardOnePrefixed(ns, "activity-snapshot-")
+	started, err := active.workflow.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+	task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+	if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) {
+		return nil, nil, fmt.Errorf("activity sender poll: %v", err)
+	}
+	attrs := &command.ScheduleActivityTaskCommandAttributes{
+		ActivityId: run.RunId, ActivityType: &common.ActivityType{Name: "pending"}, TaskQueue: req.TaskQueue,
+		StartToCloseTimeout: durationpb.New(10 * time.Second), ScheduleToCloseTimeout: durationpb.New(time.Minute),
+		RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: 3},
+	}
+	commands := []*command.Command{
+		{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs}},
+		{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}},
+	}
+	if attempts > 0 {
+		commands = commands[:1]
+	}
+	if backoff {
+		attrs.RetryPolicy.InitialInterval = durationpb.New(15 * time.Second)
+	}
+	if count == 3 {
+		for _, suffix := range []string{"-running", "-queued"} {
+			extra := proto.Clone(commands[0]).(*command.Command)
+			schedule := extra.GetScheduleActivityTaskCommandAttributes()
+			schedule.ActivityId += suffix
+			schedule.TaskQueue.Name += suffix
+			commands = append(commands, extra)
+		}
+	}
+	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: commands, ForceCreateNewWorkflowTask: cancelActivity}); err != nil {
+		return nil, nil, err
+	}
+	for attempt := int32(1); attempt <= attempts; attempt++ {
+		poll, err := active.workflow.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+		if err != nil || !proto.Equal(poll.GetWorkflowExecution(), run) || poll.Attempt != attempt || (attempt > 1 && !proto.Equal(poll.HeartbeatDetails, activityBeat(run, attempt-1))) {
+			return nil, nil, fmt.Errorf("activity poll %d: %v %v", attempt, poll, err)
+		}
+		if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: poll.TaskToken, Identity: req.Identity, Details: activityBeat(run, attempt)}); err != nil {
+			return nil, nil, err
+		}
+		if attempt < attempts || backoff {
+			reason := &failure.Failure{Message: run.RunId, FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}
+			if _, err := active.workflow.RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: name, TaskToken: poll.TaskToken, Identity: req.Identity, Failure: reason}); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	if count == 3 {
+		queue := commands[1].GetScheduleActivityTaskCommandAttributes().TaskQueue
+		poll, err := active.workflow.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: queue, Identity: req.Identity})
+		if err != nil || !proto.Equal(poll.GetWorkflowExecution(), run) || poll.ActivityId != run.RunId+"-running" {
+			return nil, nil, fmt.Errorf("mixed activity poll: %v %v", poll, err)
+		}
+		if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: poll.TaskToken, Identity: req.Identity, Details: activityBeat(run, 6)}); err != nil {
+			return nil, nil, err
+		}
+	}
+	if cancelActivity {
+		next, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+		if err != nil || !proto.Equal(next.GetWorkflowExecution(), run) {
+			return nil, nil, fmt.Errorf("cancel activity workflow poll: %v", err)
+		}
+		finish := []*command.Command{
+			{CommandType: enums.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK, Attributes: &command.Command_RequestCancelActivityTaskCommandAttributes{RequestCancelActivityTaskCommandAttributes: &command.RequestCancelActivityTaskCommandAttributes{ScheduledEventId: 5}}},
+			{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}},
+		}
+		if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: next.TaskToken, Identity: req.Identity, Commands: finish}); err != nil {
+			return nil, nil, err
+		}
+		events, err := fullLocalHistory(ctx, active.workflow, name, run)
+		if err != nil || len(events.GetEvents()) != 10 || events.Events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != run.RunId ||
+			events.Events[8].GetActivityTaskCancelRequestedEventAttributes().GetScheduledEventId() != 5 || events.Events[8].GetActivityTaskCancelRequestedEventAttributes().GetWorkflowTaskCompletedEventId() != 8 || events.Events[9].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 8 {
+			return nil, nil, fmt.Errorf("unexpected activity cancellation history: %v %v", events, err)
+		}
+		return run, events, nil
+	} else if attempts > 0 {
+		if _, err := active.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Identity: req.Identity}); err != nil {
+			return nil, nil, err
+		}
+	}
+	events, err := fullLocalHistory(ctx, active.workflow, name, run)
+	if err != nil || len(events.GetEvents()) != 5+count || events.Events[4].GetActivityTaskScheduledEventAttributes().GetActivityId() != run.RunId ||
+		(attempts == 0 && events.Events[5].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4) || (attempts > 0 && events.Events[4+count].GetWorkflowExecutionTerminatedEventAttributes() == nil) {
+		return nil, nil, fmt.Errorf("unexpected closed activity history: %v %v", events, err)
+	}
+	return run, events, nil
 }
 
 func pendingWorkflowSignal(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns string, target *common.WorkflowExecution) (*hs.SignalWorkflowExecutionRequest, error) {

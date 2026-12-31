@@ -399,3 +399,17 @@ two waiters survived restart unchanged, and tick four added a third with
 one action remaining. Both reported `queued=3 selected=1 discarded=2 skipped=0`.
 Only the oldest waiter ran after the leader. Tick five retained exactly two
 completed executions, no waiters, zero remaining actions and two token increments.
+
+`scheduler_timer_all_mixed` uses the same excess-waiter fixture with Go→Rust
+and Rust→Go candidates against Go→Go. The saved pre-swap FIFO head must be
+the only waiter that obtains a run ID, both after release and after the
+exhausted wake. The five-minute scenario timeout covers both real-time
+sequences; the restart-only selector and production guards are unchanged.
+
+[Focused Actions run 52880727217](https://github.com/auenkr/temporal-rs/actions/runs/52880727217)
+passed on `932274adf` (PostgreSQL, one iteration). Go→Rust and Rust→Go
+matched Go→Go. Both waiters survived takeover unchanged; tick four added
+a third with one action remaining. The original FIFO head ran once and
+both excess requests were discarded without overlap skips. Tick five
+confirmed zero budget, two token increments, no queued work and exactly
+two distinct completed executions. No Rust or production changes were needed.

@@ -198,3 +198,26 @@ at `d190148b7` passed 25 Rust tests and all eight paired jobs. Each peer
 combination preserved 22 original unlimited-retry UUIDs and five timeout
 UUIDs, with correct ownership after duplicate and stale replay. No standby
 signal transfer, standby destination or active destination change occurred.
+
+## Recurring cron senders
+
+`cancellation=signal-cron` exercises success → application failure → worker
+cancellation and success → run timeout → worker cancellation. Every run
+initiates at 5 and closes at 6. Only the timeout case holds active transfers
+as described above. The next cron start keeps the last successful result and
+the intervening failure. Require the matching schedule, links, cron initiator,
+attempt one and positive backoff. Child runs and combined retry policies are
+not enabled for this outgoing layout.
+
+[Initial comparison](https://github.com/auenkr/temporal-rs/actions/runs/52882371703)
+passed both Go receiver cases but Rust treated event 3 of a six-event
+canceled tail as a cancellation request. Check the event type: with an
+outgoing signal, event 3 starts the task and 4 completes it. The worker
+can cancel at 6 without a separate cancellation request.
+
+[Focused run 52883337476](https://github.com/auenkr/temporal-rs/actions/runs/52883337476)
+at `d994c00fd` passed 26 Rust tests and eight paired jobs. All four Go/Rust
+combinations verified all six delivery orders for each chain, 18 original
+UUIDs per case, exact history and terminal ownership through duplicate and
+stale replay. No standby signal task or destination appeared and the active
+destination history remained unchanged.
