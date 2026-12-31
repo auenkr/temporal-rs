@@ -4,14 +4,16 @@ mod discovery;
 pub use discovery::VersionDiscovery;
 use temporal_proto::temporal::{
     api::deployment::v1::WorkerDeploymentVersionInfo,
-    server::api::deployment::v1::{
-        DescribeVersionFromWorkerDeploymentActivityArgs as DescribeArgs,
-        DescribeVersionFromWorkerDeploymentActivityResult as DescribeResult,
-        IsVersionMissingTaskQueuesArgs as MissingArgs,
-        IsVersionMissingTaskQueuesResult as MissingResult,
+    server::api::{
+        deployment::v1::{
+            DescribeVersionFromWorkerDeploymentActivityArgs as DescribeArgs,
+            DescribeVersionFromWorkerDeploymentActivityResult as DescribeResult,
+            IsVersionMissingTaskQueuesArgs as MissingArgs,
+            IsVersionMissingTaskQueuesResult as MissingResult,
+        },
+        matchingservice::v1::matching_service_server::MatchingService,
     },
 };
-use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService;
 use temporal_workflow::ActivityContext;
 
 #[async_trait::async_trait]
