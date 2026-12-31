@@ -15,3 +15,8 @@ visibility token previously required LastCloseTime and LastRunID exactly.
 The decoder now also accepts lastCloseTime and lastRunId or lastRunID,
 while keeping the canonical Go spelling on output. This covers selected
 aliases, not arbitrary case folding or a snapshot of concurrent writes.
+
+[Run 53038200978](https://github.com/auenkr/temporal-rs/actions/runs/53038200978)
+passed at ab29ec7e0, including mixed_visibility_resume and pinned Go
+readback. The test helper needs an explicit &[u8] parameter so each
+temporary token is borrowed only for its own call (E0597 in 53037926259).
