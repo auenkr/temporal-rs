@@ -328,8 +328,9 @@ impl WorkflowApi {
             match admit(state, registry, &events, id, request).await {
                 Ok(admitted) => admitted,
                 Err(error) => {
-                    // Any other error drops the workflow from the cache, and its updates with it.
-                    if is_concurrent_limit(&error) {
+                    // Keep existing waiters only on a clean run. A new start is still
+                    // dirty and must be discarded without masking the limit error.
+                    if is_concurrent_limit(&error) && !state.is_dirty() {
                         lease.release()?;
                     }
                     return Err(error);
