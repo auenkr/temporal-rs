@@ -461,7 +461,7 @@ impl Store for SqlStore {
                 run_id: last.run_id.clone(),
                 query_time: Some(query_time),
             }
-            .to_bytes(),
+            .to_bytes()?,
             _ => Vec::new(),
         };
         Ok(Page {
