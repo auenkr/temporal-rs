@@ -78,3 +78,33 @@ It does not measure remote activity retries or process crash durability.
 Use a named activity function. [The initial fixture](https://github.com/auenkr/temporal-rs/actions/runs/52975888484)
 produced different compiler-generated closure names in live execution and
 SDK replay, causing TMPRL1100 in every pairing.
+
+## Effects without activity retries across demotion
+
+Select `timer-effects`. [Actions run 52978252623](https://github.com/auenkr/temporal-rs/actions/runs/52978252623)
+at 87c5a6711 passed both timings in all four History pairings and 27
+focused Rust tests. Both SDK workers use maximum attempts 1.
+
+* `timer-before` waits for the v1 effect and holds its completion RPC
+  until both clusters confirm demotion.
+* `timer-inflight` waits for entry into the v1 local activity, verifies
+  the append log is absent after demotion, then permits the write.
+
+In each case v1 had started its workflow task and callback before losing
+ownership. Both stale completion submissions failed. A new task start
+on an untouched execution on the same shard returned FailedPrecondition
+on the demoted History service and left its two-event history intact.
+The observed duplicate came from already-started work plus the promoted
+worker's own first attempt. Each append log contained v1 attempt 1 then
+v2 attempt 1. Both peers converged automatically on the same 11 events
+with one timer firing, one local activity marker and result v2 attempt 1.
+SDK replay made no further call.
+
+The driver waits for the v1 worker process to exit before launching v2.
+The effect fixture syncs a complete temporary file, publishes it under
+the run/timer key with a no-overwrite hard link and syncs the directory.
+The same inode and v1 value survive worker replacement. This demonstrates
+process-independent deduplication on shared storage. It also shows why a
+first-writer key alone cannot ensure that the winning owner wrote the
+effect. No host failure, remote activity dispatch or downstream fencing
+service was tested.
