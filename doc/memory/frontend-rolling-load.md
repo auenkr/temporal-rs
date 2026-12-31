@@ -73,3 +73,74 @@ actual readiness, so compare rates and distributions rather than totals.
 One run with a development build cannot attribute the latency difference
 to implementation alone. This check leaves failures during an individual
 RPC, production routing infrastructure and higher concurrency untested.
+
+## Repeated higher concurrency
+
+Set the Frontend rolling load workflow's repeated input to true. The
+original mode remains the manual default. Revision 9276c2f39 uses a
+single runner and the same two binaries throughout four sequential
+pairs. Each trial gets a fresh database pair, namespace and processes.
+The middle listeners run Go then Rust in pairs a and c, Rust then Go
+in pairs b and d. All other service roles remain Go.
+
+Schedule 480 starts at 125 ms intervals over 60 seconds. The target
+handoffs are 12.0625 and 42.0625 seconds from the launch origin. Fail
+if the first switch exceeds 12.25 s or the second exceeds 42.25 s.
+The candidate and rollback pollers start about one second before
+their respective switches. Server history start and completion times
+give peak concurrency with half-open intervals. Require at least 60
+open executions. Preserve the result, history, visibility, duplicate
+and launch-lag gates from the lower rate.
+
+For a matched p95 use zero-based launch slots 72 through 295 inclusive.
+Their first signals are due about 13–40.875 s after origin, allowing
+margin at both ends of the candidate window. Require all 224 first
+signals to use the candidate. The nearest-rank p95 is entry 213 in
+ascending order. Per-pair p95.json records both values and Rust minus
+Go in microseconds. Full phase logs also include the boundary calls.
+The matched comparison excludes repeated submissions. Each successful
+arm must still reconcile every replay to one durable signal.
+
+[First high-load run 52953473897](https://github.com/auenkr/temporal-rs/actions/runs/52953473897)
+reached the final visibility scan in all eight trials after checking
+all results and histories. Each scan failed with “namespace rate limit
+exceeded”. The 480-run sample requires 20 pages of 25 rows, while Go's
+frontend.namespaceRPS.visibility defaults to 10. Commit d9cbe8fd3
+waits 125 ms between pages only after load and history verification.
+The server limit, launch cadence, page size and assertions are unchanged.
+Exclude the first run from the paired results because its reconciliation
+did not finish.
+
+### Paired results
+
+[Actions 52956265832](https://github.com/auenkr/temporal-rs/actions/runs/52956265832)
+passed at d9cbe8fd3. [Artifact 18327367627](https://github.com/auenkr/temporal-rs/actions/runs/52956265832/artifacts/18327367627)
+includes all eight ledgers, service logs and four matched comparisons.
+All trials reached 65 open workflows. Maximum recorded launch lag was
+1 ms. All 16 switches occurred within 1 ms of their targets. Each had
+32 open starts first signaled through the next listener, plus 12 signals
+acknowledged before the switch and replayed afterward.
+
+| Pair | First listener tested | Go p95 ms | Rust p95 ms | Rust minus Go ms |
+| --- | --- | ---: | ---: | ---: |
+| a | Go | 8.097 | 12.987 | 4.890 |
+| b | Rust | 8.556 | 12.700 | 4.144 |
+| c | Go | 8.692 | 13.380 | 4.688 |
+| d | Rust | 8.734 | 13.905 | 5.171 |
+
+The median of the four matched p95s was 8.624 ms for Go and 13.184 ms
+for Rust. The median of the paired differences was 4.789 ms. Using
+all 240 first signals per candidate phase, including the edges, also
+gave higher Rust p95 in every pair (12.339–13.806 ms versus
+8.362–8.752 ms). After Rust rollback the 175 first signals per trial
+had Go p95 of 8.805–10.032 ms.
+
+All 3,840 starts, 3,840 initial signals and 3,840 replay submissions
+returned successfully to the client. All 3,840 independent histories
+and visibility rows reconciled, with exactly one signal, timer fire and
+completion per run. No lost work or duplicate executions were observed.
+The SDK can retry internally. These counts describe final call outcomes.
+The four pairs share one runner, pinned Go History and Matching and a
+development Rust build. They establish a repeatable latency difference
+under this fixture, without isolating its cause or predicting production
+latency.
