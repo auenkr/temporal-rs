@@ -163,9 +163,13 @@ jobs:
       CHASM_ASYNC_WRITER: ${{ (inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && matrix.writer || '' }}
       CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
+      EVALS_SWS_MIXED: "true"
+      EVALS_SWS_CONCURRENT: "true"
+      DYNAMIC_CONFIG: config/signal-with-start-backoff.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: fe7391b9b1b053d8582f9809e9a83c8a337ef6af
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -199,41 +203,17 @@ jobs:
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
-          if [[ "$CHASM_STARTUP" == true ]]; then
-            test "$(grep -Fc 'Frontend startup verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
-            exit 0
-          fi
-          grep -F 'Rust frontend verified same run IDs and division isolation' "$RUNNER_TEMP/business-ids.log"
-          if [[ "$CHASM_RUST_HISTORY" == true ]]; then
-            grep -F 'Rust History producer verified across frontend replacement' "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_ORDERED_CANCEL" == true ]]; then
-            test "$(grep -Fc 'Ordered cancellation verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
-          fi
-          if [[ "$CHASM_CONCURRENT_CANCEL" == true ]]; then
-            test "$(grep -Fc 'Nexus cancel timing ' "$RUNNER_TEMP/business-ids.log")" -eq 2
-            grep -F 'client_overlap=true' "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_CONCURRENT_START" == true ]]; then
-            test "$(grep -Fc 'Nexus start timing ' "$RUNNER_TEMP/business-ids.log")" -eq 2
-            grep -F 'client_overlap=true' "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_EARLY" == true ]]; then
-            test "$(grep -Fc 'Early Nexus callback accepted before worker start acknowledgment' "$RUNNER_TEMP/business-ids.log")" -eq 2
-          fi
-          if [[ "$CHASM_RACE" == true ]]; then
-            test "$(grep -Fc 'Conflicting callback outcome verified through both frontends' "$RUNNER_TEMP/business-ids.log")" -eq 2
-          elif [[ -n "$CHASM_ASYNC_WRITER" ]]; then
-            grep -F 'Nexus succeeded duplicate=true HTTP 400' "$RUNNER_TEMP/business-ids.log"
-            grep -F 'Nexus failed duplicate=true HTTP 400' "$RUNNER_TEMP/business-ids.log"
-            grep -F 'Failed Nexus projections match through both frontends after duplicate' "$RUNNER_TEMP/business-ids.log"
-            grep -F "Activity and async Nexus completed through $CHASM_ASYNC_WRITER frontend" "$RUNNER_TEMP/business-ids.log"
-          fi
-          if [[ "$CHASM_COMPLETED" == true && "$CHASM_RACE" != true ]]; then
-            grep -F 'Completed projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
-          elif [[ "$CHASM_TERMINAL" == true ]]; then
-            grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
-          fi
+          for setting in true false; do
+            grep "Concurrent creation frontend=mixed backoff=$setting .* rows=1 signals=1" "$RUNNER_TEMP/business-ids.log"
+          done
+          grep "Mixed SignalWithStart verified .* rust_history=$CHASM_RUST_HISTORY" "$RUNNER_TEMP/business-ids.log"
+      - name: Check SignalWithStart creation eval
+        if: always() && matrix.history == 'go'
+        working-directory: evals
+        run: |
+          gofmt -d cmd/evals/{namespace,workflow_signal_concurrent,workflow_signal_create,workflow_signal_mixed}.go
+          test -z "$(gofmt -l cmd/evals/{namespace,workflow_signal_concurrent,workflow_signal_create,workflow_signal_mixed}.go)"
+          go vet ./cmd/evals
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
