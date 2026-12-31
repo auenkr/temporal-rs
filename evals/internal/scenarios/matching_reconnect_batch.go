@@ -25,21 +25,15 @@ const (
 
 type reconnectBatch struct {
 	*reconnectProbe
-	runs []client.WorkflowRun
-	rows string
+	runs    []client.WorkflowRun
+	rows    string
+	cleanup *cleanupProbe
 }
 
 func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error) {
 	b := &reconnectBatch{reconnectProbe: p}
-	for range batchTasks {
-		id := uuid.NewString()
-		run, err := p.env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-			ID: id, TaskQueue: p.queue, WorkflowTaskTimeout: lostTaskTimeout, WorkflowExecutionTimeout: 5 * time.Minute,
-		}, completeWorkflow, id)
-		if err != nil {
-			return nil, err
-		}
-		b.runs = append(b.runs, run)
+	if err := b.appendRuns(ctx, batchTasks); err != nil {
+		return nil, err
 	}
 	seen := make(map[string]string)
 	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -48,6 +42,12 @@ func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error
 		rows, err := matchingRowsForLayout(bounded, p.ns, p.queue, b.runs, seen, true)
 		if err == nil {
 			b.rows = rows
+			if os.Getenv("MATCHING_RECONNECT_CLEANUP") == "true" {
+				b.cleanup = &cleanupProbe{known: seen}
+				if err := b.checkAck(ctx, "preload", 0, 1); err != nil {
+					return nil, err
+				}
+			}
 			return b, nil
 		}
 		if !errors.Is(err, errPendingDispatch) {
@@ -59,6 +59,20 @@ func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+}
+
+func (b *reconnectBatch) appendRuns(ctx context.Context, count int) error {
+	for range count {
+		id := uuid.NewString()
+		run, err := b.env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+			ID: id, TaskQueue: b.queue, WorkflowTaskTimeout: lostTaskTimeout, WorkflowExecutionTimeout: 5 * time.Minute,
+		}, completeWorkflow, id)
+		if err != nil {
+			return err
+		}
+		b.runs = append(b.runs, run)
+	}
+	return nil
 }
 
 func (b *reconnectBatch) poll(ctx context.Context, svc matching.MatchingServiceClient, queue, identity string) (*matching.PollWorkflowTaskQueueResponse, time.Duration, error) {
@@ -86,7 +100,14 @@ func (b *reconnectBatch) drain(ctx context.Context, child matching.MatchingServi
 	if err != nil || rows != b.rows {
 		return fmt.Errorf("%s persisted root batch changed across replacement: %v", pair, err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	budget := 45 * time.Second
+	if b.cleanup != nil {
+		if err := b.checkAck(ctx, "rejoined", 0, 1); err != nil {
+			return err
+		}
+		budget += 2 * cleanupPause
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	type receipt struct {
 		worker string
@@ -100,8 +121,14 @@ func (b *reconnectBatch) drain(ctx context.Context, child matching.MatchingServi
 	}
 	// Reserve one slot per expected receipt. An empty OK retries the same
 	// slot, so a fast worker cannot leave a slower one polling past drain.
-	for wave := range batchTasks / batchPollers {
-		for i := range batchPollers {
+	for wave := 0; len(pending) > 0; wave++ {
+		if b.cleanup != nil && len(pending) == 1 {
+			if err := waitForGCInterval(ctx); err != nil {
+				return err
+			}
+		}
+		width := min(batchPollers, len(pending))
+		for i := range width {
 			go func() {
 				worker := fmt.Sprintf("batch-%d", i)
 				for attempt := 1; ; attempt++ {
@@ -118,7 +145,7 @@ func (b *reconnectBatch) drain(ctx context.Context, child matching.MatchingServi
 				}
 			}()
 		}
-		for range batchPollers {
+		for range width {
 			r := <-out
 			if r.err != nil {
 				return r.err
@@ -140,9 +167,14 @@ func (b *reconnectBatch) drain(ctx context.Context, child matching.MatchingServi
 				return err
 			}
 		}
+		if b.cleanup != nil {
+			if err := b.afterWave(ctx, wave, pending); err != nil {
+				return err
+			}
+		}
 	}
-	if len(pending) != 0 {
-		return fmt.Errorf("%d missing receipts", len(pending))
+	if len(b.runs) != batchTasks && b.cleanup == nil || b.cleanup != nil && len(b.runs) != batchTasks+refillTasks {
+		return fmt.Errorf("unexpected batch size %d", len(b.runs))
 	}
 	fmt.Printf("batch drain pair=%s trial=%s receipts=%d since_join_ms=%d\n", pair, os.Getenv("MATCHING_RECONNECT_TRIAL"), len(b.runs), time.Since(joined).Milliseconds())
 	return nil
@@ -182,6 +214,11 @@ func (b *reconnectBatch) verifyRestart(ctx context.Context, root matching.Matchi
 			if err := b.env.wantEvents(ctx, run, event, 1); err != nil {
 				return fmt.Errorf("%s workflow %s: %w", pair, run.GetID(), err)
 			}
+		}
+	}
+	if b.cleanup != nil {
+		if err := b.checkFinalSQL(ctx, "restarted"); err != nil {
+			return err
 		}
 	}
 	fmt.Printf("batch restart pair=%s trial=%s empty_ms=%d backlog=0 histories=%d\n", pair, os.Getenv("MATCHING_RECONNECT_TRIAL"), elapsed.Milliseconds(), len(b.runs))

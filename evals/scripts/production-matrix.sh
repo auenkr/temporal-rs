@@ -231,7 +231,7 @@ if [[ ( ${EVALS_SCENARIO:-} == history_handoff || ${EVALS_SCENARIO:-} == history
   exit 0
 fi
 if [[ ${EVALS_SCENARIO:-} == matching_eviction && ${MATCHING_POLL_METRICS:-} == true && ${MATCHING_RECONNECT_TRIAL:-} == 1 ]]; then
-  [[ $GITHUB_ACTIONS == true && $SQL_HOST == 127.0.0.1 && ( ( $ITERATIONS == 2 && ${MATCHING_RECONNECT_BACKLOG:-} == true ) || $ITERATIONS == 4 || ( $ITERATIONS == 3 && ${MATCHING_RECONNECT_DIRECT:-} == true ) ) ]]
+  [[ $GITHUB_ACTIONS == true && $SQL_HOST == 127.0.0.1 && ( ( $ITERATIONS == 1 && ${MATCHING_RECONNECT_CLEANUP:-} == true && ${MATCHING_RECONNECT_BACKLOG:-} == true ) || ( $ITERATIONS == 2 && ${MATCHING_RECONNECT_BACKLOG:-} == true ) || $ITERATIONS == 4 || ( $ITERATIONS == 3 && ${MATCHING_RECONNECT_DIRECT:-} == true ) ) ]]
   # The workflow already ran the first Go/Go control. Each additional trial
   # starts fresh processes and storage, and compares against its own Go pair.
   for ((trial=1; trial<=ITERATIONS; trial++)); do
