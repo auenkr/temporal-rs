@@ -1,5 +1,29 @@
 # Closed snapshots with a pending activity
 
+## Cancellation requested in the closing task
+
+Dispatch `history-state-backfill.yml` with `cancellation=activity-cancel`.
+The first workflow task schedules activity 5 and forces another task (6).
+After a transient start and heartbeat, the second task starts at 7 and
+completes at 8. Its commands request cancellation at 9 and complete the
+workflow at 10. The activity has not acknowledged cancellation.
+
+Pinned Go `ApplyActivityTaskCancelRequestedEvent` sets `CancelRequested`
+and uses the request event ID, not the schedule or task completion ID,
+as `CancelRequestId`. Both senders preserved heartbeat progress and timer
+mask 3. Rust validates both event links and applies the request from history
+before comparing the entire pending map. Comparing at schedule time would
+reject the later cancellation; copying flags would bypass history evidence.
+
+[Focused run 52891808591](https://github.com/auenkr/temporal-rs/actions/runs/52891808591)
+at `bc3bbeb7a` passed 26 Rust tests and all four Go/Rust peer pairs.
+Two deliveries preserved the full activity row, owner, branch and history
+with one fetch. No standby activity transfer, retry timer or timeout was
+inserted. Rust rejected a missing flag, wrong request ID and replay that
+removed cancellation. This case requires one started, heartbeating activity
+and a completed standalone workflow; it does not cover acknowledged
+cancellation, queued cancellation or mixed cancellation batches.
+
 ## Mixed activities at termination
 
 Dispatch `history-state-backfill.yml` with `cancellation=activity-mixed`.
