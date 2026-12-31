@@ -166,7 +166,28 @@ func committedHistoryRestart(ctx context.Context, c *cluster.Cluster, ns, out st
 	}
 	before := c.PIDs()
 	stopping := time.Now().UnixMicro()
-	if err := c.SwapHistory(ctx, cluster.Go); err != nil {
+	if os.Getenv("ROLLING_CRASH") == "1" {
+		if _, err := verifiedExecutable(before["history"], cluster.Rust); err != nil {
+			return err
+		}
+		pid, err := c.CrashCanaryService("history")
+		if err != nil {
+			return err
+		}
+		if pid != before["history"] {
+			return fmt.Errorf("unexpected History exit %d, wanted %d", pid, before["history"])
+		}
+		replacement := cluster.Go
+		if pair := os.Getenv("ROLLING_PAIR"); pair == "c" || pair == "d" {
+			replacement = cluster.Rust
+		}
+		// A killed member cannot leave gracefully. Recover on the same address
+		// after reaping it and require both Frontends to agree on membership.
+		if err := c.RecoverHistory(ctx, replacement); err != nil {
+			return err
+		}
+		fmt.Printf("SIGKILL history=rust replacement=%s pid=%d\n", replacement, pid)
+	} else if err := c.SwapHistory(ctx, cluster.Go); err != nil {
 		return err
 	}
 	after := c.PIDs()
@@ -365,15 +386,18 @@ func frontendRollingFixture(t *testing.T, restart bool) {
 	env, err := serverEnvironment()
 	check(err)
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
+	impl := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Go}
+	if restart && os.Getenv("ROLLING_CRASH") == "1" {
+		impl["history"] = cluster.Rust
+	}
 	c, err := cluster.Start(ctx, cluster.Config{
-		Binaries: binaries, Env: env, LogDir: out,
-		Impl: map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Go},
+		Binaries: binaries, Env: env, LogDir: out, Impl: impl,
 	})
 	check(err)
 	defer c.Kill()
 	before := c.PIDs()
-	for _, pid := range before {
-		_, err := verifiedExecutable(pid, cluster.Go)
+	for role, pid := range before {
+		_, err := verifiedExecutable(pid, impl[role])
 		check(err)
 	}
 	ns := "rolling-" + uuid.NewString()

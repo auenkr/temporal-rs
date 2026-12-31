@@ -18,8 +18,12 @@ on:
         description: Restart pinned History between response loss and retry
         type: boolean
         default: false
+      history_crash:
+        description: Kill Rust History and recover with Go and Rust before retry
+        type: boolean
+        default: false
   push:
-    branches: [wip/frontend-history-5b98e517e]
+    branches: [wip/frontend-crash-f9328ba2e]
     paths:
       - .github/workflows/frontend-rolling-network.yml
       - evals/scripts/rolling-network.py
@@ -42,8 +46,9 @@ jobs:
       ROLLING_VETH: '1'
       ROLLING_INTERRUPT: ${{ inputs.interrupt && '1' || '0' }}
       ROLLING_RESET: ${{ inputs.reset && '1' || '0' }}
-      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart) && '1' || '0' }}
-      ROLLING_HISTORY: ${{ (github.event_name == 'push' || inputs.history_restart) && '1' || '0' }}
+      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart || inputs.history_crash) && '1' || '0' }}
+      ROLLING_HISTORY: ${{ (github.event_name == 'push' || inputs.history_restart || inputs.history_crash) && '1' || '0' }}
+      ROLLING_CRASH: ${{ (github.event_name == 'push' || inputs.history_crash) && '1' || '0' }}
       EVALS_UNMODIFIED_GO: '1'
       SQL_HOST: 127.0.0.1
       SQL_PORT: 5432
@@ -120,6 +125,11 @@ jobs:
             if [[ "$ROLLING_HISTORY" == 1 ]]; then
               go test ./cmd/evals -count=1 -v -timeout 8m -run '^TestFrontendCommittedHistoryRestart$' 2>&1 | tee "$RESULTS/test.log"
               grep -F 'history-restart old=' "$RESULTS/test.log"
+              if [[ "$ROLLING_CRASH" == 1 ]]; then
+                replacement=go
+                if [[ "$ROLLING_PAIR" == c || "$ROLLING_PAIR" == d ]]; then replacement=rust; fi
+                grep -F "SIGKILL history=rust replacement=$replacement" "$RESULTS/test.log"
+              fi
               python3 scripts/rolling-network.py restart "$RESULTS" | tee "$RESULTS/timing.txt"
               continue
             fi
