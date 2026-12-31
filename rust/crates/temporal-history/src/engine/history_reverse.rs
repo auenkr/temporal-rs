@@ -7,7 +7,7 @@ use temporal_persistence::manager::history_branch::parse_history_branch;
 use temporal_proto::temporal::api::{history::v1::History, workflowservice::v1 as frontend};
 use temporal_proto::temporal::server::api::token::v1::HistoryContinuation;
 
-fn is_same_branch(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn is_same_branch(a: &[u8], b: &[u8]) -> bool {
     match (parse_history_branch(a), parse_history_branch(b)) {
         (Ok(a), Ok(b)) => a.tree_id == b.tree_id && a.branch_id == b.branch_id,
         _ => false,

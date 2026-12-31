@@ -530,20 +530,19 @@ impl WorkflowApi {
                 "Invalid FirstEventId and NextEventId combination.",
             ));
         }
-        let branch = if end == version_history::item(last.event_id.saturating_add(1), last.version)
-        {
-            current
+        let default_end = version_history::item(last.event_id.saturating_add(1), last.version);
+        let branch_index = if end == default_end {
+            histories.current_version_history_index
         } else {
-            let index =
-                version_history::find_first_index_with_item(histories, &end).or_else(|err| {
-                    if end.event_id <= 1 {
-                        return Err(err);
-                    }
-                    let previous = version_history::item(end.event_id - 1, end.version);
-                    version_history::find_first_index_with_item(histories, &previous)
-                })?;
-            version_history::get(histories, index)?
+            version_history::find_first_index_with_item(histories, &end).or_else(|err| {
+                if end.event_id <= 1 {
+                    return Err(err);
+                }
+                let previous = version_history::item(end.event_id - 1, end.version);
+                version_history::find_first_index_with_item(histories, &previous)
+            })?
         };
+        let branch = version_history::get(histories, branch_index)?;
         if start != version_history::item(0, first.version)
             && !version_history::contains_item(branch, &start)
         {
@@ -573,14 +572,6 @@ impl WorkflowApi {
             {
                 return Err(Error::invalid_argument("Invalid pagination token."));
             }
-            if !load_histories()
-                .await?
-                .histories
-                .iter()
-                .any(|known| known.branch_token == branch.branch_token)
-            {
-                return Err(Error::invalid_argument("Invalid pagination token."));
-            }
             token.persistence_token.clone_from(&old.persistence_token);
         }
         if start.event_id >= end.event_id {
@@ -588,8 +579,56 @@ impl WorkflowApi {
                 "invalid raw history range or branch",
             ));
         }
+        // Preserve the saved branch selection across current-index changes. Only
+        // refresh its metadata, leaving the other histories and bounds intact.
+        let snapshot = token.version_histories.as_mut().expect("set above");
+        let selected = version_history::get_mut(snapshot, branch_index)?;
+        if saved.is_some() && start.event_id + 1 < end.event_id {
+            use temporal_dynamicconfig::keys;
+            let live = load_histories().await?;
+            if !live
+                .histories
+                .iter()
+                .any(|known| known.branch_token == branch.branch_token)
+            {
+                let known = live
+                    .histories
+                    .iter()
+                    .find(|known| {
+                        super::super::history_reverse::is_same_branch(
+                            &known.branch_token,
+                            &branch.branch_token,
+                        )
+                    })
+                    .ok_or_else(|| {
+                        // Go decodes the branch before the storage cursor. Keep
+                        // rejecting well-formed identities absent from this run.
+                        use temporal_proto::temporal::server::api::persistence::v1::HistoryBranch;
+                        if HistoryBranch::decode(&branch.branch_token[..]).is_err() {
+                            Error::invalid_argument(concat!(
+                                "unable to parse branch token: error deserializing using Proto3 ",
+                                "encoding: proto:\u{a0}cannot parse invalid wire-format data"
+                            ))
+                        } else {
+                            Error::invalid_argument("Invalid pagination token.")
+                        }
+                    })?;
+                if keys::ENABLE_PAGINATION_TOKEN_BRANCH_VALIDATION
+                    .get(&self.dynamic)
+                    .get()
+                    && keys::ENABLE_PAGINATION_TOKEN_BRANCH_REPLACEMENT
+                        .get(&self.dynamic)
+                        .get()
+                    && !keys::ENABLE_PAGINATION_TOKEN_BRANCH_VALIDATION_SHADOW_MODE
+                        .get(&self.dynamic)
+                        .get()
+                {
+                    selected.branch_token.clone_from(&known.branch_token);
+                }
+            }
+        }
         let mut response = admin::GetWorkflowExecutionRawHistoryV2Response {
-            version_history: Some(branch.clone()),
+            version_history: Some(selected.clone()),
             ..Default::default()
         };
         if start.event_id + 1 < end.event_id {
@@ -598,7 +637,7 @@ impl WorkflowApi {
                 .execution_manager
                 .read_raw_history_branch(&ReadHistoryBranchRequest {
                     shard_id: shard.shard_id(),
-                    branch_token: branch.branch_token.to_vec(),
+                    branch_token: selected.branch_token.to_vec(),
                     min_event_id: start.event_id + 1,
                     max_event_id: end.event_id,
                     page_size: req.maximum_page_size,

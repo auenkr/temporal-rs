@@ -1,0 +1,12 @@
+name: History early terminal resend
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  resend:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      global_restore: true
+      fixture: raw-terminal

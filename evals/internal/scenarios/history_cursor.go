@@ -29,6 +29,8 @@ type cursorFork struct {
 	nodes     map[int64][]byte
 	fork      []byte
 	switchTo  func(int32) error
+	replace   func(*historyspb.VersionHistories) error
+	dropTail  func(int32) (func() error, error)
 }
 
 func seedCursorFork(ctx context.Context, ns string, run client.WorkflowRun) (*cursorFork, error) {
@@ -110,7 +112,33 @@ COMMIT;`, "-v", "parent="+parent.BranchId, "-v", "fork="+branch.BranchId, "-v", 
 	if err != nil || rows != "1\n1\n1" {
 		return nil, fmt.Errorf("seed fork: %q %v", rows, err)
 	}
+	fixture.dropTail = func(index int32) (func() error, error) {
+		id, batch := parent.BranchId, fixture.nodes[4]
+		if index == 1 {
+			id, batch = branch.BranchId, fixture.fork
+		}
+		// Keep nodes 1 and 3 shared. Save the complete row, including txn IDs.
+		row, err := query(`DELETE FROM history_node`+parentKey+` AND node_id=4 AND data=decode(:'batch','hex') RETURNING row_to_json(history_node)`, "-v", "parent="+id, "-v", "batch="+hex.EncodeToString(batch))
+		if err != nil || !json.Valid([]byte(row)) {
+			return nil, fmt.Errorf("delete branch %d node 4: expected one row, %v", index, err)
+		}
+		return func() error {
+			rows, err := query(`INSERT INTO history_node SELECT * FROM json_populate_record(NULL::history_node, :'row'::json) RETURNING 1`, "-v", "row="+row)
+			if err != nil || rows != "1" {
+				return fmt.Errorf("restore branch %d node 4: %q %v", index, rows, err)
+			}
+			return nil
+		}, nil
+	}
 	fixture.switchTo = func(index int32) error {
+		if index == fixture.histories.CurrentVersionHistoryIndex {
+			return fmt.Errorf("branch %d already current", index)
+		}
+		next := proto.Clone(fixture.histories).(*historyspb.VersionHistories)
+		next.CurrentVersionHistoryIndex = index
+		return fixture.replace(next)
+	}
+	fixture.replace = func(next *historyspb.VersionHistories) error {
 		previous, err := query(`SELECT encode(data,'hex') FROM executions` + key)
 		if err != nil {
 			return err
@@ -120,17 +148,17 @@ COMMIT;`, "-v", "parent="+parent.BranchId, "-v", "fork="+branch.BranchId, "-v", 
 			return err
 		}
 		current := &persistencepb.WorkflowExecutionInfo{}
-		if err := proto.Unmarshal(data, current); err != nil || !proto.Equal(current.VersionHistories, fixture.histories) || index == fixture.histories.CurrentVersionHistoryIndex {
+		if err := proto.Unmarshal(data, current); err != nil || !proto.Equal(current.VersionHistories, fixture.histories) {
 			return fmt.Errorf("unexpected pre-switch histories: %v, %v", current.VersionHistories, err)
 		}
-		current.VersionHistories.CurrentVersionHistoryIndex = index
+		current.VersionHistories = next
 		data, err = proto.Marshal(current)
 		if err != nil {
 			return err
 		}
 		rows, err := query(`UPDATE executions SET data=decode(:'updated','hex')`+key+` AND data=decode(:'old','hex') RETURNING 1`, "-v", "updated="+hex.EncodeToString(data), "-v", "old="+previous)
 		if err != nil || rows != "1" {
-			return fmt.Errorf("switch current branch to %d: %q %v", index, rows, err)
+			return fmt.Errorf("replace version histories: %q %v", rows, err)
 		}
 		fixture.histories = current.VersionHistories
 		return nil

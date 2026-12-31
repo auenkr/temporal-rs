@@ -473,6 +473,9 @@ func globalRestore() (err error) {
 			active.adminRounds = make(chan *adminRound)
 		}
 		relay = &gapRelay{source: active.conn, adminRounds: active.adminRounds}
+		if os.Getenv("RAW_TERMINAL") == "true" {
+			relay.terminal = &rawTerminal{}
+		}
 		if duplicate {
 			relay.buffered = &bufferedReplay{}
 		}
@@ -814,6 +817,15 @@ func globalRestore() (err error) {
 			return fmt.Errorf("stream repair not observed: dropped=%v fetched=%v", relay.dropped.Load(), relay.repaired.Load())
 		}
 		fmt.Println("verified missing stream event 3 recovered through raw history (2,4)")
+		if p := relay.terminal; p != nil {
+			return awaitRestore(ctx, "raw terminal recovery acknowledgement", func(context.Context) error {
+				if p.unsafe.Load() || !p.released.Load() || p.attempts.Load() < 2 || p.covered.Load() <= p.blocked.Load() {
+					return fmt.Errorf("raw terminal attempts=%d unsafe=%v blocked=%d ack=%d", p.attempts.Load(), p.unsafe.Load(), p.blocked.Load(), p.covered.Load())
+				}
+				fmt.Printf("raw terminal verified blocked=%d recovered ack=%d attempts=%d\n", p.blocked.Load(), p.covered.Load(), p.attempts.Load())
+				return nil
+			})
+		}
 		if os.Getenv("GAP_ORDER") == "restart" && os.Getenv("RESTORE_RUST_PEERS") == "sender-rust" {
 			early := relay.early.Load()
 			if early == nil {
