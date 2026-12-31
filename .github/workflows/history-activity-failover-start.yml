@@ -7,6 +7,11 @@ on:
         type: choice
         options: [matching, history, rollback]
         default: matching
+      rollback_matching:
+        description: Matching implementation held fixed on both clusters during rollback
+        type: choice
+        options: [go, rust]
+        default: go
       modes:
         description: Rust services, out of go, sender, receiver, history, matching and both, or first_second to choose for each cluster
         default: '["go","matching_go","go_matching","matching_history","history_matching","both_go","go_both","both_history","history_both"]'
@@ -73,7 +78,9 @@ jobs:
       max-parallel: ${{ inputs.probe == 'rollback' && 1 || 256 }}
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
+        peers: >-
+          ${{ fromJSON(inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
+            || inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
         stamp: ${{ fromJSON(inputs.probe == 'rollback' && '["increment"]' || inputs.stamps) }}
     services:
       postgres:

@@ -85,7 +85,7 @@ func (p *retryTiming) beforeFailure(ctx context.Context, ns string) error {
 		return p.matching(ctx, "before-failure")
 	}
 	// Reuse a natural stale transfer when present. Otherwise reproduce it
-	// through the disposable standby's Go Matching service before failure.
+	// through the disposable standby's Matching service before failure.
 	if err := p.matching(ctx, "stale"); err != nil || !p.queued.IsZero() {
 		return err
 	}
