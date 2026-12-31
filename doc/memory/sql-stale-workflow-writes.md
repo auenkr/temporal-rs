@@ -43,3 +43,7 @@ lower camel case on both sides, short uppercase strings with snake_case
 field names, and an unrecognized nested event. The latter must fail as
 Unavailable at the SQL transaction boundary. Check the serialized state
 and status separately because the conflict reports columns instead.
+
+[Actions 53040161070](https://github.com/auenkr/temporal-rs/actions/runs/53040161070)
+passed at e3056a230 on both stores. Each engine matched 40 conflict responses
+and five unknown-event rejections. Execution and current rows stayed intact.
