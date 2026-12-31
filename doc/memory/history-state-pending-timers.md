@@ -69,6 +69,31 @@ history and isolated rows. Rust rejected replay with the next run's timer.
 All eight audits observed zero standby user timer, activity timer or activity
 transfer inserts.
 
-Linked support is limited to this single pending timer and two-task shape.
-Timeout retries, cron, children, running workflows, mixed pending operations
-and linked fire/cancel sequences remain outside this path.
+## Timeout retries and recurring cron
+
+Dispatch `history-state-backfill.yml` with `cancellation=timer-recurring`.
+Pinned Go's `workflow/timer_sequence.go` skips task creation when the first
+timer is due after run expiration. The TimerInfo row still exists. Each run
+reuses the workflow ID as timer ID and event 5 as the start, with a distinct
+30–32 second delay. Rebuild the marker using the run's own expiration, not
+the successor's deadline or the presence of a pending row.
+
+- `timer-timeout`: both runs time out at event 6 without a second task.
+  The first retries and the second exhausts the finite policy. Both orders
+  preserve task status 0 because the run timeout is four seconds.
+- `timer-cron-mixed`: success, failure, then cancellation. Each run closes
+  at event 9 with its timer armed (status 1).
+- `timer-cron-result-timeout`: success, timeout, then cancellation. The
+  two-second run timeout suppresses the marker on **all three** runs, not
+  just the one that times out at event 6. Both cron cases exercise all six
+  delivery orders and preserve the prior result across the middle run.
+
+[Focused run 52901010792](https://github.com/auenkr/temporal-rs/actions/runs/52901010792)
+at `66540b356` passed 26 Rust tests and all 12 paired jobs. Duplicate and
+stale deliveries preserved the terminal owner, history and per-run rows.
+Rust rejected cross-run timer substitutions. All standby audits observed
+zero user timer, activity timer or activity transfer inserts.
+
+Linked support requires one pending timer. Combined cron/retry policies,
+children, running workflows, mixed pending operations and linked fire/cancel
+sequences remain outside this path.
