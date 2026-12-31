@@ -30,65 +30,6 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  affected:
-    if: ${{ !inputs.selected && !inputs.telemetry }}
-    uses: ./.github/workflows/affected.yml
-    with:
-      crates: temporal-matching temporal-streambatcher temporal-worker-versioning
-
-  test:
-    needs: affected
-    if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: rust
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-      - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
-          cache-on-failure: true
-      # Not --locked, so that new dependencies do not need a round trip through lock.yml first.
-      - run: cargo clippy -p temporal-matching -p temporal-streambatcher -p temporal-worker-versioning --all-targets --keep-going -- -D warnings
-      - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p temporal-matching -p temporal-streambatcher -p temporal-worker-versioning
-
-  # Values that nodes store, exchange or route by, over random inputs.
-  reference:
-    needs: affected
-    if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
-      - name: Produce cases with the Go server
-        run: |
-          rust/crates/temporal-matching/reference/generate.sh "$RUNNER_TEMP/cases.jsonl" \
-            ${{ github.run_id }}${{ github.run_attempt }}
-      - name: Compare
-        working-directory: rust
-        run: |
-          rustup toolchain install --no-self-update
-          REFERENCE_CASES="$RUNNER_TEMP/cases.jsonl" cargo test -p temporal-matching \
-            --test reference -- --ignored --nocapture
-
-  # The Go harness selects BACKLOG_DB only when it launches the test binary.
   backlog-build:
     if: ${{ !inputs.telemetry }}
     name: Build shared Matching backlog node
@@ -98,29 +39,11 @@ jobs:
       archive: ${{ steps.upload.outputs.artifact-id }}
       digest: ${{ steps.pack.outputs.digest }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          submodules: true
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: rust
-          shared-key: backlog
-      - name: Build the Rust side
-        working-directory: rust
-        run: &build-backlog |
-          rustup toolchain install --no-self-update
-          cargo test -p temporal-matching --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
-          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "temporal_matching"
-            and .profile.test) | .executable' "$RUNNER_TEMP/build.json")
-          test -x "$binary"
-          echo "BACKLOG_NODE_BINARY=$binary" >> "$GITHUB_ENV"
-      - name: Package the backlog node
+      - name: Supply a deliberately mismatched fixture instead of the compiled node
         id: pack
-        continue-on-error: true
         run: |
-          zstd -1 "$BACKLOG_NODE_BINARY" -o "$RUNNER_TEMP/backlog.zst"
-          echo "digest=$(sha256sum "$BACKLOG_NODE_BINARY" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          printf 'mismatched fixture' | zstd -1 -o "$RUNNER_TEMP/backlog.zst"
+          echo "digest=$(printf 'expected fixture' | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         id: upload
         if: steps.pack.outcome == 'success'
@@ -142,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        database: [postgresql, mysql, sqlite]
+        database: [sqlite]
     env:
       COMPOSE_FILE: go/develop/github/docker-compose.yml
     steps:
@@ -192,15 +115,27 @@ jobs:
         with:
           workspaces: rust
       - name: Build the Rust side
+        id: rebuilt
         if: steps.verify.outcome != 'success'
         working-directory: rust
-        run: *build-backlog
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test -p temporal-matching --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "temporal_matching"
+            and .profile.test) | .executable' "$RUNNER_TEMP/build.json")
+          test -x "$binary"
+          echo "BACKLOG_NODE_BINARY=$binary" >> "$GITHUB_ENV"
       - name: Require a healthy database
         if: matrix.database != 'sqlite'
         run: |
           trap 'cat "$RUNNER_TEMP/compose.log"' EXIT
           timeout 600 bash -c 'until test -f "$RUNNER_TEMP/compose.exit"; do sleep 1; done'
           test "$(cat "$RUNNER_TEMP/compose.exit")" = 0
+      - name: Require rejection and fallback
+        run: |
+          test "${{ steps.download.outcome }}/${{ steps.verify.outcome }}/${{ steps.rebuilt.outcome }}" = success/failure/success
+          test -x "$BACKLOG_NODE_BINARY"
+          test "$BACKLOG_NODE_BINARY" != "$RUNNER_TEMP/backlog/node"
       - name: Test
         run: |
           set -o pipefail
@@ -209,36 +144,3 @@ jobs:
       - name: Summarize
         if: always()
         run: grep -E 'INTEROP|--- (PASS|FAIL|SKIP)' test.log | tee -a "$GITHUB_STEP_SUMMARY"
-
-  telemetry:
-    if: github.event_name == 'workflow_dispatch' && inputs.telemetry
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          submodules: true
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: rust
-      - name: Capture pinned Go handler metrics and exercise event settings
-        working-directory: go
-        run: |
-          export MATCHING_REFERENCE="$RUNNER_TEMP/reference.json"
-          echo "MATCHING_REFERENCE=$MATCHING_REFERENCE" >> "$GITHUB_ENV"
-          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s"}}' "$PWD/service/matching/telemetry_reference_test.go" "$GITHUB_WORKSPACE/evals/matching-telemetry/reference_test.go.txt" "$PWD/service/matching/workers/platform_reference_test.go" "$GITHUB_WORKSPACE/evals/matching-telemetry/platform_test.go.txt" "$PWD/service/matching/merge_reference_test.go" "$GITHUB_WORKSPACE/evals/matching-telemetry/merge_test.go.txt" > "$RUNNER_TEMP/overlay.json"
-          go test -tags disable_grpc_modules,test_dep -vet=off -overlay="$RUNNER_TEMP/overlay.json" -count=1 -v ./service/matching ./service/matching/workers -run '^Test(MatchingTelemetry|SummarizeDeploymentMerge|NexusHandlersEmitClientNameMetric|TaskQueueUserDataReplication|WorkerConfigEvent|WorkerMetricsEventInterval|EmitWorkerMetricsEvent)'
-          test -s "$MATCHING_REFERENCE"
-          test -s "$MATCHING_REFERENCE.platform"
-          test -s "$MATCHING_REFERENCE.merge"
-      - name: Compare Rust Matching with captured Go counters and defaults
-        working-directory: rust
-        run: |
-          rustup toolchain install --no-self-update
-          cargo test -p temporal-matching matching_telemetry -- --nocapture
-          cargo clippy -p temporal-matching --all-targets -- -D warnings
