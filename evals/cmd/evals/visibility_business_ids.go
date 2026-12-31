@@ -27,7 +27,7 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	if writer == "" {
 		return nil
 	}
-	// Start the failure case with a fresh namespace and the same History.
+	// Start the second case with a fresh namespace and the same History.
 	// When Rust wrote the first case the second reader was already Go.
 	if writer == cluster.Go {
 		if err := c.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
@@ -69,7 +69,7 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	}); err != nil {
 		return err
 	}
-	targets := standaloneTargets{failedNexus: failed}
+	targets := standaloneTargets{failedNexus: failed, raceCallbacks: os.Getenv("CHASM_RACE") == "true"}
 	completed := os.Getenv("CHASM_COMPLETED") == "true"
 	if completed {
 		targets.completionQueue = "complete-" + uuid.NewString()
@@ -141,6 +141,13 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 			return fmt.Errorf("%s terminal visibility: %w", first, err)
 		}
 		if writer != "" {
+			if targets.raceCallbacks {
+				loser := targets
+				loser.failedNexus = !targets.failedNexus
+				if err := loser.deliverCallback(ctx, ns, true); err != nil {
+					return fmt.Errorf("loser replay: %w", err)
+				}
+			}
 			if err := targets.deliverCallback(ctx, ns, true); err != nil {
 				return err
 			}
@@ -165,7 +172,7 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 		if err != nil || desc.GetRunId() != targets.nexus[0] {
 			return fmt.Errorf("Go describe after duplicate: %v %v", desc, err)
 		}
-		if failed {
+		if targets.failedNexus {
 			if desc.GetInfo().GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_FAILED || desc.GetFailure().GetMessage() != "visibility failure" || desc.GetResult() != nil {
 				return fmt.Errorf("wrong failed outcome: %v", desc)
 			}
@@ -204,7 +211,9 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 		if err := terminal.compare(got); err != nil {
 			return err
 		}
-		if failed {
+		if targets.raceCallbacks {
+			fmt.Println("Conflicting callback outcome verified through both frontends")
+		} else if targets.failedNexus {
 			fmt.Println("Failed Nexus projections match through both frontends after duplicate")
 		} else if completed {
 			fmt.Println("Completed projections match through both frontends")

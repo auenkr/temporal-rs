@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -119,6 +121,9 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 	}
 	fmt.Printf("Activity result accepted by %s frontend\n", writer)
 	s.callbackToken = token
+	if s.raceCallbacks {
+		return s.raceNexusCallbacks(ctx, ns)
+	}
 	if err := s.deliverCallback(ctx, ns, false); err != nil {
 		return err
 	}
@@ -128,14 +133,71 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 	return nil
 }
 
-func (s *standaloneTargets) deliverCallback(ctx context.Context, ns string, duplicate bool) error {
+// Hold both requests after connection acquisition and before writing either
+// request. This synchronizes the clients without prescribing a History winner.
+func (s *standaloneTargets) raceNexusCallbacks(ctx context.Context, ns string) error {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	ready := make(chan struct{}, 2)
+	send := make(chan struct{})
+	type result struct {
+		failed bool
+		code   int
+		err    error
+	}
+	results := make(chan result, 2)
+	for _, failed := range []bool{s.failedNexus, !s.failedNexus} {
+		attempt := *s
+		attempt.failedNexus = failed
+		go func() {
+			trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+				select {
+				case ready <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				select {
+				case <-send:
+				case <-ctx.Done():
+				}
+			}}
+			code, _, err := attempt.postCallback(httptrace.WithClientTrace(ctx, trace), ns)
+			results <- result{attempt.failedNexus, code, err}
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-ready:
+		case r := <-results:
+			return fmt.Errorf("callback ended before race: HTTP %d, %v", r.code, r.err)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	close(send)
+	a, b := <-results, <-results
+	if a.err != nil || b.err != nil {
+		return fmt.Errorf("callback race transport errors: %v, %v", a.err, b.err)
+	}
+	if b.code == http.StatusOK {
+		a, b = b, a
+	}
+	if a.code != http.StatusOK || b.code != http.StatusBadRequest || a.failed == b.failed {
+		return fmt.Errorf("expected one accepted callback and one rejected conflict: %+v %+v", a, b)
+	}
+	s.failedNexus = a.failed
+	fmt.Printf("Nexus race run=%s failedWinner=%t accepted=%d rejected=%d\n", s.nexus[0], a.failed, a.code, b.code)
+	return nil
+}
+
+func (s *standaloneTargets) postCallback(ctx context.Context, ns string) (int, []byte, error) {
 	state, body := "succeeded", `"done"`
 	if s.failedNexus {
 		state, body = "failed", `{"message":"visibility failure","metadata":{"type":"temporal.api.failure.v1.Failure"},"details":{}}`
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:7243/namespaces/"+ns+"/nexus/callback", strings.NewReader(body))
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Nexus-Operation-State", state)
@@ -143,18 +205,27 @@ func (s *standaloneTargets) deliverCallback(ctx context.Context, ns string, dupl
 	req.Header.Set("Temporal-Callback-Token", s.callbackToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("async Nexus callback: %w", err)
+		return 0, nil, fmt.Errorf("async Nexus callback: %w", err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, data, err
+}
+
+func (s *standaloneTargets) deliverCallback(ctx context.Context, ns string, duplicate bool) error {
+	state := "succeeded"
+	if s.failedNexus {
+		state = "failed"
+	}
+	code, data, err := s.postCallback(ctx, ns)
 	want := http.StatusOK
 	if duplicate {
 		want = http.StatusBadRequest
 	}
-	if err != nil || resp.StatusCode != want {
-		return fmt.Errorf("async %s duplicate=%t: HTTP %d %q, %v", state, duplicate, resp.StatusCode, data, err)
+	if err != nil || code != want {
+		return fmt.Errorf("async %s duplicate=%t: HTTP %d %q, %v", state, duplicate, code, data, err)
 	}
-	fmt.Printf("Nexus %s duplicate=%t HTTP %d\n", state, duplicate, resp.StatusCode)
+	fmt.Printf("Nexus %s duplicate=%t HTTP %d\n", state, duplicate, code)
 	return nil
 }
 
@@ -226,6 +297,21 @@ func (s *standaloneTargets) closedPair(ctx context.Context, api wf.WorkflowServi
 				return nil, fmt.Errorf("terminal filters returned different executions")
 			}
 			out.activity, out.nexus = a, n
+		}
+	}
+	if s.raceCallbacks {
+		loser := "Failed"
+		if s.failedNexus {
+			loser = "Completed"
+		}
+		query := fmt.Sprintf("TemporalOperationId = 'target-0' and ExecutionStatus = '%s'", loser)
+		list, err := api.ListNexusOperationExecutions(ctx, &wf.ListNexusOperationExecutionsRequest{Namespace: ns, Query: query, PageSize: 5})
+		if err != nil || len(list.GetOperations()) != 0 {
+			return nil, fmt.Errorf("losing status %s list: %v %v", loser, list, err)
+		}
+		count, err := api.CountNexusOperationExecutions(ctx, &wf.CountNexusOperationExecutionsRequest{Namespace: ns, Query: query})
+		if err != nil || count.GetCount() != 0 {
+			return nil, fmt.Errorf("losing status %s count: %v %v", loser, count, err)
 		}
 	}
 	const open = "WorkflowId = 'target-0' and CloseTime is null"
