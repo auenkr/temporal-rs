@@ -14,3 +14,7 @@ out-of-range hour explicitly. Numeric nanoseconds and precision errors
 already matched. Filestore comparisons and GCS prefix formatting retain
 UTC semantics. The fixture does not exercise object storage or establish
 parity for every malformed timestamp.
+
+[Run 53040552461](https://github.com/auenkr/temporal-rs/actions/runs/53040552461)
+passed at 4f9049df6. The Go s3store overlay and Rust s3_time_prefixes
+matched all twelve outcomes, and the GCS UTC regression check passed.
