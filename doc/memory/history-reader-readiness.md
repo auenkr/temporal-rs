@@ -921,3 +921,38 @@ forced reconnect each recorded one delivery, 13 passive events and durable
 This prevents the missing-reader case when a prior ACK exists; it cannot
 bootstrap a never-connected reader or repair skipped history. More frequent
 shard writes are an opt-in test tradeoff, not a production default.
+
+## First-use reverse subscription and pre-ACK crash
+
+[53057771850](https://github.com/auenkr/temporal-rs/actions/runs/53057771850)
+at `902aa7933` passed Go → Go, Go → Rust and Rust → Go with stable Rust
+Matching (`probe=rollback`, `rollback_matching=rust`, `cancellation_stream=bootstrap`).
+This is an **eval admission protocol**, scoped to the isolated reverse shard 1
+subscription, not a runtime fix or an automatic recovery procedure.
+
+* The workflow creates a subscription marker only on its new standby test
+  database and enables the two zero shard update intervals. An uninitialized
+  marker plus no shard executions or replication tasks permits first use
+  while the fixture withholds workflow admission. Empty tables alone are
+  not evidence of a new subscription. Never create this marker to repair
+  an existing cluster.
+* `evals/cmd/evals/activity_reverse_bootstrap.go` and `replication_backfill.go`
+  intercept the first reverse ACK, SIGKILL and reap isolated standby History,
+  verify the reader is absent and recheck the empty fixture before relaunch.
+  The real service persists the reader through normal ACK handling. The
+  fixture validates the cursor and seals the marker before admitting work.
+* After promotion and another History restart, cancellation is acknowledged
+  immediately with the stream held. The fixture masks the established reader
+  **at the admission read**, not by deleting service data. The relay rejects
+  reconnect before opening upstream, with passive history still at 10. Only
+  restoring access to the real checkpoint permits retry. No synthetic ACK,
+  rewind, task injection or manual history delivery is used.
+* After a further reconnect, each job saw exactly one reverse history task,
+  13 passive events and durable next 3145736. Task IDs were 3145735, 3145735
+  and 3145734 respectively. The stock controls remain separate.
+
+No Rust runtime code changed. `rust/crates/temporal-history/src/handler/replication.rs`
+still uses the current end when `reader_position` is absent, like pinned Go.
+The fixture cannot protect callers bypassing the relay or recover a genuinely
+lost checkpoint; without independent proof of a safe cursor, keep admission
+closed. The marker is not a general multi-writer fencing mechanism.
