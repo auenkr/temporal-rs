@@ -201,3 +201,21 @@ Reverse replay preserved branch history, stale completion failed, and
 both peers converged automatically on 13 events with one returned-v11
 result at event 12 in batch 11. No service changes were needed. This
 tests a graceful History restart, not a hard crash or sender restart.
+
+## Abrupt receiver termination before delayed replay
+
+Select `update-crash` for the same two durable boundaries. With the
+reverse ACK withheld, wait for both databases and the forward ACK through
+event 10 or 13. Kill only the isolated reverse History receiver and require
+SIGKILL in its exit status before launching the same binary. Verify the
+next event ID, version histories and update pointer before admitting replay.
+
+[Actions run 52970152957](https://github.com/auenkr/temporal-rs/actions/runs/52970152957)
+at 2e84c0e8f passed both timings in all four Go/Rust pairings and 27
+focused Rust tests. Each log shows the killed PID, pending reverse task ID,
+and replacement PID. The replacement start survived termination at 10.
+Both cases rejected stale completion after replay and converged automatically
+on all 13 events with one returned-v11 result at 12 in batch 11.
+No service or ownership guard changes were needed. This covers process loss
+after a durable write while replay is pending. It does not interrupt a
+database transaction or terminate the reverse sender.
