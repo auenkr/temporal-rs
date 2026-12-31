@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,7 +30,13 @@ func linkCounter(ctx workflow.Context) (int, error) {
 	return heldCounter(ctx)
 }
 
-func checkUpdateLinks(ctx context.Context, c client.Client, first, second wf.WorkflowServiceClient, start *wf.StartWorkflowExecutionRequest, replace func(context.Context) error, impl string) error {
+func checkUpdateLinks(ctx context.Context, c client.Client, first, second wf.WorkflowServiceClient, start *wf.StartWorkflowExecutionRequest, replace func(context.Context) error, impl string, startWorker func() error) error {
+	legacy := os.Getenv("EVALS_LEGACY_UPDATE_LINKS") == "true"
+	if !legacy {
+		if err := startWorker(); err != nil {
+			return err
+		}
+	}
 	deliveries := make(chan string, 16)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -77,6 +84,14 @@ func checkUpdateLinks(ctx context.Context, c client.Client, first, second wf.Wor
 	fresh := request(id, "increment", "fresh")
 	plain := proto.CloneOf(original)
 	plain.Request.CompletionCallbacks = nil
+	if legacy {
+		if err := beforeUpdateAcceptance(ctx, first, second, original, plain, replace); err != nil {
+			return err
+		}
+		if err := startWorker(); err != nil {
+			return err
+		}
+	}
 	rejections := []*wf.UpdateWorkflowExecutionRequest{
 		request(uuid.NewString(), "reject", ""), request(uuid.NewString(), "reject", "rejected"),
 	}
@@ -146,6 +161,7 @@ func checkUpdateLinks(ctx context.Context, c client.Client, first, second wf.Wor
 			return err
 		}
 		accepts, attachments := 0, 0
+		var attachmentID int64
 		for _, event := range h.Events {
 			if a := event.GetWorkflowExecutionUpdateAcceptedEventAttributes(); a != nil {
 				accepts++
@@ -156,6 +172,7 @@ func checkUpdateLinks(ctx context.Context, c client.Client, first, second wf.Wor
 			}
 			for _, a := range event.GetWorkflowExecutionOptionsUpdatedEventAttributes().GetWorkflowUpdateOptions() {
 				attachments++
+				attachmentID = event.EventId
 				if a.GetUpdateId() != id || a.GetAttachedRequestId() != attached.Request.RequestId {
 					return fmt.Errorf("unexpected attachment: %v", a)
 				}
@@ -163,6 +180,11 @@ func checkUpdateLinks(ctx context.Context, c client.Client, first, second wf.Wor
 		}
 		if accepts != 1 || attachments != 1 {
 			return fmt.Errorf("acceptances=%d attachments=%d", accepts, attachments)
+		}
+		if legacy {
+			if err := verifyLegacyLinks(ctx, run, original.Request.RequestId, attached.Request.RequestId, eventID, attachmentID); err != nil {
+				return err
+			}
 		}
 		if err := check(api, plain, enumspb.EVENT_TYPE_UNSPECIFIED, false); err != nil {
 			return err
@@ -172,7 +194,12 @@ func checkUpdateLinks(ctx context.Context, c client.Client, first, second wf.Wor
 	if err := c.SignalWorkflow(ctx, run.WorkflowId, run.RunId, "release", true); err != nil {
 		return err
 	}
-	for _, api := range []wf.WorkflowServiceClient{second, first} {
+	for pass, api := range []wf.WorkflowServiceClient{second, first} {
+		if legacy && pass == 1 {
+			if err := replace(ctx); err != nil {
+				return err
+			}
+		}
 		for _, test := range []struct {
 			req  *wf.UpdateWorkflowExecutionRequest
 			kind enumspb.EventType
@@ -185,7 +212,7 @@ func checkUpdateLinks(ctx context.Context, c client.Client, first, second wf.Wor
 	wait := time.NewTimer(25 * time.Second)
 	defer wait.Stop()
 	seen := map[string]bool{}
-	for len(seen) < 2 {
+	for !legacy && len(seen) < 2 {
 		select {
 		case route := <-deliveries:
 			if seen[route] || (route != "/initial" && route != "/later") {
@@ -217,6 +244,6 @@ func checkUpdateLinks(ctx context.Context, c client.Client, first, second wf.Wor
 	if len(deliveries) != 0 {
 		return fmt.Errorf("unexpected callback after replay")
 	}
-	fmt.Printf("Update links verified creator=%s callbacks=2 completed=true closed=true fresh=event\n", impl)
+	fmt.Printf("Update links verified creator=%s callbacks=%d completed=true closed=true fresh=event\n", impl, len(seen))
 	return nil
 }

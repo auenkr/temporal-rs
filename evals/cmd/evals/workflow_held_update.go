@@ -123,10 +123,7 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 		if replace == nil {
 			return fmt.Errorf("update links require History replacement")
 		}
-		if err := startWorker(); err != nil {
-			return err
-		}
-		return checkUpdateLinks(ctx, c, clients[creator], clients[1-creator], start, replace, impl)
+		return checkUpdateLinks(ctx, c, clients[creator], clients[1-creator], start, replace, impl, startWorker)
 	}
 	if validation {
 		if err := startWorker(); err != nil {
