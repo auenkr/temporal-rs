@@ -178,6 +178,14 @@ func TestDeploymentProvider(t *testing.T) {
 	target := "evals-deployment-" + uuid.NewString()
 	limit := 100
 	eviction := os.Getenv("DEPLOYMENT_EVICTION") == "1"
+	demotion := os.Getenv("DEPLOYMENT_DEMOTION") == "1"
+	if demotion {
+		require.False(t, eviction || os.Getenv("DEPLOYMENT_INTERRUPT") == "1")
+		require.Equal(t, cluster.Go, frontend)
+		config := filepath.Join(t.TempDir(), "demotion.yaml")
+		must(os.WriteFile(config, []byte("matching.enableWorkerDeploymentVersionDemotionSignal:\n  - value: true\n"), 0600))
+		t.Setenv("DYNAMIC_CONFIG", config)
+	}
 	if frontend == cluster.Rust || eviction {
 		limit = 3
 		config := filepath.Join(t.TempDir(), "deployment.yaml")
@@ -194,7 +202,7 @@ func TestDeploymentProvider(t *testing.T) {
 	if interrupt {
 		require.True(t, public)
 	}
-	if owner == cluster.Rust || interrupt || eviction {
+	if owner == cluster.Rust || interrupt || eviction || demotion {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+target, "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL="+target)
 		if os.Getenv("DEPLOYMENT_DELETE") == "1" {
 			env = append(env, "TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL="+target)
@@ -304,6 +312,10 @@ func TestDeploymentProvider(t *testing.T) {
 		var resp d.QueryDescribeWorkerDeploymentResponse
 		must(r.Get(&resp))
 		return resp.State
+	}
+	if demotion {
+		checkDemotion(t, ctx, selected, servers, services, target, parent, version, first, state, check)
+		return
 	}
 	if eviction {
 		checkEviction(t, ctx, selected, servers, services, queues, target, nsID, state, poll, check, swap)

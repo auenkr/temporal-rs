@@ -146,12 +146,9 @@ impl Components {
                     .get(config)
                     .value(namespace),
             )
-            || keys::MATCHING_ENABLE_WORKER_DEPLOYMENT_VERSION_DEMOTION_SIGNAL
-                .get(config)
-                .get()
         {
             return Err(
-                "deployment registration requires revision 2, 1-100 versions and no demotion signals".into(),
+                "deployment registration requires revision 2 and 1-100 versions".into(),
             );
         }
         self.bind_deployment(Deployment::Registration(matching))?;
@@ -320,6 +317,13 @@ impl NamespaceRuntime for Components {
                     use crate::deployment::workflow;
                     match &self.deployment {
                         Some(Deployment::Registration(matching)) if component == REGISTRATION => {
+                            let demotion = keys::MATCHING_ENABLE_WORKER_DEPLOYMENT_VERSION_DEMOTION_SIGNAL
+                                .get(&self.dependencies.config);
+                            if demotion.get() && !self.deployment_deletion {
+                                return Err(RuntimeError::Fatal(
+                                    "signal demotion requires scoped deployment drainage".into(),
+                                ));
+                            }
                             let limit = keys::MATCHING_MAX_VERSIONS_IN_DEPLOYMENT
                                 .get(&self.dependencies.config);
                             let scope = namespace.name().to_owned();
@@ -327,6 +331,7 @@ impl NamespaceRuntime for Components {
                                 &mut registry,
                                 workflow::ScopedSettings {
                                     limit: Arc::new(move || limit.value(&scope)),
+                                    signal_demotion: Arc::new(move || demotion.get()),
                                     eviction: self.deployment_deletion,
                                 },
                             );

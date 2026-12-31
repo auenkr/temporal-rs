@@ -284,7 +284,7 @@ func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *
 	t.Logf("verified eviction limit=3 protected=ramping,current,pollers evicted=old,new replay=%d", swaps)
 }
 
-func naturalDrain(t *testing.T, ctx context.Context, c client.Client, id string, takeover func(), expected e.VersionDrainageStatus) {
+func naturalDrain(t *testing.T, ctx context.Context, c client.Client, id string, takeover func(), expected e.VersionDrainageStatus) string {
 	t.Helper()
 	var run string
 	var timer int64
@@ -312,6 +312,7 @@ func naturalDrain(t *testing.T, ctx context.Context, c client.Client, id string,
 	defer cancel()
 	it := c.GetWorkflowHistory(wait, id, run, true, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	var fired, scheduled, started int64
+	var owner string
 	for it.HasNext() {
 		event, err := it.Next()
 		require.NoError(t, err)
@@ -325,12 +326,13 @@ func naturalDrain(t *testing.T, ctx context.Context, c client.Client, id string,
 			var version d.WorkerDeploymentVersion
 			require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &version))
 			require.Equal(t, "provider", version.DeploymentName)
-			require.Equal(t, "last", version.BuildId)
+			require.Equal(t, id, wd.GenerateVersionWorkflowID(version.DeploymentName, version.BuildId))
 			scheduled = event.EventId
 		}
 		if a := event.GetActivityTaskStartedEventAttributes(); a != nil && a.ScheduledEventId == scheduled {
 			require.Equal(t, int32(1), a.Attempt)
 			started = event.EventId
+			owner = a.Identity
 			t.Logf("drainage activity owner=%s attempt=%d", a.Identity, a.Attempt)
 		}
 		if a := event.GetActivityTaskCompletedEventAttributes(); a != nil && a.ScheduledEventId == scheduled {
@@ -341,10 +343,11 @@ func naturalDrain(t *testing.T, ctx context.Context, c client.Client, id string,
 			require.Equal(t, expected, result.Status)
 			require.NotNil(t, result.LastCheckedTime)
 			t.Logf("drainage result=%s checked=%s", result.Status, result.LastCheckedTime.AsTime())
-			return
+			return owner
 		}
 	}
 	t.Fatal("drainage run closed without a visibility result")
+	return ""
 }
 
 func stateFirstRun(t *testing.T, ctx context.Context, c client.Client, id string) string {

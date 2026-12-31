@@ -2,6 +2,10 @@ name: Isolated deployment provider
 on:
   workflow_dispatch:
     inputs:
+      demotion:
+        description: Enable signal demotion with takeover and replay at the default limit
+        type: boolean
+        default: false
       pinned:
         description: Hold a pinned execution through the first drainage check and swap again for refresh
         type: boolean
@@ -44,6 +48,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       DEPLOYMENT_PINNED: ${{ inputs.pinned && '1' || '0' }}
+      DEPLOYMENT_DEMOTION: ${{ inputs.demotion && '1' || '0' }}
       DEPLOYMENT_EVICTION: ${{ inputs.eviction && '1' || '0' }}
       DEPLOYMENT_CONTROLLER_RESTART: ${{ inputs.interrupt && '0' || '1' }}
       DEPLOYMENT_DELETE: '1'
@@ -68,8 +73,8 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/deployment_{provider,delete,interrupt,eviction}_test.go
-          cp worker/testdata/deployment_{provider,delete,interrupt,eviction}_test.go cmd/evals/
+          gofmt -w worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion}_test.go
+          cp worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion}_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provider.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -105,6 +110,10 @@ jobs:
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/provider.test -test.v -test.timeout=13m -test.run '^TestDeploymentProvider$' | tee "$RESULTS/provider.log"
             grep -F -- '--- PASS: TestDeploymentProvider' "$RESULTS/provider.log"
+            if [[ "$DEPLOYMENT_DEMOTION" == 1 ]]; then
+              grep -F 'verified demotion signal=1 received=1 revision=2 drained=true' "$RESULTS/provider.log"
+              return
+            fi
             if [[ "$DEPLOYMENT_EVICTION" == 1 ]]; then
               local swaps=2
               if [[ "$DEPLOYMENT_INTERRUPT" == 1 ]]; then
@@ -140,6 +149,7 @@ jobs:
             diff -u "$root/go-go/outcome" "$RESULTS/outcome"
           }
           for frontend in go rust; do
+            if [[ "$frontend" == rust && "$DEPLOYMENT_DEMOTION" == 1 ]]; then break; fi
             if [[ "$frontend" == rust && "$DEPLOYMENT_EVICTION" == 1 ]]; then break; fi
             if [[ "$frontend" == rust && "$DEPLOYMENT_INTERRUPT" == 1 ]]; then break; fi
             if [[ "$frontend" == rust && "$DEPLOYMENT_PUBLIC_DELETE" != 1 ]]; then break; fi
@@ -147,14 +157,14 @@ jobs:
               run_case "$impl" "$frontend"
             done
           done
-      - name: Replay captured eviction histories with the Rust registry
-        if: inputs.eviction
+      - name: Replay captured deployment histories with the Rust registry
+        if: inputs.eviction || inputs.demotion
         working-directory: rust
         run: |
           set -eo pipefail
           cat evals/deployment_eviction.rs >> crates/temporal-worker/src/deployment/workflow.rs
           cargo test -p temporal-worker --locked --features sdk --lib replay_eviction_histories -- --nocapture | tee "$RESULTS/replay.log"
-          test "$(grep -c '^replayed ' "$RESULTS/replay.log")" = ${{ inputs.interrupt && 8 || 6 }}
+          test "$(grep -c '^replayed ' "$RESULTS/replay.log")" = ${{ inputs.demotion && 4 || inputs.interrupt && 8 || 6 }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

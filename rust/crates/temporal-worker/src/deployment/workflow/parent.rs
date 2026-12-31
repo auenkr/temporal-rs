@@ -302,7 +302,7 @@ impl Route {
                 r.current_version = self.key.clone();
                 r.current_deployment_version = None;
                 r.current_version_changed_time = now;
-                signal = demotion_mode(ctx, read(state).signal_demotion)?;
+                signal = demotion_mode(ctx, state)?;
             } else if let Some(p) = self.percentage {
                 if self.key.is_empty() || r.ramping_version != self.key {
                     r.ramping_version_changed_time = now;
@@ -346,7 +346,7 @@ impl Route {
                     last_checked_time: now,
                     ..Default::default()
                 });
-                demotion_mode(ctx, read(state).signal_demotion)?;
+                demotion_mode(ctx, state)?;
             }
             let mut s = read(state);
             if let Some(old) = s.data.versions.get(&key) {
@@ -366,7 +366,7 @@ impl Route {
     }
 }
 
-fn demotion_mode(ctx: &Context, enabled: bool) -> Result<bool, Error> {
+fn demotion_mode(ctx: &Context, state: &Shared) -> Result<bool, Error> {
     if ctx.get_version("commit-routing-first", -1, 0) < 0 {
         return Ok(false);
     }
@@ -375,7 +375,12 @@ fn demotion_mode(ctx: &Context, enabled: bool) -> Result<bool, Error> {
     }
     let mode = ctx.mutable_side_effect(
         "version-demotion-signal-enabled",
-        || enabled,
+        || {
+            let s = read(state);
+            s.scoped.as_ref().map_or(s.signal_demotion, |settings| {
+                settings.eviction && (settings.signal_demotion)()
+            })
+        },
         |b| value::single(value::json(b)),
         |old, new| {
             value::from_json::<bool>(value::first(Some(old)))

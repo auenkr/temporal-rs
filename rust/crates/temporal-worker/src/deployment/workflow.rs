@@ -65,6 +65,7 @@ const DEFAULT_DRAINAGE: DrainageSettings = DrainageSettings {
 #[derive(Clone)]
 pub(crate) struct ScopedSettings {
     pub limit: Arc<dyn Fn() -> i64 + Send + Sync>,
+    pub signal_demotion: Arc<dyn Fn() -> bool + Send + Sync>,
     pub eviction: bool,
 }
 
