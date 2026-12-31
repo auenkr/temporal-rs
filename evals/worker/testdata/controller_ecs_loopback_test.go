@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
- "os/exec"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -32,7 +32,7 @@ type service struct {
 	delay                   bool
 	desired, pending, reads int
 	writes                  []int
- independent []int
+	independent             []int
 }
 
 func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -48,10 +48,12 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch op := r.Header.Get("X-Amz-Target"); {
 	case strings.HasSuffix(op, ".UpdateService"):
 		size, ok := args["desiredCount"].(float64)
-		if ok && len(args)==3 && args["service"]=="independent" {
- s.independent=append(s.independent,int(size));fmt.Fprintf(w,`{"service":{"serviceName":"independent","status":"ACTIVE","desiredCount":%d}}`,int(size));return
- }
- if !ok || len(args) != 3 || args["service"] != "example" {
+		if ok && len(args) == 3 && args["service"] == "independent" {
+			s.independent = append(s.independent, int(size))
+			fmt.Fprintf(w, `{"service":{"serviceName":"independent","status":"ACTIVE","desiredCount":%d}}`, int(size))
+			return
+		}
+		if !ok || len(args) != 3 || args["service"] != "example" {
 			s.t.Errorf("unexpected write %v", args)
 			http.Error(w, "invalid", 400)
 			return
@@ -198,26 +200,46 @@ func TestECSLoopback(t *testing.T) {
 
 // Each delivery starts a new Worker registry in its own process. Only the
 // claim directory and the loopback service survive between deliveries.
-func TestRustECSLoopback(t *testing.T){
- for _,delay:=range []bool{true,false}{
- t.Run(fmt.Sprintf("delayed-%t",delay),func(t *testing.T){
- s:=&service{t:t,delay:delay,desired:7};server:=httptest.NewServer(s);defer server.Close()
- root:=t.TempDir()
- deliver:=func(service,id string,attempt,size int,expected string){
- cmd:=exec.CommandContext(t.Context(),os.Getenv("RUST_PROBE"),"--ignored","--exact","deployment::ecs_loopback::deliver","--nocapture")
- cmd.Env=[]string{"CLAIMS="+root,"ENDPOINT="+strings.TrimPrefix(server.URL,"http://"),"SERVICE="+service,"ACTIVITY="+id,fmt.Sprintf("ATTEMPT=%d",attempt),fmt.Sprintf("SIZE=%d",size),"EXPECTED="+expected}
- output,err:=cmd.CombinedOutput();require.NoError(t,err,"%s",output);require.Contains(t,string(output),"delivery pid=");t.Logf("rust pid=%d service=%s activity=%s attempt=%d result=%s",cmd.Process.Pid,service,id,attempt,expected)
- }
- deliver("example","original",1,7,"unknown outcome")
- path:=filepath.Join(root,"fixture-example.pending");original,err:=os.ReadFile(path);require.NoError(t,err);require.JSONEq(t,`["fixture","ecs","run","original",7]`,string(original))
- deliver("example","original",2,7,"dispatch blocked")
- deliver("example","new",1,4,"dispatch blocked")
- deliver("independent","a",1,4,"ok");deliver("independent","b",1,2,"ok")
- writes,desired,reads:=s.snapshot();require.Equal(t,[]int{7},writes);require.Equal(t,7,desired);require.Zero(t,reads)
- s.drain();deliver("example","after-drain",1,4,"dispatch blocked")
- current,err:=os.ReadFile(path);require.NoError(t,err);require.Equal(t,original,current);require.NoFileExists(t,filepath.Join(root,"fixture-independent.pending"))
- s.mu.Lock();defer s.mu.Unlock();require.Equal(t,[]int{7},s.writes);require.Equal(t,[]int{4,2},s.independent);require.Zero(t,s.reads)
- t.Logf("rust delayed=%t primary=%v independent=%v reads=%d claim=retained",delay,s.writes,s.independent,s.reads)
- })
- }
+func TestRustECSLoopback(t *testing.T) {
+	for _, delay := range []bool{true, false} {
+		t.Run(fmt.Sprintf("delayed-%t", delay), func(t *testing.T) {
+			s := &service{t: t, delay: delay, desired: 7}
+			server := httptest.NewServer(s)
+			defer server.Close()
+			root := t.TempDir()
+			deliver := func(service, id string, attempt, size int, expected string) {
+				cmd := exec.CommandContext(t.Context(), os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::deliver", "--nocapture")
+				cmd.Env = []string{"CLAIMS=" + root, "ENDPOINT=" + strings.TrimPrefix(server.URL, "http://"), "SERVICE=" + service, "ACTIVITY=" + id, fmt.Sprintf("ATTEMPT=%d", attempt), fmt.Sprintf("SIZE=%d", size), "EXPECTED=" + expected}
+				output, err := cmd.CombinedOutput()
+				require.NoError(t, err, "%s", output)
+				require.Contains(t, string(output), "delivery pid=")
+				t.Logf("rust pid=%d service=%s activity=%s attempt=%d result=%s", cmd.Process.Pid, service, id, attempt, expected)
+			}
+			deliver("example", "original", 1, 7, "unknown outcome")
+			path := filepath.Join(root, "fixture-example.pending")
+			original, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.JSONEq(t, `["fixture","ecs","run","original",7]`, string(original))
+			deliver("example", "original", 2, 7, "dispatch blocked")
+			deliver("example", "new", 1, 4, "dispatch blocked")
+			deliver("independent", "a", 1, 4, "ok")
+			deliver("independent", "b", 1, 2, "ok")
+			writes, desired, reads := s.snapshot()
+			require.Equal(t, []int{7}, writes)
+			require.Equal(t, 7, desired)
+			require.Zero(t, reads)
+			s.drain()
+			deliver("example", "after-drain", 1, 4, "dispatch blocked")
+			current, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, original, current)
+			require.NoFileExists(t, filepath.Join(root, "fixture-independent.pending"))
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			require.Equal(t, []int{7}, s.writes)
+			require.Equal(t, []int{4, 2}, s.independent)
+			require.Zero(t, s.reads)
+			t.Logf("rust delayed=%t primary=%v independent=%v reads=%d claim=retained", delay, s.writes, s.independent, s.reads)
+		})
+	}
 }
