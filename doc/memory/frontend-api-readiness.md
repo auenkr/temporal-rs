@@ -72,7 +72,10 @@ give the evidence needed to close a gap. Priorities below are rollout recommenda
   both Frontends with Go and Rust History. Corrected retries attached to
   the original run. All 48 missing-update status checks matched pinned Go
   after the [quoted ID fix](frontend-workflow-id-policies.md#update-with-start-cancellation-and-missing-update-polling).
-  Server-side wait cleanup and process loss during admission remain unverified.
+  Multi-operation wait cleanup and process loss during admission remain unverified.
+- [x] **Ordinary update cancellation.** [History wait probes](frontend-workflow-id-policies.md#ordinary-update-wait-cleanup)
+  observed all eight pending waits exit before handler release across the
+  four Frontend and History pairings. Original and subsequent updates completed.
 - [ ] **Intentional behavior difference.** For sticky queries, [live reassignment](https://github.com/auenkr/temporal-rs/actions/runs/52662797926)
   showed an old timeout clearing Go's newer binding while Rust retained it.
   Keep the [stale-reset guard](frontend-gateway-sticky-reassignment.md) and

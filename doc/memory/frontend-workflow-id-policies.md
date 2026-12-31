@@ -516,3 +516,36 @@ cancellation markers and four groups of six exact missing-update errors.
 All eight cancellation scenarios and 48 status comparisons passed.
 The verification branch selected only the two live jobs. Formatting
 and the locked Rust build passed along with Go vet and the harness build.
+
+## Ordinary update wait cleanup
+
+[Focused Actions 53031253273](https://github.com/auenkr/temporal-rs/actions/runs/53031253273)
+passed candidate `6b3d4c833` through driver `e0057c812` on
+`wip/dec31-check-update-waits`. Jobs 164207972143 and 164207972448 used
+pinned Go and Rust History respectively. Each ran both public Frontends.
+The shared harness prints a mixed Update-with-Start listener proof, but
+[the selected case](../../evals/cmd/evals/workflow_update_wait.go) starts
+the workflow separately and calls ordinary UpdateWorkflowExecution.
+The driver repeats success lines with grep. Count each pairing once.
+
+The [Actions-only probe](../../evals/scripts/update-wait-probe.py)
+instruments the pending outcome branch of WaitLifecycleStage in disposable
+builds before compilation. The driver sets both EVALS_MIXED_HELD_UPDATE
+and EVALS_UPDATE_WAITS. Go records context.Canceled from the outcome
+future. Rust records drop of the pending wait before normal return.
+Rust's Promise holds a local watch receiver for the duration of that
+future. The fixture rejects a normal return or an extra entry. Polls
+with unspecified wait stage check state on the other listener without
+creating an additional outcome wait.
+
+Each pairing cancels while ADMITTED before starting the worker, then
+again while ACCEPTED before signaling release. For each cancellation
+require client Canceled, matching History exit within five seconds,
+zero outstanding observed waits and an unchanged poll response. All eight
+waits met those conditions. The original update completed with 1, a new
+ID on the same workflow completed with 2 and the workflow returned 2
+in every pairing. No production divergence was observed.
+
+The counts apply only to the selected update's pending outcome waits.
+This does not measure all server tasks, concurrent fan-out, process loss,
+or cleanup of ExecuteMultiOperation itself. No production code changed.
