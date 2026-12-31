@@ -94,6 +94,27 @@ stale deliveries preserved the terminal owner, history and per-run rows.
 Rust rejected cross-run timer substitutions. All standby audits observed
 zero user timer, activity timer or activity transfer inserts.
 
-Linked support requires one pending timer. Combined cron/retry policies,
-children, running workflows, mixed pending operations and linked fire/cancel
+## Cron with a finite retry policy
+
+Dispatch `history-state-backfill.yml` with `cancellation=timer-policy`.
+Pinned Go evaluates retry before cron. In `timer-cron-policy-failure` and
+`timer-cron-policy-timeout`, attempt one closes IN_PROGRESS. Attempt two
+closes MAXIMUM_ATTEMPTS_REACHED but still links to a cron successor at
+attempt one. `timer-cron-policy-success` goes straight to cron. Rust keeps
+the actual close classification until it can compare it with the retry
+policy and failure, rather than treating every pending timer as a generic
+close. The final canceled run owns the workflow ID.
+
+[Focused run 52902421489](https://github.com/auenkr/temporal-rs/actions/runs/52902421489)
+at `f3a595994` passed 26 Rust tests and 12 paired jobs. Each pairing covered
+both two-run orders for success and all six three-run orders for each case.
+Replays retained the policy, attempts, history, owner and distinct expiries
+under a reused timer ID. The timeout case retained unarmed rows; success and
+failure retained armed rows. Rust rejected cross-run row substitutions.
+No audit observed standby user timer, activity timer or activity transfer
+inserts.
+
+Linked support requires one pending timer. Combined policies require a
+finite limit above one (tested with two) and no non-retryable type list.
+Children, running workflows, mixed pending operations and linked fire/cancel
 sequences remain outside this path.
