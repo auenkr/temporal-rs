@@ -1,5 +1,29 @@
 # Closed snapshots with a pending activity
 
+## Termination during retry backoff
+
+Dispatch `history-state-backfill.yml` with `cancellation=activity-backoff`.
+The worker heartbeats and fails attempt one with a retryable application
+failure. The client terminates before attempt two's 15-second delay expires.
+History still has only six events, so distinguish backoff from a transient
+start using the durable ActivityInfo, not the event count.
+
+Pinned Go `ClearActivityStartedState` and `UpdateActivityInfoForRetries`
+in `go/service/history/workflow/activity.go` clear start ID, version, time,
+clock, request ID and per-attempt timers. Both senders retained timer bit 4
+(schedule-to-close), the prior worker identity, heartbeat, failure and
+completion time. Require heartbeat before or at failure completion, then
+close strictly before the next schedule. Keep the finite policy, ancestry,
+single-activity and schedule checks. This does not cover an overdue retry,
+missing heartbeat, timeout failure or a running workflow.
+
+[Focused run 52888393658](https://github.com/auenkr/temporal-rs/actions/runs/52888393658)
+at `6f3e38a5b` passed 26 Rust tests and all four sender/receiver pairs.
+Replay preserved the complete activity row, history, branch and owner with
+one fetch. Standby insert triggers saw no activity transfer, retry timer or
+timeout. Rust rejected stale request IDs, per-attempt timer bits, missing
+failure and a future heartbeat before publication.
+
 ## Termination after a transient start
 
 Dispatch `history-state-backfill.yml` with `cancellation=activity-started`.
