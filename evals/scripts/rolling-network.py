@@ -1,7 +1,9 @@
 """Relay the rolling SDK connections over an isolated Actions veth pair."""
 import asyncio
 import json
+import os
 import pathlib
+import re
 import sys
 
 HOST = "192.0.2.1"
@@ -65,6 +67,30 @@ def report(root):
         summarize(root, phase, slots)
     summarize(root, "all", rows)
     summarize(root, "matched-first", rows[72:296], (1,))
+    if os.getenv("ROLLING_INTERRUPT") == "1":
+        recovery(root, rows)
+
+
+def recovery(root, rows):
+    windows = re.findall(r"interruption phase=(\d+) begin=(\d+) restored=(\d+)",
+                         (root / "test.log").read_text())
+    assert len(windows) == 2
+    total = sum(sum(row["Retried"]) for row in rows)
+    inside = 0
+    for expected, window in enumerate(windows, 1):
+        phase, begin, restored = map(int, window)
+        assert phase == expected and 600 <= restored - begin <= 1000
+        for i, name in enumerate(("start", "signal", "replay")):
+            group = [r for r in rows if begin <= r["SentMS"][i] < restored
+                     and r["Phase"][i] == phase]
+            retries = sum(r["Retried"][i] for r in group)
+            inside += retries
+            assert len(group) >= 3 and (i == 0 or retries > 0), (phase, name, group)
+            acks = sorted(r["AckMS"][i] - restored for r in group)
+            assert acks[0] >= -10, acks
+            print(root, "recovery", phase, restored - begin, name, len(group),
+                  "retries", retries, "first/last-ms", acks[0], acks[-1])
+    print(root, "total retries", total, "outside", total - inside)
 
 
 def summarize(root, phase, slots, indices=(0, 1, 2)):

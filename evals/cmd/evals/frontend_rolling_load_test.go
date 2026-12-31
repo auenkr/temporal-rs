@@ -43,6 +43,7 @@ type rollingSample struct {
 	OpenedUS, ClosedUS         int64
 	SentUS                     [3]int64
 	Local, Remote              [3]string
+	Retried                    [3]bool
 }
 
 func (s *rollingSample) drive(ctx context.Context, origin, due time.Time, ns string, peers []client.Client, phase *atomic.Int32) error {
@@ -74,10 +75,22 @@ func (s *rollingSample) drive(ctx context.Context, origin, due time.Time, ns str
 				s.Run = run.GetRunID()
 			}
 		} else {
-			_, err = peer.WorkflowService().SignalWorkflowExecution(call, &wf.SignalWorkflowExecutionRequest{
+			req := &wf.SignalWorkflowExecutionRequest{
 				Namespace: ns, WorkflowExecution: &common.WorkflowExecution{WorkflowId: s.ID, RunId: s.Run},
 				SignalName: "release", RequestId: s.RequestID,
-			}, grpc.Peer(&socket))
+			}
+			attempt := call
+			if os.Getenv("ROLLING_INTERRUPT") == "1" {
+				var finish context.CancelFunc
+				attempt, finish = context.WithTimeout(call, 350*time.Millisecond)
+				defer finish()
+			}
+			_, err = peer.WorkflowService().SignalWorkflowExecution(attempt, req, grpc.Peer(&socket))
+			if err != nil && attempt.Err() == context.DeadlineExceeded && call.Err() == nil {
+				s.Retried[i] = true
+				socket = grpcpeer.Peer{}
+				_, err = peer.WorkflowService().SignalWorkflowExecution(call, req, grpc.Peer(&socket))
+			}
 		}
 		s.LatencyUS[i] = time.Since(start).Microseconds()
 		if socket.LocalAddr != nil && socket.Addr != nil {
@@ -265,6 +278,35 @@ func TestFrontendRollingLoad(t *testing.T) {
 	at := func(second int) {
 		time.Sleep(time.Until(origin.Add(time.Duration(second)*time.Second + spacing/2)))
 	}
+	switchTo := func(next int32) int64 {
+		interrupt := os.Getenv("ROLLING_INTERRUPT") == "1"
+		loss := func(percent string) {
+			output, err := exec.CommandContext(ctx, "sudo", "-n", "ip", "netns", "exec", "rolling",
+				"tc", "qdisc", "change", "dev", "rolling-peer", "root", "netem", "delay", "5ms", "loss", percent).CombinedOutput()
+			if err != nil {
+				t.Fatalf("netem %s: %v %s", percent, err, output)
+			}
+		}
+		if interrupt {
+			if !repeated || os.Getenv("ROLLING_VETH") != "1" {
+				t.Fatal("requires isolated network trials")
+			}
+			loss("100%")
+		}
+		phase.Store(next)
+		cut := time.Since(origin)
+		if interrupt {
+			time.Sleep(600 * time.Millisecond)
+			loss("0%")
+			restored := time.Since(origin)
+			t.Logf("interruption phase=%d begin=%d restored=%d", next, cut.Milliseconds(), restored.Milliseconds())
+			if restored-cut > time.Second {
+				t.Fatal("interruption exceeded one second")
+			}
+		}
+		time.Sleep(time.Until(origin.Add(cut + 6*time.Second)))
+		return cut.Milliseconds()
+	}
 	if repeated {
 		at(11)
 	} else {
@@ -275,9 +317,7 @@ func TestFrontendRollingLoad(t *testing.T) {
 	if repeated {
 		at(12)
 	}
-	phase.Store(1)
-	up := time.Since(origin).Milliseconds()
-	time.Sleep(6 * time.Second)
+	up := switchTo(1)
 	stopGo()
 	check(c.StopService("frontend"))
 	time.Sleep(8 * time.Second)
@@ -298,10 +338,8 @@ func TestFrontendRollingLoad(t *testing.T) {
 	if repeated {
 		at(42)
 	}
-	phase.Store(2)
-	down := time.Since(origin).Milliseconds()
+	down := switchTo(2)
 	t.Logf("namespace=%s go=%d %s=%d go=%d cutovers-ms=%d,%d", ns, before["frontend"], candidate, cmd.Process.Pid, after["frontend"], up, down)
-	time.Sleep(6 * time.Second)
 	stopNext()
 	check(cmd.Process.Signal(syscall.SIGTERM))
 	check(cmd.Wait())

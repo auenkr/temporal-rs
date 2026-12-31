@@ -1,8 +1,13 @@
 name: Frontend rolling network
 on:
   workflow_dispatch:
+    inputs:
+      interrupt:
+        description: Drop traffic during both cutovers
+        type: boolean
+        default: false
   push:
-    branches: [wip/frontend-netem-d85ba35c4]
+    branches: [wip/frontend-interrupt-cabaf5ec7]
     paths:
       - .github/workflows/frontend-rolling-network.yml
       - evals/scripts/rolling-network.py
@@ -23,6 +28,7 @@ jobs:
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       ROLLING_VETH: '1'
+      ROLLING_INTERRUPT: ${{ (github.event_name == 'push' || inputs.interrupt) && '1' || '0' }}
       EVALS_UNMODIFIED_GO: '1'
       SQL_HOST: 127.0.0.1
       SQL_PORT: 5432
@@ -74,6 +80,7 @@ jobs:
           # Each direction exits the relay namespace once.
           mode=netem
           if ! sudo ip netns exec rolling tc qdisc add dev rolling-peer root netem delay 5ms; then
+            if [[ "$ROLLING_INTERRUPT" == 1 ]]; then exit 1; fi
             mode=sleep
           fi
           echo "delay mode=$mode" | tee "$root/network.log"
@@ -100,6 +107,9 @@ jobs:
             python3 scripts/rolling-network.py report "$RESULTS" | tee "$RESULTS/timing.txt"
           done
           sudo ip netns exec rolling tc -s qdisc show dev rolling-peer | tee -a "$root/network.log"
+          if [[ "$ROLLING_INTERRUPT" == 1 ]]; then
+            grep -E 'dropped [1-9][0-9]*,' "$root/network.log"
+          fi
       - name: Check formatting
         if: always()
         run: |
