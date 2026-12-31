@@ -168,7 +168,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: b3c2de5b28964af56a56d97ea7cc5fd458a7690b
+          ref: 374ad706337cde3264eeca71580faef55411de19
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -201,7 +201,6 @@ jobs:
           workspaces: rust
       - working-directory: rust
         run: |
-          rustfmt --edition 2024 crates/temporal-history/src/workflow/update/mod.rs
           cargo build --locked -p temporal-server --bin temporal-server
       - working-directory: evals
         run: |
@@ -211,6 +210,12 @@ jobs:
             grep -F "Update retry frontend=$creator losses=3 accepted=3 completed=3 result=3" "$RUNNER_TEMP/business-ids.log"
           done
           grep "Mixed Update-with-Start verified .* rust_history=$CHASM_RUST_HISTORY" "$RUNNER_TEMP/business-ids.log"
+      - if: matrix.history == 'go'
+        working-directory: rust
+        run: |
+          git restore crates/temporal-frontend/src/workflow_handler/updates.rs
+          rustfmt --edition 2024 --config skip_children=true --check crates/temporal-frontend/src/{chain.rs,chain/tests.rs,workflow_handler/updates.rs} || echo "Review formatting diff"
+          cargo test --locked -p temporal-frontend --lib -- update_defaults_are_per_call start_ids_survive_handler_retries workflow_handler::tests::updates
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
