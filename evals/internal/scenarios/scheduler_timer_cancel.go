@@ -14,6 +14,10 @@ func SchedulerTimerCancel(original string) Scenario {
 	return schedulerScenario(original, "scheduler_timer_cancel")
 }
 
+func SchedulerTimerCancelRestart(original string) Scenario {
+	return schedulerScenario(original, "scheduler_timer_cancel_restart")
+}
+
 func cancelTimerWorkflow(ctx workflow.Context, input string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

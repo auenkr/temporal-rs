@@ -53,7 +53,7 @@ func SchedulerTimerAllMixed(original string) Scenario {
 
 func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, owners [2]string, name string) error {
 	handoffTick, releaseTick := 1, 2
-	if name == "scheduler_timer_queued" {
+	if name == "scheduler_timer_queued" || name == "scheduler_timer_cancel_restart" {
 		handoffTick = 2
 	}
 	if name == "scheduler_timer_full" || name == "scheduler_timer_queued" {
@@ -67,7 +67,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 			budget = 4
 		}
 	}
-	cancelOther := name == "scheduler_timer_cancel"
+	cancelOther := name == "scheduler_timer_cancel" || name == "scheduler_timer_cancel_restart"
 	if cancelOther {
 		policy = enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER
 	}
@@ -194,6 +194,13 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 		}
 		return schedulerTargetCount(ctx, ns, id, count)
 	}
+	release := func() error {
+		if err := w.Start(); err != nil {
+			return err
+		}
+		blocked = false
+		return nil
+	}
 	for index, owner := range owners {
 		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 			if index == 0 {
@@ -215,6 +222,15 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				return err
 			} else if len(waiters) > 0 {
 				fmt.Printf("scheduler queued takeover owner=%s active=%s deferred=%d first=%s\n", owner, runs[0], len(waiters), waiters[0].RequestId)
+				if handoffTick == releaseTick {
+					if err := release(); err != nil {
+						return err
+					}
+					defer w.Stop()
+					if err := eventually(ctx, 15*time.Second, func() error { return check(releaseTick) }); err != nil {
+						return err
+					}
+				}
 			}
 			for tick := index*handoffTick + 1; tick <= releaseTick+1; tick++ {
 				at := first.Add(time.Duration(tick-1) * timerInterval)
@@ -237,11 +253,10 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 					if tick < releaseTick {
 						continue
 					}
-					if err := w.Start(); err != nil {
+					if err := release(); err != nil {
 						return err
 					}
 					defer w.Stop()
-					blocked = false
 					if err := eventually(ctx, 15*time.Second, func() error { return check(tick) }); err != nil {
 						return err
 					}
