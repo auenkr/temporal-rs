@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       async_business_ids:
-        description: Compare async Nexus callback and activity completions through Go and Rust frontends
+        description: Compare async Nexus success, failure and duplicate visibility through both frontends and History
         type: boolean
         default: false
       completed_business_ids:
@@ -176,6 +176,9 @@ jobs:
             grep -F 'Rust History producer verified across frontend replacement' "$RUNNER_TEMP/business-ids.log"
           fi
           if [[ -n "$CHASM_ASYNC_WRITER" ]]; then
+            grep -F 'Nexus succeeded duplicate=true HTTP 400' "$RUNNER_TEMP/business-ids.log"
+            grep -F 'Nexus failed duplicate=true HTTP 400' "$RUNNER_TEMP/business-ids.log"
+            grep -F 'Failed Nexus projections match through both frontends after duplicate' "$RUNNER_TEMP/business-ids.log"
             grep -F "Activity and async Nexus completed through $CHASM_ASYNC_WRITER frontend" "$RUNNER_TEMP/business-ids.log"
           fi
           if [[ "$CHASM_COMPLETED" == true ]]; then

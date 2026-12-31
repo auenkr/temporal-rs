@@ -9,6 +9,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
@@ -19,6 +20,24 @@ import (
 // Use three distinct executions with the same business ID. A missing division
 // predicate must be observable even if the frontend returns only one page.
 func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
+	writer := os.Getenv("CHASM_ASYNC_WRITER")
+	if err := businessIDCase(ctx, c, writer, false); err != nil {
+		return err
+	}
+	if writer == "" {
+		return nil
+	}
+	// Start the failure case with a fresh namespace and the same History.
+	// When Rust wrote the first case the second reader was already Go.
+	if writer == cluster.Go {
+		if err := c.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
+			return err
+		}
+	}
+	return businessIDCase(ctx, c, writer, true)
+}
+
+func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, failed bool) error {
 	rustHistory := os.Getenv("CHASM_RUST_HISTORY") == "true"
 	historyPID := c.PIDs()["history"]
 	if rustHistory {
@@ -50,7 +69,7 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	}); err != nil {
 		return err
 	}
-	var targets standaloneTargets
+	targets := standaloneTargets{failedNexus: failed}
 	completed := os.Getenv("CHASM_COMPLETED") == "true"
 	if completed {
 		targets.completionQueue = "complete-" + uuid.NewString()
@@ -71,7 +90,6 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	if run == "" || run == targets.activity[0] || run == targets.nexus[0] || targets.activity[0] == targets.nexus[0] {
 		return fmt.Errorf("expected three distinct run IDs")
 	}
-	writer := os.Getenv("CHASM_ASYNC_WRITER")
 	first, second := cluster.Go, cluster.Rust
 	firstAPI := goAPI
 	swap := func(impl string) (*grpc.ClientConn, error) {
@@ -122,11 +140,44 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 		}); err != nil {
 			return fmt.Errorf("%s terminal visibility: %w", first, err)
 		}
+		if writer != "" {
+			if err := targets.deliverCallback(ctx, ns, true); err != nil {
+				return err
+			}
+			afterReplay, err := targets.closedPair(ctx, firstAPI, ns, run, completed)
+			if err != nil {
+				return fmt.Errorf("%s visibility after duplicate: %w", first, err)
+			}
+			if err := terminal.compare(afterReplay); err != nil {
+				return fmt.Errorf("duplicate changed visibility: %w", err)
+			}
+		}
 	}
 	if err := retryStandalone(ctx, func() error {
 		return checkBusinessIDs(ctx, firstAPI, ns, run, targets)
 	}); err != nil {
 		return fmt.Errorf("%s frontend: %w", first, err)
+	}
+	checkOutcome := func(reader wf.WorkflowServiceClient) error {
+		desc, err := reader.DescribeNexusOperationExecution(ctx, &wf.DescribeNexusOperationExecutionRequest{
+			Namespace: ns, OperationId: "target-0", RunId: targets.nexus[0], IncludeOutcome: true,
+		})
+		if err != nil || desc.GetRunId() != targets.nexus[0] {
+			return fmt.Errorf("Go describe after duplicate: %v %v", desc, err)
+		}
+		if failed {
+			if desc.GetInfo().GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_FAILED || desc.GetFailure().GetMessage() != "visibility failure" || desc.GetResult() != nil {
+				return fmt.Errorf("wrong failed outcome: %v", desc)
+			}
+		} else if desc.GetInfo().GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED || string(desc.GetResult().GetData()) != `"done"` || desc.GetFailure() != nil {
+			return fmt.Errorf("wrong completed outcome: %v", desc)
+		}
+		return nil
+	}
+	if writer != "" && first == cluster.Go {
+		if err := checkOutcome(firstAPI); err != nil {
+			return err
+		}
 	}
 	before := c.PIDs()
 	fmt.Printf("%s frontend verified shared ID target-0: workflow=%s activity=%s nexus=%s\n", first, run, targets.activity[0], targets.nexus[0])
@@ -140,6 +191,11 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	if err := checkBusinessIDs(ctx, secondAPI, ns, run, targets); err != nil {
 		return fmt.Errorf("%s frontend: %w", second, err)
 	}
+	if writer != "" && second == cluster.Go {
+		if err := checkOutcome(secondAPI); err != nil {
+			return err
+		}
+	}
 	if terminal != nil {
 		got, err := targets.closedPair(ctx, secondAPI, ns, run, completed)
 		if err != nil {
@@ -148,7 +204,9 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 		if err := terminal.compare(got); err != nil {
 			return err
 		}
-		if completed {
+		if failed {
+			fmt.Println("Failed Nexus projections match through both frontends after duplicate")
+		} else if completed {
 			fmt.Println("Completed projections match through both frontends")
 		} else {
 			fmt.Println("Terminal projections match through both frontends")

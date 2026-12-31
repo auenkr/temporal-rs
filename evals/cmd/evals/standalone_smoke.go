@@ -23,6 +23,8 @@ type standaloneTargets struct {
 	activity, nexus [3]string
 	endpoint        string
 	completionQueue string
+	failedNexus     bool
+	callbackToken   string
 }
 
 func retryStandalone(ctx context.Context, fn func() error) error {
