@@ -47,6 +47,10 @@ pub(crate) struct ResolvedTransfer {
 
 #[cfg(feature = "eval-scheduler-chain")]
 impl ResolvedTransfer {
+    pub(crate) fn request_id(&self) -> &str {
+        &self.request.request_id
+    }
+
     pub(crate) fn check_controls(
         &self,
         owner: &WorkflowKey,
@@ -93,7 +97,7 @@ impl ResolvedTransfer {
         !self.matches(owner, c, &altered)
     }
 
-    pub(crate) fn matches(
+    fn matches(
         &self,
         owner: &WorkflowKey,
         queued: &crate::tasks::Chasm,

@@ -203,7 +203,6 @@ impl SchedulerService for HistoryHandler {
                             .as_ref()
                             .and_then(|t| t.scheduled_time),
                         overlap_policy: policy,
-                        ..Default::default()
                     }),
                     ..Default::default()
                 })
