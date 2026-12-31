@@ -1,4 +1,34 @@
-# Closed snapshots with an unstarted activity
+# Closed snapshots with a pending activity
+
+## Termination after a transient start
+
+Dispatch `history-state-backfill.yml` with `cancellation=activity-started`.
+The first task completes and schedules activity 5 in batch 4. The worker
+polls and heartbeats, optionally fails once with a retryable application
+failure, polls again (checking heartbeat carryover), and heartbeats with
+new details. Client termination is a separate batch at event 6. Neither
+the transient start (-124) nor the intermediate failure appears in history.
+
+Pinned Go `MutableStateImpl.UpdateActivityProgress` writes the heartbeat
+identity to `RetryLastWorkerIdentity` even on attempt one. A failed attempt
+also leaves `LastAttemptCompleteTime` before the next scheduled time.
+The first comparison (52886206467) exposed both assumptions and a verifier
+that only allowed shorter termination histories. Preserve the full row,
+including start clock, request UUID, timer bits, failure and heartbeat;
+do not use the timer bits as instructions to recreate activity work.
+
+[Focused run 52887341849](https://github.com/auenkr/temporal-rs/actions/runs/52887341849)
+at `4380c225f` passed 26 Rust tests and both cases across all four peer
+pairs. Two deliveries used one history fetch and preserved exact history,
+branch, current ownership and protobuf-equal ActivityInfo. Standby insert
+triggers observed no activity transfer, retry timer or timeout. Rust also
+rejected a heartbeat predating start, malformed schedule/attempt evidence
+and changed replay identity. Scope: one standalone terminated workflow,
+finite activity retry policy, heartbeat on the current attempt, and only
+retryable application failures for prior attempts. No running recovery,
+linked runs, sessions, build routing or mixed pending operations.
+
+## Completion before dispatch
 
 Dispatch `history-state-backfill.yml` with `cancellation=activity-pending`.
 The worker schedules one activity and completes the workflow in the same
