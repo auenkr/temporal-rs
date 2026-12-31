@@ -27,6 +27,7 @@ func (f *continuityFixture) backfill(ctx context.Context, active, standby *resto
 	target := admin.NewAdminServiceClient(standby.conn)
 	db := &workerCluster{restoreCluster: standby}
 	versions := make([]string, len(pairs))
+	abandoned := make([]string, len(pairs))
 	for pass := 1; pass <= 2; pass++ {
 		for i, run := range f.runs {
 			pair := &pairs[i]
@@ -34,10 +35,16 @@ func (f *continuityFixture) backfill(ctx context.Context, active, standby *resto
 				var checkpoint func(*admin.ImportWorkflowExecutionRequest) error
 				if pass == 1 && os.Getenv("READER_RESUME") == "true" {
 					checkpoint = func(req *admin.ImportWorkflowExecutionRequest) error {
-						return f.resumeImport(ctx, standby, target, i, req)
+						return f.resumeImport(ctx, standby, target, i, req, &abandoned[i])
 					}
 				}
-				if err := importKnownRun(ctx, source, target, f.name, run, *pair, checkpoint); err != nil {
+				err := importKnownRun(ctx, source, target, f.name, run, *pair, checkpoint)
+				if err == errLostImportToken {
+					err = importKnownRun(ctx, source, target, f.name, run, *pair, func(req *admin.ImportWorkflowExecutionRequest) error {
+						return f.checkRestaged(ctx, standby, i, abandoned[i])
+					})
+				}
+				if err != nil {
 					return fmt.Errorf("import pass=%d run=%d: %w", pass, i, err)
 				}
 			}
@@ -60,14 +67,17 @@ func (f *continuityFixture) backfill(ctx context.Context, active, standby *resto
 			rows, err := db.sql(ctx, fmt.Sprintf(`WITH k AS (SELECT decode('%x','hex') AS id)
 SELECT (SELECT xmin FROM executions WHERE run_id=id AND next_event_id=%d),
  (SELECT xmin FROM current_executions WHERE run_id=id AND workflow_id='%s'),
- (SELECT xmin FROM history_tree WHERE tree_id=id),
- (SELECT string_agg(node_id::text || ':' || xmin::text, ',' ORDER BY node_id) FROM history_node WHERE tree_id=id)
+ (SELECT string_agg(encode(branch_id,'hex') || ':' || xmin::text, ',' ORDER BY branch_id) FROM history_tree WHERE tree_id=id),
+ (SELECT string_agg(node_id::text || ':' || encode(branch_id,'hex') || ':' || xmin::text, ',' ORDER BY node_id,branch_id) FROM history_node WHERE tree_id=id)
 FROM k`, id[:], pair.SourceNext, run.WorkflowId))
 			parts := strings.Split(rows, "|")
 			if err != nil || len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] == "" || parts[3] == "" {
 				return fmt.Errorf("invalid destination rows run=%d rows=%q: %v", i, rows, err)
 			}
-			nodes := strings.Split(parts[3], ",")
+			nodes, err := publishedNodes(parts[2], parts[3], abandoned[i])
+			if err != nil {
+				return fmt.Errorf("run=%d: %w", i, err)
+			}
 			if !strings.HasPrefix(nodes[0], "1:") || (i != 1 && len(nodes) != 1) || (i == 1 && (len(nodes) != 2 || !strings.HasPrefix(nodes[1], "3:"))) {
 				return fmt.Errorf("unexpected history nodes run=%d: %q", i, nodes)
 			}
