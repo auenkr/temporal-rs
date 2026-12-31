@@ -216,10 +216,34 @@ delivery and late predecessor replay preserved both histories, pointer
 maps and successor ownership. Rust rejected a copied predecessor pointer
 and forged first-run identity before publication and on replay.
 
+## Three-run Continue-As-New chains
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-three-runs`.
+Number the runs 0 (original), 1 (middle) and 2 (terminal). Pinned Go scopes
+the same update ID separately to each run. It retains acceptance 6 on run
+0, succeeds at event 7 in batch 4 on run 1 and fails at event 6 in batch
+4 on run 2. Only run 2 takes current ownership.
+
+When run 2 arrives before run 1, Rust reads the missing middle history
+from the source without installing it. The proof requires a stable single
+version, a matching history tree, contiguous events, a workflow-initiated
+start from run 0 and a continuation to run 2. The read is limited to 16
+events and 17 pages including a possible empty last page. If the middle
+is already stored, validate its start and persisted successor locally.
+The existing four-ID and two-task bounds apply separately to each snapshot.
+Terminal-first recovery requires access to the middle history.
+
+[Focused run 52943597658](https://github.com/auenkr/temporal-rs/actions/runs/52943597658)
+at `67ddbfeeb` passed 27 Rust tests and 12 Go/Rust comparisons. Delivery
+orders 012, 120 and 210 were followed by replay 102. Each step checked all
+stored histories, per-ID pointers, poll results and current ownership.
+Replays did not refetch history. Rust rejected cross-run pointers and a
+forged middle start before publishing the terminal-first fixture.
+
 ## Remaining recovery priorities
 
-1. These comparisons use explicit run IDs. Omitted-run lookup, intermediate
-   continuations with updates, retry chains and cron remain unverified.
+1. These comparisons use explicit run IDs. Omitted-run lookup, chains
+   beyond three runs, retry chains and cron remain unverified.
 2. Reset admissions, callbacks and Nexus context. Go can omit the accepted
    request after an admission event. Require that durable evidence before
    accepting a missing request or restoring callback state.
