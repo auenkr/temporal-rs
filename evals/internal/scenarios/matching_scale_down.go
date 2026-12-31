@@ -6,10 +6,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	command "go.temporal.io/api/command/v1"
 	enums "go.temporal.io/api/enums/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	details "go.temporal.io/server/api/errordetails/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	queue "go.temporal.io/server/api/taskqueue/v1"
@@ -20,7 +22,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func (e *Env) scaleDown(ctx context.Context, ns, name string, hosts map[string]matching.MatchingServiceClient, owners [4]string, runs []client.WorkflowRun, before string) error {
+func (e *Env) scaleDown(ctx context.Context, ns, name string, hosts map[string]matching.MatchingServiceClient, owners *[4]string, runs []client.WorkflowRun, before string, failover func(*matching.PollWorkflowTaskQueueRequest) error) error {
 	// Require all owners to observe the same target generation, including the
 	// partitions no longer selected for writes. OnlyIfLoaded avoids reviving them.
 	snapshot := func(read int32, want int64) error {
@@ -70,18 +72,43 @@ func (e *Env) scaleDown(ctx context.Context, ns, name string, hosts map[string]m
 	if err := e.staleScalePoll(ctx, hosts[owners[1]], ns, name, 4, "counts are too far off"); err != nil {
 		return err
 	}
+	var retry *matching.PollWorkflowTaskQueueRequest
+	if failover != nil {
+		retry = &matching.PollWorkflowTaskQueueRequest{
+			NamespaceId: ns, PollerId: uuid.NewString(),
+			PollRequest: &wf.PollWorkflowTaskQueueRequest{
+				Namespace: e.Namespace, Identity: "drain-retry", TaskQueue: &tq.TaskQueue{Name: "/_sys/" + name + "/1", Kind: enums.TASK_QUEUE_KIND_NORMAL},
+			},
+		}
+		if err := failover(retry); err != nil {
+			return err
+		}
+	}
 	// Keep the backlog through another eight-second scan, beyond the drain buffer.
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-time.After(10 * time.Second):
 	}
-	if err := full(); err != nil {
-		return err
+	if retry == nil {
+		if err := full(); err != nil {
+			return err
+		}
+	} else {
+		// A newly acquired queue can have a zero estimate. Check the actual
+		// stored identities below and require the child to remain readable.
+		if err := e.staleScalePoll(ctx, hosts[owners[1]], ns, name, 4, "counts are too far off"); err != nil {
+			return err
+		}
 	}
 	rows, err := matchingRows(ctx, ns, name, runs, nil)
 	if err != nil || rows != before {
 		return fmt.Errorf("stored backlog changed during drain: %v", err)
+	}
+	if retry != nil {
+		if err := e.retryDrainPoll(ctx, hosts[owners[1]], retry, runs); err != nil {
+			return err
+		}
 	}
 	deliver := func(batch []client.WorkflowRun) error {
 		if err := e.deliverMatchingRuns(ctx, name, batch); err != nil {
@@ -122,6 +149,43 @@ func (e *Env) scaleDown(ctx context.Context, ns, name string, hosts map[string]m
 		return err
 	}
 	return eventually(ctx, 20*time.Second, empty)
+}
+
+func (e *Env) retryDrainPoll(ctx context.Context, svc matching.MatchingServiceClient, req *matching.PollWorkflowTaskQueueRequest, runs []client.WorkflowRun) error {
+	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	task, err := svc.PollWorkflowTaskQueue(bounded, req)
+	if err != nil {
+		return fmt.Errorf("retry on surviving owner: %w", err)
+	}
+	exec := task.GetWorkflowExecution()
+	for _, run := range runs {
+		if run.GetID() != exec.GetWorkflowId() || run.GetRunID() != exec.GetRunId() {
+			continue
+		}
+		if task.GetAttempt() != 1 || len(task.GetTaskToken()) == 0 {
+			return fmt.Errorf("invalid retry delivery for %v attempt %d", exec, task.GetAttempt())
+		}
+		result, err := converter.GetDefaultDataConverter().ToPayloads("completed:" + run.GetID())
+		if err != nil {
+			return err
+		}
+		_, err = e.Client.WorkflowService().RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+			Namespace: e.Namespace, TaskToken: task.TaskToken, Identity: req.PollRequest.Identity,
+			Commands: []*command.Command{{
+				CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+				Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{
+					CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{Result: result},
+				},
+			}},
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Println("survivor poll retry", req.PollerId, "first attempt", run.GetRunID())
+		return nil
+	}
+	return fmt.Errorf("retry returned unknown workflow %v", exec)
 }
 
 func (e *Env) staleScalePoll(ctx context.Context, svc matching.MatchingServiceClient, ns, name string, read int32, reason string) error {
