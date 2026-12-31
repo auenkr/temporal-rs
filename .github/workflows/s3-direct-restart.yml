@@ -65,8 +65,13 @@ jobs:
           printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
           go test -c -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/direct" ./cmd/evals
           failed=0
-          for pair in go_go go_rust rust_go; do
-            export FIRST=${pair%_*} SECOND=${pair#*_}
+          export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
+          cp archival/restart.yaml "$DYNAMIC_CONFIG"
+          printf '\nsystem.namespaceMinRetentionGlobal:\n  - value: 1s\n' >> "$DYNAMIC_CONFIG"
+          for pair in go_go_global go_rust_global rust_go_global rust_rust_global go_go go_rust rust_go; do
+            writers=${pair%_global}
+            export FIRST=${writers%_*} SECOND=${writers#*_} ARCHIVE_MODE=${pair##*_}
+            echo "History $pair"
             export DBNAME="archive_restart_$pair" VISIBILITY_DBNAME="archive_restart_visibility_$pair"
             export RESULTS="$GITHUB_WORKSPACE/logs/$pair"
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RUNNER_TEMP/schema-$pair.log"

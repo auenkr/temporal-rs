@@ -33,7 +33,12 @@ import (
 )
 
 func TestS3DirectRestart(t *testing.T) {
-	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "archive_restart_"+os.Getenv("FIRST")+"_"+os.Getenv("SECOND") || os.Getenv("SQL_HOST") != "127.0.0.1" {
+	global := os.Getenv("ARCHIVE_MODE") == "global"
+	db := "archive_restart_" + os.Getenv("FIRST") + "_" + os.Getenv("SECOND")
+	if global {
+		db += "_global"
+	}
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != db || os.Getenv("SQL_HOST") != "127.0.0.1" {
 		t.Fatal("requires disposable Actions database")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
@@ -130,6 +135,9 @@ func TestS3DirectRestart(t *testing.T) {
 	}()
 	template, err := os.ReadFile("../../../go/common/config/config_template_embedded.yaml")
 	check(err)
+	if global {
+		template = bytes.Replace(template, []byte("enableGlobalNamespace: false"), []byte("enableGlobalNamespace: true"), 1)
+	}
 	config := filepath.Join(t.TempDir(), "s3.yaml")
 	provider := fmt.Sprintf("      s3store:\n        endpoint: %q\n        region: us-east-1\n        s3ForcePathStyle: true\n", store.URL)
 	check(os.WriteFile(config, []byte(strings.Replace(string(template), "      filestore:", provider+"      filestore:", 1)), 0600))
@@ -148,12 +156,23 @@ func TestS3DirectRestart(t *testing.T) {
 	ns := "archive-" + uuid.NewString()
 	register := &wf.RegisterNamespaceRequest{
 		Namespace:                        ns,
+		IsGlobalNamespace:                global,
 		WorkflowExecutionRetentionPeriod: durationpb.New(12 * time.Second),
 		HistoryArchivalState:             enumspb.ARCHIVAL_STATE_ENABLED,
 		HistoryArchivalUri:               "s3://fixture/archive",
 	}
 	_, err = service.RegisterNamespace(ctx, register)
 	check(err)
+	var version int64
+	if global {
+		desc, err := service.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
+		check(err)
+		version = desc.FailoverVersion
+		if !desc.IsGlobalNamespace || version != 1 || desc.GetReplicationConfig().GetActiveClusterName() != "active" {
+			t.Fatalf("unexpected global namespace %v", desc)
+		}
+		t.Logf("registered global namespace %s version %d", ns, version)
+	}
 	id := uuid.NewString()
 	execution := &commonpb.WorkflowExecution{WorkflowId: id}
 	wait("start", func() bool {
@@ -213,6 +232,11 @@ CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE
 	if archived || len(live.Events) < 3 || live.Events[len(live.Events)-1].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
 		t.Fatal("missing closed live history")
 	}
+	for _, event := range live.Events {
+		if event.Version != version {
+			t.Fatalf("live event %d version %d, expected %d", event.EventId, event.Version, version)
+		}
+	}
 	pending := fmt.Sprintf(`SELECT t.task_id FROM executions e JOIN current_executions c USING (shard_id, namespace_id, workflow_id, run_id)
 JOIN history_scheduled_tasks t ON t.shard_id=e.shard_id AND t.category_id=5
 WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.data)>0`, run, run)
@@ -247,9 +271,9 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	var prefix string
 	for name, data := range objects {
 		for i := range parts {
-			if strings.Contains(name, "/history/"+id+"/"+run+"/") && filepath.Base(name) == fmt.Sprint(i) {
+			if strings.HasSuffix(name, fmt.Sprintf("/history/%s/%s/%d/%d", id, run, version, i)) {
 				parts[i] = data
-				prefix = strings.TrimSuffix(name, "0/"+fmt.Sprint(i))
+				prefix = strings.TrimSuffix(name, fmt.Sprintf("%d/%d", version, i))
 			}
 		}
 	}
@@ -268,6 +292,9 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		blob := &archiverpb.HistoryBlob{}
 		check(codec.NewJSONPBEncoder().Decode(data, blob))
 		h := blob.GetHeader()
+		if h.GetFirstFailoverVersion() != version || h.GetLastFailoverVersion() != version {
+			t.Fatalf("wrong part %d failover versions %v", i, h)
+		}
 		if h.GetRunId() != run || h.GetWorkflowId() != id || h.GetIsLast() != (i == 2) || h.GetFirstEventId() != int64(len(actual.Events)+1) {
 			t.Fatalf("wrong part %d header %v", i, h)
 		}
@@ -314,7 +341,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	// Add separate immutable generations only after deletion. Expected pages
 	// come from the verified live events, independently of the S3 encoding.
-	versions := map[int64][]*historypb.History{0: pages}
+	versions := map[int64][]*historypb.History{version: pages}
 	seed := func(version int64, eventVersions [3]int64) {
 		t.Helper()
 		if !strings.HasSuffix(prefix, "/"+run+"/") || eventVersions[2] != version {
@@ -382,30 +409,32 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		}
 		t.Logf("%s to %s resumed both archived cursors at version %d", from, impl["frontend"], version)
 	}
-	goZero := traverse(0)
+	goOriginal := traverse(version)
 	replace(cluster.Rust)
-	resume(cluster.Go, 0, goZero)
-	rustZero := traverse(0)
+	resume(cluster.Go, version, goOriginal)
+	rustOriginal := traverse(version)
 	replace(cluster.Go)
-	resume(cluster.Rust, 0, rustZero)
-	seed(9, [3]int64{9, 9, 9})
-	goNine := traverse(9)
-	seed(10, [3]int64{7, 10, 10})
-	goTen := traverse(10)
-	replace(cluster.Rust)
-	resume(cluster.Go, 0, goZero)
-	resume(cluster.Go, 9, goNine)
-	resume(cluster.Go, 10, goTen)
-	rustTen := traverse(10)
-	if !bytes.Equal(goTen[1], rustTen[1]) || !bytes.Equal(goTen[2], rustTen[2]) {
-		t.Fatal("independent frontend cursor bytes differ")
+	resume(cluster.Rust, version, rustOriginal)
+	if !global {
+		seed(9, [3]int64{9, 9, 9})
+		goNine := traverse(9)
+		seed(10, [3]int64{7, 10, 10})
+		goTen := traverse(10)
+		replace(cluster.Rust)
+		resume(cluster.Go, 0, goOriginal)
+		resume(cluster.Go, 9, goNine)
+		resume(cluster.Go, 10, goTen)
+		rustTen := traverse(10)
+		if !bytes.Equal(goTen[1], rustTen[1]) || !bytes.Equal(goTen[2], rustTen[2]) {
+			t.Fatal("independent frontend cursor bytes differ")
+		}
+		seed(101, [3]int64{7, 10, 101})
+		rustLatest := traverse(101)
+		replace(cluster.Go)
+		resume(cluster.Rust, 10, rustTen)
+		resume(cluster.Rust, 101, rustLatest)
+		traverse(101)
 	}
-	seed(101, [3]int64{7, 10, 101})
-	rustLatest := traverse(101)
-	replace(cluster.Go)
-	resume(cluster.Rust, 10, rustTen)
-	resume(cluster.Rust, 101, rustLatest)
-	traverse(101)
 	mu.Lock()
 	defer mu.Unlock()
 	if strings.Join(puts, " ") != "0 1 2" {
