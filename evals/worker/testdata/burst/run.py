@@ -4,13 +4,15 @@ import faulthandler
 import json
 import os
 from pathlib import Path
+import random
 import re
 import time
 
 HOST = '127.0.0.1'
 TMP = Path(os.environ['RUNNER_TEMP']) / 'burst'
-POLICIES = ('go', 'existing', 'reserve', 'stagger')
+POLICIES = ('go', 'existing', 'reserve', 'stagger', 'random')
 N = 12
+SEEDS = (17, 43, 101, 211, 509)
 
 
 def now():
@@ -79,9 +81,16 @@ class Relay:
                     self.events[m[1].decode()].append(int(m[2]))
 
 
-async def trial(profile, reopen):
+async def trial(profile, reopen, seed):
+    profile = f'{profile}-{seed}'
     print('starting', profile, flush=True)
     group = [Relay(policy, i, profile) for i in range(N) for policy in POLICIES]
+    # Independent draws with replacement. Only the reserve margin is seeded.
+    rng = random.Random(seed)
+    for r in group:
+        if r.policy == 'random':
+            r.margin = rng.randint(500, 1050)
+    print(profile, 'random margins', [r.margin for r in group if r.policy == 'random'], flush=True)
     try:
         for r in group:
             await r.start()
@@ -116,7 +125,8 @@ async def trial(profile, reopen):
             assert len([t for t in e['send'] if t < cut]) == 1, (r.path, e)
             assert len(e['send']) >= 2 and e['fail'][0] <= e['send'][1] < up, (r.path, e)
             if e['reserve']:
-                assert r.policy in ('reserve', 'stagger') and len(e['send']) >= 3
+                assert r.policy in ('reserve', 'stagger', 'random') and len(e['send']) >= 3
+                assert e['reserve'][0] - e['send'][1] >= 10000 - r.margin - 20, (r.path, e)
                 assert e['reserve'][0] <= e['send'][-1] < e['send'][1] + 10000, (r.path, e)
             if r.proc.returncode not in (None, 0):
                 raise RuntimeError(r.path.read_text()[-1500:])
@@ -133,7 +143,7 @@ async def trial(profile, reopen):
                   'stored_after_reserve', sum(bool(e['reserve'] and e['stored2'] and e['stored2'][0] >= e['reserve'][0]) for e in rows),
                   'reserved', len(reserved), 'reserved_peak100', peak(reserved), 'store_peak100', peak(stores),
                   'reconnected', sum(any(t >= cut for t in e['connect']) for e in rows), flush=True)
-        (TMP / f'{profile}.json').write_text(json.dumps(dict(cut=cut, up=up, workers=[dict(policy=r.policy, margin_ms=r.margin, **r.events) for r in group])))
+        (TMP / f'{profile}.json').write_text(json.dumps(dict(seed=seed, cut=cut, up=up, workers=[dict(policy=r.policy, margin_ms=r.margin, **r.events) for r in group])))
         return group
     finally:
         print('cleanup', profile, flush=True)
@@ -149,7 +159,7 @@ async def trial(profile, reopen):
 
 async def main():
     for profile, reopen in [('early', .25), ('middle', 5), ('late', 10.5)]:
-        groups = [await trial(f'{profile}-{i}', reopen) for i in range(3)]
+        groups = [await trial(profile, reopen, seed) for seed in SEEDS]
         for policy in POLICIES:
             rows = [[r.events for r in group if r.policy == policy] for group in groups]
             flat = [e for batch in rows for e in batch]
@@ -165,5 +175,5 @@ if os.environ.get('GITHUB_ACTIONS') == 'true':
     for name in ('GO_PROBE', 'RUST_PROBE'):
         if not os.access(os.environ[name], os.X_OK):
             raise RuntimeError(os.environ[name])
-    faulthandler.dump_traceback_later(390)
+    faulthandler.dump_traceback_later(720)
     asyncio.run(main())
