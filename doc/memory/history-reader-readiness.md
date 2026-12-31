@@ -1,0 +1,415 @@
+# Offline pre-cutover replication reader check
+
+Use `evals reader-readiness < snapshot.json` on an existing export. The
+command reads stdin, writes a JSON array to stdout and exits nonzero on
+invalid input or any status other than `caught-up`. It takes no address,
+opens no database or RPC connection, and cannot repair or advance a reader.
+
+## Snapshot contract
+
+Use one consistent snapshot of the source shards and an independently
+recorded cutover boundary per source shard. This example intentionally
+omits all rows to demonstrate the fail-closed case.
+
+```json
+{
+  "SourceShards": 2,
+  "DestinationShards": 4,
+  "DestinationCluster": 2,
+  "RequiredNext": [1048601, 1048631],
+  "Rows": []
+}
+```
+
+- Counts must be positive, at most 65536, and one must divide the other.
+  DestinationCluster is the positive destination initial failover version.
+  Use the actual topology and cluster identity for this direction.
+- RequiredNext is ordered by source shard IDs 1 through N. To include task
+  T require T + 1. Never derive a cutover target from the reader being
+  checked. Missing or nonpositive targets fail validation.
+- Supply one row per source shard. Each row has integer `Shard` and `Range`
+  from the shards table and `Hex` containing the hex-encoded protobuf
+  ShardInfo data. Shard and range must agree with the payload. Duplicate,
+  corrupt and unexpected rows fail validation. Keep raw exports private.
+- The checker uses Go MapShardID and replication queue category 3. For
+  each mapped pair it checks reader ID (destination cluster shifted left
+  32 bits) plus destination shard. In this example shard 1 needs readers
+  for 1 and 3, shard 2 for 2 and 4. A sibling cannot substitute for either.
+- A missing row yields `missing-shard`. An absent queue or destination key
+  yields `missing-reader`. Ignore the numeric Next placeholder in either
+  case. Unsupported scopes or inconsistent lane minima yield `invalid-reader`.
+  Single-stack and canonical three-scope universal immediate readers use
+  the overall inclusive minimum. Below cutoff is `behind`, equality or
+  greater is `caught-up`. No isolated-lane readiness is inferred.
+
+## Evidence and limits
+
+[Run 53004634657](https://github.com/auenkr/temporal-rs/actions/runs/53004634657)
+at 1a2a0b69e used `history-tiered-ack.yml` with only `reader_readiness=true`.
+Fresh Actions PostgreSQL stores and normal cluster connection supplied
+the fixture. The probe used one read-only transaction per observation.
+No workflow was submitted. Both pinned Go and Rust sources showed four
+missing readers before connection, then next positions 1048576, 1048576,
+1048576 and 1048587. The fixture floor of 1 checks establishment only.
+Rechecking identical bytes with shard 4 set to 1048588 failed only that
+shard. Offline controls covered equality, a missing mapped sibling, a
+different cluster, missing shard and cutoff, inconsistent tiered progress
+and predicate groups. Unequal topology was exercised offline only.
+
+This verifies durable coverage of supplied boundaries. It cannot certify
+snapshot freshness, continuity before reader creation, actual destination
+history, or writes after capture. A cold sender may start at the shard
+end when the reader is absent. Reconcile earlier history separately and
+repeat for each destination. See [failback epochs](m3-failback-epoch.md)
+and [tiered scope semantics](history-tiered-replication-ack.md).
+
+## Known-run continuity before reader setup
+
+Run `evals history-continuity < known-runs.json` separately from the reader
+check. This offline command takes a nonempty JSON array. Each entry needs
+the following fields.
+
+| Field | Evidence |
+| --- | --- |
+| `NamespaceID`, `WorkflowID`, `RunID` | Same explicit identity for both local exports. Disable cross-cluster redirection. |
+| `SourceNext` | Independent next event ID for the authoritative branch at the export boundary. |
+| `Source` | Base64-encoded binary `temporal.api.history.v1.History` with all pages concatenated in order, events 1 through SourceNext minus one. |
+| `Destination` | Same format for the destination, preserving original event IDs. |
+| `DestinationNotFound` | Set true and omit Destination only for confirmed absence. Never translate an unavailable endpoint, incomplete page or permission error into absence. |
+
+Output contains inclusive `Missing` and `Different` event ID ranges per run.
+Different means unequal protobuf events at the same ID. Null means no
+such ranges. Any gap, mismatch or invalid input exits nonzero. Duplicate
+identities, incomplete sources and extra, repeated or reordered destination
+events fail validation. The tool does not discover workflows or authenticate
+the supplied identity labels. Keep raw payloads private.
+
+### Paired evidence
+
+[Run 53007071149](https://github.com/auenkr/temporal-rs/actions/runs/53007071149)
+at 26a650341 passed `history-tiered-ack.yml` with only
+`reader_continuity=true`. Pinned Go and Rust History sources each started
+two local shard-1 workflows before connecting the Go standby. One was
+terminated. All four destination readers were absent, then established.
+After namespace promotion a third workflow on shard 1 replicated normally.
+The durable tiered minimum reached 1048603 past retained task 1048601 on
+Go and 1048600 on Rust. The control histories matched. Both older runs
+were absent on each standby, blocking continuity for events 1–2 and 1–3.
+These local histories predated global replication eligibility. This does
+not demonstrate loss of tasks already queued for a connected destination.
+
+[The first comparison](https://github.com/auenkr/temporal-rs/actions/runs/53006124764)
+exposed Go Frontend's specific InvalidArgument history-not-found response,
+which also mentions retention. The fixture requires that exact response
+or NotFound, checks the namespace UUID and verifies zero execution, current,
+tree and node rows for the fresh destination run. The source boundary comes
+from executions. Offline tests also cover interior gaps and changed events.
+
+### Before requesting backfill
+
+1. Inventory every expected run, including predecessors and successors,
+   and pin the authoritative branch, versions and cutover boundaries.
+   Obtain complete source pages while retained. Resolve retention, archival
+   and access failures before treating missing data as recoverable.
+2. Check the destination namespace, shard mapping, current owner and any
+   competing branch. Investigate divergent events separately. Never infer
+   that a newer owner can be overwritten from a missing event range.
+3. Confirm a supported recovery path and remote history access. See
+   [closed snapshot backfill](history-state-backfill.md) and
+   [open workflow restrictions](history-state-open.md). A running workflow
+   cannot be restored by forcing a closed snapshot.
+4. After separately authorized recovery, repeat both checks on consistent
+   exports and verify current ownership and pending work. Neither diagnostic
+   issues a backfill, changes a cursor or certifies unlisted runs. The paired
+   fixture did not perform recovery or exercise concurrent source changes.
+
+### Isolated backfill and repeat import
+
+[Run 53008313065](https://github.com/auenkr/temporal-rs/actions/runs/53008313065)
+at a25e3af69 passed Go → Go, Go → Rust, Rust → Go and Rust → Rust History
+with Go Frontends on disposable PostgreSQL. Use only `reader_backfill=true`
+in `history-tiered-ack.yml` for this comparison. The default remains off.
+The fixture first required the same missing ranges and matching newer
+control as the read-only check. Only the fixture invokes write APIs.
+
+1. For each missing run, use the original namespace UUID and explicit
+   workflow and run IDs. Fetch one complete Admin
+   `GetWorkflowExecutionRawHistoryV2` page through the independent exclusive
+   source boundary. Require a version history and compare the decoded
+   batches with the source local history before staging.
+2. Pass the original batches and version history to destination Admin
+   `ImportWorkflowExecution`. Carry the returned token between batches.
+   Commit with an empty batch list and require an empty response token.
+3. Read both clusters locally and run the offline continuity comparison
+   again. Repeat the entire export, stage and commit sequence from scratch.
+   Require both imports and the untouched post-reader control to retain
+   the same execution, current pointer, tree and history node xmin values.
+
+Both passes restored exact histories. The open run retained node 1 and
+the terminated run retained nodes 1 and 3. Repeating import added no rows
+and rewrote none of the checked records. No service change was needed.
+
+The open run had an unstarted workflow task and no subsequent mutations.
+This evidence concerns history import only. It does not establish worker
+resumption, external effect safety, fork repair, concurrent writes,
+multi-page or archived exports, or recovery from interruption during staging.
+No reader was advanced manually and the diagnostic remains offline.
+
+## Interrupted Admin import with a retained token
+
+[Actions 53009875537](https://github.com/auenkr/temporal-rs/actions/runs/53009875537)
+at `1c72957b3` passed Go → Go, Go → Rust, Rust → Go and Rust → Rust
+with `reader_resume=true`. The disposable fixture kills standby History
+after the first successful ImportWorkflowExecution response for each run.
+This places the interruption before commit for the open run and before the
+termination batch for the closed run. Each restart uses the same binary
+and database. A local read of the post-reader control confirms readiness.
+
+The tree and single node 1 retained their PostgreSQL xmin across SIGKILL,
+restart and replay of the first batch with the saved token. Execution and
+current rows remained absent. Local workflow history stayed unavailable
+at each live checkpoint. The client continued with the token returned by
+replay, staged any remaining batch and committed with an empty batch list.
+Both histories then matched the source, and a complete second import left
+all checked row versions unchanged. The offline continuity check passed
+after both imports. No service or diagnostic changes were needed.
+
+This covers receiver loss between acknowledged requests while the client
+retains the token. Lost responses, interruption within a write
+and switching receiver implementations mid-import remain unverified.
+
+## Lost staging token and fresh source export
+
+[Actions 53011161209](https://github.com/auenkr/temporal-rs/actions/runs/53011161209)
+at `164aabbc1` passed all four Go/Rust source and receiver combinations
+with `reader_token_loss=true`. After the first acknowledged batch and
+receiver restart, the fixture discards the token, exports the unchanged
+source again with GetWorkflowExecutionRawHistoryV2 and starts a fresh
+ImportWorkflowExecution without a token. It uses the new token for any
+remaining batch and the empty commit.
+
+Both implementations left the original staged branch and node 1 intact.
+Fresh staging created a second branch with its own node 1. At that point
+the local history read still failed and execution and current rows were
+absent. After commit, the open and terminated histories each matched the
+source exactly. The replacement branches contained nodes 1 and 1,3
+respectively. Repeating the complete import changed no checked row versions
+or branch IDs. The offline diagnostic stayed read-only and passed both times.
+
+Retaining the token avoids the extra physical branch. The abandoned rows
+remained through the final check. This test establishes neither eventual
+cleanup nor safe manual deletion. It covers a single lost staging token
+with a stable source and no concurrent writer or ambiguous commit.
+
+## Scanner cleanup depends on run existence
+
+[Actions 53012630822](https://github.com/auenkr/temporal-rs/actions/runs/53012630822)
+at `8e7761d22` passed with a Go source, Go or Rust standby History and the
+pinned Go worker. The `reader_scanner` fixture starts one instance of the
+registered history scanner workflow in the disposable standby system
+namespace. Only that standby uses zero minimum age and disabled retention
+verification. Each scan reported seven successes, zero errors and zero
+skips. The fixture only reads SQL and leaves deletion to the worker.
+
+* Before publication, the abandoned tree and node disappeared. Execution,
+  current, tree and node counts were all zero before fresh source import.
+  The recovered terminated history then contained nodes 1 and 3.
+* After publication, the recovered open run retained both its abandoned
+  and live branches. Execution, current, tree and node row versions were
+  identical before scanning and after repeat import. Both public histories
+  and the post-reader control matched the source.
+
+Pinned Go `service/worker/scanner/history/scavenger.go` filters by fork
+age and calls DescribeMutableState for the run. Missing run or namespace
+permits branch cleanup. A successful lookup protects the run's branches
+from this missing-state path even if one is no longer referenced.
+The normal minimum age is 60 days. This accelerated scan does not establish
+wall-clock scheduling, cleanup after retention, a Rust scanner worker,
+or eventual reclamation of an extra branch while the run exists.
+Keep staging tokens where possible. An age threshold alone cannot
+distinguish an abandoned unpublished import from one still in progress.
+
+## Rust scanner parity for branches sharing a run
+
+[Actions 53013947472](https://github.com/auenkr/temporal-rs/actions/runs/53013947472)
+at `c9da72792` used `scanner.yml` with `staging_only=true`. Each scanner
+activity ran once in its own disposable PostgreSQL job with a Go workflow.
+The isolated inventory mirrored real tree and branch IDs for a running and
+a terminated workflow. Each had a synthetic staged sibling with the same
+cleanup key. Two more age-eligible branches represented unpublished runs.
+Both workers consulted real Go History mutable state. Neither job ran
+manual deletion or inventory reset.
+
+Both activities removed the two missing-run branches and kept all four
+branches associated with existing runs. The exact 107 surviving branch IDs
+matched in both inventory tables per trial. Workflow histories and statuses
+were unchanged. Both reported six successes (two removals and four retained
+branches), two expected errors for malformed metadata and invalid namespace,
+101 age skips and two pages.
+
+Retention here is deliberate at run granularity. Go's `Scavenger.handleTask`
+and Rust's `inspect` in `rust/crates/temporal-worker/src/scanner/history.rs`
+accept a successful mutable-state lookup without testing membership in the
+run's version histories. Only typed missing-run or missing-namespace errors
+authorize orphan removal. Closing a run alone does not qualify it.
+
+The prior Go-worker trial exercised actual interrupted imports. This trial
+uses the guarded Rust scanner example and a separate SQL inventory with
+synthetic nodes. It verifies the scanner decision and preserves the server
+database boundary. It does not enable production registration or establish
+eventual reclamation via the separate retention mechanism.
+
+## Reclamation after workflow retention
+
+[Actions 53015209580](https://github.com/auenkr/temporal-rs/actions/runs/53015209580)
+at `b1e13b725` extended `scanner.yml` staging_only with a second scan.
+The disposable Go cluster registered a separate local namespace with
+30-second retention using the existing retention fixture settings. The
+scanner workflows stayed in their original long-lived namespace.
+
+The first scan preserved both branches for each existing run. Following
+normal termination, DescribeWorkflowExecution returned typed NotFound
+after 31.30 seconds in the Go activity job and 30.33 seconds in the Rust
+activity job. Both expired branch IDs were still represented in the
+isolated inventory before rescan. Both scanners then reclaimed the
+published and abandoned siblings for the expired run. Exactly 105 expected
+IDs survived in each table, down from 107. The running workflow kept both
+branches, running status and identical history. Each second pass reported
+four successes, two intentional invalid-record errors and 101 age skips.
+
+This demonstrates cleanup on the next eligible scan after mutable state
+disappears. Go History performed actual retention. The scanners operated
+on separate disposable inventories with synthetic nodes and already-aged
+branch metadata. There was no manual deletion, clock change or modification
+of persisted workflow timestamps. The result does not measure production
+scan latency, Rust History retention timers or cleanup of younger branches.
+
+## Imported execution retention with Go and Rust History
+
+[Actions 53016377713](https://github.com/auenkr/temporal-rs/actions/runs/53016377713)
+at `a9167a4a9` passed all four History × scanner activity pairings using
+`scanner.yml` with `imported_only=true`. Each disposable PostgreSQL cluster
+exported its own running and terminated workflows, then staged and committed
+the raw batches under fresh workflow and run IDs through History RPCs.
+Both imported histories matched the originals.
+
+With 30-second global namespace retention and one-second jitter, each
+terminated import had exactly one persisted DeleteHistoryEvent timer.
+Measured from the last event, delays were 30.453 and 30.634 seconds for Go,
+30.271 and 30.555 seconds for Rust. Running imports had no deletion timer.
+After NotFound, the cluster had no execution, current pointer, published
+tree or nodes for the expired import. The running import retained all four
+records, running status and unchanged history.
+
+The separate scanner inventories retained both expired siblings until
+rescan. Both activity implementations then removed them and preserved
+the live pair, with exactly 105 surviving IDs per table. No service
+divergence appeared. This covers same-cluster raw imports before their
+deadline, with accelerated retention and pre-aged inventory records.
+It does not establish behavior for imports already past deadline,
+archival, or production scanner scheduling. No manual deletion was used.
+
+## Reimport after the original retention deadline
+
+[Actions 53017821942](https://github.com/auenkr/temporal-rs/actions/runs/53017821942)
+at `f649fbf4d` passed all four Go/Rust History and scanner pairings.
+The disposable imported_only fixture retained the raw batches before
+expiry. After normal removal and at least 33 seconds from close (30 seconds
+retention plus up to one second jitter), it imported the same execution
+twice, waiting for reclamation between commits.
+
+Each fresh stage applied events. Repeating the batch with its token returned
+EventsApplied=false and kept one tree, one node per batch and no published
+execution or current row. Each commit produced an observed branch-specific
+deletion timer due within one second of the commit request. All eight
+passes reached NotFound and zero execution, current, tree and node rows
+within 1.05 seconds. Neither implementation granted a fresh retention period.
+
+Go's first passes were gone by the first Describe call. Both Go second
+passes and all Rust passes briefly returned terminated status. Callers
+cannot rely on immediate invisibility or on a guaranteed read window.
+The measured timing is fixture evidence, not a service deadline.
+Running history stayed unchanged across both passes. Both scanners then
+removed the expired inventory siblings and preserved the live pair.
+The scanner inventory remains separate from the real History timer store.
+This covers serial replay with saved raw history, excluding concurrent
+imports, archival and ambiguous commit responses.
+
+## Source growth during multi-cluster backfill
+
+[Actions 53020566536](https://github.com/auenkr/temporal-rs/actions/runs/53020566536)
+at `3b4b9547c` passed all four Go/Rust History pairings with
+`reader_growth=true`. The disposable fixture signals the active run after
+Admin stages events 1–2 on standby, while execution and current rows are
+still absent. It finishes the bounded import, checks the original prefix
+and source next_event_id 4, waits for durable reader progress past the
+sampled shard cutoff and re-exports through the new boundary.
+
+Every standby already exposed exactly one signal at event 3 before the
+refreshed import. Both full comparisons passed the offline diagnostic.
+Repeat import preserved execution, current, tree and node row versions.
+The terminated run and post-reader control also matched their sources.
+
+[First probe](https://github.com/auenkr/temporal-rs/actions/runs/53019425663)
+assumed one physical tree. Go → Go retained an additional prefix-only
+branch. The passing run reproduced it before refresh and verified both
+prefixes decoded to the original events, only one branch held node 3,
+and replay left both intact. The other pairings observed one tree.
+This race does not guarantee a particular physical branch count.
+No cleanup or service change was needed for logical continuity.
+
+Coverage is one signal with native replication active and a stable source
+afterward. A stalled stream needing suffix repair, continuous writes and
+failover during import remain unverified. The diagnostic stays read-only.
+
+## Bounded writes through a stalled replication stream
+
+[First run](https://github.com/auenkr/temporal-rs/actions/runs/53021996860)
+passed with both Go receivers. Both Rust receivers returned Invalid import
+token at the suffix commit. Replaying the initial batch of a persisted run
+can resume on its existing branch. Appending then advances the version
+endpoint in place, so comparing entire untrimmed histories rejected a
+legitimate extension.
+
+At `d2741d2c1` Rust also accepts a strictly longer current branch when
+the original size, branch count and current index match and the entire
+inventory truncated to the persisted endpoint equals the stored inventory.
+This comparison includes physical tokens, sibling histories and versions.
+The existing fork and record-version paths remain in place.
+
+[Focused Actions 53023167475](https://github.com/auenkr/temporal-rs/actions/runs/53023167475)
+passed all four History pairings with `reader_stall=true`. A disposable
+loopback relay held shard 1 delivery at task 1048605 with durable next
+1048603. Two signals arrived during initial staging and two during the
+next bounded export's import. Admin advanced the standby from two to four
+events while the source reached six. A fifth signal followed release.
+Each request was sent twice with its original request ID. Native replication
+passed cutoff 1048617 and produced exactly seven events in order before
+the final replay. Reimport preserved execution, current, tree and node
+versions. Both offline continuity checks passed without diagnostic changes.
+
+The fixture uses bounded interleaved writes, a held stream and available
+Admin APIs. It does not cover unbounded traffic, failover, or simultaneous
+independent importers.
+
+## Standby shard takeover before same-branch commit
+
+[Actions 53024688958](https://github.com/auenkr/temporal-rs/actions/runs/53024688958)
+at `ec3782ffc` passed the disposable `reader_owner=true` comparison.
+The standby History process was killed after staging nodes 3 and 4 on
+the original branch, while the execution still had next_event_id 3.
+Native delivery remained paused. Go → Go, Rust → Rust, Go → Rust and
+Rust → Go each acquired shard 1 with a distinct PID and range 1 → 2.
+The original commit token worked on every replacement.
+
+Both Rust replacements also rejected a copy carrying an unrelated branch
+ID in the same tree with InvalidArgument. The execution, current pointer,
+tree and staged node row versions survived takeover and rejection intact.
+The conflicting input was tested only against Rust. Go provided the
+successful commit and replay baseline.
+
+After release the reader passed 1048617. All four jobs recovered exactly
+five ordered signals in seven events, preserved both controls and passed
+duplicate import and offline continuity checks. The diagnostic remains
+read-only. This covers standby process replacement between acknowledged
+staging and commit, excluding namespace failover and concurrent owners.

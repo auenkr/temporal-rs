@@ -304,7 +304,7 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if offset == 0 && os.Getenv("FAILBACK_REVERSE_RECEIVER") != "" {
 		isolateHistory = true
 	}
-	if offset == 1000 && os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" {
+	if offset == 1000 && (os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" || os.Getenv("READER_RESUME") == "true" || os.Getenv("READER_OWNER") == "true") {
 		isolateHistory = true
 	}
 	if offset == 0 && os.Getenv("PICKUP_DELIVERY") != "" {
@@ -430,6 +430,17 @@ func globalRestore() (err error) {
 	if err := active.start(ctx, 0); err != nil {
 		return err
 	}
+	var continuity continuityFixture
+	if os.Getenv("READER_CONTINUITY") == "true" {
+		if err := continuity.seed(ctx, active); err != nil {
+			return err
+		}
+	}
+	if os.Getenv("READER_READINESS") == "true" {
+		if err := fixtureReaders(ctx, "missing-reader"); err != nil {
+			return err
+		}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "standalone_retry" {
 		return standaloneRetry(ctx, active)
 	}
@@ -440,6 +451,19 @@ func globalRestore() (err error) {
 		return standaloneScheduleToStart(ctx, active)
 	}
 	var relay *gapRelay
+	if os.Getenv("READER_STALL") == "true" {
+		if continuity.ns == "" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_PLUGIN") != "postgres12" {
+			return fmt.Errorf("expected disposable reader fixture")
+		}
+		continuity.stall = &readerStall{release: make(chan struct{}), held: make(chan int64, 1)}
+		relay = &gapRelay{source: active.conn, stall: continuity.stall}
+		address, stop, err := relay.listen()
+		if err != nil {
+			return err
+		}
+		defer stop()
+		standby.relayAddress = address
+	}
 	duplicate := os.Getenv("BUFFERED_DUPLICATE") == "true"
 	if duplicate && (os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_SCENARIO") != "buffered_owner" || os.Getenv("SQL_PLUGIN") != "postgres12") {
 		return fmt.Errorf("buffered duplicate requires isolated Actions PostgreSQL")
@@ -598,7 +622,7 @@ func globalRestore() (err error) {
 	}
 	for _, pair := range pairs {
 		address := pair[1].address
-		if multi && pair[0] == standby && pair[1] == active {
+		if (multi || continuity.stall != nil) && pair[0] == standby && pair[1] == active {
 			address = standby.relayAddress
 		}
 		if pair[1] == standby && outboundAddress != "" {
@@ -623,6 +647,15 @@ func globalRestore() (err error) {
 		return nil
 	}); err != nil {
 		return err
+	}
+	if os.Getenv("READER_READINESS") == "true" {
+		if err := fixtureReaders(ctx, "caught-up"); err != nil {
+			return err
+		}
+		if os.Getenv("READER_CONTINUITY") == "true" {
+			return continuity.verify(ctx, active, standby)
+		}
+		return nil
 	}
 	name := "restore-" + uuid.NewString()
 	members := []*replicationpb.ClusterReplicationConfig{{ClusterName: active.name}, {ClusterName: standby.name}}

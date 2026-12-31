@@ -20,11 +20,16 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	apierror "go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
+	"go.temporal.io/server/api/adminservice/v1"
+	serverenum "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	pb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
@@ -43,6 +48,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -149,16 +155,142 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		<-ctx.Done()
 		return
 	}
+	staging := os.Getenv("STAGING_SCANNER") != ""
+	imported := staging && os.Getenv("IMPORT_HISTORY") != ""
+	fixture := cli
+	if staging {
+		if scenario != "history-store" || os.Getenv("GITHUB_ACTIONS") != "true" || plugin != "postgres12" || address != "127.0.0.1:5432" || side != os.Getenv("STAGING_SCANNER") {
+			t.Fatal("staging requires isolated Actions PostgreSQL")
+		}
+		// Keep the scanner workflow itself in the original long-lived namespace.
+		ns = "evals-retention-" + uuid.NewString()
+		_, err = cli.WorkflowService().RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{
+			Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(30 * time.Second),
+			IsGlobalNamespace: imported,
+		})
+		must(err)
+		fixture, err = client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
+		must(err)
+		defer fixture.Close()
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+			_, err = fixture.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: ns})
+			if err == nil || time.Now().After(deadline) {
+				must(err)
+				break
+			}
+		}
+	}
 	desc, err := cli.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
 	must(err)
 	nsid := desc.NamespaceInfo.Id
 	start := func(id string) client.WorkflowRun {
-		r, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "eval-unpolled"}, "fixture")
+		if imported {
+			id = "source-" + id
+		}
+		r, err := fixture.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "eval-unpolled"}, "fixture")
 		must(err)
 		return r
 	}
 	live, closed := start("live"), start("closed")
-	must(cli.TerminateWorkflow(ctx, closed.GetID(), closed.GetRunID(), "fixture"))
+	must(fixture.TerminateWorkflow(ctx, closed.GetID(), closed.GetRunID(), "fixture"))
+	terminated := time.Now()
+	read := func(r client.WorkflowRun) *historypb.History {
+		it := fixture.GetWorkflowHistory(ctx, r.GetID(), r.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		h := &historypb.History{}
+		for it.HasNext() {
+			event, err := it.Next()
+			must(err)
+			h.Events = append(h.Events, event)
+		}
+		if len(h.Events) == 0 {
+			t.Fatal("empty source history")
+		}
+		return h
+	}
+	before := map[string]*historypb.History{}
+	published := map[uuid.UUID]uuid.UUID{}
+	var clusterDB *dbsql.DB
+	var expiredImport *historyservice.ImportWorkflowExecutionRequest
+	if staging {
+		if desc.Config.WorkflowExecutionRetentionTtl.AsDuration() != 30*time.Second {
+			t.Fatal("unexpected staging retention")
+		}
+		// Mirror real branch identities only. The scanner never writes to the cluster store.
+		source, err := dbsql.Open(driver, strings.TrimSuffix(dsn, inventory)+"temporal_scanner_eval")
+		must(err)
+		defer source.Close()
+		if imported {
+			clusterDB = source
+			copyRun := func(original client.WorkflowRun) client.WorkflowRun {
+				execution := &commonpb.WorkflowExecution{WorkflowId: original.GetID(), RunId: original.GetRunID()}
+				raw, err := history.GetWorkflowExecutionRawHistory(ctx, &historyservice.GetWorkflowExecutionRawHistoryRequest{
+					NamespaceId: nsid, Request: &adminservice.GetWorkflowExecutionRawHistoryRequest{
+						NamespaceId: nsid, Execution: execution, StartEventId: 1, MaximumPageSize: 100,
+					},
+				})
+				must(err)
+				page := raw.GetResponse()
+				if len(page.GetHistoryBatches()) == 0 || len(page.NextPageToken) != 0 || page.VersionHistory == nil {
+					t.Fatal("expected complete source history")
+				}
+				target := &commonpb.WorkflowExecution{WorkflowId: strings.TrimPrefix(original.GetID(), "source-"), RunId: uuid.NewString()}
+				req := &historyservice.ImportWorkflowExecutionRequest{
+					NamespaceId: nsid, Execution: target, HistoryBatches: page.HistoryBatches, VersionHistory: page.VersionHistory,
+				}
+				if target.WorkflowId == "closed" {
+					expiredImport = proto.Clone(req).(*historyservice.ImportWorkflowExecutionRequest)
+				}
+				stage, err := history.ImportWorkflowExecution(ctx, req)
+				must(err)
+				if len(stage.Token) == 0 {
+					t.Fatal("missing import token")
+				}
+				req.Token, req.HistoryBatches = stage.Token, nil
+				commit, err := history.ImportWorkflowExecution(ctx, req)
+				must(err)
+				copy := fixture.GetWorkflow(ctx, target.WorkflowId, target.RunId)
+				if len(commit.Token) != 0 || !proto.Equal(read(original), read(copy)) {
+					t.Fatal("import changed history", target.WorkflowId)
+				}
+				return copy
+			}
+			live, closed = copyRun(live), copyRun(closed)
+		}
+		for _, r := range []client.WorkflowRun{live, closed} {
+			before[r.GetID()] = read(r)
+			if imported {
+				rows, err := source.QueryContext(ctx, "SELECT data FROM timer_tasks WHERE position(convert_to($1,'UTF8') IN data)>0", r.GetRunID())
+				must(err)
+				deletes := 0
+				for rows.Next() {
+					var data []byte
+					must(rows.Scan(&data))
+					var task pb.TimerTaskInfo
+					must(proto.Unmarshal(data, &task))
+					if task.TaskType != serverenum.TASK_TYPE_DELETE_HISTORY_EVENT {
+						continue
+					}
+					deletes++
+					events := before[r.GetID()].Events
+					delay := task.VisibilityTime.AsTime().Sub(events[len(events)-1].EventTime.AsTime())
+					if task.NamespaceId != nsid || task.WorkflowId != r.GetID() || task.RunId != r.GetRunID() || delay < 30*time.Second || delay > 31*time.Second+time.Millisecond {
+						t.Fatalf("unexpected imported retention timer %s delay=%s", r.GetID(), delay)
+					}
+					t.Logf("%s imported retention timer delay=%s", os.Getenv("IMPORT_HISTORY"), delay)
+				}
+				must(rows.Err())
+				must(rows.Close())
+				if (r.GetID() == "closed" && deletes != 1) || (r.GetID() == "live" && deletes != 0) {
+					t.Fatalf("%s imported delete timers=%d", r.GetID(), deletes)
+				}
+			}
+			tree := uuid.MustParse(r.GetRunID())
+			var raw []byte
+			must(source.QueryRowContext(ctx, "SELECT branch_id FROM history_tree WHERE tree_id=$1", tree[:]).Scan(&raw))
+			published[tree], err = uuid.FromBytes(raw)
+			must(err)
+		}
+	}
 	var fault scannerFault
 	probes := map[int]client.WorkflowRun{}
 	if transient {
@@ -207,6 +339,12 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	seed := func(index int, label, info string, shard int32, age time.Duration, keep bool) {
 		tree := uuid.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d", index))
 		branch := uuid.New()
+		if staging && (label == "live" || label == "closed" || strings.HasPrefix(label, "stage-") || strings.HasPrefix(label, "orphan:")) {
+			tree = uuid.MustParse(info[strings.LastIndex(info, ":")+1:])
+			if label == "live" || label == "closed" {
+				branch = published[tree]
+			}
+		}
 		if label == "committed" {
 			committed = branch
 		}
@@ -260,6 +398,9 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	}
 	for i, r := range []client.WorkflowRun{live, closed} {
 		seed(101+offset+i, r.GetID(), nsid+":"+r.GetID()+":"+r.GetRunID(), common.WorkflowIDToHistoryShard(nsid, r.GetID(), 4), old, true)
+		if staging {
+			seed(101+i, "stage-"+r.GetID(), nsid+":"+r.GetID()+":"+r.GetRunID(), common.WorkflowIDToHistoryShard(nsid, r.GetID(), 4), old, true)
+		}
 	}
 	for i := 0; !crash && i < 2; i++ {
 		id := fmt.Sprintf("orphan:%d", i)
@@ -506,7 +647,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	bounded, cancel := context.WithTimeout(ctx, 7*time.Minute)
 	defer cancel()
 	must(run.Get(bounded, nil))
-	if side == "rust" {
+	if side == "rust" && !staging {
 		must(cmd.Process.Signal(os.Interrupt))
 		must(cmd.Wait())
 	}
@@ -541,6 +682,9 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	}
 	t.Logf("%s attempt %d SQL progress %+v", side, expectedAttempt, counts)
 	pages, successes, skips := 2, 4, 101
+	if staging {
+		successes += 2
+	}
 	if crash {
 		pages, successes, skips = 3, 3, 199
 	}
@@ -595,7 +739,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		t.Logf("%s retained %d including live, closed, young and both error records", table, len(got))
 	}
 	for _, r := range []client.WorkflowRun{live, closed} {
-		state, err := cli.DescribeWorkflowExecution(ctx, r.GetID(), r.GetRunID())
+		state, err := fixture.DescribeWorkflowExecution(ctx, r.GetID(), r.GetRunID())
 		must(err)
 		expected := enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
 		if r.GetID() == "closed" {
@@ -604,6 +748,197 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		if state.WorkflowExecutionInfo.Status != expected {
 			t.Fatal("unexpected state", r.GetID())
 		}
+		if staging && !proto.Equal(before[r.GetID()], read(r)) {
+			t.Fatal("source history changed", r.GetID())
+		}
+	}
+	if staging {
+		t.Logf("%s scanner removed two unpublished branches and preserved both branch pairs and source histories", side)
+		for deadline := terminated.Add(3 * time.Minute); ; time.Sleep(500 * time.Millisecond) {
+			_, err := fixture.DescribeWorkflowExecution(ctx, closed.GetID(), closed.GetRunID())
+			var missing *apierror.NotFound
+			if errors.As(err, &missing) {
+				break
+			}
+			must(err)
+			if time.Now().After(deadline) {
+				t.Fatal("terminated workflow still present after retention")
+			}
+		}
+		t.Logf("retention removed terminated run after %s", time.Since(terminated))
+		if imported {
+			for _, r := range []client.WorkflowRun{live, closed} {
+				tree := uuid.MustParse(r.GetRunID())
+				branch := published[tree]
+				var executions, current, trees, nodes int
+				must(clusterDB.QueryRowContext(ctx, `SELECT
+ (SELECT count(*) FROM executions WHERE run_id=$1),
+ (SELECT count(*) FROM current_executions WHERE run_id=$1),
+ (SELECT count(*) FROM history_tree WHERE tree_id=$1 AND branch_id=$2),
+ (SELECT count(*) FROM history_node WHERE tree_id=$1 AND branch_id=$2)`, tree[:], branch[:]).Scan(&executions, &current, &trees, &nodes))
+				expected := 0
+				if r.GetID() == "live" {
+					expected = 1
+				}
+				if executions != expected || current != expected || trees != expected || nodes != expected {
+					t.Fatalf("after retention %s execution=%d current=%d trees=%d nodes=%d", r.GetID(), executions, current, trees, nodes)
+				}
+			}
+		}
+		if imported {
+			events := before["closed"].Events
+			// Allow the full jitter window to elapse even if the first
+			// deletion happened near the beginning of that window.
+			deadline := events[len(events)-1].EventTime.AsTime().Add(33 * time.Second)
+			select {
+			case <-bounded.Done():
+				t.Fatal(bounded.Err())
+			case <-time.After(time.Until(deadline)):
+			}
+			for pass := 1; pass <= 2; pass++ {
+				req := proto.Clone(expiredImport).(*historyservice.ImportWorkflowExecutionRequest)
+				tree := uuid.MustParse(closed.GetRunID())
+				checkRows := func(trees, nodes int) {
+					t.Helper()
+					var e, c, b, n int
+					must(clusterDB.QueryRowContext(ctx, `SELECT
+ (SELECT count(*) FROM executions WHERE run_id=$1),
+ (SELECT count(*) FROM current_executions WHERE run_id=$1),
+ (SELECT count(*) FROM history_tree WHERE tree_id=$1),
+ (SELECT count(*) FROM history_node WHERE tree_id=$1)`, tree[:]).Scan(&e, &c, &b, &n))
+					if e != 0 || c != 0 || b != trees || n != nodes {
+						t.Fatalf("overdue pass=%d execution=%d current=%d trees=%d nodes=%d", pass, e, c, b, n)
+					}
+				}
+				checkRows(0, 0)
+				for _, applied := range []bool{true, false} {
+					stage, err := history.ImportWorkflowExecution(ctx, req)
+					must(err)
+					if len(stage.Token) == 0 || stage.EventsApplied != applied {
+						t.Fatalf("overdue pass=%d applied=%t want=%t", pass, stage.EventsApplied, applied)
+					}
+					req.Token = stage.Token
+					checkRows(1, len(req.HistoryBatches))
+				}
+				var branch []byte
+				must(clusterDB.QueryRowContext(ctx, "SELECT branch_id FROM history_tree WHERE tree_id=$1", tree[:]).Scan(&branch))
+				req.HistoryBatches = nil
+				started := time.Now()
+				commit, err := history.ImportWorkflowExecution(ctx, req)
+				must(err)
+				if len(commit.Token) != 0 {
+					t.Fatal("overdue import did not commit")
+				}
+				// A timer may already have fired. Exclude older tasks from the
+				// same run by matching the freshly staged branch.
+				timers, err := clusterDB.QueryContext(ctx, "SELECT data FROM timer_tasks WHERE position(convert_to($1,'UTF8') IN data)>0", closed.GetRunID())
+				must(err)
+				found := 0
+				for timers.Next() {
+					var data []byte
+					must(timers.Scan(&data))
+					var task pb.TimerTaskInfo
+					must(proto.Unmarshal(data, &task))
+					if task.TaskType != serverenum.TASK_TYPE_DELETE_HISTORY_EVENT {
+						continue
+					}
+					var token pb.HistoryBranch
+					must(proto.Unmarshal(task.BranchToken, &token))
+					if token.BranchId != uuid.Must(uuid.FromBytes(branch)).String() {
+						continue
+					}
+					found++
+					delay := task.VisibilityTime.AsTime().Sub(started)
+					if found > 1 || delay >= 25*time.Second || task.NamespaceId != nsid || task.WorkflowId != closed.GetID() {
+						t.Fatalf("unexpected overdue timer pass=%d count=%d delay=%s", pass, found, delay)
+					}
+					t.Logf("overdue timer pass=%d due relative to commit=%s", pass, delay)
+				}
+				must(timers.Err())
+				must(timers.Close())
+				visible := false
+				for ; ; time.Sleep(100 * time.Millisecond) {
+					state, err := fixture.DescribeWorkflowExecution(ctx, closed.GetID(), closed.GetRunID())
+					var missing *apierror.NotFound
+					if errors.As(err, &missing) {
+						break
+					}
+					must(err)
+					if state.WorkflowExecutionInfo.Status != enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED || time.Since(started) >= 25*time.Second {
+						t.Fatalf("overdue pass=%d status=%s elapsed=%s", pass, state.WorkflowExecutionInfo.Status, time.Since(started))
+					}
+					visible = true
+				}
+				checkRows(0, 0)
+				if !proto.Equal(before["live"], read(live)) {
+					t.Fatal("live history changed during overdue import")
+				}
+				t.Logf("overdue pass=%d visible=%t elapsed=%s duplicate stage suppressed and rows reclaimed", pass, visible, time.Since(started))
+			}
+		}
+		for _, table := range tables {
+			var n int
+			tree := uuid.MustParse(closed.GetRunID())
+			must(db.QueryRowContext(ctx, "SELECT count(*) FROM "+table+" WHERE tree_id=$1", tree[:]).Scan(&n))
+			if n != 2 {
+				t.Fatalf("%s missing pre-scan siblings after expiry", table)
+			}
+		}
+		second, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: workflowID + "-expired", TaskQueue: queue}, "temporal-sys-history-scanner-workflow")
+		must(err)
+		must(second.Get(bounded, nil))
+		if side == "rust" {
+			must(cmd.Process.Signal(os.Interrupt))
+			must(cmd.Wait())
+		}
+		events := cli.GetWorkflowHistory(ctx, second.GetID(), second.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		var after scannerhistory.ScavengerHeartbeatDetails
+		owner := ""
+		for events.HasNext() {
+			event, err := events.Next()
+			must(err)
+			if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
+				owner = a.Identity
+			}
+			if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
+				must(json.Unmarshal(a.Result.Payloads[0].Data, &after))
+			}
+		}
+		if owner != side || after.SuccessCount != 4 || after.ErrorCount != 2 || after.SkipCount != 101 || after.CurrentPage != 2 || len(after.NextPageToken) != 0 {
+			t.Fatalf("unexpected post-retention scan %s %+v", owner, after)
+		}
+		for id, label := range want {
+			if label == "closed" || label == "stage-closed" {
+				delete(want, id)
+			}
+		}
+		for _, table := range tables {
+			rows, err := db.QueryContext(ctx, "SELECT branch_id FROM "+table)
+			must(err)
+			seen := map[uuid.UUID]bool{}
+			for rows.Next() {
+				var raw []byte
+				must(rows.Scan(&raw))
+				id, err := uuid.FromBytes(raw)
+				must(err)
+				if seen[id] || want[id] == "" {
+					t.Fatalf("%s unexpected survivor %s", table, id)
+				}
+				seen[id] = true
+			}
+			must(rows.Err())
+			must(rows.Close())
+			if len(seen) != len(want) || len(seen) != 105 {
+				t.Fatalf("%s retained %d records after expiry", table, len(seen))
+			}
+		}
+		state, err := fixture.DescribeWorkflowExecution(ctx, live.GetID(), live.GetRunID())
+		must(err)
+		if state.WorkflowExecutionInfo.Status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING || !proto.Equal(before[live.GetID()], read(live)) {
+			t.Fatal("live workflow changed across retention")
+		}
+		t.Logf("%s reclaimed both expired siblings and preserved live pair and history %+v", owner, after)
+		return // The job owns this disposable inventory. No manual deletion.
 	}
 	// Reset only the verified isolated records from this trial.
 	for _, table := range tables {

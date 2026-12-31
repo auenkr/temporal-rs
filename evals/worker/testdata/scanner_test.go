@@ -304,6 +304,17 @@ func TestTaskQueueScanner(t *testing.T) {
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go
 	}
+	if host := os.Getenv("IMPORT_HISTORY"); host != "" {
+		if (host != cluster.Go && host != cluster.Rust) || os.Getenv("STAGING_SCANNER") == "" || os.Getenv("GITHUB_ACTIONS") != "true" {
+			t.Fatal("expected isolated scanner import")
+		}
+		template, err := os.ReadFile(os.Getenv("GITHUB_WORKSPACE") + "/rust/crates/temporal-config/src/config_template_embedded.yaml")
+		must(t, err)
+		config := t.TempDir() + "/global.yaml"
+		must(t, os.WriteFile(config, []byte(strings.Replace(string(template), "enableGlobalNamespace: false", "enableGlobalNamespace: true", 1)), 0600))
+		serverEnv = append(serverEnv, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config)
+		impl["history"] = host
+	}
 	tasks := scannerTasks(t) // Check the isolated store before enabling any poller.
 	ns := "evals-global-" + uuid.NewString()
 	scenario := os.Getenv("SCENARIO")
@@ -696,6 +707,18 @@ func TestTaskQueueScanner(t *testing.T) {
 	}
 	if os.Getenv("SCENARIO") == "history-store" {
 		t.Run("history-store", func(t *testing.T) {
+			if side := os.Getenv("STAGING_SCANNER"); side != "" {
+				if side != cluster.Go && side != cluster.Rust {
+					t.Fatal("unknown scanner", side)
+				}
+				cli, ns := setup(t)
+				scanStore(ctx, t, cli, ns, side, false, rustCommand(ns, "--history-store"), nil)
+				_, owners := history(t, cli, ns)
+				if !owners[side] {
+					t.Fatalf("missing owner %s", side)
+				}
+				return
+			}
 			for _, resume := range []bool{false, true} {
 				outcomes := map[string][]string{}
 				for _, side := range sides {

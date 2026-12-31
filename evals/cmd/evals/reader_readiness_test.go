@@ -1,0 +1,69 @@
+package main
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"math"
+	"testing"
+
+	enums "go.temporal.io/server/api/enums/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func TestReaderReadiness(t *testing.T) {
+	scope := func(id int64) *pb.QueueSliceScope {
+		return &pb.QueueSliceScope{
+			Range: &pb.QueueSliceRange{
+				InclusiveMin: &pb.TaskKey{TaskId: id, FireTime: &timestamppb.Timestamp{}},
+				ExclusiveMax: &pb.TaskKey{TaskId: math.MaxInt64, FireTime: &timestamppb.Timestamp{}},
+			},
+			Predicate: &pb.Predicate{PredicateType: enums.PREDICATE_TYPE_UNIVERSAL},
+		}
+	}
+	readers := map[int64]*pb.QueueReaderState{
+		2<<32 | 1: {Scopes: []*pb.QueueSliceScope{scope(10)}},
+		3<<32 | 2: {Scopes: []*pb.QueueSliceScope{scope(100)}},
+	}
+	info := &pb.ShardInfo{ShardId: 1, RangeId: 2, QueueStates: map[int32]*pb.QueueState{3: {ReaderStates: readers}}}
+	input := readerSnapshot{SourceShards: 1, DestinationShards: 2, DestinationCluster: 2, RequiredNext: []int64{10}}
+	check := func(want string) {
+		t.Helper()
+		data, err := proto.Marshal(info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input.Rows = []readerRow{{Shard: 1, Range: 2, Hex: hex.EncodeToString(data)}}
+		raw, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var output bytes.Buffer
+		err = readerReadiness(bytes.NewReader(raw), &output)
+		var got []readerResult
+		if (err == nil) != (want == "caught-up") || json.Unmarshal(output.Bytes(), &got) != nil || len(got) != 2 ||
+			got[0].Status != "caught-up" || got[1].Status != want || got[1].Reader != 2<<32|2 {
+			t.Fatalf("want %s, got %s: %v", want, output.String(), err)
+		}
+	}
+	check("missing-reader")
+	second := &pb.QueueReaderState{Scopes: []*pb.QueueSliceScope{scope(9), scope(11), scope(9)}}
+	readers[2<<32|2] = second
+	check("behind")
+	second.Scopes[0] = scope(10)
+	check("invalid-reader")
+	second.Scopes[2] = scope(10)
+	check("caught-up")
+	second.PredicateGroups = []*pb.QueueSlicePredicateGroup{{}}
+	check("invalid-reader")
+	input.Rows = nil
+	if rows, err := classifyReaders(input); err != nil || len(rows) != 2 || rows[0].Status != "missing-shard" {
+		t.Fatalf("absent shard: %v %v", rows, err)
+	}
+	input.RequiredNext = nil
+	if _, err := classifyReaders(input); err == nil {
+		t.Fatal("missing cutoff accepted")
+	}
+}
