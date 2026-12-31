@@ -200,3 +200,31 @@ Retaining the token avoids the extra physical branch. The abandoned rows
 remained through the final check. This test establishes neither eventual
 cleanup nor safe manual deletion. It covers a single lost staging token
 with a stable source and no concurrent writer or ambiguous commit.
+
+## Scanner cleanup depends on run existence
+
+[Actions 53012630822](https://github.com/auenkr/temporal-rs/actions/runs/53012630822)
+at `8e7761d22` passed with a Go source, Go or Rust standby History and the
+pinned Go worker. The `reader_scanner` fixture starts one instance of the
+registered history scanner workflow in the disposable standby system
+namespace. Only that standby uses zero minimum age and disabled retention
+verification. Each scan reported seven successes, zero errors and zero
+skips. The fixture only reads SQL and leaves deletion to the worker.
+
+* Before publication, the abandoned tree and node disappeared. Execution,
+  current, tree and node counts were all zero before fresh source import.
+  The recovered terminated history then contained nodes 1 and 3.
+* After publication, the recovered open run retained both its abandoned
+  and live branches. Execution, current, tree and node row versions were
+  identical before scanning and after repeat import. Both public histories
+  and the post-reader control matched the source.
+
+Pinned Go `service/worker/scanner/history/scavenger.go` filters by fork
+age and calls DescribeMutableState for the run. Missing run or namespace
+permits branch cleanup. A successful lookup protects the run's branches
+from this missing-state path even if one is no longer referenced.
+The normal minimum age is 60 days. This accelerated scan does not establish
+wall-clock scheduling, cleanup after retention, a Rust scanner worker,
+or eventual reclamation of an extra branch while the run exists.
+Keep staging tokens where possible. An age threshold alone cannot
+distinguish an abandoned unpublished import from one still in progress.
