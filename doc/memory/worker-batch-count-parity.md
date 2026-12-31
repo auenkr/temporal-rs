@@ -37,3 +37,41 @@ and aligned controls miss that boundary. The [five-source strict replay](https:/
 failed five of nine arms, including one incomplete replacement distinct
 from the four undercounts. Producer fixtures live on experimental branches.
 The manual chain on main does not select these interruptions.
+
+## Stock Worker rerun with identical membership barriers
+
+From a90e8d5c9, [same-language restarts](https://github.com/auenkr/temporal-rs/actions/runs/53051071017/job/164273360998)
+and [cross-language replacements](https://github.com/auenkr/temporal-rs/actions/runs/53051071017/job/164273361284)
+at 3d68b09f9 **failed the strict gate in all four arms**. Run
+worker-stock-query-restart.yml manually. It loads only the eval harness
+from 7ec1c1064260a16b06fd24b270baa607c7ca771c in disposable Actions,
+builds this branch's Rust worker-batch and Go 6f1263af4e13f70502187053004d4680d582e043,
+and uses the producer's Go Frontend observation and request barrier.
+The fixture extension permits the same barrier with same-language restarts
+and checks public running Describe against the durable heartbeat. Both
+Workers run sequentially in a dedicated namespace. No shared polling.
+
+| Source to replacement | Running complete/total | Outage requests | Retry rows | Terminal complete/total | Canceled histories |
+| --- | --- | --- | --- | --- | --- |
+| Go to Go | 2/11 | 3 | 8 | 10/10 | 11 |
+| Rust to Rust | 2/11 | 3 | 8 | 10/10 | 11 |
+| Go to Rust | 2/11 | 3 | 8 | 10/10 | 11 |
+| Rust to Go | 2/11 | 3 | 8 | 10/10 | 11 |
+
+All four had zero operation errors. Page one saved target-10 and target-11.
+The fourth call was held before History and aborted when the Worker died.
+Outage histories already included target-9 on page two. The original query
+still returned all eleven pairs. The running-or-paused query returned eight.
+Attempt two resumed the exact saved token, fetched 2+2+2+2+0 and never
+replayed target-9. All eleven target histories had one cancellation request
+each, both exclusions had none, and SQL verified eleven canceled and three
+completed executions with matching current, history and visibility counts.
+
+Go recordCompletedPages and Rust Pages::record both advance only through
+complete pages. The saved token and counts alone cannot identify a request
+that succeeded on a partial page. The estimate cannot prove ownership of
+an unrelated closure. No Rust-specific discrepancy was found. Keep the
+11-success requirement and the failed result separate from the isolated
+[coordinator](worker-batch-child-progress.md), which freezes membership
+before issuing requests. The stock path still needs durable per-target
+evidence or an equivalent cross-language recovery design.

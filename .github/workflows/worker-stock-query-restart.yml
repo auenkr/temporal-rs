@@ -1,8 +1,5 @@
 name: Stock Worker query restart accounting
 on:
-  push:
-    branches: [t3/appointy-batch-progress-reporting]
-    paths: [.github/workflows/worker-stock-query-restart.yml]
   workflow_dispatch:
 permissions:
   contents: read
