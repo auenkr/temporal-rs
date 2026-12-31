@@ -160,9 +160,18 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - name: Start the database
+      - name: Start the database alongside tool setup
         if: matrix.database != 'sqlite'
-        run: docker compose up --detach --wait ${{ matrix.database }}
+        env:
+          DATABASE: ${{ matrix.database }}
+        run: |
+          # Keep Compose's health check and exit status across setup steps.
+          (
+            status=0
+            docker compose up --detach --wait "$DATABASE" || status=$?
+            echo "$status" > "$RUNNER_TEMP/compose.exit.tmp"
+            mv "$RUNNER_TEMP/compose.exit.tmp" "$RUNNER_TEMP/compose.exit"
+          ) </dev/null >"$RUNNER_TEMP/compose.log" 2>&1 &
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod
@@ -197,6 +206,12 @@ jobs:
         if: steps.verify.outcome != 'success'
         working-directory: rust
         run: *build-store
+      - name: Require a healthy database
+        if: matrix.database != 'sqlite'
+        run: |
+          trap 'cat "$RUNNER_TEMP/compose.log"' EXIT
+          timeout 600 bash -c 'until test -f "$RUNNER_TEMP/compose.exit"; do sleep 1; done'
+          test "$(cat "$RUNNER_TEMP/compose.exit")" = 0
       - name: Run the suites
         env:
           RUST_STORE_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-persistence-interop
