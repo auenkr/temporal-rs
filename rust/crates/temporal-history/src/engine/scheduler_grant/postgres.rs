@@ -2,8 +2,8 @@
 //! survives a process change. Each transition compares the original bytes
 //! as well as the phase so a replaced decision cannot inherit a claim.
 use super::*;
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
 use sqlx::Connection;
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
 
 pub(super) fn enabled() -> bool {
     std::env::var("EVALS_CLAIM_POSTGRES").as_deref() == Ok("1")
@@ -29,7 +29,9 @@ async fn connect() -> Result<PgConnection> {
         .database("temporal_rust_history")
         .username(&env("POSTGRES_USER"))
         .password(&env("POSTGRES_PWD"));
-    PgConnection::connect_with(&options).await.map_err(unavailable)
+    PgConnection::connect_with(&options)
+        .await
+        .map_err(unavailable)
 }
 
 pub(super) async fn issue(grant: &Grant) -> Result<()> {
@@ -48,12 +50,11 @@ pub(super) async fn issue(grant: &Grant) -> Result<()> {
 }
 
 async fn snapshot(db: &mut PgConnection) -> Result<(Grant, Vec<u8>, String)> {
-    let (bytes, phase): (Vec<u8>, String) = sqlx::query_as(
-        "SELECT decision, phase FROM eval_scheduler_grant WHERE slot = 1",
-    )
-    .fetch_one(db)
-    .await
-    .map_err(unavailable)?;
+    let (bytes, phase): (Vec<u8>, String) =
+        sqlx::query_as("SELECT decision, phase FROM eval_scheduler_grant WHERE slot = 1")
+            .fetch_one(db)
+            .await
+            .map_err(unavailable)?;
     let grant = Grant::decode(bytes.as_slice())
         .map_err(|_| Error::internal("invalid scheduler decision"))?;
     Ok((grant, bytes, phase))

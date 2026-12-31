@@ -721,7 +721,9 @@ impl Tx<'_> {
                 {
                     commit.and_then(|_| Err(DbError::Other("lost Continue-As-New reply".into())))
                 } else if op == "DeleteWorkflowExecution"
-                    && super::reset_signal_tests::LOSE_DELETE_ACK.try_with(|_| ()).is_ok()
+                    && super::reset_signal_tests::LOSE_DELETE_ACK
+                        .try_with(|_| ())
+                        .is_ok()
                 {
                     commit.and_then(|_| Err(DbError::Other("lost execution delete reply".into())))
                 } else {

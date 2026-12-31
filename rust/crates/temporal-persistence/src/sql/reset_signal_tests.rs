@@ -1149,8 +1149,14 @@ async fn check_concrete_listing(store: SqlExecutionStore, dir: &std::path::Path)
             page_size,
             next_page_token: STANDARD.decode(token.unwrap_or_default()).unwrap(),
         };
-        let direct = store.list_concrete_executions(shard, &page).await.unwrap_err();
-        let managed = manager.list_concrete_executions(shard, &page).await.unwrap_err();
+        let direct = store
+            .list_concrete_executions(shard, &page)
+            .await
+            .unwrap_err();
+        let managed = manager
+            .list_concrete_executions(shard, &page)
+            .await
+            .unwrap_err();
         assert_eq!(direct.go_type_name(), managed.go_type_name());
         assert_eq!(direct.to_string(), managed.to_string());
         let actual = serde_json::json!([direct.go_type_name(), direct.to_string()]);

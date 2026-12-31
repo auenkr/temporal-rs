@@ -717,14 +717,18 @@ impl WorkflowApi {
                         // transfer must also fail to rearm it.
                         let probe = tonic::Request::new(bound.clone());
                         match frontend.start_workflow_execution(probe).await {
-                            Err(err) if err.code() == tonic::Code::InvalidArgument
-                                && err.message() == "inactive scheduler claim" => {}
+                            Err(err)
+                                if err.code() == tonic::Code::InvalidArgument
+                                    && err.message() == "inactive scheduler claim" => {}
                             Err(err) => return Err(Error::unavailable(err.to_string())),
                             Ok(_) => return Err(Error::internal("inactive claim accepted")),
                         }
                         for (snapshot, transfer) in [
                             (version, task.task_id.saturating_sub(1)),
-                            (super::scheduler_grant::stale_source_version().await?, task.task_id),
+                            (
+                                super::scheduler_grant::stale_source_version().await?,
+                                task.task_id,
+                            ),
                         ] {
                             if self
                                 .issue_scheduler_grant(key, bound.clone(), snapshot, transfer, c)
@@ -744,13 +748,22 @@ impl WorkflowApi {
                         .await?;
                     let mut altered = bound.clone();
                     altered.input = None;
-                    match frontend.start_workflow_execution(tonic::Request::new(altered)).await {
-                        Err(err) if err.code() == tonic::Code::InvalidArgument
-                            && err.message() == "scheduler grant mismatch" => {}
-                        _ => return Err(Error::internal("scheduler grant negative control failed")),
+                    match frontend
+                        .start_workflow_execution(tonic::Request::new(altered))
+                        .await
+                    {
+                        Err(err)
+                            if err.code() == tonic::Code::InvalidArgument
+                                && err.message() == "scheduler grant mismatch" => {}
+                        _ => {
+                            return Err(Error::internal("scheduler grant negative control failed"));
+                        }
                     }
                     if !super::scheduler_grant::recovering() {
-                        scheduler_marker!("scheduler grant rejected altered input {}", bound.request_id);
+                        scheduler_marker!(
+                            "scheduler grant rejected altered input {}",
+                            bound.request_id
+                        );
                     }
                 }
                 if std::env::var("EVALS_CLAIM_PHASE").as_deref() != Ok("hold") {
@@ -764,7 +777,10 @@ impl WorkflowApi {
                     }
                     scheduler_marker!(
                         "scheduler source bound {} {} {} {}",
-                        key.run_id, request.request_id, number, version
+                        key.run_id,
+                        request.request_id,
+                        number,
+                        version
                     );
                 }
                 let outcome =
@@ -801,7 +817,10 @@ impl WorkflowApi {
                         }
                         scheduler_marker!(
                             "scheduler source revoked {} {} {} {}",
-                            key.run_id, request.request_id, number, next
+                            key.run_id,
+                            request.request_id,
+                            number,
+                            next
                         );
                         return Ok(());
                     }

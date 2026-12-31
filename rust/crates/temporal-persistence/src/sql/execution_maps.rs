@@ -393,14 +393,19 @@ pub(super) async fn delete_run(tx: &mut Tx<'_>, run: &RunKey) -> Result<()> {
         ("buffered_events", "DeleteFromBufferedEvents"),
         ("executions", "DeleteFromExecutions"),
     ] {
-        let result = tx.exec(
-            &format!("DELETE FROM {table} WHERE {RUN_FILTER}"),
-            run.args(),
-        )
-        .await;
+        let result = tx
+            .exec(
+                &format!("DELETE FROM {table} WHERE {RUN_FILTER}"),
+                run.args(),
+            )
+            .await;
         #[cfg(test)]
         let result = result.and_then(|rows| {
-            if table == "executions" && super::reset_signal_tests::ABORT_DELETE.try_with(|_| ()).is_ok() {
+            if table == "executions"
+                && super::reset_signal_tests::ABORT_DELETE
+                    .try_with(|_| ())
+                    .is_ok()
+            {
                 return Err(DbError::Other("interrupted after execution delete".into()));
             }
             Ok(rows)

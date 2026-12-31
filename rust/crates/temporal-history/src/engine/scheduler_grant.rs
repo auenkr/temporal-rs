@@ -101,7 +101,10 @@ impl WorkflowApi {
             // A generator wake may advance the row without superseding the
             // live transfer. Keep the issuance version as a lower bound.
             grant.source_version = issued.source_version;
-            if source_version < issued.source_version || grant != issued || (!sql && grant != read("claimed")?) {
+            if source_version < issued.source_version
+                || grant != issued
+                || (!sql && grant != read("claimed")?)
+            {
                 return Err(Error::invalid_argument("stale scheduler transfer"));
             }
             if sql {
@@ -109,7 +112,10 @@ impl WorkflowApi {
             } else {
                 *ACTIVE.lock().expect("grant lock") = Some(grant);
             }
-            eprintln!("scheduler recovery versions {} {source_version}", issued.source_version);
+            eprintln!(
+                "scheduler recovery versions {} {source_version}",
+                issued.source_version
+            );
             return Ok(());
         }
         if sql {
@@ -121,7 +127,9 @@ impl WorkflowApi {
         file.write_all(&grant.encode_to_vec()).map_err(storage)?;
         file.sync_all().map_err(storage)?;
         fs::hard_link(pending, dir.join("issued")).map_err(storage)?;
-        File::open(dir).and_then(|d| d.sync_all()).map_err(storage)?;
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(storage)?;
         *ACTIVE.lock().expect("grant lock") = Some(grant);
         Ok(())
     }
@@ -148,7 +156,9 @@ pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<
     } else {
         fs::hard_link(dir.join("issued"), dir.join("claimed")).map_err(storage)?;
     }
-    File::open(&dir).and_then(|d| d.sync_all()).map_err(storage)?;
+    File::open(&dir)
+        .and_then(|d| d.sync_all())
+        .map_err(storage)?;
     if std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("hold") {
         fs::write(dir.join("held"), &grant.target_run).map_err(storage)?;
         std::future::pending::<()>().await;
@@ -156,17 +166,25 @@ pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<
     Ok(grant.target_run)
 }
 
-pub(super) async fn verify_claim(namespace: &str, workflow: &str, request: &str, run: &str) -> Result<()> {
+pub(super) async fn verify_claim(
+    namespace: &str,
+    workflow: &str,
+    request: &str,
+    run: &str,
+) -> Result<()> {
     let grant = if postgres::enabled() {
         postgres::load("resumed").await?
     } else {
         read("claimed")?
     };
-    let decision = grant.decision.ok_or_else(|| Error::internal("empty grant"))?;
-    if grant.target_run != run || decision.namespace_id != namespace
-        || !decision.start_request.is_some_and(|start| {
-            start.workflow_id == workflow && start.request_id == request
-        })
+    let decision = grant
+        .decision
+        .ok_or_else(|| Error::internal("empty grant"))?;
+    if grant.target_run != run
+        || decision.namespace_id != namespace
+        || !decision
+            .start_request
+            .is_some_and(|start| start.workflow_id == workflow && start.request_id == request)
     {
         return Err(Error::invalid_argument("scheduler claim mismatch"));
     }
