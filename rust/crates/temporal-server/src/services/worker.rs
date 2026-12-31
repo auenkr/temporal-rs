@@ -365,6 +365,43 @@ async fn build_global(
     } else {
         global
     };
+    let global = if let Ok(scope) = std::env::var("TEMPORAL_WORKER_MIGRATION_SEED_NAMESPACE") {
+        let stores = &shared.config.persistence;
+        let isolated = stores
+            .data_stores
+            .get(&stores.default_store)
+            .and_then(|store| store.sql.as_ref())
+            .is_some_and(|sql| {
+                scanner_target::isolated_endpoint(sql)
+                    && matches!(sql.plugin_name.as_str(), "postgres12" | "postgres12_pgx")
+                    && sql.database_name == "temporal_glive_rust"
+            });
+        if !isolated
+            || shared.cluster.is_global_namespace_enabled()
+            || !scope.starts_with("evals-migration-")
+            || std::env::var(GLOBAL_NAMESPACE).as_deref() != Ok(scope.as_str())
+            || std::env::var("TEMPORAL_WORKER_MIGRATION_TARGET").as_deref() != Ok("1")
+        {
+            return Err("migration seed requires a disposable local PostgreSQL target and isolated namespace".into());
+        }
+        global.with_migration_seed(
+            &scope,
+            temporal_worker::global::migration::Seed {
+                frontend: shared.clients.frontend(),
+                tasks: shared
+                    .persistence
+                    .task_manager()
+                    .map_err(|e| e.to_string())?,
+                queue: shared
+                    .persistence
+                    .namespace_replication_queue()
+                    .await
+                    .map_err(|e| e.to_string())?,
+            },
+        )?
+    } else {
+        global
+    };
     #[cfg(feature = "eval-migration-catchup")]
     let global = if std::env::var("TEMPORAL_WORKER_MIGRATION_MOCK").as_deref() == Ok("1") {
         migration_fixture::bind(global, shared)?

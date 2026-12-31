@@ -4,6 +4,9 @@ mod count;
 mod list;
 pub use catchup::Catchup;
 mod metadata;
+mod seed;
+pub(super) use seed::SEED;
+pub use seed::Seed;
 pub mod wait_handover;
 pub mod wait_replication;
 pub mod watermarks;
@@ -38,6 +41,7 @@ pub enum Reads {
 pub struct Bindings {
     pub(super) reads: Option<Reads>,
     pub(super) metadata: Option<Arc<dyn Activities>>,
+    pub(super) seed: Option<Arc<dyn Activities>>,
     pub(super) target: Option<Arc<dyn Activities>>,
     namespace: String,
     classic: Arc<dyn Activities>,
@@ -79,6 +83,7 @@ impl Bindings {
         Ok(Self {
             reads: None,
             metadata: None,
+            seed: None,
             target: None,
             namespace: namespace.into(),
             classic,

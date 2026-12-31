@@ -1,0 +1,99 @@
+name: Seed replication consumer replay
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: '5432'
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      RESULTS: ${{ github.workspace }}/results
+      SEEDS: ${{ github.workspace }}/evals/worker/testdata/seed-replay
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Prepare scoped live comparison
+        working-directory: rust
+        run: |
+          mkdir -p ../bin "$RESULTS"
+          rustup toolchain install --no-self-update
+          test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          git rev-parse HEAD > "$RESULTS/revision"
+          git -C ../go rev-parse HEAD > "$RESULTS/pin"
+          gofmt -w ../evals/worker/testdata/seed_{admin,processor,matching}_test.go
+          rustfmt --edition 2024 crates/temporal-worker/src/replicator/tests.rs
+          git diff -- crates ../evals > "$RESULTS/format.patch"
+      - name: Capture pinned Go Worker requests and build peers
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          cd go
+          cp ../evals/worker/testdata/seed_admin_test.go service/frontend/
+          go test -count=1 -v -run '^TestSeedAdminTranscript$' ./service/frontend
+          cp ../evals/worker/testdata/seed_processor_test.go service/worker/replicator/
+          go test -count=1 -v -run '^TestSeed(Processor|Batch)Replay$' ./service/worker/replicator
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          cd ../evals
+          cp worker/testdata/seed_matching_test.go cmd/evals/
+          go test -mod=readonly -c -o ../bin/replay.test ./cmd/evals
+      - name: Capture Rust Worker requests and build Matching
+        working-directory: rust
+        run: |
+          cargo test --locked -p temporal-worker --lib -- --ignored replicator::tests::seed_
+          for id in {6..10} {21..26}; do
+            cmp "$RESULTS/go-$id.pb" "$RESULTS/rust-$id.pb"
+          done
+          for mode in mid boundary; do
+            for index in {0..8}; do
+              cmp "$RESULTS/go-$mode-$index.pb" "$RESULTS/rust-$mode-$index.pb"
+            done
+          done
+          cargo build --locked -p temporal-server
+      - name: Replay captured requests into disposable Matching owners
+        working-directory: evals
+        shell: bash
+        run: |
+          root="$RESULTS"
+          for kind in go rust; do
+            export GLOBAL_KIND="$kind" RESULTS="$root/$kind"
+            export DBNAME="temporal_glive_$kind" VISIBILITY_DBNAME="temporal_visibility_glive_$kind"
+            mkdir "$RESULTS"
+            scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            ../bin/replay.test -test.v -test.run '^TestSeedMatchingReplay$' 2>&1 | tee "$RESULTS/live.log"
+            test "$(wc -l < "$RESULTS/trace")" = 47
+            cat "$RESULTS/trace"
+          done
+          diff -u "$root/go/trace" "$root/rust/trace"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: seed-replay
+          path: results
