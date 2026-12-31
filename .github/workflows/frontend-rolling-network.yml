@@ -30,8 +30,12 @@ on:
         description: SIGKILL disposable PostgreSQL and verify WAL recovery before retry
         type: boolean
         default: false
+      overlapping_crash:
+        description: Kill History during PostgreSQL outage and replace after WAL recovery
+        type: boolean
+        default: false
   push:
-    branches: [wip/rollout-pgkill-fa9002385]
+    branches: [wip/rollout-overlap-085e65456]
     paths:
       - .github/workflows/frontend-rolling-network.yml
       - evals/scripts/rolling-network.py
@@ -54,11 +58,12 @@ jobs:
       ROLLING_VETH: '1'
       ROLLING_INTERRUPT: ${{ inputs.interrupt && '1' || '0' }}
       ROLLING_RESET: ${{ inputs.reset && '1' || '0' }}
-      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart || inputs.history_crash || inputs.postgres_restart || inputs.postgres_crash) && '1' || '0' }}
+      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart || inputs.history_crash || inputs.postgres_restart || inputs.postgres_crash || inputs.overlapping_crash) && '1' || '0' }}
       ROLLING_HISTORY: ${{ (inputs.history_restart || inputs.history_crash) && '1' || '0' }}
       ROLLING_CRASH: ${{ inputs.history_crash && '1' || '0' }}
-      ROLLING_POSTGRES: ${{ (github.event_name == 'push' || inputs.postgres_restart || inputs.postgres_crash) && '1' || '0' }}
-      ROLLING_PG_CRASH: ${{ (github.event_name == 'push' || inputs.postgres_crash) && '1' || '0' }}
+      ROLLING_POSTGRES: ${{ (github.event_name == 'push' || inputs.postgres_restart || inputs.postgres_crash || inputs.overlapping_crash) && '1' || '0' }}
+      ROLLING_PG_CRASH: ${{ (github.event_name == 'push' || inputs.postgres_crash || inputs.overlapping_crash) && '1' || '0' }}
+      ROLLING_OVERLAP: ${{ (github.event_name == 'push' || inputs.overlapping_crash) && '1' || '0' }}
       EVALS_UNMODIFIED_GO: '1'
       SQL_HOST: 127.0.0.1
       SQL_PORT: 5432
@@ -132,11 +137,20 @@ jobs:
             export ROLLING_PAIR="${trial%/*}"
             export ROLLING_CANDIDATE="$arm" RESULTS="$root/$trial"
             mkdir -p "$RESULTS"
-            frontend_databases "frontend_rolling${ROLLING_PAIR:+_$ROLLING_PAIR}" "$arm"
+            if [[ "$ROLLING_OVERLAP" == 1 ]]; then
+              # Both directions cross implementations. The arm selects replacement History.
+              export ROLLING_CANDIDATE=rust ROLLING_RECOVER="$arm"
+              frontend_databases "frontend_rolling_${ROLLING_PAIR}_recover_$arm" rust
+            else
+              frontend_databases "frontend_rolling${ROLLING_PAIR:+_$ROLLING_PAIR}" "$arm"
+            fi
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             if [[ "$ROLLING_POSTGRES" == 1 ]]; then
               go test ./cmd/evals -count=1 -v -timeout 8m -run '^TestFrontendCommittedPostgresRestart$' 2>&1 | tee "$RESULTS/test.log"
               grep -F 'postgres-restart' "$RESULTS/test.log"
+              if [[ "$ROLLING_OVERLAP" == 1 ]]; then
+                grep -F "overlap replacement=$arm" "$RESULTS/test.log"
+              fi
               if [[ "$ROLLING_PG_CRASH" == 1 ]]; then
                 grep -F 'postgres SIGKILL exit=137' "$RESULTS/test.log"
               fi

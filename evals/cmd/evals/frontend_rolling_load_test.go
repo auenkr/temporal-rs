@@ -147,7 +147,7 @@ func signalStore(ctx context.Context, s *rollingSample) (time.Time, error) {
 	return started, nil
 }
 
-func crashSignalStore(t *testing.T, ctx context.Context, id string, stopped func()) func() {
+func crashSignalStore(t *testing.T, ctx context.Context, id string, stopped, crashHistory func()) func() {
 	t.Helper()
 	docker := func(args ...string) string {
 		t.Helper()
@@ -169,6 +169,10 @@ func crashSignalStore(t *testing.T, ctx context.Context, id string, stopped func
 	state := docker("inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}")
 	if state != "exited 137 false" {
 		t.Fatalf("unexpected PostgreSQL exit: %s", state)
+	}
+	if crashHistory != nil {
+		stopped()
+		crashHistory()
 	}
 	time.Sleep(heartbeats)
 	stopped()
@@ -195,7 +199,7 @@ func crashSignalStore(t *testing.T, ctx context.Context, id string, stopped func
 	}
 }
 
-func restartSignalStore(t *testing.T, ctx context.Context, s *rollingSample) (time.Time, error) {
+func restartSignalStore(t *testing.T, ctx context.Context, s *rollingSample, crashHistory func()) (time.Time, error) {
 	id := os.Getenv("STORE_CONTAINER")
 	if !regexp.MustCompile("^[a-f0-9]{64}$").MatchString(id) {
 		return time.Time{}, fmt.Errorf("requires the Actions PostgreSQL service ID")
@@ -220,7 +224,7 @@ func restartSignalStore(t *testing.T, ctx context.Context, s *rollingSample) (ti
 	}
 	var verify func()
 	if os.Getenv("ROLLING_PG_CRASH") == "1" {
-		verify = crashSignalStore(t, ctx, id, stopped)
+		verify = crashSignalStore(t, ctx, id, stopped, crashHistory)
 	} else {
 		restartDatabase(t, stopped)
 	}
@@ -290,11 +294,34 @@ func committedHistoryRestart(t *testing.T, ctx context.Context, c *cluster.Clust
 	before := c.PIDs()
 	stopping := time.Now().UnixMicro()
 	postgres := os.Getenv("ROLLING_POSTGRES") == "1"
+	overlap := os.Getenv("ROLLING_OVERLAP") == "1"
+	var killed, recovered int64
 	var postmaster time.Time
 	if postgres {
-		postmaster, err = restartSignalStore(t, ctx, &s)
+		var crashHistory func()
+		if overlap {
+			crashHistory = func() {
+				pid, err := c.CrashCanaryService("history")
+				if err != nil || pid != before["history"] {
+					t.Fatalf("History SIGKILL pid=%d expected=%d: %v", pid, before["history"], err)
+				}
+				killed = time.Now().UnixMicro()
+			}
+		}
+		postmaster, err = restartSignalStore(t, ctx, &s, crashHistory)
 		if err != nil {
 			return err
+		}
+		if overlap {
+			recovered = time.Now().UnixMicro()
+			if killed == 0 || recovered-killed < heartbeats.Microseconds() || c.PIDs()["history"] != 0 {
+				return fmt.Errorf("missing overlapping History and SQL outage")
+			}
+			owner := os.Getenv("ROLLING_RECOVER")
+			if err := c.RecoverHistory(ctx, owner); err != nil {
+				return err
+			}
+			fmt.Printf("overlap replacement=%s SIGKILL pid=%d new=%d\n", owner, before["history"], c.PIDs()["history"])
 		}
 	} else if os.Getenv("ROLLING_CRASH") == "1" {
 		if _, err := verifiedExecutable(before["history"], cluster.Rust); err != nil {
@@ -322,7 +349,7 @@ func committedHistoryRestart(t *testing.T, ctx context.Context, c *cluster.Clust
 	}
 	after := c.PIDs()
 	for role, pid := range before {
-		if (pid != after[role]) != (role == "history" && !postgres) {
+		if (pid != after[role]) != (role == "history" && (!postgres || overlap)) {
 			return fmt.Errorf("unexpected process transition %v -> %v", before, after)
 		}
 		if postgres {
@@ -365,7 +392,10 @@ func committedHistoryRestart(t *testing.T, ctx context.Context, c *cluster.Clust
 	} else {
 		fmt.Printf("history-restart old=%d new=%d event=%d signals=%d\n", before["history"], after["history"], s.CommittedEvent, s.Signals)
 	}
-	data, err := json.Marshal(map[string]any{"sample": s, "stopping": stopping, "reloaded": reloaded.ObservedUS, "ack": ack})
+	data, err := json.Marshal(map[string]any{
+		"sample": s, "stopping": stopping, "reloaded": reloaded.ObservedUS, "ack": ack,
+		"historyKilled": killed, "storeRecovered": recovered,
+	})
 	if err != nil {
 		return err
 	}
@@ -525,6 +555,14 @@ func frontendRollingFixture(t *testing.T, restart bool) {
 			t.Fatal("invalid load pair")
 		}
 		store += pair + "_"
+	}
+	if os.Getenv("ROLLING_OVERLAP") == "1" {
+		owner := os.Getenv("ROLLING_RECOVER")
+		if !restart || candidate != cluster.Rust || os.Getenv("ROLLING_PG_CRASH") != "1" ||
+			os.Getenv("ROLLING_POSTGRES") != "1" || (owner != cluster.Go && owner != cluster.Rust) {
+			t.Fatal("requires dedicated overlapping crash trial")
+		}
+		store += "recover_" + owner + "_"
 	}
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" ||
 		os.Getenv("DBNAME") != "temporal_"+store+candidate || os.Getenv("VISIBILITY_DBNAME") != "visibility_"+store+candidate || out == "" || os.Getenv("EVALS_SCENARIO") != "" {
