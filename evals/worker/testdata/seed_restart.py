@@ -20,7 +20,7 @@ commands = {
 
 def source(env, fetch):
     subprocess.run([env["ADMIN_TEST"], "-test.v", "-test.run=^TestSeedAdminPostgres$"],
-                   env=dict(env, FETCH=fetch), timeout=30, check=True)
+                   env=dict(env, FETCH=fetch), timeout=55, check=True)
 
 
 def worker(env, phase, kind):
@@ -46,31 +46,69 @@ def worker(env, phase, kind):
                 proc.kill()
 
 
+def exercise(env, first, second):
+    worker(env, "first", first)
+    source(env, "before")
+    worker(env, "restart", second)
+    source(env, "after")
+    worker(env, "final", first)
+
+
+def rust_frontend(env, first, second):
+    suffix = f"seed_{env['MODE']}_{first}_rust"
+    server_env = dict(
+        PATH=env["PATH"], HOME=env["HOME"], DB="postgres12", POSTGRES_SEEDS="127.0.0.1",
+        DB_PORT="5432", POSTGRES_USER="temporal", POSTGRES_PWD="temporal",
+        DBNAME=f"temporal_{suffix}", VISIBILITY_DBNAME=f"temporal_visibility_{suffix}",
+        NUM_HISTORY_SHARDS="4", BIND_ON_IP="127.0.0.1", TEMPORAL_BROADCAST_ADDRESS="127.0.0.1",
+        DYNAMIC_CONFIG_FILE_PATH=str(Path(__file__).resolve().parents[2] / "config/dynamicconfig.yaml"),
+        LOG_LEVEL="info",
+    )
+    with (results / f"{suffix}.log").open("w") as log, subprocess.Popen(
+        [env["RUST_SERVER"], "--allow-no-auth", "start", "--service", "frontend"],
+        env=server_env, stdout=log, stderr=subprocess.STDOUT,
+    ) as admin:
+        try:
+            source(env, "health")
+            print("Rust Frontend", admin.pid, suffix, flush=True)
+            exercise(env, first, second)
+            if admin.poll() is not None:
+                raise RuntimeError(f"Rust Frontend exited early {admin.returncode}")
+        finally:
+            admin.terminate()
+            try:
+                admin.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                admin.kill()
+                raise
+
+
+def go_admin(env, first, second):
+    ready = results / f"{env['MODE']}-{first}.listening"
+    if ready.exists():
+        raise RuntimeError(f"stale marker {ready}")
+    with subprocess.Popen(
+        [env["ADMIN_TEST"], "-test.v", "-test.run=^TestSeedAdminPostgres$"],
+        env=dict(env, FETCH="serve", ADMIN_READY=str(ready)),
+    ) as admin:
+        try:
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                if admin.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f"Admin startup failed, exit {admin.poll()}")
+                time.sleep(0.05)
+            exercise(env, first, second)
+            if admin.wait(timeout=15) != 0:
+                raise RuntimeError(f"Admin failed, exit {admin.returncode}")
+        finally:
+            if admin.poll() is None:
+                admin.kill()
+
+
+serve = {"go": go_admin, "rust": rust_frontend}[os.environ["SOURCE_ADMIN"]]
 for mode in ("mid", "boundary"):
     for first, second in (("go", "rust"), ("rust", "go")):
         env = dict(os.environ, MODE=mode, STARTER=first)
         source(env, "setup")
-        ready = results / f"{mode}-{first}.listening"
-        if ready.exists():
-            raise RuntimeError(f"stale marker {ready}")
-        with subprocess.Popen(
-            [env["ADMIN_TEST"], "-test.v", "-test.run=^TestSeedAdminPostgres$"],
-            env=dict(env, FETCH="serve", ADMIN_READY=str(ready)),
-        ) as admin:
-            try:
-                deadline = time.monotonic() + 30
-                while not ready.exists():
-                    if admin.poll() is not None or time.monotonic() > deadline:
-                        raise RuntimeError(f"Admin startup failed, exit {admin.poll()}")
-                    time.sleep(0.05)
-                worker(env, "first", first)
-                source(env, "before")
-                worker(env, "restart", second)
-                source(env, "after")
-                worker(env, "final", first)
-                if admin.wait(timeout=15) != 0:
-                    raise RuntimeError(f"Admin failed, exit {admin.returncode}")
-                source(env, "final")
-            finally:
-                if admin.poll() is None:
-                    admin.kill()
+        serve(env, first, second)
+        source(env, "final")

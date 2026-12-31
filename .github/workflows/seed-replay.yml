@@ -1,5 +1,7 @@
 name: Seed replication consumer replay
 on:
+  push:
+    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
 permissions:
   contents: read
@@ -74,25 +76,49 @@ jobs:
           cargo test --locked -p temporal-worker --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
           RUST_TEST=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="temporal_worker" and .executable!=null) | .executable' "$RUNNER_TEMP/build.json")
           test -x "$RUST_TEST"
-          export RUST_TEST
+          echo "RUST_TEST=$RUST_TEST" >> "$GITHUB_ENV"
           "$RUST_TEST" --ignored --exact replicator::tests::seed_processor_replay
-          for mode in mid boundary; do
-            for starter in go rust; do
-              ../evals/scripts/setup-postgres.sh "temporal_seed_${mode}_${starter}" "temporal_visibility_seed_${mode}_${starter}"
-            done
-          done
-          python3 ../evals/worker/testdata/seed_restart.py 2>&1 | tee "$RESULTS/restarts.log"
-          test "$(grep -c "grpc peer=127.0.0.1:" "$RESULTS/restarts.log")" = 16
-          test "$(find "$RESULTS" -name "*.ready" | wc -l)" = 12
+          cargo build --locked -p temporal-server
           for id in {6..10} {21..26}; do
             cmp "$RESULTS/go-$id.pb" "$RESULTS/rust-$id.pb"
           done
+      - name: Compare pinned Go Admin and standalone Rust Frontend
+        shell: bash
+        working-directory: rust
+        run: |
+          root="$RESULTS"
+          for source in go rust; do
+            export SOURCE_ADMIN="$source" RESULTS="$root/source-$source"
+            mkdir "$RESULTS"
+            for mode in mid boundary; do
+              for starter in go rust; do
+                suffix="seed_${mode}_${starter}_${source}"
+                ../evals/scripts/setup-postgres.sh "temporal_$suffix" "temporal_visibility_$suffix"
+              done
+            done
+            python3 ../evals/worker/testdata/seed_restart.py 2>&1 | tee "$RESULTS/restarts.log"
+            test "$(find "$RESULTS" -name '*.ready' | wc -l)" = 12
+            test "$(grep -c 'redelivered durable ack=5' "$RESULTS/restarts.log")" = 4
+          done
+          test "$(grep -c 'grpc peer=127.0.0.1:' "$root/source-go/restarts.log")" = 16
           for mode in mid boundary; do
+            for starter in go rust; do
+              for step in {0..3}; do
+                for part in request response; do
+                  file="$mode-$starter-$step-$part.pb"
+                  cmp "$root/source-go/$file" "$root/source-rust/$file"
+                done
+              done
+              for index in {0..8}; do
+                file="$starter-$mode-$index.pb"
+                cmp "$root/source-go/$file" "$root/source-rust/$file"
+                cp "$root/source-rust/$file" "$root/$file"
+              done
+            done
             for index in {0..8}; do
-              cmp "$RESULTS/go-$mode-$index.pb" "$RESULTS/rust-$mode-$index.pb"
+              cmp "$root/go-$mode-$index.pb" "$root/rust-$mode-$index.pb"
             done
           done
-          cargo build --locked -p temporal-server
       - name: Replay captured requests into disposable Matching owners
         working-directory: evals
         shell: bash

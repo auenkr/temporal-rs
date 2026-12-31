@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+ "os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -59,10 +60,16 @@ func TestSeedBatchReplay(t *testing.T) {
 	step := map[string]int{"first": 0, "restart": 1, "final": 3}[phase]
 	applied := 0
 	ctrl := gomock.NewController(t)
-	conn, err := grpc.NewClient("127.0.0.1:17439", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	addr:="127.0.0.1:17439"
+ if os.Getenv("SOURCE_ADMIN")=="rust"{addr="127.0.0.1:7233"}
+ conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		err := invoke(ctx, method, req, reply, cc, opts...)
 		if err == nil {
-			step++
+            for suffix,msg:=range map[string]proto.Message{"request":req.(proto.Message),"response":reply.(proto.Message)}{
+                raw,e:=proto.Marshal(msg);require.NoError(t,e)
+                require.NoError(t,os.WriteFile(filepath.Join(dir,fmt.Sprintf("%s-%s-%d-%s.pb",mode,os.Getenv("STARTER"),step,suffix)),raw,0600))
+            }
+            step++
 		}
 		return err
 	}))
@@ -108,7 +115,8 @@ func TestSeedBatchReplay(t *testing.T) {
 		stop(9, 4, 1)
 	case "restart":
 		require.Equal(t, 5, applied)
-		processor.handleReplicationTasks()
+        probe:=exec.Command(os.Getenv("ADMIN_TEST"),"-test.v","-test.run=^TestSeedAdminPostgres$");probe.Env=append(os.Environ(),"FETCH=redelivered");probe.Stdout=os.Stdout;probe.Stderr=os.Stderr;require.NoError(t,probe.Run())
+        processor.handleReplicationTasks()
 		stop(10, 5, 3)
 	case "final":
 		require.Zero(t, applied)

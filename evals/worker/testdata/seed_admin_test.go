@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/peer"
+ "google.golang.org/grpc/credentials/insecure"
+ health "google.golang.org/grpc/health/grpc_health_v1"
 	"net"
 	"os"
 	"path/filepath"
@@ -32,7 +34,9 @@ func TestSeedAdminPostgres(t *testing.T) {
 	mode, starter := os.Getenv("MODE"), os.Getenv("STARTER")
 	require.Contains(t, []string{"mid", "boundary"}, mode)
 	require.Contains(t, []string{"go", "rust"}, starter)
-	db := "temporal_seed_" + mode + "_" + starter
+	source:=os.Getenv("SOURCE_ADMIN")
+ require.Contains(t,[]string{"go","rust"},source)
+ db := "temporal_seed_" + mode + "_" + starter+"_"+source
 	cfg := config.SQL{PluginName: postgresql.PluginName, DatabaseName: db, User: "temporal", Password: "temporal", ConnectAddr: "127.0.0.1:5432", ConnectProtocol: "tcp", MaxConns: 4, MaxIdleConns: 1}
 	logger := log.NewNoopLogger()
 	serializer := serialization.NewSerializer()
@@ -72,9 +76,16 @@ func TestSeedAdminPostgres(t *testing.T) {
 		require.NoError(t, q.UpdateAckLevel(ctx, 5, "standby"))
 		require.EqualValues(t, 5, ack())
 		return
-	case "before", "after", "final":
+	case "health":
+        conn,err:=grpc.NewClient("127.0.0.1:7233",grpc.WithTransportCredentials(insecure.NewCredentials()));require.NoError(t,err);defer conn.Close()
+        require.Eventually(t,func()bool{
+            probe,cancel:=context.WithTimeout(ctx,time.Second);defer cancel()
+            result,err:=health.NewHealthClient(conn).Check(probe,&health.HealthCheckRequest{Service:"temporal.api.workflowservice.v1.WorkflowService"})
+            return err==nil && result.Status==health.HealthCheckResponse_SERVING
+        },45*time.Second,250*time.Millisecond);return
+    case "before", "redelivered", "after", "final":
 		want := int64(10)
-		if os.Getenv("FETCH") == "before" {
+		if os.Getenv("FETCH") == "before" || os.Getenv("FETCH")=="redelivered" {
 			want = 5
 		}
 		require.Equal(t, want, ack())
