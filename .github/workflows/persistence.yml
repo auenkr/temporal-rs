@@ -6,6 +6,10 @@ on:
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
     inputs:
+      visibility_close_tie:
+        description: Compare open and closed visibility rows with identical SQL sort keys
+        type: boolean
+        default: false
       visibility_cursor_pgx:
         description: Run only pgx visibility cursor year and tied ordering checks
         type: boolean
@@ -104,14 +108,20 @@ jobs:
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/fences.log"
 
   affected:
-    if: ${{ !inputs.selected && !inputs.reset_fences && !inputs.postgres_queue_ack && !inputs.other_queue_ack && !inputs.queue_ack_contention && !inputs.mysql_queue_ack_ordered && !inputs.queue_ack_rollback && !inputs.visibility_cursor_year && !inputs.visibility_cursor_pgx }}
+    if: >-
+      ${{ !inputs.selected && !inputs.reset_fences && !inputs.postgres_queue_ack && !inputs.other_queue_ack &&
+          !inputs.queue_ack_contention && !inputs.mysql_queue_ack_ordered && !inputs.queue_ack_rollback &&
+          !inputs.visibility_cursor_year && !inputs.visibility_cursor_pgx && !inputs.visibility_close_tie }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-persistence temporal-persistence-interop
 
   suites:
     needs: affected
-    if: ${{ !cancelled() && (inputs.visibility_cursor_pgx || inputs.visibility_cursor_year || inputs.queue_ack_rollback || inputs.mysql_queue_ack_ordered || inputs.queue_ack_contention || inputs.postgres_queue_ack || inputs.other_queue_ack || inputs.selected || needs.affected.outputs.run == 'true') }}
+    if: >-
+      ${{ !cancelled() && (inputs.visibility_close_tie || inputs.visibility_cursor_pgx || inputs.visibility_cursor_year ||
+          inputs.queue_ack_rollback || inputs.mysql_queue_ack_ordered || inputs.queue_ack_contention ||
+          inputs.postgres_queue_ack || inputs.other_queue_ack || inputs.selected || needs.affected.outputs.run == 'true') }}
     name: Go suites on ${{ matrix.database }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -144,13 +154,20 @@ jobs:
         run: cargo build -p temporal-persistence-interop --locked
       - name: Run the suites
         env:
+          FOCUSED_TEST: >-
+            ${{ inputs.visibility_close_tie && 'TestRustVisibilityCloseTie' ||
+                inputs.visibility_cursor_pgx && 'TestRustVisibilityCursorYearPGX' ||
+                inputs.visibility_cursor_year && 'TestRustVisibilityCursorYear' ||
+                inputs.queue_ack_rollback && 'TestRustQueueAckRollback' ||
+                inputs.mysql_queue_ack_ordered && 'TestRustMySQLQueueAckOrdered' ||
+                inputs.queue_ack_contention && 'TestRustQueueAckContention' ||
+                (inputs.postgres_queue_ack || inputs.other_queue_ack) && 'TestRustQueueAckBoundary' || '' }}
           RUST_STORE_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-persistence-interop
         run: |
-          if [[ "${{ inputs.visibility_cursor_pgx || inputs.visibility_cursor_year || inputs.queue_ack_rollback || inputs.mysql_queue_ack_ordered || inputs.queue_ack_contention || inputs.postgres_queue_ack || inputs.other_queue_ack }}" == true ]]; then
+          if [[ -n "$FOCUSED_TEST" ]]; then
             set -o pipefail
-            test_name=${{ inputs.visibility_cursor_pgx && 'TestRustVisibilityCursorYearPGX' || inputs.visibility_cursor_year && 'TestRustVisibilityCursorYear' || inputs.queue_ack_rollback && 'TestRustQueueAckRollback' || inputs.mysql_queue_ack_ordered && 'TestRustMySQLQueueAckOrdered' || inputs.queue_ack_contention && 'TestRustQueueAckContention' || 'TestRustQueueAckBoundary' }}
-            bash rust/crates/temporal-persistence-interop/go/run.sh ${{ matrix.database }} -run "^${test_name}$" 2>&1 | tee test.log
-            grep -q "^--- PASS: ${test_name} " test.log
+            bash rust/crates/temporal-persistence-interop/go/run.sh ${{ matrix.database }} -run "^${FOCUSED_TEST}$" 2>&1 | tee test.log
+            grep -q "^--- PASS: ${FOCUSED_TEST} " test.log
           else
             bash evals/scripts/compare-persistence.sh ${{ matrix.database }}
           fi
