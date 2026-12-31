@@ -78,6 +78,15 @@ func (c *redirectChild) coldSibling(ctx context.Context) (*redirectChild, error)
 		TaskQueue: c.race.queue, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW,
 		PartitionId: &queue.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 2},
 	}
+	// Go can preload a read partition during propagation. Evict it through
+	// Matching, then prove the poll must initialize a new partition manager.
+	unloaded, err := c.client.ForceUnloadTaskQueuePartition(ctx, &matching.ForceUnloadTaskQueuePartitionRequest{
+		NamespaceId: c.namespaceID, TaskQueuePartition: part,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("evict partition 2: %w", err)
+	}
+	fmt.Printf("redirect queue=%s evicted partition 2 previously_loaded=%t\n", c.race.queue, unloaded.WasLoaded)
 	info, err := c.client.DescribeTaskQueuePartition(ctx, &matching.DescribeTaskQueuePartitionRequest{
 		NamespaceId: c.namespaceID, TaskQueuePartition: part, OnlyIfLoaded: true,
 		Versions: &tq.TaskQueueVersionSelection{Unversioned: true},
