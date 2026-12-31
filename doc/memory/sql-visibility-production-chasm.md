@@ -162,3 +162,31 @@ remained Completed even when Nexus failed. The ordinary workflow sharing
 that ID remained the sole open workflow match. No production changes were
 required. This covers sequential identical retries after visibility has
 converged. Concurrent, conflicting and early callbacks remain untested here.
+
+## Concurrent conflicting standalone Nexus callbacks
+
+[Focused PostgreSQL run 52956579371](https://github.com/auenkr/temporal-rs/actions/runs/52956579371)
+passed at a0be7f1da with race_business_ids=true. Each job ran twice in
+separate namespaces, reversing goroutine launch order. The two requests
+used the same operation and callback tokens after a durable async start.
+Both clients waited at httptrace.GotConn before a shared release. This
+synchronizes dispatch without forcing server overlap or transaction order.
+
+| Completion frontend | History | First winner | Second winner |
+| --- | --- | --- | --- |
+| Go | Go | Completed | Failed |
+| Go | Rust | Completed | Completed |
+| Rust | Go | Failed | Failed |
+| Rust | Rust | Failed | Completed |
+
+All eight races returned one HTTP 200 and one HTTP 400. Replays of both
+the rejected and accepted callbacks returned 400. Pinned Go Describe with
+IncludeOutcome confirmed only the accepted result or failure for the
+original run. Both visibility readers returned one winner, zero matches
+for the losing status, and equal terminal list protobufs after replay.
+The same-ID activity remained Completed, two controls per division stayed
+open and the ordinary workflow remained open and isolated.
+
+Each race used one frontend for both requests. The other frontend read
+the same database after replacement. Winner order is observational and
+is not asserted. No production, schema or guard changes were needed.
