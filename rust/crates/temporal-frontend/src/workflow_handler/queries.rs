@@ -1,8 +1,7 @@
 //! Questions about executions, and about the server.
 
-use chrono::Utc;
 use temporal_common::{
-    error::{ErrorKind, ServiceError},
+    error::ServiceError,
     headers,
     metrics::{Tag, defs::HEADER_SIZE},
 };
@@ -51,19 +50,13 @@ impl WorkflowHandler {
         };
         match self.history.query_workflow(context.call(request)).await {
             Ok(response) => Ok(response.into_inner().response.unwrap_or_default()),
-            Err(status) => {
-                // tonic reports its own timeouts as cancelled calls.
-                let expired = status.code() == Code::Cancelled
-                    && context
-                        .deadline()
-                        .is_some_and(|deadline| deadline <= Utc::now());
-                let error = ServiceError::from(status.clone());
-                if expired || *error.kind() == ErrorKind::DeadlineExceeded {
-                    let message = "query timed out before a worker could process it";
-                    return Err(ServiceError::deadline_exceeded(message).into());
-                }
-                Err(status)
+            // The RPC client maps local transport timeouts to DeadlineExceeded.
+            // A peer cancellation stays a cancellation even if the deadline just passed.
+            Err(status) if status.code() == Code::DeadlineExceeded => {
+                let message = "query timed out before a worker could process it";
+                Err(ServiceError::deadline_exceeded(message).into())
             }
+            Err(status) => Err(status),
         }
     }
 

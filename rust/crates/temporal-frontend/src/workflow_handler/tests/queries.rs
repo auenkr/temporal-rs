@@ -94,7 +94,9 @@ async fn explains_timeouts_of_queries() {
     let future = Utc::now() + chrono::TimeDelta::hours(1);
     for (error, deadline, timed_out) in [
         (Status::deadline_exceeded("late"), None, true),
-        (Status::cancelled("Timeout expired"), Some(past), true),
+        (Status::deadline_exceeded("late"), Some(past), true),
+        (Status::cancelled("Timeout expired"), Some(past), false),
+        (Status::cancelled("peer cancelled"), Some(past), false),
         (Status::cancelled("cancelled"), Some(future), false),
         (Status::unavailable("unavailable"), Some(past), false),
     ] {
@@ -108,7 +110,9 @@ async fn explains_timeouts_of_queries() {
             let message = "query timed out before a worker could process it";
             assert_error(result, &ErrorKind::DeadlineExceeded, message);
         } else {
-            assert_eq!(result.unwrap_err().code(), error.code());
+            let actual = result.unwrap_err();
+            assert_eq!(actual.code(), error.code());
+            assert_eq!(actual.message(), error.message());
         }
     }
 }
