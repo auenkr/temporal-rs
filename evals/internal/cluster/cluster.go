@@ -936,3 +936,18 @@ func (c *Cluster) MatchingFIFO(queue string) ([]string, error) {
 	}
 	return events, err
 }
+
+// SwapResetHistory scopes the rollback setting to the new History process.
+func (c *Cluster) SwapResetHistory(ctx context.Context, impl, name string) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_RESET_CONFIG_SWAP") != "true" {
+		return fmt.Errorf("reset config replacement requires the isolated Actions fixture")
+	}
+	path, err := filepath.Abs(name)
+	if err != nil {
+		return err
+	}
+	previous := c.cfg.Env
+	defer func() { c.cfg.Env = previous }()
+	c.cfg.Env = append(append([]string{}, previous...), "DYNAMIC_CONFIG_FILE_PATH="+path)
+	return c.SwapHistory(ctx, impl)
+}

@@ -36,6 +36,9 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	defer conn.Close()
 	api := wf.NewWorkflowServiceClient(conn)
 	ns := "sws-" + uuid.NewString()
+	if held && os.Getenv("EVALS_RESET_CONFIG_SWAP") == "true" {
+		ns = "reset-export"
+	}
 	names := []string{ns}
 	if !held {
 		names = append(names, backoffNamespace)
@@ -90,6 +93,12 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	if err := verify(); err != nil {
 		return err
 	}
+	if held && os.Getenv("EVALS_RESET_CONFIG_SWAP") == "true" {
+		return resetConfigSwap(ctx, c, ns, history, pids, func(next string) error {
+			history = next
+			return verify()
+		})
+	}
 	var replace func(context.Context) error
 	if held && os.Getenv("EVALS_SWAP_ACCEPTED_HISTORY") == "true" {
 		replace = func(ctx context.Context) error {
@@ -125,7 +134,7 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 			creators = []string{"race"}
 		}
 		var loss *admissionLoss
-		signalLoss := os.Getenv("EVALS_SIGNAL_REPLACEMENT") == "true"
+		signalLoss := os.Getenv("EVALS_SIGNAL_REPLACEMENT") == "true" || os.Getenv("EVALS_RESET_REPLACEMENT") == "true"
 		if signalLoss && (replace != nil || os.Getenv("EVALS_ADMITTED_FRONTEND_LOSS") == "true") {
 			return fmt.Errorf("signal replacement requires an isolated Frontend loss")
 		}
