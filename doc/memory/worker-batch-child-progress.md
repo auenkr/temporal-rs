@@ -25,3 +25,17 @@ and Matching, and a dedicated SDK child queue. Polling whole histories
 every 250 ms is an eval technique. Stop before heartbeat persistence,
 stop between reporter completion and memo publication, competing pollers,
 replay compatibility and query restart undercounts remain outside coverage.
+
+[Focused Actions job](https://github.com/auenkr/temporal-rs/actions/runs/53035233502/job/164221132442)
+passed at 89124a2b1. Both live Frontends returned these exact counts.
+
+| Scenario | Running | Final Describe | Target requests |
+| --- | --- | --- | --- |
+| Release second target | 1/2 | Completed 2/2 | 2 |
+| Stop after first acknowledgment | 1/2 | Failed 1/2 | 1 |
+| Stop without child poller | 0/2 | Failed 0/2 | 0 |
+
+All six arms had zero reported operation failures and zero stranded children.
+The earlier run 53033624744 failed to compile the fixture due to a reused
+options variable. The corrected run used a temporary branch push trigger,
+removed after verification. The manual input defaults to false.
