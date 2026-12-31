@@ -38,7 +38,7 @@ Each client request is sent twice. Compare the complete source and target
 history, count, request set, empty buffer, current owner and physical
 history rows after both initial delivery and replay. One successful
 remote read is allowed per run. This path excludes unflushed buffers,
-child runs, forks, workflow-origin signals in continuations,
+child runs, forks, pending workflow transfers in continuations,
 retry policies, cron and non-root CHASM nodes.
 
 [Focused run 52857694476](https://github.com/auenkr/temporal-rs/actions/runs/52857694476)
@@ -112,11 +112,34 @@ The fixture covers both two-run orders and every three-run order. Linked
 runs must not become current; the completed tail remains current through
 duplicate and stale predecessor delivery. Check the complete history,
 branch, attempt, links and request set after replay. The Rust path keeps
-the workflow-initiated ancestry checks and excludes external signals in
-chains, retry policies, cron, children, forks and unflushed buffers.
+the workflow-initiated ancestry checks and excludes retry policies, cron,
+children, forks and unflushed buffers.
 
 [Focused run 52864260974](https://github.com/auenkr/temporal-rs/actions/runs/52864260974)
 on `350630fab` passed 24 Rust tests and all eight delivery orders on both
 Go→Go and Go→Rust. Each receiver verified 22 runs: eight roots scheduled
 at event 2 and fourteen successors scheduled at event 4. Each run retained
 its own two request IDs; stale predecessors never displaced the tail.
+
+## Mixed senders across Continue-As-New
+
+Dispatch `cancellation=signal-chain` for the four Go/Rust History pairings.
+Every run receives a repeated shared client ID, a signal from a distinct
+sending workflow, then a repeated run-specific client ID. Wait for the
+sender's acknowledgment and target cleanup before the second client ID.
+Check the sender workflow and run IDs, identity, input and header, ignoring
+only the position of the first task schedule relative to the signals.
+Start 6 and completion 7 must agree on that schedule. At close 8 each run
+has three signal events and exactly two persisted client request IDs.
+
+The receiver validates the workflow sender and transfer UUID before
+allowing the ID to be absent. A transfer ID still present in a chain
+snapshot remains unsupported. No pending transfer is inferred from history.
+
+[Focused run 52865993655](https://github.com/auenkr/temporal-rs/actions/runs/52865993655)
+on `c444affe5` passed 24 Rust tests and Go→Go, Go→Rust, Rust→Go and
+Rust→Rust. Each pairing confirmed 22 transfer cleanups and all eight
+delivery orders, including duplicate and stale replay. Schedules appeared
+at 2, 4 or 5 across fixtures. Compare each receiver to its own source:
+task backoff and asynchronous sender acknowledgment can change the
+schedule position without changing signal order or ownership.
