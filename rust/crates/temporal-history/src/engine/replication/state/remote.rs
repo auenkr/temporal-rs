@@ -1051,7 +1051,14 @@ async fn verify_update_middle(
         let page = remote
             .get_workflow_execution_raw_history_v2(tonic::Request::new(request.clone()))
             .await
-            .map_err(ServiceError::from)?
+            .map_err(|status| {
+                // The incoming run exists. Its predecessor may not be readable yet.
+                if status.code() == tonic::Code::NotFound {
+                    ServiceError::unavailable("update predecessor history not yet available")
+                } else {
+                    ServiceError::from(status)
+                }
+            })?
             .into_inner();
         let branch = page.version_history.ok_or_else(invalid)?;
         if let Some(saved) = &history {

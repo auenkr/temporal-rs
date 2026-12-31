@@ -666,7 +666,51 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			}
 			chain := []snapshotRun{{run: run, state: state, events: events}, nextRun, {run: last, state: lastState, events: lastEvents}}
 			order := strings.TrimPrefix(tail, "update-three-runs-")
-			if rust && order == "210" {
+			seen := map[int]bool{}
+			var outage *middleOutage
+			if order == "retry" || order == "local" {
+				outage = &middleOutage{runID: nextRun.run.RunId, afterFirst: order == "local"}
+				relay.middleOutage.Store(outage)
+				defer relay.middleOutage.Store(nil)
+				err := send(lastState)
+				if rust {
+					if status.Code(err) != codes.Unavailable || outage.hits.Load() == 0 {
+						return fmt.Errorf("expected retryable middle deferral, hits=%d: %v", outage.hits.Load(), err)
+					}
+					for _, item := range chain {
+						if rows, err := snapshotStorage(ctx, ns, item.run); err != nil || rows != "" {
+							return fmt.Errorf("deferred snapshot published %q: %v", rows, err)
+						}
+						if _, err := read(ctx, target, item.run); status.Code(err) != codes.NotFound {
+							return fmt.Errorf("deferred run %s visible: %v", item.run.RunId, err)
+						}
+					}
+					if _, err := target.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: run.WorkflowId}}); status.Code(err) != codes.NotFound {
+						return fmt.Errorf("deferred terminal became current: %v", err)
+					}
+				} else {
+					// Pinned Go reads the incoming run only, even when its predecessor is missing.
+					if err != nil || outage.hits.Load() != 0 {
+						return fmt.Errorf("Go terminal-first apply, hits=%d: %v", outage.hits.Load(), err)
+					}
+					if err := verify(last, lastEvents, 1); err != nil {
+						return err
+					}
+					if err := pollID(target, last, other, failed); err != nil {
+						return err
+					}
+					seen[2] = true
+				}
+				fmt.Printf("middle outage %s rust=%v hits=%d initial=%v\n", order, rust, outage.hits.Load(), err)
+				if outage.afterFirst {
+					// The bounded snapshot request still works while the open-ended proof read fails.
+					order = "120"
+				} else {
+					relay.middleOutage.Store(nil)
+					order = "210"
+				}
+			}
+			if rust && order == "210" && outage == nil {
 				relay.alterStart.Store(&snapshotStartOverride{runID: nextRun.run.RunId, previous: last.RunId})
 				err := send(lastState)
 				relay.alterStart.Store(nil)
@@ -677,10 +721,16 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					return fmt.Errorf("broken middle published %q: %v", rows, err)
 				}
 			}
-			seen := map[int]bool{}
 			for _, digit := range order + "102" {
 				index := int(digit - '0')
 				item := chain[index]
+				var priorRows string
+				if seen[index] && outage != nil {
+					priorRows, err = snapshotStorage(ctx, ns, item.run)
+					if err != nil || priorRows == "" {
+						return fmt.Errorf("missing durable rows before replay: %v", err)
+					}
+				}
 				if seen[index] && rust {
 					bad := proto.Clone(item.state).(*pb.WorkflowMutableState)
 					bad.ExecutionInfo.UpdateInfos[other] = chain[(index+1)%3].state.ExecutionInfo.UpdateInfos[other]
@@ -694,6 +744,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 				if seen[index] && relay.stateReads.Load() != reads {
 					return fmt.Errorf("replay refetched run %d", index)
+				}
+				if priorRows != "" {
+					if rows, err := snapshotStorage(ctx, ns, item.run); err != nil || rows != priorRows {
+						return fmt.Errorf("replay rewrote durable rows for run %d: %v", index, err)
+					}
 				}
 				seen[index] = true
 				for i := range seen {

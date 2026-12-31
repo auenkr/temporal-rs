@@ -27,6 +27,12 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
+type middleOutage struct {
+	runID      string
+	afterFirst bool
+	hits       atomic.Int32
+}
+
 // The forward relay drops nodes. The optional reverse relay gates delivery
 // until failback and traces acknowledgements without inventing watermarks.
 // Hide the workflow-task-started node, without changing reader watermarks.
@@ -45,6 +51,7 @@ type gapRelay struct {
 	dlqFail           atomic.Bool
 	dlqReads          atomic.Int32
 	stateReads        atomic.Int32
+	middleOutage      atomic.Pointer[middleOutage]
 	alterStart        atomic.Pointer[snapshotStartOverride]
 	snapshotBarrier   atomic.Pointer[snapshotBarrier]
 	rejectSnapshot    atomic.Bool
@@ -209,6 +216,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
 			req.MaximumPageSize = 1
+			if outage := r.middleOutage.Load(); outage != nil && req.Execution.RunId == outage.runID && req.EndEventId == 0 {
+				if !outage.afterFirst || len(req.NextPageToken) != 0 {
+					outage.hits.Add(1)
+					if outage.afterFirst {
+						return status.Error(codes.Unavailable, "middle history page unavailable")
+					}
+					return status.Error(codes.NotFound, "middle history not visible")
+				}
+			}
 		}
 		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
 		if os.Getenv("EVALS_SCENARIO") == "state_backfill" {
