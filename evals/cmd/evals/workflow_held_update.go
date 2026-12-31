@@ -57,6 +57,10 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	defer c.Close()
 	w := worker.New(c, id, worker.Options{DisableRegistrationAliasing: true})
 	w.RegisterWorkflowWithOptions(heldCounter, workflow.RegisterOptions{Name: "HeldCounter"})
+	links := mixed && os.Getenv("EVALS_UPDATE_LINKS") == "true"
+	if links {
+		w.RegisterWorkflowWithOptions(linkCounter, workflow.RegisterOptions{Name: "LinkCounter"})
+	}
 	validation := mixed && os.Getenv("EVALS_UPDATE_VALIDATION") == "true"
 	if validation {
 		w.RegisterWorkflowWithOptions(validationCounter, workflow.RegisterOptions{Name: "ValidationCounter"})
@@ -114,6 +118,15 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	creator := 0
 	if mixed && impl == cluster.Rust {
 		creator = 1
+	}
+	if links {
+		if replace == nil {
+			return fmt.Errorf("update links require History replacement")
+		}
+		if err := startWorker(); err != nil {
+			return err
+		}
+		return checkUpdateLinks(ctx, c, clients[creator], clients[1-creator], start, replace, impl)
 	}
 	if validation {
 		if err := startWorker(); err != nil {

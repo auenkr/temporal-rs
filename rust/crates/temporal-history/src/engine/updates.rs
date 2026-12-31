@@ -4,6 +4,7 @@ use super::*;
 use crate::workflow::event_loader::EventLoader;
 use crate::workflow::update::{Limits, Registry, StoredUpdates, Update, WithEffects};
 use temporal_common::error::ErrorKind;
+use temporal_proto::temporal::api::common::v1::{Link, link};
 use temporal_proto::temporal::api::enums::v1::{
     EventType, ResourceExhaustedCause, ResourceExhaustedScope, TaskQueueKind,
     UpdateWorkflowExecutionLifecycleStage as Stage,
@@ -39,7 +40,9 @@ fn update_identity(
 
 struct PendingUpdate {
     update: Arc<Update>,
-    event_namespace: Option<String>,
+    event_namespace: String,
+    attachment: Option<(String, EventType)>,
+    was_completed: bool,
     reference: UpdateRef,
     stage: Stage,
     timeout: std::time::Duration,
@@ -332,6 +335,22 @@ impl WorkflowApi {
                     return Err(error);
                 }
             };
+        // Capture while the lease still protects attachment metadata. A new
+        // request after completion cannot attach and must use the event ID.
+        let was_completed = update.is_completed();
+        let request_id = &request.request_id;
+        let attachment = if request_id.is_empty() || request.completion_callbacks.is_empty() {
+            None
+        } else {
+            match state.update_attachment_event(id, request_id) {
+                Ok(Some(kind)) => Some((request_id.clone(), kind)),
+                Ok(None) if !was_completed => {
+                    Some((request_id.clone(), update.event_link_type(request_id)))
+                }
+                // A failed lookup must not produce an unresolvable request link.
+                _ => None,
+            }
+        };
         let notify = first_input && registry.has_outgoing_messages(false);
         if buffered || notify {
             lease.admitted_update(shard.services().metrics.clone(), notify);
@@ -340,10 +359,9 @@ impl WorkflowApi {
             lease,
             PendingUpdate {
                 update,
-                event_namespace: request
-                    .completion_callbacks
-                    .is_empty()
-                    .then(|| input.namespace.clone()),
+                event_namespace: input.namespace.clone(),
+                attachment,
+                was_completed,
                 reference,
                 stage,
                 timeout,
@@ -379,6 +397,8 @@ impl WorkflowApi {
         let PendingUpdate {
             update,
             event_namespace,
+            attachment,
+            was_completed,
             reference,
             stage,
             timeout,
@@ -391,20 +411,35 @@ impl WorkflowApi {
                 .await;
         }
         let status = update.wait_lifecycle_stage(stage, timeout, None).await?;
-        // Go links ordinary updates to the committed acceptance, including
-        // after registry reconstruction. Callback attachments have separate
-        // request-ID link semantics. Never invent a missing legacy event ID.
-        let link = event_namespace.and_then(|namespace| {
-            let execution = reference.workflow_execution.as_ref()?;
-            let id = update.accepted_event_id();
-            if id == EMPTY_EVENT_ID {
-                return None;
-            }
+        let link = reference.workflow_execution.as_ref().and_then(|execution| {
             if !matches!(status.stage, Stage::Accepted | Stage::Completed) {
                 return None;
             }
+            let id = update.accepted_event_id();
+            if id == EMPTY_EVENT_ID && !was_completed && status.stage == Stage::Completed {
+                return Some(Link {
+                    variant: Some(link::Variant::Workflow(link::Workflow {
+                        namespace: event_namespace,
+                        workflow_id: execution.workflow_id.clone(),
+                        run_id: execution.run_id.clone(),
+                        reason: "Update rejected".into(),
+                    })),
+                });
+            }
+            if let Some((request, kind)) = attachment {
+                return Some(start::request_id_link(
+                    &event_namespace,
+                    &execution.workflow_id,
+                    &execution.run_id,
+                    &request,
+                    kind,
+                ));
+            }
+            if id == EMPTY_EVENT_ID {
+                return None;
+            }
             Some(start::history_link(
-                &namespace,
+                &event_namespace,
                 &execution.workflow_id,
                 &execution.run_id,
                 id,
