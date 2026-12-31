@@ -46,12 +46,27 @@ func liveLaunch(ctx workflow.Context) ([]string, error) {
 func checkLiveLaunch(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string) {
 	root := filepath.Join(os.Getenv("RESULTS"), "launch-effects")
 	require.NoError(t, os.Mkdir(root, 0700))
+ first:=launchRun(t,ctx,c,servers,ns,root,false)
+ second:=launchRun(t,ctx,c,servers,ns,root,true)
+ require.NotEqual(t,first,second)
+}
+
+func launchRun(t *testing.T, ctx context.Context,c client.Client,servers *cluster.Cluster,ns,root string,rustDriver bool)string {
+ queue:="eval-launch-driver"
+ file:="launch"
+ count:=2
+ options := workflow.RegisterOptions{Name: "EvalLaunchDriver"}
+ if rustDriver {
+  queue="eval-cleanup-controller"
+  file="launch-rust"
+  count=4
+ } else {
 	driver := worker.New(c, "eval-launch-driver", worker.Options{LocalActivityWorkerOnly: true})
-	options := workflow.RegisterOptions{Name: "EvalLaunchDriver"}
 	driver.RegisterWorkflowWithOptions(liveLaunch, options)
 	require.NoError(t, driver.Start())
 	defer driver.Stop()
-	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-launch", TaskQueue: "eval-launch-driver", WorkflowExecutionTimeout: 2 * time.Minute}, "EvalLaunchDriver")
+ }
+	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-launch", TaskQueue: queue, WorkflowIDReusePolicy:e.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, WorkflowExecutionTimeout: 2 * time.Minute}, "EvalLaunchDriver")
 	require.NoError(t, err)
 	wait := func(id, owner string) string {
 		key := liveLaunchKey(ns, run.GetID(), run.GetRunID(), id)
@@ -62,13 +77,14 @@ func checkLiveLaunch(t *testing.T, ctx context.Context, c client.Client, servers
 			}
 			a := d.PendingActivities[0]
 			return a.ActivityId == id && a.Attempt == 2 && a.GetLastFailure().GetMessage() == owner+":"+key
-		}, 30*time.Second, 100*time.Millisecond, "missing committed first attempt for "+id)
+		}, 45*time.Second, 100*time.Millisecond, "missing committed first attempt for "+id)
 		return key
 	}
 	a := wait("a", "rust")
 	old := servers.PIDs()["worker"]
 	require.NoError(t, servers.StopService("worker"))
-	replacement := worker.New(c, "eval-cleanup-controller", worker.Options{Identity: "go-launch", DisableWorkflowWorker: true})
+	replacement := worker.New(c, "eval-cleanup-controller", worker.Options{Identity: "go-launch", DisableWorkflowWorker: !rustDriver})
+ if rustDriver {replacement.RegisterWorkflowWithOptions(liveLaunch,options)}
 	replacement.RegisterActivityWithOptions(func(ctx context.Context) (string, error) {
 		info := activity.GetInfo(ctx)
 		key := liveLaunchKey(info.WorkflowNamespace, info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.ActivityID)
@@ -96,15 +112,16 @@ func checkLiveLaunch(t *testing.T, ctx context.Context, c client.Client, servers
 	require.Equal(t, []string{"go:" + a, "rust:" + b}, results)
 	entries, err := os.ReadDir(root)
 	require.NoError(t, err)
-	require.Len(t, entries, 2)
+	require.Len(t, entries, count)
 	hist := &h.History{}
 	it := c.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
-	var owners []string
+	var owners,workflowOwners []string
 	for it.HasNext() {
 		ev, err := it.Next()
 		require.NoError(t, err)
 		hist.Events = append(hist.Events, ev)
 		require.Nil(t, ev.GetWorkflowTaskFailedEventAttributes())
+  if w:=ev.GetWorkflowTaskStartedEventAttributes();w!=nil {workflowOwners=append(workflowOwners,w.Identity)}
 		if start := ev.GetActivityTaskStartedEventAttributes(); start != nil {
 			require.EqualValues(t, 2, start.Attempt)
 			require.Equal(t, []string{"rust:" + a, "go:" + b}[len(owners)], start.GetLastFailure().GetMessage())
@@ -112,11 +129,19 @@ func checkLiveLaunch(t *testing.T, ctx context.Context, c client.Client, servers
 		}
 	}
 	require.Equal(t, []string{"go-launch", fmt.Sprintf("temporal-system@rust-worker-%d@%s-controller", pid, ns)}, owners)
+ if rustDriver {
+  identity:=func(pid int)string{return fmt.Sprintf("temporal-system@rust-worker-%d@%s-controller",pid,ns)}
+  require.Equal(t,[]string{identity(old),"go-launch",identity(pid)},workflowOwners)
+ }
+ require.NotNil(t,hist.Events[len(hist.Events)-1].GetWorkflowExecutionCompletedEventAttributes())
+ require.NoError(t,os.WriteFile(filepath.Join(os.Getenv("RESULTS"),file+".run"),[]byte(run.GetRunID()),0600))
 	data, err := proto.Marshal(hist)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "launch.pb"), data, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), file+".pb"), data, 0600))
 	replay := worker.NewWorkflowReplayer()
 	replay.RegisterWorkflowWithOptions(liveLaunch, options)
 	require.NoError(t, replay.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), hist))
 	t.Logf("launch takeover rust=%d go=go-launch rust=%d attempts=4 effects=2 replay=passed", old, pid)
+ t.Logf("driver=%s workflow owners=%v run=%s",file,workflowOwners,run.GetRunID())
+ return run.GetRunID()
 }

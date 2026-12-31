@@ -406,6 +406,10 @@ jobs:
           cat evals/controller_cleanup.rs >> crates/temporal-worker/src/deployment/workflow.rs
           cargo test -p temporal-worker --locked --features sdk --lib replay_cleanup_controllers -- --nocapture | tee "$RESULTS/controller-replay.log"
           test "$(grep -c '^controller replayed ' "$RESULTS/controller-replay.log")" = 4
+          if [[ "$CONTROLLER_VALIDATION" == 1 ]]; then
+            cargo test -p temporal-worker --locked --features sdk --lib replay_launch_drivers -- --ignored --nocapture | tee "$RESULTS/launch-replay.log"
+            test "$(grep -c '^launch replayed ' "$RESULTS/launch-replay.log")" = 2
+          fi
       - name: Replay captured deployment histories with the Rust registry
         if: matrix.role != 'none' || inputs.legacy_routing || inputs.legacy || inputs.eviction || inputs.demotion || inputs.replace_ramp || inputs.versioned_current || inputs.equal_acks
         working-directory: rust
