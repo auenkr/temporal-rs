@@ -82,6 +82,10 @@ func (f *continuityFixture) verify(ctx context.Context, active, standby *restore
 		return err
 	}
 	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+	desc, err := standby.workflow.DescribeNamespace(local, &wf.DescribeNamespaceRequest{Namespace: f.name})
+	if err != nil || desc.GetNamespaceInfo().GetId() != f.ns {
+		return fmt.Errorf("destination namespace identity mismatch: %v", err)
+	}
 	if err := f.start(local, active); err != nil {
 		return err
 	}
@@ -110,18 +114,45 @@ func (f *continuityFixture) verify(ctx context.Context, active, standby *restore
 		return err
 	}
 	var pairs []historyPair
+	target := &workerCluster{restoreCluster: standby}
 	for i, run := range f.runs {
 		source, err := fullLocalHistory(local, active.workflow, f.name, run)
 		if err != nil || len(source.GetEvents()) != []int{2, 3, 2}[i] {
 			return fmt.Errorf("source run %d: %v %v", i, source, err)
 		}
-		pair := historyPair{NamespaceID: f.ns, WorkflowID: run.WorkflowId, RunID: run.RunId, SourceNext: int64(len(source.Events)) + 1}
+		id, err := uuid.Parse(run.RunId)
+		if err != nil {
+			return err
+		}
+		key := fmt.Sprintf("decode('%x','hex')", id[:])
+		value, err := db.sql(local, "SELECT next_event_id FROM executions WHERE run_id="+key)
+		if err != nil {
+			return err
+		}
+		next, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid source boundary %q", value)
+		}
+		pair := historyPair{NamespaceID: f.ns, WorkflowID: run.WorkflowId, RunID: run.RunId, SourceNext: next}
 		if pair.Source, err = proto.Marshal(source); err != nil {
 			return err
 		}
 		destination, err := fullLocalHistory(local, standby.workflow, f.name, run)
 		switch status.Code(err) {
-		case codes.NotFound:
+		case codes.NotFound, codes.InvalidArgument:
+			if status.Code(err) == codes.InvalidArgument && status.Convert(err).Message() != "Requested workflow history not found, may have passed retention period." {
+				return err
+			}
+			// Frontend also uses this error for retention. Require independent
+			// absence of the fresh run and its history in the local database.
+			rows, err := target.sql(local, fmt.Sprintf(`SELECT
+ (SELECT count(*) FROM executions WHERE run_id=%[1]s),
+ (SELECT count(*) FROM current_executions WHERE run_id=%[1]s),
+ (SELECT count(*) FROM history_tree WHERE tree_id=%[1]s),
+ (SELECT count(*) FROM history_node WHERE tree_id=%[1]s)`, key))
+			if err != nil || rows != "0|0|0|0" {
+				return fmt.Errorf("ambiguous destination absence rows=%q: %v", rows, err)
+			}
 			pair.DestinationNotFound = true
 		case codes.OK:
 			if pair.Destination, err = proto.Marshal(destination); err != nil {
