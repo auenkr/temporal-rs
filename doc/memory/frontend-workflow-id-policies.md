@@ -37,3 +37,33 @@ Both PostgreSQL jobs passed (Go History 164088719779, Rust History
 the exact diagnostics, attachment, replay and history assertions. Go vet,
 Rust formatting and the locked server build passed. The pre-fix mismatch
 was identified by source inspection, without a separate baseline run.
+
+## SignalWithStart and ExecuteMultiOperation
+
+For the caller-specific probe use `EVALS_POLICY_CALLERS=true` in place of
+`EVALS_WORKFLOW_POLICIES` with the same isolated config and matrix. The
+public callers differ even with the same conflict 77 and reuse 78 fields.
+
+* SignalWithStart routes a running workflow to signal delivery unless the
+  conflict policy explicitly requires termination or failure. The creator
+  and a second signal have distinct request IDs. Both responses, including
+  their different Started flags and signal links, must replay unchanged
+  while running and after termination with the default deduplication setting.
+  Only a fresh ID on the closed run reaches reuse 78. Resolve current history
+  by workflow ID and check both signal IDs in order and terminal state.
+* ExecuteMultiOperation uses a real SDK counter workflow. Replay of the first
+  completed update returns 1. A fresh start and update must report Internal
+  conflict 77 on start and Aborted on update. The original start request ID
+  with a new update ID must increment to 2. After termination, that completed
+  update still returns 2 with terminated status. A fresh start and unprocessed
+  update must report Internal reuse 78 and Aborted. Current history must
+  identify the original run and contain exactly two accepted and completed
+  updates. A completed update takes precedence over start policy evaluation.
+
+[Focused run 52997045865](https://github.com/auenkr/temporal-rs/actions/runs/52997045865)
+on verification commit `988ef4ce7` checked out `7fa05db2e`. Go History
+164093642222 and Rust History 164093641663 passed both probes through each
+Frontend. All four combinations recorded two signals and two updates on
+their respective workflows. No further production mismatch was observed.
+These are sequential retries with default deduplication and termination,
+not concurrent calls or replays of an incomplete update.
