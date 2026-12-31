@@ -7,6 +7,9 @@ import (
 	"go.temporal.io/server/common/sdk"
 	"os"
 	"os/exec"
+ "net"
+ "strings"
+ "bufio"
 	"path/filepath"
 	"testing"
 	"time"
@@ -45,18 +48,23 @@ func liveLaunch(ctx workflow.Context) ([]string, error) {
 	return results, nil
 }
 
-func checkLiveLaunch(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string) {
-	root := filepath.Join(os.Getenv("RESULTS"), "launch-effects")
-	require.NoError(t, os.Mkdir(root, 0700))
-	first := launchRun(t, ctx, c, servers, ns, root, false, false)
-	second := launchRun(t, ctx, c, servers, ns, root, true, false)
+func checkLiveLaunch(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string,p *launchProvider) {
+	root:=p.root
+	first := launchRun(t, ctx, c, servers, ns, p, false, false)
+	second := launchRun(t, ctx, c, servers, ns, p, true, false)
 	require.NotEqual(t, first, second)
 	require.NoError(t, os.WriteFile(root+".crash", nil, 0600))
-	third := launchRun(t, ctx, c, servers, ns, root, true, true)
+	third := launchRun(t, ctx, c, servers, ns, p, true, true)
 	require.NotContains(t, []string{first, second}, third)
+ trace,err:=os.ReadFile(filepath.Join(os.Getenv("RESULTS"),"provider-effects.tsv"))
+ require.NoError(t,err)
+ require.Equal(t,12,strings.Count(string(trace),"\n"))
+ want:=fmt.Sprintf("%s\ta\trust\tcommitted\n%s\ta\tgo\tduplicate\n%s\tb\tgo\tcommitted\n%s\tb\trust\tduplicate\n",third,third,third,third)
+ require.True(t,strings.HasSuffix(string(trace),want),string(trace))
 }
 
-func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns, root string, rustDriver, crash bool) string {
+func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string,p *launchProvider, rustDriver, crash bool) string {
+ root:=p.root
 	queue := "eval-launch-driver"
 	file := "launch"
 	count := 2
@@ -98,8 +106,10 @@ func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *clus
 	var b string
 	if crash {
 		require.NoError(t, servers.CrashService("worker"))
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLaunchReplacement$", "-test.v")
-		cmd.Env = append(os.Environ(), "LAUNCH_REPLACEMENT_NS="+ns)
+		p.fresh(t)
+ cmd := exec.CommandContext(ctx, launchExecutable(t), "-test.run=^TestLaunchReplacement$", "-test.v")
+		cmd.Env = append(append(os.Environ(),p.env["worker"]...), "LAUNCH_REPLACEMENT_NS="+ns)
+ cmd.Dir=p.scratch
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		require.NoError(t, cmd.Start())
 		func() {
@@ -110,12 +120,13 @@ func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *clus
 		t.Logf("crashed after synced effects rust=%d go=%d before completion", old, cmd.Process.Pid)
 	} else {
 		require.NoError(t, servers.StopService("worker"))
-		replacement := launchReplacement(c, root, rustDriver, false)
+		replacement := launchReplacement(c, p.endpoint, rustDriver)
 		require.NoError(t, replacement.Start())
 		func() { defer replacement.Stop(); b = wait("b", "go") }()
 	}
 	require.NotEqual(t, a, b)
-	require.NoError(t, servers.StartService(ctx, "worker"))
+	p.fresh(t)
+ require.NoError(t, servers.StartService(ctx, "worker"))
 	pid := servers.PIDs()["worker"]
 	require.NotEqual(t, old, pid)
 	var results []string
@@ -163,7 +174,7 @@ func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *clus
 	return run.GetRunID()
 }
 
-func launchReplacement(c client.Client, root string, rustDriver, crash bool) worker.Worker {
+func launchReplacement(c client.Client, endpoint string, rustDriver bool) worker.Worker {
 	options := workflow.RegisterOptions{Name: "EvalLaunchDriver"}
 	replacement := worker.New(c, "eval-cleanup-controller", worker.Options{Identity: "go-launch", DisableWorkflowWorker: !rustDriver})
 	if rustDriver {
@@ -172,36 +183,25 @@ func launchReplacement(c client.Client, root string, rustDriver, crash bool) wor
 	replacement.RegisterActivityWithOptions(func(ctx context.Context) (string, error) {
 		info := activity.GetInfo(ctx)
 		key := liveLaunchKey(info.WorkflowNamespace, info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.ActivityID)
-		f, err := os.OpenFile(filepath.Join(root, key), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err == nil {
-			if err = f.Sync(); err != nil {
-				f.Close()
-				return "", err
-			}
-			err = f.Close()
-		}
-		if info.Attempt == 1 && err == nil {
-			if crash {
-				dir, err := os.Open(root)
-				if err != nil {
-					return "", err
-				}
-				defer dir.Close()
-				if err = dir.Sync(); err != nil {
-					return "", err
-				}
-				if err = os.WriteFile(root+".go-ready", []byte(key), 0600); err != nil {
-					return "", err
-				}
-				<-ctx.Done()
-				return "", ctx.Err()
-			}
+  conn,err:=net.DialTimeout("tcp4",endpoint,3*time.Second)
+  if err!=nil{return "",err}
+  defer conn.Close()
+  conn.SetDeadline(time.Now().Add(5*time.Second))
+  if _,err=fmt.Fprintln(conn,"go",key);err!=nil{return "",err}
+  reply,err:=bufio.NewReader(conn).ReadString('\n')
+  if err!=nil{return "",err}
+  if info.Attempt==1 && reply=="committed\n" {
+   if _,err=fmt.Fprintln(conn,"received");err!=nil{return "",err}
+   <-ctx.Done()
+   return "",ctx.Err()
+  }
+  if info.Attempt==1 && reply=="created\n" {
 			return "", temporal.NewApplicationError("go:"+key, "LostCompletion")
 		}
-		if info.Attempt == 2 && os.IsExist(err) {
+		if info.Attempt == 2 && reply=="duplicate\n" {
 			return "go:" + key, nil
 		}
-		return "", fmt.Errorf("unexpected attempt %d or effect %v", info.Attempt, err)
+		return "", fmt.Errorf("unexpected attempt %d or effect %q", info.Attempt, reply)
 	}, activity.RegisterOptions{Name: "EvalLaunch"})
 
 	return replacement
@@ -216,8 +216,10 @@ func TestLaunchReplacement(t *testing.T) {
 	c, err := client.DialContext(t.Context(), client.Options{DataConverter: sdk.PreferProtoDataConverter, HostPort: cluster.FrontendAddress, Namespace: ns})
 	require.NoError(t, err)
 	defer c.Close()
-	w := launchReplacement(c, filepath.Join(os.Getenv("RESULTS"), "launch-effects"), true, true)
+	w := launchReplacement(c,os.Getenv("LAUNCH_ENDPOINT"),true)
 	require.NoError(t, w.Start())
 	defer w.Stop()
 	<-t.Context().Done()
 }
+
+func launchExecutable(t *testing.T)string{path,err:=os.Executable();require.NoError(t,err);return path}

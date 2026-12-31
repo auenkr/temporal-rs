@@ -221,8 +221,8 @@ jobs:
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/go-revision"
           test "$(cat "$RESULTS/go-revision")" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy,validation,launch}_test.go
-          cp worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy,validation,launch}_test.go cmd/evals/
+          gofmt -w worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy,validation,launch,effects}_test.go
+          cp worker/testdata/deployment_{provider,delete,interrupt,eviction,demotion,legacy,validation,launch,effects}_test.go cmd/evals/
           go test -mod=mod -c -o ../bin/provider.test ./cmd/evals
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:

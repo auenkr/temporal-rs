@@ -35,30 +35,25 @@ pub(crate) fn register_live_launch(registry: &mut Registry) {
         ])
         .unwrap();
         let key = raw.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let root = std::env::var("LAUNCH_EFFECTS").map_err(invalid)?;
-        let result = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(std::path::Path::new(&root).join(&key));
-        match (info.attempt, result) {
-            (1, Ok(file)) if std::path::Path::new(&root).with_extension("crash").exists() => {
-                file.sync_all().map_err(invalid)?;
-                std::fs::File::open(&root)
-                    .and_then(|d| d.sync_all())
-                    .map_err(invalid)?;
-                std::fs::write(
-                    std::path::Path::new(&root).with_extension("rust-ready"),
-                    &key,
-                )
-                .map_err(invalid)?;
+        use std::io::{BufRead,Write};
+        let endpoint=std::env::var("LAUNCH_ENDPOINT").map_err(invalid)?.parse::<std::net::SocketAddr>().map_err(invalid)?;
+        if !endpoint.ip().is_loopback(){return Err(invalid("expected loopback fake provider"))}
+        let mut conn=std::net::TcpStream::connect_timeout(&endpoint,Duration::from_secs(3)).map_err(invalid)?;
+        conn.set_read_timeout(Some(Duration::from_secs(5))).map_err(invalid)?;
+        writeln!(conn,"rust {key}").map_err(invalid)?;
+        let mut reply=String::new();
+        std::io::BufReader::new(&conn).read_line(&mut reply).map_err(invalid)?;
+        match (info.attempt,reply.as_str()) {
+            (1,"committed\n")=>{
+                writeln!(conn,"received").map_err(invalid)?;
                 std::future::pending().await
             }
-            (1, Ok(_)) => Err(Error::application(
+            (1, "created\n") => Err(Error::application(
                 format!("rust:{key}"),
                 "LostCompletion",
                 false,
             )),
-            (2, Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            (2, "duplicate\n") => {
                 Ok(Some(value::single(value::json(&format!("rust:{key}")))))
             }
             _ => Err(invalid("unexpected launch effect or attempt")),
