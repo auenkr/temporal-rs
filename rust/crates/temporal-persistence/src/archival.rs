@@ -108,6 +108,13 @@ fn mode(value: &str) -> Result<u32, ServiceError> {
         .ok_or_else(|| ServiceError::invalid_argument("invalid filestore mode"))
 }
 
+/// Caller-scoped Go activity heartbeat JSON for one S3 history upload.
+/// Implementations should buffer writes and handle persistence errors best effort.
+pub trait HistoryProgress: Send + Sync {
+    fn load(&self) -> Option<Vec<u8>>;
+    fn record(&self, checkpoint: &[u8]);
+}
+
 impl HistoryProvider {
     pub async fn archive(
         &self,
@@ -118,6 +125,31 @@ impl HistoryProvider {
         branch_token: Vec<u8>,
         page_size: i32,
     ) -> Result<(), ServiceError> {
+        self.archive_with_progress(
+            uri,
+            manager,
+            request,
+            shard_id,
+            branch_token,
+            page_size,
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Returns the number of source batches read, including prefix validation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn archive_with_progress(
+        &self,
+        uri: &str,
+        manager: &ExecutionManager,
+        request: &ArchiveRequest<'_>,
+        shard_id: i32,
+        branch_token: Vec<u8>,
+        page_size: i32,
+        progress: Option<&dyn HistoryProgress>,
+    ) -> Result<usize, ServiceError> {
         let bucket = self.bucket(uri)?;
         let directory = if bucket.is_none() {
             Some(self.resolve(uri)?)
@@ -158,8 +190,10 @@ impl HistoryProvider {
             }
             read.next_page_token = page.next_page_token;
         }
+        let count = batches.len();
         if let Some(bucket) = bucket {
-            return bucket.archive_history(request, batches).await;
+            bucket.archive_history(request, batches, progress).await?;
+            return Ok(count);
         }
         let directory = directory.expect("resolved filestore");
         let (file_mode, dir_mode) = self.modes.expect("resolved filestore");
@@ -176,7 +210,7 @@ impl HistoryProvider {
                 close_failover_version: version,
                 next_event_id,
             };
-            write_with_modes(&directory, &request, &batches, file_mode, dir_mode)
+            write_with_modes(&directory, &request, &batches, file_mode, dir_mode).map(|_| count)
         })
         .await
         .map_err(|error| ServiceError::internal(error.to_string()))?

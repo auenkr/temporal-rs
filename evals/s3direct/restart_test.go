@@ -1,0 +1,295 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	archiverpb "go.temporal.io/server/api/archiver/v1"
+	"go.temporal.io/server/common/codec"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+func TestS3DirectRestart(t *testing.T) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "archive_restart_"+os.Getenv("FIRST")+"_"+os.Getenv("SECOND") || os.Getenv("SQL_HOST") != "127.0.0.1" {
+		t.Fatal("requires disposable Actions database")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
+	defer cancel()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	wait := func(label string, condition func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(100 * time.Second)
+		for !condition() {
+			if ctx.Err() != nil || time.Now().After(deadline) {
+				t.Fatal("timeout: " + label)
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	sql := func(statement string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "temporal", "-d", os.Getenv("DBNAME"), "-c", statement)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("psql: %v: %s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	first, second := os.Getenv("FIRST"), os.Getenv("SECOND")
+	var mu sync.Mutex
+	objects := map[string][]byte{}
+	var trace, puts []string
+	held := make(chan struct{})
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/fixture/")
+		if strings.TrimRight(r.URL.Path, "/") == "/fixture" {
+			if r.Method == "GET" {
+				prefix := r.URL.Query().Get("prefix")
+				w.Header().Set("Content-Type", "application/xml")
+				fmt.Fprint(w, "<ListBucketResult>")
+				mu.Lock()
+				for name := range objects {
+					if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, "/0") {
+						fmt.Fprintf(w, "<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes>", strings.TrimSuffix(name, "0"))
+					}
+				}
+				mu.Unlock()
+				fmt.Fprint(w, "</ListBucketResult>")
+			}
+			return
+		}
+		index := filepath.Base(key)
+		mu.Lock()
+		trace = append(trace, r.Method+index)
+		body, exists := objects[key]
+		if r.Method == "PUT" {
+			puts = append(puts, index)
+			if exists {
+				mu.Unlock()
+				w.WriteHeader(409)
+				return
+			}
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				mu.Unlock()
+				w.WriteHeader(400)
+				return
+			}
+			objects[key] = data
+			mu.Unlock()
+			if index == "1" {
+				close(held)
+				<-r.Context().Done()
+			}
+			return
+		}
+		mu.Unlock()
+		if !exists {
+			w.WriteHeader(404)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		if r.Method == "GET" {
+			_, _ = w.Write(body)
+		}
+	}))
+	defer store.Close()
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		t.Logf("%s to %s requests %v", first, second, trace)
+	}()
+	template, err := os.ReadFile("../../../go/common/config/config_template_embedded.yaml")
+	check(err)
+	config := filepath.Join(t.TempDir(), "s3.yaml")
+	provider := fmt.Sprintf("      s3store:\n        endpoint: %q\n        region: us-east-1\n        s3ForcePathStyle: true\n", store.URL)
+	check(os.WriteFile(config, []byte(strings.Replace(string(template), "      filestore:", provider+"      filestore:", 1)), 0600))
+	environment, err := serverEnvironment()
+	check(err)
+	environment = append(environment, "TEMPORAL_SERVER_CONFIG_FILE_PATH="+config, "AWS_EC2_METADATA_DISABLED=true", "AWS_ACCESS_KEY_ID=fixture", "AWS_SECRET_ACCESS_KEY=fixture")
+	impl := map[string]string{"matching": cluster.Go, "worker": cluster.Go, "frontend": cluster.Go, "history": first}
+	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
+	servers, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: impl, Env: environment, LogDir: os.Getenv("RESULTS")})
+	check(err)
+	defer servers.Kill()
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	check(err)
+	defer conn.Close()
+	service := wf.NewWorkflowServiceClient(conn)
+	ns := "archive-" + uuid.NewString()
+	register := &wf.RegisterNamespaceRequest{
+		Namespace:                        ns,
+		WorkflowExecutionRetentionPeriod: durationpb.New(12 * time.Second),
+		HistoryArchivalState:             enumspb.ARCHIVAL_STATE_ENABLED,
+		HistoryArchivalUri:               "s3://fixture/archive",
+	}
+	_, err = service.RegisterNamespace(ctx, register)
+	check(err)
+	id := uuid.NewString()
+	execution := &commonpb.WorkflowExecution{WorkflowId: id}
+	wait("start", func() bool {
+		resp, err := service.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
+			Namespace: ns, WorkflowId: id, RequestId: id,
+			WorkflowType: &commonpb.WorkflowType{Name: "archive"},
+			TaskQueue:    &taskqueuepb.TaskQueue{Name: "archive", Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+			Memo:         &commonpb.Memo{Fields: map[string]*commonpb.Payload{"fixture": {Data: []byte("restart")}}},
+		})
+		if err != nil {
+			t.Log(err)
+			return false
+		}
+		execution.RunId = resp.RunId
+		return true
+	})
+	run := uuid.MustParse(execution.RunId).String()
+	for i := range 4 {
+		_, err = service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{
+			Namespace: ns, WorkflowExecution: execution, SignalName: fmt.Sprint("part", i), RequestId: uuid.NewString(),
+			Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte(strings.Repeat("x", 830000))}}},
+		})
+		check(err)
+	}
+	sql(fmt.Sprintf(`CREATE SEQUENCE attempts;
+CREATE TABLE gate (blocked boolean);
+INSERT INTO gate VALUES (true);
+CREATE FUNCTION reject_retention() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF position(convert_to('%s','UTF8') in NEW.data)>0 THEN
+   PERFORM nextval('attempts');
+   IF (SELECT blocked FROM gate) THEN RAISE EXCEPTION 'archive restart barrier'; END IF;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER archive_barrier BEFORE INSERT ON timer_tasks FOR EACH ROW EXECUTE FUNCTION reject_retention();`, run))
+	_, err = service.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, Reason: "restart"})
+	check(err)
+	read := func(skip bool) (*historypb.History, bool, error) {
+		req := &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution, MaximumPageSize: 1, SkipArchival: skip}
+		history := &historypb.History{}
+		for page := 0; page < 20; page++ {
+			resp, err := service.GetWorkflowExecutionHistory(ctx, req)
+			if err != nil {
+				return nil, false, err
+			}
+			history.Events = append(history.Events, resp.GetHistory().GetEvents()...)
+			if len(resp.NextPageToken) == 0 {
+				return history, resp.Archived, nil
+			}
+			req.NextPageToken = resp.NextPageToken
+		}
+		return nil, false, fmt.Errorf("pagination did not terminate")
+	}
+	live, archived, err := read(true)
+	check(err)
+	if archived || len(live.Events) < 3 || live.Events[len(live.Events)-1].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
+		t.Fatal("missing closed live history")
+	}
+	pending := fmt.Sprintf(`SELECT t.task_id FROM executions e JOIN current_executions c USING (shard_id, namespace_id, workflow_id, run_id)
+JOIN history_scheduled_tasks t ON t.shard_id=e.shard_id AND t.category_id=5
+WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.data)>0`, run, run)
+	task := sql(pending)
+	if task == "" || strings.Contains(task, "\n") {
+		t.Fatalf("expected one durable archival task, got %q", task)
+	}
+	select {
+	case <-held:
+	case <-time.After(100 * time.Second):
+		t.Fatal("second object never committed")
+	}
+	check(servers.CrashService("history"))
+	if sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" {
+		t.Fatal("lost execution, changed task or scheduled retention before publication")
+	}
+	mu.Lock()
+	boundary := strings.Join(trace, " ")
+	mu.Unlock()
+	if boundary != "HEAD0 PUT0 HEAD1 PUT1" {
+		t.Fatalf("unexpected crash boundary %s", boundary)
+	}
+	t.Logf("task %s survived %s crash with execution and no retention attempt", task, first)
+	impl["history"] = second
+	check(servers.StartService(ctx, "history"))
+	wait("replacement retention transaction", func() bool { return sql("SELECT is_called FROM attempts") == "t" })
+	if sql(pending) != task {
+		t.Fatal("execution or task lost before retention transaction could commit")
+	}
+	mu.Lock()
+	parts := make([][]byte, 3)
+	for name, data := range objects {
+		for i := range parts {
+			if strings.Contains(name, "/history/"+id+"/"+run+"/") && filepath.Base(name) == fmt.Sprint(i) {
+				parts[i] = data
+			}
+		}
+	}
+	retry := strings.Join(trace, " ")
+	mu.Unlock()
+	want := "HEAD0 HEAD1 HEAD2 PUT2"
+	if second == cluster.Rust {
+		want = "HEAD0 GET0 HEAD1 GET1 HEAD2 PUT2"
+	}
+	if !strings.HasPrefix(retry, boundary+" "+want) {
+		t.Fatalf("unexpected direct retry %s", retry)
+	}
+	actual := &historypb.History{}
+	for i, data := range parts {
+		blob := &archiverpb.HistoryBlob{}
+		check(codec.NewJSONPBEncoder().Decode(data, blob))
+		h := blob.GetHeader()
+		if h.GetRunId() != run || h.GetWorkflowId() != id || h.GetIsLast() != (i == 2) || h.GetFirstEventId() != int64(len(actual.Events)+1) {
+			t.Fatalf("wrong part %d header %v", i, h)
+		}
+		for _, batch := range blob.Body {
+			actual.Events = append(actual.Events, batch.Events...)
+		}
+		if h.LastEventId != int64(len(actual.Events)) || h.EventCount != h.LastEventId-h.FirstEventId+1 {
+			t.Fatalf("wrong part %d extent %v", i, h)
+		}
+	}
+	if !proto.Equal(live, actual) {
+		t.Fatal("stored events differ from live history")
+	}
+	sql("UPDATE gate SET blocked=false")
+	wait("live retention", func() bool {
+		_, _, err := read(true)
+		return status.Code(err) == codes.NotFound && sql(fmt.Sprintf("SELECT count(*) FROM executions WHERE run_id=uuid_send('%s'::uuid)", run)) == "0"
+	})
+	wait("archived read", func() bool {
+		after, archived, err := read(false)
+		return err == nil && archived && proto.Equal(live, after)
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(puts, " ") != "0 1 2" {
+		t.Fatalf("duplicate or missing PUTs %v", puts)
+	}
+	t.Logf("read %d archived events after deletion, PUTs %v", len(live.Events), puts)
+}

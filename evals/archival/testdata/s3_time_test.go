@@ -317,11 +317,36 @@ func checkHistoryParts(t *testing.T, client S3API, uri archiver.URI, dir string)
 	checkHistoryLayout(t, client, uri, dir, "edges", edges, []int{2, 1, 1, 1, 1}, "0,1,2,3,4,4")
 }
 
+type fixtureProgress string
+
+func (p fixtureProgress) HasProgress(context.Context) bool {
+	_, err := os.Stat(string(p))
+	return err == nil
+}
+
+func (p fixtureProgress) LoadProgress(_ context.Context, value any) error {
+	data, err := os.ReadFile(string(p))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, value)
+}
+
+func (p fixtureProgress) RecordProgress(_ context.Context, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(string(p), data, 0600)
+}
+
 func checkHistoryLayout(t *testing.T, client S3API, uri archiver.URI, dir, name string, batches []*historypb.History, layout []int, attemptsWant string) {
 	t.Helper()
+	var reads []int64
 	manager := persistence.NewMockExecutionManager(gomock.NewController(t))
 	manager.EXPECT().ReadHistoryBranchByBatch(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, req *persistence.ReadHistoryBranchRequest) (*persistence.ReadHistoryBranchByBatchResponse, error) {
+			reads = append(reads, req.MinEventID)
 			if req.MinEventID > int64(len(batches)) {
 				return nil, serviceerror.NewNotFound("end")
 			}
@@ -335,6 +360,9 @@ func checkHistoryLayout(t *testing.T, client S3API, uri archiver.URI, dir, name 
 	read := &archiver.GetHistoryRequest{
 		NamespaceID: req.NamespaceID, WorkflowID: req.WorkflowID, RunID: req.RunID,
 		CloseFailoverVersion: &req.CloseFailoverVersion, PageSize: 1,
+	}
+	option := func(c *archiver.ArchiveFeatureCatalog) {
+		c.ProgressManager = fixtureProgress(filepath.Join(dir, req.RunID+".progress"))
 	}
 	if os.Getenv("READ_RUST") == "" {
 		data, err := Encode(&archiverpb.HistoryBlob{Body: batches})
@@ -359,7 +387,10 @@ func checkHistoryLayout(t *testing.T, client S3API, uri archiver.URI, dir, name 
 				require.NoError(t, Upload(t.Context(), client, uri, key, encoded))
 			}
 		}
-		require.Error(t, store.Archive(t.Context(), uri, req))
+		require.Error(t, store.Archive(t.Context(), uri, req, option))
+		data, err = os.ReadFile(filepath.Join(dir, req.RunID+".progress"))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name+".interrupted"), data, 0600))
 		page, err := store.Get(t.Context(), uri, read)
 		require.NoError(t, err)
 		require.Len(t, page.HistoryBatches, 2)
@@ -369,9 +400,23 @@ func checkHistoryLayout(t *testing.T, client S3API, uri archiver.URI, dir, name 
 	}
 	for _, run := range []string{"go-" + name, "rust-" + name} {
 		req.RunID, read.RunID = run, run
+		reads = nil
 		if run == "rust-"+name {
-			require.NoError(t, store.Archive(t.Context(), uri, req))
+			data, err := os.ReadFile(filepath.Join(dir, run+".progress"))
+			require.NoError(t, err)
+			want, err := os.ReadFile(filepath.Join(dir, name+".interrupted"))
+			require.NoError(t, err)
+			require.Equal(t, want, data)
+			require.NoError(t, store.Archive(t.Context(), uri, req, option))
+			expected := []int64{3, 5, 6}
+			if name == "edges" {
+				expected = []int64{6, 7}
+			}
+			require.Equal(t, expected, reads)
 		}
+		reads = nil
+		require.NoError(t, store.Archive(t.Context(), uri, req, option))
+		require.Empty(t, reads)
 		require.NoError(t, store.Archive(t.Context(), uri, req))
 		attempts, err := os.ReadFile(filepath.Join(dir, run+".parts"))
 		require.NoError(t, err)

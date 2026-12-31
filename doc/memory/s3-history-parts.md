@@ -44,3 +44,119 @@ and requires object read access. Rust still loads source history in memory.
 No checkpoint work was included. The shifted case exercises Rust resuming
 Go, since pinned Go's existing-key logic remains unchanged. No live S3
 bucket or concurrent mutation was tested.
+
+## Persisted S3 iterator handoff
+
+`HistoryProvider::archive_with_progress` accepts an optional `HistoryProgress`
+scoped by the caller to a single upload, like Go's `ArchiveFeatureCatalog`.
+The existing `archive` call supplies no manager. The fixture persists JSON
+in temporary files between processes. Production heartbeat transport and
+persistence remain the caller's responsibility. No extra S3 key is created.
+
+`BatchIdx` is the next zero-based object index. `IteratorState` is standard
+padded base64 of JSON containing `NextEventID` and `FinishedIteration`.
+Go sets the terminal event cursor to zero. This differs from the reader's
+pagination token. The fixture checks byte equality at interruption, then
+uses the Go iterator to resume Rust and checks that Go reads no source
+pages after completion.
+
+A checkpoint has no source identity or content hash. Rust loads the full
+source once per attempt and directly GETs the indicated prefix, checking
+all headers and batches. It resumes HEAD checks beyond that prefix. A
+missing key resets the hint and goes through normal part construction.
+Malformed state falls back to ordinary discovery. A stale four-part hint
+on a single short part causes GETs for 0 and 1, then reconstruction from
+the actual first boundary. Changing TaskId in the first part still fails
+before another PUT. This safety check is specific to the Rust writer.
+
+| Layout | Rust source batches on retry | Rust prefix GETs | Rust remaining HEADs | Go retry MinEventID calls including EOF |
+| --- | ---: | ---: | ---: | --- |
+| 2,2,1 | 5 | 1 | 2 | 3,5,6 |
+| 2,1,1,1,1 | 6 | 4 | 1 | 6,7 |
+
+The Go mock returns the remaining suffix for each successful call, so it
+can return the same batch more than once. Rust saves one or four HEADs
+respectively and saves no source reads. A completed Rust retry checks all
+three or five objects again with GET and zero HEADs. No live storage,
+concurrent mutation, or real activity heartbeat service was exercised.
+
+[Focused run 53051825457](https://github.com/auenkr/temporal-rs/actions/runs/53051825457)
+passed at 771d52f42 with both handoff directions and completed retries.
+
+## Activity heartbeat recovery across worker replacement
+
+[Focused run 53053921859](https://github.com/auenkr/temporal-rs/actions/runs/53053921859)
+passed at 48e431565. `temporal_worker::archival::ArchiveHeartbeat(&ctx)`
+implements `HistoryProgress` for one upload per remote activity. Pass it
+as `Some(&progress)` to `archive_with_progress`. It reads the first
+`json/plain` payload and passes the serialized bytes directly to the
+worker heartbeat channel. Delivery is asynchronous and may be throttled.
+Go uses `archiver.GetHeartbeatArchiveOption()` in the corresponding activity.
+
+The missing production dependency is a scheduled remote archival activity
+with its own activity task token, retry policy, heartbeat timeout and a
+registered handler supplied with the archive request and execution manager.
+Pinned Go `service/history/archival/archiver.go` calls Archive directly
+without a heartbeat option, and Rust `ArchivePlan::write` in
+`temporal-history/src/engine/delete/archival.rs` calls `HistoryProvider::archive`
+from History without an ActivityContext. Neither default path gets heartbeat
+persistence. A local activity has no heartbeat sender. The example registers
+only the eval activity and leaves all production queues and defaults alone.
+
+`evals/s3heartbeat` starts an ephemeral pinned Go Temporal server with a
+random namespace, a separate workflow driver queue and one activity queue
+per direction. The source is a Go mock or Rust in-memory SQLite. S3 runs
+on loopback. The driver observes the exact server heartbeat (BatchIdx 1,
+NextEventID 2, unfinished) and a committed PUT 1 with its response held.
+It kills and reaps the first process before starting the replacement.
+No shared poller or checkpoint file participates. The second attempt gets
+the earlier heartbeat after a six-second heartbeat timeout. Both directions
+began with `HEAD0 PUT0 HEAD1 PUT1`. The remaining calls were
+
+- Go to Rust `GET0 HEAD1 GET1 HEAD2 PUT2` in 8.21 seconds for the case.
+- Rust to Go `HEAD1 HEAD2 PUT2` in 8.21 seconds for the case.
+
+Rust validated both stored blobs against source. Go's first resumed source
+read started at event 2. A separate Go verification compared all three
+objects with its iterator using protobuf equality. The fake rejects duplicate
+PUTs and strips SDK operation queries before indexing objects. An earlier
+fixture incorrectly treated `?x-id=PutObject` as part of the key and missed
+the interruption. This test covers lost upload acknowledgement and heartbeat
+recovery on a live ephemeral server, not a restart of History or the server.
+
+## Direct History retry after S3 commits a part
+
+[Focused run 53054886415](https://github.com/auenkr/temporal-rs/actions/runs/53054886415)
+passed at 9a7fabf61 from 675d8e78d. `evals/s3direct/restart_test.go` exercises
+real History services without an activity worker for archival, a progress
+manager, or a heartbeat. The existing Rust History registration of
+`HistoryProvider` and `ArchivePlan::write` worked without changes. The
+fixture runs the three pairs sequentially with separate disposable PostgreSQL
+database pairs and Go Frontend, Matching and system Worker peers. S3 is a
+loopback HTTP fake. Only History is killed and replaced.
+
+Four 830000-byte signals produce a seven-event closed history in three
+objects. All cases began `HEAD0 PUT0 HEAD1 PUT1`. The fake committed part
+1 and held its response. History was killed and reaped before starting the
+replacement. While down, the same category 5 task ID still joined the live
+execution and current execution, and a run-specific timer insert probe had
+recorded zero retention attempts. A transaction barrier then rejected
+retention until the test saw a replacement attempt, checked the task again,
+decoded the three stored blobs and compared all events with the pre-crash
+live read. Releasing the barrier allowed deletion. The test required SQL
+absence, SkipArchival NotFound and a paginated archived Go Frontend read
+matching the original protobuf history.
+
+| History pair | Task ID within its database | First retry through final upload | Case duration |
+| --- | ---: | --- | ---: |
+| Go to Go | 1048605 | HEAD0 HEAD1 HEAD2 PUT2 | 18.47 s |
+| Go to Rust | 1048594 | HEAD0 GET0 HEAD1 GET1 HEAD2 PUT2 | 18.91 s |
+| Rust to Go | 1048605 | HEAD0 HEAD1 HEAD2 PUT2 | 18.46 s |
+
+Every pair attempted exactly PUTs 0, 1, 2 across the crash and all subsequent
+retention retries. The fake rejects duplicate PUTs and the trace counts
+attempts, including failures. Rust reads each previously committed object to
+validate it. Go only checks existence. Extra validation passes while the SQL
+barrier is active vary with scheduling. These timings include the configured
+retention delay and process startup. This does not cover concurrent writers,
+live S3 or a Rust Frontend reader.

@@ -50,6 +50,9 @@ class Storage(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         key = unquote(urlsplit(self.path).path)[8:]
+        if key.startswith('archive/ns/history/'):
+            with (root / (key.split('/')[-3] + '.heads')).open('a') as log:
+                log.write(key.split('/')[-1])
         run = key.split('/')[-1]
         if not key.startswith("archive/ns/history/") and run not in ('hash-go', 'hash-rust') and not run.startswith('race-'):
             self.send_error(403)
@@ -112,6 +115,14 @@ class Storage(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         args = parse_qs(url.query)
         path = unquote(url.path).rstrip('/')
+        if path.startswith('/bucket/archive/ns/history/'):
+            with (Path(os.environ['ARCHIVE_DIR']) / (path.split('/')[-3] + '.gets')).open('a') as log:
+                log.write(path.split('/')[-1])
+            if path[8:] not in objects:
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b'<Error><Code>NoSuchKey</Code></Error>')
+                return
         if path == '/bucket' and args.get('list-type') == ['2']:
             prefix = args['prefix'][0]
             keys = sorted(key for key in objects if key.startswith(prefix))
