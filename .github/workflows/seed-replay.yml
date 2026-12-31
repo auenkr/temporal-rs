@@ -1,10 +1,12 @@
 name: Seed replication consumer replay
 on:
+  push:
+    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
     inputs:
       scope:
         type: choice
-        options: [routing, concurrent, conflict, durable, recovery, lost, update, open, boundaries]
+        options: [opposed, routing, concurrent, conflict, durable, recovery, lost, update, open, boundaries]
         default: open
 permissions:
   contents: read
@@ -21,7 +23,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      SEED_SCOPE: ${{ inputs.scope || 'routing' }}
+      SEED_SCOPE: ${{ inputs.scope || 'opposed' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -95,10 +97,12 @@ jobs:
           modes=("$SEED_SCOPE")
           if [[ "$SEED_SCOPE" == boundaries ]]; then modes=(pre post); fi
           if [[ "$SEED_SCOPE" == conflict ]]; then modes=(same mixed); fi
-          if [[ "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing ]]; then modes=(stalesame freshsame stale fresh); fi
+          if [[ "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing || "$SEED_SCOPE" == opposed ]]; then modes=(stalesame freshsame stale fresh); fi
           cases=$((4 * ${#modes[@]}))
+          lines=9
+          if [[ "$SEED_SCOPE" == opposed ]]; then lines=10; fi
           destination=5432
-          if [[ "$SEED_SCOPE" == recovery || "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing ]]; then
+          if [[ "$SEED_SCOPE" == recovery || "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing || "$SEED_SCOPE" == opposed ]]; then
             destination=55432
             SEED_PG_ID=$(docker run -d --label "evals=seed-recovery-$GITHUB_RUN_ID" -p 127.0.0.1:55432:5432 -e POSTGRES_USER=temporal -e POSTGRES_PASSWORD=temporal postgres:17.5)
             export SEED_PG_ID
@@ -119,11 +123,11 @@ jobs:
               done
             done
             ../bin/replay.test -test.v -test.timeout=14m -test.run '^TestSeedMatchingReplay$' 2>&1 | tee "$RESULTS/live.log"
-            test "$(wc -l < "$RESULTS/trace")" = "$((11 + 9 * cases))"
+            test "$(wc -l < "$RESULTS/trace")" = "$((11 + lines * cases))"
             test "$(find "$RESULTS" -name '*.ready' | wc -l)" = "$((3 * cases))"
             test "$(grep -c 'redelivered durable ack=5' "$RESULTS/live.log")" = "$cases"
             test "$(grep -c 'final durable ack=10' "$RESULTS/live.log")" = "$cases"
-            if [[ "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing ]]; then
+            if [[ "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing || "$SEED_SCOPE" == opposed ]]; then
               test "$(grep -c 'PostgreSQL restarted system=' "$RESULTS/live.log")" = "$cases"
               test "$(grep -c 'D version=3 payload unchanged before redelivery' "$RESULTS/live.log")" = "$cases"
             fi
@@ -131,20 +135,30 @@ jobs:
               test "$(grep -c 'newer durable ack=5' "$RESULTS/live.log")" = "$cases"
               test "$(grep -c 'newer D sql=4 cache=4 clock=110/1/2 assignment=seed-newer' "$RESULTS/live.log")" = "$cases"
             fi
-            if [[ "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing ]]; then
+            if [[ "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing || "$SEED_SCOPE" == opposed ]]; then
               test "$(grep -c 'overlap durable ack=5' "$RESULTS/live.log")" = "$cases"
               test "$(grep -c 'firstcommit durable ack=5' "$RESULTS/live.log")" = "$cases"
+            fi
+            if [[ "$SEED_SCOPE" == opposed ]]; then
+              for pattern in 'second input clock=100 first input clock=103' 'second input clock=103 first input clock=100' 'recovered route=blue revision=2 clock=103' 'recovered route=green revision=3 clock=103' 'private workflow delivered to green after restart' 'private workflow delivered to blue after restart'; do
+                test "$(grep -c "$pattern" "$RESULTS/live.log")" = "$((cases/2))"
+              done
+              test "$(grep -c 'migration-seed-d sql=5 cache=5 clock=103/4/1' "$RESULTS/trace")" = "$cases"
+            fi
+            if [[ "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing ]]; then
               test "$(grep -c 'first committed clock=103 second input clock=110' "$RESULTS/live.log")" = "$((cases/2))"
               test "$(grep -c 'first committed clock=110 second input clock=103' "$RESULTS/live.log")" = "$((cases/2))"
             fi
             if [[ "$SEED_SCOPE" == routing ]]; then
               test "$(grep -c 'private workflow delivered to green after restart' "$RESULTS/live.log")" = "$cases"
             fi
-            if [[ "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing ]]; then
+            if [[ "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing || "$SEED_SCOPE" == opposed ]]; then
               test "$(grep -c 'final Matching restart D sql=5 cache=5' "$RESULTS/live.log")" = "$cases"
+            fi
+            if [[ "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing ]]; then
               test "$(grep -c 'migration-seed-d sql=5 cache=5 clock=110/1/2' "$RESULTS/trace")" = "$cases"
             fi
-            if [[ "$SEED_SCOPE" == lost || "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing ]]; then
+            if [[ "$SEED_SCOPE" == lost || "$SEED_SCOPE" == durable || "$SEED_SCOPE" == conflict || "$SEED_SCOPE" == concurrent || "$SEED_SCOPE" == routing || "$SEED_SCOPE" == opposed ]]; then
               test "$(grep -c 'committed durable ack=5' "$RESULTS/live.log")" = "$cases"
               test "$(grep -c 'status=committed D version=3 COMMIT reply withheld' "$RESULTS/live.log")" = "$cases"
             fi

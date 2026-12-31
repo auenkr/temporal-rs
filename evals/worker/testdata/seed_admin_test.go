@@ -56,7 +56,7 @@ func TestSeedAdminPostgres(t *testing.T) {
 		task := new(rep.ReplicationTask)
 		require.NoError(t, proto.Unmarshal(raw, task))
 		task.GetTaskQueueUserDataAttributes().NamespaceId = "7d3b1a52-6f0e-4c0b-9d53-0a5f6f1f0a01"
-		if os.Getenv("SEED_SCOPE") == "routing" && id == 9 {
+		if seedRoutingScope() && id == 9 {
 			task.GetTaskQueueUserDataAttributes().UserData = seedRoute(false)
 		}
 		require.NoError(t, q.Publish(ctx, task))
