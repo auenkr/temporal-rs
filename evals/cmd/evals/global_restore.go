@@ -511,6 +511,7 @@ func globalRestore() (err error) {
 	var resetReplay *gapRelay
 	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && (os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-failback" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-lagged") {
 		reverse := &gapRelay{source: standby.conn, adminRounds: make(chan *adminRound)}
+		standby.adminRounds = reverse.adminRounds
 		address, stop, err := reverse.listen()
 		if err != nil {
 			return err

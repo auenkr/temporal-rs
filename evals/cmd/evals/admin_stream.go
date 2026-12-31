@@ -26,6 +26,7 @@ type adminRound struct {
 	done     chan error
 	last     atomic.Int64
 	ack      atomic.Int64
+	winning  *history.History
 }
 
 func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc.ClientConn) error {
@@ -61,6 +62,7 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 			}
 		}
 	}()
+	var held *common.DataBlob
 	for {
 		resp, err := up.Recv()
 		if err == io.EOF && r.ack.Load() > r.last.Load() && r.last.Load() > 0 {
@@ -70,6 +72,48 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 			return fmt.Errorf("stream ended task=%d ack=%d: %w", r.last.Load(), r.ack.Load(), err)
 		}
 		received.Store(true)
+		if r.winning != nil {
+			// Hold the watermark with the start. Deliver both original blobs in
+			// one HistoryV2 task so no transaction opens between the batches.
+			batch := resp.GetMessages()
+			keep := batch.ReplicationTasks[:0]
+			for _, task := range batch.ReplicationTasks {
+				a := task.GetHistoryTaskAttributes()
+				if a.GetWorkflowId() == r.workflow {
+					blobs := a.EventsBatches
+					if a.Events != nil {
+						blobs = []*common.DataBlob{a.Events}
+					}
+					for _, blob := range blobs {
+						var events history.History
+						if err := proto.Unmarshal(blob.Data, &events); err != nil {
+							return err
+						}
+						if held == nil && proto.Equal(&events, &history.History{Events: r.winning.Events[6:7]}) {
+							held = blob
+							continue
+						}
+						if held == nil || !proto.Equal(&events, &history.History{Events: r.winning.Events[7:]}) {
+							return fmt.Errorf("unexpected reverse task: %v", events)
+						}
+						a.Events, a.EventsBatches = nil, []*common.DataBlob{held, blob}
+						held = nil
+						r.last.Store(task.SourceTaskId)
+					}
+					if held != nil {
+						continue
+					}
+				}
+				keep = append(keep, task)
+			}
+			if held != nil {
+				if len(keep) != 0 {
+					return fmt.Errorf("unrelated reverse tasks during hold")
+				}
+				continue
+			}
+			batch.ReplicationTasks = keep
+		}
 		for _, task := range resp.GetMessages().GetReplicationTasks() {
 			a := task.GetHistoryTaskAttributes()
 			if a.GetWorkflowId() != r.workflow {

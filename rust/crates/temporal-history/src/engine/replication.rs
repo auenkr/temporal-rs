@@ -491,6 +491,13 @@ impl WorkflowApi {
                         || (last.event_id >= next && state.last_write_version()? > version)
                     {
                         if !direct
+                            && task.base_execution_info.is_none()
+                            && completion::winning_update(state, &history, &batches)
+                        {
+                            let fork = self.resolve_replication_fork(lease, history, batches, None);
+                            return Box::pin(fork).await;
+                        }
+                        if !direct
                             && !info.reset_run_id.is_empty()
                             && task.base_execution_info.is_none()
                         {

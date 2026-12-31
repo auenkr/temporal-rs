@@ -542,7 +542,26 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					return fmt.Errorf("returned v1 completion: %v", err)
 				}
 				if tail == "update-lagged" {
-					if err := deliverReverse(); err != nil {
+					round := &adminRound{ctx: ctx, workflow: run.WorkflowId, winning: final, ready: make(chan struct{}), done: make(chan error, 1)}
+					select {
+					case standby.adminRounds <- round:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					if err := awaitRestoreFor(local, 45*time.Second, "reverse stream converged", func(call context.Context) error {
+						select {
+						case err := <-round.done:
+							if err != nil {
+								return fmt.Errorf("reverse stream: %w", err)
+							}
+						default:
+						}
+						got, err := fullLocalHistory(call, active.workflow, name, run)
+						if err != nil || !proto.Equal(got, final) || round.last.Load() == 0 || round.ack.Load() <= round.last.Load() {
+							return fmt.Errorf("reverse history count=%d task=%d ack=%d: %v", len(got.GetEvents()), round.last.Load(), round.ack.Load(), err)
+						}
+						return nil
+					}); err != nil {
 						return err
 					}
 					fmt.Println("verified delayed reverse delivery after v11 promotion")

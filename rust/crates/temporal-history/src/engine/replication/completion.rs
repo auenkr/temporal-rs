@@ -3,10 +3,72 @@ use super::*;
 use temporal_persistence::manager::execution::WorkflowEvents;
 use temporal_proto::temporal::api::enums::v1::WorkflowTaskFailedCause;
 use temporal_proto::temporal::api::history::v1::{
-    MarkerRecordedEventAttributes, WorkflowTaskCompletedEventAttributes,
-    WorkflowTaskFailedEventAttributes, WorkflowTaskScheduledEventAttributes,
-    WorkflowTaskStartedEventAttributes,
+    MarkerRecordedEventAttributes, WorkflowExecutionUpdateCompletedEventAttributes,
+    WorkflowTaskCompletedEventAttributes, WorkflowTaskFailedEventAttributes,
+    WorkflowTaskScheduledEventAttributes, WorkflowTaskStartedEventAttributes,
 };
+use temporal_proto::temporal::server::api::persistence::v1::update_info::Value;
+
+// After failback, an atomic start + close from the intervening owner can
+// supersede a lower-version task suffix, never a write by the returned owner.
+pub(super) fn winning_update(
+    state: &MutableState,
+    remote: &VersionHistory,
+    batches: &[Vec<Stored<HistoryEvent>>],
+) -> bool {
+    let [start, finish] = batches else {
+        return false;
+    };
+    let ([started], [done, update, close]) = (start.as_slice(), finish.as_slice()) else {
+        return false;
+    };
+    let info = state.execution_info();
+    let Some(attrs) = WorkflowExecutionUpdateCompletedEventAttributes::get(update) else {
+        return false;
+    };
+    let Some(meta) = &attrs.meta else {
+        return false;
+    };
+    let scheduled = started.event_id - 1;
+    let accepted = scheduled - 1;
+    let pointer = info.update_infos.get(&meta.update_id);
+    state.is_running()
+        && !state.is_paused()
+        && !state.has_started_workflow_task()
+        && state.has_pending_workflow_task()
+        && info.workflow_task_scheduled_event_id == done.event_id + 1
+        && state.next_event_id() == done.event_id + 2
+        && info.reset_run_id.is_empty()
+        && info.base_execution_info.is_none()
+        && info.new_execution_run_id.is_empty()
+        && info.update_count == 1
+        && info.update_infos.len() == 1
+        && accepted > 0
+        && attrs.accepted_event_id == accepted
+        && attrs.outcome.as_ref().is_some_and(|o| o.value.is_some())
+        && !meta.update_id.is_empty()
+        && matches!(
+            pointer.and_then(|u| u.value.as_ref()),
+            Some(Value::Acceptance(a)) if a.event_id == accepted
+        )
+        && remote.items.len() == 2
+        && remote.items[0].event_id == scheduled
+        && remote.items[0].version < started.version
+        && remote.items[1] == version_history::item(close.event_id, started.version)
+        && batches.iter().flatten().all(|e| e.task_id > 0)
+        && started.event_type() == EventType::WorkflowTaskStarted
+        && WorkflowTaskStartedEventAttributes::get(started)
+            .is_some_and(|a| a.scheduled_event_id == scheduled)
+        && done.event_type() == EventType::WorkflowTaskCompleted
+        && WorkflowTaskCompletedEventAttributes::get(done).is_some_and(|a| {
+            a.scheduled_event_id == scheduled && a.started_event_id == started.event_id
+        })
+        && update.event_type() == EventType::WorkflowExecutionUpdateCompleted
+        && close.event_type() == EventType::WorkflowExecutionCompleted
+        && WorkflowExecutionCompletedEventAttributes::get(close).is_some_and(|a| {
+            a.workflow_task_completed_event_id == done.event_id && a.new_execution_run_id.is_empty()
+        })
+}
 
 // A marker is internal to its task. Never discard or reapply adjacent external inputs.
 pub(super) fn superseded(events: &[HistoryEvent], batches: &[Vec<Stored<HistoryEvent>>]) -> bool {
