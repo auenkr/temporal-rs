@@ -80,6 +80,10 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		HeartbeatTimeout: durationpb.New(20 * time.Second), StartToCloseTimeout: durationpb.New(time.Minute), ScheduleToCloseTimeout: durationpb.New(100 * time.Second),
 		RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(2 * time.Second), BackoffCoefficient: 1, MaximumAttempts: 2},
 	}
+	if out.lag != nil {
+		// Keep the held response inside a single live stream's idle window.
+		attrs.HeartbeatTimeout = durationpb.New(12 * time.Second)
+	}
 	schedule := &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs}}
 	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: []*command.Command{schedule}}); err != nil {
 		return err
@@ -210,6 +214,7 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 			return fmt.Errorf("replacement progress did not precede delayed ACK")
 		}
 		close(lag.release)
+		fmt.Printf("released old task %d after checkpoint 3 at %v\n", out.last.Load(), progress.LastHeartbeatUpdateTime.AsTime())
 		select {
 		case err := <-out.done:
 			if out.ack.Load() <= out.last.Load() {

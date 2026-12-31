@@ -56,7 +56,10 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 		first := true
 		for {
 			req := new(admin.StreamWorkflowReplicationMessagesRequest)
-			if down.RecvMsg(req) != nil {
+			if err := down.RecvMsg(req); err != nil {
+				if r.lag != nil {
+					fmt.Printf("heartbeat receiver ended: %v\n", err)
+				}
 				cancel()
 				return
 			}
@@ -67,7 +70,10 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 				cancel()
 				return
 			}
-			if up.Send(req) != nil {
+			if err := up.Send(req); err != nil {
+				if r.lag != nil {
+					fmt.Printf("heartbeat ACK %d forwarding failed: %v\n", ack, err)
+				}
 				cancel()
 				return
 			}
@@ -244,6 +250,9 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 		}
 		if err := down.SendMsg(resp); err != nil {
 			return err
+		}
+		if r.lag != nil && r.last.Load() > 0 && len(resp.GetMessages().GetReplicationTasks()) > 0 {
+			fmt.Printf("forwarded delayed heartbeat frame through %d\n", resp.GetMessages().GetExclusiveHighWatermark())
 		}
 	}
 }
