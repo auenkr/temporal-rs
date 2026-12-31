@@ -16,6 +16,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/visibilityservice/v1"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payload"
 	persistencetests "go.temporal.io/server/common/persistence/persistence-tests"
@@ -26,8 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// rustVisibilityManager is the Rust visibility manager behind Go's interface. The CHASM methods are
-// not routed: they need a registry with components.
+// rustVisibilityManager is the Rust visibility manager behind Go's interface.
 type rustVisibilityManager struct {
 	manager.AdminVisibilityManager
 	m rustManager[manager.AdminVisibilityManager]
@@ -77,6 +77,14 @@ func (s *rustVisibilityManager) CountWorkflowExecutions(ctx context.Context, req
 
 func (s *rustVisibilityManager) GetWorkflowExecution(ctx context.Context, request *manager.GetWorkflowExecutionRequest) (*manager.GetWorkflowExecutionResponse, error) {
 	return routed(ctx, s.m, "GetWorkflowExecution", request, manager.AdminVisibilityManager.GetWorkflowExecution)
+}
+
+func (s *rustVisibilityManager) ListChasmExecutions(ctx context.Context, request *visibilityservice.ListChasmExecutionsRequest) (*visibilityservice.ListChasmExecutionsResponse, error) {
+	return routed(ctx, s.m, "ListChasmExecutions", request, manager.AdminVisibilityManager.ListChasmExecutions)
+}
+
+func (s *rustVisibilityManager) CountChasmExecutions(ctx context.Context, request *visibilityservice.CountChasmExecutionsRequest) (*visibilityservice.CountChasmExecutionsResponse, error) {
+	return routed(ctx, s.m, "CountChasmExecutions", request, manager.AdminVisibilityManager.CountChasmExecutions)
 }
 
 func (s *rustVisibilityManager) AdminListExecutions(ctx context.Context, request *adminservice.ListExecutionsRequest) (*adminservice.ListExecutionsResponse, error) {

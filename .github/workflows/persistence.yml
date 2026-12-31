@@ -6,6 +6,10 @@ on:
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
     inputs:
+      mysql_chasm_manager:
+        description: Verify CHASM list and count routing under stale MySQL writes
+        type: boolean
+        default: false
       mysql_chasm_write_order:
         description: Verify MySQL CHASM index matches under out-of-order visibility writes
         type: boolean
@@ -133,7 +137,7 @@ jobs:
           !inputs.queue_ack_contention && !inputs.mysql_queue_ack_ordered && !inputs.queue_ack_rollback &&
           !inputs.visibility_cursor_year && !inputs.visibility_cursor_pgx && !inputs.visibility_close_tie &&
           !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter && !inputs.visibility_keyword_lists &&
-          !inputs.visibility_write_order && !inputs.mysql_chasm_write_order }}
+          !inputs.visibility_write_order && !inputs.mysql_chasm_write_order && !inputs.mysql_chasm_manager }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-persistence temporal-persistence-interop
@@ -141,7 +145,8 @@ jobs:
   suites:
     needs: affected
     if: >-
-      ${{ !cancelled() && (inputs.mysql_chasm_write_order || inputs.visibility_write_order || inputs.visibility_keyword_lists ||
+      ${{ !cancelled() && (inputs.mysql_chasm_manager || inputs.mysql_chasm_write_order ||
+          inputs.visibility_write_order || inputs.visibility_keyword_lists ||
           inputs.visibility_datetime_filter || inputs.visibility_grouped_counts ||
           inputs.visibility_close_tie || inputs.visibility_cursor_pgx || inputs.visibility_cursor_year ||
           inputs.queue_ack_rollback || inputs.mysql_queue_ack_ordered || inputs.queue_ack_contention ||
@@ -153,7 +158,7 @@ jobs:
       fail-fast: false
       matrix:
         database: >-
-          ${{ fromJSON((inputs.mysql_chasm_write_order || inputs.mysql_queue_ack_ordered) && '["mysql"]' ||
+          ${{ fromJSON((inputs.mysql_chasm_manager || inputs.mysql_chasm_write_order || inputs.mysql_queue_ack_ordered) && '["mysql"]' ||
               (inputs.visibility_cursor_pgx || inputs.postgres_queue_ack) && '["postgresql"]' ||
               inputs.other_queue_ack && '["mysql","sqlite"]' || '["postgresql","mysql","sqlite"]') }}
     env:
@@ -182,7 +187,8 @@ jobs:
       - name: Run the suites
         env:
           FOCUSED_TEST: >-
-            ${{ inputs.mysql_chasm_write_order && 'TestRustMySQLChasmWriteOrder' ||
+            ${{ inputs.mysql_chasm_manager && 'TestRustMySQLChasmManager' ||
+                inputs.mysql_chasm_write_order && 'TestRustMySQLChasmWriteOrder' ||
                 inputs.visibility_write_order && 'TestRustVisibilityWriteOrder' ||
                 inputs.visibility_keyword_lists && 'TestRustVisibilityKeywordLists' ||
                 inputs.visibility_datetime_filter && 'TestRustVisibilityDatetimeFilter' ||
