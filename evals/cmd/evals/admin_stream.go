@@ -38,6 +38,7 @@ type adminRound struct {
 	checkpoint  bool
 	scheduleRun atomic.Pointer[common.WorkflowExecution]
 	branchStart bool
+	continueRun atomic.Pointer[common.WorkflowExecution]
 	lag         *heartbeatLag
 	tip         atomic.Int64
 	stopAtStart bool
@@ -240,6 +241,13 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 				}
 				for _, event := range events.Events {
 					fmt.Printf("Admin stream task=%d event=%d type=%v\n", task.SourceTaskId, event.EventId, event.EventType)
+					if run := r.continueRun.Load(); run != nil && event.EventId == 5 {
+						next := event.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+						if a.GetRunId() != run.RunId || event.Version != 1 || next == "" || next != a.GetNewRunId() || a.GetNewRunEvents() == nil {
+							return fmt.Errorf("unexpected continuation task=%d next=%s linked=%s", task.SourceTaskId, next, a.GetNewRunId())
+						}
+						r.last.Store(task.SourceTaskId)
+					}
 					if r.branchStart && event.EventId == 1 {
 						if r.lag != nil {
 							select {

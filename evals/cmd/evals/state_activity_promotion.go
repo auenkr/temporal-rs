@@ -33,8 +33,12 @@ func standbyHeartbeatSQL(ctx context.Context, query string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+func continuationGate() bool {
+	return os.Getenv("SNAPSHOT_TOKEN_CASE") == "continue-commit" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "continue-rollback"
+}
+
 func commitGate() bool {
-	return os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "branch-commit"
+	return os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "branch-commit" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "continue-commit"
 }
 
 func installWriteGate(ctx context.Context, trigger string) error {
@@ -196,7 +200,7 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		out.lag = &heartbeatLag{release: make(chan struct{})}
 	}
 	blocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-blocked"
-	evicted := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-evicted" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-inflight" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit"
+	evicted := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-evicted" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-inflight" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit" || continuationGate()
 	historyBlocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-blocked" || evicted
 	streamCtx, disconnect := context.WithCancel(ctx)
 	defer disconnect()
@@ -282,7 +286,11 @@ FROM ident`, run.RunId, run.WorkflowId)
 		return nil
 	}
 	if historyBlocked {
-		out.scheduleRun.Store(run)
+		if continuationGate() {
+			out.continueRun.Store(run)
+		} else {
+			out.scheduleRun.Store(run)
+		}
 		if err := installWriteGate(ctx, fmt.Sprintf("INSERT ON history_node FOR EACH ROW WHEN (NEW.node_id = 4 AND NEW.tree_id = decode(replace('%s','-',''),'hex'))", run.RunId)); err != nil {
 			return err
 		}
@@ -314,6 +322,11 @@ FROM ident`, run.RunId, run.WorkflowId)
 		attrs.HeartbeatTimeout = durationpb.New(40 * time.Second)
 	}
 	schedule := &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs}}
+	if continuationGate() {
+		schedule = &command.Command{CommandType: enums.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION, Attributes: &command.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+			ContinueAsNewWorkflowExecutionCommandAttributes: &command.ContinueAsNewWorkflowExecutionCommandAttributes{WorkflowType: req.WorkflowType, TaskQueue: req.TaskQueue, Input: successorInput(), WorkflowTaskTimeout: req.WorkflowTaskTimeout},
+		}}
+	}
 	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: []*command.Command{schedule}}); err != nil {
 		return err
 	}
@@ -334,6 +347,79 @@ FROM ident`, run.RunId, run.WorkflowId)
 			commit := commitGate()
 			if err := drainHistoryWrite(ctx, oldRange, owner, run, read); err != nil {
 				return err
+			}
+			if continuationGate() {
+				first, err := fullLocalHistory(ctx, active.workflow, name, run)
+				if err != nil || len(first.GetEvents()) != 5 {
+					return fmt.Errorf("source predecessor: %v %v", first, err)
+				}
+				nextID := first.Events[4].GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+				if nextID == "" || nextID == run.RunId {
+					return fmt.Errorf("invalid successor %q", nextID)
+				}
+				next := &common.WorkflowExecution{WorkflowId: run.WorkflowId, RunId: nextID}
+				second, err := fullLocalHistory(ctx, active.workflow, name, next)
+				if err != nil || len(second.GetEvents()) != 2 || second.Events[0].GetWorkflowExecutionStartedEventAttributes().GetContinuedExecutionRunId() != run.RunId {
+					return fmt.Errorf("source successor: %v %v", second, err)
+				}
+				query := fmt.Sprintf(`WITH ids AS (SELECT decode(replace('%s','-',''),'hex') AS prev, decode(replace('%s','-',''),'hex') AS succ)
+SELECT (SELECT count(*) FROM history_node WHERE tree_id=prev AND node_id=4),
+ (SELECT count(*) FROM history_tree WHERE tree_id=succ),
+ (SELECT count(*) FROM history_node WHERE tree_id=succ),
+ (SELECT next_event_id FROM executions WHERE run_id=prev),
+ (SELECT count(*) FROM executions WHERE run_id=succ AND next_event_id=3),
+ (SELECT CASE run_id WHEN prev THEN 'old' WHEN succ THEN 'new' ELSE 'other' END FROM current_executions WHERE workflow_id='%s'),
+ (SELECT deadlocks FROM pg_stat_database WHERE datname=current_database())
+FROM ids`, run.RunId, nextID, run.WorkflowId)
+				const published = "1|1|1|6|1|new|0"
+				before := "0|0|0|4|0|old|0"
+				if commit && os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+					before = published
+				}
+				if err := awaitRestoreFor(ctx, 20*time.Second, "continuation takeover", func(call context.Context) error {
+					if _, err := read(call, owner, run); err != nil {
+						return err
+					}
+					current, err := standbyRange(call)
+					if err != nil || current <= oldRange {
+						return fmt.Errorf("range %d -> %d: %v", oldRange, current, err)
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+				rows, err := standbyHeartbeatSQL(ctx, query)
+				fmt.Printf("continuation before replay rows=%s task=%d ack=%d\n", rows, out.last.Load(), out.ack.Load())
+				if err != nil || rows != before || out.ack.Load() != 0 {
+					return fmt.Errorf("unexpected continuation state %s: %v", rows, err)
+				}
+				replay := &adminRound{ctx: ctx, workflow: run.WorkflowId, ready: make(chan struct{}), done: make(chan error, 1)}
+				replay.continueRun.Store(run)
+				if err := open(relay.adminRounds, replay); err != nil {
+					return err
+				}
+				select {
+				case err := <-replay.done:
+					if out.last.Load() <= 0 || replay.last.Load() != out.last.Load() || replay.ack.Load() <= replay.last.Load() {
+						return fmt.Errorf("continuation replay task=%d ack=%d: %v", replay.last.Load(), replay.ack.Load(), err)
+					}
+				case <-time.After(15 * time.Second):
+					return fmt.Errorf("missing continuation ACK")
+				}
+				after, err := standbyHeartbeatSQL(ctx, query)
+				fmt.Printf("continuation replay rows=%s task=%d ack=%d\n", after, replay.last.Load(), replay.ack.Load())
+				if err != nil || after != published {
+					return fmt.Errorf("partial or duplicate continuation: %s %v", after, err)
+				}
+				got, err := fullLocalHistory(ctx, standby.workflow, name, run)
+				if err != nil || !proto.Equal(got, first) {
+					return fmt.Errorf("replayed predecessor: %v %v", got, err)
+				}
+				got, err = fullLocalHistory(ctx, standby.workflow, name, next)
+				if err != nil || !proto.Equal(got, second) {
+					return fmt.Errorf("replayed successor: %v %v", got, err)
+				}
+				return nil
 			}
 			nodes, err := standbyHeartbeatSQL(ctx, fmt.Sprintf("SELECT count(*) FROM history_node WHERE node_id=4 AND tree_id=decode(replace('%s','-',''),'hex')", run.RunId))
 			wantNodes := "0"

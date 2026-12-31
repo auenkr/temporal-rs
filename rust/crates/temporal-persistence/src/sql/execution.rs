@@ -680,11 +680,15 @@ impl ExecutionStore for SqlExecutionStore {
         // PostgreSQL may still be executing COMMIT when CloseShard returns.
         // Hold the shared range lock through publication of both the history
         // and its mutable-state pointer so a successor sees a coherent prefix.
-        let batches = &request.update_workflow_new_events;
+        // Continue-As-New publishes both histories and switches the current
+        // run in this same transaction. Append the predecessor first.
+        let batches = request
+            .update_workflow_new_events
+            .iter()
+            .chain(&request.new_workflow_new_events);
         if matches!(self.db.dialect(), super::db::Dialect::Postgres)
-            && request.new_workflow_snapshot.is_none()
-            && request.new_workflow_new_events.is_empty()
-            && !batches.is_empty()
+            && (!request.update_workflow_new_events.is_empty()
+                || !request.new_workflow_new_events.is_empty())
         {
             const OP: &str = "UpdateWorkflowExecution";
             let mut tx = self.db.begin(OP).await?;
@@ -701,11 +705,7 @@ impl ExecutionStore for SqlExecutionStore {
             .await;
             return tx.finish(OP, result).await;
         }
-        for batch in request
-            .update_workflow_new_events
-            .iter()
-            .chain(&request.new_workflow_new_events)
-        {
+        for batch in batches {
             self.append_nodes_checked(batch, Some(check_owner)).await?;
         }
         check_owner()?;
