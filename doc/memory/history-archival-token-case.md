@@ -22,3 +22,6 @@ without changing it. The null-index.token fixture selects version 10
 and starts at batch zero. Both readers compare the resulting batches and
 continuation bytes with the original first page. A quoted zero still
 returns InvalidArgument with the corrupted-token message.
+
+[Run 53034931446](https://github.com/auenkr/temporal-rs/actions/runs/53034931446)
+passed at 645e40026 with both cursor fixtures and the quoted-zero control.
