@@ -24,9 +24,14 @@ impl ChasmRegistry for Empty {
 #[tokio::test]
 async fn serve_visibility() {
     let dir = std::path::PathBuf::from(std::env::var_os("NODE_RESULTS").unwrap());
-    let history=std::env::var_os("HISTORY_FRONTEND").is_some();
+    let history = std::env::var_os("HISTORY_FRONTEND").is_some();
     let mut record = testing::namespace(NAMESPACE, CURRENT);
-    record.namespace.info.as_mut().unwrap().id = if history {"07f740a0-f6bb-4157-a30f-22063109b9e6"}else{"bfd5c907-f899-4baf-a7b2-2ab85e623ebd"}.into();
+    record.namespace.info.as_mut().unwrap().id = if history {
+        "07f740a0-f6bb-4157-a30f-22063109b9e6"
+    } else {
+        "bfd5c907-f899-4baf-a7b2-2ab85e623ebd"
+    }
+    .into();
     let registry = testing::Store::new(vec![record]).registry();
     let http = HttpBulkTransport::new(
         reqwest::Client::builder()
@@ -48,7 +53,11 @@ async fn serve_visibility() {
     );
     let params = ManagerParams {
         attributes: SearchAttributeSources {
-            types: Arc::new(if history {TestProvider::Sql}else{TestProvider::Elasticsearch}),
+            types: Arc::new(if history {
+                TestProvider::Sql
+            } else {
+                TestProvider::Elasticsearch
+            }),
             mappers: Arc::new(TestMapperProvider::new(TestMapper::default())),
         },
         namespaces: registry.clone(),
@@ -66,7 +75,12 @@ async fn serve_visibility() {
         secondary_writing_mode: Property::fixed("off".into()),
     };
     let manager = new_workflow_manager(
-        if history {"temporal_visibility_v1_eval_history_rust"}else{"temporal_visibility_v1_eval_list"}.into(),
+        if history {
+            "temporal_visibility_v1_eval_history_rust"
+        } else {
+            "temporal_visibility_v1_eval_list"
+        }
+        .into(),
         processor,
         Duration::from_secs(10).into(),
         http,

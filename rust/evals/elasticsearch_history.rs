@@ -132,13 +132,23 @@ async fn snapshot(run: &Run, stage: &str, task: &Task, client: &reqwest::Client)
     std::fs::write(dir.join(format!("{stage}.json")), data).unwrap();
     std::fs::write(dir.join(format!("{stage}.task")), task.task_id.to_string()).unwrap();
     // An ACK does not make an Elasticsearch write searchable. Refresh only in this fixture.
-    client.post(format!("{NODE}/{INDEX}/_refresh")).send().await.unwrap().error_for_status().unwrap();
-    let pending=dir.join(format!("{stage}.pending"));
-    std::fs::write(&pending,&run.execution.run_id).unwrap();
-    std::fs::rename(pending,dir.join(format!("{stage}.ready"))).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(45),async {
-        while !dir.join(format!("{stage}.verified")).exists(){tokio::time::sleep(std::time::Duration::from_millis(50)).await;}
-    }).await.expect("Frontend did not verify History stage");
+    client
+        .post(format!("{NODE}/{INDEX}/_refresh"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let pending = dir.join(format!("{stage}.pending"));
+    std::fs::write(&pending, &run.execution.run_id).unwrap();
+    std::fs::rename(pending, dir.join(format!("{stage}.ready"))).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        while !dir.join(format!("{stage}.verified")).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Frontend did not verify History stage");
 }
 
 async fn submit(
