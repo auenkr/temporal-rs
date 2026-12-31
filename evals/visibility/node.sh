@@ -48,7 +48,7 @@ for language in go rust; do
 done
 compare_frontends() {
   local label=$1
-  (cd rust && exec env RUST_MIN_STACK=16777216 timeout 300 cargo test --locked -p temporal-frontend --lib \
+  (cd rust && exec env RUST_MIN_STACK=16777216 timeout 420 cargo test --locked -p temporal-frontend --lib \
     workflow_handler::tests::elasticsearch_frontend::serve_visibility -- --exact --nocapture) >results/${label}-rust.log 2>&1 &
   frontend_pid=$!
   for _ in {1..120}; do
@@ -58,7 +58,7 @@ compare_frontends() {
   done
   test -s results/frontend.addr
   export RUST_FRONTEND="$(cat results/frontend.addr)"
-  (cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
+  (cd go && go test -timeout 240s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
     -run '^TestVisibilityFrontendParity$' ./service/frontend | tee ../results/${label}-go.log)
   touch results/frontend.stop
   wait "$frontend_pid"
@@ -72,6 +72,8 @@ pg_history() {
   PGPASSWORD=disposable psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d history_eval "$@"
 }
 pg_history -q -f go/schema/postgresql/v12/temporal/schema.sql
+schema_version=$(ls -d go/schema/postgresql/v12/temporal/versioned/v* | sort -V | tail -1)
+pg_history -c "CREATE TABLE schema_version (version_partition int, db_name text, curr_version text); INSERT INTO schema_version VALUES (0, 'history_eval', '${schema_version##*/v}')"
 (cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-history --lib \
   shard::tests::queues::elasticsearch_history::seed_pending_visibility -- --exact --nocapture | tee ../results/history-seed.log)
 pg_history -Atc 'SELECT task_id FROM visibility_tasks WHERE shard_id=1 ORDER BY task_id' >results/pending.ids
@@ -86,8 +88,8 @@ grep -Fx "$(cat results/start.task)" results/pending.ids
 grep -F "tasks=[$(paste -sd, results/pending.ids | sed 's/,/, /g')]" results/history-rust.log
 echo "PostgreSQL shard reacquired range $seed_range -> $recovered_range, pending visibility tasks 2 -> 0" | tee results/recovery.log
 # A new process must restore the committed checkpoint and advance without redelivery.
-(cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-history --lib \
-  shard::tests::queues::elasticsearch_history::settled_visibility -- --exact --nocapture | tee ../results/history-settled.log)
+(cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-server --test startup \
+  elasticsearch_service::settled -- --exact --nocapture | tee ../results/history-settled.log)
 last_high=$(sed -n 's/^durable visibility checkpoint .* high=\([0-9]*\) .*/\1/p' results/history-rust.log | tail -1)
 test -n "$last_high"
 grep -E "^settled visibility restored=$last_high advanced=[0-9]+ deliveries=0$" results/history-settled.log

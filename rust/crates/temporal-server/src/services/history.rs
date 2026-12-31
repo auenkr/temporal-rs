@@ -120,6 +120,32 @@ struct History {
 }
 
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    assemble(shared,None).await.map(|(service,_)|service)
+}
+
+/// Explicit single-index History wiring for embedders. The caller supplies the
+/// transports and search attribute sources for the configured visibility store.
+pub struct ElasticsearchVisibility {
+    pub processor: temporal_persistence_visibility::elasticsearch::BulkProcessor,
+    pub http: temporal_persistence_visibility::elasticsearch::HttpBulkTransport,
+    pub ack_timeout: temporal_common::go::Duration,
+    pub attributes: temporal_persistence_visibility::store::SearchAttributeSources,
+}
+
+/// The normal History lifecycle owns the queue, schedulers and visibility manager.
+/// The returned controller allows the embedder to observe acquisition and drain.
+pub async fn build_with_elasticsearch(shared:&Shared,target:ElasticsearchVisibility)->Result<(Box<dyn Service>,Arc<ShardController>),String>{
+    let persistence=&shared.config.persistence;
+    let store=persistence.data_stores.get(&persistence.visibility_store).ok_or("missing visibility store")?;
+    let es=store.elasticsearch.as_ref().ok_or("History Elasticsearch requires an Elasticsearch visibility store")?;
+    if store.sql.is_some() || store.cassandra.is_some() || store.custom_data_store_config.is_some() || !persistence.secondary_visibility_store.is_empty() || !es.secondary_visibility_index().is_empty(){
+        return Err("History Elasticsearch requires a single Elasticsearch visibility store".into());
+    }
+    es.validate().map_err(|e|e.to_string())?;
+    assemble(shared,Some((es.visibility_index(),target))).await
+}
+
+async fn assemble(shared:&Shared,target:Option<(&str,ElasticsearchVisibility)>)->Result<(Box<dyn Service>,Arc<ShardController>),String>{
     let resolver = shared
         .monitor
         .resolver(ServiceName::History)
@@ -140,7 +166,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     };
     // Each shard has its own lock table. Allow concurrent current/run locks.
     let capacity = (capacity / i64::from(count)).max(if bytes { 1024 * 1024 } else { 2 });
-    let (visibility, translator) = background::visibility(shared).await?;
+    let (visibility, translator) = background::visibility(shared,target).await?;
     let search = Arc::new(temporal_history::engine::HistorySearchAttributes::new(
         dynamic,
         translator,
@@ -371,7 +397,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         .add_service(
             Rpc::from_arc(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip),
         );
-    Ok(Box::new(History {
+    Ok((Box::new(History {
         replication: replication::Receiver {
             writer,
             clients: shared.clients.clone(),
@@ -383,10 +409,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         schedulers,
         visibility,
         monitor: shared.monitor.clone(),
-        controller,
+        controller:controller.clone(),
         health,
         routes,
-    }))
+    }),controller))
 }
 
 #[async_trait]

@@ -65,7 +65,7 @@ func TestVisibilityFrontendParity(t *testing.T) {
 		return api.NewWorkflowServiceClient(conn)
 	}
 	g, r := client(l.Addr().String()), client(os.Getenv("RUST_FRONTEND"))
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	if history {
 		verifyHistoryStages(t, ctx, g, r)
@@ -118,10 +118,10 @@ func TestVisibilityFrontendParity(t *testing.T) {
 	}
 }
 
-// Run the actual History queue fixture once. Each stage waits for both readers.
+// Run the actual History service once. Each stage waits for both readers.
 func verifyHistoryStages(t *testing.T, ctx context.Context, g, r api.WorkflowServiceClient) {
 	dir := os.Getenv("NODE_RESULTS")
-	cmd := exec.CommandContext(ctx, "cargo", "test", "--locked", "-p", "temporal-history", "--lib", "shard::tests::queues::elasticsearch_history::elasticsearch_history_path", "--", "--exact", "--nocapture")
+	cmd := exec.CommandContext(ctx, "cargo", "test", "--locked", "-p", "temporal-server", "--test", "startup", "elasticsearch_service::recover", "--", "--exact", "--nocapture")
 	cmd.Dir = filepath.Join(dir, "..", "rust")
 	cmd.Env = append(os.Environ(), "RUST_MIN_STACK=16777216")
 	logFile, err := os.Create(filepath.Join(dir, "history-rust.log"))
