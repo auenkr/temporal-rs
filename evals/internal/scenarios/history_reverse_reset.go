@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -121,6 +122,26 @@ func prepareReverseReset(ctx context.Context, env *Env, reverse func(string, str
 		}
 		fmt.Printf("reverse retention port=%s rows=%s\n", port, rows)
 		return func() error {
+			// Go rejects a missing branch before looking up the deleted run,
+			// but an explicit run mismatch takes precedence over both.
+			cursor := &tokenspb.HistoryContinuation{}
+			if err := proto.Unmarshal(prefix, cursor); err != nil {
+				return err
+			}
+			cursor.BranchToken = nil
+			missingBranch, err := proto.Marshal(cursor)
+			if err != nil {
+				return err
+			}
+			for _, check := range []struct{ run, message string }{
+				{"", "Invalid NextPageToken."},
+				{old, "Invalid NextPageToken."},
+				{fork, "RunId in the request does not match the NextPageToken."},
+			} {
+				if _, err := reverse(id, check.run, 1, missingBranch); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != check.message {
+					return fmt.Errorf("missing branch expected InvalidArgument %q, got %v", check.message, err)
+				}
+			}
 			want := fmt.Sprintf("workflow execution not found for workflow ID %q and run ID %q", id, old)
 			for _, check := range []struct {
 				run   string

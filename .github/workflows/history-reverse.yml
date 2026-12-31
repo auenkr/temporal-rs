@@ -15,4 +15,4 @@ jobs:
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_reverse
-      reverse_mysql: ${{ inputs.mysql || github.ref_name == 't3/appointy-history-reverse-pagination' }}
+      reverse_mysql: ${{ inputs.mysql || false }}

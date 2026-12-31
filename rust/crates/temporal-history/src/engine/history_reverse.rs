@@ -17,15 +17,6 @@ fn is_same_branch(a: &[u8], b: &[u8]) -> bool {
 impl WorkflowApi {
     /// `ValidateBranchTokenForExecution`: the branch to read for the token of a page.
     fn page_branch(&self, current: Vec<u8>, requested: &[u8]) -> Result<Vec<u8>> {
-        if !keys::ENABLE_PAGINATION_TOKEN_BRANCH_VALIDATION
-            .get(&self.dynamic)
-            .get()
-        {
-            return Ok(requested.to_vec());
-        }
-        if requested.is_empty() {
-            return Err(Error::invalid_argument("Invalid NextPageToken."));
-        }
         if current == requested {
             return Ok(current);
         }
@@ -58,11 +49,19 @@ impl WorkflowApi {
         let is_first_page = req.next_page_token.is_empty();
         let mut token = HistoryContinuation::decode(&req.next_page_token[..])
             .map_err(|_| Error::invalid_argument("Invalid NextPageToken."))?;
+        let validate_branch = !is_first_page
+            && keys::ENABLE_PAGINATION_TOKEN_BRANCH_VALIDATION
+                .get(&self.dynamic)
+                .get();
         if !is_first_page {
             if !key.run_id.is_empty() && key.run_id != token.run_id {
                 return Err(Error::invalid_argument(
                     "RunId in the request does not match the NextPageToken.",
                 ));
+            }
+            // Go checks the run mismatch first, then the branch before loading mutable state.
+            if validate_branch && token.branch_token.is_empty() {
+                return Err(Error::invalid_argument("Invalid NextPageToken."));
             }
             key.run_id.clone_from(&token.run_id);
         }
@@ -93,11 +92,13 @@ impl WorkflowApi {
                 ..Default::default()
             };
             (current, last_transaction)
-        } else {
+        } else if validate_branch {
             let branch = self.page_branch(current, &token.branch_token)?;
             token.branch_token = branch.clone().into();
             // The token of the page has it.
             (branch, 0)
+        } else {
+            (token.branch_token.to_vec(), 0)
         };
         let mut page = shard
             .services()

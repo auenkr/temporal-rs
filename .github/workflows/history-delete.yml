@@ -368,6 +368,10 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
+          if [[ "$EVALS_SCENARIO" == history_reverse ]]; then
+            rustfmt --edition 2024 --check crates/temporal-history/src/engine/history_reverse.rs
+            test -z "$(gofmt -l ../evals/internal/scenarios/history_reverse*.go)"
+          fi
           if [[ "$MATCHING_IMPL" == rust ]]; then rustfmt --edition 2024 --check fixtures/standalone_lost_ack.rs; fi
           cargo build --locked -p temporal-server
       - name: Instrument only the independent Rust callback sender
