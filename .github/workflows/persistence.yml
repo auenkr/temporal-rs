@@ -6,6 +6,10 @@ on:
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
     inputs:
+      visibility_keyword_lists:
+        description: Compare absent, empty and replaced keyword lists across SQL stores
+        type: boolean
+        default: false
       visibility_datetime_filter:
         description: Compare custom datetime filters with Go offsets and missing values
         type: boolean
@@ -120,7 +124,7 @@ jobs:
       ${{ !inputs.selected && !inputs.reset_fences && !inputs.postgres_queue_ack && !inputs.other_queue_ack &&
           !inputs.queue_ack_contention && !inputs.mysql_queue_ack_ordered && !inputs.queue_ack_rollback &&
           !inputs.visibility_cursor_year && !inputs.visibility_cursor_pgx && !inputs.visibility_close_tie &&
-          !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter }}
+          !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter && !inputs.visibility_keyword_lists }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-persistence temporal-persistence-interop
@@ -128,7 +132,7 @@ jobs:
   suites:
     needs: affected
     if: >-
-      ${{ !cancelled() && (inputs.visibility_datetime_filter || inputs.visibility_grouped_counts ||
+      ${{ !cancelled() && (inputs.visibility_keyword_lists || inputs.visibility_datetime_filter || inputs.visibility_grouped_counts ||
           inputs.visibility_close_tie || inputs.visibility_cursor_pgx || inputs.visibility_cursor_year ||
           inputs.queue_ack_rollback || inputs.mysql_queue_ack_ordered || inputs.queue_ack_contention ||
           inputs.postgres_queue_ack || inputs.other_queue_ack || inputs.selected || needs.affected.outputs.run == 'true') }}
@@ -165,7 +169,8 @@ jobs:
       - name: Run the suites
         env:
           FOCUSED_TEST: >-
-            ${{ inputs.visibility_datetime_filter && 'TestRustVisibilityDatetimeFilter' ||
+            ${{ inputs.visibility_keyword_lists && 'TestRustVisibilityKeywordLists' ||
+                inputs.visibility_datetime_filter && 'TestRustVisibilityDatetimeFilter' ||
                 inputs.visibility_grouped_counts && 'TestRustVisibilityGroupedCounts' ||
                 inputs.visibility_close_tie && 'TestRustVisibilityCloseTie' ||
                 inputs.visibility_cursor_pgx && 'TestRustVisibilityCursorYearPGX' ||
