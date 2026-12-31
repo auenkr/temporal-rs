@@ -2,6 +2,9 @@ package frontend
 
 import (
 	"context"
+    "os/exec"
+    "path/filepath"
+    enums "go.temporal.io/api/enums/v1"
 	"github.com/stretchr/testify/require"
 	api "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -28,14 +31,17 @@ import (
 
 func TestVisibilityFrontendParity(t *testing.T) {
 	const ns = "test-namespace"
+    history:=os.Getenv("HISTORY_FRONTEND")!=""
+    id:=namespace.ID("bfd5c907-f899-4baf-a7b2-2ab85e623ebd");index:="temporal_visibility_v1_eval_list";provider:=searchattribute.NewTestEsProvider()
+    if history{id="07f740a0-f6bb-4157-a30f-22063109b9e6";index="temporal_visibility_v1_eval_history_rust";provider=searchattribute.NewTestProvider()}
 	reg := namespace.NewMockRegistry(gomock.NewController(t))
-	reg.EXPECT().GetNamespaceID(namespace.Name(ns)).Return(namespace.ID("bfd5c907-f899-4baf-a7b2-2ab85e623ebd"), nil).AnyTimes()
+	reg.EXPECT().GetNamespaceID(namespace.Name(ns)).Return(id, nil).AnyTimes()
 	base, err := url.Parse("http://127.0.0.1:19200")
 	require.NoError(t, err)
-	cfg := &esconfig.Config{URL: *base, Version: "v8", Indices: map[string]string{esconfig.VisibilityAppName: "temporal_visibility_v1_eval_list"}}
+	cfg := &esconfig.Config{URL: *base, Version: "v8", Indices: map[string]string{esconfig.VisibilityAppName: index}}
 	mapper := searchattribute.NewTestMapperProvider(&searchattribute.TestMapper{})
 	logger := log.NewNoopLogger()
-	es, err := elasticsearch.NewVisibilityStore(cfg, nil, searchattribute.NewTestEsProvider(), mapper, reg, nil, dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false), dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true), metrics.NoopMetricsHandler, logger)
+	es, err := elasticsearch.NewVisibilityStore(cfg, nil, provider, mapper, reg, nil, dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false), dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true), metrics.NoopMetricsHandler, logger)
 	require.NoError(t, err)
 	m := visibility.NewEvalManager(es, logger, mapper, reg, nil)
 	defer m.Close()
@@ -55,6 +61,7 @@ func TestVisibilityFrontendParity(t *testing.T) {
 	g, r := client(l.Addr().String()), client(os.Getenv("RUST_FRONTEND"))
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+    if history {verifyHistoryStages(t,ctx,g,r);return}
 	for _, tc := range []struct{ q, ids string }{{"", "cbaedf"}, {"ORDER BY AliasForCustomIntField ASC", "abcdef"}, {"AliasForCustomKeywordField = 'red'", "bdf"}, {"RunId = 'absent'", ""}} {
 		req := &api.ListWorkflowExecutionsRequest{Namespace: ns, Query: tc.q, PageSize: 2}
 		ids := ""
@@ -100,4 +107,30 @@ func TestVisibilityFrontendParity(t *testing.T) {
 		_, err := c.CountWorkflowExecutions(ctx, &api.CountWorkflowExecutionsRequest{Namespace: ns, Query: "GROUP BY WorkflowId"})
 		require.Equal(t, codes.InvalidArgument, status.Code(err), err)
 	}
+}
+
+// Run the actual History queue fixture once. Each stage waits for both readers.
+func verifyHistoryStages(t *testing.T,ctx context.Context,g,r api.WorkflowServiceClient){
+ dir:=os.Getenv("NODE_RESULTS")
+ cmd:=exec.CommandContext(ctx,"cargo","test","--locked","-p","temporal-history","--lib","shard::tests::queues::elasticsearch_history::elasticsearch_history_path","--","--exact","--nocapture")
+ cmd.Dir=filepath.Join(dir,"..","rust");cmd.Env=append(os.Environ(),"RUST_MIN_STACK=16777216")
+ logFile,err:=os.Create(filepath.Join(dir,"history-rust.log"));require.NoError(t,err);defer logFile.Close();cmd.Stdout=logFile;cmd.Stderr=logFile
+ require.NoError(t,cmd.Start());done:=make(chan error,1);go func(){done<-cmd.Wait()}()
+ var run string
+ for _,stage:=range []string{"start","upsert","close"}{
+ path:=filepath.Join(dir,stage);for {data,err:=os.ReadFile(path+".ready");if err==nil{if stage=="start"{run=string(data);require.NotEmpty(t,run)};require.Equal(t,run,string(data));break};require.True(t,os.IsNotExist(err));select{case err:=<-done:t.Fatalf("History ended before %s: %v",stage,err);case <-ctx.Done():t.Fatal(ctx.Err());case <-time.After(50*time.Millisecond):}}
+ const filter="WorkflowId = 'wf'"
+ req:=&api.ListWorkflowExecutionsRequest{Namespace:"test-namespace",Query:filter,PageSize:5}
+ a,err:=g.ListWorkflowExecutions(ctx,req);require.NoError(t,err);b,err:=r.ListWorkflowExecutions(ctx,req);require.NoError(t,err);require.True(t,proto.Equal(a,b),"%s Go %v Rust %v",stage,a,b);require.Len(t,a.Executions,1)
+ e:=a.Executions[0];require.Equal(t,run,e.Execution.RunId);require.Equal(t,"wf",e.Execution.WorkflowId)
+ running,blue:=int64(1),int64(0)
+ if stage=="close"{running=0;require.Equal(t,enums.WORKFLOW_EXECUTION_STATUS_COMPLETED,e.Status);require.NotNil(t,e.CloseTime);require.Positive(t,e.HistoryLength)}else{require.Equal(t,enums.WORKFLOW_EXECUTION_STATUS_RUNNING,e.Status);require.Nil(t,e.CloseTime)}
+ attr:=e.GetSearchAttributes().GetIndexedFields()["AliasForKeyword01"]
+ if stage!="start"{blue=1;require.Equal(t,`"blue"`,string(attr.GetData()))}else{require.Nil(t,attr)}
+ for q,want:=range map[string]int64{filter:1,filter+" AND ExecutionStatus = 'Running'":running,filter+" AND ExecutionStatus = 'Completed'":1-running,filter+" AND AliasForKeyword01 = 'blue'":blue,filter+" GROUP BY ExecutionStatus":1}{
+ c:=&api.CountWorkflowExecutionsRequest{Namespace:"test-namespace",Query:q};x,err:=g.CountWorkflowExecutions(ctx,c);require.NoError(t,err);y,err:=r.CountWorkflowExecutions(ctx,c);require.NoError(t,err);require.True(t,proto.Equal(x,y),q);require.Equal(t,want,x.Count,q)
+ }
+ t.Logf("History to both Frontends %s run=%s status=%s blue=%d",stage,run,e.Status,blue);require.NoError(t,os.WriteFile(path+".verified",nil,0600))
+ }
+ require.NoError(t,<-done)
 }

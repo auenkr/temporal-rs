@@ -44,10 +44,31 @@ curl -fsS -X POST "$base/temporal_visibility_v1_eval_*/_refresh" | jq -e '._shar
 curl -fsS "$base/temporal_visibility_v1_eval_*/_count" | jq -e '.count == 0 and ._shards.failed == 0'
 
 for language in go rust; do
-  curl -fsS -X PUT "$base/temporal_visibility_v1_eval_history_$language" | jq -e '.acknowledged'
+  curl -fsS -X PUT "$base/temporal_visibility_v1_eval_history_$language" -H 'Content-Type: application/json' --data-binary '{"mappings":{"properties":{"Keyword01":{"type":"keyword"}}}}' | jq -e '.acknowledged'
 done
-(cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-history --lib \
-  shard::tests::queues::elasticsearch_history::elasticsearch_history_path -- --exact --nocapture)
+compare_frontends() {
+  local label=$1
+  (cd rust && exec env RUST_MIN_STACK=16777216 timeout 300 cargo test --locked -p temporal-frontend --lib \
+    workflow_handler::tests::elasticsearch_frontend::serve_visibility -- --exact --nocapture) >results/${label}-rust.log 2>&1 &
+  frontend_pid=$!
+  for _ in {1..120}; do
+    if [[ -s results/frontend.addr ]]; then break; fi
+    if ! kill -0 "$frontend_pid"; then cat results/${label}-rust.log; exit 1; fi
+    sleep 1
+  done
+  test -s results/frontend.addr
+  export RUST_FRONTEND="$(cat results/frontend.addr)"
+  (cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
+    -run '^TestVisibilityFrontendParity$' ./service/frontend | tee ../results/${label}-go.log)
+  touch results/frontend.stop
+  wait "$frontend_pid"
+  grep -F 'PASS: TestVisibilityFrontendParity' results/${label}-go.log
+  unset frontend_pid
+  mv results/frontend.addr "results/$label.addr.done"
+  mv results/frontend.stop "results/$label.stop.done"
+}
+HISTORY_FRONTEND=1 compare_frontends history-frontend
+grep -F "History to both Frontends close" results/history-frontend-go.log
 test -s results/close.pb
 cp evals/visibility/history.go.inc "go/$pkg/history_eval_test.go"
 (cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
@@ -67,18 +88,4 @@ cp evals/visibility/manager.go.inc go/common/persistence/visibility/es_manager_e
   -run '^TestElasticsearchManagerParity$' ./common/persistence/visibility | tee ../results/manager-go.log)
 grep -F 'PASS: TestElasticsearchManagerParity' results/manager-go.log
 
-(cd rust && exec env RUST_MIN_STACK=16777216 timeout 300 cargo test --locked -p temporal-frontend --lib \
-  workflow_handler::tests::elasticsearch_frontend::serve_visibility -- --exact --nocapture) >results/frontend-rust.log 2>&1 &
-frontend_pid=$!
-for _ in {1..120}; do
-  if [[ -s results/frontend.addr ]]; then break; fi
-  if ! kill -0 "$frontend_pid"; then cat results/frontend-rust.log; exit 1; fi
-  sleep 1
-done
-test -s results/frontend.addr
-export RUST_FRONTEND="$(cat results/frontend.addr)"
-(cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
-  -run '^TestVisibilityFrontendParity$' ./service/frontend | tee ../results/frontend-go.log)
-touch results/frontend.stop
-wait "$frontend_pid"
-grep -F 'PASS: TestVisibilityFrontendParity' results/frontend-go.log
+compare_frontends frontend
