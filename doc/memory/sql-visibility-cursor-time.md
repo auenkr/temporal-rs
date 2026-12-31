@@ -69,3 +69,26 @@ runs `visibilityQueries` over rows whose times had nanoseconds.
   [sql-store-names.md](sql-store-names.md).
 - RunID with invalid UTF-8 or a lone surrogate is an error in Rust. Go replaces it with U+FFFD.
 - A QueryTime that is outside the years 0 to 9999 in UTC is not covered.
+
+## QueryTime crossing a year boundary in UTC
+
+A valid offset timestamp can normalize to year -1 or 10000. Pinned Go
+accepts it on input, then fails JSON serialization only when the page is
+full, including an exactly full last page. A short page succeeds because
+there is no continuation to encode. Rust previously emitted a signed year
+that neither implementation could parse on the next request. PageToken
+serialization now returns a Result and the list store propagates the error.
+Keep this check out of parsing and SQL parameter construction.
+
+Dispatch Persistence with only visibility_cursor_year enabled. The overlay
+TestRustVisibilityCursorYear starts from each store's first row among ten
+Go and Rust writes with tied timestamps. It changes only QueryTime, tries
+both UTC year limits and both overflow directions, and compares page sizes
+3, 9 and 10 with nine rows remaining. Valid continuations cross stores and
+are checked byte for byte against the same ordered result set.
+
+[Run 52935331883](https://github.com/auenkr/temporal-rs/actions/runs/52935331883)
+showed the pinned Go error has no additional Time.MarshalJSON prefix.
+[Run 52935925322](https://github.com/auenkr/temporal-rs/actions/runs/52935925322)
+passed the corrected comparison on PostgreSQL (default plugin), MySQL and
+SQLite at 4a7052b86. No schema change is needed.
