@@ -25,7 +25,7 @@ const captureQuery = "WorkflowType = 'MigrationSeed'"
 
 // The cursor lives only in workflow history. A completed capture is an
 // external effect that must not be reissued when the workflow replays.
-func capturedListing(ctx workflow.Context, ns string) error {
+func capturedListing(ctx workflow.Context, ns string, interrupt bool) error {
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: 15 * time.Second,
 		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
@@ -34,7 +34,14 @@ func capturedListing(ctx workflow.Context, ns string) error {
 	for i, size := range []int32{2, 1, 3, 1000} {
 		req := &wf.ListWorkflowExecutionsRequest{Namespace: ns, Query: captureQuery, PageSize: size, NextPageToken: token}
 		var page listWorkflowsResponse
-		if err := workflow.ExecuteActivity(ctx, "ListWorkflows", req).Get(ctx, &page); err != nil {
+		listCtx := ctx
+		if interrupt && i == 1 {
+			listCtx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+				StartToCloseTimeout: 8 * time.Second, ScheduleToCloseTimeout: 90 * time.Second,
+				RetryPolicy: &temporal.RetryPolicy{InitialInterval: time.Second, MaximumAttempts: 2},
+			})
+		}
+		if err := workflow.ExecuteActivity(listCtx, "ListWorkflows", req).Get(listCtx, &page); err != nil {
 			return err
 		}
 		if len(page.Executions) != []int{2, 1, 3, 0}[i] || (len(page.NextPageToken) == 0) != (i == 3) {
@@ -63,15 +70,16 @@ func TestMigrationHistoryReplay(t *testing.T) {
 	require.Equal(t, "temporal_visibility_business_ids", os.Getenv("VISIBILITY_DBNAME"))
 	var in struct {
 		Namespace, Direction string
-		Resume               bool
+		Resume, Interrupt    bool
 		Expected             []*ExecutionInfo
 	}
 	require.NoError(t, json.NewDecoder(os.Stdin).Decode(&in))
 	require.Regexp(t, `^evals-migration-[0-9a-f-]{36}$`, in.Namespace)
-	require.Contains(t, []string{"go-rust", "rust-go"}, in.Direction)
+	require.Contains(t, []string{"go-rust", "rust-go", "go-go"}, in.Direction)
 	require.Len(t, in.Expected, 6)
 	dir := os.Getenv("LIST_CAPTURE_DIR")
 	require.NotEmpty(t, dir)
+	if in.Interrupt { in.Direction = "retry-" + in.Direction }
 	prefix := filepath.Join(dir, "history-"+in.Direction)
 	id := "listing-" + in.Direction
 	queue := in.Namespace + "-" + id
@@ -85,7 +93,20 @@ func TestMigrationHistoryReplay(t *testing.T) {
 	w := worker.New(cli, queue, worker.Options{DisableEagerActivities: true})
 	w.RegisterWorkflow(capturedListing)
 	a := &activities{frontendClient: cli.WorkflowService()}
-	w.RegisterActivityWithOptions(a.ListWorkflows, activity.RegisterOptions{Name: "ListWorkflows"})
+	w.RegisterActivityWithOptions(func(call context.Context, req *wf.ListWorkflowExecutionsRequest) (*listWorkflowsResponse, error) {
+		page, err := a.ListWorkflows(call, req)
+		if err != nil || !in.Interrupt || req.PageSize != 1 { return page, err }
+		info := activity.GetInfo(call)
+		observed := retryObservation{info.WorkflowExecution.RunID, info.ActivityID, identity, info.Attempt, req.NextPageToken, page}
+		data, err := json.Marshal(observed)
+		if err != nil { return nil, err }
+		if err := os.WriteFile(fmt.Sprintf("%s-attempt-%d.json", prefix, info.Attempt), data, 0600); err != nil { return nil, err }
+		if !in.Resume && info.Attempt == 1 {
+			// Exit inside the activity before the SDK can report this result.
+			os.Exit(73)
+		}
+		return page, nil
+	}, activity.RegisterOptions{Name: "ListWorkflows"})
 	w.RegisterActivityWithOptions(func(_ context.Context, rows []*ExecutionInfo) error {
 		f, err := os.OpenFile(prefix+".jsonl", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 		if err != nil {
@@ -113,7 +134,7 @@ func TestMigrationHistoryReplay(t *testing.T) {
 		return events
 	}
 	if !in.Resume {
-		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue, WorkflowExecutionTimeout: 4 * time.Minute}, capturedListing, in.Namespace)
+		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue, WorkflowExecutionTimeout: 4 * time.Minute}, capturedListing, in.Namespace, in.Interrupt)
 		require.NoError(t, err)
 		runID = run.GetRunID()
 		require.NoError(t, os.WriteFile(prefix+".run", []byte(runID), 0600))
@@ -137,7 +158,7 @@ func TestMigrationHistoryReplay(t *testing.T) {
 		data, err := os.ReadFile(prefix + ".run")
 		require.NoError(t, err)
 		runID = string(data)
-		require.NoError(t, cli.SignalWorkflow(ctx, id, runID, "resume", true))
+		if !in.Interrupt { require.NoError(t, cli.SignalWorkflow(ctx, id, runID, "resume", true)) }
 		require.NoError(t, cli.GetWorkflow(ctx, id, runID).Get(ctx, nil))
 	}
 	events := history()
@@ -148,6 +169,9 @@ func TestMigrationHistoryReplay(t *testing.T) {
 	var cursor []byte
 	var owner, method string
 	var scheduled int64
+	var pageTwoID string
+	var pageTwoCursor []byte
+	var pageTwoResult listWorkflowsResponse
 	var pages, effects, signals, starts int
 	var targets []*ExecutionInfo
 	for _, e := range events {
@@ -171,6 +195,7 @@ func TestMigrationHistoryReplay(t *testing.T) {
 				require.Equal(t, captureQuery, req.Query)
 				require.Equal(t, []int32{2, 1, 3, 1000}[pages], req.PageSize)
 				require.Equal(t, cursor, req.NextPageToken)
+				if pages == 1 { pageTwoID = s.ActivityId; pageTwoCursor = cursor }
 				if pages > 0 {
 					require.Equal(t, 1, signals)
 				}
@@ -180,7 +205,10 @@ func TestMigrationHistoryReplay(t *testing.T) {
 		}
 		if s := e.GetActivityTaskStartedEventAttributes(); s != nil {
 			require.Equal(t, scheduled, s.ScheduledEventId)
-			require.EqualValues(t, 1, s.Attempt)
+			if in.Interrupt && method == "ListWorkflows" && pages == 1 {
+				require.EqualValues(t, 2, s.Attempt)
+				require.Equal(t, enums.TIMEOUT_TYPE_START_TO_CLOSE, s.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
+			} else { require.EqualValues(t, 1, s.Attempt) }
 			if starts == 0 {
 				owner = s.Identity
 				require.NotEmpty(t, owner)
@@ -199,6 +227,7 @@ func TestMigrationHistoryReplay(t *testing.T) {
 			if method == "ListWorkflows" {
 				var page listWorkflowsResponse
 				require.NoError(t, dc.FromPayloads(result.Result, &page))
+				if pages == 1 { pageTwoResult = page }
 				cursor = page.NextPageToken
 				pages++
 				targets = append(targets, page.Executions...)
@@ -231,5 +260,31 @@ func TestMigrationHistoryReplay(t *testing.T) {
 		captured = append(captured, &row)
 	}
 	require.Equal(t, want, captured)
+	if in.Interrupt {
+		if !in.Resume {
+			require.NoError(t, cli.SignalWorkflow(ctx, id, runID, "resume", true))
+			select { case <-ctx.Done(): t.Fatal("worker did not interrupt page two"); case <-time.After(20*time.Second): t.Fatal("page two was not intercepted") }
+		}
+		for attempt, who := range []string{owner, identity} {
+			data, err := os.ReadFile(fmt.Sprintf("%s-attempt-%d.json", prefix, attempt+1)); require.NoError(t,err)
+			var observed retryObservation
+			require.NoError(t,json.Unmarshal(data,&observed))
+			require.Equal(t,runID,observed.Run)
+			require.Equal(t,pageTwoID,observed.ID)
+			require.Equal(t,who,observed.Owner)
+			require.EqualValues(t,attempt+1,observed.Attempt)
+			require.Equal(t,pageTwoCursor,observed.Cursor)
+			require.Equal(t,&pageTwoResult,observed.Result)
+		}
+		t.Logf("Migration retry verified %s run=%s activity=%s attempts=1,2 timeout=start-to-close owner=%s current=%s targets=%d", in.Direction, runID, pageTwoID, owner, identity, len(captured))
+		return
+	}
 	t.Logf("Migration history verified %s resume=%t run=%s owner=%s current=%s pages=%d effects=%d targets=%d", in.Direction, in.Resume, runID, owner, identity, pages, effects, len(captured))
+}
+
+type retryObservation struct {
+    Run, ID, Owner string
+    Attempt int32
+    Cursor []byte
+    Result *listWorkflowsResponse
 }

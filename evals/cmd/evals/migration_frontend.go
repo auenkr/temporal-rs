@@ -315,11 +315,15 @@ func migrationWorkflowReplay(ctx context.Context, ns string, phase int, baseline
 	for _, row := range baseline {
 		expected = append(expected, map[string]string{"business_id": row.id, "run_id": row.run})
 	}
-	for i, direction := range []string{"go-rust", "rust-go"} {
-		if phase != i && phase != i+1 {
-			continue
-		}
-		input, err := json.Marshal(map[string]any{"Namespace": ns, "Direction": direction, "Resume": phase == i+1, "Expected": expected})
+	type stage struct { direction string; resume, interrupt bool }
+	stages := [][]stage{
+		{{"go-go",false,true},{"go-go",true,true},{"go-rust",false,false},{"go-rust",false,true}},
+		{{"go-rust",true,true},{"go-rust",true,false},{"rust-go",false,false},{"rust-go",false,true}},
+		{{"rust-go",true,true},{"rust-go",true,false}},
+	}
+	for _, step := range stages[phase] {
+		direction := step.direction
+		input, err := json.Marshal(map[string]any{"Namespace": ns, "Direction": direction, "Resume": step.resume, "Interrupt": step.interrupt, "Expected": expected})
 		if err != nil {
 			return err
 		}
@@ -328,6 +332,11 @@ func migrationWorkflowReplay(ctx context.Context, ns string, phase int, baseline
 		cmd.Stdin = bytes.NewReader(input)
 		log, err := cmd.CombinedOutput()
 		fmt.Print(string(log))
+		if step.interrupt && !step.resume {
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 73 { return fmt.Errorf("expected page two interruption for %s, got %v",direction,err) }
+			fmt.Printf("Migration page two interrupted %s pid=%d\n", direction,cmd.Process.Pid)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("migration history %s phase %d: %w", direction, phase, err)
 		}

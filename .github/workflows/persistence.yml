@@ -219,6 +219,7 @@ jobs:
             test "$(grep -Fc 'Migration gRPC verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
             test "$(grep -Fc 'Migration activity verified' "$RUNNER_TEMP/business-ids.log")" -eq 2
             test "$(grep -Fc 'Migration history verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
+            test "$(grep -Fc 'Migration retry verified' "$RUNNER_TEMP/business-ids.log")" -eq 3
             exit 0
           fi
           if [[ "$CHASM_STARTUP" == true ]]; then
