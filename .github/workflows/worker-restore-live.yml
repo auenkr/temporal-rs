@@ -2,6 +2,10 @@ name: Scoped restore heartbeat recovery
 on:
   workflow_dispatch:
     inputs:
+      cross_rollover:
+        description: Switch Matching implementation on the second crash (requires paired rollover)
+        type: boolean
+        default: false
       rollover:
         description: Restart the successor with pending work on four partitions (paired only)
         type: boolean
@@ -27,6 +31,7 @@ jobs:
     env:
       RESTORE_PAIRED: ${{ inputs.path == 'matching-replace-paired' }}
       RESTORE_ROLLOVER: ${{ inputs.rollover }}
+      RESTORE_CROSS_ROLLOVER: ${{ inputs.cross_rollover }}
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       SQL_HOST: 127.0.0.1
@@ -60,6 +65,8 @@ jobs:
       RESTORE_TRANSFER: ${{ inputs.path == 'transfer' || inputs.path == 'mixed-transfer' }}
       RESTORE_MIXED: ${{ inputs.path == 'mixed-transfer' }}
     steps:
+      - if: inputs.cross_rollover && !inputs.rollover
+        run: exit 1
       - if: inputs.rollover && inputs.path != 'matching-replace-paired'
         run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
