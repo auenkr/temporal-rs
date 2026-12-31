@@ -1,5 +1,6 @@
 """Relay the rolling SDK connections over an isolated Actions veth pair."""
 import asyncio
+import gzip
 import json
 import os
 import pathlib
@@ -15,7 +16,7 @@ reset_ids = set()
 
 
 async def frames(reader, writer, requests, downstream):
-    """Observe uncompressed h2c on the namespace side of the test relay."""
+    """Observe the fixture's small unary gRPC messages without changing them."""
     sending = writer is not downstream
     port = downstream.get_extra_info("sockname")[1]
     peer = downstream.get_extra_info("peername")[1]
@@ -27,11 +28,15 @@ async def frames(reader, writer, requests, downstream):
         kind = header[3]
         stream = int.from_bytes(header[5:], "big")
         data = await reader.readexactly(size)
-        if sending and kind == 0:
-            match = re.search(rb"(?:reset|track)-[0-9a-f-]{36}", data)
+        if sending and kind == 0 and size >= 5 and int.from_bytes(data[1:5], "big") == size - 5:
+            body = gzip.decompress(data[5:]) if data[0] == 1 else data[5:]
+            match = re.search(rb"(?:reset|track)-[0-9a-f-]{36}", body)
             if match:
                 key = match[0].decode()
-                print("send", key, port, peer, time.time_ns() // 1000, flush=True)
+                workflow = re.search(rb"rolling-[0-9a-f-]{36}-[0-9]{3}", body)
+                run = re.search(rb"[0-9a-f-]{36}", body[workflow.end():])
+                print("send", key, port, peer, time.time_ns() // 1000,
+                      workflow[0].decode(), run[0].decode(), flush=True)
                 if key.startswith("reset-") and key not in reset_ids:
                     requests[stream] = key
         if not sending and kind == 1 and stream in requests:
@@ -117,11 +122,14 @@ def report(root):
 
 def resets(root, rows):
     events = {r["RequestID"]: [] for r in rows}
+    identities = {r["RequestID"]: [r["ID"], r["Run"]] for r in rows}
     assert len(events) == 480
     for line in (root.parents[1] / "relay.log").read_text().splitlines():
         if line.startswith(("send ", "reset ")):
-            action, key, port, peer, stamp = line.split()
+            action, key, port, peer, stamp, *identity = line.split()
             if key in events:
+                if action == "send":
+                    assert identity == identities[key], (key, identity)
                 events[key].append((action, int(port), int(peer), int(stamp)))
     explicit = extra = 0
     for slot, row in enumerate(rows):
