@@ -179,11 +179,9 @@ func TestDeploymentProvider(t *testing.T) {
 	limit := 100
 	if frontend == cluster.Rust {
 		limit = 3
-		base, err := os.ReadFile(os.Getenv("DYNAMIC_CONFIG"))
-		must(err)
 		config := filepath.Join(t.TempDir(), "deployment.yaml")
 		override := fmt.Sprintf("\nmatching.maxVersionsInDeployment:\n  - value: %d\n    constraints:\n      namespace: %s\n", limit, target)
-		must(os.WriteFile(config, append(base, override...), 0600))
+		must(os.WriteFile(config, []byte(override), 0600))
 		t.Setenv("DYNAMIC_CONFIG", config)
 	}
 	env, err := serverEnvironment()

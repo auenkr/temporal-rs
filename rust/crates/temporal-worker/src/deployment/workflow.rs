@@ -90,7 +90,14 @@ fn register_parent_and_version(
         version::run(ctx, input, version, settings, version::Mode::Standard)
     });
     registry.workflow(WORKFLOW_TYPE, move |ctx, input| {
-        run(ctx, input, version, settings.signal_demotion, false, limit.clone())
+        run(
+            ctx,
+            input,
+            version,
+            settings.signal_demotion,
+            false,
+            limit.clone(),
+        )
     });
 }
 
