@@ -3,18 +3,34 @@ package tests
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/namespace"
+	persistencetests "go.temporal.io/server/common/persistence/persistence-tests"
+	"go.temporal.io/server/common/persistence/sql/sqlplugin/postgresql"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"google.golang.org/grpc/status"
 )
 
 func TestRustVisibilityCursorYear(t *testing.T) {
-	s := newRustVisibilitySuite(selectedDatabase(t), allRust)
+	compareVisibilityCursorYear(t, selectedDatabase(t))
+}
+
+func TestRustVisibilityCursorYearPGX(t *testing.T) {
+	if os.Getenv("RUST_STORE_DB") != "postgresql" {
+		t.Skip("PostgreSQL pgx only")
+	}
+	compareVisibilityCursorYear(t, rustDatabase{options: func() *persistencetests.TestBaseOptions {
+		return persistencetests.GetPostgreSQLTestClusterOption(postgresql.PluginNamePGX, nil)
+	}})
+}
+
+func compareVisibilityCursorYear(t *testing.T, db rustDatabase) {
+	s := newRustVisibilitySuite(db, allRust)
 	s.SetT(t)
 	s.SetupSuite()
 	t.Cleanup(s.TearDownSuite)
@@ -29,6 +45,40 @@ func TestRustVisibilityCursorYear(t *testing.T) {
 	all, err := s.goManager.ListWorkflowExecutions(s.ctx, req)
 	require.NoError(t, err)
 	require.Len(t, all.Executions, 10)
+	// Each pair shares both time keys. Only the ascending run ID separates it.
+	for i := 0; i < len(all.Executions); i += 2 {
+		a, b := all.Executions[i], all.Executions[i+1]
+		require.True(t, a.GetStartTime().AsTime().Equal(b.GetStartTime().AsTime()))
+		require.Equal(t, a.GetCloseTime() == nil, b.GetCloseTime() == nil)
+		if a.GetCloseTime() != nil {
+			require.True(t, a.GetCloseTime().AsTime().Equal(b.GetCloseTime().AsTime()))
+		}
+		require.Less(t, a.GetExecution().GetRunId(), b.GetExecution().GetRunId())
+	}
+	// Alternate stores at every boundary, including the empty page following
+	// an exact multiple and a short final page. Bound the walk by the oracle.
+	readers := []manager.VisibilityManager{s.goManager, s.VisibilityMgr}
+	for first := range readers {
+		for _, size := range []int{1, 3} {
+			req := &manager.ListWorkflowExecutionsRequestV2{NamespaceID: ns, PageSize: size}
+			seen := make(map[string]bool)
+			for page, offset := 0, 0; offset <= len(all.Executions); page, offset = page+1, offset+size {
+				got, err := readers[(first+page)%2].ListWorkflowExecutions(s.ctx, req)
+				require.NoError(t, err)
+				n := min(size, len(all.Executions)-offset)
+				require.Len(t, got.Executions, n)
+				for i, row := range got.Executions {
+					requireSameMessage(t, all.Executions[offset+i], row)
+					id := row.GetExecution().GetRunId()
+					require.False(t, seen[id], "duplicate run %s", id)
+					seen[id] = true
+				}
+				require.Equal(t, n == size, len(got.NextPageToken) > 0)
+				req.NextPageToken = got.NextPageToken
+			}
+			require.Len(t, seen, len(all.Executions))
+		}
+	}
 	for _, source := range []manager.VisibilityManager{s.goManager, s.VisibilityMgr} {
 		req := &manager.ListWorkflowExecutionsRequestV2{NamespaceID: ns, PageSize: 1}
 		first, err := source.ListWorkflowExecutions(s.ctx, req)
