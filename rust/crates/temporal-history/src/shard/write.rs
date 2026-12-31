@@ -387,7 +387,17 @@ impl ShardImpl {
             request.shard_id = shard.id;
             request.range_id = write.range_id;
             let manager = &shard.services.execution_manager;
-            let result = with_timeout(manager.update_workflow_execution(&mut request)).await;
+            // Detached writes outlive their stream. Fence new attempts after
+            // eviction without cancelling a store call already in progress.
+            let check_owner = || {
+                if super::ShardContext::is_valid(shard.as_ref()) {
+                    Ok(())
+                } else {
+                    Err(shard.closed_error())
+                }
+            };
+            let update = manager.update_workflow_execution_guarded(&mut request, check_owner);
+            let result = with_timeout(update).await;
             let mut tasks = vec![&request.update_workflow_mutation.tasks];
             tasks.extend(request.new_workflow_snapshot.iter().map(|new| &new.tasks));
             let response = write.finish(result, &tasks).await?;
