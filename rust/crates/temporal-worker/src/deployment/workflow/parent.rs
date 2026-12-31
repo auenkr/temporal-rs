@@ -58,19 +58,28 @@ async fn poll(
 ) -> Result<Option<Payloads>, Error> {
     let _guard = acquire(ctx, state).await?;
     let key = versions::to_string_v31(args.version.as_ref());
+    let created = to_proto_timestamp(ctx.now());
+    let capacity = {
+        let s = read(state);
+        validate_poll(&s, name, &args)?;
+        if s.data.versions.contains_key(&key) {
+            None
+        } else {
+            let limit = s.max_versions(ctx)?;
+            (s.data.versions.len() as i64 >= limit).then_some(limit)
+        }
+    };
+    if let Some(limit) = capacity {
+        evict(ctx, state, name, &key, limit).await?;
+    }
     let request = {
         let mut s = read(state);
-        validate_poll(&s, name, &args)?;
         if !s.data.versions.contains_key(&key) {
-            let limit = s.max_versions(ctx)?;
-            if s.data.versions.len() as i64 >= limit {
-                return Err(unsupported());
-            }
             s.data.versions.insert(
                 key.clone(),
                 WorkerDeploymentVersionSummary {
                     version: key.clone(),
-                    create_time: Some(to_proto_timestamp(ctx.now())),
+                    create_time: Some(created),
                     status: Status::Inactive as i32,
                     ..Default::default()
                 },
@@ -593,6 +602,62 @@ async fn delete(
         ));
     }
     let _guard = acquire(ctx, state).await?;
+    delete_locked(ctx, state, name, args).await
+}
+
+// Registration already holds the update lock. Keep it across the delete and
+// replacement so a concurrent routing change cannot invalidate the selection.
+pub(super) async fn evict(
+    ctx: &Context,
+    state: &Shared,
+    name: &str,
+    incoming: &str,
+    limit: i64,
+) -> Result<(), Error> {
+    let mut candidates = {
+        let s = read(state);
+        if !s.scoped.as_ref().is_some_and(|settings| settings.eviction) {
+            return Err(unsupported());
+        }
+        s.data
+            .versions
+            .iter()
+            .map(|(key, summary)| {
+                let time = summary.create_time.map(|t| (t.seconds, t.nanos));
+                (time, key.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    candidates.sort();
+    for (_, version) in candidates {
+        if ctx.is_canceled() {
+            return Err(Error::canceled(None));
+        }
+        let args = DeleteVersionArgs {
+            version,
+            identity: "try-delete-for-add-version".into(),
+            server_delete: true,
+            ..Default::default()
+        };
+        if delete_locked(ctx, state, name, args).await.is_ok() {
+            return Ok(());
+        }
+    }
+    Err(Error::application(
+        format!(
+            "cannot add version {incoming} since maximum number of versions ({limit}) have been registered in the deployment"
+        ),
+        "errTooManyVersions",
+        false,
+    ))
+}
+
+async fn delete_locked(
+    ctx: &Context,
+    state: &Shared,
+    name: &str,
+    args: DeleteVersionArgs,
+) -> Result<Option<Payloads>, Error> {
     validate_delete(&read(state), &args)?;
     let version = versions::external_from_string_v31(&args.version).ok_or_else(unsupported)?;
     let seed = format!(

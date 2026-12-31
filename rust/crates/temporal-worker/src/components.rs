@@ -325,7 +325,10 @@ impl NamespaceRuntime for Components {
                             let scope = namespace.name().to_owned();
                             workflow::register_scoped(
                                 &mut registry,
-                                Arc::new(move || limit.value(&scope)),
+                                workflow::ScopedSettings {
+                                    limit: Arc::new(move || limit.value(&scope)),
+                                    eviction: self.deployment_deletion,
+                                },
                             );
                             workflow::reads::register_discovery(
                                 &mut registry,

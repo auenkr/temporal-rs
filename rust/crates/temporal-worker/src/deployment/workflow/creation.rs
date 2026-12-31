@@ -143,13 +143,9 @@ async fn create(ctx: &Context, state: &Shared, name: &str, args: Create) -> Resu
         }
     }
     let limit = read(state).max_versions(ctx)?;
-    let supported = {
-        let s = read(state);
-        (s.data.versions.len() as i64) < limit && (args.compute_config.is_none() || s.provisioning)
-    };
-    if !supported {
+    if args.compute_config.is_some() && !read(state).provisioning {
         return Err(Error::application(
-            "version eviction and compute controllers are not implemented",
+            "compute controllers are not implemented",
             "Unimplemented",
             true,
         ));
@@ -163,6 +159,12 @@ async fn create(ctx: &Context, state: &Shared, name: &str, args: Create) -> Resu
             )
         })?
         .ok_or_else(|| Error::application("invalid version string", "InvalidArgument", false))?;
+    if read(state).data.versions.len() as i64 >= limit {
+        if version.deployment_name != name || version.build_id.is_empty() {
+            return Err(Error::application("invalid version", "InvalidArgument", true));
+        }
+        parent::evict(ctx, state, name, &args.version, limit).await?;
+    }
     let controller = args
         .compute_config
         .map(|config| UpdateWorkerControllerInstanceInput {

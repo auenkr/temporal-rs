@@ -62,13 +62,17 @@ const DEFAULT_DRAINAGE: DrainageSettings = DrainageSettings {
     refresh_ns: || 300_000_000_000,
 };
 
-type VersionLimit = Arc<dyn Fn() -> i64 + Send + Sync>;
+#[derive(Clone)]
+pub(crate) struct ScopedSettings {
+    pub limit: Arc<dyn Fn() -> i64 + Send + Sync>,
+    pub eviction: bool,
+}
 
 pub fn register(registry: &mut Registry, version: fn() -> i64) {
     register_with_drainage(registry, version, DEFAULT_DRAINAGE);
 }
 
-pub(crate) fn register_scoped(registry: &mut Registry, limit: VersionLimit) {
+pub(crate) fn register_scoped(registry: &mut Registry, limit: ScopedSettings) {
     register_parent_and_version(registry, || 2, DEFAULT_DRAINAGE, Some(limit));
 }
 
@@ -84,7 +88,7 @@ fn register_parent_and_version(
     registry: &mut Registry,
     version: fn() -> i64,
     settings: DrainageSettings,
-    limit: Option<VersionLimit>,
+    limit: Option<ScopedSettings>,
 ) {
     registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| {
         version::run(ctx, input, version, settings, version::Mode::Standard)
@@ -135,7 +139,7 @@ struct State {
     revision: i64,
     signal_demotion: bool,
     provisioning: bool,
-    version_limit: Option<VersionLimit>,
+    scoped: Option<ScopedSettings>,
     deleted: bool,
 }
 
@@ -148,9 +152,9 @@ fn read(state: &Shared) -> MutexGuard<'_, State> {
 impl State {
     fn max_versions(&self, ctx: &Context) -> Result<i64, Error> {
         let limit = recorded(ctx, "getMaxVersions", || {
-            self.version_limit.as_ref().map_or(100, |get| get())
+            self.scoped.as_ref().map_or(100, |settings| (settings.limit)())
         });
-        if self.version_limit.is_some() && !(1..=100).contains(&limit) {
+        if self.scoped.is_some() && !(1..=100).contains(&limit) {
             return Err(Error::application(
                 "unsupported scoped deployment version limit",
                 "FailedPrecondition",
@@ -306,7 +310,7 @@ async fn run(
     version: fn() -> i64,
     signal_demotion: bool,
     provisioning: bool,
-    version_limit: Option<VersionLimit>,
+    scoped: Option<ScopedSettings>,
 ) -> WorkflowResult {
     let mut args: WorkerDeploymentWorkflowArgs =
         decode(input.as_ref()).map_err(|e| Error::application(e.to_string(), "", false))?;
@@ -330,7 +334,7 @@ async fn run(
         revision,
         signal_demotion,
         provisioning,
-        version_limit,
+        scoped,
         ..Default::default()
     }));
     queries(&ctx, &state);

@@ -177,7 +177,8 @@ func TestDeploymentProvider(t *testing.T) {
 	}
 	target := "evals-deployment-" + uuid.NewString()
 	limit := 100
-	if frontend == cluster.Rust {
+	eviction := os.Getenv("DEPLOYMENT_EVICTION") == "1"
+	if frontend == cluster.Rust || eviction {
 		limit = 3
 		config := filepath.Join(t.TempDir(), "deployment.yaml")
 		override := fmt.Sprintf("\nmatching.maxVersionsInDeployment:\n  - value: %d\n    constraints:\n      namespace: %s\n", limit, target)
@@ -190,7 +191,7 @@ func TestDeploymentProvider(t *testing.T) {
 	if interrupt {
 		require.True(t, public)
 	}
-	if owner == cluster.Rust || interrupt {
+	if owner == cluster.Rust || interrupt || eviction {
 		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE="+target, "TEMPORAL_WORKER_DEPLOYMENT_REGISTRATION_EVAL="+target)
 		if os.Getenv("DEPLOYMENT_DELETE") == "1" {
 			env = append(env, "TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL="+target)
@@ -300,6 +301,10 @@ func TestDeploymentProvider(t *testing.T) {
 		var resp d.QueryDescribeWorkerDeploymentResponse
 		must(r.Get(&resp))
 		return resp.State
+	}
+	if eviction {
+		checkEviction(t, ctx, selected, servers, services, queues, nsID, state, poll, check)
+		return
 	}
 	remove := func(v string) error {
 		if public {

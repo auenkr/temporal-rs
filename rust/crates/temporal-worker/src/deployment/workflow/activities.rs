@@ -55,7 +55,7 @@ pub(crate) fn register_routing(
     deletion: bool,
 ) {
     if deletion {
-        register(registry, history, namespace_id, max);
+        creation::register_start(registry, history, namespace_id, max);
     } else {
         register_actions(registry, history, namespace_id, max, &[REGISTER, SYNC]);
     }
