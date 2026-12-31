@@ -54,4 +54,11 @@ s = replace(s, "    print(arm, 'base=11/11/11", '''    workflow, run = omitted.s
     require(len(list((root / arm).glob('intent-*'))) == count, 'intent count')
     print(arm, 'base=11/11/11''')
 s = replace(s, "'retry=8 accounted='", "'retry=9 recovered=1 accounted='")
+# Verify timing against the physical fetches from both attempts. The logical
+# cursor chain drops speculative reads, including the original interrupted page.
+s = replace(s, '    membership_proof(data, ns, expected, rows, split)', '''    membership_proof(data, ns, expected, rows, split)
+        data['physical'] = [(at, set(row[3].rstrip(',').split(',')) if row[3] else set())
+                            for at, row in zip(times, rows, strict=True)]''')
+s = replace(s, 'all(n <= 2*i for i, n in enumerate(before))', '''all(n <= len(set().union(*(pairs for fetched, pairs in data['physical'] if fetched < at)))
+                    for at, n in zip(times, before, strict=True))''')
 check.write_text(s)

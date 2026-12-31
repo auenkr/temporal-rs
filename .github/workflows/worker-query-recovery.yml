@@ -2,7 +2,7 @@ name: Isolated Worker query recovery
 on:
   push:
     branches: [t3/appointy-batch-progress-reporting]
-    paths: [.github/workflows/worker-query-recovery.yml]
+    paths: [evals/worker/testdata/query_recovery.py]
   workflow_dispatch:
 permissions:
   contents: read
