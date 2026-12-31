@@ -94,8 +94,9 @@ change is justified by the incomplete comparison.
 - [Handler telemetry](m4-matching-telemetry.md) and [event fields](m4-matching-event-fields.md)
   extend the earlier implementation inventory. Sampled counters, normalized
   fields and status classes were compared. [Live Prometheus scrapes](matching-poll-metrics.md)
-  agree for ordinary workflow and activity dispatch and empty polls. Error
-  paths, forwarded polls and complete OpenTelemetry export remain unverified
+  agree for workflow and activity dispatch, empty polls, invalid partition
+  names and child-to-root delivery on one host. Cross-host poll telemetry,
+  unexpected failures and complete OpenTelemetry export remain unverified
   by this check.
 - [Cassandra configuration](matching-cassandra-config.md) documents separate
   write and response budgets and a mutual-TLS relay test. DNS-SNI proxy
