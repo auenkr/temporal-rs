@@ -278,3 +278,134 @@ async fn check_fence(store: &SqlExecutionStore, shard_id: i32, fence: &str) {
     assert_eq!(nodes.iter().map(|n| n.0).collect::<Vec<_>>(), [1, 5, 6]);
     assert_eq!(tasks, [(41, vec![9]), (42, vec![1])]);
 }
+
+#[tokio::test]
+#[ignore = "requires disposable MySQL with the pinned Go schema"]
+async fn mysql_continue_as_new_rollback() {
+    assert_eq!(std::env::var("RESET_FENCE_STORE").as_deref(), Ok("mysql8"));
+    let cfg = Sql {
+        plugin_name: "mysql8".into(),
+        database_name: "reset_fences".into(),
+        connect_protocol: "tcp".into(),
+        connect_addr: "127.0.0.1:33306".into(),
+        user: "root".into(),
+        password: "temporal".into(),
+        ..Sql::default()
+    };
+    let db = connect(DbKind::Main, &cfg).await.unwrap();
+    let store = SqlExecutionStore::new(db.clone());
+    for (shard_id, guarded) in [(11, false), (12, true)] {
+        db.exec("INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')", vec![shard_id.into(), vec![0u8].into()]).await.unwrap();
+        check_continue(&store, shard_id, guarded).await;
+    }
+}
+
+async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool) {
+    let id = || Uuid::new_v4().to_string();
+    let key = WorkflowKeyRequest {
+        shard_id,
+        namespace_id: id(),
+        workflow_id: "continue".into(),
+        run_id: id(),
+        archetype_id: workflow_archetype_id(),
+    };
+    let state = |run_id: &str, state| {
+        DataBlob::proto3(
+            WorkflowExecutionState {
+                run_id: run_id.into(),
+                state,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+    };
+    let snapshot = |run_id: &str| WorkflowSnapshot {
+        namespace_id: key.namespace_id.clone(),
+        workflow_id: key.workflow_id.clone(),
+        run_id: run_id.into(),
+        execution_state: state(run_id, workflow_state::RUNNING),
+        execution_info: DataBlob::proto3([1]),
+        db_record_version: 1,
+        next_event_id: 6,
+        ..Default::default()
+    };
+    store
+        .create_workflow_execution(&CreateWorkflowExecutionRequest {
+            shard_id,
+            range_id: 10,
+            mode: CreateWorkflowMode::BrandNew,
+            previous_run_id: String::new(),
+            previous_last_write_version: 0,
+            archetype_id: workflow_archetype_id(),
+            check_run_already_exists: false,
+            new_workflow_snapshot: snapshot(&key.run_id),
+            new_workflow_new_events: vec![],
+        })
+        .await
+        .unwrap();
+    let node = |node_id| {
+        let mut batch = AppendHistoryNodesRequest {
+            shard_id,
+            is_new_branch: node_id == 1,
+            tree_info: Some(DataBlob::proto3([3])),
+            node: HistoryNode {
+                node_id,
+                transaction_id: 7,
+                events: DataBlob::proto3([1]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        batch.branch_info.tree_id = id();
+        batch.branch_info.branch_id = id();
+        batch
+    };
+    let successor = id();
+    let mut request = UpdateWorkflowExecutionRequest {
+        shard_id,
+        range_id: 10,
+        mode: UpdateWorkflowMode::UpdateCurrent,
+        archetype_id: workflow_archetype_id(),
+        check_run_already_exists: false,
+        update_workflow_mutation: WorkflowMutation {
+            namespace_id: key.namespace_id.clone(),
+            workflow_id: key.workflow_id.clone(),
+            run_id: key.run_id.clone(),
+            execution_state: state(&key.run_id, workflow_state::COMPLETED),
+            execution_info: DataBlob::proto3([2]),
+            db_record_version: 3,
+            next_event_id: 7,
+            ..Default::default()
+        },
+        update_workflow_new_events: vec![node(6)],
+        new_workflow_snapshot: Some(snapshot(&successor)),
+        new_workflow_new_events: vec![node(1)],
+    };
+    let counts = || async {
+        let mut counts = vec![];
+        for table in ["executions", "history_node", "history_tree"] {
+            let sql = format!("SELECT shard_id FROM {table} WHERE shard_id=?");
+            counts.push(store.db.query(&sql, vec![shard_id.into()]).await.unwrap().len());
+        }
+        counts
+    };
+    let before = store.get_workflow_execution(&key).await.unwrap();
+    let error = if guarded {
+        store.update_workflow_execution_guarded(&request, &|| Ok(())).await
+    } else {
+        store.update_workflow_execution(&request).await
+    }
+    .unwrap_err();
+    assert!(matches!(error, PersistenceError::WorkflowConditionFailed { .. }), "{error:?}");
+    assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, key.run_id);
+    assert_eq!(store.get_workflow_execution(&key).await.unwrap(), before);
+    // Go appends both histories before checking the predecessor version.
+    assert_eq!(counts().await, if guarded { [1, 0, 0] } else { [1, 2, 1] });
+    if guarded {
+        request.update_workflow_mutation.db_record_version = 2;
+        store.update_workflow_execution_guarded(&request, &|| Ok(())).await.unwrap();
+        assert_eq!(counts().await, [2, 2, 1]);
+        assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, successor);
+        assert_eq!(store.get_workflow_execution(&key).await.unwrap().db_record_version, 2);
+    }
+}

@@ -677,7 +677,7 @@ impl ExecutionStore for SqlExecutionStore {
         check_owner: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         check_owner()?;
-        // PostgreSQL may still be executing COMMIT when CloseShard returns.
+        // A guarded write can still be committing when CloseShard returns.
         // Hold the shared range lock through publication of both the history
         // and its mutable-state pointer so a successor sees a coherent prefix.
         // Continue-As-New publishes both histories and switches the current
@@ -686,7 +686,9 @@ impl ExecutionStore for SqlExecutionStore {
             .update_workflow_new_events
             .iter()
             .chain(&request.new_workflow_new_events);
-        if matches!(self.db.dialect(), super::db::Dialect::Postgres)
+        if (matches!(self.db.dialect(), super::db::Dialect::Postgres)
+            || (matches!(self.db.dialect(), super::db::Dialect::MySql)
+                && request.new_workflow_snapshot.is_some()))
             && (!request.update_workflow_new_events.is_empty()
                 || !request.new_workflow_new_events.is_empty())
         {

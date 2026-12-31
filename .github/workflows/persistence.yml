@@ -103,6 +103,10 @@ on:
         description: Run only the MySQL and SQLite queue acknowledgment interoperability tests
         type: boolean
         default: false
+      mysql_continue:
+        description: Verify MySQL Continue-As-New rollback and retry
+        type: boolean
+        default: false
       reset_fences:
         description: Exercise atomic reset ownership and record fences on disposable SQL stores
         type: boolean
@@ -273,13 +277,13 @@ jobs:
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/aliases.log"
 
   reset-fences:
-    if: inputs.reset_fences
+    if: inputs.reset_fences || inputs.mysql_continue
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        store: [postgres12, mysql8, sqlite]
+        store: ${{ fromJSON(inputs.mysql_continue && '["mysql8"]' || '["postgres12","mysql8","sqlite"]') }}
     services:
       postgres:
         image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
@@ -315,7 +319,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
+      - if: inputs.mysql_continue
+        env:
+          RESET_FENCE_STORE: mysql8
+        run: bash evals/scripts/mysql-continue.sh
       - name: Verify stale writes and retry on the real store
+        if: "!inputs.mysql_continue"
         working-directory: rust
         env:
           RESET_FENCE_STORE: ${{ matrix.store }}
@@ -325,7 +334,7 @@ jobs:
 
   affected:
     if: >-
-      ${{ !inputs.selected && !inputs.reset_fences && !inputs.postgres_queue_ack && !inputs.other_queue_ack &&
+      ${{ !inputs.selected && !inputs.reset_fences && !inputs.mysql_continue && !inputs.postgres_queue_ack && !inputs.other_queue_ack &&
           !inputs.queue_ack_contention && !inputs.mysql_queue_ack_ordered && !inputs.queue_ack_rollback &&
           !inputs.visibility_cursor_year && !inputs.visibility_cursor_pgx && !inputs.visibility_close_tie &&
           !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter && !inputs.visibility_keyword_lists &&
