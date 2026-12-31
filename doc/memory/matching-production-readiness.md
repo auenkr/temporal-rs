@@ -103,7 +103,10 @@ change is justified by the incomplete comparison.
   root replacement passed with surviving child polls after verifying child
   connectivity to the new root. In 16 repeated handovers five early polls
   returned empty on preloaded queues, including two Go/Go controls. Each
-  second poll delivered the original task without duplicate starts. Abrupt process loss and
+  second poll delivered the original task without duplicate starts. In 12
+  paired preloaded handovers all direct first polls delivered. Four forwarded
+  polls through Go children returned empty despite visible root backlog. All
+  four retries delivered once within 7 ms. Abrupt process loss and
   complete OpenTelemetry export remain unverified by this check.
 - [Cassandra configuration](matching-cassandra-config.md) documents separate
   write and response budgets and a mutual-TLS relay test. DNS-SNI proxy

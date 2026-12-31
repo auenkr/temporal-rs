@@ -266,3 +266,51 @@ was absent at acceptance throughout, and some receipts preceded it, so
 it is not an exact transport readiness timestamp. The observed miss split
 is too small to establish a Rust-specific difference. No runtime change
 was justified. The SIGTERM interval includes planned shutdown and rejoin.
+
+### Paired preloaded root replacement, December 31, 2026
+
+[Focused run 53051884741](https://github.com/auenkr/temporal-rs/actions/runs/53051884741)
+passed at `40ddb477e309cd4f7554fedb1d00ea10a5af196c` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Select `matching_eviction`,
+`matching_poll_metrics=true`, `iterations=3` and auto roles. The artifact
+contains 132 poll metrics files. Each sequential graceful root replacement
+paired two separate namespaces and queues on the same owners. Both registered
+and cancelled a forwarded poll before drain. After resolver convergence the
+harness started two new workflows concurrently and polled one at the new
+root and one through the surviving child. This measures preloaded queues
+with newly submitted work, not persistence of tasks submitted before drain.
+
+| Surviving child | Departing → new root | Direct first receipts | Forwarded first receipts | Empty forwarded trials |
+| --- | --- | --- | --- | --- |
+| Go | Go → Go | 3/3 | 0/3 | 1, 2, 3 |
+| Rust | Go → Rust | 3/3 | 3/3 | none |
+| Go | Rust → Go | 3/3 | 2/3 | 1 |
+| Rust | Rust → Go | 3/3 | 3/3 | none |
+
+Times below are milliseconds from shared resolver convergence. Load is the
+first successful stats sample using `OnlyIfLoaded` every 25 ms. Backlog is
+the first positive approximate count. The marker is the first observed
+control user-data request at the replacement. Receipt is the poll response.
+
+| Miss | Direct receipt | Forwarded poll began | Root load | Backlog | Marker | Forwarded receipt |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Go-Go 1 | 2408 | 16 | 936 | 2122 | 1397 | 4923 |
+| Go-Go 2 | 40 | 17 | 1293 | 1293 | 1664 | 4925 |
+| Go-Go 3 | 2346 | 34 | 1144 | 2125 | 1498 | 4942 |
+| Go-Rust 1 | 2546 | 24 | 470 | 2585 | 777 | 4932 |
+
+All four queues showed backlog while the first forwarded poll was still
+open. Each returned empty OK after about 4.901 seconds. Only that response
+allowed a retry, which delivered the original run in 6–7 ms. All 24 workflows
+passed the unchanged five-second per-poll limit, identity, token, attempt 1,
+start event 3 and single schedule, start, task completion and workflow
+completion checks. A `-1` sample means unobserved. Fast dispatch can finish
+between samples. The traffic marker was absent at acceptance in every case
+and cannot establish readiness of an individual forwarding connection.
+
+The misses were confined to forwarding through a surviving Go child in this
+sample, including all three Go-only controls. Separate queues and sampled
+stats cannot identify the precise failed RPC. Three trials per pairing do
+not establish a general implementation difference. No Rust runtime change
+was justified. Abrupt failures and concurrent replacements remain outside
+this comparison.
