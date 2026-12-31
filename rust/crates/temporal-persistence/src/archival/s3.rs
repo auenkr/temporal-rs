@@ -75,6 +75,53 @@ pub(super) struct Bucket<'a> {
 }
 
 impl<'a> Bucket<'a> {
+    pub(super) async fn archive_visibility(
+        &self,
+        record: &VisibilityRecord,
+    ) -> Result<(), ServiceError> {
+        let invalid = || ServiceError::invalid_argument("invalid visibility archive request");
+        if record.namespace_id.is_empty()
+            || record.namespace.is_empty()
+            || record.workflow_id.is_empty()
+            || record.workflow_type_name.is_empty()
+            || record.run_id.is_empty()
+        {
+            return Err(invalid());
+        }
+        let stamp = |value: Option<prost_types::Timestamp>| {
+            let value = value.ok_or_else(invalid)?;
+            if value.seconds == -62_135_596_800 && value.nanos == 0 {
+                return Err(invalid());
+            }
+            let time = temporal_common::timestamp::from_proto_timestamp(Some(&value));
+            Ok(time.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        };
+        let close = stamp(record.close_time)?;
+        let start = stamp(record.start_time)?;
+        let data = temporal_common::archival::encode_visibility(record)?;
+        // Replay all four deterministic keys on retry, including any earlier successful writes.
+        for (primary, value) in [
+            ("workflowTypeName", &record.workflow_type_name),
+            ("workflowID", &record.workflow_id),
+        ] {
+            for (secondary, time) in [("closeTimeout", &close), ("startTimeout", &start)] {
+                let key = format!(
+                    "{}/{}/visibility/{primary}/{value}/{secondary}/{time}/{}",
+                    self.path, record.namespace_id, record.run_id
+                );
+                self.client
+                    .put_object()
+                    .bucket(&self.name)
+                    .key(key.trim_start_matches('/'))
+                    .body(data.clone().into())
+                    .send()
+                    .await
+                    .map_err(|_| ServiceError::unavailable("S3 visibility upload failed"))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn new(client: &'a Client, uri: &str) -> Result<Self, ServiceError> {
         let invalid = || ServiceError::unknown("no bucket specified");
         let url = url::Url::parse(uri).map_err(|_| invalid())?;

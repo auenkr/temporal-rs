@@ -1,4 +1,4 @@
-"""Loopback ListObjectsV2 and GetObject fixture for both visibility readers."""
+"""Loopback S3 fixture for visibility readers and writers."""
 import json
 import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from xml.etree import ElementTree as xml
 
 objects = {}
+attempts = {}
 for run, stamp in [('a', '2023-11-14T23:59:59'), ('b', '2023-11-15T00:00:00'),
                    ('c', '2023-11-15T00:00:00'), ('d', '2023-11-15T00:00:01')]:
     for index in ('closeTimeout', 'startTimeout'):
@@ -17,6 +18,29 @@ for run, stamp in [('a', '2023-11-14T23:59:59'), ('b', '2023-11-15T00:00:00'),
 
 
 class Storage(BaseHTTPRequestHandler):
+    def do_PUT(self):
+        path = unquote(urlsplit(self.path).path)
+        if not path.startswith('/bucket/archive/retry/visibility/'):
+            self.send_error(400)
+            return
+        key = path[8:]
+        run = key.split('/')[-1]
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        if run not in ('go-first', 'rust-first') or not body:
+            self.send_error(400)
+            return
+        writes = attempts.setdefault(run, [])
+        writes.append(key)
+        # Reject exactly the third PUT. A non-retryable HTTP response keeps
+        # SDK retries from masking the partial publication under test.
+        if len(writes) == 3:
+            self.send_error(400, 'injected third index failure')
+            return
+        objects[key] = body
+        self.send_response(200)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     def do_GET(self):
         url = urlsplit(self.path)
         args = parse_qs(url.query)

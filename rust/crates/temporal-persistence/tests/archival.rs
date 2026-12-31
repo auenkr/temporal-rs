@@ -128,6 +128,16 @@ async fn mixed_s3_pages() {
         ..Default::default()
     })
     .unwrap();
+    let uri = "s3://bucket/archive";
+    let data = fs::read(root.join("retry.json")).unwrap();
+    let mut record: temporal_proto::temporal::server::api::archiver::v1::VisibilityRecord =
+        temporal_common::archival::decode_archive(&data).unwrap();
+    provider.archive(uri, record.clone()).await.unwrap();
+    provider.archive(uri, record.clone()).await.unwrap();
+    record.run_id = "rust-first".into();
+    let error = provider.archive(uri, record).await.unwrap_err();
+    assert!(matches!(error.kind(), ErrorKind::Unavailable));
+
     let page = |query: &str, size, token| {
         provider.query(
             "s3://bucket/archive".into(),

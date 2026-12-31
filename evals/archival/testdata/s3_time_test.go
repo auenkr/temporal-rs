@@ -6,12 +6,18 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/require"
+	archiverpb "go.temporal.io/server/api/archiver/v1"
 	"go.temporal.io/server/common/archiver"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/searchattribute"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // Exercise only the parser and key builder. No bucket or client is needed.
@@ -63,8 +69,11 @@ func TestRustS3Pages(t *testing.T) {
 		Region: "us-east-1", Credentials: aws.AnonymousCredentials{},
 	})
 	store := &visibilityArchiver{s3cli: client, queryParser: NewQueryParser()}
+	store.logger = log.NewNoopLogger()
+	store.metricsHandler = metrics.NoopMetricsHandler
 	uri, err := archiver.NewURI("s3://bucket/archive")
 	require.NoError(t, err)
+	checkWriterRetry(t, store, uri, dir)
 	page := func(query string, size int, token []byte, want ...string) []byte {
 		t.Helper()
 		response, err := store.Query(t.Context(), uri, &archiver.QueryVisibilityRequest{
@@ -96,4 +105,50 @@ func TestRustS3Pages(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, token)
 	require.Empty(t, page(query, 1, token, "c"))
+}
+
+func checkWriterRetry(t *testing.T, store *visibilityArchiver, uri archiver.URI, dir string) {
+	t.Helper()
+	record := &archiverpb.VisibilityRecord{
+		NamespaceId: "retry", Namespace: "fixture", WorkflowId: "wf/雪", WorkflowTypeName: "sample",
+		StartTime: timestamppb.New(time.Unix(1699999999, 123456789)), CloseTime: timestamppb.New(time.Unix(1700000001, 987654321)),
+		RunId: "go-first", HistoryLength: 42,
+	}
+	check := func(count int) {
+		prefix := "archive/retry/visibility/"
+		list, err := store.s3cli.ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{
+			Bucket: aws.String("bucket"), Prefix: &prefix, MaxKeys: aws.Int32(20),
+		})
+		require.NoError(t, err)
+		var keys []string
+		for _, item := range list.Contents {
+			if strings.HasSuffix(*item.Key, "/"+record.RunId) {
+				keys = append(keys, *item.Key)
+			}
+		}
+		require.Len(t, keys, count)
+		for _, index := range createIndexesToArchive(record)[:count] {
+			key := constructTimestampIndex(uri.Path(), record.NamespaceId, index.primaryIndex, index.primaryIndexValue, index.secondaryIndex, index.secondaryIndexTimestamp, record.RunId)
+			require.Contains(t, keys, key)
+			data, err := Download(t.Context(), store.s3cli, uri, key)
+			require.NoError(t, err)
+			got, err := decodeVisibilityRecord(data)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(record, got), key)
+		}
+	}
+	if os.Getenv("READ_RUST") == "" {
+		data, err := Encode(record)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "retry.json"), data, 0600))
+		require.Error(t, store.Archive(t.Context(), uri, record))
+		check(2)
+		return
+	}
+	check(4)
+	record.RunId = "rust-first"
+	check(2)
+	require.NoError(t, store.Archive(t.Context(), uri, record))
+	require.NoError(t, store.Archive(t.Context(), uri, record))
+	check(4)
 }
