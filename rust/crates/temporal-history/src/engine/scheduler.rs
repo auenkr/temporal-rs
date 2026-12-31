@@ -514,7 +514,25 @@ impl WorkflowApi {
         request: public::StartWorkflowExecutionRequest,
         frontend: Option<&dyn WorkflowService>,
     ) -> Result<()> {
+        use temporal_chasm::component_ref::{ComponentRef, ExecutionKey};
         use temporal_chasm::scheduler::{dispatch, isolated_target, outbound::DESTINATION};
+        let key = &task.workflow_key;
+        let root = ComponentRef::root(
+            ExecutionKey {
+                namespace_id: key.namespace_id.clone(),
+                business_id: key.workflow_id.clone(),
+                run_id: key.run_id.clone(),
+            },
+            archetype(),
+        );
+        let expected = temporal_chasm::nexus::generate_callback(
+            root.serialize(),
+            &request.request_id,
+            true,
+        );
+        if request.request_id.is_empty() || request.completion_callbacks.as_slice() != [expected] {
+            return Err(Error::invalid_argument("scheduler callback does not match owning task"));
+        }
         if std::env::var("EVALS_BLOCK_SCHEDULER_DISPATCH").as_deref() == Ok("1") {
             eprintln!(
                 "scheduler blocked dispatch {} {}",
