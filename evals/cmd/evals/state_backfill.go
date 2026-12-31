@@ -174,23 +174,25 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		}
 		return snapshotRows(ctx, ns, run, histories, want, prior, !superseded[run.RunId])
 	}
-	relay.rejectSnapshot.Store(true)
-	if err := send(firstState); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "snapshot fixture interrupted" {
-		return fmt.Errorf("missing remote rejection: %v", err)
-	}
-	if _, err := read(ctx, target, first); status.Code(err) != codes.NotFound {
-		return fmt.Errorf("failed fetch published state: %v", err)
-	}
-	for range 2 {
-		if err := send(firstState); err != nil {
-			return err
+	if relay.updateQueue == nil {
+		relay.rejectSnapshot.Store(true)
+		if err := send(firstState); status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "snapshot fixture interrupted" {
+			return fmt.Errorf("missing remote rejection: %v", err)
 		}
-		if err := verify(first, firstHistory, 1); err != nil {
-			return err
+		if _, err := read(ctx, target, first); status.Code(err) != codes.NotFound {
+			return fmt.Errorf("failed fetch published state: %v", err)
 		}
-	}
-	if relay.stateReads.Load() != 1 {
-		return fmt.Errorf("expected one successful remote Admin read: %d", relay.stateReads.Load())
+		for range 2 {
+			if err := send(firstState); err != nil {
+				return err
+			}
+			if err := verify(first, firstHistory, 1); err != nil {
+				return err
+			}
+		}
+		if relay.stateReads.Load() != 1 {
+			return fmt.Errorf("expected one successful remote Admin read: %d", relay.stateReads.Load())
+		}
 	}
 	if mode := os.Getenv("SNAPSHOT_TOKEN_CASE"); mode == "restart" || mode == "promote" {
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
@@ -570,7 +572,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			bad.NewExecutionRunId = uuid.NewString()
 			bad.SuccessorRunId = bad.NewExecutionRunId
 		}
-		if rust {
+		if rust && relay.updateQueue == nil {
 			if len(inputs) == 4 {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
 				bad.ExecutionInfo.UpdateInfos[uuid.NewString()] = bad.ExecutionInfo.UpdateInfos[other]
@@ -665,6 +667,19 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				return err
 			}
 			chain := []snapshotRun{{run: run, state: state, events: events}, nextRun, {run: last, state: lastState, events: lastEvents}}
+			if relay.updateQueue != nil {
+				return queuedUpdateRecovery(ctx, active, standby, source, name, ns, relay, chain, rust, func() error {
+					if err := verify(last, lastEvents, 1); err != nil {
+						return err
+					}
+					stored, err := read(ctx, target, last)
+					got := stored.GetExecutionInfo()
+					if err != nil || got.GetFirstExecutionRunId() != run.RunId || got.GetUpdateCount() != 1 || len(got.UpdateInfos) != 1 || !proto.Equal(got.UpdateInfos[other], lastInfo.UpdateInfos[other]) {
+						return fmt.Errorf("queued update mismatch: %v %v", got.GetUpdateInfos(), err)
+					}
+					return pollID(target, last, other, failed)
+				})
+			}
 			order := strings.TrimPrefix(tail, "update-three-runs-")
 			seen := map[int]bool{}
 			var outage *middleOutage

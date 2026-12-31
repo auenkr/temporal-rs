@@ -52,6 +52,7 @@ type gapRelay struct {
 	dlqReads          atomic.Int32
 	stateReads        atomic.Int32
 	middleOutage      atomic.Pointer[middleOutage]
+	updateQueue       *updateQueueProbe
 	alterStart        atomic.Pointer[snapshotStartOverride]
 	snapshotBarrier   atomic.Pointer[snapshotBarrier]
 	rejectSnapshot    atomic.Bool
@@ -277,7 +278,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	if r.adminRounds != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
+	firstShard := strings.Join(md.Get("temporal-server-shard-id"), "") == "1"
+	if r.updateQueue != nil && firstShard {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-r.updateQueue.ready:
+		}
+	} else if r.adminRounds != nil && firstShard {
 		select {
 		case round := <-r.adminRounds:
 			err := round.bridge(down, md, r.source)
@@ -292,6 +300,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		return err
 	}
 	var rejectedTask atomic.Int64
+	var generation int32
+	if r.updateQueue != nil && firstShard {
+		generation = r.updateQueue.streams.Add(1)
+	}
 	var staleSlot atomic.Int64
 	var firstSlot, replaySlot atomic.Int64
 	var connection int64
@@ -309,6 +321,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
 			if down.RecvMsg(req) != nil {
 				return
+			}
+			if generation > 0 && req.GetSyncReplicationState().GetInclusiveLowWatermark() > r.updateQueue.id {
+				r.updateQueue.acked.Store(generation)
 			}
 			if r.cleanup != nil && r.cleanup.cold != nil && stream != 0 && strings.Join(md.Get("temporal-client-shard-id"), "") == "5" && r.cleanup.cold.hold(ctx, req.GetSyncReplicationState().GetInclusiveLowWatermark()) {
 				continue
@@ -434,6 +449,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				r.cleanup.cold.streamEnded(stream, err)
 			}
 			return err
+		}
+		if generation > 0 {
+			for _, task := range resp.GetMessages().GetReplicationTasks() {
+				if task.SourceTaskId == r.updateQueue.id {
+					r.updateQueue.deliveries.Add(1)
+					fmt.Printf("queued LOW delivery task=%d stream=%d\n", task.SourceTaskId, generation)
+				}
+			}
 		}
 		if r.forkActivity != nil {
 			// Retain the entire stream prefix, including watermarks, while the
