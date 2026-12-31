@@ -38,10 +38,12 @@ impl SideEffectTaskHandler for Execute {
         let i = ctx.data(h)?;
         #[cfg(feature = "eval-scheduler-chain")]
         if buffer::tracked(ctx, h)? {
-            return Ok((!i.cancel_workflows.is_empty() && buffer::cancel_pair(i).is_some()) || i
-                .buffered_starts
-                .iter()
-                .any(|b| b.attempt > 0 && b.run_id.is_empty()));
+            return Ok(
+                (!i.cancel_workflows.is_empty() && buffer::cancel_pair(i).is_some())
+                    || i.buffered_starts
+                        .iter()
+                        .any(|b| b.attempt > 0 && b.run_id.is_empty()),
+            );
         }
         let starts = &i.buffered_starts;
         Ok((starts.len() == 1 || starts.iter().all(waiting))

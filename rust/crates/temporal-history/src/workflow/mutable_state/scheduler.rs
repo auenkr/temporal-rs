@@ -1,7 +1,7 @@
 //! Scheduler reservations, paused generators and completion callbacks.
 use super::chasm_backend::Backend;
-use crate::engine::scheduler::SchedulerDispatch;
 use super::*;
+use crate::engine::scheduler::SchedulerDispatch;
 use temporal_chasm::{
     component_ref::ComponentRef,
     context::Intent,
@@ -444,7 +444,9 @@ impl MutableState {
             &ComponentRef::default(),
             |ctx, root: temporal_chasm::component::Handle<scheduler::Scheduler>| {
                 if reverse {
-                    return Ok(SchedulerDispatch::Starts(vec![scheduler::reverse::request(ctx, root)?]));
+                    return Ok(SchedulerDispatch::Starts(vec![
+                        scheduler::reverse::request(ctx, root)?,
+                    ]));
                 }
                 #[cfg(feature = "eval-scheduler-chain")]
                 if ctx
@@ -454,10 +456,13 @@ impl MutableState {
                     .and_then(scheduler::active::period)
                     .is_none()
                 {
-                    if transfer && let Some(request) = scheduler::outbound::cancellation(ctx, root)? {
+                    if transfer && let Some(request) = scheduler::outbound::cancellation(ctx, root)?
+                    {
                         return Ok(SchedulerDispatch::Cancel(request));
                     }
-                    return Ok(SchedulerDispatch::Starts(vec![scheduler::outbound::request(ctx, root, transfer)?]));
+                    return Ok(SchedulerDispatch::Starts(vec![
+                        scheduler::outbound::request(ctx, root, transfer)?,
+                    ]));
                 }
                 if !transfer {
                     return Err(temporal_common::error::ServiceError::failed_precondition(
@@ -519,7 +524,11 @@ impl MutableState {
             return Ok(false);
         }
         let nodes = self.chasm_nodes.clone();
-        let mut backend = Backend { state: self, metrics, tasks: Vec::new() };
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
         let mut tree = Tree::load(registry()?, &backend, nodes)?;
         let changed = tree.update(
             &mut backend,

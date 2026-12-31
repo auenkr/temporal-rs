@@ -42,12 +42,19 @@ pub(super) fn cancel_pair(inv: &InvokerState) -> Option<&BufferedStart> {
     let [leader, waiting] = inv.buffered_starts.as_slice() else {
         return None;
     };
-    (leader.attempt == 1 && leader.has_callback && leader.completed.is_none()
-        && !leader.run_id.is_empty() && leader.start_time.is_some()
-        && waiting.attempt == -1 && waiting.run_id.is_empty() && waiting.start_time.is_none()
-        && !waiting.has_callback && waiting.completed.is_none()
-        && from_proto_timestamp(leader.actual_time.as_ref()) < from_proto_timestamp(waiting.actual_time.as_ref()))
-        .then_some(leader)
+    (leader.attempt == 1
+        && leader.has_callback
+        && leader.completed.is_none()
+        && !leader.run_id.is_empty()
+        && leader.start_time.is_some()
+        && waiting.attempt == -1
+        && waiting.run_id.is_empty()
+        && waiting.start_time.is_none()
+        && !waiting.has_callback
+        && waiting.completed.is_none()
+        && from_proto_timestamp(leader.actual_time.as_ref())
+            < from_proto_timestamp(waiting.actual_time.as_ref()))
+    .then_some(leader)
 }
 
 pub(super) fn fifo_append(starts: &[BufferedStart], fire: chrono::DateTime<chrono::Utc>) -> bool {
@@ -105,8 +112,9 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     } else {
         (ScheduleOverlapPolicy::BufferOne as i32, 2)
     };
-    if !inv.cancel_workflows.is_empty() && !(cancel_other(s)
-        && matches!(inv.cancel_workflows.as_slice(), [target] if cancel_pair(inv).is_some_and(|leader|
+    if !inv.cancel_workflows.is_empty()
+        && !(cancel_other(s)
+            && matches!(inv.cancel_workflows.as_slice(), [target] if cancel_pair(inv).is_some_and(|leader|
             leader.workflow_id == target.workflow_id && leader.run_id == target.run_id)))
     {
         return false;
@@ -146,10 +154,18 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
             times[0]
         }
         [only] if timers => time(only),
-        [leader, _, incoming] if timers && !cancel_other(s) && incoming.attempt == 0
-            && incoming.run_id.is_empty() && incoming.start_time.is_none()
-            && !incoming.has_callback && incoming.completed.is_none()
-            && full_slot(&starts[..2], time(incoming)) => time(leader),
+        [leader, _, incoming]
+            if timers
+                && !cancel_other(s)
+                && incoming.attempt == 0
+                && incoming.run_id.is_empty()
+                && incoming.start_time.is_none()
+                && !incoming.has_callback
+                && incoming.completed.is_none()
+                && full_slot(&starts[..2], time(incoming)) =>
+        {
+            time(leader)
+        }
         [left, right] if (time(left) - time(right)).abs() == chrono::Duration::seconds(period) => {
             time(left).min(time(right))
         }
@@ -273,8 +289,12 @@ impl PureTaskHandler for Process {
         }
         let scheduler = ctx.data(root)?;
         let cancel = charge && cancel_other(scheduler);
-        let exhausted = charge && fifo(scheduler)
-            && scheduler.schedule.as_ref().and_then(|schedule| schedule.state.as_ref())
+        let exhausted = charge
+            && fifo(scheduler)
+            && scheduler
+                .schedule
+                .as_ref()
+                .and_then(|schedule| schedule.state.as_ref())
                 .is_some_and(|state| state.remaining_actions == 0);
         let now = to_proto_timestamp(ctx.now());
         let i = ctx.data_mut(h)?;
@@ -320,7 +340,11 @@ impl PureTaskHandler for Process {
                 return Err(invalid());
             }
             i.cancel_workflows.push(target);
-            return ctx.add_task::<Execute>(h, TaskAttributes::immediate(), InvokerExecuteTask::default());
+            return ctx.add_task::<Execute>(
+                h,
+                TaskAttributes::immediate(),
+                InvokerExecuteTask::default(),
+            );
         }
         let info = ctx.data_mut(root)?.info.as_mut().ok_or_else(invalid)?;
         info.overlap_skipped = info

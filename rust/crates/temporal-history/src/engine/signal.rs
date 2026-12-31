@@ -214,11 +214,13 @@ impl WorkflowApi {
             )?;
             if !state.execution_info().cancel_requested {
                 #[cfg(feature = "eval-scheduler-chain")]
-                if let Some((schedule, _)) = state.execution_info().workflow_id.rsplit_once("-target-")
+                if let Some((schedule, _)) =
+                    state.execution_info().workflow_id.rsplit_once("-target-")
                     && schedule.starts_with("chain-timers-cancel-")
                     && !first.is_empty()
                     && cancel.namespace == state.namespace().name()
-                    && cancel.identity == format!("temporal-scheduler-{}-{schedule}", cancel.namespace)
+                    && cancel.identity
+                        == format!("temporal-scheduler-{}-{schedule}", cancel.namespace)
                     && cancel.reason == "cancelled by schedule overlap policy"
                 {
                     state.prepare_scheduler_cancel()?;
