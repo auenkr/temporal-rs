@@ -265,7 +265,10 @@ async fn execute(
         let result =
             tokio::select! {()=ctx.cancel.cancelled()=>return Err(Error::canceled(None)),r=rpc=>r};
         let response = match result {
-            Err(e) if matches!(action, DELETE | WCI | provision::DELETE) && e.code() == tonic::Code::NotFound => {
+            Err(e)
+                if matches!(action, DELETE | WCI | provision::DELETE)
+                    && e.code() == tonic::Code::NotFound =>
+            {
                 return Ok(None);
             }
             Err(e) => return Err(crate::service_error(&e.into())),

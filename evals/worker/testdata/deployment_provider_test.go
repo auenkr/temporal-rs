@@ -770,7 +770,7 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 			Namespace: ns, WorkflowId: id, WorkflowType: &common.WorkflowType{Name: wd.WorkerDeploymentWorkflowType},
 			TaskQueue: &tq.TaskQueue{Name: queue, Kind: e.TASK_QUEUE_KIND_NORMAL}, Input: input,
 			RequestId: uuid.NewString(), Identity: "fixture", WorkflowTaskTimeout: durationpb.New(10 * time.Second),
-			WorkflowExecutionTimeout: durationpb.New(2*time.Minute), WorkflowRunTimeout: durationpb.New(2*time.Minute),
+			WorkflowExecutionTimeout: durationpb.New(2 * time.Minute), WorkflowRunTimeout: durationpb.New(2 * time.Minute),
 		}
 		r, err := history.NewHistoryServiceClient(conn).StartWorkflowExecution(ctx, &history.StartWorkflowExecutionRequest{NamespaceId: nsID, StartRequest: req})
 		require.NoError(t, err)
