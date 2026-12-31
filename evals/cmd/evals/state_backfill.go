@@ -233,12 +233,12 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 		fmt.Println("verified closed replay without activity transfer, activity timer or user timer")
 		return nil
 	}
-	childStarted := tail == "child-started-abandon"
+	childStarted := tail == "child-started-abandon" || tail == "child-started-terminate" || tail == "child-started-cancel"
 	if childStarted || tail == "child-pending-terminate" || tail == "child-pending-cancel" || tail == "child-pending-abandon" {
 		policy := enums.PARENT_CLOSE_POLICY_TERMINATE
-		if tail == "child-pending-cancel" {
+		if tail == "child-pending-cancel" || tail == "child-started-cancel" {
 			policy = enums.PARENT_CLOSE_POLICY_REQUEST_CANCEL
-		} else if childStarted || tail == "child-pending-abandon" {
+		} else if tail == "child-started-abandon" || tail == "child-pending-abandon" {
 			policy = enums.PARENT_CLOSE_POLICY_ABANDON
 		}
 		req := smokeStartRequest(name)
@@ -271,6 +271,19 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || task.GetStartedEventId() != 8 {
 				return fmt.Errorf("parent poll after child start: %v %v", task.GetHistory(), err)
 			}
+			if err := awaitRestore(local, "first child task scheduled", func(call context.Context) error {
+				current, err := source.GetMutableState(call, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: child.WorkflowId}})
+				if err != nil {
+					return err
+				}
+				stored, err := read(call, source, current.GetExecution())
+				if err != nil || stored.GetExecutionInfo().GetWorkflowTaskScheduledEventId() != 2 {
+					return fmt.Errorf("waiting for first child task: %v", err)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
 			commands = commands[1:]
 			closeID = 10
 		}
@@ -300,10 +313,26 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				return fmt.Errorf("started child mismatch: %v %v", link, row)
 			}
 			row.Clock = nil
-			if err := awaitRestore(local, "abandoned child scheduled", func(call context.Context) error {
+			if err := awaitRestore(local, "child parent-close effect", func(call context.Context) error {
 				childHistory, err = fullLocalHistory(call, active.workflow, name, childRun)
-				if err != nil || len(childHistory.GetEvents()) != 2 || childHistory.Events[1].GetWorkflowTaskScheduledEventAttributes() == nil {
-					return fmt.Errorf("expected one child start and schedule: %v %v", childHistory, err)
+				count := 2
+				if policy != enums.PARENT_CLOSE_POLICY_ABANDON {
+					count++
+				}
+				if err != nil || len(childHistory.GetEvents()) != count || childHistory.Events[1].GetWorkflowTaskScheduledEventAttributes() == nil {
+					return fmt.Errorf("expected %d child events: %v %v", count, childHistory, err)
+				}
+				switch policy {
+				case enums.PARENT_CLOSE_POLICY_TERMINATE:
+					end := childHistory.Events[2].GetWorkflowExecutionTerminatedEventAttributes()
+					if end.GetReason() != "by parent close policy" || end.Identity != "history-service" {
+						return fmt.Errorf("unexpected child termination: %v", end)
+					}
+				case enums.PARENT_CLOSE_POLICY_REQUEST_CANCEL:
+					cancel := childHistory.Events[2].GetWorkflowExecutionCancelRequestedEventAttributes()
+					if !proto.Equal(cancel.GetExternalWorkflowExecution(), run) || cancel.ExternalInitiatedEventId != 0 || cancel.Identity != "history-service" {
+						return fmt.Errorf("unexpected child cancellation: %v", cancel)
+					}
 				}
 				start := childHistory.Events[0].GetWorkflowExecutionStartedEventAttributes()
 				if !proto.Equal(start.GetParentWorkflowExecution(), run) || start.ParentInitiatedEventId != 5 || start.ParentWorkflowNamespaceId != ns {
@@ -336,11 +365,7 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			} {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
 				mutate(bad)
-				want := codes.InvalidArgument
-				if childStarted && label == "policy" {
-					want = codes.Unimplemented
-				}
-				if err := send(bad); status.Code(err) != want {
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
 					return fmt.Errorf("expected child %s rejection: %v", label, err)
 				}
 				if rows, err := snapshotStorage(ctx, ns, run); err != nil || rows != "" {
@@ -376,12 +401,16 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 			for index, client := range clients {
 				current, err := client.GetMutableState(ctx, &hs.GetMutableStateRequest{NamespaceId: ns, Execution: &common.WorkflowExecution{WorkflowId: child.WorkflowId}})
 				if childStarted && index == 0 {
-					if err != nil || !proto.Equal(current.GetExecution(), childRun) {
-						return fmt.Errorf("abandoned child owner changed: %v %v", current.GetExecution(), err)
+					wantStatus := enums.WORKFLOW_EXECUTION_STATUS_RUNNING
+					if policy == enums.PARENT_CLOSE_POLICY_TERMINATE {
+						wantStatus = enums.WORKFLOW_EXECUTION_STATUS_TERMINATED
+					}
+					if err != nil || !proto.Equal(current.GetExecution(), childRun) || current.GetWorkflowStatus() != wantStatus {
+						return fmt.Errorf("child owner or status changed: %v %v %v", current.GetExecution(), current.GetWorkflowStatus(), err)
 					}
 					got, err := fullLocalHistory(local, active.workflow, name, childRun)
 					if err != nil || !proto.Equal(got, childHistory) {
-						return fmt.Errorf("abandoned child history changed: %v %v", got, err)
+						return fmt.Errorf("child history changed: %v %v", got, err)
 					}
 				} else if status.Code(err) != codes.NotFound {
 					return fmt.Errorf("unexpected child execution: %v", err)
@@ -409,7 +438,7 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				return fmt.Errorf("expected one child transfer, got %d", transfers)
 			}
 		}
-		fmt.Printf("verified pending child request, one transfer, active child=%t and no standby child\n", childStarted)
+		fmt.Printf("verified pending child request, policy=%v, one transfer, child events=%d and no standby child\n", policy, len(childHistory.GetEvents()))
 		return nil
 	}
 	mixedTimers := tail == "timer-mixed-armed" || tail == "timer-mixed-later"

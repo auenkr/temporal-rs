@@ -1194,9 +1194,6 @@ impl WorkflowApi {
                 return Err(invalid());
             }
             if started_child {
-                if row.parent_close_policy() != ParentClosePolicy::Abandon {
-                    return Err(Error::NotPorted("unsupported started child policy"));
-                }
                 if row.started_event_id != 6
                     || row.started_run_id == execution.run_id
                     || !uuid::Uuid::parse_str(&row.started_run_id).is_ok_and(|id| !id.is_nil())
