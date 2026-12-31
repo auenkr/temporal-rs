@@ -80,6 +80,7 @@ type Cluster struct {
 	DropSchedulerReply     bool
 	LoseStartResponse      bool
 	SchedulerGrantDir      string
+	SchedulerGrantPostgres bool
 	SchedulerClaimPhase    string
 	BlockSchedulerDispatch bool
 	SchedulerQueueProbe    string
@@ -223,7 +224,12 @@ func (c *Cluster) launch(service string) error {
 	if service == "history" && c.BlockSchedulerDispatch {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
 	}
-	if service == "history" && impl == Rust && c.SchedulerGrantDir != "" {
+	if service == "history" && impl == Rust && c.SchedulerGrantPostgres {
+		if c.SchedulerGrantDir != "" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_rust_history" {
+			return fmt.Errorf("PostgreSQL claim requires a clean Actions candidate")
+		}
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_CLAIM_POSTGRES=1", "EVALS_CLAIM_PHASE="+c.SchedulerClaimPhase)
+	} else if service == "history" && impl == Rust && c.SchedulerGrantDir != "" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_GRANT_DIR="+c.SchedulerGrantDir)
 		cmd.Env = append(cmd.Env, "EVALS_CLAIM_PHASE="+c.SchedulerClaimPhase)
 	}
@@ -639,6 +645,24 @@ func (c *Cluster) RecoverHistory(ctx context.Context, impl string) error {
 func (c *Cluster) SchedulerReplyDropped(request, workflow, run string) bool {
 	data, err := os.ReadFile(c.processes["history"].logPath)
 	return err == nil && strings.Contains(string(data), "scheduler dropped reply "+request+" "+workflow+" "+run+"\n")
+}
+
+func (c *Cluster) RecoveredAttemptTime(request string, attempt int64) (time.Time, error) {
+	data, err := os.ReadFile(c.processes["history"].logPath)
+	if err != nil {
+		return time.Time{}, err
+	}
+	prefix := fmt.Sprintf("scheduler recovery attempt %s %d ", request, attempt)
+	for _, line := range strings.Split(string(data), "\n") {
+		if stamp, ok := strings.CutPrefix(line, prefix); ok {
+			var micros int64
+			if _, err := fmt.Sscan(stamp, &micros); err != nil {
+				return time.Time{}, err
+			}
+			return time.UnixMicro(micros).UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("missing recovered attempt %d for %s", attempt, request)
 }
 
 func (c *Cluster) RetryTransfer(root, request, run string, losses int) (int64, error) {

@@ -244,6 +244,46 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## PostgreSQL claim recovery across fresh processes
+
+[Focused scheduler_claim_postgres 53044307385](https://github.com/auenkr/temporal-rs/actions/runs/53044307385)
+passed at `c30d250a0`. This choice runs the pinned Go retry baseline and
+the mixed claim crash with an interim Go patch. Only the candidate creates
+`eval_scheduler_grant` in the disposable loopback Actions database
+`temporal_rust_history`. No production schema or default changes.
+
+The instrumented History process stores one serialized grant and the
+reserved target UUID. Conditional updates compare the phase, original
+bytes and reservation. The phases are issued → claimed → rearmed →
+resumed. No grant directory is supplied. This path bypasses the local
+ACTIVE mutex and reads PostgreSQL for recovery, claim and replay.
+The initial holder must exit before the harness starts recovery. A
+different issuing and recovering PID is checked in SQL and against the
+actual processes. PIDs are fixture evidence only.
+
+* Issuer 49856 died with zero targets after claiming the run. Transfer
+  3145735 survived the Go patch. Rust recovered at source version 10
+  after issuance at 8. The patch itself advanced the row from 9 to 10.
+* Recovery process 50421 rejected the inactive claim, older snapshot and
+  wrong transfer ID before rearming. Altered input failed. Scheduler
+  shard 4 produced exactly one target on shard 1 with the reserved run
+  `9fbfae44-c851-4018-aed8-6ef6c624897f`. Two Rust replays and Go
+  takeover kept that run. The stale generation and missing target failed.
+* [First comparison 53039222703](https://github.com/auenkr/temporal-rs/actions/runs/53039222703)
+  missed attempt three after recovery. Use the recovered dispatch time
+  for the jitter check. In the passing run the deadline was 26.24 seconds
+  after dispatch but 32.61 seconds after the pre-crash watermark. The
+  previous check counted downtime against the 27-second retry cap.
+
+The processes run sequentially on one runner. The fixture does not test
+concurrent independent shard hosts or a distributed trust boundary.
+Production needs authenticated owner identities, restricted database
+roles, a key per scheduler generation and request, ownership fencing
+atomic with publication, and an atomic target commit or reconciliation
+after ambiguous outcomes. The resumed state precedes target commit.
+Repeated crashes there, grant retention, deletion and Go participation
+in claim transitions remain open. Production registration stays disabled.
+
 ## Owner-side shadow comparison
 
 At `aa06b5dba`, `resolve_scheduler_transfer` reads the loaded run's Invoker
