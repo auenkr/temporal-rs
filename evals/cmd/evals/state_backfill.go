@@ -203,7 +203,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	distributed := tail == "update-distributed-three" || tail == "update-distributed-four"
 	splitCompletions := tail == "update-completions-three" || tail == "update-completions-four"
 	splitBatch := splitCompletions || distributed || tail == "update-batch-split-three" || tail == "update-batch-split-four"
-	reconnect := tail == "update-reconnect"
+	automatic := tail == "update-forward"
+	reconnect := tail == "update-reconnect" || automatic
 	separate := tail == "update-direct" || tail == "update-stream" || reconnect
 	failover := separate || tail == "update-failover" || tail == "update-failback" || tail == "update-lagged"
 	splitUpdate := failover || splitBatch || tail == "update-split-success" || tail == "update-split-failure" || tail == "update-split-interrupted"
@@ -599,6 +600,23 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					}
 					fmt.Printf("verified direct replay guarded=%v\n", guarded)
 				}
+				var forward *adminRound
+				if automatic {
+					forward = &adminRound{ctx: ctx, workflow: run.WorkflowId, forward: run.RunId, ready: make(chan struct{}), done: make(chan error, 1)}
+					forward.tip.Store(7)
+					select {
+					case relay.adminRounds <- forward:
+					case <-time.After(30 * time.Second):
+						return fmt.Errorf("missing forward reader")
+					}
+					select {
+					case <-forward.ready:
+					case err := <-forward.done:
+						return fmt.Errorf("early forward end: %v", err)
+					case <-time.After(30 * time.Second):
+						return fmt.Errorf("forward reader not ready")
+					}
+				}
 				if round != nil {
 					round.winning <- final
 					if err := awaitRestoreFor(local, 45*time.Second, "reverse stream converged", func(call context.Context) error {
@@ -677,7 +695,23 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 							return fmt.Errorf("unexpected returned event %v", event)
 						}
 					}
-					for pass := 0; pass < 2; pass++ {
+					if automatic {
+						if err := awaitRestoreFor(local, 45*time.Second, "verified full 13-event automatic forward convergence", func(call context.Context) error {
+							select {
+							case err := <-forward.done:
+								fmt.Printf("forward stream ended: %v\n", err)
+							default:
+							}
+							got, err := fullLocalHistory(call, standby.workflow, name, run)
+							if err != nil || !proto.Equal(got, winner) || forward.tip.Load() != 13 || forward.last.Load() <= 0 || forward.ack.Load() <= forward.last.Load() {
+								return fmt.Errorf("forward tip=%d task=%d ack=%d stored=%d: %v", forward.tip.Load(), forward.last.Load(), forward.ack.Load(), len(got.GetEvents()), err)
+							}
+							return nil
+						}); err != nil {
+							return err
+						}
+					}
+					for pass := 0; !automatic && pass < 2; pass++ {
 						for _, batch := range [][]*history.HistoryEvent{winner.Events[7:9], winner.Events[9:10], winner.Events[10:]} {
 							data, err := proto.Marshal(&history.History{Events: batch})
 							if err != nil {
@@ -695,7 +729,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 							return fmt.Errorf("forward pass %d history: %v %v", pass, got, err)
 						}
 					}
-					fmt.Println("verified full 13-event convergence and forward replay")
+					if !automatic {
+						fmt.Println("verified full 13-event convergence and forward replay")
+					}
 				}
 				for _, client := range clients {
 					state, err := read(ctx, client, run)

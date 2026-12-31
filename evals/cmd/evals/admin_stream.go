@@ -32,6 +32,8 @@ type adminRound struct {
 	startAck atomic.Int64
 	dropAck  bool
 	replayID int64
+	forward  string
+	tip      atomic.Int64
 }
 
 func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc.ClientConn) error {
@@ -183,6 +185,15 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 				}
 				for _, event := range events.Events {
 					fmt.Printf("Admin stream task=%d event=%d type=%v\n", task.SourceTaskId, event.EventId, event.EventType)
+					if r.forward != "" && event.Version == 11 {
+						if a.GetRunId() != r.forward || event.EventId != r.tip.Load()+1 {
+							return fmt.Errorf("unexpected forward event %d after %d", event.EventId, r.tip.Load())
+						}
+						r.tip.Store(event.EventId)
+						if event.EventId == 13 && event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED {
+							r.last.Store(task.SourceTaskId)
+						}
+					}
 					if event.EventId == 3 && event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
 						r.last.Store(task.SourceTaskId)
 					}
