@@ -719,3 +719,22 @@ one claim keyed by run and activity. The stale queue timestamp belongs to
 the temporary owner's Matching service. It does not establish that the
 returning owner had a stale task in its own queue. This probe uses fixed
 fixture settings and does not exercise concurrent owners or live reload.
+
+### Fixed Rust Matching during rollback
+
+Select `probe=rollback` and `rollback_matching=rust` in the same workflow.
+The default remains Go. [Actions 53044694467](https://github.com/auenkr/temporal-rs/actions/runs/53044694467)
+at `64318913f` ran only the following two cases sequentially. Both clusters
+launched Rust Matching once per case without a restart or crash injection.
+
+| History sequence | Peer mode | Time left at version 11 | Start after due | Delivery after due |
+| --- | --- | ---: | ---: | ---: |
+| Go → Rust → Go | matching_both | 32.859 s | 4.503 ms | 12.878 ms |
+| Rust → Go → Rust | both_matching | 32.913 s | 8.462 ms | 14.938 ms |
+
+Both preserved the 35-second deadline and heartbeat across rollback.
+The stamp-1 retry timer was within 1 ms of the persisted deadline. Both
+rejected the superseded completion while attempt 2 ran and rejected both
+tokens after completion. Each pair of histories agreed on one completion,
+and two worker calls retained one keyed claim. These observations cover
+incrementing stamps and the temporary owner's stale queue only.
