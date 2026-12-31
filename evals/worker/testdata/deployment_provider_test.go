@@ -919,6 +919,7 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 	}
 	if validate && owner == cluster.Rust {
 		checkLiveLaunch(t, ctx, c, servers, ns, provider)
+		checkResize(t, ctx, c, servers, ns, provider)
 	}
 	t.Logf("verified controller cleanup worker=%s phases=2 repeats=2", owner)
 }

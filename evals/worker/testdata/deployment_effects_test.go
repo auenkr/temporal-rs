@@ -64,6 +64,9 @@ func (p *launchProvider) serve(c net.Conn) error {
 	if _, err := fmt.Fscanln(in, &owner, &key); err != nil {
 		return err
 	}
+	if owner == "go-set" || owner == "rust-set" || owner == "status" || owner == "newer" {
+		return p.resize(c, owner, key)
+	}
 	raw, err := hex.DecodeString(key)
 	var fields []string
 	if err != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 4 || fields[1] != "eval-launch" || (owner != "go" && owner != "rust") {
