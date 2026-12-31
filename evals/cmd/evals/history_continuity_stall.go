@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -94,9 +95,15 @@ FROM executions WHERE run_id=decode('%x','hex')`, id[:]))
 	if err := advance(2); err != nil {
 		return err
 	}
-	if err := importKnownRun(ctx, source, target, f.name, run, *pair, func(*admin.ImportWorkflowExecutionRequest) error {
+	var takeover func(*admin.ImportWorkflowExecutionRequest) error
+	if os.Getenv("READER_OWNER") == "true" {
+		takeover = func(req *admin.ImportWorkflowExecutionRequest) error {
+			return f.suffixTakeover(ctx, standby, target, req)
+		}
+	}
+	if err := importWithHooks(ctx, source, target, f.name, run, *pair, func(*admin.ImportWorkflowExecutionRequest) error {
 		return f.writeSignals(ctx, active, 3, 4)
-	}); err != nil {
+	}, takeover); err != nil {
 		return fmt.Errorf("stalled suffix import: %w", err)
 	}
 	if err := check(); err != nil {

@@ -137,6 +137,10 @@ FROM k`, id[:], pair.SourceNext, run.WorkflowId))
 }
 
 func importKnownRun(ctx context.Context, source, target admin.AdminServiceClient, name string, run *common.WorkflowExecution, pair historyPair, checkpoint func(*admin.ImportWorkflowExecutionRequest) error) error {
+	return importWithHooks(ctx, source, target, name, run, pair, checkpoint, nil)
+}
+
+func importWithHooks(ctx context.Context, source, target admin.AdminServiceClient, name string, run *common.WorkflowExecution, pair historyPair, checkpoint, beforeCommit func(*admin.ImportWorkflowExecutionRequest) error) error {
 	var want history.History
 	if err := proto.Unmarshal(pair.Source, &want); err != nil || len(want.Events) == 0 || pair.RunID != run.RunId || pair.WorkflowID != run.WorkflowId {
 		return fmt.Errorf("invalid known run")
@@ -174,6 +178,11 @@ func importKnownRun(ctx context.Context, source, target admin.AdminServiceClient
 		}
 	}
 	req.HistoryBatches = nil
+	if beforeCommit != nil {
+		if err := beforeCommit(req); err != nil {
+			return err
+		}
+	}
 	resp, err := target.ImportWorkflowExecution(ctx, req)
 	if err != nil || len(resp.GetToken()) != 0 {
 		if err != nil {
