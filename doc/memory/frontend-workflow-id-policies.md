@@ -159,3 +159,28 @@ Each observed one creator, three attachments, a single durable run, one
 accepted and completed update and equal closed replays. The Go listener
 (7233) won both races. Rust participated in both initial bursts but did
 not win either. No production mismatch was observed.
+
+## Controlled Rust creator before acceptance
+
+Add `EVALS_UPDATE_RUST_FIRST=true` alongside `EVALS_MIXED_HELD_UPDATE=true`
+and `EVALS_RACE_UPDATE_CREATE=true`. Only caller 1 (Rust port 9233) may
+send initially. Both Frontends resolve the current run and must return
+the same two events before the gate opens for two Go calls and one more
+Rust call. All four requests are identical and still waiting for acceptance.
+After all outbound payloads, resolve current again through both listeners
+and compare the full histories to the original two events. Only then start
+the SDK worker. Require the original Rust caller to be the sole Started
+response and all three follower replies to agree. The later four completion
+waiters, SQL checks and both closed replays use the same assertions as the
+unrestricted fixture.
+
+This controls which listener creates the workflow. The overlap check
+covers client RPCs across worker startup and does not measure server
+scheduling. Omit the Rust-first flag for the unrestricted creation race.
+
+[Focused run 53002555563](https://github.com/auenkr/temporal-rs/actions/runs/53002555563)
+used verification commit `0af15d2ae` and candidate `7816dab52`. Go History
+164112125770 and Rust History 164112125239 both verified the Rust creator
+on 9233, three attachments, one persisted run, one accepted and completed
+update and two matching closed replays. No production changes were needed.
+The earlier unrestricted results still stand.
