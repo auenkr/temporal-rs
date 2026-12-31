@@ -30,25 +30,34 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 	if os.Getenv("EVALS_RESET_RELOAD") == "true" {
 		return resetReload(ctx, ns, owner, clients, func() error { return verify(owner) })
 	}
-	enabled := false
-	for _, export := range []string{
+	chain := os.Getenv("EVALS_RESET_CHAIN") == "true"
+	enabled := chain
+	exports := []string{
 		"config/dynamicconfig.yaml", "config/dynamicconfig.yaml",
 		"config/reset-ns-off.yaml", "config/reset-ns-on.yaml",
 		"config/reset-retry-disabled.yaml", "config/reset-retry-disabled.yaml",
-	} {
+	}
+	if chain {
+		exports = []string{"config/reset-ns-off.yaml", "config/reset-ns-on.yaml"}
+	}
+	var retries []func(resetSetting) error
+	for _, export := range exports {
 		setting, err := readResetExport(export, ns)
 		if err != nil {
 			return fmt.Errorf("replacement=%s export=%s: %w", setting, export, err)
 		}
 		nextEnabled := setting == resetEnabled
-		var retries []func(resetSetting) error
-		for i := range clients {
-			for _, explicit := range []bool{false, true} {
-				retry, err := prepareResetConfig(ctx, ns, clients[i], clients[1-i], explicit, enabled)
-				if err != nil {
-					return fmt.Errorf("prepare owner=%s enabled=%t client=%d explicit=%t: %w", owner, enabled, i, explicit, err)
+		// Chain mode carries the original request and both histories across both swaps.
+		if !chain || len(retries) == 0 {
+			retries = nil
+			for i := range clients {
+				for _, explicit := range []bool{false, true} {
+					retry, err := prepareResetConfig(ctx, ns, clients[i], clients[1-i], explicit, enabled)
+					if err != nil {
+						return fmt.Errorf("prepare owner=%s enabled=%t client=%d explicit=%t: %w", owner, enabled, i, explicit, err)
+					}
+					retries = append(retries, retry)
 				}
-				retries = append(retries, retry)
 			}
 		}
 		next := cluster.Rust
@@ -67,6 +76,12 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 		pids["history"] = after["history"]
 		if err := verify(next); err != nil {
 			return err
+		}
+		if chain {
+			applied, err := appliedResetSetting(ctx, clients[0], ns)
+			if err != nil || applied != setting {
+				return fmt.Errorf("chain control owner=%s applied=%s want=%s: %v", next, applied, setting, err)
+			}
 		}
 		for i, retry := range retries {
 			if err := retry(setting); err != nil {
@@ -95,7 +110,7 @@ func prepareResetConfig(ctx context.Context, ns string, first, other wf.Workflow
 	}
 	previous, parent, stored := base.RunId, base.RunId, start.RequestId
 	seen := map[string]bool{previous: true}
-	var last *historypb.History
+	var last, terminatedBase *historypb.History
 	attempt := func(client wf.WorkflowServiceClient, setting bool) error {
 		resp, err := client.ResetWorkflowExecution(ctx, proto.CloneOf(req))
 		if err != nil {
@@ -121,6 +136,12 @@ func prepareResetConfig(ctx context.Context, ns string, first, other wf.Workflow
 				}
 			}
 		}
+		closed, err := fullLocalHistory(ctx, client, ns, base)
+		if err != nil || len(closed.GetEvents()) != 5 || closed.Events[4].GetWorkflowExecutionTerminatedEventAttributes() == nil ||
+			(terminatedBase != nil && !proto.Equal(terminatedBase, closed)) {
+			return fmt.Errorf("unexpected reset base termination: %v %v", closed, err)
+		}
+		terminatedBase = closed
 		h, err := fullLocalHistory(ctx, client, ns, current)
 		if err != nil || len(h.GetEvents()) != 5 || (!fresh && !proto.Equal(last, h)) {
 			return fmt.Errorf("unexpected current history: %v %v", h, err)
@@ -143,7 +164,7 @@ func prepareResetConfig(ctx context.Context, ns string, first, other wf.Workflow
 			return fmt.Errorf("current run=%s expected create=%s: %w", run, stored, err)
 		}
 		var state persistence.WorkflowExecutionState
-		if err := proto.Unmarshal(raw, &state); err != nil || count != len(seen) || state.CreateRequestId != stored || state.RequestIds[stored].GetEventId() != 1 {
+		if err := proto.Unmarshal(raw, &state); err != nil || count != len(seen) || state.Status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING || state.CreateRequestId != stored || state.RequestIds[stored].GetEventId() != 1 {
 			return fmt.Errorf("expected runs=%d create=%s got=%d state=%v: %v", len(seen), stored, count, &state, err)
 		}
 		last, previous = h, run
