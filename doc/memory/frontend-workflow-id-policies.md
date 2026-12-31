@@ -390,3 +390,38 @@ the expected workflow, request and event links, two callback paths and
 matching outcomes. The pre-acceptance stage rule and legacy fallback were
 checked in source only. This test does not simulate a crash during HTTP
 delivery. The original omissions were identified by source comparison.
+
+## Pre-acceptance and legacy update links
+
+Add `EVALS_LEGACY_UPDATE_LINKS=true` to the mixed update link fixture
+and select `DYNAMIC_CONFIG=config/legacy-update-links.yaml`. Keep the
+public ACCEPTED wait policy. With no SDK poller on the unique queue,
+a two-second History soft timeout exposes ADMITTED without requesting
+a forbidden wait stage. Send the callback request and retry its update
+without callbacks. Require a matching update reference, no link, no
+outcome and unchanged two-event history. Replace History while unpolled
+and resend through the opposite listener. This verifies response semantics
+after resubmission, not survival of an in-memory admission.
+
+Start the SDK worker after those checks. With CHASM update registration
+disabled, pinned Go's applyUpdateRequestIDAndCallbacks writes event-backed
+legacy request IDs. Check the initial callback and a subsequent attachment
+against their acceptance and options events. Decode executions.state as
+WorkflowExecutionState and require matching event IDs and types, absent
+attach_time, and zero Updates nodes in chasm_node_maps. Repeat after a
+second History handoff. Complete the handler, replay with the original,
+attached, callback-free and fresh requests, replace History again and
+repeat. Verify closed replays and no observed HTTP callbacks.
+
+The current pinned server generates these legacy-shaped rows via the
+registration flag. No historic database snapshot or modified SQL data is
+required. Each job starts two workflows with opposite initial Frontends.
+Production defaults and validation guards are unchanged.
+
+[Focused run 53014050990](https://github.com/auenkr/temporal-rs/actions/runs/53014050990)
+used verification commit `56c63fac0` targeting `41af164b8`. Go-first
+164150702270 and Rust-first 164150702452 passed 12 History replacements
+across four workflows. All 16 ADMITTED responses lacked links and outcomes.
+Each workflow recorded legacy acceptance 5 and attachment 6 with no
+CHASM update nodes before or after the accepted-state handoff. Completed
+and closed replay checks passed. No production divergence was observed.
