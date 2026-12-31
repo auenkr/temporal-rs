@@ -98,3 +98,40 @@ intervals were 10.002725889s and 10.003629742s. All four timer histories
 closed with six events. All twelve cancellation histories closed with
 seven. Go formatting and vet passed. No production change was needed.
 These cases apply to existing delayed runs, not creation via SignalWithStart.
+
+## SignalWithStart creates the delayed run
+
+Set EVALS_SWS_CREATE=true and DYNAMIC_CONFIG=config/signal-with-start-backoff.yaml
+in the terminal_business_ids job. Leave EVALS_DELAYED_REQUESTS and
+EVALS_SWS_BACKOFF unset to skip the earlier existing-run cases.
+The new case uses a unique workflow ID and queue. Its first write is
+SignalWithStartWorkflowExecution with a ten-second WorkflowStartDelay.
+No StartWorkflowExecution request precedes it.
+
+Pinned Go converts the delay to FirstWorkflowTaskBackoff in
+ConvertToStartRequest. NewWorkflowWithSignal records the start followed
+by the signal and registers the request ID before GenerateFirstWorkflowTask.
+The namespace override affects signaling existing runs. It does not
+suppress the delay when creating a run. Request ID deduplication is a
+separate setting and remains enabled at its default.
+
+The eval verifies Started=true, identical run and first execution run
+IDs, a signal link to that run and request, distinct start and signal
+payloads, and event IDs 1 and 2. It replays the same request before
+timer delivery and after worker completion. Both responses must be
+protobuf-equal to the creation response. Each replay compares explicit
+run history before the request with current-run history afterward.
+The expected lengths are two and six. The timer check measures server
+event times, checks the task's original prefix and event references,
+and requires exactly one task ending in workflow completion.
+
+[Focused run 52988413346](https://github.com/auenkr/temporal-rs/actions/runs/52988413346)
+used verification commit 024bcbc9a to check out 2a560f410. All eight
+new runs passed. Each history contained Started, Signaled, TaskScheduled,
+TaskStarted, TaskCompleted and ExecutionCompleted in that order. All
+sixteen sequential retries preserved both response and history. Task
+scheduling followed the start event by 10.002269391s to 10.003790473s
+across both settings and all four Frontend/History pairs. These timings
+are observations, not a latency guarantee. Go formatting and vet passed.
+No production change was indicated. Concurrent retries and disabling
+request ID deduplication were outside this run.
