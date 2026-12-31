@@ -153,6 +153,12 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 		if len(inv.BufferedStarts) != generated {
 			return fmt.Errorf("tick %d unexpected invoker: %v", tick, inv)
 		}
+		if terminateOther && blocked && tick == 2 {
+			if inv.BufferedStarts[0].Completed != nil || inv.BufferedStarts[1].Completed == nil {
+				return fmt.Errorf("expected active replacement before retained leader: %v", inv)
+			}
+			slices.Reverse(inv.BufferedStarts)
+		}
 		for index, start := range inv.BufferedStarts {
 			fire := first.Add(time.Duration(index) * timerInterval)
 			key := fmt.Appendf(nil, "%q-%q-%d-%d-%d", ns, id, s.ConflictToken+int64(min(index, 1)), fire.UnixMilli(), fire.UnixMilli())
