@@ -172,3 +172,45 @@ Four Frontend replacements, 16 withheld successes and 32 separate retries
 produced exactly eight cancellation-request events and eight successor
 runs. No request ID, response or current history changed on replay.
 No production difference was observed against pinned Go `6f1263af4`.
+
+## Reset deduplication during mixed History rollout
+
+The reset setting controls the ID stored by a **new** successor. The
+initial duplicate check compares the current run's creation ID with the
+incoming reset request ID even when the replacement has deduplication
+disabled. Pinned Go implements these separately in
+service/history/api/resetworkflow/api.go. Rust mirrors them in
+rust/crates/temporal-history/src/engine/reset.rs. Both default to enabled.
+
+Use EVALS_MIXED_HELD_UPDATE and EVALS_RESET_CONFIG_SWAP in the isolated
+Actions fixture with DYNAMIC_CONFIG=config/reset-retry-disabled.yaml.
+Only the replacement History process receives the selected configuration
+file on each swap. The enabled file is the empty server-default config.
+Keep both Frontends running. Complete one workflow task and reset at event
+4. Repeat the same request through the opposite listener and then the
+original listener after replacing History. Exercise both explicit base and
+current-run targets. Verify the actual current pointer, serialized creation
+ID, event 1 request entry, execution count, reset parent and successor.
+Require unchanged history for duplicates and a termination event on each
+superseded reset run. These are independent public calls after a process
+swap, not a dynamic reload or a transport fault.
+
+[Focused Actions run 53046938392](https://github.com/auenkr/temporal-rs/actions/runs/53046938392)
+passed both directions on candidate `1f2297e02` with driver `a0156b50d`.
+Six History replacements covered 24 workflows and 48 retries. Each row
+covers eight workflows. Successor counts include the initial reset and
+exclude the original workflow run.
+
+| Initial History | Replacement History | Successors per workflow | Retry behavior |
+| --- | --- | ---: | --- |
+| Enabled | Disabled | 1 | Both retries reused the stored reset ID. |
+| Disabled | Enabled | 2 | The first retry created a successor with the reset ID. The second reused it. |
+| Disabled | Disabled | 3 | Each retry terminated the prior successor and created another. |
+
+Go and Rust agreed for both target forms. Keep deduplication enabled on
+all History hosts. A stable nonempty request ID alone cannot prevent a
+second reset when the first successor inherited the start ID. Enabling
+deduplication does not rewrite that successor. If a reply was lost during
+a rollout, check the current run and reset lineage before retrying to avoid
+terminating a successful reset. The [default-on Frontend control](https://github.com/auenkr/temporal-rs/actions/runs/53045820190)
+covered listener replacements separately. No production change was needed.

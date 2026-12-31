@@ -87,6 +87,9 @@ give the evidence needed to close a gap. Priorities below are rollout recommenda
 - [x] **Cancellation and reset retries.** [Four Frontend replacements](frontend-start.md#cancellation-and-reset-after-frontend-replacement)
   preserved the stored IDs with no duplicate cancellation events or extra
   reset successors across 32 separate client retries under default settings.
+  [Mixed History settings](frontend-start.md#reset-deduplication-during-mixed-history-rollout)
+  matched Go across 48 retries. A reset created with deduplication disabled
+  can yield another successor even after enabling it.
 - [x] **Caller IDs after Frontend replacement.** [Separate retries](frontend-start.md#separate-signal-retries-after-frontend-replacement)
   preserved all eight runs and 24 signals across 48 client retries, including
   indexed Signal-with-Start requests.
