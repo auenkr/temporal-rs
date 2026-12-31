@@ -94,6 +94,99 @@ stale deliveries preserved the terminal owner, history and per-run rows.
 Rust rejected cross-run timer substitutions. All standby audits observed
 zero user timer, activity timer or activity transfer inserts.
 
-Linked support requires one pending timer. Combined cron/retry policies,
-children, running workflows, mixed pending operations and linked fire/cancel
+## Cron with a finite retry policy
+
+Dispatch `history-state-backfill.yml` with `cancellation=timer-policy`.
+Pinned Go evaluates retry before cron. In `timer-cron-policy-failure` and
+`timer-cron-policy-timeout`, attempt one closes IN_PROGRESS. Attempt two
+closes MAXIMUM_ATTEMPTS_REACHED but still links to a cron successor at
+attempt one. `timer-cron-policy-success` goes straight to cron. Rust keeps
+the actual close classification until it can compare it with the retry
+policy and failure, rather than treating every pending timer as a generic
+close. The final canceled run owns the workflow ID.
+
+[Focused run 52902421489](https://github.com/auenkr/temporal-rs/actions/runs/52902421489)
+at `f3a595994` passed 26 Rust tests and 12 paired jobs. Each pairing covered
+both two-run orders for success and all six three-run orders for each case.
+Replays retained the policy, attempts, history, owner and distinct expiries
+under a reused timer ID. The timeout case retained unarmed rows; success and
+failure retained armed rows. Rust rejected cross-run row substitutions.
+No audit observed standby user timer, activity timer or activity transfer
+inserts.
+
+## Unlimited cron retries and non-retryable type lists
+
+Dispatch `history-state-backfill.yml` with `cancellation=timer-extended`.
+Pinned Go checks retryability before exhaustion. A zero maximum with a
+policy means unlimited retries, not a missing policy. The unlimited failure
+and timeout fixtures explicitly cancel attempts two through four under a
+one-minute execution deadline. Success or a listed failure after a retry
+instead resumes cron at attempt one. No fixture waits for exhaustion of
+an unlimited policy.
+
+With a finite two-attempt policy, `CronFailure` and
+`TemporalTimeout:StartToClose` skip retry and retain a cron successor.
+The matching application failure also wins on the last allowed attempt.
+The controls `cronfailure`, `TemporalTimeout:Heartbeat` and
+`TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE` permit retry and exhaustion.
+Compare the complete ordered type list, backoff, intervals and attempt
+against each run's start event, not just the original policy.
+
+[Focused run 52903643016](https://github.com/auenkr/temporal-rs/actions/runs/52903643016)
+at `04f57ae7e` passed 26 Rust tests and eight cases across all four peer
+pairs. Duplicate and stale deliveries preserved ownership, history and
+run-specific timer rows. Rust rejected cross-run substitutions. All 32
+standby audits saw zero user timer, activity timer or activity transfer
+inserts.
+
+Linked support requires one pending timer. Combined policies permit zero
+or limits above one; negative limits and limit one remain guarded here.
+Children, running workflows, linked mixed operations and linked fire/cancel
 sequences remain outside this path.
+
+## Standalone close with activities and timers
+
+Dispatch `history-state-backfill.yml` with `cancellation=work-mixed`.
+Go and Rust allow the same string as an activity ID and a timer ID.
+Validate uniqueness within each map, not across them. The activity map is
+keyed by schedule event ID, not ordinal: timer starts consume event IDs too.
+
+- `work-completed`: activity 5 and timers 6 and 7 share the completion
+  batch. Neither user timer is armed and the activity has no progress.
+- `work-terminated`: activity 5 waits for retry, 6 has started and
+  heartbeated, and 8 is queued. Timer 7 is due later than 9, so only 9
+  retains its task marker. Termination is event 10. The verifier counts
+  each schedule kind separately before comparing persisted counters.
+
+[Focused run 52906179743](https://github.com/auenkr/temporal-rs/actions/runs/52906179743)
+at `3ff0bc864` passed 26 Rust tests and both cases across all four peer
+pairs. Duplicate delivery preserved both complete maps, history and owner
+with one successful fetch. Rust rejected cross-kind event links before
+publication and independent mutations of either map on replay. All eight
+audits saw no standby activity transfers, activity timers or user timers.
+This mixed path excludes linked runs, cron, workflow retries, children,
+signals, cancellation and fired or canceled timers.
+
+## Completion with an outgoing signal, activity and timer
+
+Dispatch `history-state-backfill.yml` with `cancellation=signal-work`.
+Only standalone completion is supported here: task completion 4, outgoing
+initiation 5, one activity and one timer in either order at 6 and 7, then
+close 8. The activity and timer reuse the same string ID. The signal must
+target a distinct run in the same namespace. Preserve the original nonzero
+SignalInfo request UUID from storage; the initiation event cannot supply it.
+Linked runs, children, cron, workflow retries and other close shapes remain
+guarded for this combination.
+
+Keep the separately acknowledged control on isolated shard one as well.
+[Run 52907312639](https://github.com/auenkr/temporal-rs/actions/runs/52907312639)
+caught native replication of that random-ID control in six jobs. Pinning it
+keeps the standby transfer audit unfiltered. Only the control delivers a
+signal to the active destination; sender replay must not publish the target.
+
+[Run 52908124415](https://github.com/auenkr/temporal-rs/actions/runs/52908124415)
+at `4492cbce8` passed 26 Rust tests and eight comparisons across all four
+Go/Rust peer pairs. Two deliveries preserved the owner, history and all three
+maps with one fetch. Rust rejected missing or malformed signal evidence,
+overlapping activity links and independent replay mutations. All eight audits
+saw no standby signal or activity transfers, activity timers or user timers.
