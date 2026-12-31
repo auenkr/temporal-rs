@@ -585,3 +585,40 @@ Frontend implementations. Each of eight cases recorded one canceled
 wait, zero remaining observed waits before retry and outcomes 1 and 2.
 The driver repeats markers with grep. These are eight distinct cases.
 No production difference was observed and no runtime code changed.
+
+## Frontend loss after admission and before acceptance
+
+From `c21d93e8d`, the [mixed listener fixture](../../evals/cmd/evals/workflow_signal_mixed.go)
+adds `EVALS_ADMITTED_FRONTEND_LOSS=true` to the multi-operation wait
+probe. Existing Actions, loopback PostgreSQL and disposable database
+guards apply. The worker is stopped. The other listener must observe the
+same run at ADMITTED, just two history events, no acceptance or completion
+and a pending History outcome waiter. Kill and reap the initiating
+Frontend without canceling the client context. Require Unavailable with
+no reply and a cancellation exit for the observed waiter within five
+seconds. Poll the surviving listener before restarting the lost process.
+
+Require both listeners to be healthy and agree on membership after
+restart. Check executable identity, a changed PID for the lost Frontend
+and stable History and surviving Frontend PIDs. The replacement polls the
+same update. The survivor submits a malformed retry and then, after worker
+startup, the corrected retry. Verify no history change on the invalid
+retry, Started=false on the corrected response and the original update
+reference. Release the handler, check result 1, then verify a distinct
+update returns 2. Require one acceptance and one linked completion for
+each ID, original result replay after close and a single durable run
+through the existing PostgreSQL checks.
+
+This isolates Frontend failure after an observed admission. History
+retains its in-memory registry. The test does not cover History loss,
+simultaneous loss of both listeners or a crash before admission.
+
+[Focused Actions 53033809144](https://github.com/auenkr/temporal-rs/actions/runs/53033809144)
+passed candidate `5987d09a5` via driver `c1e547ebd` on
+`wip/dec31-check-frontend-loss`. Go History job 164216457761 retained
+PID 19072 across Go Frontend 19073 → 19247 and Rust 19224 → 19283.
+Rust History job 164216458125 retained PID 18961 across Go Frontend
+18962 → 19128 and Rust 19112 → 19167. Each of the four losses returned
+Unavailable, left zero observed pending waits before restart and passed
+both outcomes, closed replay, history and execution-row checks. No
+production divergence was observed.

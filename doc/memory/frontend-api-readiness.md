@@ -74,7 +74,11 @@ give the evidence needed to close a gap. Priorities below are rollout recommenda
   after the [quoted ID fix](frontend-workflow-id-policies.md#update-with-start-cancellation-and-missing-update-polling).
   [Multi-operation wait probes](frontend-workflow-id-policies.md#multi-operation-wait-cleanup)
   verified all eight canceled waits exited within five seconds before retry.
-  Subsequent updates completed once. Process loss during admission remains unverified.
+  Subsequent updates completed once.
+- [x] **Frontend process loss before acceptance.** [Four isolated replacements](frontend-workflow-id-policies.md#frontend-loss-after-admission-and-before-acceptance)
+  preserved admission on the surviving listener. Waiters exited before
+  restart and retries attached without duplicating effects. History loss
+  and failure before admission remain unverified.
 - [x] **Ordinary update cancellation.** [History wait probes](frontend-workflow-id-policies.md#ordinary-update-wait-cleanup)
   observed all eight pending waits exit before handler release across the
   four Frontend and History pairings. Original and subsequent updates completed.
