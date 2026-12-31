@@ -135,6 +135,9 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		var observedAttempt int64
 		var rid string
 		for attempt := 0; attempt < 3; attempt++ {
+			if attempt == 2 && originalTransfer != nil {
+				env.Cluster.SchedulerQueueProbe = "hold:" + originalTransfer.GetRunId()
+			}
 			env.Cluster.BlockSchedulerDispatch = pre && attempt == 0
 			env.Cluster.HoldSchedulerReply = held
 			env.Cluster.DropSchedulerReply = !held && attempt < 2 && !env.Cluster.BlockSchedulerDispatch
@@ -321,6 +324,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				return nil
 			})
 			env.Cluster.HoldSchedulerReply = false
+			env.Cluster.SchedulerQueueProbe = ""
 			env.Cluster.BlockSchedulerDispatch = false
 			env.Cluster.DropSchedulerReply = false
 			if err != nil {
@@ -328,6 +332,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			}
 			if held {
 				break
+			}
+		}
+		if originalTransfer != nil {
+			if err := replayRetiredTransfer(ctx, env, recovery, run, originalTransfer, start); err != nil {
+				return fmt.Errorf("redeliver retired transfer: %w", err)
 			}
 		}
 	} else {

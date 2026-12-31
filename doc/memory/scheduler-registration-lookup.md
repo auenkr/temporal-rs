@@ -131,3 +131,42 @@ Go also ended with one target and no live execute task. The Rust fixture
 kept attempt 1 across the injected loss. These checks cover identity and
 retirement, not identical retry timing. New Rust observations remain
 behind `eval-scheduler-chain`. Public callback registration is unchanged.
+
+## Physical redelivery after the scheduler commit
+
+[Focused Evals 52965759902](https://github.com/auenkr/temporal-rs/actions/runs/52965759902)
+passed `scheduler_predispatch` at `84df83591` on PostgreSQL, one iteration.
+After the earlier lost start reply, the recovery owner committed its
+Invoker update. The eval then withheld the transfer queue acknowledgment.
+It read the unacknowledged physical row from PostgreSQL, restarted History
+and required the new executor to process that task on queue attempt 1.
+The test neither inserts a queue row nor invokes the handler directly.
+
+* Rust kept Go transfer `2097155` (transition 1, offset 2) and request
+  `sched-auto-39213e5d-e4cc-59a0-85b4-3a7935a08489`. The held physical
+  protobuf still equaled Go's original. All starts returned target run
+  `8528fe24-500e-45f6-b1a0-1ea485b9cb3d`. The persisted Invoker attempt
+  stayed at 1. Process 46551 retired the request once and withheld the
+  queue acknowledgment on executable attempt 3. Process 46636 loaded
+  the same task on executable attempt 1 and returned an empty dispatch.
+  See `rust_history-logs/07-history-rust.log` and `08-history-rust.log`.
+* Go advanced to Invoker attempt 2, replacing task `2097153` with
+  `3145731` for request `sched-auto-646a56e2-5151-57be-842f-f5fc7cf7a540`.
+  Process 38376 committed and held the replacement. Process 38481 saw
+  both physical IDs as stale. The target remained
+  `01a2cc28-f73f-7c63-93f2-844c2a6f4bbd`.
+
+The queue attempt resets on restart independently of the persisted
+Invoker attempt. Both runs retained exactly one execution, action count 1,
+zero budget, the same scheduler root and recorded start, and no live
+execute task. The replay process did not dispatch another start. This
+checks stale delivery after retirement, without requiring immediate row
+deletion or identical retry bookkeeping.
+
+[First baseline 52962248628](https://github.com/auenkr/temporal-rs/actions/runs/52962248628)
+showed why inspecting the internal CHASM error text at the Go executor
+failed. `ChasmEngine.convertNotFoundError` maps it to a scheduler-specific
+NotFound. Check that mapped error together with the exact persisted
+Invoker and a successful read of its retired state. The Go overlay tracks
+which handler actually recorded a start. Rust injection is compiled only
+under `eval-scheduler-chain` and selected by the scheduler run ID.

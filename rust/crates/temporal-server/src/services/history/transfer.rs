@@ -81,15 +81,31 @@ impl Transfer {
             let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
             let engine = shard.engine().await?;
             let api = engine.workflows().ok_or(TaskError::Retry)?;
-            return api
-                .process_scheduler_outbound(
-                    task,
-                    Some(self.frontend.as_ref()),
-                    #[cfg(feature = "eval-scheduler-chain")]
-                    Some(self.history.as_ref()),
-                )
-                .await
-                .map_err(TaskError::from);
+            api.process_scheduler_outbound(
+                task,
+                Some(self.frontend.as_ref()),
+                #[cfg(feature = "eval-scheduler-chain")]
+                Some(self.history.as_ref()),
+            )
+            .await
+            .map_err(TaskError::from)?;
+            // The scheduler write has finished. Keep the physical task
+            // unacknowledged until a new queue reader takes ownership.
+            #[cfg(feature = "eval-scheduler-chain")]
+            if let Ok(probe) = std::env::var("EVALS_SCHEDULER_QUEUE")
+                && let Some((mode, run)) = probe.split_once(':')
+                && run == task.workflow_key.run_id
+            {
+                eprintln!(
+                    "scheduler queue {mode} {run} {} {}",
+                    task.task_id,
+                    executable.attempt()
+                );
+                if mode == "hold" {
+                    return Err(TaskError::Retry);
+                }
+            }
+            return Ok(());
         }
         if !matches!(
             task.kind,
