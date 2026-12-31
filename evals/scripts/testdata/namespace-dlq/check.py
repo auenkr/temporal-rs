@@ -112,3 +112,33 @@ check(dict(after_free, purge_bounds=[1]), "blocked", "purge_bounds[0] outstandin
 pg = dict(alternated, max_issued=200, max_stored=200, next_id=201)
 check(dict(pg, cursors=[198]), "blocked", "cursors[0] outstanding")
 check(dict(pg, purge_bounds=[1]), "blocked", "purge_bounds[0] outstanding")
+
+# Prior reports can establish a durable floor but say nothing about invalidation.
+new_fields = {"participants", "participants_complete", "committed_ids_verified",
+              "invalidation_atomic", "generation_restore_verified", "legacy_references_fenced"}
+old = check({k: v for k, v in base.items() if k not in new_fields}, "indeterminate")
+assert set(old["indeterminate"]) == new_fields
+roles = base["participants"]
+for role in roles:
+    partial = {k: v for k, v in roles.items() if k != role}
+    check(dict(base, participants=partial), "indeterminate", "participants." + role)
+for role in (*roles, "repair"):
+    for mode, status in (("bypass", "blocked"), ("legacy", "blocked"),
+                         (None, "indeterminate"), ("enforced", "indeterminate")):
+        check(dict(base, participants={**roles, role: mode}), status, "participants." + role)
+
+# The allocator may survive a downgrade while the old Admin path ignores epochs.
+downgrade = dict(base, writers={**base["writers"], "rollback": "enforced"})
+check(dict(downgrade, participants={**roles, "rollback": "legacy"}),
+      "blocked", "participants.rollback")
+check(dict(downgrade, participants={**roles, "rollback": "coordinated"}), "consistent")
+check(dict(base, writers={**base["writers"], "rollback": "legacy"}),
+      "blocked", "writers.rollback")
+mixed = check(dict(downgrade, participants={**roles, "drain": "legacy", "rollback": None},
+                   invalidation_atomic=False, generation_restore_verified=None),
+              "blocked", "participants.drain")
+assert set(mixed["blockers"]) == {"invalidation_atomic", "participants.drain"}
+assert set(mixed["indeterminate"]) == {"generation_restore_verified", "participants.rollback"}
+for key in new_fields - {"participants"}:
+    check(dict(base, **{key: "unknown"}), "indeterminate", key)
+print("Participation, invalidation and legacy rollback checks passed")

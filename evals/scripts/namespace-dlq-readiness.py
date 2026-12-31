@@ -18,9 +18,11 @@ def assess(data):
     blocked, unknown = [], []
     flags = ("quiescent", "writers_complete", "references_complete",
              "commit_ordered", "counter_durable", "restore_floor_verified",
-             "guarded_deletes", "unbounded_purge_disabled")
+             "guarded_deletes", "unbounded_purge_disabled", "committed_ids_verified",
+             "participants_complete", "invalidation_atomic", "generation_restore_verified",
+             "legacy_references_fenced")
     numbers = ("ack", "max_stored", "max_issued", "next_id", "hidden_count")
-    allowed = {*flags, *numbers, "writers", "cursors", "purge_bounds"}
+    allowed = {*flags, *numbers, "writers", "participants", "cursors", "purge_bounds"}
     if not isinstance(data, dict):
         raise ValueError("expected object")
     if data.keys() - allowed:
@@ -31,16 +33,22 @@ def assess(data):
         elif data.get(key) is not True:
             unknown.append(key)
 
-    writers = data.get("writers")
-    if not isinstance(writers, dict) or not writers:
-        unknown.append("writers")
-    else:
-        for role in sorted(set(writers) | {"go", "rust", "rollback"}):
-            mode = writers.get(role)
-            if mode == "bypass":
-                blocked.append(f"writers.{role}")
-            elif mode not in ("enforced", "fenced"):
-                unknown.append(f"writers.{role}")
+    # Allocation enforcement does not establish generation participation.
+    for key, required, active in (
+        ("writers", {"go", "rust", "rollback"}, "enforced"),
+        ("participants", {"issue", "read", "merge", "purge", "drain", "restore", "rollback"},
+         "coordinated"),
+    ):
+        roles = data.get(key)
+        if not isinstance(roles, dict) or not roles:
+            unknown.append(key)
+            continue
+        for role in sorted(set(roles) | required):
+            mode = roles.get(role)
+            if mode in ("bypass", "legacy"):
+                blocked.append(f"{key}.{role}")
+            elif mode not in (active, "fenced"):
+                unknown.append(f"{key}.{role}")
 
     valid = {}
     for key in numbers:

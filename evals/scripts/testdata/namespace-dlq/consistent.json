@@ -1,6 +1,20 @@
 {
   "quiescent": true,
   "writers_complete": true,
+  "committed_ids_verified": true,
+  "participants_complete": true,
+  "participants": {
+    "issue": "coordinated",
+    "read": "coordinated",
+    "merge": "fenced",
+    "purge": "coordinated",
+    "drain": "coordinated",
+    "restore": "fenced",
+    "rollback": "fenced"
+  },
+  "invalidation_atomic": true,
+  "generation_restore_verified": true,
+  "legacy_references_fenced": true,
   "writers": {"go": "enforced", "rust": "enforced", "rollback": "fenced"},
   "references_complete": true,
   "cursors": [],

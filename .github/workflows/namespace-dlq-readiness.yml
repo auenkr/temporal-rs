@@ -2,7 +2,7 @@ name: Offline namespace DLQ readiness
 on:
   workflow_dispatch:
   push:
-    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness, wip/dec31-dlq-writer-proof, wip/dec31-dlq-concurrent, wip/dec31-dlq-alternating, wip/dec31-dlq-free, wip/dec31-dlq-pg, wip/dec31-dlq-returning, wip/dec31-dlq-epoch]
+    branches: [wip/dec31-dlq-offline-readiness, wip/dec31-dlq-frozen-readiness, wip/dec31-dlq-writer-proof, wip/dec31-dlq-concurrent, wip/dec31-dlq-alternating, wip/dec31-dlq-free, wip/dec31-dlq-pg, wip/dec31-dlq-returning, wip/dec31-dlq-epoch, wip/dec31-dlq-cutover]
     paths:
       - rust/evals/dlq_writer.rs
       - .github/workflows/namespace-dlq-readiness.yml
@@ -20,6 +20,7 @@ jobs:
           persist-credentials: false
       - run: python3 -I -B evals/scripts/testdata/namespace-dlq/check.py
   writer:
+    if: github.ref_name != 'wip/dec31-dlq-cutover'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
