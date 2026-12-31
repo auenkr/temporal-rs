@@ -93,12 +93,27 @@ func TestQuerySource(t *testing.T) {
 		p.RegisterWorkflow(receiptWait)
 		must(p.Start())
 		defer p.Stop()
-		launch := func() *exec.Cmd {
+		rust := os.Getenv("RUST_SOURCE")
+		launch := func(useRust bool) (*exec.Cmd, string) {
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestQuerySource$")
+			prefix := "source-"
+			if useRust {
+				cmd = exec.CommandContext(ctx, rust)
+				prefix = "rust-source-"
+			}
 			cmd.Env = append(os.Environ(), "SOURCE_NS="+ns)
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 			must(cmd.Start())
-			return cmd
+			actual, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", cmd.Process.Pid))
+			must(err)
+			want, err := filepath.Abs(cmd.Path)
+			must(err)
+			want, err = filepath.EvalSymlinks(want)
+			must(err)
+			if actual != want {
+				t.Fatalf("source binary %s expected %s", actual, want)
+			}
+			return cmd, fmt.Sprintf("%s%d", prefix, cmd.Process.Pid)
 		}
 		kill := func(cmd *exec.Cmd) {
 			must(cmd.Process.Kill())
@@ -149,7 +164,7 @@ func TestQuerySource(t *testing.T) {
 			}
 			delete(expected, x)
 		}
-		old := launch()
+		old, oldID := launch(rust != "" && next == cluster.Go)
 		r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "batch-source", TaskQueue: "source"}, querySource, members)
 		must(err)
 		src := sourcePair{r.GetID(), r.GetRunID()}
@@ -195,7 +210,7 @@ func TestQuerySource(t *testing.T) {
 			must(err)
 			closed(x)
 		}
-		fresh := launch()
+		fresh, freshID := launch(rust != "" && next == cluster.Rust)
 		if old.Process.Pid == fresh.Process.Pid {
 			t.Fatal("Worker PID reused")
 		}
@@ -205,14 +220,23 @@ func TestQuerySource(t *testing.T) {
 		commands := map[sourcePair]int64{}
 		replies := map[int64]bool{}
 		workers := map[string]bool{}
+		completedBy := map[int64]string{}
 		for _, e := range history(src) {
 			if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil {
 				workers[a.Identity] = true
+				completedBy[e.EventId] = a.Identity
 			}
 			if a := e.GetRequestCancelExternalWorkflowExecutionInitiatedEventAttributes(); a != nil {
 				x := sourcePair{a.WorkflowExecution.WorkflowId, a.WorkflowExecution.RunId}
 				if commands[x] != 0 || !slices.Contains(restored, x) {
 					t.Fatalf("duplicate or unexpected target %v", x)
+				}
+				issuer := freshID
+				if len(commands) < 3 {
+					issuer = oldID
+				}
+				if x != restored[len(commands)] || completedBy[a.WorkflowTaskCompletedEventId] != issuer {
+					t.Fatalf("unexpected command order or issuing Worker for %v, expected %s", x, issuer)
 				}
 				commands[x] = e.EventId
 			}
@@ -223,7 +247,7 @@ func TestQuerySource(t *testing.T) {
 				replies[a.InitiatedEventId] = true
 			}
 		}
-		if len(commands) != 11 || len(replies) != 11 || !workers[fmt.Sprintf("source-%d", old.Process.Pid)] || !workers[fmt.Sprintf("source-%d", fresh.Process.Pid)] {
+		if len(commands) != 11 || len(replies) != 11 || len(workers) != 2 || !workers[oldID] || !workers[freshID] {
 			t.Fatalf("commands=%d replies=%d workers=%v", len(commands), len(replies), workers)
 		}
 		credits := 0
@@ -264,6 +288,6 @@ func TestQuerySource(t *testing.T) {
 		if credits != want {
 			t.Fatalf("credits=%d want=%d", credits, want)
 		}
-		t.Logf("prototype to=%s source=%s workers=%d->%d persisted=11 commands=11 replies=11 credits=%d competing=%t excluded=0", next, src.Run, old.Process.Pid, fresh.Process.Pid, credits, compete)
+		t.Logf("prototype to=%s source=%s workers=%s->%s persisted=11 commands=11 replies=11 credits=%d competing=%t excluded=0", next, src.Run, oldID, freshID, credits, compete)
 	}
 }

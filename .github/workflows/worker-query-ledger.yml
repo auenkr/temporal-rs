@@ -2,6 +2,10 @@ name: Query ledger via Temporal service APIs
 on:
   workflow_dispatch:
     inputs:
+      rust_source:
+        description: Replace Go and Rust source Workers in both directions
+        type: boolean
+        default: false
       query_source:
         description: Replay a frozen query as workflow-issued cancellations across SDK Worker replacement
         type: boolean
@@ -65,6 +69,14 @@ jobs:
           workspaces: rust
           save-if: false
       - uses: ./.github/actions/rust-release
+      - name: Build the isolated Rust source Worker
+        if: inputs.rust_source
+        working-directory: rust
+        run: |
+          mkdir -p crates/temporal-workflow/examples
+          cp evals/query_source.rs crates/temporal-workflow/examples/
+          cargo build --locked -p temporal-workflow --example query_source
+          echo "RUST_SOURCE=$PWD/target/debug/examples/query_source" >> "$GITHUB_ENV"
       - name: Check frozen queries and service attribution across History swaps
         working-directory: evals
         env:
@@ -72,7 +84,8 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          if [[ "${{ inputs.query_source }}" == true ]]; then
+          if [[ "${{ inputs.query_source || inputs.rust_source }}" == true ]]; then
+            if [[ "${{ inputs.rust_source }}" == true ]]; then test -x "$RUST_SOURCE"; fi
             cp worker/testdata/{history_receipt,query_source}_test.go cmd/evals/
             gofmt -w cmd/evals/{history_receipt,query_source}_test.go
             CGO_ENABLED=0 go test -mod=mod -c -o ../bin/source.test ./cmd/evals
