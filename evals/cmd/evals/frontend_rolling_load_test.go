@@ -413,7 +413,7 @@ func verifyRollingLedger(t *testing.T, ctx context.Context, sdk client.Client, n
 		for {
 			page, err := sdk.WorkflowService().ListWorkflowExecutions(wait, req)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("visibility after %d rows: %v", len(seen), err)
 			}
 			for _, row := range page.Executions {
 				id := row.Execution.WorkflowId
@@ -426,6 +426,9 @@ func verifyRollingLedger(t *testing.T, ctx context.Context, sdk client.Client, n
 			if len(req.NextPageToken) == 0 {
 				break
 			}
+			// Keep the post-drain scan below Go's default 10 visibility
+			// requests per namespace per second, even for a 20-page ledger.
+			time.Sleep(125 * time.Millisecond)
 		}
 		if len(seen) == len(samples) {
 			break
