@@ -6,6 +6,10 @@ on:
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
     inputs:
+      queue_ack_contention:
+        description: Race Go and Rust queue acknowledgment writers on all SQL stores
+        type: boolean
+        default: false
       postgres_queue_ack:
         description: Run only the PostgreSQL queue acknowledgment interoperability test
         type: boolean
@@ -84,14 +88,14 @@ jobs:
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/fences.log"
 
   affected:
-    if: ${{ !inputs.selected && !inputs.reset_fences && !inputs.postgres_queue_ack && !inputs.other_queue_ack }}
+    if: ${{ !inputs.selected && !inputs.reset_fences && !inputs.postgres_queue_ack && !inputs.other_queue_ack && !inputs.queue_ack_contention }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-persistence temporal-persistence-interop
 
   suites:
     needs: affected
-    if: ${{ !cancelled() && (inputs.postgres_queue_ack || inputs.other_queue_ack || inputs.selected || needs.affected.outputs.run == 'true') }}
+    if: ${{ !cancelled() && (inputs.queue_ack_contention || inputs.postgres_queue_ack || inputs.other_queue_ack || inputs.selected || needs.affected.outputs.run == 'true') }}
     name: Go suites on ${{ matrix.database }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -126,10 +130,11 @@ jobs:
         env:
           RUST_STORE_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-persistence-interop
         run: |
-          if [[ "${{ inputs.postgres_queue_ack || inputs.other_queue_ack }}" == true ]]; then
+          if [[ "${{ inputs.queue_ack_contention || inputs.postgres_queue_ack || inputs.other_queue_ack }}" == true ]]; then
             set -o pipefail
-            bash rust/crates/temporal-persistence-interop/go/run.sh ${{ matrix.database }} -run '^TestRustQueueAckBoundary$' 2>&1 | tee test.log
-            grep -q '^--- PASS: TestRustQueueAckBoundary ' test.log
+            test_name=${{ inputs.queue_ack_contention && 'TestRustQueueAckContention' || 'TestRustQueueAckBoundary' }}
+            bash rust/crates/temporal-persistence-interop/go/run.sh ${{ matrix.database }} -run "^${test_name}$" 2>&1 | tee test.log
+            grep -q "^--- PASS: ${test_name} " test.log
           else
             bash evals/scripts/compare-persistence.sh ${{ matrix.database }}
           fi
