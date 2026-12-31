@@ -314,3 +314,45 @@ stats cannot identify the precise failed RPC. Three trials per pairing do
 not establish a general implementation difference. No Rust runtime change
 was justified. Abrupt failures and concurrent replacements remain outside
 this comparison.
+
+### Concurrent polls over a persisted root backlog, December 31, 2026
+
+[Focused run 53055643200](https://github.com/auenkr/temporal-rs/actions/runs/53055643200)
+passed on `e83b41948079bc0d8d3f7b1a9081d4c85f1097a0` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Use `matching_eviction`,
+`matching_poll_metrics=true`, `iterations=2` and auto roles. Two trials per
+pair used fresh databases and processes. The 88 metrics snapshots include
+all existing phases and per-role comparisons. Checkpoint cadence was unchanged.
+
+After registering and cancelling a forwarded poll, submit 24 independent
+workflows to the same root before SIGTERM. Decode all matching PostgreSQL
+rows across `tasks` and `tasks_v2`, require the exact namespace, root key,
+task ID and workflow/run set, then compare the ordered rows byte for byte
+once owners converge. Four private child pollers run six waves of four
+receipts. A successful empty response alone permits another poll for a slot.
+Each RPC must return within five seconds. First polls began 30–33 ms after
+convergence, including the SQL comparison. Drain times include all workflow
+task completions and are measured from that same convergence point.
+
+| Surviving child | Departing → new root | First wave filled by trial | First RPC range (ms) | Batch drain by trial (ms) |
+| --- | --- | --- | --- | --- |
+| Go | Go → Go | 0/4, 0/4 | 4901–4912 | 5380, 5111 |
+| Rust | Go → Rust | 4/4, 4/4 | 9–28 | 246, 323 |
+| Go | Rust → Go | 4/4, 0/4 | 15–31, 4901–4911 | 211, 5097 |
+| Rust | Rust → Go | 4/4, 4/4 | 15–37 | 201, 215 |
+
+All 12 empty first responses clustered in three handovers through Go
+children, including both pinned Go controls. The second polls took 5–15 ms.
+There were no later empty waves. Concurrent polls share a connection path
+and handover, so these are three affected handovers out of eight. This
+sample does not identify an individual transport failure or establish a
+Rust regression. No production code changed.
+
+All 192 unique receipts matched the workflow and run, had a usable token,
+attempt 1 and started event 3. After the existing metrics checks each new
+root underwent a second graceful restart with the same implementation.
+Every direct root poll returned empty in 4901–4902 ms, each loaded root
+reported zero backlog and drained readers, and every history contained one
+schedule, start, task completion and workflow completion. This verifies
+logical drain across restart. Physical deletion of acknowledged rows,
+abrupt loss and simultaneous owner changes were outside this check.

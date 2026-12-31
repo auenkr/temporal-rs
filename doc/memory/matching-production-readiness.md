@@ -106,7 +106,11 @@ change is justified by the incomplete comparison.
   second poll delivered the original task without duplicate starts. In 12
   paired preloaded handovers all direct first polls delivered. Four forwarded
   polls through Go children returned empty despite visible root backlog. All
-  four retries delivered once within 7 ms. Abrupt process loss and
+  four retries delivered once within 7 ms. With 24 persisted tasks and four
+  concurrent pollers per handover, all 192 workflows completed once and all
+  eight restarted roots reported zero backlog. Three handovers through Go
+  children needed first-wave retries, including both Go-only controls.
+  Abrupt process loss and
   complete OpenTelemetry export remain unverified by this check.
 - [Cassandra configuration](matching-cassandra-config.md) documents separate
   write and response budgets and a mutual-TLS relay test. DNS-SNI proxy
