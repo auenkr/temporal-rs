@@ -111,24 +111,30 @@ impl<'a> Bucket<'a> {
         let mut batches = batches.into_iter().peekable();
         let mut index = 0;
         while batches.peek().is_some() {
-            // Go's iterator counts JSON bytes and never splits a history batch.
-            let mut size = 0;
-            let mut body = Vec::new();
-            for batch in batches.by_ref() {
-                size += encode_archive(&batch)?.len();
-                body.push(batch);
-                if size >= 2 * 1024 * 1024 {
-                    break;
-                }
-            }
             let key = format!("{}/{index}", prefix.trim_start_matches('/'));
             index += 1;
             let head = self.client.head_object().bucket(&self.name).key(&key);
-            match head.send().await {
-                Ok(_) => continue,
+            let stored: Option<HistoryBlob> = match head.send().await {
+                Ok(_) => Some(decode_archive(&self.download(&key).await?)?),
                 Err(error) => {
                     if !error.as_service_error().is_some_and(|e| e.is_not_found()) {
                         return Err(ServiceError::unavailable("S3 history metadata failed"));
+                    }
+                    None
+                }
+            };
+            let mut body = Vec::new();
+            if let Some(part) = &stored {
+                // A different encoder can cross the size target one batch earlier or later.
+                // Validate the actual stored boundary before advancing past this key.
+                body.extend(batches.by_ref().take(part.body.len()));
+            } else {
+                let mut size = 0;
+                for batch in batches.by_ref() {
+                    size += encode_archive(&batch)?.len();
+                    body.push(batch);
+                    if size >= 2 * 1024 * 1024 {
+                        break;
                     }
                 }
             }
@@ -153,6 +159,12 @@ impl<'a> Bucket<'a> {
                 header: Some(header),
                 body,
             };
+            if let Some(part) = stored {
+                if part != blob {
+                    return Err(ServiceError::internal("conflicting S3 history part"));
+                }
+                continue;
+            }
             self.client
                 .put_object()
                 .bucket(&self.name)

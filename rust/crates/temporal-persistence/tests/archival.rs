@@ -280,7 +280,7 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path,
                 page_size: 10,
             };
             let all = provider.read(uri.into(), read).await.unwrap();
-            assert!(all.batches == blob.body, "shifted retry lost or repeated events");
+            assert!(all.batches == blob.body);
             assert!(all.next_page_token.is_none());
         }
     }
