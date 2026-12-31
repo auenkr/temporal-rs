@@ -168,7 +168,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
 	activityTimeout := tail == "activity-timeout"
 	activityRetry := tail == "activity-retry" || activityTimeout
-	activityChain := tail == "activity-chain" || activityRetry
+	activityCron := tail == "activity-cron-mixed" || tail == "activity-cron-result-timeout"
+	activityChain := tail == "activity-chain" || activityRetry || activityCron
+	if activityCron {
+		tail = strings.TrimPrefix(tail, "activity-")
+	}
 	activityRuns := map[string]bool{}
 	observeActivities := func() error {
 		db := &workerCluster{restoreCluster: standby}
@@ -738,7 +742,9 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 				continue
 			}
 			kind = "continue-" + strings.TrimSuffix(tail, "-tail")
-			if outgoingRetry {
+			if activityCron {
+				kind = "activity-" + tail
+			} else if outgoingRetry {
 				kind = "retry"
 			} else if outgoingTimeout {
 				kind = "timeout-root"
@@ -1512,8 +1518,12 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			kind = "cron-mixed"
 		}
 	}
+	activityCron := kind == "activity-cron-mixed" || kind == "activity-cron-result-timeout"
+	if activityCron {
+		kind = strings.TrimPrefix(kind, "activity-")
+	}
 	activityTimeout := kind == "continue-activity-timeout"
-	activityChain := kind == "continue-activity-chain" || kind == "continue-activity-retry"
+	activityChain := kind == "continue-activity-chain" || kind == "continue-activity-retry" || activityCron
 	if activityTimeout {
 		kind = "timeout-root"
 	} else if kind == "continue-activity-retry" {
@@ -1775,13 +1785,13 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 		if terminate || cronTimer || rootTimeout || (childTimeout && !requested) || (index == size-1 && (kind == "continue-timeout" || expiry || listed)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
 			count := 3
-			if startedTask || destination != nil || activityTimeout {
+			if startedTask || destination != nil || activityTimeout || activityCron {
 				task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
 				if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) || len(task.GetTaskToken()) == 0 {
 					return nil, fmt.Errorf("%s poll %v: %v", kind, item.run, err)
 				}
 				count = 5
-				if activityTimeout {
+				if activityTimeout || activityCron {
 					if err := startActivity(item.run, task.TaskToken, false); err != nil {
 						return nil, err
 					}
@@ -2105,9 +2115,13 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		if index < size-1 {
 			next := chain[index+1]
 			next.run.RunId = closeEvent.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+			completion := int64(4)
+			if activityChain {
+				completion = 8
+			}
 			if cron && outcome.GetCompleteWorkflowExecutionCommandAttributes() != nil {
 				ended := closeEvent.GetWorkflowExecutionCompletedEventAttributes()
-				if ended.GetWorkflowTaskCompletedEventId() != 4 || !proto.Equal(ended.GetResult(), outcome.GetCompleteWorkflowExecutionCommandAttributes().GetResult()) {
+				if ended.GetWorkflowTaskCompletedEventId() != completion || !proto.Equal(ended.GetResult(), outcome.GetCompleteWorkflowExecutionCommandAttributes().GetResult()) {
 					return nil, fmt.Errorf("invalid cron completion %v", closeEvent)
 				}
 				next.run.RunId = ended.NewExecutionRunId
@@ -2117,10 +2131,6 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 				want := enums.RETRY_STATE_IN_PROGRESS
 				if cron {
 					want = cronState
-				}
-				completion := int64(4)
-				if activityChain {
-					completion = 8
 				}
 				if ended.GetWorkflowTaskCompletedEventId() != completion || ended.GetRetryState() != want || !proto.Equal(ended.GetFailure(), reason) {
 					return nil, fmt.Errorf("invalid %s failure: %v", kind, ended)
