@@ -2,6 +2,10 @@ name: Live Worker and batch coordinator recovery
 on:
   workflow_dispatch:
     inputs:
+      version_probe:
+        description: Replay legacy and version-marked cancellation histories on Go and Rust
+        type: boolean
+        default: false
       receipt_probe:
         description: Compare server-generated external cancellation origin with batch calls
         type: boolean
@@ -68,6 +72,11 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd ../evals
           cp worker/testdata/worker_recovery_test.go cmd/evals/
+          if [[ "${{ inputs.version_probe }}" == true ]]; then
+            cp worker/testdata/batch_version_test.go cmd/evals/
+            sed -i '/t.Logf("first=%s mode=%s attempt=2 raw=/i\ checkBatchVersion(t, ctx, cli, m.Items[0].W, m.Items[0].R)' cmd/evals/worker_recovery_test.go
+            gofmt -w cmd/evals/batch_version_test.go
+          fi
           gofmt -w cmd/evals/worker_recovery_test.go
           git diff --no-index worker/testdata/worker_recovery_test.go cmd/evals/worker_recovery_test.go || true
           go test -mod=mod -c -o ../bin/recovery.test ./cmd/evals
@@ -84,7 +93,8 @@ jobs:
         working-directory: evals
         env:
           CONVERSION: ${{ inputs.conversion }}
-          LINKED: ${{ inputs.linked || inputs.principal_probe || inputs.receipt_probe }}
+          LINKED: ${{ inputs.linked || inputs.principal_probe || inputs.receipt_probe || inputs.version_probe }}
+          VERSION_DIR: ${{ runner.temp }}
           RECEIPT_PROBE: ${{ inputs.receipt_probe }}
           PRINCIPAL_PROBE: ${{ inputs.principal_probe }}
         run: |
@@ -93,6 +103,7 @@ jobs:
           modes=(query)
           if [[ "$CONVERSION" == true ]]; then modes=(explicit race); fi
           if [[ "$LINKED" == true ]]; then modes=(linked compete); fi
+          if [[ "${{ inputs.version_probe }}" == true ]]; then modes=(linked); fi
           for mode in "${modes[@]}"; do
             export BATCH_INPUT="$mode"
             for first in go rust; do
@@ -118,3 +129,14 @@ jobs:
             done
           done
           exit "$failed"
+      - name: Replay the same histories through the Rust batch workflow
+        if: inputs.version_probe
+        working-directory: rust
+        env:
+          VERSION_DIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          cp evals/batch_version.rs crates/temporal-worker/src/batcher/
+          printf '\n#[cfg(test)]\nmod batch_version;\n' >> crates/temporal-worker/src/batcher.rs
+          cargo test --locked -p temporal-worker --lib batch_version_boundary -- --nocapture | tee "$RUNNER_TEMP/replay.log"
+          grep -F '1 passed' "$RUNNER_TEMP/replay.log"
