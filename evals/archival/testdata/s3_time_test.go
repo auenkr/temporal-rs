@@ -2,6 +2,7 @@ package s3store
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,8 +61,7 @@ func TestRustS3Time(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "s3-time.json"), data, 0600))
 }
 
-func TestRustS3Pages(t *testing.T) {
-	dir := os.Getenv("ARCHIVE_DIR")
+func fixtureStore(t *testing.T) *visibilityArchiver {
 	endpoint := os.Getenv("S3_FIXTURE")
 	require.True(t, strings.HasPrefix(endpoint, "http://127.0.0.1:"))
 	client := s3.New(s3.Options{
@@ -71,6 +71,12 @@ func TestRustS3Pages(t *testing.T) {
 	store := &visibilityArchiver{s3cli: client, queryParser: NewQueryParser()}
 	store.logger = log.NewNoopLogger()
 	store.metricsHandler = metrics.NoopMetricsHandler
+	return store
+}
+
+func TestRustS3Pages(t *testing.T) {
+	dir := os.Getenv("ARCHIVE_DIR")
+	store := fixtureStore(t)
 	uri, err := archiver.NewURI("s3://bucket/archive")
 	require.NoError(t, err)
 	checkWriterRetry(t, store, uri, dir)
@@ -196,4 +202,77 @@ func checkWriterRetry(t *testing.T, store *visibilityArchiver, uri archiver.URI,
 	require.NoError(t, store.Archive(t.Context(), uri, record))
 	require.NoError(t, store.Archive(t.Context(), uri, record))
 	check(4)
+}
+
+func TestRustS3Concurrent(t *testing.T) {
+	dir := os.Getenv("ARCHIVE_DIR")
+	store := fixtureStore(t)
+	uri, err := archiver.NewURI("s3://bucket/archive")
+	require.NoError(t, err)
+	data, err := os.ReadFile(filepath.Join(dir, "retry.json"))
+	require.NoError(t, err)
+	base, err := decodeVisibilityRecord(data)
+	require.NoError(t, err)
+	option := archiver.GetVisibilityArchivalRecordDeduplicationOption()
+	for _, pair := range []string{"go", "mixed"} {
+		for _, length := range []int64{42, 43} {
+			base.RunId = fmt.Sprintf("race-%s-%d", pair, length)
+			latest := proto.Clone(base).(*archiverpb.VisibilityRecord)
+			latest.HistoryLength = length
+			if pair == "go" {
+				done := make(chan error, 1)
+				go func() { done <- store.Archive(t.Context(), uri, latest, option) }()
+				err = store.Archive(t.Context(), uri, base, option)
+				require.NoError(t, <-done)
+				require.NoError(t, err)
+			} else {
+				if length == 42 {
+					require.NoError(t, os.WriteFile(filepath.Join(dir, "race-ready"), []byte("ready"), 0600))
+				}
+				require.NoError(t, store.Archive(t.Context(), uri, base, option))
+			}
+			check := func(repaired bool, count string) {
+				t.Helper()
+				puts, err := os.ReadFile(filepath.Join(dir, base.RunId+".puts"))
+				require.NoError(t, err)
+				require.Equal(t, count, string(puts), base.RunId)
+				for _, idx := range createIndexesToArchive(base) {
+					want := latest
+					if !repaired && idx.secondaryIndex == secondaryIndexKeyCloseTimeout {
+						want = base
+					}
+					key := constructTimestampIndex(uri.Path(), base.NamespaceId, idx.primaryIndex, idx.primaryIndexValue, idx.secondaryIndex, idx.secondaryIndexTimestamp, base.RunId)
+					body, err := Download(t.Context(), store.s3cli, uri, key)
+					require.NoError(t, err)
+					got, err := decodeVisibilityRecord(body)
+					require.NoError(t, err)
+					require.True(t, proto.Equal(want, got), key)
+					head, err := store.s3cli.HeadObject(t.Context(), &s3.HeadObjectInput{Bucket: aws.String("bucket"), Key: &key})
+					require.NoError(t, err)
+					hash, err := archiver.VisibilityArchivalRecordHash(want)
+					require.NoError(t, err)
+					require.Equal(t, hash, head.Metadata[archiver.VisibilityArchivalRecordHashMetadataKey], key)
+				}
+			}
+			check(false, "8")
+			if pair == "mixed" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, base.RunId+".retry"), []byte("retry"), 0600))
+				require.Eventually(t, func() bool {
+					_, err := os.Stat(filepath.Join(dir, base.RunId+".done"))
+					return err == nil
+				}, 20*time.Second, 10*time.Millisecond)
+			}
+			count := "8"
+			if length == 43 {
+				count = "10"
+			}
+			if pair == "mixed" {
+				check(true, count)
+			}
+			for range 2 {
+				require.NoError(t, store.Archive(t.Context(), uri, latest, option))
+				check(true, count)
+			}
+		}
+	}
 }

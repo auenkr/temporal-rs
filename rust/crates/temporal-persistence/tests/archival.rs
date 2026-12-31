@@ -132,6 +132,30 @@ async fn mixed_s3_pages() {
     let data = fs::read(root.join("retry.json")).unwrap();
     let mut record: temporal_proto::temporal::server::api::archiver::v1::VisibilityRecord =
         temporal_common::archival::decode_archive(&data).unwrap();
+    if env::var_os("S3_RACE").is_some() {
+        for length in [42, 43] {
+            record.run_id = format!("race-mixed-{length}");
+            record.history_length = length;
+            provider
+                .archive_with_deduplication(uri, record.clone(), true)
+                .await
+                .unwrap();
+            let signal = root.join(format!("{}.retry", record.run_id));
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while !signal.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            provider
+                .archive_with_deduplication(uri, record.clone(), true)
+                .await
+                .unwrap();
+            fs::write(root.join(format!("{}.done", record.run_id)), b"done").unwrap();
+        }
+        return;
+    }
     provider.archive(uri, record.clone()).await.unwrap();
     provider.archive(uri, record.clone()).await.unwrap();
     let puts = |run: &str| fs::read_to_string(root.join(format!("{run}.puts"))).unwrap();

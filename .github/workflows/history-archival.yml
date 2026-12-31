@@ -66,6 +66,16 @@ jobs:
           (cd rust && cargo test --locked -p temporal-persistence --test archival -- --include-ignored)
           test -d "$ARCHIVE_DIR/sqlite"
           READ_RUST=rust s3_compare "^TestRustS3Pages$"
+          s3_compare '^TestRustS3Concurrent$' &
+          control=$!
+          for attempt in {1..600}; do
+            test -s "$ARCHIVE_DIR/race-ready" && break
+            kill -0 "$control" || break
+            sleep 0.1
+          done
+          test -s "$ARCHIVE_DIR/race-ready" || { wait "$control"; exit 1; }
+          (cd rust && S3_RACE=1 cargo test --locked -p temporal-persistence --test archival -- --ignored --exact mixed_s3_pages)
+          wait "$control"
           READ_RUST=sqlite compare
           (cd rust && cargo test --locked -p temporal-history --lib archive_task_guards -- --ignored) | tee "$RUNNER_TEMP/task.log"
           grep -F 'test result: ok. 2 passed' "$RUNNER_TEMP/task.log"
