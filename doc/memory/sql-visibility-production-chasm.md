@@ -315,3 +315,47 @@ in the reproduced cases. The earlier race did not capture prior failures,
 so its specific attempts cannot be attributed retroactively. The underlying
 reason for the temporary membership gap was not measured. No persistence
 or state transition divergence was confirmed. Production guards are unchanged.
+
+## Frontend registration, readiness and Go History routing
+
+[Focused PostgreSQL run 52962360068](https://github.com/auenkr/temporal-rs/actions/runs/52962360068)
+passed at f50f29910 with concurrent_cancel_ids=membership. The disposable
+runner instrumented local advertisement and health publication, Go History
+resolver changes and HTTP route counts. Both jobs kept Go History running.
+Each replaced the single Go frontend immediately before activity completion
+and cancellation with Go or Rust. Two cases per writer first ran the normal
+business ID visibility checks. No resolver wait or retry override was used.
+
+A real readiness difference was visible in the lifecycle code. Previously
+Rust Frontend::start enabled the interceptor and reported Serving before
+Running::start called serve and join. Pinned Go WorkflowHandler.Start
+waits for membership initialization. Rust now waits asynchronously for the
+local monitor before publishing readiness and cancels and joins that task
+before draining. Waiting synchronously in start would block the join itself.
+This applies to the shared external and internal frontend lifecycle. The
+live test exercised the external frontend only.
+
+All traced frontend processes advertised before serving. For the four
+writer replacements in each job, the elapsed times from local registration
+to one available frontend in Go History were as follows, in milliseconds.
+
+| Replacement | Immediate, ack first | Queries first, ack first | Immediate, callback first | Queries first, callback first |
+| --- | ---: | ---: | ---: | ---: |
+| Go | 10.3 | 68.8 | 109.9 | 74.1 |
+| Rust | 339.4 | 183.1 | 70.3 | 117.0 |
+
+In the first Rust case Go History saw the old host draining and then
+removed. Relative to the replacement's registration, local Serving appeared
+at +0.08 ms, fixture readiness at +250.2 ms and cancellation at +261.4 ms.
+HTTP routing saw zero hosts at +267.7 and +293.3 ms, then one at +426.4 ms.
+History reported the held cancellation at attempt 2 with the prior
+Unavailable failure. The other seven cases were attempt 1. All eight passed
+the ordering, replay, terminal outcome and visibility checks.
+
+This was a single-host handoff propagation gap after local startup. No
+persistent loss was observed during the sampled runtime. The Go fixture
+also checks its own Admin DescribeCluster rings while Rust uses service
+health. Neither proves that History has converged. The local markers are
+after Go ring startup and after Rust role advertisement respectively.
+These samples do not establish a performance bound or prove that the
+readiness change removes the need for dispatch retries.
