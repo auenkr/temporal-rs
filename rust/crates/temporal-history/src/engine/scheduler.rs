@@ -754,6 +754,14 @@ impl WorkflowApi {
                     }
                 }
                 if std::env::var("EVALS_CLAIM_PHASE").as_deref() != Ok("hold") {
+                    if super::scheduler_grant::recovering() {
+                        scheduler_marker!(
+                            "scheduler recovery attempt {} {} {}",
+                            request.request_id,
+                            number,
+                            attempt.time.timestamp_micros()
+                        );
+                    }
                     scheduler_marker!(
                         "scheduler source bound {} {} {} {}",
                         key.run_id, request.request_id, number, version

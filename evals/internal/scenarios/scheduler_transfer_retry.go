@@ -282,9 +282,18 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 					if phase == 0 {
 						limit = 18 * time.Second
 					}
-					delay := b.BackoffTime.AsTime().Sub(mark)
+					// A recovered transfer may already have waited through
+					// multiple owners since the Invoker advanced its watermark.
+					base := mark
+					if crash && phase == 1 {
+						base, err = env.Cluster.RecoveredAttemptTime(b.RequestId, previous.Attempt)
+						if err != nil || base.Before(mark) || base.After(time.Now()) {
+							return fmt.Errorf("invalid recovery time %v after %v: %v", base, mark, err)
+						}
+					}
+					delay := b.BackoffTime.AsTime().Sub(base)
 					if delay < limit*8/10 || delay > limit+2*time.Second {
-						return fmt.Errorf("retry delay %s outside jitter window from watermark %v", delay, mark)
+						return fmt.Errorf("retry delay %s outside jitter window from %v", delay, base)
 					}
 					if err := checkTransferRetryTimer(ctx, ns, id, b); err != nil {
 						return err

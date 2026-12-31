@@ -645,6 +645,24 @@ func (c *Cluster) SchedulerReplyDropped(request, workflow, run string) bool {
 	return err == nil && strings.Contains(string(data), "scheduler dropped reply "+request+" "+workflow+" "+run+"\n")
 }
 
+func (c *Cluster) RecoveredAttemptTime(request string, attempt int64) (time.Time, error) {
+	data, err := os.ReadFile(c.processes["history"].logPath)
+	if err != nil {
+		return time.Time{}, err
+	}
+	prefix := fmt.Sprintf("scheduler recovery attempt %s %d ", request, attempt)
+	for _, line := range strings.Split(string(data), "\n") {
+		if stamp, ok := strings.CutPrefix(line, prefix); ok {
+			var micros int64
+			if _, err := fmt.Sscan(stamp, &micros); err != nil {
+				return time.Time{}, err
+			}
+			return time.UnixMicro(micros).UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("missing recovered attempt %d for %s", attempt, request)
+}
+
 func (c *Cluster) RetryTransfer(root, request, run string, losses int) (int64, error) {
 	data, err := os.ReadFile(c.processes["history"].logPath)
 	if err != nil {
