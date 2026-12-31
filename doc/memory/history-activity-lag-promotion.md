@@ -115,3 +115,29 @@ stale writes, resumed from checkpoint 1 and converged on identical 11-event
 histories with one keyed effect. Promotion follows recovery here. Simultaneous
 shard eviction during the write was not exercised. The receiver checks shard
 validity before status repeats and again before publishing batch progress.
+
+## Eviction during a blocked history insert
+
+Use history-evicted to call CloseShard(1) on the standby while PostgreSQL
+is sleeping on the first node 4 insert. Leave the relay connected and wait
+for the old receiver to end. Hold the replacement stream until the old
+write drains. Require no covering ACK, zero node 4 rows, a higher range,
+next event 4 and no scheduled activity before replay.
+
+[Run 52990402536](https://github.com/auenkr/temporal-rs/actions/runs/52990402536)
+found one Rust node before replay despite no covering ACK. Detached shard
+writes can outlive a stream and the persistence retry can append SQL history
+before the mutable-state range lock. A post-replay count alone can miss this.
+At 4c15cde5a shard workflow updates check validity before every store attempt,
+including retries. Already running calls retain existing completion handling.
+
+[Run 52991432421](https://github.com/auenkr/temporal-rs/actions/runs/52991432421)
+passed 27 tests and both receiver cases. Each sent two non-covering statuses,
+closed the old stream, left zero nodes and reacquired range 2 from range 1.
+Go replayed 1048609 and acknowledged 1048610. Rust replayed 1048608 and
+acknowledged 1048609. Each produced one durable schedule node and identical
+five-event histories before promotion, then converged on 11 events with one
+keyed effect. The worker allows up to two fully empty polls before retry
+eligibility. The first delivered task still has to satisfy every check.
+This exercises same-host shard reacquisition with a one-shot insert failure.
+It does not prove cancellation of an already executing successful insert.
