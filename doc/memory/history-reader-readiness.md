@@ -334,3 +334,30 @@ removed the expired inventory siblings and preserved the live pair.
 The scanner inventory remains separate from the real History timer store.
 This covers serial replay with saved raw history, excluding concurrent
 imports, archival and ambiguous commit responses.
+
+## Source growth during multi-cluster backfill
+
+[Actions 53020566536](https://github.com/auenkr/temporal-rs/actions/runs/53020566536)
+at `3b4b9547c` passed all four Go/Rust History pairings with
+`reader_growth=true`. The disposable fixture signals the active run after
+Admin stages events 1–2 on standby, while execution and current rows are
+still absent. It finishes the bounded import, checks the original prefix
+and source next_event_id 4, waits for durable reader progress past the
+sampled shard cutoff and re-exports through the new boundary.
+
+Every standby already exposed exactly one signal at event 3 before the
+refreshed import. Both full comparisons passed the offline diagnostic.
+Repeat import preserved execution, current, tree and node row versions.
+The terminated run and post-reader control also matched their sources.
+
+[First probe](https://github.com/auenkr/temporal-rs/actions/runs/53019425663)
+assumed one physical tree. Go → Go retained an additional prefix-only
+branch. The passing run reproduced it before refresh and verified both
+prefixes decoded to the original events, only one branch held node 3,
+and replay left both intact. The other pairings observed one tree.
+This race does not guarantee a particular physical branch count.
+No cleanup or service change was needed for logical continuity.
+
+Coverage is one signal with native replication active and a stable source
+afterward. A stalled stream needing suffix repair, continuous writes and
+failover during import remain unverified. The diagnostic stays read-only.
