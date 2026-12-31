@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Only for the isolated GitHub-hosted comparison job.
+set -euo pipefail
+test "${GITHUB_ACTIONS:-}" = true
+base=http://127.0.0.1:19200
+image=elasticsearch:8.5.0
+if ! docker pull "$image"; then
+  image=docker.elastic.co/elasticsearch/elasticsearch:8.5.0
+  docker pull "$image"
+fi
+node=$(docker run -d --rm -p 127.0.0.1:19200:9200 \
+  -e discovery.type=single-node -e xpack.security.enabled=false \
+  -e ingest.geoip.downloader.enabled=false -e 'ES_JAVA_OPTS=-Xms1g -Xmx1g' \
+  -e cluster.routing.allocation.disk.watermark.low=512mb \
+  -e cluster.routing.allocation.disk.watermark.high=256mb \
+  -e cluster.routing.allocation.disk.watermark.flood_stage=128mb "$image")
+cleanup_node() {
+  if [[ $? != 0 ]]; then docker logs --tail 80 "$node" || true; fi
+  docker rm -f "$node" >/dev/null
+}
+trap cleanup_node EXIT
+for attempt in {1..90}; do
+  if curl -fs --max-time 3 "$base/_cluster/health?wait_for_status=yellow&timeout=1s" | jq -e '.timed_out == false' >/dev/null; then break; fi
+  sleep 2
+done
+curl -fsS "$base/" | tee results/node-version.json | jq -e '.version.number == "8.5.0"'
+curl -fsS -X PUT "$base/_template/temporal_eval" -H 'Content-Type: application/json' \
+  --data-binary @go/schema/elasticsearch/visibility/index_template_v7.json | jq -e '.acknowledged'
+for mode in go rust go_rust rust_go; do
+  index="temporal_visibility_v1_eval_$mode"
+  curl -fsS -X PUT "$base/$index" | jq -e '.acknowledged'
+  curl -fsS "$base/$index/_mapping" | jq -e --arg index "$index" '.[$index].mappings.properties.HistoryLength.type == "long"'
+done
+
+export RUST_NODE_EVAL="$PWD/rust/target/debug/examples/elasticsearch_node"
+export NODE_RESULTS="$PWD/results"
+pkg=common/persistence/visibility/store/elasticsearch
+cp evals/visibility/node.go.inc "go/$pkg/node_eval_test.go"
+(cd go && go test -timeout 180s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^TestVisibilityNode$' "./$pkg")
+test "$(wc -l < results/node.jsonl)" -eq 40
+curl -fsS -X POST "$base/temporal_visibility_v1_eval_*/_refresh" | jq -e '._shards.failed == 0'
+curl -fsS "$base/temporal_visibility_v1_eval_*/_count" | jq -e '.count == 0 and ._shards.failed == 0'
