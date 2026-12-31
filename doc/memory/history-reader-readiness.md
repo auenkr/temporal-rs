@@ -692,3 +692,30 @@ This observes the failure-handling owner in each direction. It cannot
 attest to later config reloads or replace continuity and fencing checks.
 The fixture cutoff of 1 only tests reader presence and progress. Supply
 independent cutover boundaries when using the offline command.
+
+## Rollback while attempt 2 is pending
+
+Use history-activity-failover-start.yml with probe=rollback. This selects
+only the two sequential mixed History jobs with Go Matching and incrementing
+stamps on both owners. [Actions 53043484509](https://github.com/auenkr/temporal-rs/actions/runs/53043484509)
+passed at acf08f3c4. The earlier build stopped at vet before any handoff.
+
+The original owner started and heartbeated attempt 1. After namespace
+promotion to version 2, the temporary owner failed that token with a
+stamp-0 task in its Matching queue. Both databases had to agree on the
+pending attempt, heartbeat payload, failure, stamp 1 and 35-second retry
+deadline before and after rollback. Each move required namespace agreement
+and rejection by the displaced owner on all four shards before proceeding.
+
+| History sequence | Time left at version 11 | Start after due | Delivery after due |
+| --- | ---: | ---: | ---: |
+| Go → Rust → Go | 32.863 s | 2.670 ms | 6.264 ms |
+| Rust → Go → Rust | 33.899 s | 6.515 ms | 13.386 ms |
+
+The original owner returned the heartbeat on attempt 2, rejected the old
+completion while running and rejected both tokens after completion. Both
+histories agreed on one version-11 completion. Two worker calls produced
+one claim keyed by run and activity. The stale queue timestamp belongs to
+the temporary owner's Matching service. It does not establish that the
+returning owner had a stale task in its own queue. This probe uses fixed
+fixture settings and does not exercise concurrent owners or live reload.
