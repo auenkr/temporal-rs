@@ -8,7 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
- "testing"
+	"testing"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -23,8 +23,8 @@ import (
 	m "go.temporal.io/server/api/matchingservice/v1"
 	p "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc"
- "google.golang.org/grpc/stats"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -68,7 +68,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 	require.NoError(t, err)
 	port := "5432"
 	scope := os.Getenv("SEED_SCOPE")
-	if scope == "recovery" || scope == "durable" || scope == "conflict" || scope=="concurrent" {
+	if scope == "recovery" || scope == "durable" || scope == "conflict" || scope == "concurrent" {
 		port = "55432"
 		env = append(env, "DB_PORT="+port)
 	}
@@ -77,7 +77,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 	cluster.Services = []string{"matching", "history", "frontend"}
 	services := map[string][]string{}
 	var held <-chan string
-	if scope == "lost" || scope == "durable" || scope == "conflict" || scope=="concurrent" {
+	if scope == "lost" || scope == "durable" || scope == "conflict" || scope == "concurrent" {
 		port, hit, stop := seedSQLFault(t, ctx, true, "evals-matching-d-update", port)
 		defer stop()
 		held = hit
@@ -123,8 +123,10 @@ func TestSeedMatchingReplay(t *testing.T) {
 	if scope == "conflict" {
 		modes = []string{"same", "mixed"}
 	}
-	if scope=="concurrent" {modes=[]string{"stalesame","freshsame","stale","fresh"}}
- for _, source := range []string{"go", "rust"} {
+	if scope == "concurrent" {
+		modes = []string{"stalesame", "freshsame", "stale", "fresh"}
+	}
+	for _, source := range []string{"go", "rust"} {
 		for _, mode := range modes {
 			for _, starter := range []string{"go", "rust"} {
 				runs = append(runs, scenario{order: "abcdabcde", mode: mode, starter: starter, source: source})
@@ -145,8 +147,8 @@ func TestSeedMatchingReplay(t *testing.T) {
 		}, 45*time.Second, 200*time.Millisecond)
 		versions := map[string]int64{}
 		var prior *p.TaskQueueUserData
-		concurrent:=scope=="concurrent" && run.mode!=""
- conflict := concurrent || run.mode == "same" || run.mode == "mixed"
+		concurrent := scope == "concurrent" && run.mode != ""
+		conflict := concurrent || run.mode == "same" || run.mode == "mixed"
 		var winner *p.TaskQueueUserData
 		lostReply := conflict || run.mode == "lost" || run.mode == "durable"
 		restartMatching := lostReply || run.mode == "recovery"
@@ -203,7 +205,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 				}
 			}
 			if step == 3 && lostReply {
-				owner, db = loseSeedCommit(t, ctx, c, db, matching, req, driverEnv, owner, prior, held, strings.HasSuffix(run.mode,"same"), interrupt)
+				owner, db = loseSeedCommit(t, ctx, c, db, matching, req, driverEnv, owner, prior, held, strings.HasSuffix(run.mode, "same"), interrupt)
 				versions[q] = 3
 				_, err = fmt.Fprintf(trace, "%s D committed, reply withheld, replacement sql=3 cache=3 clock=103/4/1\n", label)
 				require.NoError(t, err)
@@ -239,14 +241,16 @@ func TestSeedMatchingReplay(t *testing.T) {
 				want = winner
 			}
 			var response *m.ApplyTaskQueueUserDataReplicationEventResponse
- if concurrent && step==7 {
- pid:=c.PIDs()["matching"]
- response,winner=raceSeedD(t,ctx,db,req,driverEnv,strings.HasPrefix(run.mode,"fresh"))
- require.Equal(t,pid,c.PIDs()["matching"])
- want=winner;versions[q]++
- }else{
- response,err=matching.ApplyTaskQueueUserDataReplicationEvent(ctx,req);require.NoError(t,err)
- }
+			if concurrent && step == 7 {
+				pid := c.PIDs()["matching"]
+				response, winner = raceSeedD(t, ctx, db, req, driverEnv, strings.HasPrefix(run.mode, "fresh"))
+				require.Equal(t, pid, c.PIDs()["matching"])
+				want = winner
+				versions[q]++
+			} else {
+				response, err = matching.ApplyTaskQueueUserDataReplicationEvent(ctx, req)
+				require.NoError(t, err)
+			}
 			versions[q]++
 			got, err := matching.GetTaskQueueUserData(ctx, &m.GetTaskQueueUserDataRequest{NamespaceId: id, TaskQueue: q, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
 			require.NoError(t, err)
@@ -341,8 +345,8 @@ func TestSeedMatchingReplay(t *testing.T) {
 // has succeeded through Matching and been observed separately in SQL and cache.
 func applyNewerSeedD(t *testing.T, ctx context.Context, db *pgx.Conn, matching m.MatchingServiceClient, stale *m.ApplyTaskQueueUserDataReplicationEventRequest, env []string) *p.TaskQueueUserData {
 	t.Helper()
-	winner:=newerSeedPayload()
- _, err := matching.ApplyTaskQueueUserDataReplicationEvent(ctx, &m.ApplyTaskQueueUserDataReplicationEventRequest{NamespaceId: stale.NamespaceId, TaskQueue: stale.TaskQueue, UserData: winner})
+	winner := newerSeedPayload()
+	_, err := matching.ApplyTaskQueueUserDataReplicationEvent(ctx, &m.ApplyTaskQueueUserDataReplicationEventRequest{NamespaceId: stale.NamespaceId, TaskQueue: stale.TaskQueue, UserData: winner})
 	require.NoError(t, err)
 	key := uuid.MustParse(stale.NamespaceId)
 	var raw []byte
@@ -365,25 +369,31 @@ func applyNewerSeedD(t *testing.T, ctx context.Context, db *pgx.Conn, matching m
 	return winner
 }
 
-func newerSeedPayload()*p.TaskQueueUserData{
-stamp := &clock.HybridLogicalClock{WallClock: 110, Version: 1, ClusterId: 2}
+func newerSeedPayload() *p.TaskQueueUserData {
+	stamp := &clock.HybridLogicalClock{WallClock: 110, Version: 1, ClusterId: 2}
 	return &p.TaskQueueUserData{Clock: stamp, VersioningData: &p.VersioningData{AssignmentRules: []*p.AssignmentRule{{Rule: &tq.BuildIdAssignmentRule{TargetBuildId: "seed-newer"}, CreateTimestamp: stamp}}}}
-	}
+}
 
 // Observe the two client sends on one connection without treating goroutine
 // scheduling as evidence that a second RPC has entered the transport.
 type seedSends chan struct{}
-func (s seedSends) TagRPC(ctx context.Context,_ *stats.RPCTagInfo)context.Context{return ctx}
-func (s seedSends) TagConn(ctx context.Context,_ *stats.ConnTagInfo)context.Context{return ctx}
-func (s seedSends) HandleConn(context.Context,stats.ConnStats){}
-func (s seedSends) HandleRPC(_ context.Context,e stats.RPCStats){if _,ok:=e.(*stats.OutPayload);ok{s<-struct{}{}}}
 
-func raceSeedD(t *testing.T,parent context.Context,db *pgx.Conn,stale *m.ApplyTaskQueueUserDataReplicationEventRequest,env []string,freshFirst bool)(*m.ApplyTaskQueueUserDataReplicationEventResponse,*p.TaskQueueUserData){
- t.Helper()
- ctx,cancel:=context.WithTimeout(parent,20*time.Second);defer cancel()
- key:=uuid.MustParse(stale.NamespaceId)
- require.Equal(t,"migration-seed-d",stale.TaskQueue)
- _,err:=db.Exec(ctx,fmt.Sprintf(`CREATE FUNCTION seed_order() RETURNS trigger LANGUAGE plpgsql AS $$
+func (s seedSends) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context   { return ctx }
+func (s seedSends) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
+func (s seedSends) HandleConn(context.Context, stats.ConnStats)                       {}
+func (s seedSends) HandleRPC(_ context.Context, e stats.RPCStats) {
+	if _, ok := e.(*stats.OutPayload); ok {
+		s <- struct{}{}
+	}
+}
+
+func raceSeedD(t *testing.T, parent context.Context, db *pgx.Conn, stale *m.ApplyTaskQueueUserDataReplicationEventRequest, env []string, freshFirst bool) (*m.ApplyTaskQueueUserDataReplicationEventResponse, *p.TaskQueueUserData) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
+	defer cancel()
+	key := uuid.MustParse(stale.NamespaceId)
+	require.Equal(t, "migration-seed-d", stale.TaskQueue)
+	_, err := db.Exec(ctx, fmt.Sprintf(`CREATE FUNCTION seed_order() RETURNS trigger LANGUAGE plpgsql AS $$
  BEGIN
  PERFORM pg_advisory_xact_lock(8274, NEW.version::integer);
  RETURN NEW;
@@ -391,36 +401,83 @@ func raceSeedD(t *testing.T,parent context.Context,db *pgx.Conn,stale *m.ApplyTa
  CREATE TRIGGER seed_order AFTER UPDATE ON task_queue_user_data FOR EACH ROW
  WHEN (NEW.namespace_id=decode('%x','hex') AND NEW.task_queue_name='migration-seed-d' AND NEW.version IN (4,5))
  EXECUTE FUNCTION seed_order();
- SELECT pg_advisory_lock(8274,4),pg_advisory_lock(8274,5);`,key[:]));require.NoError(t,err)
- sends:=make(seedSends,4)
- conn,err:=grpc.NewClient("127.0.0.1:7235",grpc.WithTransportCredentials(insecure.NewCredentials()),grpc.WithStatsHandler(sends));require.NoError(t,err);defer conn.Close()
- client:=m.NewMatchingServiceClient(conn)
- winner:=newerSeedPayload()
- fresh:=&m.ApplyTaskQueueUserDataReplicationEventRequest{NamespaceId:stale.NamespaceId,TaskQueue:stale.TaskQueue,UserData:winner}
- first,second:=stale,fresh
- if freshFirst {first,second=fresh,stale}
- type result struct{response *m.ApplyTaskQueueUserDataReplicationEventResponse;err error}
- launch:=func(req *m.ApplyTaskQueueUserDataReplicationEventRequest)<-chan result{
- done:=make(chan result,1);go func(){r,e:=client.ApplyTaskQueueUserDataReplicationEvent(ctx,req);done<-result{r,e}}()
- select{case <-sends:case r:=<-done:t.Fatalf("early RPC completion: %v",r.err);case <-ctx.Done():t.Fatal(ctx.Err())};return done
- }
- blocked:=func(version int){
- require.Eventually(t,func()bool{var count int;return db.QueryRow(ctx,`SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=8274 AND objid=$1::integer::oid AND objsubid=2 AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`,version).Scan(&count)==nil && count==1},5*time.Second,10*time.Millisecond)
- }
- verify:=func(version int64,want *p.TaskQueueUserData,stage string){
- var raw []byte;var v int64
- require.NoError(t,db.QueryRow(ctx,`SELECT version,data FROM task_queue_user_data WHERE namespace_id=$1 AND task_queue_name=$2`,key[:],stale.TaskQueue).Scan(&v,&raw));require.Equal(t,version,v)
- var stored p.TaskQueueUserData;require.NoError(t,proto.Unmarshal(raw,&stored));require.True(t,proto.Equal(want,&stored),stored.String())
- probe:=exec.CommandContext(ctx,os.Getenv("ADMIN_TEST"),"-test.v","-test.run=^TestSeedAdminPostgres$");probe.Env=append(env,"FETCH="+stage);probe.Stdout=os.Stdout;probe.Stderr=os.Stderr;require.NoError(t,probe.Run())
- }
- unlock:=func(v int){var ok bool;require.NoError(t,db.QueryRow(ctx,"SELECT pg_advisory_unlock(8274,$1)",v).Scan(&ok));require.True(t,ok)}
- a:=launch(first);blocked(4);b:=launch(second)
- verify(3,stale.UserData,"overlap")
- select{case r:=<-a:t.Fatalf("first returned before release: %v",r.err);case r:=<-b:t.Fatalf("second returned before release: %v",r.err);default:}
- unlock(4);blocked(5);verify(4,first.UserData,"firstcommit")
- t.Logf("overlapping D first committed clock=%d second input clock=%d",first.UserData.Clock.WallClock,second.UserData.Clock.WallClock)
- unlock(5)
- ra,rb:=<-a,<-b;require.NoError(t,ra.err);require.NoError(t,rb.err)
- _,err=db.Exec(ctx,"DROP TRIGGER seed_order ON task_queue_user_data; DROP FUNCTION seed_order()");require.NoError(t,err)
- if freshFirst{return rb.response,winner};return ra.response,winner
+ SELECT pg_advisory_lock(8274,4),pg_advisory_lock(8274,5);`, key[:]))
+	require.NoError(t, err)
+	sends := make(seedSends, 4)
+	conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithStatsHandler(sends))
+	require.NoError(t, err)
+	defer conn.Close()
+	client := m.NewMatchingServiceClient(conn)
+	winner := newerSeedPayload()
+	fresh := &m.ApplyTaskQueueUserDataReplicationEventRequest{NamespaceId: stale.NamespaceId, TaskQueue: stale.TaskQueue, UserData: winner}
+	first, second := stale, fresh
+	if freshFirst {
+		first, second = fresh, stale
+	}
+	type result struct {
+		response *m.ApplyTaskQueueUserDataReplicationEventResponse
+		err      error
+	}
+	launch := func(req *m.ApplyTaskQueueUserDataReplicationEventRequest) <-chan result {
+		done := make(chan result, 1)
+		go func() { r, e := client.ApplyTaskQueueUserDataReplicationEvent(ctx, req); done <- result{r, e} }()
+		select {
+		case <-sends:
+		case r := <-done:
+			t.Fatalf("early RPC completion: %v", r.err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return done
+	}
+	blocked := func(version int) {
+		require.Eventually(t, func() bool {
+			var count int
+			return db.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=8274 AND objid=$1::integer::oid AND objsubid=2 AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`, version).Scan(&count) == nil && count == 1
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+	verify := func(version int64, want *p.TaskQueueUserData, stage string) {
+		var raw []byte
+		var v int64
+		require.NoError(t, db.QueryRow(ctx, `SELECT version,data FROM task_queue_user_data WHERE namespace_id=$1 AND task_queue_name=$2`, key[:], stale.TaskQueue).Scan(&v, &raw))
+		require.Equal(t, version, v)
+		var stored p.TaskQueueUserData
+		require.NoError(t, proto.Unmarshal(raw, &stored))
+		require.True(t, proto.Equal(want, &stored), stored.String())
+		probe := exec.CommandContext(ctx, os.Getenv("ADMIN_TEST"), "-test.v", "-test.run=^TestSeedAdminPostgres$")
+		probe.Env = append(env, "FETCH="+stage)
+		probe.Stdout = os.Stdout
+		probe.Stderr = os.Stderr
+		require.NoError(t, probe.Run())
+	}
+	unlock := func(v int) {
+		var ok bool
+		require.NoError(t, db.QueryRow(ctx, "SELECT pg_advisory_unlock(8274,$1)", v).Scan(&ok))
+		require.True(t, ok)
+	}
+	a := launch(first)
+	blocked(4)
+	b := launch(second)
+	verify(3, stale.UserData, "overlap")
+	select {
+	case r := <-a:
+		t.Fatalf("first returned before release: %v", r.err)
+	case r := <-b:
+		t.Fatalf("second returned before release: %v", r.err)
+	default:
+	}
+	unlock(4)
+	blocked(5)
+	verify(4, first.UserData, "firstcommit")
+	t.Logf("overlapping D first committed clock=%d second input clock=%d", first.UserData.Clock.WallClock, second.UserData.Clock.WallClock)
+	unlock(5)
+	ra, rb := <-a, <-b
+	require.NoError(t, ra.err)
+	require.NoError(t, rb.err)
+	_, err = db.Exec(ctx, "DROP TRIGGER seed_order ON task_queue_user_data; DROP FUNCTION seed_order()")
+	require.NoError(t, err)
+	if freshFirst {
+		return rb.response, winner
+	}
+	return ra.response, winner
 }

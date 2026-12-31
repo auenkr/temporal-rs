@@ -89,7 +89,7 @@ func TestSeedAdminPostgres(t *testing.T) {
 		return
 	case "overlap", "firstcommit", "newer", "recovered", "committed", "open", "before", "redelivered", "after", "final":
 		want := int64(10)
-		if os.Getenv("FETCH")=="overlap" || os.Getenv("FETCH")=="firstcommit" || os.Getenv("FETCH") == "newer" || os.Getenv("FETCH") == "recovered" || os.Getenv("FETCH") == "committed" || os.Getenv("FETCH") == "open" || os.Getenv("FETCH") == "before" || os.Getenv("FETCH") == "redelivered" {
+		if os.Getenv("FETCH") == "overlap" || os.Getenv("FETCH") == "firstcommit" || os.Getenv("FETCH") == "newer" || os.Getenv("FETCH") == "recovered" || os.Getenv("FETCH") == "committed" || os.Getenv("FETCH") == "open" || os.Getenv("FETCH") == "before" || os.Getenv("FETCH") == "redelivered" {
 			want = 5
 		}
 		require.Equal(t, want, ack())

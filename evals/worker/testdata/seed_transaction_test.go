@@ -170,7 +170,7 @@ func loseSeedCommit(t *testing.T, ctx context.Context, c *cluster.Cluster, db *p
 	key := uuid.MustParse(req.NamespaceId)
 	require.Equal(t, "migration-seed-d", req.TaskQueue)
 	// The observer bypasses the relay in both cases.
-	durable := os.Getenv("SEED_SCOPE") == "durable" || os.Getenv("SEED_SCOPE") == "conflict" || os.Getenv("SEED_SCOPE")=="concurrent"
+	durable := os.Getenv("SEED_SCOPE") == "durable" || os.Getenv("SEED_SCOPE") == "conflict" || os.Getenv("SEED_SCOPE") == "concurrent"
 	if durable {
 		require.EqualValues(t, 55432, db.Config().Port)
 	} else {
