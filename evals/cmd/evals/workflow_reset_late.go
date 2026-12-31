@@ -138,6 +138,17 @@ func prepareLateReset(ctx context.Context, ns string, clients []wf.WorkflowServi
 					return fmt.Errorf("continue history events=%d: %v", len(h.GetEvents()), err)
 				}
 				next = h.Events[7].GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+				// Continue-As-New can delay the first task. Compare the same scheduled
+				// state on both owners before replacing History or retrying A.
+				if err := awaitRestore(ctx, "late reset continuation scheduled", func(ctx context.Context) error {
+					child, err := fullLocalHistory(ctx, other, ns, &common.WorkflowExecution{WorkflowId: start.WorkflowId, RunId: next})
+					if err != nil || len(child.GetEvents()) != 2 || child.Events[1].GetWorkflowTaskScheduledEventAttributes() == nil {
+						return fmt.Errorf("continuation events=%d: %v", len(child.GetEvents()), err)
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
 			} else {
 				second := proto.CloneOf(original)
 				second.RequestId = uuid.NewString()
