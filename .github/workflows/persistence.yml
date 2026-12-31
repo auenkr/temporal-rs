@@ -166,6 +166,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: cf1f3ad249547d7cadd939a567100b9e4de8a987
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -234,6 +235,19 @@ jobs:
           elif [[ "$CHASM_TERMINAL" == true ]]; then
             grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
           fi
+      - name: Verify standalone Nexus header cases
+        if: always() && inputs.live_business_ids
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo test --locked -p temporal-frontend --lib standalone_nexus:: | tee "$RUNNER_TEMP/nexus-tests"
+          grep 'header_case_matches_go_at_the_normalized_size_limit ... ok' "$RUNNER_TEMP/nexus-tests"
+          cargo test --locked -p temporal-validation --lib callbacks::
+          cargo fmt --all --check
+          test -z "$(gofmt -l ../evals/cmd/evals/{standalone_header_case,visibility_business_ids}.go)"
+          (cd ../evals && go vet ./cmd/evals)
+          grep 'Nexus header parity writer=go ' "$RUNNER_TEMP/business-ids.log"
+          grep 'Nexus header parity writer=rust ' "$RUNNER_TEMP/business-ids.log"
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
