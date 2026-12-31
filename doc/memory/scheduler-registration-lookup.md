@@ -96,6 +96,42 @@ replays need independent verification of their original registration.
 This run tested source ownership changes only. It did not establish
 cross-shard receiver authorization. Keep both production gates closed.
 
+## Durable target decision for cross-shard replay
+
+[Focused scheduler_transfer_retry 53015831325](https://github.com/auenkr/temporal-rs/actions/runs/53015831325)
+passed at `68a628d73`. The `chain-reverse-retry-replay-` fixture starts
+on Go. Under `eval-scheduler-chain`, Rust checks the existing target
+before constructing a new run. A missing current pointer returns NotFound.
+The running first execution must carry the original create request ID,
+a workflow-start request entry and one validated standby registration.
+An options update cannot substitute for the start. The replay returns
+the existing run without writing a callback or creating a target.
+
+[First comparison 53012031413](https://github.com/auenkr/temporal-rs/actions/runs/53012031413)
+rejected a legitimate retry on Rust. Go's `Node.structuredRef` includes
+the execution watermark while the Rust sender builds a root reference.
+Accept either the stored callback or the root callback derived from that
+record with only the execution watermark removed. The caller cannot
+choose another watermark or change the scheduler run. Resolve the first
+run using History's existing first-run lookup.
+
+PostgreSQL confirmed scheduler and target shards 3 and 2 on pinned Go,
+and 2 and 4 for mixed History. The mixed source rejected attempts two
+and three after backoff commits at versions 9 and 16 respectively.
+After Go committed attempt four, Rust rejected a callback with another
+scheduler run and a replay for a missing target. These two negative
+controls exercise the Rust fixture only. Valid replay on Rust and then
+Go retained target `01a2cd6b-2a8b-7b9b-a0c4-4dac2d745be2`, one callback
+registered at 18:44:42.251761648 UTC and zero attempts before closure.
+
+This proves replay of a Go-created decision across distinct shards with
+sequential History owners. It does not cover independently running owners,
+closed targets or first creation. Before creation there is no target
+record to consult. The public start RPC carries no trusted dispatch
+decision tied to the normalized payload and scheduler generation. A
+durable source decision plus a server-only way to verify and reconcile
+it across owners is still required. Production registration stays disabled.
+
 ## Owner-side shadow comparison
 
 At `aa06b5dba`, `resolve_scheduler_transfer` reads the loaded run's Invoker
