@@ -4,8 +4,9 @@ on:
     inputs:
       legacy_switch:
         description: Compare Go and Rust revision-one ramp replacement and current reassignment
-        type: boolean
-        default: false
+        type: choice
+        options: [none, both, ramp, current]
+        default: none
       legacy_routing:
         description: Resume an existing revision-one ramp and verify the revision-two transition
         type: boolean
@@ -54,7 +55,7 @@ jobs:
       fail-fast: false
       matrix:
         schedule: ${{ fromJSON(inputs.equal_acks && '["serial","collision"]' || '["normal"]') }}
-        role: ${{ fromJSON(inputs.legacy_switch && '["ramp","current"]' || '["none"]') }}
+        role: ${{ fromJSON(inputs.legacy_switch == 'both' && '["ramp","current"]' || inputs.legacy_switch == 'current' && '["current"]' || inputs.legacy_switch == 'ramp' && '["ramp"]' || '["none"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -78,8 +79,8 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       DEPLOYMENT_PINNED: ${{ inputs.pinned && '1' || '0' }}
       DEPLOYMENT_ACK_SCHEDULE: ${{ matrix.schedule }}
-      DEPLOYMENT_LEGACY: ${{ (inputs.legacy || inputs.legacy_routing || inputs.legacy_switch) && '1' || '0' }}
-      DEPLOYMENT_LEGACY_ROUTING: ${{ (inputs.legacy_routing || inputs.legacy_switch) && '1' || '0' }}
+      DEPLOYMENT_LEGACY: ${{ (inputs.legacy || inputs.legacy_routing || matrix.role != 'none') && '1' || '0' }}
+      DEPLOYMENT_LEGACY_ROUTING: ${{ (inputs.legacy_routing || matrix.role != 'none') && '1' || '0' }}
       DEPLOYMENT_LEGACY_SWITCH: ${{ matrix.role }}
       DEPLOYMENT_VERSIONED_CURRENT: ${{ (inputs.versioned_current || inputs.equal_acks) && '1' || '0' }}
       DEPLOYMENT_DEMOTION: ${{ (inputs.demotion || inputs.replace_ramp || inputs.versioned_current || inputs.equal_acks) && '1' || '0' }}
@@ -239,7 +240,7 @@ jobs:
             done
           done
       - name: Replay captured deployment histories with the Rust registry
-        if: inputs.legacy_switch || inputs.legacy_routing || inputs.legacy || inputs.eviction || inputs.demotion || inputs.replace_ramp || inputs.versioned_current || inputs.equal_acks
+        if: matrix.role != 'none' || inputs.legacy_routing || inputs.legacy || inputs.eviction || inputs.demotion || inputs.replace_ramp || inputs.versioned_current || inputs.equal_acks
         working-directory: rust
         run: |
           set -eo pipefail
@@ -253,5 +254,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: ${{ inputs.legacy_switch && format('deployment-provider-{0}', matrix.role) || inputs.equal_acks && format('deployment-provider-{0}', matrix.schedule) || 'deployment-provider' }}
+          name: ${{ matrix.role != 'none' && format('deployment-provider-{0}', matrix.role) || inputs.equal_acks && format('deployment-provider-{0}', matrix.schedule) || 'deployment-provider' }}
           path: results

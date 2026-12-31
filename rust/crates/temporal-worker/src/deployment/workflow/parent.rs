@@ -180,9 +180,9 @@ impl Route {
                 .is_some_and(|v| v.status == Status::Ramping as i32);
         let available = |key: &str, status: Status| {
             versions::external_from_string_v31(key).is_some()
-                && d.versions.get(key).is_some_and(|v| {
-                    v.status == status as i32 && v.compute_config.is_none()
-                })
+                && d.versions
+                    .get(key)
+                    .is_some_and(|v| v.status == status as i32 && v.compute_config.is_none())
         };
         let legacy_switch = s.revision == 1
             && s.scoped.as_ref().is_some_and(|settings| settings.eviction)
@@ -344,10 +344,10 @@ impl Route {
                 Some(r.current_version.clone())
             } else {
                 (self.percentage.is_some()
-                && !via_current
-                && !r.ramping_version.is_empty()
-                && r.ramping_version != self.key)
-                .then(|| r.ramping_version.clone())
+                    && !via_current
+                    && !r.ramping_version.is_empty()
+                    && r.ramping_version != self.key)
+                    .then(|| r.ramping_version.clone())
             };
             let demoting = self.key == UNVERSIONED && !via_current;
             let key = if demoting || via_current {

@@ -40,12 +40,13 @@ pub(super) fn activate(
     let data = &mut version.data;
     validate(data, &args)?;
     let status = target(data, &routing)?;
-    let legacy_route = scoped_v1 && matches!(
-        (data.status(), status),
-        (Status::Ramping, Status::Ramping)
-            | (Status::Inactive, Status::Ramping | Status::Current)
-            | (Status::Current | Status::Ramping, Status::Draining)
-    );
+    let legacy_route = scoped_v1
+        && matches!(
+            (data.status(), status),
+            (Status::Ramping, Status::Ramping)
+                | (Status::Inactive, Status::Ramping | Status::Current)
+                | (Status::Current | Status::Ramping, Status::Draining)
+        );
     if !revisioned && !legacy_route {
         return Err(unsupported("legacy async propagation"));
     }
@@ -86,7 +87,9 @@ pub(super) fn activate(
 
 pub(super) fn demote(ctx: &Context, handle: &Handle, routing: RoutingConfig) -> Result<(), Error> {
     let mut version = state(handle);
-    if !(version.revisioned || version.scoped_v1) || target(&version.data, &routing)? != Status::Draining {
+    if !(version.revisioned || version.scoped_v1)
+        || target(&version.data, &routing)? != Status::Draining
+    {
         return Err(unsupported("non-demotion signal"));
     }
     let revisioned = version.revisioned;

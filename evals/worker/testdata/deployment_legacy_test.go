@@ -255,6 +255,19 @@ func checkLegacyRouting(t *testing.T, ctx context.Context, c client.Client, serv
 			}, 45*time.Second, time.Second)
 		}
 	}
+	nextQueues := append([]string(nil), families...)
+	if role == "current" {
+		// A larger incoming build exercises a second propagation batch and
+		// separates the two builds' summary and acknowledgement signals.
+		for i := 0; i < 24; i++ {
+			q := fmt.Sprintf("next-only-%02d", i)
+			update(wd.RegisterWorkerInWorkerDeployment, &d.RegisterWorkerInWorkerDeploymentArgs{
+				Version:       &d.WorkerDeploymentVersion{DeploymentName: "provider", BuildId: "next"},
+				TaskQueueName: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 100,
+			}, nil)
+			nextQueues = append(nextQueues, q)
+		}
+	}
 	var promoted d.SetCurrentVersionResponse
 	update(wd.SetCurrentVersion, &d.SetCurrentVersionArgs{Version: current, Identity: "operator", ConflictToken: state().ConflictToken}, &promoted)
 	require.Equal(t, "__unversioned__", promoted.PreviousVersion)
@@ -320,7 +333,7 @@ func checkLegacyRouting(t *testing.T, ctx context.Context, c client.Client, serv
 			require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(start.Input, &args))
 			v := args.VersionState
 			if id == incoming {
-				return v.Status == e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE && len(v.TaskQueueFamilies) == len(families)
+				return v.Status == e.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE && len(v.TaskQueueFamilies) == len(nextQueues)
 			}
 			if id == active {
 				return v.Status == e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT
@@ -336,7 +349,7 @@ func checkLegacyRouting(t *testing.T, ctx context.Context, c client.Client, serv
 	}
 	identity := replaceLegacyWorker(t, ctx, servers, services, owner, ns)
 	if switching {
-		checkLegacySwitch(t, ctx, c, queues, nsID, role, owner, identity, ids, families, from, first, state, update)
+		checkLegacySwitch(t, ctx, c, queues, nsID, role, owner, identity, ids, families, nextQueues, from, first, state, update)
 		return
 	}
 	adjust(25, 50, 3)
@@ -429,7 +442,7 @@ func checkLegacyRouting(t *testing.T, ctx context.Context, c client.Client, serv
 	t.Logf("verified legacy routing owner=%s revisions=1,2 ramp=25,50,75 current=protected histories=%d", owner, len(manifest))
 }
 
-func checkLegacySwitch(t *testing.T, ctx context.Context, c client.Client, queues matching.MatchingServiceClient, nsID, role, owner, identity string, ids, families []string, from, first map[string]string, state func() *d.WorkerDeploymentLocalState, update func(string, any, any)) {
+func checkLegacySwitch(t *testing.T, ctx context.Context, c client.Client, queues matching.MatchingServiceClient, nsID, role, owner, identity string, ids, families, nextQueues []string, from, first map[string]string, state func() *d.WorkerDeploymentLocalState, update func(string, any, any)) {
 	t.Helper()
 	parent, current, ramp, incoming := ids[0], ids[1], ids[2], ids[3]
 	outgoing, unchanged := ramp, current
@@ -497,6 +510,13 @@ func checkLegacySwitch(t *testing.T, ctx context.Context, c client.Client, queue
 	// Keep the replacement running through the first real revision-two timer.
 	require.Equal(t, identity, naturalDrain(t, ctx, c, outgoing, func() {}, e.VERSION_DRAINAGE_STATUS_DRAINED))
 	settled(e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED)
+	for _, q := range nextQueues[len(families):] {
+		r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
+		require.NoError(t, err)
+		stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()["provider"]
+		require.True(t, proto.Equal(protected.RoutingConfig, stored.GetRoutingConfig()))
+		require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, stored.GetVersions()["next"].GetStatus())
+	}
 
 	var manifest, targets, acknowledgements []string
 	var requests []string
@@ -528,7 +548,7 @@ func checkLegacySwitch(t *testing.T, ctx context.Context, c client.Client, queue
 			require.NotEmpty(t, next)
 			require.Equal(t, cursor == from[id], rev == 1)
 			require.Contains(t, []int{1, 2}, rev)
-			var activities, signals []string
+			var activities, signals, written []string
 			for _, ev := range history.Events {
 				require.Nil(t, ev.GetSignalExternalWorkflowExecutionFailedEventAttributes())
 				if a := ev.GetActivityTaskStartedEventAttributes(); a != nil {
@@ -556,7 +576,9 @@ func checkLegacySwitch(t *testing.T, ctx context.Context, c client.Client, queue
 					case "SyncDeploymentVersionUserData":
 						var req d.SyncDeploymentVersionUserDataRequest
 						require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Input, &req))
-						require.Len(t, req.Sync, 2)
+						for _, entry := range req.Sync {
+							written = append(written, entry.Name)
+						}
 						if rev == 1 {
 							require.True(t, proto.Equal(protected.RoutingConfig, req.UpdateRoutingConfig))
 							require.Zero(t, req.UpsertVersionData.RevisionNumber)
@@ -582,7 +604,17 @@ func checkLegacySwitch(t *testing.T, ctx context.Context, c client.Client, queue
 				case parent:
 					require.Equal(t, []string{"IsVersionMissingTaskQueues", "SyncWorkerDeploymentVersion", "SyncWorkerDeploymentVersion"}, activities)
 				case outgoing, incoming:
-					require.Equal(t, []string{"SyncDeploymentVersionUserData", "CheckWorkerDeploymentUserDataPropagation"}, activities)
+					want := families
+					if id == incoming {
+						want = nextQueues
+					}
+					require.ElementsMatch(t, want, written)
+					write, check := "SyncDeploymentVersionUserData", "CheckWorkerDeploymentUserDataPropagation"
+					if len(want) > 25 {
+						require.Equal(t, []string{write, write, check, check}, activities)
+					} else {
+						require.Equal(t, []string{write, check}, activities)
+					}
 					require.Equal(t, []string{"sync-version-summary", "propagation-complete"}, signals)
 				case unchanged:
 					require.Empty(t, activities)
