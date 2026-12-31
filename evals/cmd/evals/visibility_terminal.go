@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -35,9 +38,54 @@ func (s *standaloneTargets) terminatePair(ctx context.Context, api wf.WorkflowSe
 	return nil
 }
 
-func (s *standaloneTargets) closedPair(ctx context.Context, api wf.WorkflowServiceClient, ns, workflowRun string) (*terminalProjection, error) {
-	// Both divisions contain a terminated target-0 and two open controls.
+// Only target-0 uses this queue. Complete real worker tasks using Matching's
+// tokens so both History implementations must publish the final state.
+func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowServiceClient, ns string) error {
+	const worker = "visibility-completion"
+	queue := &taskqueuepb.TaskQueue{Name: s.completionQueue}
+	result := &commonpb.Payload{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte(`"done"`)}
+	a, err := api.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{
+		Namespace: ns, TaskQueue: queue, Identity: worker,
+	})
+	if err != nil || a.GetActivityId() != "target-0" || len(a.GetTaskToken()) == 0 {
+		return fmt.Errorf("poll standalone activity: id=%q err=%v", a.GetActivityId(), err)
+	}
+	if _, err := api.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
+		Namespace: ns, Identity: worker, TaskToken: a.TaskToken,
+		Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{result}},
+	}); err != nil {
+		return fmt.Errorf("complete standalone activity: %w", err)
+	}
+	n, err := api.PollNexusTaskQueue(ctx, &wf.PollNexusTaskQueueRequest{
+		Namespace: ns, TaskQueue: queue, Identity: worker,
+	})
+	start := n.GetRequest().GetStartOperation()
+	if err != nil || start.GetService() != "Eval" || start.GetOperation() != "Standalone" || len(n.GetTaskToken()) == 0 {
+		return fmt.Errorf("poll standalone Nexus: service=%q operation=%q err=%v", start.GetService(), start.GetOperation(), err)
+	}
+	success := &nexuspb.StartOperationResponse{Variant: &nexuspb.StartOperationResponse_SyncSuccess{
+		SyncSuccess: &nexuspb.StartOperationResponse_Sync{Payload: result},
+	}}
+	if _, err := api.RespondNexusTaskCompleted(ctx, &wf.RespondNexusTaskCompletedRequest{
+		Namespace: ns, Identity: worker, TaskToken: n.TaskToken, PollerGroupId: n.PollerGroupId,
+		Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: success}},
+	}); err != nil {
+		return fmt.Errorf("complete standalone Nexus: %w", err)
+	}
+	return nil
+}
+
+func (s *standaloneTargets) closedPair(ctx context.Context, api wf.WorkflowServiceClient, ns, workflowRun string, completed bool) (*terminalProjection, error) {
+	// Both divisions contain a closed target-0 and two open controls.
 	// An unscoped query would see both terminal runs, or the ordinary workflow.
+	status := "Terminated"
+	activityStatus := enumspb.ACTIVITY_EXECUTION_STATUS_TERMINATED
+	nexusStatus := enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TERMINATED
+	if completed {
+		status = "Completed"
+		activityStatus = enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED
+		nexusStatus = enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED
+	}
 	out := &terminalProjection{}
 	for _, tc := range []struct {
 		filter string
@@ -45,7 +93,7 @@ func (s *standaloneTargets) closedPair(ctx context.Context, api wf.WorkflowServi
 		want   int
 	}{
 		{"CloseTime is not null", false, 1},
-		{"CloseTime is not null and ExecutionStatus = 'Terminated'", true, 1},
+		{fmt.Sprintf("CloseTime is not null and ExecutionStatus = '%s'", status), true, 1},
 		{"CloseTime is null", true, 0},
 		{"CloseTime is null", false, 2},
 	} {
@@ -72,12 +120,12 @@ func (s *standaloneTargets) closedPair(ctx context.Context, api wf.WorkflowServi
 		}
 		if tc.want == 1 {
 			ar, nr := a.Executions[0], n.Operations[0]
-			if ar.ActivityId != "target-0" || ar.RunId != s.activity[0] || ar.Status != enumspb.ACTIVITY_EXECUTION_STATUS_TERMINATED ||
+			if ar.ActivityId != "target-0" || ar.RunId != s.activity[0] || ar.Status != activityStatus ||
 				ar.CloseTime == nil || ar.ScheduleTime == nil || ar.CloseTime.AsTime().Before(ar.ScheduleTime.AsTime()) ||
 				ar.ExecutionDuration == nil || ar.ExecutionDuration.AsDuration() != ar.CloseTime.AsTime().Sub(ar.ScheduleTime.AsTime()) {
 				return nil, fmt.Errorf("wrong terminal activity: %v", ar)
 			}
-			if nr.OperationId != "target-0" || nr.RunId != s.nexus[0] || nr.Status != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TERMINATED ||
+			if nr.OperationId != "target-0" || nr.RunId != s.nexus[0] || nr.Status != nexusStatus ||
 				nr.CloseTime == nil || nr.ScheduleTime == nil || nr.CloseTime.AsTime().Before(nr.ScheduleTime.AsTime()) ||
 				nr.ExecutionDuration == nil || nr.ExecutionDuration.AsDuration() != nr.CloseTime.AsTime().Sub(nr.ScheduleTime.AsTime()) {
 				return nil, fmt.Errorf("wrong terminal Nexus: %v", nr)

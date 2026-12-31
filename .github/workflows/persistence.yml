@@ -6,6 +6,10 @@ on:
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
     inputs:
+      completed_business_ids:
+        description: Compare successful CHASM completions through both History and Frontend implementations
+        type: boolean
+        default: false
       terminal_business_ids:
         description: Compare terminated CHASM visibility with Go and Rust History through both frontends
         type: boolean
@@ -97,11 +101,11 @@ concurrency:
 
 jobs:
   live-business-ids:
-    if: inputs.live_business_ids || inputs.rust_history_business_ids || inputs.terminal_business_ids
+    if: inputs.live_business_ids || inputs.rust_history_business_ids || inputs.terminal_business_ids || inputs.completed_business_ids
     strategy:
       fail-fast: false
       matrix:
-        history: ${{ fromJSON(inputs.terminal_business_ids && '["go","rust"]' || inputs.rust_history_business_ids && '["rust"]' || '["go"]') }}
+        history: ${{ fromJSON((inputs.terminal_business_ids || inputs.completed_business_ids) && '["go","rust"]' || inputs.rust_history_business_ids && '["rust"]' || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -127,6 +131,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       CHASM_BUSINESS_IDS: 'true'
       CHASM_RUST_HISTORY: ${{ matrix.history == 'rust' }}
+      CHASM_COMPLETED: ${{ inputs.completed_business_ids }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -164,7 +169,9 @@ jobs:
           if [[ "$CHASM_RUST_HISTORY" == true ]]; then
             grep -F 'Rust History producer verified across frontend replacement' "$RUNNER_TEMP/business-ids.log"
           fi
-          if [[ "$CHASM_TERMINAL" == true ]]; then
+          if [[ "$CHASM_COMPLETED" == true ]]; then
+            grep -F 'Completed projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
+          elif [[ "$CHASM_TERMINAL" == true ]]; then
             grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
           fi
       - if: failure()
@@ -262,7 +269,7 @@ jobs:
           !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter && !inputs.visibility_keyword_lists &&
           !inputs.visibility_write_order && !inputs.mysql_chasm_write_order && !inputs.mysql_chasm_manager &&
           !inputs.chasm_business_ids && !inputs.live_business_ids && !inputs.rust_history_business_ids &&
-          !inputs.terminal_business_ids }}
+          !inputs.terminal_business_ids && !inputs.completed_business_ids }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-persistence temporal-persistence-interop

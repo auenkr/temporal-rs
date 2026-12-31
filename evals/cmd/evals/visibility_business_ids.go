@@ -51,6 +51,10 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 		return err
 	}
 	var targets standaloneTargets
+	completed := os.Getenv("CHASM_COMPLETED") == "true"
+	if completed {
+		targets.completionQueue = "complete-" + uuid.NewString()
+	}
 	if err := targets.start(ctx, conn, goAPI, ns); err != nil {
 		return fmt.Errorf("prepare standalone targets: %w", err)
 	}
@@ -68,13 +72,17 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 		return fmt.Errorf("expected three distinct run IDs")
 	}
 	var terminal *terminalProjection
-	if os.Getenv("CHASM_TERMINAL") == "true" {
-		if err := targets.terminatePair(ctx, goAPI, ns); err != nil {
+	if completed || os.Getenv("CHASM_TERMINAL") == "true" {
+		finish := targets.terminatePair
+		if completed {
+			finish = targets.completePair
+		}
+		if err := finish(ctx, goAPI, ns); err != nil {
 			return err
 		}
 		if err := retryStandalone(ctx, func() error {
 			var err error
-			terminal, err = targets.closedPair(ctx, goAPI, ns, run)
+			terminal, err = targets.closedPair(ctx, goAPI, ns, run, completed)
 			return err
 		}); err != nil {
 			return fmt.Errorf("pinned Go terminal visibility: %w", err)
@@ -106,14 +114,18 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 		return fmt.Errorf("production Rust frontend: %w", err)
 	}
 	if terminal != nil {
-		got, err := targets.closedPair(ctx, rustAPI, ns, run)
+		got, err := targets.closedPair(ctx, rustAPI, ns, run, completed)
 		if err != nil {
 			return fmt.Errorf("Rust terminal visibility: %w", err)
 		}
 		if err := terminal.compare(got); err != nil {
 			return err
 		}
-		fmt.Println("Terminal projections match through both frontends")
+		if completed {
+			fmt.Println("Completed projections match through both frontends")
+		} else {
+			fmt.Println("Terminal projections match through both frontends")
+		}
 	}
 	if rustHistory {
 		if historyPID != after["history"] {

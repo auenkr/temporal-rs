@@ -22,6 +22,7 @@ import (
 type standaloneTargets struct {
 	activity, nexus [3]string
 	endpoint        string
+	completionQueue string
 }
 
 func retryStandalone(ctx context.Context, fn func() error) error {
@@ -50,10 +51,21 @@ func (s *standaloneTargets) start(ctx context.Context, conn *grpc.ClientConn, sv
 	if err != nil {
 		return fmt.Errorf("create endpoint: %w", err)
 	}
+	if s.completionQueue != "" {
+		_, err := operatorservice.NewOperatorServiceClient(conn).CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
+			Spec: &nexuspb.EndpointSpec{Name: s.completionQueue, Target: &nexuspb.EndpointTarget{Variant: &nexuspb.EndpointTarget_Worker_{Worker: &nexuspb.EndpointTarget_Worker{Namespace: ns, TaskQueue: s.completionQueue}}}},
+		})
+		if err != nil {
+			return fmt.Errorf("create completion endpoint: %w", err)
+		}
+	}
 	for i := range s.activity {
 		id := fmt.Sprintf("target-%d", i)
 		a := &workflowservice.StartActivityExecutionRequest{Namespace: ns, ActivityId: id, RequestId: uuid.NewString(), ActivityType: &commonpb.ActivityType{Name: "StandaloneEval"}, TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, ScheduleToCloseTimeout: durationpb.New(10 * time.Minute)}
 		n := &workflowservice.StartNexusOperationExecutionRequest{Namespace: ns, OperationId: id, RequestId: uuid.NewString(), Endpoint: s.endpoint, Service: "Eval", Operation: "Standalone", ScheduleToCloseTimeout: durationpb.New(10 * time.Minute)}
+		if i == 0 && s.completionQueue != "" {
+			a.TaskQueue.Name, n.Endpoint = s.completionQueue, s.completionQueue
+		}
 		if err := retryStandalone(ctx, func() error {
 			resp, err := svc.StartActivityExecution(ctx, a)
 			if err == nil {
@@ -112,7 +124,11 @@ func (s *standaloneTargets) visible(ctx context.Context, svc workflowservice.Wor
 			return err
 		}
 		for _, v := range n.Operations {
-			if v.Endpoint != s.endpoint || v.Service != "Eval" || v.Operation != "Standalone" || v.CloseTime != nil {
+			endpoint := s.endpoint
+			if v.OperationId == "target-0" && s.completionQueue != "" {
+				endpoint = s.completionQueue
+			}
+			if v.Endpoint != endpoint || v.Service != "Eval" || v.Operation != "Standalone" || v.CloseTime != nil {
 				return fmt.Errorf("unexpected Nexus: %v", v)
 			}
 			operations[v.OperationId] = v.RunId
