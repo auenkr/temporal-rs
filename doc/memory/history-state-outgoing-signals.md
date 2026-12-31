@@ -175,3 +175,26 @@ Each pair verified 22 distinct committed IDs in both two-attempt orders
 and all six three-attempt orders. Duplicate and stale deliveries left the
 successful run current, histories intact and the destination unchanged.
 No standby signal transfer or destination was created.
+
+## Unlimited retries and run timeouts
+
+`cancellation=signal-extended` batches two cases across all four Go/Rust
+pairs. `signal-unlimited` uses maximum attempts zero but completes after
+two or three attempts. `signal-timeout` covers a standalone run without a
+policy and both orders of a two-attempt run timeout ending in exhaustion.
+The signal is initiated at 5 in completion batch 4; the timer closes at 6
+in a separate batch. Require the run deadline, matching retry state and
+successor, and a start-to-close timeout failure on the retry start.
+
+In the isolated timeout fixture only, an active PostgreSQL trigger moves
+transfers matching the destination run UUID to `held_signals` before queue
+consumption. Decode and require exactly one signal task for initiation 5
+per sender. This preserves real timer history and original SignalInfo rows
+without racing active delivery. It tests closed snapshot recovery, not
+resumption of the held active queue or the already-delivered race.
+
+[Focused run 52881249286](https://github.com/auenkr/temporal-rs/actions/runs/52881249286)
+at `d190148b7` passed 25 Rust tests and all eight paired jobs. Each peer
+combination preserved 22 original unlimited-retry UUIDs and five timeout
+UUIDs, with correct ownership after duplicate and stale replay. No standby
+signal transfer, standby destination or active destination change occurred.
