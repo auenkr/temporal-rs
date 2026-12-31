@@ -198,7 +198,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
 	interrupted := tail == "update-interrupted" || tail == "update-split-interrupted"
 	distributed := tail == "update-distributed-three" || tail == "update-distributed-four"
-	splitBatch := distributed || tail == "update-batch-split-three" || tail == "update-batch-split-four"
+	splitCompletions := tail == "update-completions-three" || tail == "update-completions-four"
+	splitBatch := splitCompletions || distributed || tail == "update-batch-split-three" || tail == "update-batch-split-four"
 	splitUpdate := splitBatch || tail == "update-split-success" || tail == "update-split-failure" || tail == "update-split-interrupted"
 	batchUpdates := splitBatch || tail == "update-batch-three" || tail == "update-batch-four"
 	mixedUpdates := batchUpdates || tail == "update-mixed-success" || tail == "update-mixed-failure"
@@ -307,6 +308,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			meta := inputs[i].Meta
 			bodies = append(bodies, &update.Response{Meta: meta, Outcome: expected[meta.UpdateId]})
 		}
+		firstTaskMessages := firstCount
+		if splitCompletions {
+			firstTaskMessages++ // Complete the third request before scheduling the next task.
+		}
 		for index, body := range bodies {
 			var instance string
 			if index < len(inputs) {
@@ -322,19 +327,26 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			reply.Messages = append(reply.Messages, &protocol.Message{Id: key, ProtocolInstanceId: instance, Body: data})
 			reply.Commands = append(reply.Commands, &command.Command{CommandType: enums.COMMAND_TYPE_PROTOCOL_MESSAGE,
 				Attributes: &command.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &command.ProtocolMessageCommandAttributes{MessageId: key}}})
-			if splitUpdate && index+1 == firstCount {
+			if splitUpdate && index+1 == firstTaskMessages {
 				reply.ForceCreateNewWorkflowTask = true
 				if _, err := active.workflow.RespondWorkflowTaskCompleted(local, reply); err != nil {
 					return fmt.Errorf("accept snapshot update: %w", err)
 				}
 				accepted, err := read(ctx, source, run)
 				info := accepted.GetExecutionInfo()
-				scheduled := int64(5 + firstCount)
+				scheduled := int64(5 + firstTaskMessages)
 				if err != nil || int(info.GetUpdateCount()) != firstCount || len(info.UpdateInfos) != firstCount || info.WorkflowTaskScheduledEventId != scheduled {
 					return fmt.Errorf("unexpected persisted acceptance: %v %v", info.GetUpdateInfos(), err)
 				}
 				for i, request := range inputs[:firstCount] {
 					key := request.Meta.UpdateId
+					if splitCompletions && i == responses[0] {
+						ptr := info.UpdateInfos[key].GetCompletion()
+						if ptr.GetEventId() != scheduled-1 || ptr.GetEventBatchId() != 4 {
+							return fmt.Errorf("unexpected first-task completion for %s: %v", key, ptr)
+						}
+						continue
+					}
 					if info.UpdateInfos[key].GetAcceptance().GetEventId() != int64(5+i) {
 						return fmt.Errorf("unexpected persisted acceptance for %s: %v", key, info.UpdateInfos[key])
 					}
@@ -374,15 +386,19 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				return fmt.Errorf("update acceptance: %v", accepted)
 			}
 		}
-		completions := make(map[string]int64)
+		type completionPointer struct{ event, batch int64 }
+		completions := make(map[string]completionPointer)
 		for offset, i := range responses {
-			eventID := completionID + int64(offset)
+			eventID, resultBatch := completionID+int64(offset), batchID
+			if splitCompletions && offset == 0 {
+				eventID, resultBatch = int64(5+firstCount), 4
+			}
 			completed := events.Events[eventID-1].GetWorkflowExecutionUpdateCompletedEventAttributes()
 			meta := inputs[i].Meta
 			if completed.GetAcceptedEventId() != acceptanceID(i) || !proto.Equal(completed.Meta, meta) || !proto.Equal(completed.Outcome, expected[meta.UpdateId]) {
 				return fmt.Errorf("update completion: %v", completed)
 			}
-			completions[meta.UpdateId] = eventID
+			completions[meta.UpdateId] = completionPointer{eventID, resultBatch}
 		}
 		state, err := read(ctx, source, run)
 		info := state.GetExecutionInfo()
@@ -392,9 +408,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		for i, request := range inputs {
 			key := request.Meta.UpdateId
 			entry := info.UpdateInfos[key]
-			if eventID, ok := completions[key]; ok {
+			if want, ok := completions[key]; ok {
 				ptr := entry.GetCompletion()
-				if ptr.GetEventId() != eventID || ptr.GetEventBatchId() != batchID {
+				if ptr.GetEventId() != want.event || ptr.GetEventBatchId() != want.batch {
 					return fmt.Errorf("invalid completion pointer for %s: %v", key, entry)
 				}
 			} else if entry.GetAcceptance().GetEventId() != acceptanceID(i) {
@@ -468,6 +484,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			if splitBatch {
 				mutations["stale batch"] = func(bad *pb.WorkflowExecutionInfo) {
 					bad.UpdateInfos[id].GetCompletion().EventBatchId = wrongBatch
+				}
+			}
+			if splitCompletions {
+				mutations["wrong first completion batch"] = func(bad *pb.WorkflowExecutionInfo) {
+					bad.UpdateInfos[inputs[responses[0]].Meta.UpdateId].GetCompletion().EventBatchId = batchID
 				}
 			}
 			if distributed && len(inputs) == 4 {

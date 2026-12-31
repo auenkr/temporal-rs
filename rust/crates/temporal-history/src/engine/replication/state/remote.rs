@@ -142,11 +142,15 @@ impl RootBatch {
         if close.event_type() == EventType::WorkflowTaskScheduled {
             let first_close = 8 + count as i64;
             if done.event_id != 4
-                || !(1..=count).contains(&events.len())
+                || !(1..=2 * count).contains(&events.len())
                 || !(first_close..=first_close + count as i64).contains(&last)
-                || events
-                    .iter()
-                    .any(|e| e.event_type() != EventType::WorkflowExecutionUpdateAccepted)
+                || events.iter().any(|event| {
+                    !matches!(
+                        event.event_type(),
+                        EventType::WorkflowExecutionUpdateAccepted
+                            | EventType::WorkflowExecutionUpdateCompleted
+                    )
+                })
             {
                 return Err(invalid());
             }
@@ -156,25 +160,25 @@ impl RootBatch {
         if close.event_id != last || close.event_type() != EventType::WorkflowExecutionCompleted {
             return Err(invalid());
         }
-        let accepted: &[Stored<HistoryEvent>] = if done.event_id == 4 {
+        let earlier: &[Stored<HistoryEvent>] = if done.event_id == 4 {
             &[]
         } else {
             let [.., first, start] = prior else {
                 return Err(invalid());
             };
-            let [task, requests @ .., schedule] = first.as_slice() else {
+            let [task, updates @ .., schedule] = first.as_slice() else {
                 return Err(invalid());
             };
-            if done.event_id != 7 + requests.len() as i64
+            if done.event_id != 7 + updates.len() as i64
                 || task.event_id != 4
-                || !(1..=count).contains(&requests.len())
+                || !(1..=2 * count).contains(&updates.len())
                 || schedule.event_type() != EventType::WorkflowTaskScheduled
                 || start.len() != 1
                 || start[0].event_type() != EventType::WorkflowTaskStarted
             {
                 return Err(invalid());
             }
-            requests
+            updates
         };
         let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
         if end.workflow_task_completed_event_id != done.event_id
@@ -184,7 +188,9 @@ impl RootBatch {
         }
         let mut pending = std::collections::HashMap::new();
         let mut ids = std::collections::HashSet::new();
-        for event in accepted.iter().chain(events) {
+        // Keep one set of pending acceptances across both tasks. A completion
+        // consumes its own acceptance exactly once, even across the boundary.
+        for event in earlier.iter().chain(events) {
             match event.event_type() {
                 EventType::WorkflowExecutionUpdateAccepted if ids.len() < count => {
                     let acceptance = WorkflowExecutionUpdateAcceptedEventAttributes::of(event)?;
