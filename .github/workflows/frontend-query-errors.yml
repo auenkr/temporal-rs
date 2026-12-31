@@ -1,0 +1,50 @@
+name: Frontend query error parity
+on:
+  workflow_dispatch:
+  push:
+    branches: [t3/frontend-workflow-query-compatibility]
+    paths:
+      - .github/workflows/frontend-query-errors.yml
+      - evals/testdata/frontend-query/**
+      - rust/crates/temporal-frontend/src/workflow_handler/queries.rs
+      - rust/crates/temporal-frontend/src/workflow_handler/tests/queries.rs
+permissions:
+  contents: read
+jobs:
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - working-directory: go
+        run: |
+          cp ../evals/testdata/frontend-query/query_error_test.go service/frontend/
+          test -z "$(gofmt -l service/frontend/query_error_test.go)"
+          go test ./service/frontend -v -count=1 -run '^TestWorkflowHandlerSuite$/^TestQueryHistoryErrorAtDeadline$' | tee "$RUNNER_TEMP/query.log"
+          grep -F 'PASS: TestWorkflowHandlerSuite/TestQueryHistoryErrorAtDeadline' "$RUNNER_TEMP/query.log"
+        shell: bash
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          cargo fmt -p temporal-frontend --check
+          cargo test --locked -p temporal-frontend --lib workflow_handler::tests::queries:: | tee "$RUNNER_TEMP/query.log"
+          grep -F 'explains_timeouts_of_queries ... ok' "$RUNNER_TEMP/query.log"
