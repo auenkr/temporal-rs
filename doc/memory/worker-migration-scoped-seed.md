@@ -42,3 +42,21 @@ contains matching 43-row traces, histories and six verified queue messages
 per owner. Both routes returned InvalidArgument with "namespace is required"
 for empty input. The two additional Rust cross-namespace checks passed.
 The manual trigger is restored and the runner formatting patch is retained.
+
+## Interrupted publication and lost commit acknowledgement
+
+From ef20cad70 the focused fixture runs Go to Go as a control and both
+mixed directions on the same isolated namespace and disposable database.
+An Actions-only overlay selects the isolated SDK client for the Go Worker
+manager during handoffs. The migration provider, SDK, queue and SQL code
+remain pinned. Each attempt runs in a separately verified server process.
+Go Frontend, History, Matching and the SDK workflow driver remain up.
+
+The five ordered entries use two rows per page and one page per second.
+An AFTER INSERT trigger marks the fourth queue message. A loopback relay
+withholds the marked PostgreSQL INSERT completion before commit or the
+COMMIT completion after durability. Wait until History reports page token
+B and index 1 for attempt one, then kill and reap that Worker. Inspect
+committed rows before admitting any retry. Start the replacement only once
+History schedules attempt two for heartbeat timeout. Decode each message
+and verify IDs, namespace, type, queue, clock and visibility timestamp.

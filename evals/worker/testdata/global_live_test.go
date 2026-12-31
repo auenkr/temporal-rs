@@ -60,7 +60,7 @@ func TestRegisteredGlobalLive(t *testing.T) {
 	for k, v := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_glive_" + kind, "VISIBILITY_DBNAME": "temporal_visibility_glive_" + kind} {
 		require.Equal(t, v, os.Getenv(k))
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
 	ns := "temporal-system"
 	dir := os.Getenv("RESULTS")
@@ -76,7 +76,8 @@ func TestRegisteredGlobalLive(t *testing.T) {
 	}
 	bins := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	impl := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": kind}
-	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: bins})
+	serviceEnv := map[string][]string{}
+	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, ServiceEnv: serviceEnv, Env: env, LogDir: dir, Binaries: bins})
 	require.NoError(t, err)
 	defer c.Kill()
 	pids := c.PIDs()
@@ -107,6 +108,7 @@ func TestRegisteredGlobalLive(t *testing.T) {
 	const driverQueue = "isolated-global-live-driver"
 	driver := worker.New(cli, driverQueue, worker.Options{LocalActivityWorkerOnly: true, DisableEagerActivities: true})
 	driver.RegisterWorkflow(globalLiveDriver)
+	driver.RegisterWorkflow(seedRecoveryDriver)
 	require.NoError(t, driver.Start())
 	defer driver.Stop()
 	start := func(queue string, wf, arg any) client.WorkflowRun {
@@ -355,4 +357,7 @@ func TestRegisteredGlobalLive(t *testing.T) {
 	require.Len(t, rows, 43)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "trace"), []byte(strings.Join(rows, "\n")+"\n"), 0600))
 	require.NoError(t, c.StopService("worker"))
+	if kind == cluster.Rust {
+		recoverMigrationSeed(t, ctx, db, c, impl, serviceEnv, cli, ns, nsID, driverQueue, owner, read)
+	}
 }
