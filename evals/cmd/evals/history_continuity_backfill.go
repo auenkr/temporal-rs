@@ -1,0 +1,125 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
+	history "go.temporal.io/api/history/v1"
+	admin "go.temporal.io/server/api/adminservice/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+// Only the disposable global-restore fixture calls these APIs. The offline
+// continuity command has no client and cannot invoke the repair path.
+func (f *continuityFixture) backfill(ctx context.Context, active, standby *restoreCluster, pairs []historyPair) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PLUGIN") != "postgres12" ||
+		active.address != "127.0.0.1:7233" || standby.address != "127.0.0.1:8233" || active.name != "active" || standby.name != "standby" ||
+		!strings.HasPrefix(f.name, "continuity-") || len(pairs) != 3 || !pairs[0].DestinationNotFound || !pairs[1].DestinationNotFound || pairs[2].DestinationNotFound {
+		return fmt.Errorf("expected isolated pre-reader runs and replicated control")
+	}
+	source := admin.NewAdminServiceClient(active.conn)
+	target := admin.NewAdminServiceClient(standby.conn)
+	db := &workerCluster{restoreCluster: standby}
+	versions := make([]string, len(pairs))
+	for pass := 1; pass <= 2; pass++ {
+		for i, run := range f.runs {
+			pair := &pairs[i]
+			if i < 2 {
+				if err := importKnownRun(ctx, source, target, f.name, run, *pair); err != nil {
+					return fmt.Errorf("import pass=%d run=%d: %w", pass, i, err)
+				}
+			}
+			got, err := fullLocalHistory(ctx, standby.workflow, f.name, run)
+			if err != nil {
+				return fmt.Errorf("read destination run %d: %w", i, err)
+			}
+			current, err := fullLocalHistory(ctx, active.workflow, f.name, run)
+			if err != nil || !proto.Equal(current, got) {
+				return fmt.Errorf("history mismatch run=%d pass=%d: %v", i, pass, err)
+			}
+			pair.DestinationNotFound = false
+			if pair.Destination, err = proto.Marshal(got); err != nil {
+				return err
+			}
+			id, err := uuid.Parse(run.RunId)
+			if err != nil {
+				return err
+			}
+			rows, err := db.sql(ctx, fmt.Sprintf(`WITH k AS (SELECT decode('%x','hex') AS id)
+SELECT (SELECT xmin FROM executions WHERE run_id=id AND next_event_id=%d),
+ (SELECT xmin FROM current_executions WHERE run_id=id AND workflow_id='%s'),
+ (SELECT xmin FROM history_tree WHERE tree_id=id),
+ (SELECT string_agg(node_id::text || ':' || xmin::text, ',' ORDER BY node_id) FROM history_node WHERE tree_id=id)
+FROM k`, id[:], pair.SourceNext, run.WorkflowId))
+			parts := strings.Split(rows, "|")
+			if err != nil || len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] == "" || parts[3] == "" {
+				return fmt.Errorf("invalid destination rows run=%d rows=%q: %v", i, rows, err)
+			}
+			nodes := strings.Split(parts[3], ",")
+			if !strings.HasPrefix(nodes[0], "1:") || (i != 1 && len(nodes) != 1) || (i == 1 && (len(nodes) != 2 || !strings.HasPrefix(nodes[1], "3:"))) {
+				return fmt.Errorf("unexpected history nodes run=%d: %q", i, nodes)
+			}
+			if pass == 2 && rows != versions[i] {
+				return fmt.Errorf("duplicate import rewrote run=%d before=%s after=%s", i, versions[i], rows)
+			}
+			versions[i] = rows
+			fmt.Printf("backfill pass=%d run=%d rows=%s\n", pass, i, rows)
+		}
+		raw, err := json.Marshal(pairs)
+		if err != nil {
+			return err
+		}
+		var report bytes.Buffer
+		if err := historyContinuity(bytes.NewReader(raw), &report); err != nil {
+			return fmt.Errorf("backfill pass %d: %s %w", pass, report.String(), err)
+		}
+	}
+	fmt.Println("backfill continuity and duplicate import verified")
+	return nil
+}
+
+func importKnownRun(ctx context.Context, source, target admin.AdminServiceClient, name string, run *common.WorkflowExecution, pair historyPair) error {
+	var want history.History
+	if err := proto.Unmarshal(pair.Source, &want); err != nil || len(want.Events) == 0 || pair.RunID != run.RunId || pair.WorkflowID != run.WorkflowId {
+		return fmt.Errorf("invalid known run")
+	}
+	raw, err := source.GetWorkflowExecutionRawHistoryV2(ctx, &admin.GetWorkflowExecutionRawHistoryV2Request{
+		NamespaceId: pair.NamespaceID, Execution: run, MaximumPageSize: 100,
+		EndEventId: pair.SourceNext, EndEventVersion: want.Events[len(want.Events)-1].Version,
+	})
+	if err != nil || len(raw.GetHistoryBatches()) == 0 || len(raw.NextPageToken) != 0 || raw.VersionHistory == nil {
+		return fmt.Errorf("expected one complete raw history page: %v", err)
+	}
+	var exported history.History
+	for _, blob := range raw.HistoryBatches {
+		var batch history.History
+		if err := proto.Unmarshal(blob.Data, &batch); err != nil {
+			return err
+		}
+		exported.Events = append(exported.Events, batch.Events...)
+	}
+	if !proto.Equal(&want, &exported) {
+		return fmt.Errorf("source export changed before import")
+	}
+	req := &admin.ImportWorkflowExecutionRequest{Namespace: name, Execution: run, VersionHistory: raw.VersionHistory}
+	for index, batch := range raw.HistoryBatches {
+		req.HistoryBatches = []*common.DataBlob{batch}
+		resp, err := target.ImportWorkflowExecution(ctx, req)
+		if err != nil || len(resp.GetToken()) == 0 {
+			return fmt.Errorf("stage batch %d: %v", index, err)
+		}
+		req.Token = resp.Token
+	}
+	req.HistoryBatches = nil
+	resp, err := target.ImportWorkflowExecution(ctx, req)
+	if err != nil || len(resp.GetToken()) != 0 {
+		return fmt.Errorf("commit staged history: %v", err)
+	}
+	return nil
+}

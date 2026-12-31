@@ -2,6 +2,10 @@ name: History tiered replication acknowledgement
 on:
   workflow_dispatch:
     inputs:
+      reader_backfill:
+        description: Import known missing pre-reader histories twice in disposable clusters
+        type: boolean
+        default: false
       reader_continuity:
         description: Compare known local histories before and after reader establishment
         type: boolean
@@ -63,7 +67,7 @@ jobs:
             || inputs.reuse_outcomes == 'canceled_and_timed_out' && '["canceled","timed_out"]'
             || format('[{0}]', toJSON(inputs.reuse_outcomes))) }}
         standby_shards: ${{ fromJSON(inputs.mapped_closed_state && !inputs.existing_snapshot && '[2,8]' || '[4]') }}
-        peers: ${{ fromJSON((inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go"]' || '["go","sender"]') }}
+        peers: ${{ fromJSON(inputs.reader_backfill && '["go","receiver","sender","sender-rust"]' || (inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go","sender"]' || '["go","sender"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -86,8 +90,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
-      READER_READINESS: ${{ inputs.reader_readiness || inputs.reader_continuity }}
-      READER_CONTINUITY: ${{ inputs.reader_continuity }}
+      READER_READINESS: ${{ inputs.reader_readiness || inputs.reader_continuity || inputs.reader_backfill }}
+      READER_CONTINUITY: ${{ inputs.reader_continuity || inputs.reader_backfill }}
+      READER_BACKFILL: ${{ inputs.reader_backfill }}
       TIERED_CLOSED_STATE: ${{ inputs.closed_state || inputs.mapped_closed_state || inputs.snapshot_backfill || inputs.existing_snapshot }}
       TIERED_EXISTING_SNAPSHOT: ${{ inputs.existing_snapshot }}
       TIERED_ROOT_OUTCOME: ${{ matrix.outcome }}
@@ -116,7 +121,7 @@ jobs:
           mkdir -p "$RESULTS"
           go build -o ../bin/evals ./cmd/evals
       - name: Check offline reader classification
-        if: (inputs.reader_readiness || inputs.reader_continuity) && matrix.peers == 'go'
+        if: env.READER_READINESS == 'true' && matrix.peers == 'go'
         working-directory: evals
         run: |
           go test ./cmd/evals -run '^Test(ReaderReadiness|HistoryContinuity)$' -count=1
@@ -145,6 +150,9 @@ jobs:
             grep -F 'later cutoff ' "$RESULTS/tiered.log"
             if [[ "$READER_CONTINUITY" == true ]]; then
               grep -F 'continuity blocked despite caught-up readers' "$RESULTS/tiered.log"
+              if [[ "$READER_BACKFILL" == true ]]; then
+                grep -F 'backfill continuity and duplicate import verified' "$RESULTS/tiered.log"
+              fi
             fi
             exit 0
           fi
@@ -183,15 +191,15 @@ jobs:
           grep -F 'direct History replay' "$RESULTS/tiered.log"
           grep -F 'native ack epoch=' "$RESULTS/tiered.log"
       - name: Check replication receiver guards
-        if: always() && matrix.peers == 'receiver'
+        if: always() && matrix.peers == 'receiver' && !inputs.reader_backfill
         working-directory: rust
         run: cargo test --locked -p temporal-server --lib services::history::replication::tests
       - name: Check replication sender guards
-        if: always() && matrix.peers == 'sender' && !inputs.reader_readiness && !inputs.reader_continuity
+        if: always() && matrix.peers == 'sender' && env.READER_READINESS != 'true'
         working-directory: rust
         run: cargo test --locked -p temporal-history --lib handler::replication
       - name: Check probe and sender formatting
-        if: always() && !inputs.reader_readiness && !inputs.reader_continuity
+        if: always() && env.READER_READINESS != 'true'
         run: |
           gofmt -d evals/cmd/evals/{native_stream,native_tiered,native_closed_state,native_existing_snapshot,replication_poll_live}.go > "$RUNNER_TEMP/go.diff"
           cat "$RUNNER_TEMP/go.diff"

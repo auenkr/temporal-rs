@@ -181,5 +181,8 @@ func (f *continuityFixture) verify(ctx context.Context, active, standby *restore
 		}
 	}
 	fmt.Println("continuity blocked despite caught-up readers")
+	if os.Getenv("READER_BACKFILL") == "true" {
+		return f.backfill(local, active, standby, pairs)
+	}
 	return nil
 }
