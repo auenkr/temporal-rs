@@ -166,6 +166,8 @@ impl WorkflowApi {
             return Err(Error::invalid_argument("invalid task token"));
         }
         let shard = self.shard()?;
+        // Go checks ownership before looking up even a closed or stale task.
+        Self::active_namespace(&shard, &req.namespace_id).await?;
         let events = super::updates::loader(shard.as_ref());
         let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
         let mut lease = self.located(&shard, key.clone(), token.clock).await?;
