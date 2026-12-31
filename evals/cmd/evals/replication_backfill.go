@@ -39,6 +39,7 @@ type middleOutage struct {
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	cancelStream      *cancelStreamTrace
 	loss              *reverseLoss
 	stall             *readerStall
 	cleanup           *cleanupGate
@@ -287,6 +288,17 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		return ctx.Err()
 	}
 	firstShard := strings.Join(md.Get("temporal-server-shard-id"), "") == "1"
+	trace := r.cancelStream
+	if !firstShard {
+		trace = nil
+	}
+	if trace != nil && trace.hold.Load() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-trace.release:
+		}
+	}
 	if r.updateQueue != nil && firstShard {
 		select {
 		case <-ctx.Done():
@@ -319,6 +331,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		connection = r.outbound.next.Add(1)
 	}
 	var stream int32
+	if trace != nil {
+		stream = trace.open(cancel)
+	}
 	if (r.disconnect != nil || r.buffered != nil || r.cleanup != nil || r.loss != nil) && firstShard {
 		stream = r.streams.Add(1)
 		fmt.Printf("commit stream opened %d\n", stream)
@@ -452,6 +467,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 			if up.Send(req) != nil {
 				return
+			}
+			if trace != nil {
+				state := req.GetSyncReplicationState()
+				trace.acknowledge(stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
 			}
 		}
 	}()
@@ -931,6 +950,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		if err := down.SendMsg(resp); err != nil {
 			return err
+		}
+		if trace != nil && batch != nil {
+			fmt.Printf("cancel frame stream=%d exclusive=%d priority=%v tasks=%d\n", stream, batch.ExclusiveHighWatermark, batch.Priority, len(batch.ReplicationTasks))
+			for _, task := range batch.ReplicationTasks {
+				if run := task.GetHistoryTaskAttributes().GetRunId(); run != "" {
+					trace.deliver(stream, run, task.SourceTaskId)
+				}
+			}
 		}
 	}
 }

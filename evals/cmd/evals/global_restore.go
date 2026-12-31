@@ -35,6 +35,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+	cancelStream          *cancelStreamTrace
 	outbound              *outboundActivityTrace
 	activityRelay         *gapRelay
 	adminRounds           chan *adminRound
@@ -598,6 +599,16 @@ func globalRestore() (err error) {
 		}
 	}
 	var outboundAddress string
+	if mode := os.Getenv("CANCEL_STREAM"); mode == "immediate" || mode == "ready" {
+		standby.cancelStream = &cancelStreamTrace{mode: mode, release: make(chan struct{})}
+		observer := &gapRelay{source: standby.conn, cancelStream: standby.cancelStream}
+		address, stop, err := observer.listen()
+		if err != nil {
+			return err
+		}
+		defer stop()
+		outboundAddress = address
+	}
 	if os.Getenv("READER_ACK_LOSS") == "true" {
 		if continuity.stall == nil || len(continuity.runs) != 2 || os.Getenv("READER_REVERSE") != "true" {
 			return fmt.Errorf("expected disposable reverse reader fixture")

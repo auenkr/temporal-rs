@@ -210,6 +210,12 @@ func (f *continuityFixture) finishRunningCancel(ctx context.Context, passive, ow
 		f.canceledHistory = pending
 		cursor, cursorErr := reverseReaderNext(ctx)
 		fmt.Printf("before cancellation restart reverse reader=%d err=%v\n", cursor, cursorErr)
+		if trace := owner.cancelStream; trace != nil {
+			trace.hold.Store(true)
+			if _, err := trace.disconnect(); err != nil {
+				return err
+			}
+		}
 		restart := time.Now()
 		if err := f.restartCancelOwner(ctx, owner); err != nil {
 			return err
@@ -222,8 +228,13 @@ func (f *continuityFixture) finishRunningCancel(ctx context.Context, passive, ow
 			return err
 		}
 		fmt.Println("repeat heartbeat saw cancellation before acknowledgment")
-		if err := waitForReplicationAcks(ctx, passive.name, restart, time.Time{}); err != nil {
-			return fmt.Errorf("reverse stream before worker acknowledgment: %w", err)
+		if trace := owner.cancelStream; trace == nil || trace.mode == "ready" {
+			if trace != nil {
+				close(trace.release)
+			}
+			if err := waitForReplicationAcks(ctx, passive.name, restart, time.Time{}); err != nil {
+				return fmt.Errorf("reverse stream before worker acknowledgment: %w", err)
+			}
 		}
 	}
 	details := payloads.EncodeString("worker-canceled-" + a.execution.RunId)
@@ -247,6 +258,11 @@ func (f *continuityFixture) finishRunningCancel(ctx context.Context, passive, ow
 	f.canceledHistory = h
 	if err := f.checkTerminalAttempt(ctx, owner); err != nil {
 		return err
+	}
+	if trace := owner.cancelStream; trace != nil {
+		if err := trace.recoverTerminal(ctx, f, passive); err != nil {
+			return err
+		}
 	}
 	if err := awaitRestore(ctx, "worker cancellation replicated", func(call context.Context) error {
 		return f.checkCanceledHistory(call, passive)

@@ -7,6 +7,11 @@ on:
         type: choice
         options: [matching, history, rollback]
         default: matching
+      cancellation_stream:
+        description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
+        type: choice
+        options: ['off', compare, immediate, ready]
+        default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
         type: boolean
@@ -99,9 +104,11 @@ jobs:
       fail-fast: false
       matrix:
         peers: >-
-          ${{ fromJSON(inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
+          ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream != 'off' && '["matching_matching","matching_both","both_matching"]'
+            || inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
             || inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
         stamp: ${{ fromJSON(inputs.probe == 'rollback' && '["increment"]' || inputs.stamps) }}
+        recovery: ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'compare' && '["immediate","ready"]' || inputs.probe == 'rollback' && format('[{0}]', toJSON(inputs.cancellation_stream)) || '["off"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -126,8 +133,9 @@ jobs:
       ACTIVITY_MATCHING_START: ${{ inputs.probe == 'matching' }}
       ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
-      RUNNING_CANCEL: ${{ inputs.probe == 'rollback' && (inputs.running_cancel || inputs.pending_cancel_restart) }}
-      PENDING_CANCEL_RESTART: ${{ inputs.probe == 'rollback' && inputs.pending_cancel_restart }}
+      CANCEL_STREAM: ${{ matrix.recovery }}
+      RUNNING_CANCEL: ${{ inputs.probe == 'rollback' && (inputs.running_cancel || inputs.pending_cancel_restart || matrix.recovery != 'off') }}
+      PENDING_CANCEL_RESTART: ${{ inputs.probe == 'rollback' && (inputs.pending_cancel_restart || matrix.recovery != 'off') }}
       ROLLBACK_CANCEL: ${{ inputs.probe == 'rollback' && inputs.rollback_cancel }}
       ROLLBACK_OVERDUE: ${{ inputs.probe == 'rollback' && (inputs.rollback_overdue || inputs.rollback_expired) }}
       ROLLBACK_EXPIRED: ${{ inputs.probe == 'rollback' && inputs.rollback_expired }}
@@ -210,7 +218,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: history-activity-failover-${{ matrix.peers }}-${{ matrix.stamp }}${{ inputs.partitions == '4' && '-p4' || '' }}
+          name: history-activity-failover-${{ matrix.peers }}-${{ matrix.stamp }}${{ inputs.partitions == '4' && '-p4' || '' }}${{ matrix.recovery != 'off' && format('-{0}', matrix.recovery) || '' }}
           path: |
             results/revision.txt
             results/dynamic-*.yaml
