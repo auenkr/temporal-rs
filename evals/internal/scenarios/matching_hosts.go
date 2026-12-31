@@ -73,6 +73,12 @@ func (e *Env) matchingScheduleControl(ctx context.Context) error {
 	if err := e.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, 2); err != nil {
 		return err
 	}
+	if e.drainPolls != nil {
+		if err := e.drainPolls.check(run, 3, 6); err != nil {
+			return err
+		}
+		fmt.Println("deliberately unanswered first poll verified receipts 3 and 6")
+	}
 	return e.wantEvents(ctx, run, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, 2)
 }
 

@@ -40,6 +40,7 @@ type Env struct {
 	worker     worker.Worker
 	observed   *[]client.WorkflowRun
 	terminated []childClose
+	drainPolls *drainReceipts
 }
 
 type Scenario struct {
@@ -100,11 +101,16 @@ func setupNamespace(ctx context.Context, c *cluster.Cluster, namespace string, s
 	if os.Getenv("SCHEDULER_LONG_OUTAGE") == "true" {
 		options.ConnectionOptions.DialOptions = []grpc.DialOption{grpc.WithStatsHandler(blockerStats{})}
 	}
+	var receipts *drainReceipts
+	if os.Getenv("MATCHING_SCALE_CRASH") == "true" {
+		receipts = &drainReceipts{starts: make(map[string][]int64)}
+		options.ConnectionOptions.DialOptions = append(options.ConnectionOptions.DialOptions, grpc.WithChainUnaryInterceptor(receipts.intercept))
+	}
 	sdk, err := client.DialContext(ctx, options)
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)
 	}
-	env := &Env{Cluster: c, Client: sdk, Namespace: namespace}
+	env := &Env{Cluster: c, Client: sdk, Namespace: namespace, drainPolls: receipts}
 	if err := env.registerNamespace(ctx, namespace); err != nil {
 		sdk.Close()
 		return nil, fmt.Errorf("register namespace: %w", err)
