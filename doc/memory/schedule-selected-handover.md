@@ -449,3 +449,22 @@ Rust preserved task 2097168 (PID 31270 → 31882). The sole replacement
 started 707.20 ms after termination on Go and 784.47 ms after termination
 on Rust. Both retained exactly two distinct runs and zero remaining actions
 through tick 3. No runtime or production guard changes were necessary.
+
+## Automatic SKIP across mixed History owners
+
+Manual SKIP triggers and singleton automatic starts do not exercise a due
+timer while a previous execution is running. `scheduler_timer_skip` transfers
+History after tick 1 and holds the target worker through tick 2. Require one
+skip, no deferred start, one execution and one action still available. Release
+the worker, recheck the same budget after completion, then use tick 3's
+nominal time and the unchanged token to identify the next start. Tick 4
+checks exhaustion. The instrumented `chain-timers-skip-` case accepts the
+two-period gap only after one recorded skip and a completed leader.
+
+[Focused run 52911889422](https://github.com/auenkr/temporal-rs/actions/runs/52911889422)
+passed at `4e667cdad`. Go→Go, Go→Rust and Rust→Go all reported
+`skipped=1 deferred=0 executions=1 remaining=1` at tick 2. Tick 3 consumed
+the final action and tick 4 preserved the same two distinct run IDs with no
+extra token change. Production guards are unchanged. ALLOW_ALL has separate
+active scheduler coverage but concurrent mixed-owner timer starts were not
+verified here.
