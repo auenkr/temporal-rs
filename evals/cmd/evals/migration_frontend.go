@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -36,6 +37,7 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 		rows  []migrationTarget
 		token []byte
 	}
+	ties := os.Getenv("MIGRATION_TIES") == "true"
 	var first page
 	var baseline []migrationTarget
 	expected := map[string]string{}
@@ -110,7 +112,7 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 					continue
 				}
 				expected[id] = started.RunId
-				if i%2 == 0 {
+				if ties || i%2 == 0 {
 					_, err = api.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.RunId}, Reason: "migration fixture"})
 					if err != nil {
 						return err
@@ -120,8 +122,21 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			if err := wait("", 7); err != nil {
 				return err
 			}
-			if err := wait(query+" AND ExecutionStatus = 'Terminated'", 3); err != nil {
+			terminated := 3
+			if ties {
+				terminated = 6
+			}
+			if err := wait(query+" AND ExecutionStatus = 'Terminated'", int64(terminated)); err != nil {
 				return err
+			}
+			if ties {
+				desc, err := api.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
+				if err != nil {
+					return err
+				}
+				if err := tieMigrationRows(ctx, desc.GetNamespaceInfo().GetId(), expected); err != nil {
+					return err
+				}
 			}
 		}
 		if err := wait(query, 6); err != nil {
@@ -173,6 +188,13 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			}
 			if len(rows) != len(expected) || !maps.Equal(seen, expected) {
 				return fmt.Errorf("target mismatch: %v want %v", rows, expected)
+			}
+			if ties {
+				for i, row := range rows {
+					if row.start != tiedStart.UnixMicro() || row.close != tiedClose.UnixMicro() || (i > 0 && row.run <= rows[i-1].run) {
+						return fmt.Errorf("invalid tied migration order or precision: %v", rows)
+					}
+				}
 			}
 			if baseline == nil {
 				baseline = rows
@@ -345,6 +367,54 @@ func migrationWorkflowReplay(ctx context.Context, ns string, phase int, baseline
 		if err != nil {
 			return fmt.Errorf("migration history %s phase %d: %w", direction, phase, err)
 		}
+	}
+	return nil
+}
+
+var (
+	tiedStart = time.Date(2025, 1, 2, 3, 4, 5, 123456000, time.UTC)
+	tiedClose = tiedStart.Add(987654 * time.Microsecond)
+)
+
+// Rewrite only the six private visibility projections after their close writes.
+// The scheduled listing workflow uses real history and never acts on these IDs.
+func tieMigrationRows(ctx context.Context, ns string, expected map[string]string) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("VISIBILITY_DBNAME") != "temporal_visibility_business_ids" {
+		return fmt.Errorf("tied migration rows require disposable visibility")
+	}
+	namespace, err := uuid.Parse(ns)
+	if err != nil {
+		return err
+	}
+	var sql strings.Builder
+	sql.WriteString("BEGIN;\n")
+	for i, suffix := range []string{"ff", "09", "b0", "0a", "a9", "10"} {
+		id := fmt.Sprintf("migration-%d", i)
+		old, err := uuid.Parse(expected[id])
+		if err != nil {
+			return err
+		}
+		run := "12345678-1234-4123-8123-0000000000" + suffix
+		fmt.Fprintf(&sql, `UPDATE executions_visibility SET start_time='%s', execution_time='%s', close_time='%s', run_id='%s', root_run_id='%s'
+WHERE namespace_id='%s' AND workflow_id='%s' AND run_id='%s' AND workflow_type_name='MigrationSeed' AND close_time IS NOT NULL;
+`, tiedStart.Format(time.DateTime+".000000"), tiedStart.Format(time.DateTime+".000000"), tiedClose.Format(time.DateTime+".000000"), run, run, namespace, id, old)
+		expected[id] = run
+	}
+	sql.WriteString("COMMIT;\n")
+	var cmd *exec.Cmd
+	switch os.Getenv("SQL_PORT") {
+	case "33306":
+		cmd = exec.CommandContext(ctx, "mysql", "--no-defaults", "-h", "127.0.0.1", "-P", "33306", "-u", "root", "temporal_visibility_business_ids")
+		cmd.Env = append(os.Environ(), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
+	case "5432":
+		cmd = exec.CommandContext(ctx, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "5432", "-U", "temporal", "temporal_visibility_business_ids")
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	default:
+		return fmt.Errorf("unexpected migration SQL port")
+	}
+	cmd.Stdin = strings.NewReader(sql.String())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("tie visibility timestamps: %w: %s", err, out)
 	}
 	return nil
 }
