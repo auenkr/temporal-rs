@@ -102,6 +102,38 @@ jobs:
           go test -count=1 -v ./fixtureprovider | tee ../contract/provider.log
           grep '^case=' ../contract/provider.log > ../contract/go.txt
           diff -u ../contract/{go,rust}.txt
+      - name: Replay pinned controller activity input across processes
+        env:
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          set -eo pipefail
+          gofmt -w evals/worker/testdata/controller_identity*.go
+          rustfmt +stable --edition 2024 rust/evals/controller_identity.rs
+          git diff -- evals/worker/testdata/controller_identity*.go rust/evals/controller_identity.rs >> contract/format.patch
+          rustc +stable --edition 2024 rust/evals/controller_identity.rs -o "$RUNNER_TEMP/consumer"
+          export TRACE="$PWD/contract/requests.tsv" SAVED_INPUT="$RUNNER_TEMP/activity.pb"
+          cd go
+          module=go.temporal.io/auto-scaled-workers
+          dir=$(go mod download -json "$module" | jq -er .Dir)
+          cp -r "$dir" "$RUNNER_TEMP/workers"
+          provider="$RUNNER_TEMP/workers/wci/workflow/compute_provider"
+          chmod u+w "$provider"
+          cp fixtureprovider/aws.go "$provider/fixture.go.tmp"
+          mv "$provider/fixture.go.tmp" "$provider/aws.go"
+          cp ../evals/worker/testdata/controller_identity.go "$provider/"
+          go mod edit -replace "$module=$RUNNER_TEMP/workers"
+          test "$(go list -m -f '{{.Dir}}' "$module")" = "$RUNNER_TEMP/workers"
+          mkdir identity effects
+          cp ../evals/worker/testdata/controller_identity_test.go identity/
+          go test -c -o "$RUNNER_TEMP/activity" ./identity
+          for phase in first restart distinct; do
+            export PHASE="$phase" INTENT=launch-a
+            if [[ $phase == distinct ]]; then export INTENT=launch-b; fi
+            "$RUNNER_TEMP/activity" -test.v
+            "$RUNNER_TEMP/consumer" | tee -a ../contract/identity.txt
+          done
+          "$RUNNER_TEMP/consumer" | tee -a ../contract/identity.txt
+          tail -1 ../contract/identity.txt | grep -F 'new_keyed_effects=0 total_keyed_effects=2'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
