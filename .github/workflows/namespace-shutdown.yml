@@ -1,0 +1,90 @@
+name: History namespace startup shutdown
+on:
+  workflow_dispatch:
+  push:
+    branches: [wip/startup-namespace-c7fc848df]
+    paths:
+      - .github/workflows/namespace-shutdown.yml
+      - evals/cmd/evals/namespace_shutdown_test.go
+      - rust/crates/temporal-server/src/startup/mod.rs
+permissions:
+  contents: read
+  actions: read
+jobs:
+  rolling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      EVALS_UNMODIFIED_GO: '1'
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/bin/temporal-server
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
+      RESULTS: ${{ github.workspace }}/results/namespace
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: ./.github/actions/go-server-tools
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53028523855
+          name: bin-rust
+          path: baseline
+      - run: install -Dm755 baseline/temporal-server "$RUST_SERVER"
+
+      - name: Compare History shutdown during system namespace initialization
+        working-directory: evals
+        env:
+          CGO_ENABLED: '0'
+        shell: bash
+        run: |
+          source scripts/frontend-databases.sh
+          root="$RESULTS"
+          failed=0
+          for arm in go rust; do
+            export NAMESPACE_STOP="$arm" RESULTS="$root/$arm"
+            mkdir -p "$RESULTS"
+            frontend_databases namespace_stop "$arm"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            if ! go test ./cmd/evals -count=1 -v -timeout 4m -run '^TestHistoryNamespaceShutdown$' 2>&1 | tee "$RESULTS/test.log"; then
+              failed=1
+              continue
+            fi
+            grep -F "normal restart impl=$arm signals=1" "$RESULTS/test.log"
+          done
+          test "$failed" = 0
+      - name: Check formatting
+        if: always()
+        run: |
+          test -z "$(gofmt -l evals/cmd/evals/namespace_shutdown_test.go)"
+          cd rust
+          cargo fmt -p temporal-server -- --check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: namespace-shutdown
+          path: results/namespace
