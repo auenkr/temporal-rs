@@ -258,3 +258,39 @@ Frontend. This verifies Rust as a concurrent signaler and as the peer
 replaying the winning request, but does not establish a Rust Frontend
 win in a distinct-ID mixed burst. The timing check measures client RPC
 overlap only. No production changes were indicated.
+
+## Controlled Rust creator for distinct IDs
+
+Add EVALS_SWS_RUST_FIRST=true to the mixed distinct-ID fixture. Caller
+1 sends its request to the Rust listener before any other call starts.
+The eval requires Started=true and verifies that the actual peer is
+127.0.0.1:9233. The Go listener must then read exactly Started and
+Signaled for that run with caller 1's start input, delay, signal input
+and request ID. Only after that read succeeds does the fixture release
+callers 0 and 2 through Go and caller 3 through Rust.
+
+All three subsequent payload sends must follow the creator response
+and precede the first of their own responses. Reported overlap refers
+only to these three client RPCs. This is controlled ordering and does
+not demonstrate Rust winning the earlier free race. Leaving the flag
+unset keeps the four-way release. Both modes check four distinct
+signals, a single Started=true, opposite-listener replays before and
+after completion, ordered task events, full history agreement and a
+single persisted run with the creator's request ID.
+
+[Focused run 52993997631](https://github.com/auenkr/temporal-rs/actions/runs/52993997631)
+checked out aea2ad92c via 36b936746. Rust caller 1 created all four
+runs under the gate. Go observed the two initial events before release
+in every case. Each run finished with four unique signals, nine events,
+one SQL execution and a matching current pointer. All 32 cross-Frontend
+replays matched. Formatting and Go vet passed.
+
+| History | Backoff | Three-call overlap (ms) | TaskScheduled event | Elapsed from start | Signal caller order |
+| --- | --- | ---: | ---: | ---: | --- |
+| Go | default | 4.589216 | 4 | 11.696557 ms | 1, 2, 0, 3 |
+| Go | enabled | 3.867532 | 6 | 10.002015086 s | 1, 0, 2, 3 |
+| Rust | default | 9.942918 | 4 | 20.233463 ms | 1, 2, 0, 3 |
+| Rust | enabled | 5.861865 | 6 | 10.002696624 s | 1, 0, 2, 3 |
+
+Only caller 1's position was forced. The other three callers' observed
+order is not a guarantee. No production, schema or default changes.
