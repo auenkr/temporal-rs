@@ -72,3 +72,33 @@ polls after the 12 fresh concurrent SDK workflows. Each of the 288 workflows
 had one schedule, start and completion with the expected result. No runtime
 change was justified. The failed endpoint probe is issued after process exit,
 so it covers a transport retry before receipt, not an in-flight response loss.
+
+## Separating poll retries from a fresh workflow timeout
+
+In run 52992170064 Rust/Rust the SIGKILL was at 15:56:24.997 UTC. The same
+poll ID succeeded on the survivor at 15:56:40.345. The 48 original results
+were delivered by 15:56:41.111. The owners reported 1/1 and zero backlog
+at 15:56:41.298, then 12 new tasks at 15:56:41.460. The timeout was in this
+fresh batch. History showed scheduled 2, started 3, timed out 4, scheduled
+5, started 6 and completed 7. The failed endpoint probe had already ended.
+The contemporaneous TaskAlreadyStarted log does not identify which poll
+received the first response. The original run lacked SDK receipt capture.
+
+[Receipt comparison 53009012722](https://github.com/auenkr/temporal-rs/actions/runs/53009012722)
+on 75c1aa51c used matching_hosts with matching_scale_crash enabled, one
+iteration, pinned Go 6f1263af4 and the same four primary/peer combinations.
+The crash-only SDK interceptor records successful nonempty workflow poll
+responses by run ID and started event ID. The logs use opaque run and worker
+keys. Each pairing recovered the original 48 workflows, then ran eight
+batches of 12 fresh SDK workflows and 12 sequential public polls. All 384
+fresh SDK histories had exactly one schedule, start and completion, with
+one receipt of event 3 each. No Matching log in the uploaded artifact
+reported TaskAlreadyStarted.
+
+Only the separate control in each pairing timed out. It received event 3,
+deliberately withheld completion and received event 6 on the next schedule.
+That reproduces the event sequence even when both responses arrive. It
+does not establish that the original response arrived. A future failure
+with only receipt 6 would instead localize the missing first response to
+before the SDK interceptor. Keep the strict first-attempt checks. The
+original incident remains unresolved and no production change was made.

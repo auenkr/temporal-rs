@@ -3,6 +3,8 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,6 +23,39 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
+
+// Record only successful public poll responses carrying a task. History may
+// have recorded a start even when the response never reached the SDK.
+type drainReceipts struct {
+	mu     sync.Mutex
+	starts map[string][]int64
+}
+
+func (d *drainReceipts) intercept(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	err := invoke(ctx, method, req, reply, conn, opts...)
+	poll, ok := req.(*wf.PollWorkflowTaskQueueRequest)
+	if !ok {
+		return err
+	}
+	task := reply.(*wf.PollWorkflowTaskQueueResponse)
+	if err == nil && len(task.GetTaskToken()) != 0 {
+		id := task.GetWorkflowExecution().GetRunId()
+		d.mu.Lock()
+		d.starts[id] = append(d.starts[id], task.StartedEventId)
+		d.mu.Unlock()
+		fmt.Println("SDK poll receipt", dispatchKey(id), task.StartedEventId, task.Attempt, poll.GetTaskQueue().GetKind(), dispatchKey(poll.WorkerInstanceKey))
+	}
+	return err
+}
+
+func (d *drainReceipts) check(run client.WorkflowRun, want ...int64) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if got := d.starts[run.GetRunID()]; !slices.Equal(got, want) {
+		return fmt.Errorf("run %s SDK received started events %v, expected %v", dispatchKey(run.GetRunID()), got, want)
+	}
+	return nil
+}
 
 func (e *Env) scaleDown(ctx context.Context, ns, name string, hosts map[string]matching.MatchingServiceClient, owners *[4]string, runs []client.WorkflowRun, before string, failover func(*matching.PollWorkflowTaskQueueRequest) error) error {
 	// Require all owners to observe the same target generation, including the
@@ -133,6 +168,28 @@ func (e *Env) scaleDown(ctx context.Context, ns, name string, hosts map[string]m
 	if err := e.staleScalePoll(ctx, hosts[owners[1]], ns, name, 1, "partition is invalid"); err != nil {
 		return err
 	}
+	waves := 1
+	if retry != nil {
+		waves = 8
+	}
+	for wave := range waves {
+		fmt.Println("post-drain SDK wave", wave)
+		if err := e.freshDrainWave(ctx, name, snapshot, deliver); err != nil {
+			return err
+		}
+	}
+	if retry != nil {
+		if err := e.sequentialDrainPolls(ctx, name); err != nil {
+			return err
+		}
+		if err := e.matchingScheduleControl(ctx); err != nil {
+			return err
+		}
+	}
+	return eventually(ctx, 20*time.Second, empty)
+}
+
+func (e *Env) freshDrainWave(ctx context.Context, name string, snapshot func(int32, int64) error, deliver func([]client.WorkflowRun) error) error {
 	var fresh []client.WorkflowRun
 	for range 12 {
 		wid := uuid.NewString()
@@ -145,39 +202,46 @@ func (e *Env) scaleDown(ctx context.Context, ns, name string, hosts map[string]m
 	if err := eventually(ctx, 20*time.Second, func() error { return snapshot(1, int64(len(fresh))) }); err != nil {
 		return err
 	}
-	if err := deliver(fresh); err != nil {
-		return err
-	}
-	if retry != nil {
-		// Exercise the public poll path separately from the SDK's concurrent
-		// pollers. A lost response must not be hidden by a later SDK retry.
-		for range 12 {
-			wid := uuid.NewString()
-			run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: wid, TaskQueue: name, WorkflowExecutionTimeout: time.Minute}, completeWorkflow, wid)
-			if err != nil {
-				return err
-			}
-			bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
-			task, err := e.pollWorkflow(bounded, name)
-			cancel()
-			if err != nil {
-				return err
-			}
-			if err := e.isFirstDelivery(run, task.WorkflowExecution, task.Attempt); err != nil {
-				return err
-			}
-			if err := e.finishDrainTask(ctx, run, task.TaskToken, "transfer-eval"); err != nil {
-				return err
-			}
-			for _, event := range []enums.EventType{enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED} {
-				if err := e.wantEvents(ctx, run, event, 1); err != nil {
-					return err
-				}
+	err := deliver(fresh)
+	if e.drainPolls != nil {
+		for _, run := range fresh {
+			if receiptErr := e.drainPolls.check(run, 3); receiptErr != nil {
+				return fmt.Errorf("%w (delivery check: %v)", receiptErr, err)
 			}
 		}
-		fmt.Println("verified 12 sequential public polls after SDK drain")
 	}
-	return eventually(ctx, 20*time.Second, empty)
+	return err
+}
+
+func (e *Env) sequentialDrainPolls(ctx context.Context, name string) error {
+	// Exercise the public poll path separately from the SDK's concurrent
+	// pollers. A lost response must not be hidden by a later SDK retry.
+	for range 12 {
+		wid := uuid.NewString()
+		run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: wid, TaskQueue: name, WorkflowExecutionTimeout: time.Minute}, completeWorkflow, wid)
+		if err != nil {
+			return err
+		}
+		bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+		task, err := e.pollWorkflow(bounded, name)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if err := e.isFirstDelivery(run, task.WorkflowExecution, task.Attempt); err != nil {
+			return err
+		}
+		if err := e.finishDrainTask(ctx, run, task.TaskToken, "transfer-eval"); err != nil {
+			return err
+		}
+		for _, event := range []enums.EventType{enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED} {
+			if err := e.wantEvents(ctx, run, event, 1); err != nil {
+				return err
+			}
+		}
+	}
+	fmt.Println("verified 12 sequential public polls after SDK drain")
+	return nil
 }
 
 func (e *Env) retryDrainPoll(ctx context.Context, svc matching.MatchingServiceClient, req *matching.PollWorkflowTaskQueueRequest, runs []client.WorkflowRun) error {
