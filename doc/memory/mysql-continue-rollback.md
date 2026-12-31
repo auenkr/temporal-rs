@@ -148,3 +148,8 @@ time come from the current row. MySQL's creation join takes the version
 from executions (37 in this fixture), even when current_executions says 91.
 The test compares these fields, the conflict text and request event metadata
 directly with pinned Go for each mode.
+
+[Actions 53037973753](https://github.com/auenkr/temporal-rs/actions/runs/53037973753)
+passed at ee70043b5. All 27 creation conflicts matched pinned Go and kept
+the original rows intact. No additional status or version correction was
+needed.
