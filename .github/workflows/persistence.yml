@@ -168,7 +168,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c24e27370934265123e68988c7f68705358c6258
+          ref: a3399621d5e3b4fcd5e8905bbc2feefb76c6af3e
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -211,6 +211,7 @@ jobs:
               grep -F "Update cancellation frontend=$creator accepted=$accepted error=Canceled runs=1 outcome=1 corrected=true replay=true" "$RUNNER_TEMP/business-ids.log"
             done
           done
+          test "$(grep -c "Missing update statuses accepted=.* exact=6" "$RUNNER_TEMP/business-ids.log")" -eq 4
           grep "Mixed Update-with-Start verified .* rust_history=$CHASM_RUST_HISTORY" "$RUNNER_TEMP/business-ids.log"
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
