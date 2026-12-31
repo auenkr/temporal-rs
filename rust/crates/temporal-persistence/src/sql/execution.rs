@@ -407,10 +407,13 @@ async fn create_tx(tx: &mut Tx<'_>, request: &CreateWorkflowExecutionRequest) ->
         if run_id == request.previous_run_id {
             return Ok(());
         }
-        Err(current.conflict(dialect, format!(
-            "{failed}: {workflow_id}, current run ID: {run_id}, request run ID: {}",
-            request.previous_run_id
-        )))
+        Err(current.conflict(
+            dialect,
+            format!(
+                "{failed}: {workflow_id}, current run ID: {run_id}, request run ID: {}",
+                request.previous_run_id
+            ),
+        ))
     };
     match request.mode {
         CreateWorkflowMode::BrandNew => {
@@ -432,25 +435,35 @@ async fn create_tx(tx: &mut Tx<'_>, request: &CreateWorkflowExecutionRequest) ->
             };
             check_run_id(current)?;
             if current.last_write_version != request.previous_last_write_version {
-                return Err(current.conflict(dialect, format!(
-                    "{failed}: {workflow_id}, current last write version: {}, request last \
+                return Err(current.conflict(
+                    dialect,
+                    format!(
+                        "{failed}: {workflow_id}, current last write version: {}, request last \
                      write version: {}",
-                    current.last_write_version, request.previous_last_write_version
-                )));
+                        current.last_write_version, request.previous_last_write_version
+                    ),
+                ));
             }
             if current.state != workflow_state::COMPLETED {
-                return Err(current.conflict(dialect, format!(
-                    "{failed}: {workflow_id}, current state: {}, request state: {}",
-                    workflow_state::name(current.state),
-                    workflow_state::name(workflow_state::COMPLETED)
-                )));
+                return Err(current.conflict(
+                    dialect,
+                    format!(
+                        "{failed}: {workflow_id}, current state: {}, request state: {}",
+                        workflow_state::name(current.state),
+                        workflow_state::name(workflow_state::COMPLETED)
+                    ),
+                ));
             }
             key.update(tx, &row).await.map_err(unavailable(
                 "createOrUpdateCurrentExecution failed. Failed to reuse workflow ID. Error",
             ))?;
         }
         CreateWorkflowMode::BypassCurrent => {
-            assert_run_id_mismatch(dialect, &uuid_bytes::parse(&state.run_id)?, current.as_ref())?;
+            assert_run_id_mismatch(
+                dialect,
+                &uuid_bytes::parse(&state.run_id)?,
+                current.as_ref(),
+            )?;
         }
     }
     apply_snapshot_as_new(tx, request.shard_id, new).await

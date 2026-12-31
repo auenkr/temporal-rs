@@ -90,7 +90,7 @@ func runWorkflowStore(t *testing.T, plugin string) {
 			return []*p.InternalAppendHistoryNodesRequest{{
 				ShardID: shard, IsNewBranch: n == 1, TreeInfo: blob(3),
 				BranchInfo: &pb.HistoryBranch{TreeId: id(10 + n), BranchId: id(20 + n)},
-				Node: p.InternalHistoryNode{NodeID: n, TransactionID: 7, Events: blob(byte(n))},
+				Node:       p.InternalHistoryNode{NodeID: n, TransactionID: 7, Events: blob(byte(n))},
 			}}
 		}
 		old := snapshot(2, enums.WORKFLOW_EXECUTION_STATE_COMPLETED)

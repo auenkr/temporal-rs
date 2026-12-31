@@ -381,11 +381,14 @@ pub(super) fn assert_run_id_mismatch(
     current: Option<&CurrentRow>,
 ) -> Result<()> {
     match current {
-        Some(row) if row.run_id == run_id => Err(row.conflict(dialect, format!(
-            "assertRunIDMismatch failed. request run ID: {}, current run ID: {}",
-            uuid_bytes::to_string(run_id),
-            row.run_id()
-        ))),
+        Some(row) if row.run_id == run_id => Err(row.conflict(
+            dialect,
+            format!(
+                "assertRunIDMismatch failed. request run ID: {}, current run ID: {}",
+                uuid_bytes::to_string(run_id),
+                row.run_id()
+            ),
+        )),
         _ => Ok(()),
     }
 }
