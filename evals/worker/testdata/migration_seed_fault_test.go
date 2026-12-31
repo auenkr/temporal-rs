@@ -16,7 +16,13 @@ import (
 // Never forward the selected completion. The child is killed while waiting.
 func seedFault(t *testing.T, parent context.Context, lostAck bool) (string, <-chan string, func()) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(parent)
+ return seedSQLFault(t,parent,lostAck,"evals-seed-fourth-insert")
+}
+
+// The trigger marker selects one transaction on a disposable SQL connection.
+func seedSQLFault(t *testing.T,parent context.Context,lostAck bool,marker string)(string,<-chan string,func()){
+ t.Helper()
+ ctx, cancel := context.WithCancel(parent)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	stop := func() {
@@ -40,7 +46,9 @@ func seedFault(t *testing.T, parent context.Context, lostAck bool) (string, <-ch
 				defer db.Close()
 				closeOnCancel := context.AfterFunc(ctx, func() { db.Close(); worker.Close() })
 				defer closeOnCancel()
-				go func() {
+				disconnected:=make(chan struct{})
+                go func() {
+                    defer close(disconnected)
 					_, _ = io.Copy(db, worker)
 					db.Close()
 				}()
@@ -58,7 +66,7 @@ func seedFault(t *testing.T, parent context.Context, lostAck bool) (string, <-ch
 					if _, err := io.ReadFull(db, body); err != nil {
 						return
 					}
-					if header[0] == 'N' && bytes.Contains(body, []byte("evals-seed-fourth-insert")) {
+					if header[0] == 'N' && bytes.Contains(body, []byte(marker)) {
 						marked = true
 					}
 					if marked && header[0] == 'C' {
@@ -68,7 +76,7 @@ func seedFault(t *testing.T, parent context.Context, lostAck bool) (string, <-ch
 							case hit <- tag:
 							case <-ctx.Done():
 							}
-							<-ctx.Done()
+                            select{case <-ctx.Done():case <-disconnected:}
 							return
 						}
 					}

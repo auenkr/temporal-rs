@@ -146,3 +146,43 @@ func crashSeedWriter(t *testing.T, ctx context.Context, c *cluster.Cluster, db *
 	}
 	return next
 }
+
+// PostgreSQL completes COMMIT normally. Only its CommandComplete frame and
+// subsequent replies are withheld from the original Matching connection.
+func loseSeedCommit(t *testing.T,ctx context.Context,c *cluster.Cluster,db *pgx.Conn,matching m.MatchingServiceClient,req *m.ApplyTaskQueueUserDataReplicationEventRequest,env []string,owner string,prior *p.TaskQueueUserData,held <-chan string,interrupt func())string{
+ t.Helper()
+ require.Equal(t,"true",os.Getenv("GITHUB_ACTIONS"));require.Equal(t,"temporal_glive_"+os.Getenv("GLOBAL_KIND"),db.Config().Database)
+ key:=uuid.MustParse(req.NamespaceId);require.Equal(t,"migration-seed-d",req.TaskQueue)
+ // The observer connects directly to 5432 and never passes through the relay.
+ require.EqualValues(t,5432,db.Config().Port)
+ read:=func(version int64,want *p.TaskQueueUserData)string{
+ var xid,status string;var raw []byte;var v int64
+ require.NoError(t,db.QueryRow(ctx,`SELECT xmin::text,pg_xact_status(xmin::text::xid8),version,data FROM task_queue_user_data WHERE namespace_id=$1 AND task_queue_name=$2`,key[:],req.TaskQueue).Scan(&xid,&status,&v,&raw))
+ require.Equal(t,"committed",status);require.Equal(t,version,v);var stored p.TaskQueueUserData;require.NoError(t,proto.Unmarshal(raw,&stored));require.True(t,proto.Equal(want,&stored));return xid
+ }
+ previousXID:=read(2,prior)
+ _,err:=db.Exec(ctx,fmt.Sprintf(`CREATE FUNCTION seed_mark_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+   RAISE WARNING 'evals-matching-d-update';
+   RETURN NEW;
+ END $$;
+ CREATE TRIGGER seed_mark_commit AFTER UPDATE ON task_queue_user_data FOR EACH ROW
+ WHEN (NEW.namespace_id=decode('%x','hex') AND NEW.task_queue_name='migration-seed-d' AND OLD.version=2 AND NEW.version=3 AND OLD.data<>NEW.data)
+ EXECUTE FUNCTION seed_mark_commit();`,key[:]));require.NoError(t,err)
+ result:=make(chan error,1)
+ go func(){_,err:=matching.ApplyTaskQueueUserDataReplicationEvent(ctx,req);result<-err}()
+ select{case tag:=<-held:require.Equal(t,"COMMIT",tag);case err:=<-result:t.Fatalf("Matching returned before COMMIT capture: %v",err);case <-time.After(15*time.Second):t.Fatal("missing PostgreSQL COMMIT completion")}
+ xid:=read(3,req.UserData);require.NotEqual(t,previousXID,xid)
+ probe:=exec.CommandContext(ctx,os.Getenv("ADMIN_TEST"),"-test.v","-test.run=^TestSeedAdminPostgres$");probe.Env=append(env,"FETCH=committed");probe.Stdout=os.Stdout;probe.Stderr=os.Stderr;require.NoError(t,probe.Run())
+ select{case err:=<-result:t.Fatalf("Matching completed while COMMIT reply held: %v",err);default:}
+ t.Logf("Matching=%s prior_xid=%s xid=%s status=committed D version=3 COMMIT reply withheld",owner,previousXID,xid)
+ previous:=c.PIDs()["matching"];require.NoError(t,c.CrashService("matching"))
+ select{case err:=<-result:require.Error(t,err);case <-time.After(10*time.Second):t.Fatal("Matching call did not fail on crash")}
+ interrupt();require.Equal(t,xid,read(3,req.UserData))
+ _,err=db.Exec(ctx,"DROP TRIGGER seed_mark_commit ON task_queue_user_data; DROP FUNCTION seed_mark_commit()");require.NoError(t,err)
+ next:=map[string]string{"go":"rust","rust":"go"}[owner];require.NoError(t,c.StartMatchingReplacement(ctx,next,previous))
+ readCtx,cancel:=context.WithTimeout(ctx,15*time.Second);defer cancel()
+ got,err:=matching.GetTaskQueueUserData(readCtx,&m.GetTaskQueueUserDataRequest{NamespaceId:req.NamespaceId,TaskQueue:req.TaskQueue,TaskQueueType:enums.TASK_QUEUE_TYPE_WORKFLOW},grpc.WaitForReady(true));require.NoError(t,err)
+ require.EqualValues(t,3,got.GetUserData().GetVersion());require.True(t,proto.Equal(req.UserData,got.GetUserData().GetData()));require.Equal(t,xid,read(3,req.UserData))
+ return next
+}

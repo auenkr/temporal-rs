@@ -32,7 +32,7 @@ import (
 func TestSeedAdminPostgres(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	mode, starter := os.Getenv("MODE"), os.Getenv("STARTER")
-	require.Contains(t, []string{"pre", "post", "open", "update"}, mode)
+	require.Contains(t, []string{"pre", "post", "open", "update", "lost"}, mode)
 	require.Contains(t, []string{"go", "rust"}, starter)
 	source := os.Getenv("SOURCE_ADMIN")
 	require.Contains(t, []string{"go", "rust"}, source)
@@ -87,9 +87,9 @@ func TestSeedAdminPostgres(t *testing.T) {
 			return err == nil && result.Status == health.HealthCheckResponse_SERVING
 		}, 45*time.Second, 250*time.Millisecond)
 		return
-	case "open", "before", "redelivered", "after", "final":
+	case "committed", "open", "before", "redelivered", "after", "final":
 		want := int64(10)
-		if os.Getenv("FETCH") == "open" || os.Getenv("FETCH") == "before" || os.Getenv("FETCH") == "redelivered" {
+		if os.Getenv("FETCH")=="committed" || os.Getenv("FETCH") == "open" || os.Getenv("FETCH") == "before" || os.Getenv("FETCH") == "redelivered" {
 			want = 5
 		}
 		require.Equal(t, want, ack())
