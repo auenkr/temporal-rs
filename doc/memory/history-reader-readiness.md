@@ -122,3 +122,35 @@ from executions. Offline tests also cover interior gaps and changed events.
    exports and verify current ownership and pending work. Neither diagnostic
    issues a backfill, changes a cursor or certifies unlisted runs. The paired
    fixture did not perform recovery or exercise concurrent source changes.
+
+### Isolated backfill and repeat import
+
+[Run 53008313065](https://github.com/auenkr/temporal-rs/actions/runs/53008313065)
+at a25e3af69 passed Go → Go, Go → Rust, Rust → Go and Rust → Rust History
+with Go Frontends on disposable PostgreSQL. Use only `reader_backfill=true`
+in `history-tiered-ack.yml` for this comparison. The default remains off.
+The fixture first required the same missing ranges and matching newer
+control as the read-only check. Only the fixture invokes write APIs.
+
+1. For each missing run, use the original namespace UUID and explicit
+   workflow and run IDs. Fetch one complete Admin
+   `GetWorkflowExecutionRawHistoryV2` page through the independent exclusive
+   source boundary. Require a version history and compare the decoded
+   batches with the source local history before staging.
+2. Pass the original batches and version history to destination Admin
+   `ImportWorkflowExecution`. Carry the returned token between batches.
+   Commit with an empty batch list and require an empty response token.
+3. Read both clusters locally and run the offline continuity comparison
+   again. Repeat the entire export, stage and commit sequence from scratch.
+   Require both imports and the untouched post-reader control to retain
+   the same execution, current pointer, tree and history node xmin values.
+
+Both passes restored exact histories. The open run retained node 1 and
+the terminated run retained nodes 1 and 3. Repeating import added no rows
+and rewrote none of the checked records. No service change was needed.
+
+The open run had an unstarted workflow task and no subsequent mutations.
+This evidence concerns history import only. It does not establish worker
+resumption, external effect safety, fork repair, concurrent writes,
+multi-page or archived exports, or recovery from interruption during staging.
+No reader was advanced manually and the diagnostic remains offline.

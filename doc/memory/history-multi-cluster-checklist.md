@@ -13,7 +13,10 @@ destination. The paired comparison verified missing and established
 readers. A live cutover still needs independent per-shard boundaries
 and a [known-run continuity comparison](history-reader-readiness.md#known-run-continuity-before-reader-setup).
 Both Go and Rust sources demonstrated missing pre-promotion histories
-despite a caught-up reader. Coverage depends on a complete run inventory.
+despite a caught-up reader. [Staged Admin import](history-reader-readiness.md#isolated-backfill-and-repeat-import)
+restored the known open and terminated runs in all four History pairings
+and preserved the checked rows on a second pass. Coverage depends on a
+complete run inventory.
 
 | Verified coverage | Remaining work before relying on it |
 | --- | --- |
