@@ -32,6 +32,17 @@ async fn main() {
     let factory = SqlFactory::new(&cfg, "fixture").await.unwrap();
     let queue = factory.new_queue(1).unwrap();
     let label = std::env::args().nth(1).unwrap();
+    if let Some(payload) = label.strip_prefix("returning-") {
+        assert_eq!(cfg.plugin_name, "postgres12");
+        match committed_id(payload).await {
+            Ok(id) => println!("committed={id}"),
+            Err(error) => {
+                assert!(error.to_string().contains("deferred fixture failure"));
+                println!("commit rejected");
+            }
+        }
+        return;
+    }
     if label == "burst" {
         use std::io::{self, Write};
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -73,4 +84,24 @@ async fn main() {
         .unwrap();
     let stored = rows.iter().find(|row| row.data == label.as_bytes()).unwrap();
     println!("reported={} stored={}", result.unwrap(), stored.id);
+}
+
+// Only the disposable PostgreSQL trigger assigns IDs for this adapter.
+async fn committed_id(payload: &str) -> Result<i64, sqlx::Error> {
+    use sqlx::{Connection, PgConnection};
+
+    let mut conn = PgConnection::connect(
+        "postgres://dlq_fixture:disposable@127.0.0.1:55432/dlq_fixture?sslmode=disable",
+    )
+    .await?;
+    let mut tx = conn.begin().await?;
+    let id = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO queue (queue_type,message_id,message_payload,message_encoding) \
+         VALUES (-1,0,$1,'Proto3') RETURNING message_id",
+    )
+    .bind(payload.as_bytes())
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -164,6 +165,68 @@ func TestMixedWriterFloorPostgres(t *testing.T) {
 	t.Logf("pg blocked=2 before=0 committed=%v rust=%s", labels, output.String())
 	high += 2
 	drain(high)
+	// Both adapters deliberately propose zero. A deferred failure after
+	// RETURNING must discard the transaction-private ID on both paths.
+	_, err = db.Exec(`CREATE FUNCTION reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.message_payload=convert_to('deferred','UTF8') THEN
+				RAISE EXCEPTION 'deferred fixture failure';
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE CONSTRAINT TRIGGER reject_commit AFTER INSERT ON queue
+		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_commit()`)
+	require.NoError(t, err)
+	committedID := func(label string) (*int64, error) {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		var candidate int64
+		err = tx.QueryRowContext(ctx, `INSERT INTO queue (queue_type,message_id,message_payload,message_encoding)
+			VALUES (-1,0,$1,'Proto3') RETURNING message_id`, []byte(label)).Scan(&candidate)
+		require.NoError(t, err)
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return &candidate, nil
+	}
+	rustReturning := func(label, want string) {
+		cmd := exec.CommandContext(ctx, os.Getenv("DLQ_WRITER"), "returning-"+label)
+		cmd.Dir = filepath.Dir(path)
+		output, runErr := cmd.CombinedOutput()
+		require.NoError(t, runErr, "%s", output)
+		require.Equal(t, want+"\n", string(output))
+	}
+	rejected, err := committedID("deferred")
+	require.ErrorContains(t, err, "deferred fixture failure")
+	require.Nil(t, rejected)
+	rustReturning("deferred", "commit rejected")
+	var unchanged bool
+	require.NoError(t, db.QueryRow(`SELECT id=$1 AND NOT EXISTS (SELECT FROM queue WHERE queue_type=-1)
+		AND NOT EXISTS (SELECT FROM commits WHERE id>$1) FROM floor`, high).Scan(&unchanged))
+	require.True(t, unchanged)
+	rustReturning("rust-adapted", fmt.Sprintf("committed=%d", high+1))
+	id, err := committedID("go-adapted")
+	require.NoError(t, err)
+	require.Equal(t, high+2, *id)
+	// Check fresh pagination independently of the writer's reported IDs.
+	first, fresh, err := q.ReadMessagesFromDLQ(ctx, -1, high+2, 1, nil)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	require.Len(t, fresh, 8)
+	require.Equal(t, high+1, first[0].ID)
+	require.Equal(t, "rust-adapted", string(first[0].Data))
+	second, end, err := q.ReadMessagesFromDLQ(ctx, -1, high+2, 10, fresh)
+	require.NoError(t, err)
+	require.Empty(t, end)
+	require.Len(t, second, 1)
+	require.Equal(t, *id, second[0].ID)
+	require.Equal(t, "go-adapted", string(second[0].Data))
+	t.Logf("pg deferred failures=2 returning Rust=%d Go=%d fresh cursor exact", first[0].ID, *id)
+	high += 2
+	drain(high)
 	f.Close()
 	require.NoError(t, db.Close())
 	db, err = sql.Open("postgres", dsn)
@@ -177,10 +240,21 @@ func TestMixedWriterFloorPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, page, 1)
 	require.Equal(t, "rollback", string(page[0].Data))
+	page, _, err = q.ReadMessagesFromDLQ(ctx, -1, high+1, 10, fresh)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, high+1, page[0].ID)
 	drain(high + 1)
 	_, err = db.Exec("DROP TRIGGER allocate ON queue")
 	require.NoError(t, err)
 	goWrite("bypass", 0)
+	page, _, err = q.ReadMessagesFromDLQ(ctx, -1, high+1, 10, fresh)
+	require.NoError(t, err)
+	require.Empty(t, page)
+	page, _, err = q.ReadMessagesFromDLQ(ctx, -1, high+1, 10, nil)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, "bypass", string(page[0].Data))
 	page, _, err = q.ReadMessagesFromDLQ(ctx, -1, high+1, 10, token)
 	require.NoError(t, err)
 	require.Empty(t, page)

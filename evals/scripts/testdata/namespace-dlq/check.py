@@ -107,3 +107,8 @@ check(dict(alternated, purge_bounds=[1]), "blocked", "purge_bounds[0] outstandin
 after_free = dict(alternated, max_issued=235, max_stored=235, next_id=236)
 check(dict(after_free, cursors=[0]), "blocked", "cursors[0] outstanding")
 check(dict(after_free, purge_bounds=[1]), "blocked", "purge_bounds[0] outstanding")
+
+# Correct PostgreSQL insert results cannot validate retained references.
+pg = dict(alternated, max_issued=200, max_stored=200, next_id=201)
+check(dict(pg, cursors=[198]), "blocked", "cursors[0] outstanding")
+check(dict(pg, purge_bounds=[1]), "blocked", "purge_bounds[0] outstanding")
