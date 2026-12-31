@@ -166,3 +166,27 @@ publication and independent mutations of either map on replay. All eight
 audits saw no standby activity transfers, activity timers or user timers.
 This mixed path excludes linked runs, cron, workflow retries, children,
 signals, cancellation and fired or canceled timers.
+
+## Completion with an outgoing signal, activity and timer
+
+Dispatch `history-state-backfill.yml` with `cancellation=signal-work`.
+Only standalone completion is supported here: task completion 4, outgoing
+initiation 5, one activity and one timer in either order at 6 and 7, then
+close 8. The activity and timer reuse the same string ID. The signal must
+target a distinct run in the same namespace. Preserve the original nonzero
+SignalInfo request UUID from storage; the initiation event cannot supply it.
+Linked runs, children, cron, workflow retries and other close shapes remain
+guarded for this combination.
+
+Keep the separately acknowledged control on isolated shard one as well.
+[Run 52907312639](https://github.com/auenkr/temporal-rs/actions/runs/52907312639)
+caught native replication of that random-ID control in six jobs. Pinning it
+keeps the standby transfer audit unfiltered. Only the control delivers a
+signal to the active destination; sender replay must not publish the target.
+
+[Run 52908124415](https://github.com/auenkr/temporal-rs/actions/runs/52908124415)
+at `4492cbce8` passed 26 Rust tests and eight comparisons across all four
+Go/Rust peer pairs. Two deliveries preserved the owner, history and all three
+maps with one fetch. Rust rejected missing or malformed signal evidence,
+overlapping activity links and independent replay mutations. All eight audits
+saw no standby signal or activity transfers, activity timers or user timers.
