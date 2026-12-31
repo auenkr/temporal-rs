@@ -66,7 +66,15 @@ func (f *continuityFixture) completeHandoff(ctx context.Context, old, owner *res
 	}
 	call, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	second, err := owner.workflow.PollActivityTaskQueue(call, a.poll)
+	var second *wf.PollActivityTaskQueueResponse
+	var err error
+	for poll := 1; poll <= 3; poll++ {
+		second, err = owner.workflow.PollActivityTaskQueue(call, a.poll)
+		if call.Err() != nil || (status.Code(err) != codes.Canceled && (err != nil || len(second.GetTaskToken()) != 0)) {
+			break
+		}
+		fmt.Printf("inflight retry poll=%d status=%s no delivery\n", poll, status.Code(err))
+	}
 	if err != nil || second.GetAttempt() != 2 || second.ActivityId != "a" || !proto.Equal(second.WorkflowExecution, a.execution) || !proto.Equal(second.HeartbeatDetails, a.beat) {
 		return fmt.Errorf("promoted activity retry attempt=%d: %v", second.GetAttempt(), err)
 	}
