@@ -166,6 +166,7 @@ jobs:
       EVALS_MIXED_HELD_UPDATE: "true"
       EVALS_LEGACY_START_CONFLICT: "true"
       EVALS_LEGACY_START_MAP: "true"
+      EVALS_SWAP_ACCEPTED_HISTORY: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
