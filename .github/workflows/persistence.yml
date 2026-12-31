@@ -164,12 +164,11 @@ jobs:
       CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
       EVALS_MIXED_HELD_UPDATE: "true"
-      EVALS_RESET_CONFIG_SWAP: "true"
-      DYNAMIC_CONFIG: config/reset-retry-disabled.yaml
+      EVALS_RESET_RELOAD: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: a970e47eb6ca05d5e0d488f3646569da5fb7e04b
+          ref: ff41c236d1d0331ccbb6c94d24ee0d6b1eca3bc8
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -190,7 +189,7 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
-          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_reset_config,workflow_reset_diagnostic,workflow_reset_export,workflow_reset_export_test}.go internal/cluster/frontend_pair.go
+          gofmt -d cmd/evals/{workflow_signal_mixed,workflow_reset_config,workflow_reset_diagnostic,workflow_reset_export,workflow_reset_export_test,workflow_reset_reload}.go internal/cluster/frontend_pair.go
           go test ./cmd/evals -run "^TestResetExport$" -count=1 -v
           go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
@@ -206,14 +205,11 @@ jobs:
       - working-directory: evals
         run: |
           set -o pipefail
+          export DYNAMIC_CONFIG="$RUNNER_TEMP/reset-reload.yaml"
+          cp config/reset-ns-off.yaml "$DYNAMIC_CONFIG"
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
-          test "$(grep -c ^'Reset config ' "$RUNNER_TEMP/business-ids.log")" = 6
-          test "$(grep -c ^'Reset outcome ' "$RUNNER_TEMP/business-ids.log")" = 24
-          for rule in off on; do
-            grep -F "export=config/reset-ns-$rule.yaml" "$RUNNER_TEMP/business-ids.log"
-          done
-          test "$(grep -c "^Reset diagnostic .*replacement=enabled$" "$RUNNER_TEMP/business-ids.log")" = 12
-          test "$(grep -c "^Reset diagnostic .*replacement=disabled$" "$RUNNER_TEMP/business-ids.log")" = 12
+          test "$(grep -c "^Reset reload " "$RUNNER_TEMP/business-ids.log")" = 2
+          test "$(grep -c "^Reset outcome " "$RUNNER_TEMP/business-ids.log")" = 8
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
