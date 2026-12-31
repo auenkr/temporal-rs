@@ -1,5 +1,7 @@
 name: History early terminal resend
 on:
+  push:
+    branches: [t3/appointy-history-reverse-pagination]
   workflow_dispatch:
     inputs:
       source_restart:
@@ -18,4 +20,4 @@ jobs:
     uses: ./.github/workflows/namespace-smoke.yml
     with:
       global_restore: true
-      fixture: ${{ inputs.restart && inputs.source_restart && 'raw-terminal-restart-source' || inputs.restart && 'raw-terminal-restart' || 'raw-terminal' }}
+      fixture: raw-terminal-restart-source-joint

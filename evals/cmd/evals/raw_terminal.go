@@ -117,11 +117,31 @@ func (p *rawTerminal) restart(ctx context.Context, peer *restoreCluster) error {
 			close(retry.release)
 			return nil
 		}
+		joint := os.Getenv("RAW_JOINT_RESTART") == "true"
+		if joint {
+			if p.source == nil {
+				return fmt.Errorf("joint restart requires isolated source")
+			}
+			if _, err := stopRawHistory(peer, owner); err != nil {
+				return err
+			}
+			select {
+			case <-retry.done:
+			case <-time.After(10 * time.Second):
+				return fmt.Errorf("receiver RPC still live before source crash %d", i)
+			}
+		}
 		if p.source != nil {
 			previous, err = p.restartSource(ctx, retry, sources[i], sources[i+1], epoch, cursor)
 			if err != nil {
 				return err
 			}
+		}
+		if joint {
+			if _, err := startRawHistory(ctx, peer, owners[i+1], fmt.Sprintf("raw-restart-%d", i)); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := replacePromotedHistory(ctx, peer, owner, owners[i+1], fmt.Sprintf("raw-restart-%d", i)); err != nil {
 			return err
@@ -135,31 +155,53 @@ func (p *rawTerminal) restart(ctx context.Context, peer *restoreCluster) error {
 	return fmt.Errorf("missing final owner")
 }
 
-// Probe the replacement directly through the active Frontend. Never release
-// the old RPC's cached page to the receiver after the source has changed.
-func (p *rawTerminal) restartSource(ctx context.Context, retry rawRetry, from, to string, epoch, cursor int64) (int64, error) {
-	active := p.source
-	old := active.peers[0]
+func stopRawHistory(cell *restoreCluster, from string) (int, error) {
+	old := cell.peers[0]
 	if _, err := verifiedExecutable(old.Process.Pid, from); err != nil {
 		return 0, err
 	}
 	if err := old.Process.Kill(); err != nil {
 		return 0, err
 	}
-	active.peers[0] = nil
 	if old.Wait() == nil || old.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
-		return 0, fmt.Errorf("unexpected source exit %v", old.ProcessState)
+		return 0, fmt.Errorf("unexpected %s exit %v", cell.name, old.ProcessState)
+	}
+	cell.peers[0] = nil
+	fmt.Printf("raw exited %s impl=%s pid=%d SIGKILL\n", cell.name, from, old.Process.Pid)
+	return old.Process.Pid, nil
+}
+
+func startRawHistory(ctx context.Context, cell *restoreCluster, to, label string) (int, error) {
+	if cell.peers[0] != nil {
+		return 0, fmt.Errorf("%s History still owned", cell.name)
+	}
+	cmd, err := cell.launch(ctx, os.Getenv(strings.ToUpper(to)+"_SERVER"), label, "history")
+	if err != nil {
+		return 0, err
+	}
+	cell.peers[0] = cmd
+	if _, err := verifiedExecutable(cmd.Process.Pid, to); err != nil {
+		return 0, err
+	}
+	fmt.Printf("raw started %s impl=%s pid=%d\n", cell.name, to, cmd.Process.Pid)
+	return cmd.Process.Pid, nil
+}
+
+// Probe the replacement directly through the active Frontend. Never release
+// the old RPC's cached page to the receiver after the source has changed.
+func (p *rawTerminal) restartSource(ctx context.Context, retry rawRetry, from, to string, epoch, cursor int64) (int64, error) {
+	active := p.source
+	oldPID, err := stopRawHistory(active, from)
+	if err != nil {
+		return 0, err
 	}
 	offlineEpoch, offline, err := pollCheckpoint(ctx)
 	if err != nil || offlineEpoch != epoch || offline < cursor || offline > p.blocked.Load() || p.unsafe.Load() {
 		return 0, fmt.Errorf("source offline epoch=%d cursor=%d blocked=%d: %v", offlineEpoch, offline, p.blocked.Load(), err)
 	}
-	cmd, err := active.launch(ctx, os.Getenv(strings.ToUpper(to)+"_SERVER"), fmt.Sprintf("raw-source-%d", epoch), "history")
+	fmt.Printf("raw offline epoch=%d cursor=%d blocked=%d\n", offlineEpoch, offline, p.blocked.Load())
+	newPID, err := startRawHistory(ctx, active, to, fmt.Sprintf("raw-source-%d", epoch))
 	if err != nil {
-		return 0, err
-	}
-	active.peers[0] = cmd
-	if _, err := verifiedExecutable(cmd.Process.Pid, to); err != nil {
 		return 0, err
 	}
 	client := adminservice.NewAdminServiceClient(active.conn)
@@ -178,6 +220,6 @@ func (p *rawTerminal) restartSource(ctx context.Context, retry rawRetry, from, t
 	if err != nil || newEpoch <= epoch || next < offline || next > p.blocked.Load() || p.unsafe.Load() {
 		return 0, fmt.Errorf("replacement epoch=%d cursor=%d offline=%d blocked=%d: %v", newEpoch, next, offline, p.blocked.Load(), err)
 	}
-	fmt.Printf("raw source %s->%s pid=%d->%d epoch=%d->%d cursor=%d offline=%d reopened=%d blocked=%d\n", from, to, old.Process.Pid, cmd.Process.Pid, epoch, newEpoch, cursor, offline, next, p.blocked.Load())
+	fmt.Printf("raw source %s->%s pid=%d->%d epoch=%d->%d cursor=%d offline=%d reopened=%d blocked=%d\n", from, to, oldPID, newPID, epoch, newEpoch, cursor, offline, next, p.blocked.Load())
 	return next, nil
 }

@@ -475,7 +475,8 @@ jobs:
           PLAIN_CLOSE_GAP: ${{ inputs.history_case == 'plain_close_gap' }}
           RAW_TERMINAL: ${{ startsWith(inputs.fixture, 'raw-terminal') }}
           RAW_RESTART: ${{ startsWith(inputs.fixture, 'raw-terminal-restart') }}
-          RAW_SOURCE_RESTART: ${{ inputs.fixture == 'raw-terminal-restart-source' }}
+          RAW_SOURCE_RESTART: ${{ startsWith(inputs.fixture, 'raw-terminal-restart-source') }}
+          RAW_JOINT_RESTART: ${{ inputs.fixture == 'raw-terminal-restart-source-joint' }}
           DELAYED_COMPLETION: ${{ inputs.history_case == 'delayed_completion' || inputs.history_case == 'delayed_markers' }}
           DELAYED_MARKERS: ${{ inputs.history_case == 'delayed_markers' }}
           DIVERGENT_RESET: ${{ inputs.divergent_reset || inputs.reset_cut || inputs.reset_atomic }}
