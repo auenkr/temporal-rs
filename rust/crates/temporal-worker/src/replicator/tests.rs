@@ -511,7 +511,9 @@ impl AdminService for SeedAdmin {
         request: Request<GetNamespaceReplicationMessagesRequest>,
     ) -> Result<Response<GetNamespaceReplicationMessagesResponse>, Status> {
         use temporal_proto::temporal::server::api::adminservice::v1::admin_service_client::AdminServiceClient;
-        let response=AdminServiceClient::new(self.channel.clone()).get_namespace_replication_messages(request).await?;
+        let response = AdminServiceClient::new(self.channel.clone())
+            .get_namespace_replication_messages(request)
+            .await?;
         self.step.fetch_add(1, Ordering::SeqCst);
         Ok(response)
     }
@@ -536,8 +538,14 @@ async fn seed_batch_replay() {
     standby.source.push_namespace(ID, "one");
     let mut setup = standby.processor(deps);
     setup.poll().await;
-    let channel=tonic::transport::Endpoint::from_static("http://127.0.0.1:17439").connect().await.unwrap();
-    let admin = Arc::new(SeedAdmin { channel, step: start.into() });
+    let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:17439")
+        .connect()
+        .await
+        .unwrap();
+    let admin = Arc::new(SeedAdmin {
+        channel,
+        step: start.into(),
+    });
     let mut processor = Processor::new(setup.dependencies.clone(), "active".into(), admin.clone());
     if phase == "first" && mode == "mid" {
         standby.matching.stop_at_e.store(true, Ordering::SeqCst);

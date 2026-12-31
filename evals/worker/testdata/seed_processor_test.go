@@ -10,7 +10,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/api/adminservice/v1"
-	"google.golang.org/grpc/credentials/insecure"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	p "go.temporal.io/server/api/persistence/v1"
@@ -21,6 +20,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -59,10 +59,16 @@ func TestSeedBatchReplay(t *testing.T) {
 	step := map[string]int{"first": 0, "restart": 1, "final": 3}[phase]
 	applied := 0
 	ctrl := gomock.NewController(t)
-	conn,err:=grpc.NewClient("127.0.0.1:17439",grpc.WithTransportCredentials(insecure.NewCredentials()),grpc.WithUnaryInterceptor(func(ctx context.Context,method string,req,reply any,cc *grpc.ClientConn,invoke grpc.UnaryInvoker,opts ...grpc.CallOption)error{
-        err:=invoke(ctx,method,req,reply,cc,opts...);if err==nil{step++};return err
-    }));require.NoError(t,err);defer conn.Close()
-    peer:=adminservice.NewAdminServiceClient(conn)
+	conn, err := grpc.NewClient("127.0.0.1:17439", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		err := invoke(ctx, method, req, reply, cc, opts...)
+		if err == nil {
+			step++
+		}
+		return err
+	}))
+	require.NoError(t, err)
+	defer conn.Close()
+	peer := adminservice.NewAdminServiceClient(conn)
 	ring := membership.NewMockServiceResolver(ctrl)
 	host := membership.NewHostInfoFromAddress("worker")
 	ring.EXPECT().Lookup("active").Return(host, nil).AnyTimes()
