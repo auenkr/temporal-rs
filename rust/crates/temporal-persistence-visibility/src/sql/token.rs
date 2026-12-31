@@ -198,7 +198,7 @@ fn serialize_option<S: serde::Serializer>(
     // UTC. Go checks this only when it must emit another continuation.
     if time.is_some_and(|t| !(0..=9999).contains(&t.year())) {
         return Err(serde::ser::Error::custom(
-            "json: error calling MarshalJSON for type *time.Time: Time.MarshalJSON: year outside of range [0,9999]",
+            "json: error calling MarshalJSON for type *time.Time: year outside of range [0,9999]",
         ));
     }
     time.map(time::to_rfc3339_nano).serialize(serializer)
