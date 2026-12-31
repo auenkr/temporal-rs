@@ -39,6 +39,27 @@ on either cluster. Rust rejected substituting TERMINATE both before the
 parent was published and on duplicate replay. Parent ownership, history
 and the full child row remained unchanged.
 
-Already-started children, multiple children, cross-namespace
+## ABANDON after the child starts
+
+Dispatch `history-state-backfill.yml` with `cancellation=child-started`.
+The parent initiates at 5, records ChildWorkflowExecutionStarted at 6 and
+schedules another workflow task at 7. That task starts at 8 and completes
+at 9; parent completion is 10. Pinned Go permits rescheduling the first
+task of an already-started abandoned child, not creating a new execution.
+The child retains its own run ID and its original parent initiation link.
+
+The direct fixture removes the child shard clock from the database row
+before sending, as Go's SanitizeMutableState does for replication. Rust
+requires a clock-free row, validates namespace, type, workflow and run IDs
+against event 6, and compares the rebuilt row before publication.
+
+[Focused run 52912042330](https://github.com/auenkr/temporal-rs/actions/runs/52912042330)
+at `2020e0d4c` passed 26 Rust tests and all four Go/Rust pairings. Duplicate
+parent delivery retained the original active child and its exact two-event
+history (start and first task schedule). One parent history fetch and one
+standby start transfer occurred in total, with no standby child. Rust
+rejected changed child identity and policy. Parent ownership stayed intact.
+
+Other started-child policies, multiple children, cross-namespace
 targets, nested or linked parents, cron, workflow retries and mixed pending
 operations remain outside this recovery path.
