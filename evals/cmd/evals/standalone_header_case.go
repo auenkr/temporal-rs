@@ -41,5 +41,5 @@ func (s *standaloneTargets) checkNexusHeaderCase(ctx context.Context, api wf.Wor
 		return fmt.Errorf("%s stored Nexus header %q: keys=%d bytes=%d err=%v", writer, normalized, len(headers), len(headers[normalized]), err)
 	}
 	fmt.Printf("Nexus header parity writer=%s stored=%q bytes=8192 oversized=rejected reserved=rejected\n", writer, normalized)
-	return nil
+	return s.checkHeaderCollisions(ctx, api, ns, writer)
 }

@@ -173,7 +173,7 @@ async fn rejects_invalid_requests() {
     ]
     .concat();
     let (handler, standalone) = standalone_handler(&settings);
-    let cases: [(Change, &str); 16] = [
+    let cases: [(Change, &str); 17] = [
         (|r| r.operation_id.clear(), "operation_id is required"),
         (
             |r| r.operation_id = "a".repeat(21),
@@ -208,6 +208,10 @@ async fn rejects_invalid_requests() {
         ),
         (
             |r| r.nexus_header = header(&["I-Test"]),
+            "nexus_header contains keys with a rejected prefix: [\"i-test\"]",
+        ),
+        (
+            |r| r.nexus_header = header(&["I-Test", "i-test"]),
             "nexus_header contains keys with a rejected prefix: [\"i-test\"]",
         ),
         (
