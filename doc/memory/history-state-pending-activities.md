@@ -1,5 +1,29 @@
 # Closed snapshots with a pending activity
 
+## Pending activity across workflow retries
+
+Dispatch `history-state-backfill.yml` with `cancellation=activity-retries`.
+Both cases reuse the activity ID and schedule event 5 across workflow
+attempts. Each poll starts activity attempt one without inherited details;
+the worker heartbeats its run ID. Workflow failure belongs to the next
+workflow start, not the new activity's retry failure field.
+
+- `activity-retry`: a second workflow task fails or completes the run at
+  event 9. Both two-run orders and all six three-run permutations exercise
+  the linked application failure and completed owner (22 runs per pair).
+- `activity-timeout`: no second task. Run timeout at event 6 links to a
+  retry, then the second run exhausts its policy. Both orders cover four
+  runs per pair. Require the execution deadline to remain in the future.
+
+[Focused run 52894380902](https://github.com/auenkr/temporal-rs/actions/runs/52894380902)
+at `f6b58351f` passed 26 Rust tests and all eight case/peer jobs. Go and
+Rust preserved each run's complete activity row, distinct request UUID,
+heartbeat, workflow retry metadata, branch and owner on duplicate and stale
+delivery. Rust receivers rejected all ten cross-run heartbeat substitutions
+per sender. Standby insert triggers found no activity dispatch, retry timer
+or timeout. Scope is finite workflow retry policies, one transient started
+activity with heartbeat, no child, cron, cancellation or other pending work.
+
 ## Continue-As-New with run-local progress
 
 Dispatch `history-state-backfill.yml` with `cancellation=activity-chain`.
