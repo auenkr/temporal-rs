@@ -45,3 +45,19 @@ passed on ac5791b27. Go and Rust won 18 and 6 rounds on PostgreSQL, 24 and
 so winner counts are diagnostic. MySQL covered Rust as a stale contender
 only in this run. The boundary eval separately covers a successful Rust
 write on MySQL. No production or schema change was needed for contention.
+
+## Controlled MySQL Rust winner
+
+[MySQL-only Actions run 52933035691](https://github.com/auenkr/temporal-rs/actions/runs/52933035691)
+passed on 157b3b052. Dispatch Persistence with only mysql_queue_ack_ordered
+enabled to run TestRustMySQLQueueAckOrdered. A third transaction locks the
+fresh queue_metadata row with SELECT FOR UPDATE. The test observes one
+waiting record-lock transaction in performance_schema.data_locks after
+starting Rust, then two after starting Go, before releasing the row. The
+disposable MySQL test user needs visibility into that table.
+
+Rust alone succeeded at version 0. Go returned Unavailable with the exact
+concurrent-write message. Both readers saw version 1 and Rust's Proto3
+payload. This verifies the Rust winner with a competing Go writer under
+controlled arrival order. It does not change the 24 Go wins in the free
+races or establish a general InnoDB scheduling guarantee.
