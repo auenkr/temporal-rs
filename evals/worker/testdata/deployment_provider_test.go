@@ -237,18 +237,20 @@ func TestDeploymentProvider(t *testing.T) {
 			env = append(env, "TEMPORAL_WORKER_DEPLOYMENT_DELETE_EVAL="+target)
 		}
 	}
- serviceEnv:=map[string][]string{}
- var provider *launchProvider
- if os.Getenv("CONTROLLER_LIFECYCLE") == "1" && owner == cluster.Rust {
+	serviceEnv := map[string][]string{}
+	var provider *launchProvider
+	if os.Getenv("CONTROLLER_LIFECYCLE") == "1" && owner == cluster.Rust {
 		require.Equal(t, "1", os.Getenv("DEPLOYMENT_CONTROLLER_CLEANUP"))
 		env = append(env, "TEMPORAL_WORKER_CONTROLLER_CLEANUP_EVAL="+target)
-		if os.Getenv("CONTROLLER_VALIDATION")=="1" {provider=startLaunchProvider(t,serviceEnv)}
+		if os.Getenv("CONTROLLER_VALIDATION") == "1" {
+			provider = startLaunchProvider(t, serviceEnv)
+		}
 	}
 	services := map[string]string{"frontend": frontend, "matching": cluster.Go, "history": cluster.Go, "worker": owner}
 	if legacy {
 		services["worker"] = cluster.Go
 	}
-	servers, err := cluster.Start(ctx, cluster.Config{Impl: services, ServiceEnv:serviceEnv, Env: env, LogDir: os.Getenv("RESULTS"),
+	servers, err := cluster.Start(ctx, cluster.Config{Impl: services, ServiceEnv: serviceEnv, Env: env, LogDir: os.Getenv("RESULTS"),
 		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}})
 	must(err)
 	defer servers.Kill()
@@ -296,7 +298,7 @@ func TestDeploymentProvider(t *testing.T) {
 	if os.Getenv("DEPLOYMENT_CONTROLLER_CLEANUP") == "1" {
 		require.False(t, legacy || eviction || interrupt || demotion)
 		require.Equal(t, cluster.Go, frontend)
-		checkControllerCleanup(t, ctx, selected, servers, target, nsID, owner,provider)
+		checkControllerCleanup(t, ctx, selected, servers, target, nsID, owner, provider)
 		if owner == cluster.Rust {
 			for _, kind := range []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW, e.TASK_QUEUE_TYPE_ACTIVITY} {
 				r, err := control.WorkflowService().DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{Namespace: other, TaskQueue: &tq.TaskQueue{Name: queue}, TaskQueueType: kind})
@@ -760,7 +762,7 @@ func controllerCleanupDriver(ctx workflow.Context, name string) error {
 	return nil
 }
 
-func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns, nsID, owner string,provider *launchProvider) {
+func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns, nsID, owner string, provider *launchProvider) {
 	t.Helper()
 	require.True(t, strings.HasPrefix(ns, "evals-deployment-"))
 	const queue = "temporal-sys-per-ns-eval-cleanup"
@@ -916,7 +918,7 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 		t.Logf("controller rollback phase=%s pid=%d controller=%s deletes=%d completions=%d", name, pid, cr.GetRunID(), deletes, completions)
 	}
 	if validate && owner == cluster.Rust {
-		checkLiveLaunch(t, ctx, c, servers, ns,provider)
+		checkLiveLaunch(t, ctx, c, servers, ns, provider)
 	}
 	t.Logf("verified controller cleanup worker=%s phases=2 repeats=2", owner)
 }

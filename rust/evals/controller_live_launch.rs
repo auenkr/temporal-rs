@@ -35,17 +35,26 @@ pub(crate) fn register_live_launch(registry: &mut Registry) {
         ])
         .unwrap();
         let key = raw.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        use std::io::{BufRead,Write};
-        let endpoint=std::env::var("LAUNCH_ENDPOINT").map_err(invalid)?.parse::<std::net::SocketAddr>().map_err(invalid)?;
-        if !endpoint.ip().is_loopback(){return Err(invalid("expected loopback fake provider"))}
-        let mut conn=std::net::TcpStream::connect_timeout(&endpoint,Duration::from_secs(3)).map_err(invalid)?;
-        conn.set_read_timeout(Some(Duration::from_secs(5))).map_err(invalid)?;
-        writeln!(conn,"rust {key}").map_err(invalid)?;
-        let mut reply=String::new();
-        std::io::BufReader::new(&conn).read_line(&mut reply).map_err(invalid)?;
-        match (info.attempt,reply.as_str()) {
-            (1,"committed\n")=>{
-                writeln!(conn,"received").map_err(invalid)?;
+        use std::io::{BufRead, Write};
+        let endpoint = std::env::var("LAUNCH_ENDPOINT")
+            .map_err(invalid)?
+            .parse::<std::net::SocketAddr>()
+            .map_err(invalid)?;
+        if !endpoint.ip().is_loopback() {
+            return Err(invalid("expected loopback fake provider"));
+        }
+        let mut conn = std::net::TcpStream::connect_timeout(&endpoint, std::time::Duration::from_secs(3))
+            .map_err(invalid)?;
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .map_err(invalid)?;
+        writeln!(conn, "rust {key}").map_err(invalid)?;
+        let mut reply = String::new();
+        std::io::BufReader::new(&conn)
+            .read_line(&mut reply)
+            .map_err(invalid)?;
+        match (info.attempt, reply.as_str()) {
+            (1, "committed\n") => {
+                writeln!(conn, "received").map_err(invalid)?;
                 std::future::pending().await
             }
             (1, "created\n") => Err(Error::application(
@@ -53,9 +62,7 @@ pub(crate) fn register_live_launch(registry: &mut Registry) {
                 "LostCompletion",
                 false,
             )),
-            (2, "duplicate\n") => {
-                Ok(Some(value::single(value::json(&format!("rust:{key}")))))
-            }
+            (2, "duplicate\n") => Ok(Some(value::single(value::json(&format!("rust:{key}"))))),
             _ => Err(invalid("unexpected launch effect or attempt")),
         }
     });

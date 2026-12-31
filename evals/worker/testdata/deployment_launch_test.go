@@ -1,16 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"go.temporal.io/server/common/sdk"
+	"net"
 	"os"
 	"os/exec"
- "net"
- "strings"
- "bufio"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,23 +48,23 @@ func liveLaunch(ctx workflow.Context) ([]string, error) {
 	return results, nil
 }
 
-func checkLiveLaunch(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string,p *launchProvider) {
-	root:=p.root
+func checkLiveLaunch(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string, p *launchProvider) {
+	root := p.root
 	first := launchRun(t, ctx, c, servers, ns, p, false, false)
 	second := launchRun(t, ctx, c, servers, ns, p, true, false)
 	require.NotEqual(t, first, second)
 	require.NoError(t, os.WriteFile(root+".crash", nil, 0600))
 	third := launchRun(t, ctx, c, servers, ns, p, true, true)
 	require.NotContains(t, []string{first, second}, third)
- trace,err:=os.ReadFile(filepath.Join(os.Getenv("RESULTS"),"provider-effects.tsv"))
- require.NoError(t,err)
- require.Equal(t,12,strings.Count(string(trace),"\n"))
- want:=fmt.Sprintf("%s\ta\trust\tcommitted\n%s\ta\tgo\tduplicate\n%s\tb\tgo\tcommitted\n%s\tb\trust\tduplicate\n",third,third,third,third)
- require.True(t,strings.HasSuffix(string(trace),want),string(trace))
+	trace, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "provider-effects.tsv"))
+	require.NoError(t, err)
+	require.Equal(t, 12, strings.Count(string(trace), "\n"))
+	want := fmt.Sprintf("%s\ta\trust\tcommitted\n%s\ta\tgo\tduplicate\n%s\tb\tgo\tcommitted\n%s\tb\trust\tduplicate\n", third, third, third, third)
+	require.True(t, strings.HasSuffix(string(trace), want), string(trace))
 }
 
-func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string,p *launchProvider, rustDriver, crash bool) string {
- root:=p.root
+func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *cluster.Cluster, ns string, p *launchProvider, rustDriver, crash bool) string {
+	root := p.root
 	queue := "eval-launch-driver"
 	file := "launch"
 	count := 2
@@ -107,9 +107,9 @@ func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *clus
 	if crash {
 		require.NoError(t, servers.CrashService("worker"))
 		p.fresh(t)
- cmd := exec.CommandContext(ctx, launchExecutable(t), "-test.run=^TestLaunchReplacement$", "-test.v")
-		cmd.Env = append(append(os.Environ(),p.env["worker"]...), "LAUNCH_REPLACEMENT_NS="+ns)
- cmd.Dir=p.scratch
+		cmd := exec.CommandContext(ctx, launchExecutable(t), "-test.run=^TestLaunchReplacement$", "-test.v")
+		cmd.Env = append(append(os.Environ(), p.env["worker"]...), "LAUNCH_REPLACEMENT_NS="+ns)
+		cmd.Dir = p.scratch
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		require.NoError(t, cmd.Start())
 		func() {
@@ -126,7 +126,7 @@ func launchRun(t *testing.T, ctx context.Context, c client.Client, servers *clus
 	}
 	require.NotEqual(t, a, b)
 	p.fresh(t)
- require.NoError(t, servers.StartService(ctx, "worker"))
+	require.NoError(t, servers.StartService(ctx, "worker"))
 	pid := servers.PIDs()["worker"]
 	require.NotEqual(t, old, pid)
 	var results []string
@@ -183,22 +183,30 @@ func launchReplacement(c client.Client, endpoint string, rustDriver bool) worker
 	replacement.RegisterActivityWithOptions(func(ctx context.Context) (string, error) {
 		info := activity.GetInfo(ctx)
 		key := liveLaunchKey(info.WorkflowNamespace, info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.ActivityID)
-  conn,err:=net.DialTimeout("tcp4",endpoint,3*time.Second)
-  if err!=nil{return "",err}
-  defer conn.Close()
-  conn.SetDeadline(time.Now().Add(5*time.Second))
-  if _,err=fmt.Fprintln(conn,"go",key);err!=nil{return "",err}
-  reply,err:=bufio.NewReader(conn).ReadString('\n')
-  if err!=nil{return "",err}
-  if info.Attempt==1 && reply=="committed\n" {
-   if _,err=fmt.Fprintln(conn,"received");err!=nil{return "",err}
-   <-ctx.Done()
-   return "",ctx.Err()
-  }
-  if info.Attempt==1 && reply=="created\n" {
+		conn, err := net.DialTimeout("tcp4", endpoint, 3*time.Second)
+		if err != nil {
+			return "", err
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err = fmt.Fprintln(conn, "go", key); err != nil {
+			return "", err
+		}
+		reply, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil {
+			return "", err
+		}
+		if info.Attempt == 1 && reply == "committed\n" {
+			if _, err = fmt.Fprintln(conn, "received"); err != nil {
+				return "", err
+			}
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		if info.Attempt == 1 && reply == "created\n" {
 			return "", temporal.NewApplicationError("go:"+key, "LostCompletion")
 		}
-		if info.Attempt == 2 && reply=="duplicate\n" {
+		if info.Attempt == 2 && reply == "duplicate\n" {
 			return "go:" + key, nil
 		}
 		return "", fmt.Errorf("unexpected attempt %d or effect %q", info.Attempt, reply)
@@ -216,10 +224,14 @@ func TestLaunchReplacement(t *testing.T) {
 	c, err := client.DialContext(t.Context(), client.Options{DataConverter: sdk.PreferProtoDataConverter, HostPort: cluster.FrontendAddress, Namespace: ns})
 	require.NoError(t, err)
 	defer c.Close()
-	w := launchReplacement(c,os.Getenv("LAUNCH_ENDPOINT"),true)
+	w := launchReplacement(c, os.Getenv("LAUNCH_ENDPOINT"), true)
 	require.NoError(t, w.Start())
 	defer w.Stop()
 	<-t.Context().Done()
 }
 
-func launchExecutable(t *testing.T)string{path,err:=os.Executable();require.NoError(t,err);return path}
+func launchExecutable(t *testing.T) string {
+	path, err := os.Executable()
+	require.NoError(t, err)
+	return path
+}
