@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"fmt"
-	"sync"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"

@@ -34,5 +34,6 @@ jobs:
         working-directory: go
         run: |
           fixture=../evals/scripts/testdata/namespace-dlq/writer_test.go
+          gofmt -d "$fixture"
           test -z "$(gofmt -l "$fixture")"
           go test -count=1 -v -run '^TestMixedWriterFloor$' "$fixture"
