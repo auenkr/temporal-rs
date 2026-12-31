@@ -168,6 +168,9 @@ func TestRustHistoryPage(t *testing.T) {
 	if source := os.Getenv("READ_RUST"); source != "" {
 		rustURI, err := archiver.NewURI("file://" + filepath.Join(dir, source))
 		require.NoError(t, err)
+		if source == "rust" {
+			finishInterruptedRead(t, dir, uri, rustURI)
+		}
 		for pageIndex := 0; pageIndex < 2; pageIndex++ {
 			want, err := store.Get(t.Context(), uri, request)
 			require.NoError(t, err)
@@ -222,6 +225,25 @@ func TestRustHistoryPage(t *testing.T) {
 		}
 		return history
 	}
+	sequence := []*historypb.History{batch(1, 2), batch(3), batch(4, 5, 6), batch(7), batch(8, 9), batch(10)}
+	encoded, err := encodeHistories(sequence)
+	require.NoError(t, err)
+	name := constructHistoryFilename("ns", "workflow/雪", "interrupted", 10)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name), encoded, 0600))
+	start := &archiver.GetHistoryRequest{NamespaceID: "ns", WorkflowID: "workflow/雪", RunID: "interrupted", PageSize: 1}
+	first, err := store.Get(t.Context(), uri, start)
+	require.NoError(t, err)
+	require.Len(t, first.HistoryBatches, 1)
+	require.True(t, proto.Equal(sequence[0], first.HistoryBatches[0]))
+	require.NotEmpty(t, first.NextPageToken)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "interrupt-go.token"), first.NextPageToken, 0600))
+	start.NextPageToken, start.PageSize = first.NextPageToken, 3
+	middle, err := store.Get(t.Context(), uri, start)
+	require.NoError(t, err)
+	require.Len(t, middle.HistoryBatches, 2)
+	require.NotEmpty(t, middle.NextPageToken)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "interrupt-want.token"), middle.NextPageToken, 0600))
+
 	for version, batches := range map[int64][]*historypb.History{9: {batch(99)}, 10: {batch(1), batch(2, 3), batch(4)}} {
 		data, err := encodeHistories(batches)
 		require.NoError(t, err)
@@ -256,4 +278,28 @@ func TestRustHistoryPage(t *testing.T) {
 	_, err = store.Get(t.Context(), uri, request)
 	require.Equal(t, codes.InvalidArgument, serviceerror.ToStatus(err).Code())
 	require.EqualError(t, err, archiver.ErrNextPageTokenCorrupted.Error())
+}
+
+func finishInterruptedRead(t *testing.T, dir string, original, rewritten archiver.URI) {
+	t.Helper()
+	store := &historyArchiver{}
+	request := &archiver.GetHistoryRequest{NamespaceID: "ns", WorkflowID: "workflow/雪", RunID: "interrupted", PageSize: 10}
+	all, err := store.Get(t.Context(), original, request)
+	require.NoError(t, err)
+	require.Len(t, all.HistoryBatches, 6)
+	request.NextPageToken, err = os.ReadFile(filepath.Join(dir, "interrupt-rust.token"))
+	require.NoError(t, err)
+	request.PageSize = 2
+	page, err := store.Get(t.Context(), rewritten, request)
+	require.NoError(t, err)
+	require.Len(t, page.HistoryBatches, 2)
+	require.NotEmpty(t, page.NextPageToken)
+	request.NextPageToken, request.PageSize = page.NextPageToken, 10
+	last, err := store.Get(t.Context(), rewritten, request)
+	require.NoError(t, err)
+	require.Len(t, last.HistoryBatches, 1)
+	require.Empty(t, last.NextPageToken)
+	for i, batch := range append(page.HistoryBatches, last.HistoryBatches...) {
+		require.True(t, proto.Equal(all.HistoryBatches[i+3], batch))
+	}
 }

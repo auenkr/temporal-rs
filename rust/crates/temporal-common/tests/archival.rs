@@ -92,6 +92,46 @@ fn cross_read_filters() {
 
 #[test]
 #[ignore = "requires pinned Go filestore fixtures"]
+fn interrupted_history_read() {
+    let root = PathBuf::from(env::var_os("ARCHIVE_DIR").unwrap());
+    let mut request = HistoryRequest {
+        namespace_id: "ns",
+        workflow_id: "workflow/雪",
+        run_id: "interrupted",
+        close_failover_version: None,
+        next_page_token: None,
+        page_size: 10,
+    };
+    let all = read_history_page(&root, &request).unwrap();
+    assert!(all.next_page_token.is_none());
+    let ids: Vec<_> = all
+        .batches
+        .iter()
+        .flat_map(|batch| batch.events.iter().map(|event| event.event_id))
+        .collect();
+    assert_eq!(ids, (1..=10).collect::<Vec<_>>());
+
+    let saved = fs::read(root.join("interrupt-go.token")).unwrap();
+    request.next_page_token = Some(&saved);
+    request.page_size = 3;
+    let middle = read_history_page(&root, &request).unwrap();
+    assert_eq!(middle.batches, all.batches[1..3]);
+    let cursor = middle.next_page_token.unwrap();
+    assert_eq!(cursor, fs::read(root.join("interrupt-want.token")).unwrap());
+    fs::write(root.join("interrupt-rust.token"), cursor).unwrap();
+
+    let archive = ArchiveRequest {
+        namespace_id: request.namespace_id,
+        workflow_id: request.workflow_id,
+        run_id: request.run_id,
+        close_failover_version: 10,
+        next_event_id: 11,
+    };
+    write_history(&root.join("rust"), &archive, &all.batches).unwrap();
+}
+
+#[test]
+#[ignore = "requires pinned Go filestore fixtures"]
 fn cross_read_history() {
     let directory = PathBuf::from(env::var_os("ARCHIVE_DIR").unwrap());
     let mut request = HistoryRequest {
