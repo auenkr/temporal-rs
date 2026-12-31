@@ -124,10 +124,14 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 		if err := startWorker(); err != nil {
 			return err
 		}
-		var first peer.Peer
-		initial, err = clients[creator].ExecuteMultiOperation(ctx, req, grpc.Peer(&first))
-		if err == nil && (first.Addr == nil || first.Addr.String() != addresses[creator]) {
-			return fmt.Errorf("unexpected creator peer %v", first.Addr)
+		if mixed && os.Getenv("EVALS_LOST_UPDATE_ACCEPTANCE") == "true" {
+			initial, err = loseUpdateAcceptance(ctx, clients, addresses, creator, req)
+		} else {
+			var first peer.Peer
+			initial, err = clients[creator].ExecuteMultiOperation(ctx, req, grpc.Peer(&first))
+			if err == nil && (first.Addr == nil || first.Addr.String() != addresses[creator]) {
+				return fmt.Errorf("unexpected creator peer %v", first.Addr)
+			}
 		}
 	}
 	if err != nil || len(initial.GetResponses()) != 2 {
