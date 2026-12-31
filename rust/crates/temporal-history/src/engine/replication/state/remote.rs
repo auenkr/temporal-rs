@@ -995,8 +995,7 @@ impl WorkflowApi {
         let timer_policy = timers
             && info.has_retry_policy
             && !info.cron_schedule.is_empty()
-            && info.retry_maximum_attempts > 1
-            && info.retry_non_retryable_error_types.is_empty();
+            && (info.retry_maximum_attempts == 0 || info.retry_maximum_attempts > 1);
         let work_cron = pending_work
             && !info.cron_schedule.is_empty()
             && (!info.has_retry_policy || timer_policy)

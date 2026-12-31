@@ -169,8 +169,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
 	timerTimeout := tail == "timer-timeout"
-	timerPolicy := strings.HasPrefix(tail, "timer-cron-policy-")
-	timerCron := timerPolicy || tail == "timer-cron-mixed" || tail == "timer-cron-result-timeout"
+	timerCron := strings.HasPrefix(tail, "timer-cron-")
 	timerChain := tail == "timer-chain" || tail == "timer-retry" || timerTimeout || timerCron
 	if timerCron {
 		tail = strings.TrimPrefix(tail, "timer-")
@@ -892,14 +891,16 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 				attrs := event.GetTimerStartedEventAttributes()
 				row := state.GetTimerInfos()[item.run.WorkflowId]
 				wantStatus := int64(1)
-				if timerTimeout || tail == "cron-result-timeout" || tail == "cron-policy-timeout" {
+				if timerTimeout || (timerCron && strings.HasSuffix(tail, "-timeout")) {
 					wantStatus = 0
 				}
-				if timerPolicy {
+				if timerCron && combined {
 					info := state.GetExecutionInfo()
 					start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
-					if !info.GetHasRetryPolicy() || info.Attempt != start.Attempt || info.RetryMaximumAttempts != 2 || info.CronSchedule != start.CronSchedule ||
-						!proto.Equal(info.RetryInitialInterval, start.RetryPolicy.GetInitialInterval()) || info.RetryBackoffCoefficient != start.RetryPolicy.GetBackoffCoefficient() {
+					policy := start.GetRetryPolicy()
+					if !info.GetHasRetryPolicy() || policy == nil || info.Attempt != start.Attempt || info.RetryMaximumAttempts != policy.MaximumAttempts || info.CronSchedule != start.CronSchedule ||
+						!proto.Equal(info.RetryInitialInterval, policy.InitialInterval) || info.RetryBackoffCoefficient != policy.BackoffCoefficient ||
+						!proto.Equal(info.RetryMaximumInterval, policy.MaximumInterval) || !slices.Equal(info.RetryNonRetryableErrorTypes, policy.NonRetryableErrorTypes) {
 						return fmt.Errorf("timer cron retry mismatch for %s", item.run.RunId)
 					}
 				}
@@ -1664,7 +1665,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			kind = "cron-mixed"
 		}
 	}
-	timerCron := strings.HasPrefix(kind, "timer-cron-policy-") || kind == "timer-cron-mixed" || kind == "timer-cron-result-timeout"
+	timerCron := strings.HasPrefix(kind, "timer-cron-")
 	if timerCron {
 		kind = strings.TrimPrefix(kind, "timer-")
 	}
