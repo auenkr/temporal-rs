@@ -265,6 +265,11 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 			return err
 		}
 	}
+	if os.Getenv("EVALS_POLICY_CALLERS") == "true" {
+		if err := policyCallers(ctx, firstAPI, ns, first); err != nil {
+			return err
+		}
+	}
 	if os.Getenv("EVALS_WORKFLOW_POLICIES") == "true" {
 		if err := workflowPolicies(ctx, firstAPI, ns, first); err != nil {
 			return err
@@ -294,6 +299,11 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 	defer secondConn.Close()
 	after := c.PIDs()
 	secondAPI := wf.NewWorkflowServiceClient(secondConn)
+	if os.Getenv("EVALS_POLICY_CALLERS") == "true" {
+		if err := policyCallers(ctx, secondAPI, ns, second); err != nil {
+			return err
+		}
+	}
 	if os.Getenv("EVALS_WORKFLOW_POLICIES") == "true" {
 		if err := workflowPolicies(ctx, secondAPI, ns, second); err != nil {
 			return err
