@@ -22,7 +22,7 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	rustHistory := os.Getenv("CHASM_RUST_HISTORY") == "true"
 	historyPID := c.PIDs()["history"]
 	if rustHistory {
-		if err := verifyHistoryProducer(historyPID); err != nil {
+		if err := verifyRustProcess("history", historyPID); err != nil {
 			return err
 		}
 	}
@@ -71,52 +71,79 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	if run == "" || run == targets.activity[0] || run == targets.nexus[0] || targets.activity[0] == targets.nexus[0] {
 		return fmt.Errorf("expected three distinct run IDs")
 	}
+	writer := os.Getenv("CHASM_ASYNC_WRITER")
+	first, second := cluster.Go, cluster.Rust
+	firstAPI := goAPI
+	swap := func(impl string) (*grpc.ClientConn, error) {
+		before := c.PIDs()
+		if err := c.SwapNamespaceFrontend(ctx, impl); err != nil {
+			return nil, err
+		}
+		after := c.PIDs()
+		for service, pid := range before {
+			if (service == "frontend") != (pid != after[service]) {
+				return nil, fmt.Errorf("unexpected replacement: before=%v after=%v", before, after)
+			}
+		}
+		if impl == cluster.Rust {
+			if err := verifyRustProcess("frontend", after["frontend"]); err != nil {
+				return nil, err
+			}
+		}
+		return grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), pace)
+	}
 	var terminal *terminalProjection
 	if completed || os.Getenv("CHASM_TERMINAL") == "true" {
-		finish := targets.terminatePair
 		if completed {
-			finish = targets.completePair
-		}
-		if err := finish(ctx, goAPI, ns); err != nil {
+			var writerConn *grpc.ClientConn
+			err := targets.completePair(ctx, goAPI, ns, writer, func() (wf.WorkflowServiceClient, error) {
+				var err error
+				writerConn, err = swap(cluster.Rust)
+				if err != nil {
+					return nil, err
+				}
+				first, second = cluster.Rust, cluster.Go
+				firstAPI = wf.NewWorkflowServiceClient(writerConn)
+				return firstAPI, nil
+			})
+			if writerConn != nil {
+				defer writerConn.Close()
+			}
+			if err != nil {
+				return err
+			}
+		} else if err := targets.terminatePair(ctx, goAPI, ns); err != nil {
 			return err
 		}
 		if err := retryStandalone(ctx, func() error {
 			var err error
-			terminal, err = targets.closedPair(ctx, goAPI, ns, run, completed)
+			terminal, err = targets.closedPair(ctx, firstAPI, ns, run, completed)
 			return err
 		}); err != nil {
-			return fmt.Errorf("pinned Go terminal visibility: %w", err)
+			return fmt.Errorf("%s terminal visibility: %w", first, err)
 		}
 	}
 	if err := retryStandalone(ctx, func() error {
-		return checkBusinessIDs(ctx, goAPI, ns, run, targets)
+		return checkBusinessIDs(ctx, firstAPI, ns, run, targets)
 	}); err != nil {
-		return fmt.Errorf("pinned Go frontend: %w", err)
+		return fmt.Errorf("%s frontend: %w", first, err)
 	}
 	before := c.PIDs()
-	fmt.Printf("Go frontend verified shared ID target-0: workflow=%s activity=%s nexus=%s\n", run, targets.activity[0], targets.nexus[0])
-	if err := c.SwapNamespaceFrontend(ctx, cluster.Rust); err != nil {
-		return err
-	}
-	after := c.PIDs()
-	for service, pid := range before {
-		if (service == "frontend") != (pid != after[service]) {
-			return fmt.Errorf("unexpected replacement: before=%v after=%v", before, after)
-		}
-	}
-	rustConn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), pace)
+	fmt.Printf("%s frontend verified shared ID target-0: workflow=%s activity=%s nexus=%s\n", first, run, targets.activity[0], targets.nexus[0])
+	secondConn, err := swap(second)
 	if err != nil {
 		return err
 	}
-	defer rustConn.Close()
-	rustAPI := wf.NewWorkflowServiceClient(rustConn)
-	if err := checkBusinessIDs(ctx, rustAPI, ns, run, targets); err != nil {
-		return fmt.Errorf("production Rust frontend: %w", err)
+	defer secondConn.Close()
+	after := c.PIDs()
+	secondAPI := wf.NewWorkflowServiceClient(secondConn)
+	if err := checkBusinessIDs(ctx, secondAPI, ns, run, targets); err != nil {
+		return fmt.Errorf("%s frontend: %w", second, err)
 	}
 	if terminal != nil {
-		got, err := targets.closedPair(ctx, rustAPI, ns, run, completed)
+		got, err := targets.closedPair(ctx, secondAPI, ns, run, completed)
 		if err != nil {
-			return fmt.Errorf("Rust terminal visibility: %w", err)
+			return fmt.Errorf("%s terminal visibility: %w", second, err)
 		}
 		if err := terminal.compare(got); err != nil {
 			return err
@@ -131,7 +158,7 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 		if historyPID != after["history"] {
 			return fmt.Errorf("History changed while creating visibility records")
 		}
-		if err := verifyHistoryProducer(historyPID); err != nil {
+		if err := verifyRustProcess("history", historyPID); err != nil {
 			return err
 		}
 		fmt.Printf("Rust History producer verified across frontend replacement, pid %d\n", historyPID)
@@ -141,17 +168,17 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 }
 
 // The focused Linux runner uses the production temporal-server binary for both roles.
-func verifyHistoryProducer(pid int) error {
+func verifyRustProcess(role string, pid int) error {
 	binary, err := os.Stat(os.Getenv("NAMESPACE_FRONTEND"))
 	if err != nil {
 		return err
 	}
-	history, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+	process, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(binary, history) {
-		return fmt.Errorf("History pid %d is not the production Rust server", pid)
+	if !os.SameFile(binary, process) {
+		return fmt.Errorf("%s pid %d is not the production Rust server", role, pid)
 	}
 	return nil
 }

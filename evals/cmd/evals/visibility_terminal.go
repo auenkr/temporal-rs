@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"strings"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -19,7 +21,7 @@ type terminalProjection struct {
 
 func (p *terminalProjection) compare(other *terminalProjection) error {
 	if !proto.Equal(p.activity, other.activity) || !proto.Equal(p.nexus, other.nexus) {
-		return fmt.Errorf("terminal list mismatch: Go %v %v, Rust %v %v", p.activity, p.nexus, other.activity, other.nexus)
+		return fmt.Errorf("terminal list mismatch: first %v %v, second %v %v", p.activity, p.nexus, other.activity, other.nexus)
 	}
 	return nil
 }
@@ -40,7 +42,7 @@ func (s *standaloneTargets) terminatePair(ctx context.Context, api wf.WorkflowSe
 
 // Only target-0 uses this queue. Complete real worker tasks using Matching's
 // tokens so both History implementations must publish the final state.
-func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowServiceClient, ns string) error {
+func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowServiceClient, ns string, writer string, handoff func() (wf.WorkflowServiceClient, error)) error {
 	const worker = "visibility-completion"
 	queue := &taskqueuepb.TaskQueue{Name: s.completionQueue}
 	result := &commonpb.Payload{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte(`"done"`)}
@@ -50,11 +52,19 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 	if err != nil || a.GetActivityId() != "target-0" || len(a.GetTaskToken()) == 0 {
 		return fmt.Errorf("poll standalone activity: id=%q err=%v", a.GetActivityId(), err)
 	}
-	if _, err := api.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
-		Namespace: ns, Identity: worker, TaskToken: a.TaskToken,
-		Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{result}},
-	}); err != nil {
-		return fmt.Errorf("complete standalone activity: %w", err)
+	completeActivity := func() error {
+		if _, err := api.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
+			Namespace: ns, Identity: worker, TaskToken: a.TaskToken,
+			Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{result}},
+		}); err != nil {
+			return fmt.Errorf("complete standalone activity: %w", err)
+		}
+		return nil
+	}
+	if writer == "" {
+		if err := completeActivity(); err != nil {
+			return err
+		}
 	}
 	n, err := api.PollNexusTaskQueue(ctx, &wf.PollNexusTaskQueueRequest{
 		Namespace: ns, TaskQueue: queue, Identity: worker,
@@ -66,12 +76,63 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 	success := &nexuspb.StartOperationResponse{Variant: &nexuspb.StartOperationResponse_SyncSuccess{
 		SyncSuccess: &nexuspb.StartOperationResponse_Sync{Payload: result},
 	}}
+	const operationToken = "async-token"
+	if writer != "" {
+		success.Variant = &nexuspb.StartOperationResponse_AsyncSuccess{
+			AsyncSuccess: &nexuspb.StartOperationResponse_Async{OperationToken: operationToken},
+		}
+	}
 	if _, err := api.RespondNexusTaskCompleted(ctx, &wf.RespondNexusTaskCompletedRequest{
 		Namespace: ns, Identity: worker, TaskToken: n.TaskToken, PollerGroupId: n.PollerGroupId,
 		Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: success}},
 	}); err != nil {
 		return fmt.Errorf("complete standalone Nexus: %w", err)
 	}
+	if writer == "" {
+		return nil
+	}
+	started, err := api.PollNexusOperationExecution(ctx, &wf.PollNexusOperationExecutionRequest{
+		Namespace: ns, OperationId: "target-0", RunId: s.nexus[0], WaitStage: enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED,
+	})
+	if err != nil || started.GetRunId() != s.nexus[0] || started.GetWaitStage() != enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED || started.GetOperationToken() != operationToken {
+		return fmt.Errorf("async start not persisted: %v %v", started, err)
+	}
+	var token string
+	for key, value := range start.GetCallbackHeader() {
+		if strings.EqualFold(key, "Temporal-Callback-Token") {
+			token = value
+		}
+	}
+	if token == "" {
+		return fmt.Errorf("missing standalone callback token")
+	}
+	if writer == "rust" {
+		api, err = handoff()
+		if err != nil {
+			return err
+		}
+	}
+	if err := completeActivity(); err != nil {
+		return err
+	}
+	fmt.Printf("Activity result accepted by %s frontend\n", writer)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:7243/namespaces/"+ns+"/nexus/callback", strings.NewReader(`"done"`))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Nexus-Operation-State", "succeeded")
+	req.Header.Set("Nexus-Operation-Token", operationToken)
+	req.Header.Set("Temporal-Callback-Token", token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("async Nexus callback: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("async Nexus callback through %s: %s", writer, resp.Status)
+	}
+	fmt.Printf("Activity and async Nexus completed through %s frontend\n", writer)
 	return nil
 }
 
