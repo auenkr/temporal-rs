@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -37,7 +38,7 @@ FROM k`, id[:]))
 	return err
 }
 
-func (f *continuityFixture) awaitGrowth(ctx context.Context, active, standby *restoreCluster, source, target admin.AdminServiceClient, pair *historyPair) error {
+func (f *continuityFixture) awaitGrowth(ctx context.Context, active, standby *restoreCluster, source, target admin.AdminServiceClient, pair *historyPair, staged string, abandoned *string) error {
 	run := f.runs[0]
 	current, err := fullLocalHistory(ctx, active.workflow, f.name, run)
 	if err != nil || len(current.GetEvents()) != 3 || current.Events[2].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "during-backfill" {
@@ -81,9 +82,54 @@ FROM executions WHERE run_id=decode('%x','hex')`, id[:]))
 	if err != nil || (!proto.Equal(got, &prefix) && !proto.Equal(got, current)) {
 		return fmt.Errorf("unexpected intermediate history: %v", err)
 	}
+	// A concurrent native backfill may stage its own prefix even when
+	// the Admin commit succeeds. Identify it before replay by content.
+	dst := &workerCluster{restoreCluster: standby}
+	snapshot := func() (string, error) {
+		return dst.sql(ctx, fmt.Sprintf(`SELECT string_agg(encode(b.branch_id,'hex') || ':' || b.xmin::text || ':' || n.xmin::text || ':' || encode(n.data,'hex'), ',' ORDER BY b.branch_id)
+FROM history_tree b JOIN history_node n USING (shard_id,tree_id,branch_id)
+WHERE b.tree_id=decode('%x','hex') AND n.node_id=1`, id[:]))
+	}
+	before, err := snapshot()
+	if err != nil {
+		return err
+	}
+	prefixes := strings.Split(before, ",")
+	if len(prefixes) > 2 {
+		return fmt.Errorf("unexpected prefix count %d", len(prefixes))
+	}
+	found := false
+	for _, row := range prefixes {
+		fields := strings.Split(row, ":")
+		if len(fields) != 4 {
+			return fmt.Errorf("invalid prefix row")
+		}
+		data, err := hex.DecodeString(fields[3])
+		var decoded history.History
+		if err != nil || proto.Unmarshal(data, &decoded) != nil || !proto.Equal(&prefix, &decoded) {
+			return fmt.Errorf("physical prefix differs from original export")
+		}
+		evidence := fmt.Sprintf("0|0|%s:%s|1:%s:%s", fields[0], fields[1], fields[0], fields[2])
+		found = found || evidence == staged
+		if len(prefixes) == 2 {
+			count, err := dst.sql(ctx, fmt.Sprintf("SELECT count(*) FROM history_node WHERE tree_id=decode('%x','hex') AND branch_id=decode('%s','hex')", id[:], fields[0]))
+			if err != nil {
+				return err
+			}
+			if count == "1" {
+				*abandoned = evidence
+			}
+		}
+	}
+	if !found || (len(prefixes) == 2 && (*abandoned == "" || !proto.Equal(got, current))) {
+		return fmt.Errorf("missing original stage or ambiguous sibling")
+	}
 	if err := importKnownRun(ctx, source, target, f.name, run, *pair, nil); err != nil {
 		return fmt.Errorf("refresh growing history: %w", err)
 	}
-	fmt.Printf("signal during backfill verified intermediate=%d sourceNext=4 cutoff=%d\n", len(got.Events), cutoff)
+	if after, err := snapshot(); err != nil || after != before {
+		return fmt.Errorf("refresh rewrote staged prefixes: %v", err)
+	}
+	fmt.Printf("signal during backfill verified intermediate=%d sourceNext=4 cutoff=%d prefixes=%d\n", len(got.Events), cutoff, len(prefixes))
 	return nil
 }

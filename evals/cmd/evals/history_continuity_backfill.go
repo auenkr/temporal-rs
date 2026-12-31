@@ -53,11 +53,10 @@ func (f *continuityFixture) backfill(ctx context.Context, active, standby *resto
 				err := importKnownRun(ctx, source, target, f.name, run, *pair, checkpoint)
 				if staged != "" {
 					if status.Code(err) == codes.AlreadyExists && status.Convert(err).Message() == "duplicate task, completing it" {
-						abandoned[i] = staged
 						err = nil
 					}
 					if err == nil {
-						err = f.awaitGrowth(ctx, active, standby, source, target, pair)
+						err = f.awaitGrowth(ctx, active, standby, source, target, pair, staged, &abandoned[i])
 					}
 				}
 				if err == errLostImportToken {
