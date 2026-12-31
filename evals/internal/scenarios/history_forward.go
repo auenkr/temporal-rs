@@ -83,7 +83,7 @@ func HistoryForward(original string) Scenario {
 			return next, nil
 		}
 		var saved, poll []byte
-		var verifyReset func() error
+		var verifyReset, verifyResetWait func() error
 		for phase, side := range []string{original, original, cluster.Go, original} {
 			if phase > 0 {
 				if err := env.Cluster.SwapHistory(ctx, side); err != nil {
@@ -110,12 +110,19 @@ func HistoryForward(original string) Scenario {
 				}
 			}
 			if verifyReset != nil {
+				if err := verifyResetWait(); err != nil {
+					return fmt.Errorf("forward reset wait phase %d: %w", phase, err)
+				}
 				if err := verifyReset(); err != nil {
 					return fmt.Errorf("forward reset phase %d: %w", phase, err)
 				}
 				fmt.Printf("forward reset phase=%d history=%s metadata=replaced replay=ok\n", phase, side)
 			}
 			if phase == 1 || phase == 2 {
+				verifyResetWait, err = prepareForwardResetWait(ctx, env, ns.GetNamespaceInfo().GetId())
+				if err != nil {
+					return err
+				}
 				verifyReset, err = prepareForwardReset(ctx, env, forward)
 				if err != nil {
 					return err
