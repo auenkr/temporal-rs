@@ -12,6 +12,8 @@ import (
 	common "go.temporal.io/api/common/v1"
 	history "go.temporal.io/api/history/v1"
 	admin "go.temporal.io/server/api/adminservice/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -28,6 +30,10 @@ func (f *continuityFixture) backfill(ctx context.Context, active, standby *resto
 	db := &workerCluster{restoreCluster: standby}
 	versions := make([]string, len(pairs))
 	abandoned := make([]string, len(pairs))
+	growth := os.Getenv("READER_GROWTH") == "true"
+	if growth && os.Getenv("READER_RESUME") == "true" {
+		return fmt.Errorf("select one backfill interruption")
+	}
 	for pass := 1; pass <= 2; pass++ {
 		for i, run := range f.runs {
 			pair := &pairs[i]
@@ -38,7 +44,22 @@ func (f *continuityFixture) backfill(ctx context.Context, active, standby *resto
 						return f.resumeImport(ctx, standby, target, i, req, &abandoned[i])
 					}
 				}
+				var staged string
+				if pass == 1 && i == 0 && growth {
+					checkpoint = func(req *admin.ImportWorkflowExecutionRequest) error {
+						return f.signalDuringImport(ctx, active, db, req, &staged)
+					}
+				}
 				err := importKnownRun(ctx, source, target, f.name, run, *pair, checkpoint)
+				if staged != "" {
+					if status.Code(err) == codes.AlreadyExists && status.Convert(err).Message() == "duplicate task, completing it" {
+						abandoned[i] = staged
+						err = nil
+					}
+					if err == nil {
+						err = f.awaitGrowth(ctx, active, standby, source, target, pair)
+					}
+				}
 				if err == errLostImportToken {
 					if i == 1 && os.Getenv("READER_SCANNER") == "true" {
 						if err := f.scanUnpublished(ctx, standby, run); err != nil {
@@ -84,7 +105,8 @@ FROM k`, id[:], pair.SourceNext, run.WorkflowId))
 			if err != nil {
 				return fmt.Errorf("run=%d: %w", i, err)
 			}
-			if !strings.HasPrefix(nodes[0], "1:") || (i != 1 && len(nodes) != 1) || (i == 1 && (len(nodes) != 2 || !strings.HasPrefix(nodes[1], "3:"))) {
+			two := i == 1 || (growth && i == 0)
+			if !strings.HasPrefix(nodes[0], "1:") || (!two && len(nodes) != 1) || (two && (len(nodes) != 2 || !strings.HasPrefix(nodes[1], "3:"))) {
 				return fmt.Errorf("unexpected history nodes run=%d: %q", i, nodes)
 			}
 			if pass == 2 && rows != versions[i] {
@@ -146,7 +168,10 @@ func importKnownRun(ctx context.Context, source, target admin.AdminServiceClient
 	req.HistoryBatches = nil
 	resp, err := target.ImportWorkflowExecution(ctx, req)
 	if err != nil || len(resp.GetToken()) != 0 {
-		return fmt.Errorf("commit staged history: %v", err)
+		if err != nil {
+			return fmt.Errorf("commit staged history: %w", err)
+		}
+		return fmt.Errorf("commit returned a continuation token")
 	}
 	return nil
 }
