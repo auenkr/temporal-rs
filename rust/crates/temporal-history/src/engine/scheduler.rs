@@ -446,9 +446,12 @@ impl WorkflowApi {
             .await?;
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
-        let mut pending = match state.scheduler_dispatch(c, &shard.services().metrics)? {
+        let dispatch = state.scheduler_dispatch(c, &shard.services().metrics)?;
+        #[cfg(not(feature = "eval-scheduler-chain"))]
+        let SchedulerDispatch::Starts(mut pending) = dispatch;
+        #[cfg(feature = "eval-scheduler-chain")]
+        let mut pending = match dispatch {
             SchedulerDispatch::Starts(starts) => starts,
-            #[cfg(feature = "eval-scheduler-chain")]
             SchedulerDispatch::Cancel(request) => {
                 lease.release()?;
                 let history =
