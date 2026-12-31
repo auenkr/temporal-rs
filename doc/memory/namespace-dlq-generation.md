@@ -96,3 +96,39 @@ They have not been validated as a complete deployment.
    outstanding cursors before reopening writes. A database snapshot can
    predate an ID already returned to a caller. If the floor or fencing
    cannot be proved, keep the queue quiescent and retain the snapshot.
+
+## Offline metadata check
+
+[namespace-dlq-readiness.py](../../evals/scripts/namespace-dlq-readiness.py)
+reads one JSON object from standard input and writes one JSON report to
+standard output. It has no database client, network calls, queue mutations
+or replay mode. Supply metadata only. The
+[consistent example](../../evals/scripts/testdata/namespace-dlq/consistent.json)
+is hypothetical. The [refill example](../../evals/scripts/testdata/namespace-dlq/refill.json)
+models an ack of 1 and two hidden rows with incomplete rollout evidence.
+
+| Evidence | Meaning |
+| --- | --- |
+| `quiescent`, `writers_complete`, `references_complete` | Confirm a frozen observation and exhaustive lists, including in-flight operations. |
+| `writers` | Map each of `go`, `rust`, `rollback` and any additional owners to `enforced` for shared allocation, `fenced` for excluded writers or `bypass` for unprotected writers. Pinned Go alone cannot attest enforcement. |
+| `commit_ordered`, `counter_durable`, `restore_floor_verified` | Confirm publication ordering, survival of drains and reconciliation across restore or rollback. |
+| `guarded_deletes`, `unbounded_purge_disabled` | Confirm destructive paths cannot skip an unapplied prefix or advance the ack without a finite bound. |
+| `ack`, `max_stored`, `max_issued` | Signed 64-bit progress, highest present ID and historical maximum issued ID. Use -1 only for known absence. A drained queue does not prove absence of earlier IDs. |
+| `next_id`, `hidden_count` | Proposed first ID must exceed zero and every known floor. Any rows at or below the ack block the check. |
+| `cursors`, `purge_bounds` | Arrays of outstanding decoded integer IDs. Every outstanding reference blocks cutover, including low IDs. Zero or negative purge requests and the signed maximum are unbounded. Empty arrays assert retirement only with complete evidence. |
+
+All flags require explicit JSON booleans. Omit or use null for unknown
+evidence. The report keeps `indeterminate` findings even alongside known
+`blockers`. Exit 1 means blocked, 2 means indeterminate without a known
+blocker and 0 means consistent supplied evidence. Duplicate JSON keys
+invalidate the input. Every result carries `replay_authorized: false`.
+The checker cannot authenticate assertions, discover omitted owners or
+verify a live snapshot. A consistent report grants no operational approval.
+
+[Focused Actions 53022911863](https://github.com/auenkr/temporal-rs/actions/runs/53022911863)
+passed on `bc6c6e42c`. The [isolated fixture suite](../../evals/scripts/testdata/namespace-dlq/check.py)
+checks stdin, report fields and exit codes, including each missing or null
+field, writer bypass, unknown rollback, stale references, unbounded purge,
+contradictory metadata, exhausted IDs and malformed input. This run used
+only offline fixtures. Production behavior and the rollout decision above
+remain unchanged.
