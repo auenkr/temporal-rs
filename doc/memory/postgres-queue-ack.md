@@ -13,3 +13,6 @@ TestRustPostgresQueueAckBoundary seeds the counter on a Go-written row, checks
 stale requests, advances it through Rust, and checks both readers after each
 writer attempts an overflowing update. It compares Unavailable and persisted
 state because driver error strings differ.
+
+[Focused Actions run 52929992047](https://github.com/auenkr/temporal-rs/actions/runs/52929992047)
+passed on fcb85970b. Only the PostgreSQL job ran.
