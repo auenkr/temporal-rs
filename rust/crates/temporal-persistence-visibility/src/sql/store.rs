@@ -106,8 +106,8 @@ impl SqlStore {
         for (table, statement) in statements {
             let (what, args) = match *table {
                 "executions_visibility" => ("workflow execution", row.to_vec()),
-                "custom_search_attributes" => ("custom search attributes", keys(row)),
-                _ => ("chasm search attributes", keys(row)),
+                "custom_search_attributes" => ("custom search attributes", keys(row, action)),
+                _ => ("chasm search attributes", keys(row, action)),
             };
             // The rollback of `tx` happens when it is dropped.
             let rows = tx.exec(statement, args).await.map_err(|e| match e {
@@ -150,12 +150,19 @@ impl SqlStore {
 }
 
 /// What the tables of search attributes in MySQL take from a row.
-fn keys(row: &[Value]) -> Vec<Value> {
+fn keys(row: &[Value], action: &str) -> Vec<Value> {
     ["namespace_id", "run_id", "search_attributes", "_version"]
         .iter()
-        .filter_map(|name| FIELDS.iter().position(|field| field == name))
-        // A delete has only the first two.
-        .filter_map(|i| row.get(i).cloned())
+        .filter_map(|name| {
+            // Go's MySQL start inserts omit _version on both auxiliary
+            // tables, leaving their default 0 until the first replacement.
+            if action == "insert" && *name == "_version" {
+                return Some(Value::from(0_i64));
+            }
+            // A delete has only the first two.
+            let i = FIELDS.iter().position(|field| field == name)?;
+            row.get(i).cloned()
+        })
         .collect()
 }
 
