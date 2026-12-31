@@ -170,10 +170,35 @@ ownership, branch, history and pointers with one successful fetch. Rust
 rejected incorrect batch references in both directions, swapped completion
 pointers before publication and on replay, a fifth ID and standby writes.
 
+## Continue-As-New with updates on the original run
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-chain`.
+Pinned Go's `respondworkflowtaskcompleted` aborts unfinished accepted
+updates on closure even when the workflow continues. The poll API looks
+up the requested run's registry. The original run accepts three IDs at
+events 5–7, fails the third at 8, succeeds the first at 9 and continues at
+10. The second keeps acceptance 6 and returns the interrupted failure.
+The successor receives no update messages and completes with an empty
+update map. Explicit successor polls for all three IDs return NotFound.
+
+[Focused run 52937606772](https://github.com/auenkr/temporal-rs/actions/runs/52937606772)
+at `5df859f97` passed 27 Rust tests and eight Go/Rust comparisons across
+both delivery orders. Each run required one successful fetch. Duplicate
+delivery and late predecessor replay preserved both histories, the original
+pointer map and successor ownership. Rust rejected forged successor links
+and swapped completion pointers before publication and on replay.
+
+The original run uses bypass-current creation. Validate its closing event
+against the successor UUID and task completion. If the successor already
+exists, verify its first run, continuation source and workflow initiator.
+The existing predecessor check covers the opposite delivery order.
+
 ## Remaining recovery priorities
 
-1. Linked runs. Test reused update IDs and stale predecessors without
-   changing the current owner.
+1. Successors with their own updates remain guarded. Establish independent
+   admission and polling for reused IDs on both runs before expanding
+   ancestry checks. These comparisons use explicit run IDs and do not
+   establish omitted-run lookup, retry chains or cron behavior.
 2. Reset admissions, callbacks and Nexus context. Go can omit the accepted
    request after an admission event. Require that durable evidence before
    accepting a missing request or restoring callback state.
