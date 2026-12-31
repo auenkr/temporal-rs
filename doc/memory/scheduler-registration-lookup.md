@@ -91,6 +91,43 @@ substitute another owner run ID, change the task transition, and alter
 target or input while keeping the callback. No forged RPC is sent.
 This does not exercise a real deletion/recreation race or a fresh database
 read after acknowledgment. The released waiter's transfer was generated
-under Rust ownership. A follow-up should hold a Go-generated physical
-transfer before dispatch and let Rust validate it after takeover.
-Receiver activation still depends on the cross-owner contract above.
+under Rust ownership. The following probe covers an already-generated Go
+transfer. Receiver activation still depends on the cross-owner contract above.
+
+## Taking over a persisted Go transfer
+
+[Focused Evals 52957893696](https://github.com/auenkr/temporal-rs/actions/runs/52957893696)
+passed `scheduler_predispatch` at `f87abd3f8` on PostgreSQL, one iteration.
+The Go overlay blocked before acceptance. The harness verified zero target
+executions, paused the schedule and matched the physical queue row to the
+live Invoker task by run, component creation transition, type, path,
+destination, task transition and offset. The first Rust process lost the
+start reply before writing. A second SQL read found the same physical
+protobuf and live logical task. A fresh Rust process recovered the result.
+
+Both `06-history-rust.log` and `07-history-rust.log` resolved the same
+Go-written identity before dispatch:
+
+* Scheduler run `01a2cbfc-52fb-7473-a186-db940c803c3a`, transfer `2097154`,
+  failover version 0, transition count 1, offset 1.
+* Request `sched-auto-d5c5ada2-1640-5051-8408-6697bc87319d` produced one
+  target run `0649ffeb-6f8f-4d86-8c97-691744647326` across repeated RPCs.
+
+Only the second Rust process logged retirement, exactly once. Under the
+post-commit lease, the resolver no longer selected the request and
+`scheduler_dispatch` returned zero starts for the original physical task.
+This uses the actual task reference, without synthesizing a stale transition
+or sending another RPC. It tests revalidation, not queue redelivery.
+An independent PostgreSQL read confirmed the original Invoker still existed
+and had no live execute task. Physical queue cleanup can lag retirement.
+
+[Initial baseline 52955466908](https://github.com/auenkr/temporal-rs/actions/runs/52955466908)
+exposed a difference in retry bookkeeping. Go can advance the attempt and
+replace the physical transfer before inspection. In the passing baseline,
+task `2097153` became `3145731` on the same Invoker with a newer logical
+transition. The request and target run stayed fixed. The harness permits
+that change only for Go with an advancing attempt and task identity.
+Go also ended with one target and no live execute task. The Rust fixture
+kept attempt 1 across the injected loss. These checks cover identity and
+retirement, not identical retry timing. New Rust observations remain
+behind `eval-scheduler-chain`. Public callback registration is unchanged.
