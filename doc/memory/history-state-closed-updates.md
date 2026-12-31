@@ -61,10 +61,27 @@ ownership, branch, history and acceptance with one fetch. Rust rejected
 fabricated completion pointers before publication and on replay. Standby
 writes remained blocked and unknown IDs returned NotFound.
 
+## Two updates with one interrupted by closure
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-mixed`.
+The worker matches requests by protocol instance ID regardless of delivery
+order. Batch 4 accepts two distinct IDs at events 5 and 6. Event 7 completes
+the first with success or an application failure. Workflow completion 8
+interrupts the second. Pinned Go retains count two and only replaces the
+first pointer. Polling the second returns `AcceptedUpdateCompletedWorkflow`.
+Rust matches the completion to an outstanding acceptance by event ID and
+checks the full request metadata before comparing the rebuilt pointer map.
+
+[Focused run 52926236048](https://github.com/auenkr/temporal-rs/actions/runs/52926236048)
+at `f4f84d6c9` passed 27 Rust tests and all eight sender/receiver cases.
+Active and standby polls matched per ID. Replay preserved history, owner,
+branch and both pointers with one fetch. Rust rejected swapped pointers
+before publication and on replay and kept standby writes blocked.
+
 ## Remaining recovery priorities
 
-1. Multiple updates and linked runs. Test mixed outcomes, swapped pointers,
-   reused IDs and stale predecessors without changing the current owner.
+1. Multiple completions, larger batches and linked runs. Test reused IDs
+   and stale predecessors without changing the current owner.
 2. Reset admissions, callbacks and Nexus context. Go can omit the accepted
    request after an admission event. Require that durable evidence before
    accepting a missing request or restoring callback state.
