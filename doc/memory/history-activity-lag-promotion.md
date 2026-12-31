@@ -244,3 +244,29 @@ at next event 6 and successor at next event 2 as current. All four replays
 acknowledged task 1048618 at 1048619, matched both source histories and
 reported zero database deadlocks. These tests cover same-host PostgreSQL
 takeover for one linked continuation. Other databases were not exercised.
+
+## Continue-As-New across History processes
+
+The continue-process selector runs Go → Go, Rust → Rust, Go → Rust and
+Rust → Go standby History replacements against a pinned Go source. Use
+a deferred trigger on the predecessor execution update at next event 6.
+That places both implementations inside the range-locked mutable-state
+commit. After two non-covering statuses, SIGKILL the isolated History
+process, confirm exit and launch the replacement against the same database
+and port. Keep the old PostgreSQL backend paused until pg_blocking_pids
+shows a shard query waiting on that COMMIT while the old range is intact.
+Release the gate through a sequence and require a higher range before replay.
+
+[Run 53002535478](https://github.com/auenkr/temporal-rs/actions/runs/53002535478)
+at 0f6f46a68 passed all four replacements and 27 focused tests. All showed
+distinct History PIDs and blocked database backends at range 1. Before
+replay the predecessor was at next event 6, the current successor at 2
+and the retired stream had no covering ACK. Each replacement replayed the
+original linked task and acknowledged 1048619 for schedule task 1048618.
+The successor had nodes 1 and 2 exactly once. Both histories matched the
+source. The predecessor execution and close node and the successor tree
+and start node retained their xmin values. No deadlocks were reported.
+
+No service change was required. This tests a crash on one host with an
+in-flight database transaction surviving the original process. It does
+not exercise two simultaneously running History owners or network partitions.
