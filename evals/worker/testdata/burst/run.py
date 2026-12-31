@@ -9,7 +9,7 @@ import time
 
 HOST = '127.0.0.1'
 TMP = Path(os.environ['RUNNER_TEMP']) / 'burst'
-POLICIES = ('go', 'existing', 'reserve')
+POLICIES = ('go', 'existing', 'reserve', 'stagger')
 N = 12
 
 
@@ -24,6 +24,7 @@ def peak(times):
 class Relay:
     def __init__(self, policy, index, profile):
         self.policy = policy
+        self.margin = 500 + 50 * index if policy == 'stagger' else 1000
         self.port = self.backend = 0
         self.writers = set()
         self.events = {key: [] for key in ('send', 'stored1', 'stored2', 'ready', 'fail', 'reserve', 'connect')}
@@ -63,7 +64,7 @@ class Relay:
     async def start(self):
         await self.listen()
         cmd = [os.environ['GO_PROBE']] if self.policy == 'go' else [os.environ['RUST_PROBE'], '--exact', 'burst_probe', '--nocapture']
-        self.proc = await asyncio.create_subprocess_exec(*cmd, env=dict(os.environ, RELAY=f'{HOST}:{self.port}', POLICY=self.policy),
+        self.proc = await asyncio.create_subprocess_exec(*cmd, env=dict(os.environ, RELAY=f'{HOST}:{self.port}', POLICY=self.policy, MARGIN_MS=str(self.margin)),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         self.reader = asyncio.create_task(self.read())
 
@@ -111,9 +112,12 @@ async def trial(profile, reopen):
             assert len(e['ready']) == len(e['stored1']) == len(e['fail']) == 1, (r.path, e)
             assert len(e['stored2']) <= 1 and len(e['reserve']) <= 1, (r.path, e)
             for stored in e['stored2']:
-                assert profile != 'late' and any(cut <= t <= stored for t in e['connect']), (r.path, e)
+                assert not profile.startswith('late') and any(cut <= t <= stored for t in e['connect']), (r.path, e)
             assert len([t for t in e['send'] if t < cut]) == 1, (r.path, e)
             assert len(e['send']) >= 2 and e['fail'][0] <= e['send'][1] < up, (r.path, e)
+            if e['reserve']:
+                assert r.policy in ('reserve', 'stagger') and len(e['send']) >= 3
+                assert e['reserve'][0] <= e['send'][-1] < e['send'][1] + 10000, (r.path, e)
             if r.proc.returncode not in (None, 0):
                 raise RuntimeError(r.path.read_text()[-1500:])
         starts = [r.events['fail'][0] for r in group]
@@ -129,7 +133,8 @@ async def trial(profile, reopen):
                   'stored_after_reserve', sum(bool(e['reserve'] and e['stored2'] and e['stored2'][0] >= e['reserve'][0]) for e in rows),
                   'reserved', len(reserved), 'reserved_peak100', peak(reserved), 'store_peak100', peak(stores),
                   'reconnected', sum(any(t >= cut for t in e['connect']) for e in rows), flush=True)
-        (TMP / f'{profile}.json').write_text(json.dumps(dict(cut=cut, up=up, workers=[dict(policy=r.policy, **r.events) for r in group])))
+        (TMP / f'{profile}.json').write_text(json.dumps(dict(cut=cut, up=up, workers=[dict(policy=r.policy, margin_ms=r.margin, **r.events) for r in group])))
+        return group
     finally:
         print('cleanup', profile, flush=True)
         for r in group:
@@ -144,12 +149,21 @@ async def trial(profile, reopen):
 
 async def main():
     for profile, reopen in [('early', .25), ('middle', 5), ('late', 10.5)]:
-        await trial(profile, reopen)
+        groups = [await trial(f'{profile}-{i}', reopen) for i in range(3)]
+        for policy in POLICIES:
+            rows = [[r.events for r in group if r.policy == policy] for group in groups]
+            flat = [e for batch in rows for e in batch]
+            print('total', profile, policy, 'stores', [sum(len(e['stored2']) for e in batch) for batch in rows],
+                  'attempts', sum(len(e['send']) - 1 for e in flat),
+                  'reserves', sum(len(e['reserve']) for e in flat),
+                  'after_reserve', sum(bool(e['reserve'] and e['stored2']) for e in flat),
+                  'retry/reserve/store peaks', [[peak([t for e in batch for t in e[key][skip:]])
+                      for batch in rows] for key, skip in [('send', 2), ('reserve', 0), ('stored2', 0)]], flush=True)
 
 
 if os.environ.get('GITHUB_ACTIONS') == 'true':
     for name in ('GO_PROBE', 'RUST_PROBE'):
         if not os.access(os.environ[name], os.X_OK):
             raise RuntimeError(os.environ[name])
-    faulthandler.dump_traceback_later(120)
+    faulthandler.dump_traceback_later(390)
     asyncio.run(main())

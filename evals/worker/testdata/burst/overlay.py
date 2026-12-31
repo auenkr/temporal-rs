@@ -75,7 +75,8 @@ async fn burst_probe() {
 rpc = root / 'src/worker/rpc.rs'
 edit(rpc, 'let mut attempt = 0;', '''let mut reserved = false;
     let boundary = initial_ms == 400 && cap == Duration::from_millis(4800) && timeout == CALL_TIMEOUT;
-    let candidate = boundary && std::env::var("POLICY").as_deref() == Ok("reserve");
+    let policy = std::env::var("POLICY").unwrap_or_default();
+    let candidate = boundary && matches!(policy.as_str(), "reserve" | "stagger");
     let mut attempt = 0;''')
 edit(rpc, 'let error = match send(left).await {', '''if boundary { println!("send {}", ''' + now + '''); }
         let error = match send(left).await {''')
@@ -85,7 +86,10 @@ edit(rpc, cutoff, cutoff + '''
                 && deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(1200)
             {
                 reserved = true;
-                tokio::time::sleep_until(deadline - Duration::from_secs(1)).await;
+                let margin = if policy == "stagger" {
+                    std::env::var("MARGIN_MS").unwrap().parse::<u64>().unwrap()
+                } else { 1000 };
+                tokio::time::sleep_until(deadline - Duration::from_millis(margin)).await;
                 if Instant::now() < deadline {
                     println!("reserve {}", ''' + now + ''');
                     continue;
