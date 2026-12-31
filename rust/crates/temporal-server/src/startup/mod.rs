@@ -185,11 +185,19 @@ pub async fn run_until(
     let server = Server::new(process, names, services, database)
         .await
         .map_err(creation_error)?;
-    server
-        .start()
-        .await
-        .map_err(|e| format!("Unable to start server. Error: {e}"))?;
-    stop.await;
+    let start_error = |e: String| format!("Unable to start server. Error: {e}");
+    // Listeners are bound, but no service has started or joined membership.
+    tokio::select! {
+        _ = &mut stop => {
+            tracing::info!("Stopping during system namespace initialization");
+            for service in server.services.iter().rev() {
+                service.close_unstarted().await;
+            }
+            return Ok(());
+        }
+        result = server.prepare_start() => result.map_err(start_error)?,
+    }
+    server.run(stop).await.map_err(start_error)?;
     tracing::info!("Received interrupt signal, stopping the server.");
     server.stop().await;
     Ok(())
@@ -277,27 +285,31 @@ impl Server {
         })
     }
 
-    async fn start(&self) -> Result<(), String> {
+    async fn prepare_start(&self) -> Result<(), String> {
         let names: Vec<&str> = self.services.iter().map(|s| s.name().as_str()).collect();
         tracing::info!(value = ?names, "Starting server for services");
         self.initialize_system_namespaces()
             .await
-            .map_err(|e| format!("unable to initialize system namespace: {e}"))?;
+            .map_err(|e| format!("unable to initialize system namespace: {e}"))
+    }
 
+    async fn run(&self, mut stop: impl Future<Output = ()> + Unpin) -> Result<(), String> {
         let join = self.config.global.membership.max_join_duration.to_std();
         let deadline = tokio::time::Instant::now() + START_TIMEOUT.max(2 * join);
         let mut errors = Vec::new();
         for service in &self.services {
-            let started = tokio::time::timeout_at(deadline, service.start()).await;
-            if let Err(error) = started.unwrap_or_else(|_| Err("context deadline exceeded".into()))
-            {
-                errors.push(format!(
+            let started = tokio::time::timeout_at(deadline, service.start(&mut stop)).await;
+            match started.unwrap_or_else(|_| Err("context deadline exceeded".into())) {
+                Ok(flow) if flow.is_break() => return Ok(()),
+                Ok(_) => {}
+                Err(error) => errors.push(format!(
                     "failed to start service {}: {error}",
                     service.name()
-                ));
+                )),
             }
         }
         if errors.is_empty() {
+            stop.await;
             Ok(())
         } else {
             Err(errors.join("; "))
