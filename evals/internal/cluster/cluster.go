@@ -752,6 +752,10 @@ func (c *Cluster) StartMatchingReplacement(ctx context.Context, impl string, pre
 	if err := c.StartService(ctx, "matching"); err != nil {
 		return err
 	}
+	return c.verifyMatchingReplacement(impl, previous)
+}
+
+func (c *Cluster) verifyMatchingReplacement(impl string, previous int) error {
 	pid := c.PIDs()["matching"]
 	actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
 	if err != nil {

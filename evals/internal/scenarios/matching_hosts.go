@@ -180,8 +180,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 	}
 	if pollPair != "" {
 		var name string
-		if err := eventually(ctx, 45*time.Second, func() error {
-			name = "pollmetrics" + strings.ReplaceAll(uuid.NewString(), "-", "")
+		checkOwners := func() error {
 			for _, kind := range polledTypes {
 				for part, want := range []string{primary, second} {
 					got, err := route(name, part, kind)
@@ -194,6 +193,10 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 				}
 			}
 			return nil
+		}
+		if err := eventually(ctx, 45*time.Second, func() error {
+			name = "pollmetrics" + strings.ReplaceAll(uuid.NewString(), "-", "")
+			return checkOwners()
 		}); err != nil {
 			return err
 		}
@@ -219,6 +222,55 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 				if err := client.comparePollMetrics(ctx, pollPair, "go-go", role, phase); err != nil {
 					return fmt.Errorf("%s %s phase %d: %w", pollPair, role, phase, err)
 				}
+			}
+		}
+		// Keep the root alive so its counters span the entire handover.
+		previous := peer.PIDs()["matching"]
+		workers, err := client.drainPollPeer(ctx, peer, hosts[primary], hosts[second], id)
+		if err != nil {
+			return fmt.Errorf("%s graceful drain: %w", pollPair, err)
+		}
+		if err := membership(1); err != nil {
+			return err
+		}
+		if err := e.Cluster.WaitHistoryMatching(ctx, 1); err != nil {
+			return err
+		}
+		if err := client.comparePollMetrics(ctx, pollPair, "go-go", "root", 4); err != nil {
+			return fmt.Errorf("%s after drain: %w", pollPair, err)
+		}
+		for _, worker := range workers {
+			if err := worker.root.shutdown(ctx, worker.identity, 0); err != nil {
+				return fmt.Errorf("surviving root retained %s poll: %w", worker.root.kind, err)
+			}
+		}
+		next := cluster.Go
+		if pollPair == "rust-go" {
+			next = cluster.Rust
+		}
+		if err := peer.ReplaceMatchingPeer(next, previous); err != nil {
+			return err
+		}
+		if err := membership(2); err != nil {
+			return err
+		}
+		if err := e.Cluster.WaitHistoryMatching(ctx, 2); err != nil {
+			return err
+		}
+		if err := eventually(ctx, 45*time.Second, checkOwners); err != nil {
+			return err
+		}
+		for _, worker := range workers {
+			if err := worker.child.shutdown(ctx, worker.identity, 0); err != nil {
+				return fmt.Errorf("replacement retained %s poll: %w", worker.child.kind, err)
+			}
+		}
+		if err := client.forwardedRound(ctx, hosts[second], id); err != nil {
+			return fmt.Errorf("%s after rejoin: %w", pollPair, err)
+		}
+		for _, role := range []string{"root", "child"} {
+			if err := client.comparePollMetrics(ctx, pollPair, "go-go", role, 5); err != nil {
+				return fmt.Errorf("%s %s after rejoin: %w", pollPair, role, err)
 			}
 		}
 		return nil
