@@ -20,20 +20,21 @@ import (
 // One real standby reader per round. Never synthesize an acknowledgement or
 // let a new stream reuse evidence from the previous Frontend process.
 type adminRound struct {
-	ctx      context.Context
-	workflow string
-	ready    chan struct{}
-	done     chan error
-	last     atomic.Int64
-	ack      atomic.Int64
-	winning  chan *history.History
-	split    bool
-	startID  atomic.Int64
-	startAck atomic.Int64
-	dropAck  bool
-	replayID int64
-	forward  string
-	tip      atomic.Int64
+	ctx         context.Context
+	workflow    string
+	ready       chan struct{}
+	done        chan error
+	last        atomic.Int64
+	ack         atomic.Int64
+	winning     chan *history.History
+	split       bool
+	startID     atomic.Int64
+	startAck    atomic.Int64
+	dropAck     bool
+	replayID    int64
+	forward     string
+	tip         atomic.Int64
+	stopAtStart bool
 }
 
 func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc.ClientConn) error {
@@ -190,7 +191,7 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 							return fmt.Errorf("unexpected forward event %d after %d", event.EventId, r.tip.Load())
 						}
 						r.tip.Store(event.EventId)
-						if event.EventId == 13 && event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED {
+						if (r.stopAtStart && event.EventId == 10 && event.EventType == enums.EVENT_TYPE_WORKFLOW_TASK_STARTED) || (event.EventId == 13 && event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED) {
 							r.last.Store(task.SourceTaskId)
 						}
 					}

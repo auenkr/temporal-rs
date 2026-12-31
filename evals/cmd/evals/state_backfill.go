@@ -44,6 +44,11 @@ type snapshotStartOverride struct {
 	previous string
 }
 
+func coldUpdateReplay() bool {
+	mode := os.Getenv("SNAPSHOT_TOKEN_CASE")
+	return mode == "update-cold-start" || mode == "update-cold-close"
+}
+
 func stateBackfill(ctx context.Context, active, standby *restoreCluster, name string, relay *gapRelay) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || relay == nil || len(standby.peers) != 2 {
 		return fmt.Errorf("requires isolated Actions standby")
@@ -203,7 +208,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	distributed := tail == "update-distributed-three" || tail == "update-distributed-four"
 	splitCompletions := tail == "update-completions-three" || tail == "update-completions-four"
 	splitBatch := splitCompletions || distributed || tail == "update-batch-split-three" || tail == "update-batch-split-four"
-	late := tail == "update-late-start" || tail == "update-late-close"
+	cold := coldUpdateReplay()
+	late := cold || tail == "update-late-start" || tail == "update-late-close"
 	automatic := tail == "update-forward" || late
 	reconnect := tail == "update-reconnect" || automatic
 	separate := tail == "update-direct" || tail == "update-stream" || reconnect
@@ -602,9 +608,10 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					fmt.Printf("verified direct replay guarded=%v\n", guarded)
 				}
 				var forward *adminRound
-				if automatic {
+				openForward := func(tip int64) error {
 					forward = &adminRound{ctx: ctx, workflow: run.WorkflowId, forward: run.RunId, ready: make(chan struct{}), done: make(chan error, 1)}
-					forward.tip.Store(7)
+					forward.stopAtStart = tail == "update-cold-start" && tip == 7
+					forward.tip.Store(tip)
 					select {
 					case relay.adminRounds <- forward:
 					case <-time.After(30 * time.Second):
@@ -616,6 +623,12 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 						return fmt.Errorf("early forward end: %v", err)
 					case <-time.After(30 * time.Second):
 						return fmt.Errorf("forward reader not ready")
+					}
+					return nil
+				}
+				if automatic {
+					if err := openForward(7); err != nil {
+						return err
 					}
 				}
 				if round != nil {
@@ -647,6 +660,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				replayAt := func(tip int64) error {
 					if late {
 						if err := awaitRestoreFor(local, 30*time.Second, fmt.Sprintf("both peers stored v11 through %d", tip), func(call context.Context) error {
+							if cold && (forward.last.Load() <= 0 || forward.ack.Load() <= forward.last.Load()) {
+								return fmt.Errorf("waiting for forward ACK at %d", tip)
+							}
 							for _, client := range clients {
 								state, err := read(call, client, run)
 								if err != nil || state.GetNextEventId() != tip+1 || forward.tip.Load() != tip {
@@ -661,6 +677,35 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					before, err := read(ctx, source, run)
 					if err != nil {
 						return err
+					}
+					if cold {
+						if len(active.peers) != 2 {
+							return fmt.Errorf("reverse History receiver not isolated")
+						}
+						old := active.peers[0]
+						if err := stopRestoreServer(old); err != nil {
+							return err
+						}
+						active.peers[0], err = active.launch(ctx, old.Path, "update-receiver-restart", "history")
+						if err != nil {
+							return err
+						}
+						fmt.Printf("reverse History receiver restarted pid=%d -> %d at %d\n", old.Process.Pid, active.peers[0].Process.Pid, tip)
+						if err := awaitRestore(local, "durable receiver state restored", func(call context.Context) error {
+							got, err := read(call, source, run)
+							info := got.GetExecutionInfo()
+							if err != nil || got.GetNextEventId() != tip+1 || !proto.Equal(info.GetVersionHistories(), before.GetExecutionInfo().GetVersionHistories()) || !proto.Equal(info.GetUpdateInfos()[id], before.GetExecutionInfo().GetUpdateInfos()[id]) {
+								return fmt.Errorf("receiver state after restart at %d: %v", tip, err)
+							}
+							return nil
+						}); err != nil {
+							return err
+						}
+						if tip == 10 {
+							if err := openForward(tip); err != nil {
+								return err
+							}
+						}
 					}
 					replay := &adminRound{ctx: ctx, workflow: run.WorkflowId, winning: make(chan *history.History, 1), ready: make(chan struct{}), done: make(chan error, 1), split: true, replayID: round.last.Load()}
 					replay.winning <- final
@@ -707,7 +752,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					if err != nil || task.GetStartedEventId() != 10 || task.Version != 11 || len(task.Messages) != 0 {
 						return fmt.Errorf("returned task: %v %v", task, err)
 					}
-					if tail == "update-late-start" {
+					if tail == "update-late-start" || tail == "update-cold-start" {
 						if err := replayAt(10); err != nil {
 							return err
 						}
@@ -729,7 +774,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					if _, err := source.RespondWorkflowTaskCompleted(local, complete); status.Code(err) != codes.NotFound {
 						return fmt.Errorf("returned duplicate: %v", err)
 					}
-					if tail == "update-late-close" {
+					if tail == "update-late-close" || tail == "update-cold-close" {
 						if err := replayAt(13); err != nil {
 							return err
 						}
