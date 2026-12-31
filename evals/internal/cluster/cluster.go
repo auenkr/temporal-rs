@@ -78,6 +78,7 @@ type process struct {
 type Cluster struct {
 	// DropSchedulerReply only affects the next opt-in History process.
 	DropSchedulerReply     bool
+	LoseStartResponse      bool
 	BlockSchedulerDispatch bool
 	SchedulerQueueProbe    string
 	UnavailableCompletion  string
@@ -226,6 +227,9 @@ func (c *Cluster) launch(service string) error {
 	}
 	if service == "history" && c.DropSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_DROP_SCHEDULER_REPLY=1")
+	}
+	if service == "history" && c.LoseStartResponse && os.Getenv("EVALS_SCENARIO") == "scheduler_transfer_retry" {
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_LOSE_START_RESPONSE=1")
 	}
 	cmd.Env = append(append([]string{}, cmd.Env...), c.cfg.ServiceEnv[service]...)
 	cmd.Stdout = logFile
@@ -627,6 +631,30 @@ func (c *Cluster) RecoverHistory(ctx context.Context, impl string) error {
 func (c *Cluster) SchedulerReplyDropped(request, workflow, run string) bool {
 	data, err := os.ReadFile(c.processes["history"].logPath)
 	return err == nil && strings.Contains(string(data), "scheduler dropped reply "+request+" "+workflow+" "+run+"\n")
+}
+
+func (c *Cluster) RetryTransfer(root, request, run string, losses int) (int64, error) {
+	data, err := os.ReadFile(c.processes["history"].logPath)
+	if err != nil {
+		return 0, err
+	}
+	log := string(data)
+	if strings.Count(log, "scheduler lost start response "+request+" "+run+"\n") != losses {
+		return 0, fmt.Errorf("expected %d lost replies for %s on %s", losses, request, run)
+	}
+	prefix := "scheduler retry task " + root + " "
+	if c.cfg.Impl["history"] == Rust {
+		prefix = "scheduler resolved " + request + " " + root + " "
+	}
+	for _, line := range strings.Split(log, "\n") {
+		if rest, ok := strings.CutPrefix(line, prefix); ok {
+			var id int64
+			if _, err := fmt.Sscan(rest, &id); err == nil && id > 0 {
+				return id, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("missing retry transfer for %s", root)
 }
 
 func (c *Cluster) SchedulerDispatchBlocked(request, workflow string) bool {

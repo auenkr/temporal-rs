@@ -585,7 +585,10 @@ impl WorkflowApi {
             }
             #[cfg(feature = "eval-scheduler-chain")]
             let retry = (c.destination.is_empty()
-                && task.workflow_key.workflow_id.starts_with("chain-reverse-retry-"))
+                && task
+                    .workflow_key
+                    .workflow_id
+                    .starts_with("chain-reverse-retry-"))
             .then(|| state.scheduler_attempt(&tracked.request_id))
             .transpose()?;
             lease.release()?;
@@ -658,8 +661,9 @@ impl WorkflowApi {
                 return Err(Error::NotPorted("tracked start outside scheduler fixture"));
             }
             let started = if let Some(attempt) = retry {
-                let outcome = Self::start_scheduled_workflow(shard, attempt, request.clone(), frontend)
-                    .await?;
+                let outcome =
+                    Self::start_scheduled_workflow(shard, attempt, request.clone(), frontend)
+                        .await?;
                 match outcome.result {
                     Ok(started) => started,
                     Err(_) => {

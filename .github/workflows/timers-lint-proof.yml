@@ -16,7 +16,12 @@ jobs:
           persist-credentials: false
           submodules: true
       - run: rustup toolchain install --no-self-update
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache: false
       - run: |
+          gofmt -w ../evals/internal/scenarios/scheduler_{delivery,sentinel,transfer_retry}.go ../evals/internal/cluster/cluster.go ../evals/cmd/evals/main.go
           cargo fmt -p temporal-chasm -p temporal-history
           git diff
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0

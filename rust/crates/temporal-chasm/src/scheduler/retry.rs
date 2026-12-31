@@ -76,12 +76,20 @@ pub fn record(
     outcomes: Vec<Outcome>,
 ) -> Result<bool, ServiceError> {
     #[cfg(feature = "eval-scheduler-chain")]
-    if ctx.data(root)?.schedule_id.starts_with("chain-reverse-retry-") {
+    if ctx
+        .data(root)?
+        .schedule_id
+        .starts_with("chain-reverse-retry-")
+    {
         let [outcome] = outcomes.as_slice() else {
-            return Err(ServiceError::failed_precondition("expected one tracked retry"));
+            return Err(ServiceError::failed_precondition(
+                "expected one tracked retry",
+            ));
         };
         if outbound::request(&ctx.as_context(), root, true)? != outcome.request {
-            return Err(ServiceError::unavailable("tracked scheduler request changed"));
+            return Err(ServiceError::unavailable(
+                "tracked scheduler request changed",
+            ));
         }
         let inv = ctx
             .component(root, INVOKER)?
@@ -227,7 +235,11 @@ impl PureTaskHandler for Process {
                 .parent::<Scheduler, _>(h)?
                 .ok_or_else(|| ServiceError::internal("invoker without scheduler"))?;
             #[cfg(feature = "eval-scheduler-chain")]
-            if ctx.data(root)?.schedule_id.starts_with("chain-reverse-retry-") {
+            if ctx
+                .data(root)?
+                .schedule_id
+                .starts_with("chain-reverse-retry-")
+            {
                 let now = to_proto_timestamp(ctx.now());
                 ctx.data_mut(h)?.last_processed_time = Some(now);
                 // Require the same paused one-shot request and a due backoff.

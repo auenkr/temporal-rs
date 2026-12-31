@@ -83,6 +83,25 @@ pub(super) fn supported(s: &SchedulerState, period: i64) -> bool {
             })
 }
 
+/// A Go pause may leave a generator wake ahead of the retry timer.
+/// The generator can advance its watermark without selecting another action.
+pub(super) fn pending_retry(s: &SchedulerState, inv: &InvokerState) -> bool {
+    s.schedule_id.starts_with("chain-reverse-retry-")
+        && supported(s, 5)
+        && s.schedule
+            .as_ref()
+            .and_then(|v| v.state.as_ref())
+            .is_some_and(|v| v.paused && v.limited_actions && v.remaining_actions == 0)
+        && inv.cancel_workflows.is_empty()
+        && inv.terminate_workflows.is_empty()
+        && matches!(inv.buffered_starts.as_slice(), [b]
+            if b.attempt > 1 && b.backoff_time.is_some() && !b.manual
+                && b.run_id.is_empty() && b.completed.is_none() && !b.has_callback
+                && b.start_time.is_none() && b.request_id.starts_with("sched-auto-")
+                && b.overlap_policy == ScheduleOverlapPolicy::Skip as i32
+                && b.nominal_time.is_some() && b.actual_time == b.nominal_time)
+}
+
 pub(super) fn due(s: &SchedulerState, inv: &InvokerState) -> bool {
     if s.schedule_id.starts_with("chain-hourly-") || s.schedule_id.starts_with("chain-timers-") {
         return buffer::automatic(s, inv);
