@@ -367,6 +367,7 @@ impl WorkflowApi {
                     .as_ref()
                     .ok_or_else(invalid_token)?;
                 let incoming = version_history::current(staged_histories)?;
+                let persisted_size = history_size(&db.state.execution_info);
                 let histories = db
                     .state
                     .execution_info
@@ -409,7 +410,28 @@ impl WorkflowApi {
                         if db.db_record_version == token.version
                             && !staged_histories.histories.starts_with(&histories.histories)
                         {
-                            return Err(invalid_token());
+                            // A duplicate first page can resume on the persisted branch.
+                            // Appending its suffix advances the current version endpoint
+                            // in place. Compare the entire inventory at the old endpoint.
+                            let current = version_history::current(histories)?;
+                            let last = version_history::last_item(current)?;
+                            if staged_histories.current_version_history_index
+                                != histories.current_version_history_index
+                                || staged_histories.histories.len() != histories.histories.len()
+                                || version_history::last_item(incoming)?.event_id <= last.event_id
+                                || token.size != persisted_size
+                            {
+                                return Err(invalid_token());
+                            }
+                            let mut prefix = staged_histories.clone();
+                            let index = prefix.current_version_history_index as usize;
+                            prefix.histories[index].items =
+                                version_history::copy_until_lca(incoming, &last)
+                                    .map_err(|_| invalid_token())?
+                                    .items;
+                            if prefix != *histories {
+                                return Err(invalid_token());
+                            }
                         }
                         let mut mode = ConflictResolveWorkflowMode::UpdateCurrent;
                         let mut mutation = None;
