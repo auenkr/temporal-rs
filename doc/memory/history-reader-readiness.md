@@ -283,3 +283,28 @@ on separate disposable inventories with synthetic nodes and already-aged
 branch metadata. There was no manual deletion, clock change or modification
 of persisted workflow timestamps. The result does not measure production
 scan latency, Rust History retention timers or cleanup of younger branches.
+
+## Imported execution retention with Go and Rust History
+
+[Actions 53016377713](https://github.com/auenkr/temporal-rs/actions/runs/53016377713)
+at `a9167a4a9` passed all four History × scanner activity pairings using
+`scanner.yml` with `imported_only=true`. Each disposable PostgreSQL cluster
+exported its own running and terminated workflows, then staged and committed
+the raw batches under fresh workflow and run IDs through History RPCs.
+Both imported histories matched the originals.
+
+With 30-second global namespace retention and one-second jitter, each
+terminated import had exactly one persisted DeleteHistoryEvent timer.
+Measured from the last event, delays were 30.453 and 30.634 seconds for Go,
+30.271 and 30.555 seconds for Rust. Running imports had no deletion timer.
+After NotFound, the cluster had no execution, current pointer, published
+tree or nodes for the expired import. The running import retained all four
+records, running status and unchanged history.
+
+The separate scanner inventories retained both expired siblings until
+rescan. Both activity implementations then removed them and preserved
+the live pair, with exactly 105 surviving IDs per table. No service
+divergence appeared. This covers same-cluster raw imports before their
+deadline, with accelerated retention and pre-aged inventory records.
+It does not establish behavior for imports already past deadline,
+archival, or production scanner scheduling. No manual deletion was used.
