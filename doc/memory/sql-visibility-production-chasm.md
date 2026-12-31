@@ -213,3 +213,35 @@ workflow remained open and isolated.
 This covers ordered early delivery through a worker endpoint. It does not
 race the acknowledgment against the callback or test callback links.
 No production, guard or schema changes were needed.
+
+## Concurrent Nexus callback and worker start acknowledgment
+
+[Focused PostgreSQL run 52958582820](https://github.com/auenkr/temporal-rs/actions/runs/52958582820)
+passed at c00b21b53 with concurrent_start_ids=true. Each writer and History
+pair exercised one successful and one failed callback on separate runs.
+The HTTP client waited at GotConn until the gRPC pacing tick. Both clients
+then proceeded without waiting for the other response.
+
+The eval measures HTTP WroteRequest to GotFirstResponseByte and gRPC
+OutPayload to first InHeader or InPayload on a shared monotonic clock.
+All eight intervals overlapped. The gRPC response was observed first in
+every case. Approximate interval intersections in milliseconds follow.
+
+| Frontend | History | Success | Failure |
+| --- | --- | ---: | ---: |
+| Go | Go | 1.23 | 3.12 |
+| Go | Rust | 1.28 | 1.05 |
+| Rust | Go | 4.16 | 3.71 |
+| Rust | Rust | 6.46 | 3.29 |
+
+The job requires at least one observed overlap per pair. Ordered trials
+are logged separately as client_overlap=false. These observations do not
+establish History execution order or simultaneous PostgreSQL transactions.
+
+Both requests succeeded in every trial. Callback replay returned HTTP 400.
+Pinned Go Describe with IncludeOutcome verified the original run and its
+single expected result or failure. The same terminal projections survived
+replay and frontend replacement. Each reader found one matching status,
+zero opposite-status matches, two open controls per division, a completed
+same-ID activity and an isolated open workflow. No production changes
+were needed.
