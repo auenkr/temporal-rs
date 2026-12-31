@@ -166,7 +166,9 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
-	activityChain := tail == "activity-chain"
+	activityTimeout := tail == "activity-timeout"
+	activityRetry := tail == "activity-retry" || activityTimeout
+	activityChain := tail == "activity-chain" || activityRetry
 	activityRuns := map[string]bool{}
 	observeActivities := func() error {
 		db := &workerCluster{restoreCluster: standby}
@@ -677,7 +679,9 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 		{"retry", []int{2, 0, 1}}, {"continue", []int{2, 0, 1}},
 		{"retry", []int{2, 1, 0}}, {"continue", []int{2, 1, 0}},
 	}
-	if outgoingTimeout {
+	if activityTimeout {
+		scenarios = []delivery{{"continue", []int{0, 1}}, {"continue", []int{1, 0}}}
+	} else if outgoingTimeout {
 		scenarios = []delivery{{"continue", []int{0}}, {"continue", []int{0, 1}}, {"continue", []int{1, 0}}}
 	} else if cancelRetry {
 		scenarios = append(scenarios, delivery{"continue", []int{3, 1, 2, 0}})
@@ -757,6 +761,14 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 		}
 		last := chain[len(chain)-1].run
 		checkProgress := func(item *snapshotRun, state *pb.WorkflowMutableState) error {
+			if activityRetry {
+				info := state.GetExecutionInfo()
+				start := item.events.Events[0].GetWorkflowExecutionStartedEventAttributes()
+				if !info.GetHasRetryPolicy() || info.Attempt != start.Attempt || info.RetryMaximumAttempts != int32(len(chain)) ||
+					!proto.Equal(info.RetryInitialInterval, start.RetryPolicy.GetInitialInterval()) || info.RetryBackoffCoefficient != start.RetryPolicy.GetBackoffCoefficient() {
+					return fmt.Errorf("activity workflow retry mismatch for %s", item.run.RunId)
+				}
+			}
 			if activityChain {
 				row := state.GetActivityInfos()[5]
 				if state.GetExecutionInfo().GetActivityCount() != 1 || len(state.ActivityInfos) != 1 || row.GetActivityId() != item.run.WorkflowId || row.ScheduledEventId != 5 || row.ScheduledEventBatchId != 4 ||
@@ -983,7 +995,9 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 	const chainReads = 2 * (2*2 + 6*3)
 	if focusedTail {
 		wantReads := int32(chainReads / 2)
-		if outgoingTimeout {
+		if activityTimeout {
+			wantReads = 4
+		} else if outgoingTimeout {
 			wantReads = 5
 		} else if cancelRetry {
 			wantReads = 2*2 + 6*3 + 4
@@ -1498,6 +1512,32 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 			kind = "cron-mixed"
 		}
 	}
+	activityTimeout := kind == "continue-activity-timeout"
+	activityChain := kind == "continue-activity-chain" || kind == "continue-activity-retry"
+	if activityTimeout {
+		kind = "timeout-root"
+	} else if kind == "continue-activity-retry" {
+		kind = "retry"
+	}
+	startActivity := func(run *common.WorkflowExecution, token []byte, forceTask bool) error {
+		attrs := &command.ScheduleActivityTaskCommandAttributes{
+			ActivityId: run.WorkflowId, ActivityType: &common.ActivityType{Name: "pending"}, TaskQueue: req.TaskQueue,
+			StartToCloseTimeout: durationpb.New(10 * time.Second), ScheduleToCloseTimeout: durationpb.New(time.Minute),
+			RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: 3},
+		}
+		schedule := &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs}}
+		if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: token, Identity: req.Identity, Commands: []*command.Command{schedule}, ForceCreateNewWorkflowTask: forceTask}); err != nil {
+			return err
+		}
+		poll, err := active.workflow.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+		if err != nil || !proto.Equal(poll.GetWorkflowExecution(), run) || poll.ActivityId != run.WorkflowId || poll.HeartbeatDetails != nil {
+			return fmt.Errorf("activity chain poll: %v %v", poll, err)
+		}
+		if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: poll.TaskToken, Identity: req.Identity, Details: activityBeat(run, 1)}); err != nil {
+			return err
+		}
+		return nil
+	}
 	retryChild := strings.HasSuffix(kind, "retry-parent-canceled")
 	childTimeout := strings.HasSuffix(kind, "timeout-retry-parent-canceled")
 	unlimitedChild := retryChild && strings.HasPrefix(kind, "continue-unlimited-")
@@ -1735,13 +1775,18 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 		if terminate || cronTimer || rootTimeout || (childTimeout && !requested) || (index == size-1 && (kind == "continue-timeout" || expiry || listed)) || (retryTimeout && index > 0 && (exhaust || cutoff || index == 1)) {
 			count := 3
-			if startedTask || destination != nil {
+			if startedTask || destination != nil || activityTimeout {
 				task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
 				if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) || len(task.GetTaskToken()) == 0 {
 					return nil, fmt.Errorf("%s poll %v: %v", kind, item.run, err)
 				}
 				count = 5
-				if destination != nil {
+				if activityTimeout {
+					if err := startActivity(item.run, task.TaskToken, false); err != nil {
+						return nil, err
+					}
+					count = 6
+				} else if destination != nil {
 					attrs := &command.SignalExternalWorkflowExecutionCommandAttributes{Namespace: name, Execution: destination, SignalName: item.run.RunId}
 					signal := &command.Command{CommandType: enums.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION,
 						Attributes: &command.Command_SignalExternalWorkflowExecutionCommandAttributes{SignalExternalWorkflowExecutionCommandAttributes: attrs}}
@@ -1878,21 +1923,8 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		if err != nil || !proto.Equal(task.GetWorkflowExecution(), item.run) || len(task.GetTaskToken()) == 0 {
 			return nil, fmt.Errorf("%s poll %v: %v", kind, item.run, err)
 		}
-		if kind == "continue-activity-chain" {
-			attrs := &command.ScheduleActivityTaskCommandAttributes{
-				ActivityId: item.run.WorkflowId, ActivityType: &common.ActivityType{Name: "pending"}, TaskQueue: req.TaskQueue,
-				StartToCloseTimeout: durationpb.New(10 * time.Second), ScheduleToCloseTimeout: durationpb.New(time.Minute),
-				RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: 3},
-			}
-			schedule := &command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs}}
-			if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity, Commands: []*command.Command{schedule}, ForceCreateNewWorkflowTask: true}); err != nil {
-				return nil, err
-			}
-			poll, err := active.workflow.PollActivityTaskQueue(ctx, &wf.PollActivityTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
-			if err != nil || !proto.Equal(poll.GetWorkflowExecution(), item.run) || poll.ActivityId != item.run.WorkflowId || poll.HeartbeatDetails != nil {
-				return nil, fmt.Errorf("activity chain poll: %v %v", poll, err)
-			}
-			if _, err := active.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{Namespace: name, TaskToken: poll.TaskToken, Identity: req.Identity, Details: activityBeat(item.run, 1)}); err != nil {
+		if activityChain {
+			if err := startActivity(item.run, task.TaskToken, true); err != nil {
 				return nil, err
 			}
 			task, err = active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
@@ -1986,7 +2018,7 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 		}
 		item.events, err = fullLocalHistory(ctx, active.workflow, name, item.run)
 		count := 5 + len(signals)
-		if kind == "continue-activity-chain" {
+		if activityChain {
 			count = 9
 		}
 		if destination != nil {
@@ -2086,7 +2118,11 @@ func snapshotSuccessor(ctx context.Context, active *restoreCluster, source hs.Hi
 				if cron {
 					want = cronState
 				}
-				if ended.GetWorkflowTaskCompletedEventId() != 4 || ended.GetRetryState() != want || !proto.Equal(ended.GetFailure(), reason) {
+				completion := int64(4)
+				if activityChain {
+					completion = 8
+				}
+				if ended.GetWorkflowTaskCompletedEventId() != completion || ended.GetRetryState() != want || !proto.Equal(ended.GetFailure(), reason) {
 					return nil, fmt.Errorf("invalid %s failure: %v", kind, ended)
 				}
 				next.run.RunId = ended.NewExecutionRunId
