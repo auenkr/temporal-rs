@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -37,6 +38,10 @@ func heldCounter(ctx workflow.Context) (int, error) {
 }
 
 func heldUpdateRetries(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string) error {
+	return runHeldUpdate(ctx, api, ns, impl, false)
+}
+
+func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, mixed bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	id := uuid.NewString()
@@ -70,9 +75,31 @@ func heldUpdateRetries(ctx context.Context, api wf.WorkflowServiceClient, ns, im
 		{Operation: &wf.ExecuteMultiOperationRequest_Operation_StartWorkflow{StartWorkflow: start}},
 		{Operation: &wf.ExecuteMultiOperationRequest_Operation_UpdateWorkflow{UpdateWorkflow: update}},
 	}}
-	initial, err := api.ExecuteMultiOperation(ctx, req)
+	addresses := []string{cluster.FrontendAddress}
+	if mixed {
+		addresses = append(addresses, signalRustAddress)
+	}
+	var clients []wf.WorkflowServiceClient
+	for _, address := range addresses {
+		conn, err := grpc.NewClient("passthrough:///"+address, grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithDisableRetry(), grpc.WithStatsHandler(startTimingHandler{}))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		clients = append(clients, wf.NewWorkflowServiceClient(conn))
+	}
+	creator := 0
+	if mixed && impl == cluster.Rust {
+		creator = 1
+	}
+	var first peer.Peer
+	initial, err := clients[creator].ExecuteMultiOperation(ctx, req, grpc.Peer(&first))
 	if err != nil || len(initial.GetResponses()) != 2 {
 		return fmt.Errorf("initial acceptance: %v %v", initial, err)
+	}
+	if first.Addr == nil || first.Addr.String() != addresses[creator] {
+		return fmt.Errorf("unexpected creator peer %v", first.Addr)
 	}
 	s := initial.Responses[0].GetStartWorkflow()
 	u := initial.Responses[1].GetUpdateWorkflow()
@@ -98,13 +125,6 @@ func heldUpdateRetries(ctx context.Context, api wf.WorkflowServiceClient, ns, im
 
 	// Bypass the fixture's RPC pacer and disable automatic retries. Require
 	// all four client sends before inspecting history and releasing the worker.
-	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDisableRetry(), grpc.WithStatsHandler(startTimingHandler{}))
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	burst := wf.NewWorkflowServiceClient(conn)
 	update.WaitPolicy.LifecycleStage = completed
 	const calls = 4
 	type reply struct {
@@ -118,7 +138,12 @@ func heldUpdateRetries(ctx context.Context, api wf.WorkflowServiceClient, ns, im
 		timings[i].origin = origin
 		go func() {
 			call := context.WithValue(ctx, startTimingKey{}, &timings[i])
-			resp, err := burst.ExecuteMultiOperation(call, proto.CloneOf(req))
+			index := i % len(clients)
+			var remote peer.Peer
+			resp, err := clients[index].ExecuteMultiOperation(call, proto.CloneOf(req), grpc.Peer(&remote))
+			if err == nil && (remote.Addr == nil || remote.Addr.String() != addresses[index]) {
+				err = fmt.Errorf("retry %d unexpected peer %v", i, remote.Addr)
+			}
 			results <- reply{resp, err}
 		}()
 	}
@@ -153,6 +178,12 @@ func heldUpdateRetries(ctx context.Context, api wf.WorkflowServiceClient, ns, im
 	}
 	if acceptance == 0 {
 		return fmt.Errorf("missing persisted acceptance: %v", before)
+	}
+	if mixed {
+		other, err := fullLocalHistory(ctx, clients[1], ns, run)
+		if err != nil || !proto.Equal(before, other) {
+			return fmt.Errorf("held history differs across Frontends: %v %v %v", before, other, err)
+		}
 	}
 	release := time.Since(origin).Nanoseconds()
 	if err := c.SignalWorkflow(ctx, id, run.RunId, "release", true); err != nil {
@@ -195,6 +226,12 @@ func heldUpdateRetries(ctx context.Context, api wf.WorkflowServiceClient, ns, im
 	if !proto.Equal(replay.Responses[1].GetUpdateWorkflow().Outcome, outcome) {
 		return fmt.Errorf("closed replay changed outcome: %v", replay)
 	}
+	if mixed {
+		other, err := clients[1].ExecuteMultiOperation(ctx, req)
+		if err != nil || !proto.Equal(replay, other) {
+			return fmt.Errorf("closed replay differs across Frontends: %v %v %v", replay, other, err)
+		}
+	}
 	h, err := fullLocalHistory(ctx, api, ns, run)
 	if err != nil {
 		return err
@@ -217,9 +254,18 @@ func heldUpdateRetries(ctx context.Context, api wf.WorkflowServiceClient, ns, im
 	if starts != 1 || accepts != 1 || finishes != 1 {
 		return fmt.Errorf("starts=%d accepted=%d completed=%d", starts, accepts, finishes)
 	}
+	if mixed {
+		if err := mixedSignalReadback(ctx, api, ns, run, len(h.Events)); err != nil {
+			return err
+		}
+	}
 	if err := checkCompletedWorkflowRows(ctx, api, ns, id, start.RequestId, run.RunId, len(h.Events)); err != nil {
 		return err
 	}
-	fmt.Printf("Held update verified frontend=%s overlap=4 runs=1 accepted=1 completed=1 closed_replay=1\n", impl)
+	if mixed {
+		fmt.Printf("Mixed held creator=%s go=2 rust=2 overlap=4 runs=1 accepted=1 completed=1 closed_replays=2\n", impl)
+	} else {
+		fmt.Printf("Held update verified frontend=%s overlap=4 runs=1 accepted=1 completed=1 closed_replay=1\n", impl)
+	}
 	return nil
 }

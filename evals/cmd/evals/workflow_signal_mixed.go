@@ -21,11 +21,12 @@ import (
 const signalRustAddress = "127.0.0.1:9233"
 
 // Keep the original Go Frontend and a single History process throughout.
-func mixedSignalFrontends(ctx context.Context, c *cluster.Cluster, env []string) (err error) {
+func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []string) (err error) {
+	held := os.Getenv("EVALS_MIXED_HELD_UPDATE") == "true"
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" ||
 		os.Getenv("DBNAME") != "temporal_business_ids" || os.Getenv("VISIBILITY_DBNAME") != "temporal_visibility_business_ids" ||
-		os.Getenv("EVALS_SWS_CONCURRENT") != "true" {
-		return fmt.Errorf("mixed SignalWithStart requires disposable concurrent Actions fixture")
+		(!held && os.Getenv("EVALS_SWS_CONCURRENT") != "true") {
+		return fmt.Errorf("mixed workflow retries require disposable concurrent Actions fixture")
 	}
 	pids := c.PIDs()
 	conn, err := grpc.NewClient("passthrough:///"+cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
@@ -35,7 +36,11 @@ func mixedSignalFrontends(ctx context.Context, c *cluster.Cluster, env []string)
 	defer conn.Close()
 	api := wf.NewWorkflowServiceClient(conn)
 	ns := "sws-" + uuid.NewString()
-	for _, name := range []string{ns, backoffNamespace} {
+	names := []string{ns}
+	if !held {
+		names = append(names, backoffNamespace)
+	}
+	for _, name := range names {
 		if _, err := api.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
 			Namespace: name, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
 		}); err != nil {
@@ -81,7 +86,15 @@ func mixedSignalFrontends(ctx context.Context, c *cluster.Cluster, env []string)
 	if err := verify(); err != nil {
 		return err
 	}
-	if os.Getenv("EVALS_SWS_DISTINCT") == "true" {
+	scenario := "SignalWithStart"
+	if held {
+		scenario = "Update-with-Start"
+		for _, creator := range []string{cluster.Go, cluster.Rust} {
+			if err := runHeldUpdate(ctx, api, ns, creator, true); err != nil {
+				return fmt.Errorf("mixed held update creator=%s: %w", creator, err)
+			}
+		}
+	} else if os.Getenv("EVALS_SWS_DISTINCT") == "true" {
 		for _, name := range []string{ns, backoffNamespace} {
 			if err := distinctSignalCreate(ctx, api, name); err != nil {
 				return fmt.Errorf("distinct SignalWithStart namespace=%s: %w", name, err)
@@ -93,8 +106,8 @@ func mixedSignalFrontends(ctx context.Context, c *cluster.Cluster, env []string)
 	if err := verify(); err != nil {
 		return err
 	}
-	fmt.Printf("Mixed SignalWithStart verified go=%d rust=%d history=%d rust_history=%s\n",
-		pids["frontend"], cmd.Process.Pid, pids["history"], os.Getenv("CHASM_RUST_HISTORY"))
+	fmt.Printf("Mixed %s verified go=%d rust=%d history=%d rust_history=%s\n",
+		scenario, pids["frontend"], cmd.Process.Pid, pids["history"], os.Getenv("CHASM_RUST_HISTORY"))
 	return nil
 }
 
