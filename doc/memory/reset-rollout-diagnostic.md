@@ -172,3 +172,45 @@ Even with the default enabled, a historical ID alone cannot protect a
 later current run. After an uncertain reply, reconcile the current run
 and reset lineage before retrying. A repeated explicit-base reset can
 terminate newer work. Go and Rust agreed without server changes.
+
+## Caller recovery when reset success is uncertain
+
+The pinned API has no expected-current-run precondition for reset.
+`TestResetGuardSurface` inventories the public request, `WorkflowExecution`
+and the History wrapper. The Rust vendored workflowservice proto describes
+`workflow_execution.run_id` as the base. The Go Frontend forwards it with
+the namespace ID. `go/service/history/api/resetworkflow/api.go` obtains the
+current run separately. `rust/crates/temporal-history/src/engine/reset.rs`
+locks the current execution separately. Both compare the request ID to the
+current creation ID. Event 4 validates the base reset point. Neither that
+validation nor locking compares current to a caller-supplied expectation.
+Post-reset operations apply to the new run. The stock controls demonstrate
+that the original explicit base permits replacement of intervening work.
+
+Add `EVALS_RESET_WITHHOLD=true` to the delayed retry fixture to exercise
+`workflow_reset_withhold.go`. Keep a receipt keyed by the exact logical
+request (namespace, workflow, base, reset point and request ID). If a
+successful reply is known, retain its returned run ID even if a later
+Describe shows a different current run. With no receipt, leave the outcome
+unresolved and reconcile independently. A different current run cannot
+prove the original reset failed. The harness simulates losing a successful
+reply after decoding it and returns Unavailable to the caller. Only the
+harness retains that ID to validate the experiment. This models a lost
+response, not a network partition or a durable receipt store.
+
+The opt-in recovery function can only call Describe. It never submits a
+second reset, including after a read failure. A matching observation can
+become stale immediately. Describe followed by reset still races another
+writer. Withholding avoids a second mutation by this caller but does not
+prevent another actor or an in-flight request from changing the workflow.
+It can leave an uncommitted operation unresolved indefinitely. Treat a
+subsequent intentional reset as a new decision about the current workflow.
+
+[Focused Actions run 53054657242](https://github.com/auenkr/temporal-rs/actions/runs/53054657242)
+passed on `69cbf926d` with driver `04b2a08bb` for Go, Rust and both mixed
+sequences after either intervening action. Eight stock replays terminated
+the intervening run and produced four runs. Eight receipt cases reported
+`superseded` and eight dropped-reply cases reported `unresolved`. All 16
+withheld cases retained three runs, unchanged histories and creation IDs,
+and a running intervening execution. The experiment changes no server or
+SDK behavior and makes no atomicity claim for the read.
