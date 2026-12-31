@@ -66,8 +66,8 @@ func (p *launchProvider) serve(c net.Conn) error {
 	}
 	switch owner {
 	case "reserve", "revision-status", "go-revision", "rust-revision":
- return p.revisionResize(c,owner,key)
- case "go-guard", "rust-guard", "guard-status", "guard-newer":
+		return p.revisionResize(c, owner, key)
+	case "go-guard", "rust-guard", "guard-status", "guard-newer":
 		return p.guardResize(c, owner, key)
 	}
 	if owner == "go-set" || owner == "rust-set" || owner == "status" || owner == "newer" {
