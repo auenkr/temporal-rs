@@ -73,11 +73,17 @@ func compareCloseTie(t *testing.T, db rustDatabase) {
 		{"", []int{1, 2, 3, 4, 5, 0}},
 		{"CloseTime is null", []int{1, 3, 5}},
 		{"CloseTime is not null", []int{2, 4, 0}},
+		{"WorkflowType = 'close-tie'", []int{1, 2, 3, 4, 5, 0}},
+		{"WorkflowType = 'missing-migration-type'", nil},
 	} {
-		for _, size := range []int{1, 2, 4} {
+		// Migration forwards an opaque token independently of the next page size.
+		for _, sizes := range [][]int{{1}, {2}, {4}, {1, 3, 2, 1000}, {2, 1, 1000}} {
 			for first := range stores {
-				req := &manager.ListWorkflowExecutionsRequestV2{NamespaceID: ns, Query: test.query, PageSize: size}
-				for page, offset := 0, 0; offset <= len(test.order); page, offset = page+1, offset+size {
+				req := &manager.ListWorkflowExecutionsRequestV2{NamespaceID: ns, Query: test.query}
+				offset := 0
+				for page := 0; ; page++ {
+					size := sizes[page%len(sizes)]
+					req.PageSize = size
 					want, err := stores[0].ListWorkflowExecutions(s.ctx, req)
 					require.NoError(t, err)
 					got, err := stores[1].ListWorkflowExecutions(s.ctx, req)
@@ -102,10 +108,18 @@ func compareCloseTie(t *testing.T, db rustDatabase) {
 						req.NextPageToken = got.NextPageToken
 					}
 					require.Equal(t, n == size, len(req.NextPageToken) > 0)
+					offset += n
+					if len(req.NextPageToken) == 0 {
+						require.Equal(t, len(test.order), offset)
+						if len(sizes) > 1 {
+							t.Logf("migration visibility query=%q first=%d sizes=%v pages=%d rows=%d terminal=%d", test.query, first, sizes, page+1, offset, n)
+						}
+						break
+					}
 					if n == size {
 						cursor, err := sqlplugin.DeserializeVisibilityPageToken(req.NextPageToken)
 						require.NoError(t, err)
-						last := test.order[offset+n-1]
+						last := test.order[offset-1]
 						require.Equal(t, runID(last), cursor.RunID)
 						require.True(t, start.Equal(cursor.StartTime))
 						expected := maxClose
