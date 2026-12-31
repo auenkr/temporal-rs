@@ -32,6 +32,10 @@ func recoveryWait(ctx workflow.Context) error {
 	return ctx.Err()
 }
 
+func recoveryCancel(ctx workflow.Context, id, run string) error {
+	return workflow.RequestCancelExternalWorkflow(ctx, id, run).Get(ctx, nil)
+}
+
 func TestWorkerRecovery(t *testing.T) {
 	first := os.Getenv("FIRST")
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "recovery_"+os.Getenv("BATCH_INPUT")+"_"+first || (first != cluster.Go && first != cluster.Rust) {
@@ -128,10 +132,12 @@ func TestWorkerRecovery(t *testing.T) {
 	defer cli.Close()
 	poller := worker.New(cli, ns, worker.Options{})
 	poller.RegisterWorkflow(recoveryWait)
+	poller.RegisterWorkflow(recoveryCancel)
 	must(poller.Start())
 	defer poller.Stop()
 	api := cli.WorkflowService()
 	mode := os.Getenv("BATCH_INPUT")
+	receipt := os.Getenv("RECEIPT_PROBE") == "true"
 	explicit := mode == "explicit" || mode == "race"
 	linked := mode == "linked" || mode == "compete"
 	var ledgerRun string
@@ -227,6 +233,15 @@ func TestWorkerRecovery(t *testing.T) {
 		if explicit {
 			m.Open = start("open")
 		}
+		if receipt {
+			m.Open = start("external-target")
+			source, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "receipt-source", TaskQueue: ns}, recoveryCancel, m.Open.W, m.Open.R)
+			must(err)
+			must(source.Get(ctx, nil))
+			if err := cli.GetWorkflow(ctx, m.Open.W, m.Open.R).Get(ctx, nil); !temporal.IsCanceledError(err) {
+				t.Fatalf("external cancellation missing: %v", err)
+			}
+		}
 		wait("visibility", func() bool { m.Items = list(); return len(m.Items) == 11 })
 		for _, x := range m.Items {
 			if !want[x] {
@@ -306,6 +321,51 @@ func TestWorkerRecovery(t *testing.T) {
 		ledgerRun = d.WorkflowExecutionInfo.Execution.RunId
 	}
 	m, saved := read()
+	if receipt {
+		// Recover both sides of a server-generated transfer from public histories.
+		target := cli.GetWorkflowHistory(ctx, m.Open.W, m.Open.R, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		var source *commonpb.WorkflowExecution
+		var initiated int64
+		for target.HasNext() {
+			e, err := target.Next()
+			must(err)
+			if a := e.GetWorkflowExecutionCancelRequestedEventAttributes(); a != nil {
+				if source != nil || a.ExternalWorkflowExecution.GetWorkflowId() != "receipt-source" || a.ExternalWorkflowExecution.GetRunId() == "" || a.ExternalInitiatedEventId <= 0 {
+					t.Fatalf("missing or ambiguous external origin %v", a)
+				}
+				source, initiated = a.ExternalWorkflowExecution, a.ExternalInitiatedEventId
+			}
+		}
+		if source == nil {
+			t.Fatal("no external cancellation event")
+		}
+		origin := cli.GetWorkflowHistory(ctx, source.WorkflowId, source.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		matched := false
+		for origin.HasNext() {
+			e, err := origin.Next()
+			must(err)
+			if e.EventId == initiated {
+				x := e.GetRequestCancelExternalWorkflowExecutionInitiatedEventAttributes().GetWorkflowExecution()
+				matched = x.GetWorkflowId() == m.Open.W && x.GetRunId() == m.Open.R
+			}
+		}
+		if !matched {
+			t.Fatal("source event did not identify the exact target")
+		}
+		// A late request carrying the diagnostic link must not replace the winner.
+		if err := cli.GetWorkflow(ctx, m.Control.W, m.Control.R).Get(ctx, nil); !temporal.IsCanceledError(err) {
+			t.Fatalf("control is not closed: %v", err)
+		}
+		_, err := api.RequestCancelWorkflowExecution(ctx, &workflowservice.RequestCancelWorkflowExecutionRequest{
+			Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: m.Control.W, RunId: m.Control.R},
+			Identity: "batch-canceler", Reason: "batch", RequestId: request(m.Control),
+		})
+		must(err)
+		if winner(m.Control) != "" {
+			t.Fatal("late success acquired credit")
+		}
+		t.Logf("receipt source=%s initiated=%d target=%s late_success_credit=0", source.RunId, initiated, m.Open.R)
+	}
 	if len(m.Items) != 11 || !checkpoint() || !slices.Equal(list(), m.Items[3:]) {
 		t.Fatal("expected three closed and eight remaining")
 	}
@@ -407,6 +467,9 @@ func TestWorkerRecovery(t *testing.T) {
 			e, err := it.Next()
 			must(err)
 			if a := e.GetWorkflowExecutionCancelRequestedEventAttributes(); a != nil {
+				if receipt && (a.ExternalWorkflowExecution != nil || a.ExternalInitiatedEventId != 0) {
+					t.Fatalf("unexpected batch or control origin %v", a)
+				}
 				if os.Getenv("PRINCIPAL_PROBE") == "true" {
 					observed++
 					if e.GetPrincipal() == nil {
@@ -461,6 +524,9 @@ func TestWorkerRecovery(t *testing.T) {
 			t.Fatalf("ledger=%v result=%+v public=%v", final, result, desc)
 		}
 		t.Logf("first=%s mode=%s attempt=2 raw=%d attributed=%d control=0 independent=0 strict_count_pass=%t", first, mode, result.SuccessCount, len(final), result.SuccessCount == want)
+		if receipt {
+			t.Logf("receipt first=%s mode=%s external_verified=1 direct_events=12 direct_origins=0", first, mode)
+		}
 		if os.Getenv("PRINCIPAL_PROBE") == "true" {
 			if observed != 12 || absent != observed || marked != want {
 				t.Fatalf("reassess principal evidence: events=%d absent=%d linked=%d", observed, absent, marked)
