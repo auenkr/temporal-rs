@@ -38,7 +38,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/burst"
-          RUNNER_TEMP="$RUNNER_TEMP/burst" GO_PROBE="$RUNNER_TEMP/go-probe" timeout -k 5s 150s python3 evals/worker/testdata/burst/run.py | tee "$RUNNER_TEMP/burst/summary.txt"
+          export GO_PROBE="$RUNNER_TEMP/go-probe"
+          timeout -k 5s 150s python3 evals/worker/testdata/burst/run.py | tee "$RUNNER_TEMP/burst/summary.txt"
           test "$(grep -c 'workers 12' "$RUNNER_TEMP/burst/summary.txt")" -eq 9
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()

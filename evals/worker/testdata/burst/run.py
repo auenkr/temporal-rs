@@ -8,7 +8,7 @@ import re
 import time
 
 HOST = '127.0.0.1'
-TMP = Path(os.environ['RUNNER_TEMP'])
+TMP = Path(os.environ['RUNNER_TEMP']) / 'burst'
 POLICIES = ('go', 'existing', 'reserve')
 N = 12
 
@@ -82,7 +82,8 @@ async def trial(profile, reopen):
     print('starting', profile, flush=True)
     group = [Relay(policy, i, profile) for i in range(N) for policy in POLICIES]
     try:
-        await asyncio.gather(*(r.start() for r in group))
+        for r in group:
+            await r.start()
         print('launched', profile, flush=True)
         async with asyncio.timeout(18):
             while not all(r.events['ready'] and r.events['stored1'] for r in group):
@@ -109,6 +110,8 @@ async def trial(profile, reopen):
             e = r.events
             assert len(e['ready']) == len(e['stored1']) == len(e['fail']) == 1, (r.path, e)
             assert len(e['stored2']) <= 1 and len(e['reserve']) <= 1, (r.path, e)
+            for stored in e['stored2']:
+                assert profile != 'late' and any(cut <= t <= stored for t in e['connect']), (r.path, e)
             assert len([t for t in e['send'] if t < cut]) == 1, (r.path, e)
             assert len(e['send']) >= 2 and e['fail'][0] <= e['send'][1] < up, (r.path, e)
             if r.proc.returncode not in (None, 0):
@@ -123,6 +126,7 @@ async def trial(profile, reopen):
             reserved = [t for e in rows for t in e['reserve']]
             print(profile, policy, 'workers', N, 'stored', len(stores), 'attempts', len(sends),
                   'post_initial_peak100', peak([t for e in rows for t in e['send'][2:]]),
+                  'stored_after_reserve', sum(bool(e['reserve'] and e['stored2'] and e['stored2'][0] >= e['reserve'][0]) for e in rows),
                   'reserved', len(reserved), 'reserved_peak100', peak(reserved), 'store_peak100', peak(stores),
                   'reconnected', sum(any(t >= cut for t in e['connect']) for e in rows), flush=True)
         (TMP / f'{profile}.json').write_text(json.dumps(dict(cut=cut, up=up, workers=[dict(policy=r.policy, **r.events) for r in group])))
@@ -144,5 +148,8 @@ async def main():
 
 
 if os.environ.get('GITHUB_ACTIONS') == 'true':
-    faulthandler.dump_traceback_later(55, repeat=True)
+    for name in ('GO_PROBE', 'RUST_PROBE'):
+        if not os.access(os.environ[name], os.X_OK):
+            raise RuntimeError(os.environ[name])
+    faulthandler.dump_traceback_later(120)
     asyncio.run(main())
