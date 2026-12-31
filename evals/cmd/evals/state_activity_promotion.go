@@ -33,10 +33,14 @@ func standbyHeartbeatSQL(ctx context.Context, query string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+func commitGate() bool {
+	return os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "branch-commit"
+}
+
 func installWriteGate(ctx context.Context, trigger string) error {
 	afterSleep := "RAISE EXCEPTION 'fixture rolled back checkpoint';"
 	create := "CREATE TRIGGER block_checkpoint BEFORE "
-	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit" {
+	if commitGate() {
 		create = "CREATE CONSTRAINT TRIGGER block_checkpoint AFTER "
 		trigger = strings.Replace(trigger, "FOR EACH ROW", "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW", 1)
 		afterSleep = ""
@@ -70,7 +74,7 @@ func standbyRange(ctx context.Context) (int64, error) {
 
 func disconnectBlockedWrite(ctx context.Context, out *adminRound, disconnect context.CancelFunc, table string, evict hs.HistoryServiceClient) error {
 	waiting := `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND query ILIKE '%` + table + `%'`
-	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit" {
+	if commitGate() {
 		waiting = `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND (query ILIKE '%history_node%' OR query ILIKE 'COMMIT%')`
 	}
 	if err := awaitRestoreFor(ctx, 6*time.Second, "blocked standby write", func(context.Context) error {
@@ -107,6 +111,54 @@ func disconnectBlockedWrite(ctx context.Context, out *adminRound, disconnect con
 	return nil
 }
 
+func drainHistoryWrite(ctx context.Context, oldRange int64, owner hs.HistoryServiceClient, run *common.WorkflowExecution,
+	read func(context.Context, hs.HistoryServiceClient, *common.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
+	commit := commitGate()
+	if commit {
+		// Request acquisition before the deferred trigger returns.
+		probe, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		finished := make(chan error, 1)
+		go func() {
+			_, err := read(probe, owner, run)
+			finished <- err
+		}()
+		time.Sleep(500 * time.Millisecond)
+		evidence, err := standbyHeartbeatSQL(ctx, `SELECT range_id,
+ (SELECT count(*) FROM pg_stat_activity s WHERE s.datname=current_database() AND s.wait_event='PgSleep'),
+ (SELECT count(*) FROM pg_stat_activity w JOIN pg_stat_activity s ON s.pid=ANY(pg_blocking_pids(w.pid))
+ WHERE w.datname=current_database() AND s.wait_event='PgSleep' AND w.query ILIKE '%shards%')
+FROM shards WHERE shard_id=1`)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("commit gate range|sleepers|blocked shard queries=%s\n", evidence)
+		if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+			if !strings.HasPrefix(evidence, fmt.Sprintf("%d|1|", oldRange)) || strings.HasSuffix(evidence, "|0") {
+				return fmt.Errorf("missing shard lock during deferred commit: %s", evidence)
+			}
+		} else if os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit" && !strings.HasSuffix(evidence, "|0|0") {
+			return fmt.Errorf("Go insert did not drain on eviction: %s", evidence)
+		}
+		select {
+		case err := <-finished:
+			fmt.Printf("takeover read during commit: %v\n", err)
+		case <-probe.Done():
+			return fmt.Errorf("takeover read stalled: %w", probe.Err())
+		}
+	}
+	if err := awaitRestoreFor(ctx, 10*time.Second, "retired history write drained", func(call context.Context) error {
+		sleepers, err := standbyHeartbeatSQL(call, "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND (query ILIKE '%history_node%' OR query ILIKE 'COMMIT%')")
+		if err != nil || sleepers != "0" {
+			return fmt.Errorf("retired writes=%s: %v", sleepers, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
 type heartbeatLag struct {
 	run     atomic.Pointer[common.WorkflowExecution]
 	held    chan time.Time
@@ -139,6 +191,10 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		}
 	}
 	out := &adminRound{ctx: ctx, workflow: req.WorkflowId, checkpoint: true, ready: make(chan struct{}), done: make(chan error, 1)}
+	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "branch-commit" {
+		out.branchStart = true
+		out.lag = &heartbeatLag{release: make(chan struct{})}
+	}
 	blocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-blocked"
 	evicted := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-evicted" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-inflight" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit"
 	historyBlocked := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-blocked" || evicted
@@ -161,6 +217,66 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		return err
 	}
 	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
+	if out.branchStart {
+		out.scheduleRun.Store(run)
+		if err := installWriteGate(ctx, fmt.Sprintf("INSERT ON history_tree FOR EACH ROW WHEN (NEW.tree_id = decode(replace('%s','-',''),'hex'))", run.RunId)); err != nil {
+			return err
+		}
+		oldRange, err := standbyRange(ctx)
+		if err != nil || oldRange <= 0 {
+			return fmt.Errorf("initial branch range=%d: %v", oldRange, err)
+		}
+		close(out.lag.release)
+		if err := disconnectBlockedWrite(ctx, out, disconnect, "history_tree", clients[1]); err != nil {
+			return err
+		}
+		if err := drainHistoryWrite(ctx, oldRange, clients[1], run, read); err != nil {
+			return err
+		}
+		query := fmt.Sprintf(`WITH ident AS (SELECT decode(replace('%s','-',''),'hex') AS id)
+SELECT (SELECT count(*) FROM history_tree WHERE tree_id=id),
+ (SELECT count(*) FROM history_node WHERE tree_id=id),
+ (SELECT count(*) FROM executions WHERE run_id=id AND next_event_id=3),
+ (SELECT count(*) FROM current_executions WHERE workflow_id='%s' AND run_id=id),
+ (SELECT deadlocks FROM pg_stat_database WHERE datname=current_database())
+FROM ident`, run.RunId, run.WorkflowId)
+		rows, err := standbyHeartbeatSQL(ctx, query)
+		if err != nil || out.ack.Load() != 0 {
+			return fmt.Errorf("branch gate rows=%s ack=%d: %v", rows, out.ack.Load(), err)
+		}
+		current, err := standbyRange(ctx)
+		fmt.Printf("branch takeover range %d -> %d tree|node|execution|current|deadlocks=%s\n", oldRange, current, rows)
+		if err != nil || current <= oldRange {
+			return fmt.Errorf("missing branch takeover: %v", err)
+		}
+		replay := &adminRound{ctx: ctx, workflow: req.WorkflowId, branchStart: true, ready: make(chan struct{}), done: make(chan error, 1)}
+		replay.scheduleRun.Store(run)
+		if err := open(relay.adminRounds, replay); err != nil {
+			return err
+		}
+		select {
+		case err := <-replay.done:
+			if out.last.Load() <= 0 || replay.last.Load() != out.last.Load() || replay.ack.Load() <= replay.last.Load() {
+				return fmt.Errorf("start replay task=%d ack=%d: %v", replay.last.Load(), replay.ack.Load(), err)
+			}
+		case <-time.After(15 * time.Second):
+			return fmt.Errorf("missing branch ACK")
+		}
+		after, err := standbyHeartbeatSQL(ctx, query)
+		fmt.Printf("branch replay task=%d ack=%d rows=%s\n", replay.last.Load(), replay.ack.Load(), after)
+		if err != nil || after != "1|1|1|1|0" || (rows != "0|0|0|0|0" && rows != "1|1|1|1|0") {
+			return fmt.Errorf("partial or duplicate branch before=%s after=%s: %v", rows, after, err)
+		}
+		want, err := fullLocalHistory(ctx, active.workflow, name, run)
+		if err != nil || len(want.GetEvents()) != 2 {
+			return fmt.Errorf("source branch: %v %v", want, err)
+		}
+		got, err := fullLocalHistory(ctx, standby.workflow, name, run)
+		if err != nil || !proto.Equal(got, want) {
+			return fmt.Errorf("replayed branch: %v %v", got, err)
+		}
+		return nil
+	}
 	if historyBlocked {
 		out.scheduleRun.Store(run)
 		if err := installWriteGate(ctx, fmt.Sprintf("INSERT ON history_node FOR EACH ROW WHEN (NEW.node_id = 4 AND NEW.tree_id = decode(replace('%s','-',''),'hex'))", run.RunId)); err != nil {
@@ -211,47 +327,8 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 			return err
 		}
 		if evicted {
-			commit := os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit"
-			if commit {
-				// Request acquisition before the deferred trigger returns.
-				probe, cancel := context.WithTimeout(ctx, 12*time.Second)
-				defer cancel()
-				finished := make(chan error, 1)
-				go func() {
-					_, err := read(probe, owner, run)
-					finished <- err
-				}()
-				time.Sleep(500 * time.Millisecond)
-				evidence, err := standbyHeartbeatSQL(ctx, `SELECT range_id,
- (SELECT count(*) FROM pg_stat_activity s WHERE s.datname=current_database() AND s.wait_event='PgSleep'),
- (SELECT count(*) FROM pg_stat_activity w JOIN pg_stat_activity s ON s.pid=ANY(pg_blocking_pids(w.pid))
- WHERE w.datname=current_database() AND s.wait_event='PgSleep' AND w.query ILIKE '%shards%')
- FROM shards WHERE shard_id=1`)
-				if err != nil {
-					return err
-				}
-				fmt.Printf("commit gate range|sleepers|blocked shard queries=%s\n", evidence)
-				if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
-					if !strings.HasPrefix(evidence, fmt.Sprintf("%d|1|", oldRange)) || strings.HasSuffix(evidence, "|0") {
-						return fmt.Errorf("missing shard lock during deferred commit: %s", evidence)
-					}
-				} else if !strings.HasSuffix(evidence, "|0|0") {
-					return fmt.Errorf("Go insert did not drain on eviction: %s", evidence)
-				}
-				select {
-				case err := <-finished:
-					fmt.Printf("takeover read during commit: %v\n", err)
-				case <-probe.Done():
-					return fmt.Errorf("takeover read stalled: %w", probe.Err())
-				}
-			}
-			if err := awaitRestoreFor(ctx, 10*time.Second, "retired history write drained", func(call context.Context) error {
-				sleepers, err := standbyHeartbeatSQL(call, "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND (query ILIKE '%history_node%' OR query ILIKE 'COMMIT%')")
-				if err != nil || sleepers != "0" {
-					return fmt.Errorf("retired writes=%s: %v", sleepers, err)
-				}
-				return nil
-			}); err != nil {
+			commit := commitGate()
+			if err := drainHistoryWrite(ctx, oldRange, owner, run, read); err != nil {
 				return err
 			}
 			nodes, err := standbyHeartbeatSQL(ctx, fmt.Sprintf("SELECT count(*) FROM history_node WHERE node_id=4 AND tree_id=decode(replace('%s','-',''),'hex')", run.RunId))

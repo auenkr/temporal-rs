@@ -37,6 +37,7 @@ type adminRound struct {
 	timerClose  int64
 	checkpoint  bool
 	scheduleRun atomic.Pointer[common.WorkflowExecution]
+	branchStart bool
 	lag         *heartbeatLag
 	tip         atomic.Int64
 	stopAtStart bool
@@ -239,6 +240,20 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 				}
 				for _, event := range events.Events {
 					fmt.Printf("Admin stream task=%d event=%d type=%v\n", task.SourceTaskId, event.EventId, event.EventType)
+					if r.branchStart && event.EventId == 1 {
+						if r.lag != nil {
+							select {
+							case <-r.lag.release:
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						}
+						run := r.scheduleRun.Load()
+						if run == nil || run.RunId != a.GetRunId() || event.Version != 1 || event.GetWorkflowExecutionStartedEventAttributes() == nil {
+							return fmt.Errorf("unexpected branch start: %v", event)
+						}
+						r.last.Store(task.SourceTaskId)
+					}
 					if run := r.scheduleRun.Load(); run != nil && event.EventId == 5 {
 						if a.GetRunId() != run.RunId || event.Version != 1 || event.GetActivityTaskScheduledEventAttributes().GetActivityId() != "checkpoint" {
 							return fmt.Errorf("unexpected schedule history: %v", event)
