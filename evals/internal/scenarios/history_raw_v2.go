@@ -166,7 +166,7 @@ func HistoryRawV2(original string) Scenario {
 		}
 		alternate := &commonpb.WorkflowExecution{WorkflowId: other.GetID(), RunId: other.GetRunID()}
 		for _, target := range []string{original, cluster.Go} {
-			if err := rawHistorySwitch(ctx, env, ns, execution, alternate, fixture, target); err != nil {
+			if err := rawHistorySwitch(ctx, env, ns, execution, alternate, fixture, target, original); err != nil {
 				return err
 			}
 		}
@@ -181,11 +181,12 @@ type rawSwitchPage interface {
 	GetNextPageToken() []byte
 }
 
-func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alternate *commonpb.WorkflowExecution, fixture *cursorFork, target string) error {
+func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alternate *commonpb.WorkflowExecution, fixture *cursorFork, target, original string) error {
 	type probe struct {
 		version    string
 		start, end int64
 		saved      []byte
+		missing    bool
 	}
 	probes := []probe{{version: "V1", start: 1, end: 5}, {version: "V2", start: 0, end: 6}}
 	read := func(test probe, histories *historyspb.VersionHistories, saved []byte, next, stopBefore int64) ([]byte, error) {
@@ -230,7 +231,11 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 			}
 			token := response.GetNextPageToken()
 			if len(token) == 0 {
-				if stopBefore != 0 || next != 6 {
+				terminal := int64(6)
+				if test.missing {
+					terminal = 4
+				}
+				if stopBefore != 0 || next != terminal {
 					return nil, fmt.Errorf("switch unexpected terminal at %d", next)
 				}
 				return nil, nil
@@ -350,64 +355,92 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 	if err := fixture.replace(retained); err != nil {
 		return err
 	}
-	if err := env.Cluster.SwapHistory(ctx, target); err != nil {
-		return err
-	}
-	conn, err := historyConn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	host := historyservice.NewHistoryServiceClient(conn)
-	reject := func(saved []byte, start int64, want string) error {
-		req := &adminservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Execution: execution, MaximumPageSize: 1, NextPageToken: saved, StartEventId: start, StartEventVersion: 10}
-		reply, err := host.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Request: req})
-		if reply.GetResponse() != nil || status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != want {
-			return fmt.Errorf("%s after pruning want %q, got %v, %v", target, want, reply, err)
-		}
-		return nil
-	}
-	var cursor tokenspb.RawHistoryContinuation
-	if err := proto.Unmarshal(removed.saved, &cursor); err != nil {
-		return err
-	}
-	cursor.VersionHistories.Histories[after.CurrentVersionHistoryIndex].BranchToken = []byte{0x80}
-	cursor.PersistenceToken = []byte("{")
-	broken, err := proto.Marshal(&cursor)
-	if err != nil {
-		return err
-	}
-	if err := reject(broken, -1, "Invalid FirstEventId and NextEventId combination."); err != nil {
-		return err
-	}
-	if err := reject(broken, 4, "Invalid pagination token."); err != nil {
-		return err
-	}
-	if err := reject(broken, 0, "unable to parse branch token: error deserializing using Proto3 encoding: proto:\u00a0cannot parse invalid wire-format data"); err != nil {
-		return err
-	}
-	if target == cluster.Rust {
-		if err := reject(removed.saved, 0, "Invalid pagination token."); err != nil {
+	check := func(target string, deleted int32) error {
+		if err := env.Cluster.SwapHistory(ctx, target); err != nil {
 			return err
 		}
-	} else if _, err := read(removed, after, removed.saved, 3, 0); err != nil {
-		return fmt.Errorf("Go removed sibling: %w", err)
-	}
-	for _, test := range probes {
-		if test.version != "V2" {
-			continue
-		}
-		stale, err := staleRawBranch(test.saved, int(index))
+		conn, err := historyConn(ctx)
 		if err != nil {
 			return err
 		}
-		for _, saved := range [][]byte{test.saved, stale} {
-			if _, err := read(test, before, saved, 3, 0); err != nil {
-				return fmt.Errorf("%s retained branch %d: %w", target, index, err)
+		defer conn.Close()
+		host := historyservice.NewHistoryServiceClient(conn)
+		reject := func(saved []byte, start int64, want string) error {
+			req := &adminservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Execution: execution, MaximumPageSize: 1, NextPageToken: saved, StartEventId: start, StartEventVersion: 10}
+			reply, err := host.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Request: req})
+			if reply.GetResponse() != nil || status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != want {
+				return fmt.Errorf("%s after pruning want %q, got %v, %v", target, want, reply, err)
+			}
+			return nil
+		}
+		var cursor tokenspb.RawHistoryContinuation
+		if err := proto.Unmarshal(removed.saved, &cursor); err != nil {
+			return err
+		}
+		cursor.VersionHistories.Histories[after.CurrentVersionHistoryIndex].BranchToken = []byte{0x80}
+		cursor.PersistenceToken = []byte("{")
+		broken, err := proto.Marshal(&cursor)
+		if err != nil {
+			return err
+		}
+		if err := reject(broken, -1, "Invalid FirstEventId and NextEventId combination."); err != nil {
+			return err
+		}
+		if err := reject(broken, 4, "Invalid pagination token."); err != nil {
+			return err
+		}
+		if err := reject(broken, 0, "unable to parse branch token: error deserializing using Proto3 encoding: proto:\u00a0cannot parse invalid wire-format data"); err != nil {
+			return err
+		}
+		sibling := removed
+		sibling.missing = deleted == after.CurrentVersionHistoryIndex
+		if target == cluster.Rust {
+			if err := reject(removed.saved, 0, "Invalid pagination token."); err != nil {
+				return err
+			}
+		} else if _, err := read(sibling, after, sibling.saved, 3, 0); err != nil {
+			return fmt.Errorf("Go removed sibling: %w", err)
+		}
+		for _, test := range probes {
+			if test.version != "V2" {
+				continue
+			}
+			stale, err := staleRawBranch(test.saved, int(index))
+			if err != nil {
+				return err
+			}
+			test.missing = deleted == index
+			for _, saved := range [][]byte{test.saved, stale} {
+				if _, err := read(test, before, saved, 3, 0); err != nil {
+					return fmt.Errorf("%s retained branch %d: %w", target, index, err)
+				}
 			}
 		}
+		fmt.Printf("V2 pruning on %s: retained %d exact and stale, removed %d, deleted tail %d and error precedence checked\n", target, index, after.CurrentVersionHistoryIndex, deleted)
+		return nil
 	}
-	fmt.Printf("V2 pruning on %s: retained %d exact and stale, removed %d and error precedence checked\n", target, index, after.CurrentVersionHistoryIndex)
+	for _, deleted := range []int32{-1, after.CurrentVersionHistoryIndex, index} {
+		var restore func() error
+		if deleted >= 0 {
+			var err error
+			restore, err = fixture.dropTail(deleted)
+			if err != nil {
+				return err
+			}
+		}
+		err := check(cluster.Go, deleted)
+		if err == nil && original != cluster.Go {
+			err = check(original, deleted)
+		}
+		if restore != nil {
+			if restoreErr := restore(); restoreErr != nil {
+				return fmt.Errorf("%w (read error: %v)", restoreErr, err)
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("deleted tail %d: %w", deleted, err)
+		}
+	}
 	if err := fixture.replace(after); err != nil {
 		return err
 	}

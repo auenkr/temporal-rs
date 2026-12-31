@@ -30,6 +30,7 @@ type cursorFork struct {
 	fork      []byte
 	switchTo  func(int32) error
 	replace   func(*historyspb.VersionHistories) error
+	dropTail  func(int32) (func() error, error)
 }
 
 func seedCursorFork(ctx context.Context, ns string, run client.WorkflowRun) (*cursorFork, error) {
@@ -110,6 +111,24 @@ UPDATE executions SET data=decode(:'updated','hex')`+key+` AND data=decode(:'old
 COMMIT;`, "-v", "parent="+parent.BranchId, "-v", "fork="+branch.BranchId, "-v", "tree="+hex.EncodeToString(tree), "-v", "batch="+hex.EncodeToString(fixture.fork), "-v", "old="+old, "-v", "updated="+hex.EncodeToString(updated))
 	if err != nil || rows != "1\n1\n1" {
 		return nil, fmt.Errorf("seed fork: %q %v", rows, err)
+	}
+	fixture.dropTail = func(index int32) (func() error, error) {
+		id, batch := parent.BranchId, fixture.nodes[4]
+		if index == 1 {
+			id, batch = branch.BranchId, fixture.fork
+		}
+		// Keep nodes 1 and 3 shared. Save the complete row, including txn IDs.
+		row, err := query(`DELETE FROM history_node`+parentKey+` AND node_id=4 AND data=decode(:'batch','hex') RETURNING row_to_json(history_node)`, "-v", "parent="+id, "-v", "batch="+hex.EncodeToString(batch))
+		if err != nil || !json.Valid([]byte(row)) {
+			return nil, fmt.Errorf("delete branch %d node 4: expected one row, %v", index, err)
+		}
+		return func() error {
+			rows, err := query(`INSERT INTO history_node SELECT * FROM json_populate_record(NULL::history_node, :'row'::json) RETURNING 1`, "-v", "row="+row)
+			if err != nil || rows != "1" {
+				return fmt.Errorf("restore branch %d node 4: %q %v", index, rows, err)
+			}
+			return nil
+		}, nil
 	}
 	fixture.switchTo = func(index int32) error {
 		if index == fixture.histories.CurrentVersionHistoryIndex {
