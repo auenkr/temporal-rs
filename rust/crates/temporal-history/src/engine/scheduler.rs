@@ -33,6 +33,12 @@ macro_rules! scheduler_marker {
     };
 }
 
+pub(crate) enum SchedulerDispatch {
+    Starts(Vec<public::StartWorkflowExecutionRequest>),
+    #[cfg(feature = "eval-scheduler-chain")]
+    Cancel(public::RequestCancelWorkflowExecutionRequest),
+}
+
 pub(crate) enum Operation<'a> {
     Reserve(&'a CreateSentinelRequest),
     Migrate(&'a SchedulerMigrationState),
@@ -424,6 +430,7 @@ impl WorkflowApi {
         &self,
         task: &Task,
         frontend: Option<&dyn WorkflowService>,
+        #[cfg(feature = "eval-scheduler-chain")] history: Option<&dyn temporal_client::HistoryClient>,
     ) -> Result<()> {
         let crate::tasks::TaskKind::Chasm(c) = &task.kind else {
             return Err(Error::NotPorted("scheduler task"));
@@ -437,7 +444,36 @@ impl WorkflowApi {
             .await?;
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
-        let mut pending = state.scheduler_requests(c, &shard.services().metrics)?;
+        let mut pending = match state.scheduler_dispatch(c, &shard.services().metrics)? {
+            SchedulerDispatch::Starts(starts) => starts,
+            #[cfg(feature = "eval-scheduler-chain")]
+            SchedulerDispatch::Cancel(request) => {
+                lease.release()?;
+                let history = history.ok_or(Error::NotPorted("scheduler cancellation requires History"))?;
+                shard.assert_ownership().await?;
+                history.request_cancel_workflow_execution(tonic::Request::new(
+                    api::RequestCancelWorkflowExecutionRequest {
+                        namespace_id: task.workflow_key.namespace_id.clone(),
+                        cancel_request: Some(request.clone()),
+                        ..Default::default()
+                    },
+                )).await.map_err(ServiceError::from)?;
+                shard.assert_ownership().await?;
+                let mut lease = self.any_run(&shard, &task.workflow_key, archetype()).await?;
+                let state = lease.state().expect("loaded scheduler");
+                super::child::require_active(state, shard.as_ref())?;
+                if !state.acknowledge_scheduler_cancel(&request, &shard.services().metrics)? {
+                    return lease.release();
+                }
+                return lease.persist(
+                    shard.as_ref(),
+                    Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                    TransactionPolicy::Active,
+                    None,
+                    WriteEffects::default(),
+                ).await?.release();
+            }
+        };
         if let Some(tracked) = pending.pop_if(|r| !r.completion_callbacks.is_empty()) {
             lease.release()?;
             #[cfg(not(feature = "eval-scheduler-chain"))]

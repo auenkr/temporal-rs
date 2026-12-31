@@ -12,7 +12,7 @@ use temporal_proto::temporal::{
     api::{
         enums::v1::ScheduleOverlapPolicy,
         schedule::v1::{ScheduleSpec, schedule_action::Action},
-        workflowservice::v1::StartWorkflowExecutionRequest,
+        workflowservice::v1::{RequestCancelWorkflowExecutionRequest, StartWorkflowExecutionRequest},
     },
     server::{
         api::schedule::v1::BufferedStart,
@@ -53,8 +53,9 @@ pub(super) fn supported(s: &SchedulerState, period: i64) -> bool {
             .is_some_and(|t| t.name == "completeWorkflow")
         && schedule.policies.as_ref().is_some_and(|p| {
             p.overlap_policy == ScheduleOverlapPolicy::Skip as i32
-                || (buffer::fifo(s)
-                    && period == buffer::TIMER_SECONDS
+                || (buffer::cancel_other(s) && period == buffer::TIMER_SECONDS
+                    && p.overlap_policy == ScheduleOverlapPolicy::CancelOther as i32)
+                || (buffer::fifo(s) && period == buffer::TIMER_SECONDS
                     && p.overlap_policy == ScheduleOverlapPolicy::BufferAll as i32)
                 || ((s.schedule_id.starts_with("chain-buffer-")
                     || s.schedule_id.starts_with("chain-hourly-")
@@ -216,6 +217,48 @@ pub(super) fn generate(
         TaskAttributes::to(DESTINATION),
         InvokerExecuteTask::default(),
     )
+}
+
+pub fn cancellation(
+    ctx: &Context<'_>,
+    root: Handle<Scheduler>,
+) -> Result<Option<RequestCancelWorkflowExecutionRequest>, ServiceError> {
+    let scheduler = ctx.data(root)?;
+    if !buffer::cancel_other(scheduler) {
+        return Ok(None);
+    }
+    let invalid = || ServiceError::failed_precondition("invalid scheduler cancellation");
+    let inv = ctx.data(ctx.component(root, INVOKER)?.ok_or_else(invalid)?)?;
+    let Some(target) = inv.cancel_workflows.first() else {
+        return Ok(None);
+    };
+    if !buffer::automatic(scheduler, inv) {
+        return Err(invalid());
+    }
+    Ok(Some(RequestCancelWorkflowExecutionRequest {
+        namespace: scheduler.namespace.clone(),
+        workflow_execution: Some(temporal_proto::temporal::api::common::v1::WorkflowExecution {
+            workflow_id: target.workflow_id.clone(),
+            run_id: String::new(),
+        }),
+        first_execution_run_id: target.run_id.clone(),
+        identity: format!("temporal-scheduler-{}-{}", scheduler.namespace, scheduler.schedule_id),
+        reason: "cancelled by schedule overlap policy".into(),
+        ..Default::default()
+    }))
+}
+
+pub fn acknowledge_cancel(
+    ctx: &mut MutableContext<'_>,
+    root: Handle<Scheduler>,
+    request: &RequestCancelWorkflowExecutionRequest,
+) -> Result<bool, ServiceError> {
+    if cancellation(&ctx.as_context(), root)?.as_ref() != Some(request) {
+        return Ok(false);
+    }
+    let inv = ctx.component(root, INVOKER)?.ok_or_else(|| ServiceError::internal("missing invoker"))?;
+    ctx.data_mut(inv)?.cancel_workflows.clear();
+    Ok(true)
 }
 
 pub fn request(

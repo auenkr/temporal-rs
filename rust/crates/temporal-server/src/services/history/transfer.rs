@@ -82,7 +82,12 @@ impl Transfer {
             let engine = shard.engine().await?;
             let api = engine.workflows().ok_or(TaskError::Retry)?;
             return api
-                .process_scheduler_outbound(task, Some(self.frontend.as_ref()))
+                .process_scheduler_outbound(
+                    task,
+                    Some(self.frontend.as_ref()),
+                    #[cfg(feature = "eval-scheduler-chain")]
+                    Some(self.history.as_ref()),
+                )
                 .await
                 .map_err(TaskError::from);
         }

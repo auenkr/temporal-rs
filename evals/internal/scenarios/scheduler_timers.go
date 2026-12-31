@@ -67,7 +67,11 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 			budget = 4
 		}
 	}
-	overlap := name == "scheduler_timer_overlap" || releaseTick > 2
+	cancelOther := name == "scheduler_timer_cancel"
+	if cancelOther {
+		policy = enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER
+	}
+	overlap := cancelOther || name == "scheduler_timer_overlap" || releaseTick > 2
 	capacity := budget
 	if policy == enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL {
 		capacity = releaseTick
@@ -87,7 +91,11 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 	}
 	target.Input = input
 	w := worker.New(env.Client, target.TaskQueue.Name, worker.Options{})
-	w.RegisterWorkflowWithOptions(bufferedWorkflow, workflow.RegisterOptions{Name: "completeWorkflow"})
+	wf := bufferedWorkflow
+	if cancelOther {
+		wf = cancelTimerWorkflow
+	}
+	w.RegisterWorkflowWithOptions(wf, workflow.RegisterOptions{Name: "completeWorkflow"})
 	blocked := overlap
 	if !blocked {
 		if err := w.Start(); err != nil {
@@ -168,12 +176,21 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 				if !start.HasCallback || start.StartTime == nil || start.Completed != nil {
 					return fmt.Errorf("expected active leader: %v", start)
 				}
+			} else if cancelOther && index == 0 {
+				if start.GetCompleted().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED {
+					return fmt.Errorf("expected canceled leader: %v", start)
+				}
 			} else if start.GetCompleted().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
 				return fmt.Errorf("waiting for completed timer: %v", start)
 			} else if overlap && index > 0 && !proto.Equal(start.DesiredTime, inv.BufferedStarts[index-1].Completed.CloseTime) {
 				return fmt.Errorf("timer was not released by leader completion: %v", inv)
 			}
 			runs[index] = start.RunId
+		}
+		if cancelOther && tick >= 2 {
+			if err := checkTimerCancellation(ctx, env, id, inv, blocked); err != nil {
+				return err
+			}
 		}
 		return schedulerTargetCount(ctx, ns, id, count)
 	}

@@ -65,6 +65,17 @@ impl MutableState {
             self.apply_batch(request_id, batch, &mut new_run_id, closed)?;
         }
         if let Some(snapshot) = closed {
+            if self.execution_state.status() == Status::Terminated {
+                self.mark_next_user_timer()?;
+            }
+            let timers = self.pending.timers().items();
+            if timers.len() != snapshot.timer_infos.len()
+                || timers
+                    .iter()
+                    .any(|(id, row)| snapshot.timer_infos.get(id) != Some(&**row))
+            {
+                return Err(Error::invalid_argument("snapshot timer mismatch"));
+            }
             let activities = self.pending.activities().items();
             if activities.len() != snapshot.activity_infos.len()
                 || activities
@@ -81,8 +92,8 @@ impl MutableState {
         };
         if closed.is_none() {
             self.create_next_activity_timer()?;
+            self.create_next_user_timer()?;
         }
-        self.create_next_user_timer()?;
         self.history = HistoryBuilder::immutable(history)?;
         Ok(new_state)
     }

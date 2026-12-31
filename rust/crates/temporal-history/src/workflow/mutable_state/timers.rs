@@ -235,10 +235,19 @@ impl MutableState {
 
     /// Returns whether a task was created.
     pub fn create_next_user_timer(&mut self) -> Result<bool> {
+        let Some(timer) = self.mark_next_user_timer()? else {
+            return Ok(false);
+        };
+        let event_id = timer.event_id;
+        self.add_task(self.new_task(timer.time, TaskKind::UserTimer { event_id }));
+        Ok(true)
+    }
+
+    pub(super) fn mark_next_user_timer(&mut self) -> Result<Option<Timer>> {
         let infos = self.pending.timers().items().values();
         let timers = user_timers(infos.map(|info| &**info));
         let Some(timer) = self.next_timer(&timers) else {
-            return Ok(false);
+            return Ok(None);
         };
         let event_id = timer.event_id;
         let info = self
@@ -248,8 +257,7 @@ impl MutableState {
         let timer_id = info.timer_id.clone();
         self.pending
             .set_timer_status(&timer_id, USER_TIMER_TASK_CREATED)?;
-        self.add_task(self.new_task(timer.time, TaskKind::UserTimer { event_id }));
-        Ok(true)
+        Ok(Some(timer))
     }
 
     /// Returns whether a task was created.

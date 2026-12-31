@@ -1,5 +1,53 @@
 # Closed snapshots with a pending activity
 
+## Recurring cron with run-local heartbeats
+
+Dispatch `history-state-backfill.yml` with `cancellation=activity-cron`.
+Each three-run chain begins with a successful result. The middle run
+fails (`activity-cron-mixed`) or times out (`activity-cron-result-timeout`);
+worker cancellation ends the final workflow. The next cron start carries
+the last successful result and the intervening failure or start-to-close
+timeout, but the activity poll has no inherited heartbeat. Activity ID and
+schedule event 5 repeat; the start request UUID and heartbeat are run-local.
+
+Task-driven closes use event 9 after a second workflow task. The timeout
+uses event 6 without another task. Validate cron successor links, prior
+results and failure details when either neighbor arrives. This scope is
+one transiently started activity with heartbeat on non-child cron runs
+without workflow retry policies, activity cancellation or mixed operations.
+
+[Focused run 52895647509](https://github.com/auenkr/temporal-rs/actions/runs/52895647509)
+at `79c2d719f` passed 26 Rust tests and all eight case/peer jobs. Each
+job exercised all six delivery permutations (18 runs), including duplicate
+and stale snapshots. Only the terminal run became current; exact history,
+branch and full activity rows survived replay with one fetch per run.
+Rust rejected every cross-run heartbeat substitution. Standby insert
+triggers saw no activity dispatch, retry timer or activity timeout.
+
+## Pending activity across workflow retries
+
+Dispatch `history-state-backfill.yml` with `cancellation=activity-retries`.
+Both cases reuse the activity ID and schedule event 5 across workflow
+attempts. Each poll starts activity attempt one without inherited details;
+the worker heartbeats its run ID. Workflow failure belongs to the next
+workflow start, not the new activity's retry failure field.
+
+- `activity-retry`: a second workflow task fails or completes the run at
+  event 9. Both two-run orders and all six three-run permutations exercise
+  the linked application failure and completed owner (22 runs per pair).
+- `activity-timeout`: no second task. Run timeout at event 6 links to a
+  retry, then the second run exhausts its policy. Both orders cover four
+  runs per pair. Require the execution deadline to remain in the future.
+
+[Focused run 52894380902](https://github.com/auenkr/temporal-rs/actions/runs/52894380902)
+at `f6b58351f` passed 26 Rust tests and all eight case/peer jobs. Go and
+Rust preserved each run's complete activity row, distinct request UUID,
+heartbeat, workflow retry metadata, branch and owner on duplicate and stale
+delivery. Rust receivers rejected all ten cross-run heartbeat substitutions
+per sender. Standby insert triggers found no activity dispatch, retry timer
+or timeout. Scope is finite workflow retry policies, one transient started
+activity with heartbeat, no child, cron, cancellation or other pending work.
+
 ## Continue-As-New with run-local progress
 
 Dispatch `history-state-backfill.yml` with `cancellation=activity-chain`.

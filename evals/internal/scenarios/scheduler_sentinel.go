@@ -83,14 +83,16 @@ func schedulerScenario(original, name string) Scenario {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
 		switch name {
-		case "scheduler_pending_timers", "scheduler_timer_restart", "scheduler_timer_overlap", "scheduler_timer_full", "scheduler_timer_queued", "scheduler_timer_all", "scheduler_timer_all_limited", "scheduler_timer_all_mixed":
+		case "scheduler_pending_timers", "scheduler_timer_restart", "scheduler_timer_overlap", "scheduler_timer_full", "scheduler_timer_queued", "scheduler_timer_all", "scheduler_timer_all_limited", "scheduler_timer_all_mixed", "scheduler_timer_cancel":
 			interval = timerInterval
 			pairs := [][2]string{{original, original}}
 			if name != "scheduler_timer_restart" && name != "scheduler_timer_full" && name != "scheduler_timer_all_limited" && original == cluster.Rust {
 				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}}
 			}
 			prefix := "chain-timers-"
-			if name == "scheduler_timer_all" {
+			if name == "scheduler_timer_cancel" {
+				prefix += "cancel-"
+			} else if name == "scheduler_timer_all" {
 				prefix += "all-"
 			} else if name == "scheduler_timer_all_limited" || name == "scheduler_timer_all_mixed" {
 				prefix += "all-limited-"

@@ -413,3 +413,29 @@ a third with one action remaining. The original FIFO head ran once and
 both excess requests were discarded without overlap skips. Tick five
 confirmed zero budget, two token increments, no queued work and exactly
 two distinct completed executions. No Rust or production changes were needed.
+
+## CANCEL_OTHER during a mixed History takeover
+
+`scheduler_timer_cancel` holds the worker until the second owner records
+the cancellation request. Pinned Go targets the original run through
+`FirstExecutionRunId`, not an unqualified current workflow. The invoker
+persists the cancel target and a deferred replacement. Acknowledging the
+RPC clears the target but must not start the replacement: only the canceled
+callback releases it. The instrumented `chain-timers-cancel-` case uses two
+20-second actions. Check history for one scheduler cancellation request,
+the canceled close and a subsequent replacement start, then an exhausted wake.
+
+Run 52885260187 persisted the correct pair but Rust rejected the target
+write because of its callback tree. The instrumented cancel handler now
+checks the original run, target prefix, scheduler identity and reason,
+then validates the single automatic standby callback before persisting.
+Run 52889510983 reached replacement dispatch but its artificial one-second
+UserTimer hit the separate CHASM write guard. Leave that guard intact:
+the worker is held until cancellation is recorded, so the first task can
+observe `ctx.Err()` directly. This does not cover arbitrary user timers.
+
+[Focused run 52892512126](https://github.com/auenkr/temporal-rs/actions/runs/52892512126)
+passed at `3865f9284` for Go→Go, Go→Rust and Rust→Go. Each recorded one
+cancel request (event 3), one deferred start and one remaining action at
+tick 2. Replacement started after canceled close by 12.46 ms (Go→Rust)
+and 11.38 ms (Rust→Go). Tick 3 retained exactly two runs and zero budget.
