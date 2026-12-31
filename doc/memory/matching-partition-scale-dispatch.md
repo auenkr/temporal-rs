@@ -42,3 +42,33 @@ Each of the 60 histories per combination had one workflow task scheduled,
 started and completed with the expected result. No service change was needed.
 This covers managed takeover from static counts with stable membership.
 Changing a running scaler's target during a host failure is still untested.
+
+## Child owner loss while draining
+
+Select `matching_hosts` with `matching_scale_crash=true`, one iteration and
+default implementations. This selects the managed drain fixture and kills
+the peer after both owners report 4/1 with 48 tasks, before reader retirement.
+The root survives. CrashCanaryService verifies SIGKILL from the child wait status.
+The direct child poll gets Unavailable. Frontend, History and the remaining
+Matching resolver must converge to one host. After another scan the child still
+reports 4/1 to a stale poll and all 48 SQL rows must be byte-identical.
+The same poller ID retries on the survivor and completes one first attempt.
+Recovered partitions can start with low estimates, so the SQL comparison
+is important before delivery. Final drain still requires zero stats, drained
+readers and agreement on 1/1. Retired child polls must report invalid partition.
+
+[Initial run 52992170064](https://github.com/auenkr/temporal-rs/actions/runs/52992170064)
+passed Go/Go and recovered the 48 original tasks on Rust/Rust. One of the
+12 fresh SDK workflows on Rust/Rust timed out after start 3, scheduled
+attempt two at event 5 and completed once at event 7. Matching logged
+TaskAlreadyStarted during this window. The logs do not establish where the
+first response went. This remains an intermittent observation. Keep the
+single-schedule assertion and capture poll receipts if it recurs.
+
+[Expanded run 52995676445](https://github.com/auenkr/temporal-rs/actions/runs/52995676445)
+on e0fbedc14 passed Go/Go, Rust/Rust, Go/Rust and Rust/Go against pinned
+Go 6f1263af4. All four passed the original checks plus 12 sequential public
+polls after the 12 fresh concurrent SDK workflows. Each of the 288 workflows
+had one schedule, start and completion with the expected result. No runtime
+change was justified. The failed endpoint probe is issued after process exit,
+so it covers a transport retry before receipt, not an in-flight response loss.
