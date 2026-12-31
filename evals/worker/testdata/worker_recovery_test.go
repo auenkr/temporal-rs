@@ -62,6 +62,13 @@ func TestWorkerRecovery(t *testing.T) {
 		dir = t.TempDir()
 		config := filepath.Join(dir, "config.yaml")
 		must(os.WriteFile(config, []byte("frontend.visibilityMaxPageSize:\n  - value: 2\n    constraints:\n      namespace: "+ns+"\nworker.batcherConcurrency:\n  - value: 1\n    constraints:\n      namespace: "+ns+"\n"), 0600))
+		if os.Getenv("PRINCIPAL_PROBE") == "true" {
+			f, err := os.OpenFile(config, os.O_APPEND|os.O_WRONLY, 0)
+			must(err)
+			_, err = f.WriteString("frontend.enablePrincipalHeader:\n  - value: true\nfrontend.enablePrincipalPropagation:\n  - value: true\n")
+			must(err)
+			must(f.Close())
+		}
 		t.Setenv("DYNAMIC_CONFIG", config)
 		env, err := serverEnvironment()
 		must(err)
@@ -392,6 +399,7 @@ func TestWorkerRecovery(t *testing.T) {
 		}
 	}
 	wait("all targets closed", func() bool { return len(list()) == 0 })
+	var observed, absent, marked int
 	for i, x := range append(slices.Clone(m.Items), m.Control) {
 		it := cli.GetWorkflowHistory(ctx, x.W, x.R, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		var requests, closed int
@@ -399,6 +407,15 @@ func TestWorkerRecovery(t *testing.T) {
 			e, err := it.Next()
 			must(err)
 			if a := e.GetWorkflowExecutionCancelRequestedEventAttributes(); a != nil {
+				if os.Getenv("PRINCIPAL_PROBE") == "true" {
+					observed++
+					if e.GetPrincipal() == nil {
+						absent++
+					}
+					if len(e.Links) == 1 {
+						marked++
+					}
+				}
 				if a.Identity != "batch-canceler" || a.Cause != "batch" {
 					t.Fatalf("unexpected cancellation %v", a)
 				}
@@ -444,6 +461,14 @@ func TestWorkerRecovery(t *testing.T) {
 			t.Fatalf("ledger=%v result=%+v public=%v", final, result, desc)
 		}
 		t.Logf("first=%s mode=%s attempt=2 raw=%d attributed=%d control=0 independent=0 strict_count_pass=%t", first, mode, result.SuccessCount, len(final), result.SuccessCount == want)
+		if os.Getenv("PRINCIPAL_PROBE") == "true" {
+			if observed != 12 || absent != observed || marked != want {
+				t.Fatalf("reassess principal evidence: events=%d absent=%d linked=%d", observed, absent, marked)
+			}
+			// No event has a principal. None of the diagnostic link matches
+			// can be promoted to authenticated credits.
+			t.Logf("principal probe linked=%d events=%d absent=%d authenticated_credits=0", marked, observed, absent)
+		}
 		return
 	}
 	if len(final) != 11 || final[m.Control] {

@@ -2,6 +2,10 @@ name: Live Worker and batch coordinator recovery
 on:
   workflow_dispatch:
     inputs:
+      principal_probe:
+        description: Check public cancellation principals in the unauthenticated linked fixture
+        type: boolean
+        default: false
       linked:
         description: Compare public cancellation links with and without a competing caller
         type: boolean
@@ -76,7 +80,8 @@ jobs:
         working-directory: evals
         env:
           CONVERSION: ${{ inputs.conversion }}
-          LINKED: ${{ inputs.linked }}
+          LINKED: ${{ inputs.linked || inputs.principal_probe }}
+          PRINCIPAL_PROBE: ${{ inputs.principal_probe }}
         run: |
           set -euo pipefail
           failed=0
@@ -94,6 +99,9 @@ jobs:
                 expected=11
                 if [[ "$mode" == compete ]]; then expected=10; fi
                 grep -E "first=$first mode=$mode attempt=2 raw=[0-9]+ attributed=$expected control=0 independent=0" "$RUNNER_TEMP/$first.log" || failed=1
+                if [[ "$PRINCIPAL_PROBE" == true ]]; then
+                  grep -F "principal probe linked=$expected events=12 absent=12 authenticated_credits=0" "$RUNNER_TEMP/$first.log" || failed=1
+                fi
               elif [[ "$mode" == query ]]; then
                 grep -F "first=$first attempt=2 raw=" "$RUNNER_TEMP/$first.log" || failed=1
               else
