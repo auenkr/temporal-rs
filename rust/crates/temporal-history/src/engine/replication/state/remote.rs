@@ -1138,7 +1138,11 @@ impl WorkflowApi {
             }
             let invalid = || Error::invalid_argument("invalid pending activity evidence");
             let count = snapshot.activity_infos.len() as i64;
-            let expected_count = if cancel_activity { 1 } else { last.event_id - 5 };
+            let expected_count = if cancel_activity {
+                1
+            } else {
+                last.event_id - 5
+            };
             if info.activity_count != count || count != expected_count {
                 return Err(invalid());
             }
