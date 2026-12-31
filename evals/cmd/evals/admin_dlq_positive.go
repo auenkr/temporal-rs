@@ -179,6 +179,46 @@ func (fixture adminDLQFixture) positives(ctx context.Context, phase string) erro
 	return nil
 }
 
+// On a quiescent fixture only, inventory the hidden prefix separately from
+// the fresh Admin listing. Never use this inventory to decide what to apply.
+func (fixture adminDLQFixture) auditRefill(ctx context.Context, visible, stored []*replication.ReplicationTask) error {
+	_, ack, err := fixture.stored(ctx)
+	if err != nil {
+		return err
+	}
+	var inventory []*replication.ReplicationTask
+	var token []byte
+	for {
+		tasks, next, err := fixture.queue.GetMessagesFromDLQ(ctx, noAck, ack, 1, token)
+		if err != nil {
+			return err
+		}
+		inventory = append(inventory, tasks...)
+		if len(next) == 0 {
+			break
+		}
+		if len(tasks) != 1 || len(inventory) > len(stored) {
+			return fmt.Errorf("hidden pagination failed to advance at ack %d", ack)
+		}
+		token = next
+	}
+	for _, task := range inventory {
+		if task.SourceTaskId > ack {
+			return fmt.Errorf("ID %d above hidden bound %d", task.SourceTaskId, ack)
+		}
+	}
+	inventory = append(inventory, visible...)
+	if len(inventory) != len(stored) {
+		return fmt.Errorf("inventory size %d, stored %d", len(inventory), len(stored))
+	}
+	for i, task := range inventory {
+		if !proto.Equal(task, stored[i]) {
+			return fmt.Errorf("inventory gap, duplicate or changed payload at index %d", i)
+		}
+	}
+	return nil
+}
+
 func adminDLQHandoffs(ctx context.Context, fixture adminDLQFixture) error {
 	const kind = server.DEAD_LETTER_QUEUE_TYPE_NAMESPACE
 	diagnostic, err := os.ReadFile("scripts/namespace-dlq-visibility.sql")
@@ -204,7 +244,7 @@ FROM queue_metadata JOIN queue USING (queue_type) WHERE queue_type = -1 ORDER BY
 		}
 		marker := "refill-" + uuid.NewString()
 		var original string
-		var cursor []byte
+		var cursor, preDrain []byte
 		for index, owner := range test.order {
 			label := fmt.Sprintf("dlq-%s-%s-%s-%d", test.operation, test.order[0], test.order[1], index)
 			binary := os.Getenv("GO_SERVER")
@@ -225,6 +265,11 @@ FROM queue_metadata JOIN queue USING (queue_type) WHERE queue_type = -1 ORDER BY
 				if err := fixture.seed(ctx, 2, ""); err != nil {
 					return err
 				}
+				before, readErr := client.GetDLQMessages(ctx, &admin.GetDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 2, MaximumPageSize: 1})
+				if readErr != nil || len(before.GetReplicationTasks()) != 1 || before.ReplicationTasks[0].SourceTaskId != 0 || len(before.NextPageToken) != 8 {
+					return fmt.Errorf("%s pre-drain page: %v, %v", label, before, readErr)
+				}
+				preDrain = before.NextPageToken
 				if test.operation == "purge" {
 					_, err = client.PurgeDLQMessages(ctx, &admin.PurgeDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 1})
 				} else {
@@ -247,6 +292,12 @@ FROM queue_metadata JOIN queue USING (queue_type) WHERE queue_type = -1 ORDER BY
 				if err != nil || original == "" {
 					return fmt.Errorf("%s missing refill snapshot: %v", label, err)
 				}
+			}
+			// Negative control. The saved token names the old ID 0, so it skips
+			// the new ID 0 even though its payload belongs to a different refill.
+			stale, err := client.GetDLQMessages(ctx, &admin.GetDLQMessagesRequest{Type: kind, InclusiveEndMessageId: 2, MaximumPageSize: 10, NextPageToken: preDrain})
+			if err != nil || len(stale.GetReplicationTasks()) != 2 || len(stale.NextPageToken) != 0 {
+				return fmt.Errorf("%s pre-drain cursor on refill: %v, %v", label, stale, err)
 			}
 			// A rejected cursor must leave the same refill available for a corrected read.
 			bad := []byte{0, 17, 255}
@@ -284,6 +335,15 @@ FROM queue_metadata JOIN queue USING (queue_type) WHERE queue_type = -1 ORDER BY
 			if err != nil || len(stored) != 3 {
 				return fmt.Errorf("%s physical rows=%d: %v", label, len(stored), err)
 			}
+			if err := fixture.auditRefill(ctx, page.ReplicationTasks, stored); err != nil {
+				return fmt.Errorf("%s inventory: %w", label, err)
+			}
+			for i, task := range stale.ReplicationTasks {
+				if !proto.Equal(task, stored[i+1]) {
+					return fmt.Errorf("%s stale cursor returned unexpected task at %d", label, i)
+				}
+			}
+			fmt.Printf("Admin %s stale=1,2 inventory=0,1,2\n", label)
 			for offset, task := range stored {
 				if task.SourceTaskId != int64(offset) || task.GetNamespaceTaskAttributes().GetInfo().GetDescription() != marker {
 					return fmt.Errorf("%s unexpected refill task %v", label, task)
