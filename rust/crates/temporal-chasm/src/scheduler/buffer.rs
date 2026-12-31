@@ -34,6 +34,10 @@ pub(super) fn fifo(s: &SchedulerState) -> bool {
     s.schedule_id.starts_with("chain-timers-all-")
 }
 
+pub(super) fn skip_overlap(s: &SchedulerState) -> bool {
+    s.schedule_id.starts_with("chain-timers-skip-")
+}
+
 pub(super) fn cancel_other(s: &SchedulerState) -> bool {
     s.schedule_id.starts_with("chain-timers-cancel-")
 }
@@ -94,6 +98,8 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     };
     let (policy, budget) = if fifo(s) {
         (ScheduleOverlapPolicy::BufferAll as i32, fifo_budget(s))
+    } else if skip_overlap(s) {
+        (ScheduleOverlapPolicy::Skip as i32, 2)
     } else if cancel_other(s) {
         (ScheduleOverlapPolicy::CancelOther as i32, 2)
     } else if terminate_other(s) {
@@ -138,10 +144,25 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
             times[0]
         }
         [only] if timers => time(only),
-        [leader, _, incoming] if timers && !cancel_other(s) && !terminate_other(s) && incoming.attempt == 0
+        [leader, _, incoming] if timers && !skip_overlap(s) && !cancel_other(s) && !terminate_other(s) && incoming.attempt == 0
             && incoming.run_id.is_empty() && incoming.start_time.is_none()
             && !incoming.has_callback && incoming.completed.is_none()
             && full_slot(&starts[..2], time(incoming)) => time(leader),
+        [left, right] if skip_overlap(s) => {
+            let (leader, next) = if time(left) < time(right) { (left, right) } else { (right, left) };
+            let skipped = s.info.as_ref().map(|info| info.overlap_skipped);
+            let intervals = match skipped {
+                Some(0) if leader.completed.is_none() && next.attempt == 0 => 1,
+                Some(1) if leader.completed.is_some() && next.attempt >= 0 => 2,
+                _ => return false,
+            };
+            if leader.attempt != 1 || leader.run_id.is_empty() || leader.start_time.is_none()
+                || time(next) - time(leader) != chrono::Duration::seconds(period * intervals)
+            {
+                return false;
+            }
+            time(leader)
+        }
         [left, right] if (time(left) - time(right)).abs() == chrono::Duration::seconds(period) => {
             time(left).min(time(right))
         }
