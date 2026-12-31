@@ -16,3 +16,7 @@ isolate handler classification from the network race. Live transport
 coverage is described in [History deadlines](frontend-gateway-history-query-deadline.md).
 The [newer sticky assignment guard](frontend-gateway-sticky-reassignment.md)
 is independent and remains in place.
+
+[Actions 52930136285](https://github.com/auenkr/temporal-rs/actions/runs/52930136285)
+passed at 9eee6bede. The Go suite ran TestQueryHistoryErrorAtDeadline,
+all six Rust query module tests passed and both formatting checks passed.
