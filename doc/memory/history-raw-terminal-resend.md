@@ -246,3 +246,37 @@ covering acknowledgement and verified all four original targets again on
 fresh streams after reconnect. The existing forward gap, linked history,
 mutable state, duplicate and reverse history assertions passed. Only the
 fixture creates workflows. The readiness check is read-only.
+
+## Unequal reverse readers
+
+[Focused run 53057115406](https://github.com/auenkr/temporal-rs/actions/runs/53057115406)
+at `a22a7bc3d` passed all four jobs. Select `unequal_readiness` in History
+early terminal resend to reproduce one direction with both Go and mixed
+owners. Counts run from standby to active after promotion. Each sequential
+owner had to acknowledge all four live pairs. The relay compares the actual
+server and client shard headers with pinned Go `common.MapShardID` in both
+directions. The Rust receiver opened the same pairs as Go and the Rust
+sender delivered the three healthy histories while holding 1→1.
+
+- `2to4` mapped 1→1, 2→2, 1→3, 2→4. Mixed 1→3 reached 3145788 while
+  1→1 remained at 3145774 against target 3145778. Sharing a source did
+  not allow the faster reader to satisfy the held reader. After release
+  1→1 reached 3145788. Go moved from 3145784 to 3145798 for 3145789.
+- `4to2` mapped 1→1, 2→2, 3→1, 4→2. Sharing destination 1 still requires
+  separate source rows. Mixed 1→1 moved from 3145759 to 3145766 for
+  3145764. Go moved from 3145830 to 3145836 for 3145835.
+
+Each sample reads one PostgreSQL snapshot of the reverse source rows,
+queue 3, reader `(1 << 32) | destinationShard` for active cluster ID 1.
+Exactly one scope is required. Missing readers and multiple scopes fail
+closed. Tiered and split predicate scopes are outside this proof. For each
+pair the eval separately zeroes its persisted position and marks its stream
+stale on copies of a covering observation. Both controls reject readiness
+without touching storage. Stopping the relay also invalidated the real
+covering 1→1 stream. A fresh relay covered all original targets in every job.
+
+Counts must be positive and one must divide the other. For example 3→4
+is unsupported and must be excluded before calling the mapping helpers.
+The four-slot fixture covers 4→4, 2→4 and 4→2 only. The larger shard ID
+indexes each pair and determines the workflow hash bucket. The check is
+read-only and scoped to the observed tasks, with no global cutover guarantee.
