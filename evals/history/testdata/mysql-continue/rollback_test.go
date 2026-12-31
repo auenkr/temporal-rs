@@ -209,11 +209,7 @@ func commitRecovery(t *testing.T, db *sql.DB, store, aborted p.ExecutionStore,
 			_, err := db.ExecContext(ctx, storeQuery(db, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')"), shard, []byte{0})
 			require.NoError(t, err)
 			req := seed(shard, 10, 0)
-			req.UpdateWorkflowMutation.DBRecordVersion = 2
-			req.UpdateWorkflowMutation.UpsertSignalRequestedIDs = map[string]struct{}{"recovered": {}}
-			req.UpdateWorkflowMutation.Tasks = map[tasks.Category][]p.InternalHistoryTask{tasks.CategoryReplication: {{
-				Key: tasks.NewImmediateKey(42), Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{42}},
-			}}}
+			addUpdateEffects(req)
 			if base == 170 {
 				req.NewWorkflowSnapshot, req.NewWorkflowNewEvents = nil, nil
 			}
@@ -259,5 +255,79 @@ func commitRecovery(t *testing.T, db *sql.DB, store, aborted p.ExecutionStore,
 			}
 			t.Logf("shard=%d mixed retry after commit failure matched single Go write", shard)
 		}
+	}
+}
+
+func addUpdateEffects(req *p.InternalUpdateWorkflowExecutionRequest) {
+	req.UpdateWorkflowMutation.DBRecordVersion = 2
+	req.UpdateWorkflowMutation.UpsertSignalRequestedIDs = map[string]struct{}{"recovered": {}}
+	req.UpdateWorkflowMutation.Tasks = map[tasks.Category][]p.InternalHistoryTask{tasks.CategoryReplication: {{
+		Key: tasks.NewImmediateKey(42), Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{42}},
+	}}}
+}
+
+func lostUpdate(t *testing.T, db *sql.DB, store, lost p.ExecutionStore,
+	seed func(int32, int64, int64) *p.InternalUpdateWorkflowExecutionRequest,
+) {
+	ctx := t.Context()
+	serializer := serialization.NewSerializer()
+	var oracle []byte
+	for shard := int32(190); shard <= 193; shard++ {
+		_, err := db.ExecContext(ctx, storeQuery(db, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')"), shard, []byte{0})
+		require.NoError(t, err)
+		req := seed(shard, 10, 0)
+		addUpdateEffects(req)
+		req.NewWorkflowSnapshot, req.NewWorkflowNewEvents = nil, nil
+		m := &req.UpdateWorkflowMutation
+		m.ExecutionState.State = enums.WORKFLOW_EXECUTION_STATE_RUNNING
+		m.ExecutionStateBlob, err = serializer.WorkflowExecutionStateToBlob(m.ExecutionState)
+		require.NoError(t, err)
+		if shard == 190 {
+			require.NoError(t, store.UpdateWorkflowExecution(ctx, req))
+			continue
+		}
+		check := func() {
+			compare(t, db, 190, shard, false)
+			for _, table := range []string{"history_node", "signals_requested_sets", "replication_tasks"} {
+				rows := readRows(t, db, table, shard)
+				require.Len(t, rows, 1)
+				require.Equal(t, readRows(t, db, table, 190), rows)
+			}
+		}
+		runRust := func() {
+			require.NoError(t, os.WriteFile(marker(shard, "start"), nil, 0600))
+			awaitFile(t, shard, "done")
+		}
+		if shard == 193 {
+			runRust()
+		} else {
+			err := lost.UpdateWorkflowExecution(ctx, req)
+			require.ErrorAs(t, err, new(*serviceerror.Unavailable))
+			require.ErrorContains(t, err, "lost Continue-As-New reply")
+		}
+		check()
+		_, err = db.ExecContext(ctx, storeQuery(db, "UPDATE shards SET range_id=11 WHERE shard_id=? AND range_id=10"), shard)
+		require.NoError(t, err)
+		if shard == 192 {
+			runRust()
+			actual, err := os.ReadFile(marker(shard, "json"))
+			require.NoError(t, err)
+			require.JSONEq(t, string(oracle), string(actual))
+		} else {
+			req.RangeID = 11
+			var conflict *p.WorkflowConditionFailedError
+			require.ErrorAs(t, store.UpdateWorkflowExecution(ctx, req), &conflict)
+			require.EqualValues(t, 7, conflict.NextEventID)
+			require.EqualValues(t, 2, conflict.DBRecordVersion)
+			actual, err := json.Marshal([]any{conflict.Msg, conflict.NextEventID, conflict.DBRecordVersion})
+			require.NoError(t, err)
+			if shard == 191 {
+				oracle = actual
+			} else {
+				require.JSONEq(t, string(oracle), string(actual))
+			}
+		}
+		check()
+		t.Logf("ordinary lost reply shard=%d preserved single Go write, replay=%s", shard, oracle)
 	}
 }

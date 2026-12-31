@@ -945,4 +945,36 @@ async fn sql_conflict_rollback() {
         }
         std::fs::write(gate.with_extension("done"), []).unwrap();
     }
+    for shard in [192, 193] {
+        let gate = dir.join(shard.to_string());
+        wait_for_gate(&gate.with_extension("start")).await;
+        let retry = shard == 192;
+        let (_, create, mut request) = continue_fixture(shard, if retry { 11 } else { 10 }, 0);
+        request.new_workflow_snapshot = None;
+        request.new_workflow_new_events.clear();
+        let mutation = &mut request.update_workflow_mutation;
+        mutation.execution_state = create.new_workflow_snapshot.execution_state;
+        mutation.upsert_signal_requested_ids.insert("recovered".into());
+        mutation.tasks = task(42);
+        let update = store.update_workflow_execution(&request);
+        if retry {
+            let error = update.await.unwrap_err();
+            let PersistenceError::WorkflowConditionFailed {
+                msg,
+                next_event_id,
+                db_record_version,
+            } = error else {
+                panic!("unexpected lost reply replay: {error:?}");
+            };
+            let actual = serde_json::json!([msg, next_event_id, db_record_version]);
+            std::fs::write(gate.with_extension("json"), actual.to_string()).unwrap();
+        } else {
+            let error = LOSE_CONTINUE_ACK.scope((), update).await.unwrap_err();
+            assert!(matches!(
+                error,
+                PersistenceError::Unavailable(ref msg) if msg.contains("lost Continue-As-New reply")
+            ));
+        }
+        std::fs::write(gate.with_extension("done"), []).unwrap();
+    }
 }

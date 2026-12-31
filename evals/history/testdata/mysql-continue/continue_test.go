@@ -116,6 +116,9 @@ func runWorkflowStore(t *testing.T, plugin string) {
 		aborted, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn, abortCommit: true}, logger, serializer)
 		require.NoError(t, err)
 		commitRecovery(t, db, store, aborted, seed)
+		lost, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn, loseAck: true}, logger, serializer)
+		require.NoError(t, err)
+		lostUpdate(t, db, store, lost, seed)
 		return
 	}
 	if os.Getenv("STALE_WRITES") == "true" {
