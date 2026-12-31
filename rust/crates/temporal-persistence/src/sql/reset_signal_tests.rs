@@ -728,7 +728,7 @@ async fn sql_stale_writes() {
     let store = SqlExecutionStore::new(connect(DbKind::Main, &cfg).await.unwrap());
     let dir = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap());
     std::fs::write(dir.join("stale.ready"), []).unwrap();
-    for shard in 90..=93 {
+    for shard in 90..=98 {
         let gate = dir.join(shard.to_string());
         wait_for_gate(&gate.with_extension("start")).await;
         let state = |name: &str| {
@@ -739,6 +739,20 @@ async fn sql_stale_writes() {
                 DataBlob::proto3(bytes)
             }
         };
+        if shard >= 94 {
+            // SQL conflicts take status from the column, so check the blob separately.
+            let blob = state("stored");
+            let decoded = crate::serialization::workflow_execution_state(&blob);
+            if shard == 98 {
+                assert!(decoded.is_err());
+            } else {
+                let decoded = decoded.unwrap();
+                assert_eq!(decoded.state, workflow_state::RUNNING);
+                assert_eq!(decoded.status, temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::ContinuedAsNew as i32);
+                assert_eq!(decoded.create_request_id, "Running");
+                assert_eq!(decoded.request_ids["WorkflowExecutionSignaled"].event_id, 17);
+            }
+        }
         let (_, _, mut update) = continue_fixture(shard, 10, 0);
         update.update_workflow_new_events.clear();
         update.new_workflow_new_events.clear();
@@ -754,12 +768,20 @@ async fn sql_stale_writes() {
         reset.execution_state = current.execution_state.clone();
         update.update_workflow_mutation = stale.clone();
         let mut results = Vec::new();
+        let outcome = |error| {
+            if shard == 98 {
+                assert!(matches!(error, PersistenceError::Unavailable(_)), "{error:?}");
+                serde_json::json!("Unavailable")
+            } else {
+                conflict_details(error)
+            }
+        };
         for mode in [UpdateWorkflowMode::UpdateCurrent, UpdateWorkflowMode::BypassCurrent] {
             update.mode = mode;
             if mode == UpdateWorkflowMode::BypassCurrent {
                 update.update_workflow_mutation = current.clone();
             }
-            results.push(conflict_details(store.update_workflow_execution(&update).await.unwrap_err()));
+            results.push(outcome(store.update_workflow_execution(&update).await.unwrap_err()));
         }
         // Without an explicit mutation the reset run must be current. With
         // one, its run ID takes precedence even when reset matches the pointer.
@@ -782,7 +804,7 @@ async fn sql_stale_writes() {
                 current_workflow_new_events: vec![],
             };
             let error = store.conflict_resolve_workflow_execution(&request).await.unwrap_err();
-            results.push(conflict_details(error));
+            results.push(outcome(error));
         }
         std::fs::write(gate.with_extension("json"), serde_json::to_vec(&results).unwrap()).unwrap();
         std::fs::write(gate.with_extension("done"), []).unwrap();
