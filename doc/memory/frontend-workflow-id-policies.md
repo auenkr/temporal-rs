@@ -622,3 +622,40 @@ Rust History job 164216458125 retained PID 18961 across Go Frontend
 Unavailable, left zero observed pending waits before restart and passed
 both outcomes, closed replay, history and execution-row checks. No
 production divergence was observed.
+
+## History loss after admission and before acceptance
+
+[Focused Actions 53034864041](https://github.com/auenkr/temporal-rs/actions/runs/53034864041)
+passed candidate `b50440056` through driver `5ac453074` on
+`wip/dec31-check-history-loss`. Go-first job 164219939981 replaced
+History 19428 → 19660 → 19820. Rust-first job 164219939580 used
+19926 → 20157 → 20294. Each job initiated through Go then Rust Frontend,
+switching History implementation on each loss. Both Frontends remained up.
+
+Use `EVALS_ADMITTED_HISTORY_LOSS=true` with the multi-operation wait
+probe and no other replacement mode. The [fixture](../../evals/cmd/evals/workflow_signal_mixed.go)
+requires disposable Actions PostgreSQL. Keep the worker stopped. Both
+listeners must see the same ADMITTED reference, two initial history
+events and no acceptance. Require one pending outcome wait, kill and
+reap History, verify the old PID is absent and wait for ring departure
+before starting its replacement. All interrupted calls returned Unavailable.
+The fixture also allows DeadlineExceeded at the 12-second request bound.
+Transport text varies by Frontend and is not compared.
+
+Both listeners returned NotFound for the volatile update after each
+replacement. The original workflow survived. [Retrying the same request](../../evals/cmd/evals/workflow_update_cancel.go)
+through the opposite listener restored the exact reference on the same
+run. Cancel that new wait before worker startup. The probe subtracts one
+entry for the reaped process because SIGKILL cannot emit a drop callback.
+The replacement must independently record one new entry and cancellation
+exit within five seconds, with no normal return. All four cases left zero
+observed replacement waits. This distinguishes process death from cleanup
+by a running server.
+
+The malformed retry left history unchanged. Corrected retries returned
+Started=false, original outcome 1 and matching replay after close. A
+distinct later update returned 2. Each ID had exactly one acceptance and
+one linked completion, with workflow result 2 and one completed PostgreSQL
+run. This covers loss before acceptance with no worker delivery. It does
+not establish exactly-once external side effects or failure before admission.
+No production code or guard changed.

@@ -77,8 +77,11 @@ give the evidence needed to close a gap. Priorities below are rollout recommenda
   Subsequent updates completed once.
 - [x] **Frontend process loss before acceptance.** [Four isolated replacements](frontend-workflow-id-policies.md#frontend-loss-after-admission-and-before-acceptance)
   preserved admission on the surviving listener. Waiters exited before
-  restart and retries attached without duplicating effects. History loss
-  and failure before admission remain unverified.
+  restart and retries attached without duplicating effects.
+- [x] **History loss before acceptance.** [Four cross-language replacements](frontend-workflow-id-policies.md#history-loss-after-admission-and-before-acceptance)
+  lost the volatile admission. The same request restored it on the original
+  run. Replacement waiters exited and each update completed once. Failure
+  before admission remains unverified.
 - [x] **Ordinary update cancellation.** [History wait probes](frontend-workflow-id-policies.md#ordinary-update-wait-cleanup)
   observed all eight pending waits exit before handler release across the
   four Frontend and History pairings. Original and subsequent updates completed.
