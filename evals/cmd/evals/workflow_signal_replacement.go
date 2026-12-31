@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -52,7 +53,16 @@ func signalReplacement(ctx context.Context, ns, impl string, loss *admissionLoss
 	}
 	defer reader.Close()
 	var replays []func(wf.WorkflowServiceClient) error
-	for _, indexed := range []bool{false, true} {
+	reset := os.Getenv("EVALS_RESET_REPLACEMENT") == "true"
+	cases := []bool{false, true}
+	if reset {
+		cases = nil
+		replays, err = lifecycleReplays(ctx, ns, api, wf.NewWorkflowServiceClient(reader), &observed)
+		if err != nil {
+			return err
+		}
+	}
+	for _, indexed := range cases {
 		id := "signal-loss-" + uuid.NewString()
 		current := &commonpb.WorkflowExecution{WorkflowId: id}
 		var runID string
@@ -162,6 +172,10 @@ func signalReplacement(ctx context.Context, ns, impl string, loss *admissionLoss
 				return fmt.Errorf("listener %s: %w", address, err)
 			}
 		}
+	}
+	if reset {
+		fmt.Printf("Lifecycle replacement frontend=%s losses=4 retries=8 cancellations=2 successors=2 duplicates=0\n", impl)
+		return nil
 	}
 	fmt.Printf("Signal replacement frontend=%s losses=6 retries=12 runs=2 signals=6 duplicates=0\n", impl)
 	return nil

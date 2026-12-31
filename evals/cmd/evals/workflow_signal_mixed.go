@@ -125,7 +125,7 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 			creators = []string{"race"}
 		}
 		var loss *admissionLoss
-		signalLoss := os.Getenv("EVALS_SIGNAL_REPLACEMENT") == "true"
+		signalLoss := os.Getenv("EVALS_SIGNAL_REPLACEMENT") == "true" || os.Getenv("EVALS_RESET_REPLACEMENT") == "true"
 		if signalLoss && (replace != nil || os.Getenv("EVALS_ADMITTED_FRONTEND_LOSS") == "true") {
 			return fmt.Errorf("signal replacement requires an isolated Frontend loss")
 		}
