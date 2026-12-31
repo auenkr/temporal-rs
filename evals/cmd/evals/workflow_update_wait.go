@@ -26,6 +26,14 @@ func observeUpdateWait(ctx context.Context, id string, expected int, canceled bo
 }
 
 func observeUpdateWaitAfterLoss(ctx context.Context, id string, expected int, canceled bool, reaped int) error {
+	exits := expected - 1
+	if canceled {
+		exits++
+	}
+	return observePendingWaits(ctx, id, expected, exits, reaped)
+}
+
+func observePendingWaits(ctx context.Context, id string, expected, wantExits, reaped int) error {
 	deadline, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
 	path := filepath.Join(os.Getenv("RUNNER_TEMP"), "update-waits.log")
@@ -40,15 +48,15 @@ func observeUpdateWaitAfterLoss(ctx context.Context, id string, expected int, ca
 		entries := strings.Count(trace, id+" enter\n") - reaped
 		exits := strings.Count(trace, id+" cancel\n")
 		returns := strings.Count(trace, id+" return\n")
-		if returns != 0 || entries > expected || exits > expected {
+		if returns != 0 || entries > expected || exits > wantExits {
 			return fmt.Errorf("unexpected waiter transition: %q", trace)
 		}
-		if entries == expected && ((!canceled && exits == expected-1) || (canceled && exits == expected)) {
+		if entries == expected && exits == wantExits {
 			return nil
 		}
 		select {
 		case <-deadline.Done():
-			return fmt.Errorf("waiter %s expected=%d canceled=%t trace=%q: %w", id, expected, canceled, trace, deadline.Err())
+			return fmt.Errorf("waiter %s expected=%d canceled=%d trace=%q: %w", id, expected, wantExits, trace, deadline.Err())
 		case <-tick.C:
 		}
 	}

@@ -154,8 +154,22 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 		return fmt.Errorf("unexpected cancellation barrier: %v", before)
 	}
 	probe := os.Getenv("EVALS_MULTI_WAITS") == "true"
+	paired := os.Getenv("EVALS_PAIRED_RETRY") == "true"
+	survivor := make(chan reply, 1)
+	if paired && (!probe || loss != nil || os.Getenv("EVALS_BEFORE_ADMISSION") != "true") {
+		return fmt.Errorf("paired retries require the post-replacement wait fixture")
+	}
 	if probe {
 		if err := observeUpdateWait(ctx, id, 1, false); err != nil {
+			return err
+		}
+	}
+	if paired {
+		go func() {
+			resp, err := second.ExecuteMultiOperation(ctx, proto.CloneOf(req))
+			survivor <- reply{resp, err}
+		}()
+		if err := observePendingWaits(ctx, id, 2, 0, 0); err != nil {
 			return err
 		}
 	}
@@ -185,7 +199,11 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 		return fmt.Errorf("expected %s RPC: %v %v", wantCode, lost.resp, lost.err)
 	}
 	if probe && !historyLoss {
-		if err := observeUpdateWait(ctx, id, 1, true); err != nil {
+		entries := 1
+		if paired {
+			entries++
+		}
+		if err := observePendingWaits(ctx, id, entries, 1, 0); err != nil {
 			return err
 		}
 	}
@@ -268,6 +286,16 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 		!proto.Equal(u.GetUpdateRef(), observed.UpdateRef) || u.GetOutcome() != nil {
 		return fmt.Errorf("corrected retry did not attach: %v", retry)
 	}
+	if paired {
+		if err := observePendingWaits(ctx, id, 2, 1, 0); err != nil {
+			return err
+		}
+		select {
+		case early := <-survivor:
+			return fmt.Errorf("survivor returned before release: %v %v", early.resp, early.err)
+		default:
+		}
+	}
 	if err := c.SignalWorkflow(ctx, run.WorkflowId, run.RunId, "release", true); err != nil {
 		return err
 	}
@@ -309,7 +337,17 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 				return fmt.Errorf("handler count=%d: %v", count, err)
 			}
 		}
-		resp, err := api.ExecuteMultiOperation(ctx, req)
+		var resp *wf.ExecuteMultiOperationResponse
+		if paired && i == 0 {
+			select {
+			case result := <-survivor:
+				resp, err = result.resp, result.err
+			case <-ctx.Done():
+				return fmt.Errorf("stranded surviving retry: %w", ctx.Err())
+			}
+		} else {
+			resp, err = api.ExecuteMultiOperation(ctx, req)
+		}
 		if err != nil || len(resp.GetResponses()) != 2 {
 			return fmt.Errorf("replay: %v %v", resp, err)
 		}

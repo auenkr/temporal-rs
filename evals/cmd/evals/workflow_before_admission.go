@@ -105,6 +105,12 @@ func verifyRecoveredWaits(id, impl string) error {
 	if canceled != 1 || entries != canceled+returns {
 		return fmt.Errorf("unbalanced recovery waits for %s: %q", id, trace)
 	}
+	if os.Getenv("EVALS_PAIRED_RETRY") == "true" {
+		if entries != 2 || returns != 1 {
+			return fmt.Errorf("unexpected paired retry waits: %q", trace)
+		}
+		fmt.Printf("Paired retry frontend=%s concurrent=2 canceled=1 completed=1 pending=0\n", impl)
+	}
 	fmt.Printf("Pre-admission retry frontend=%s initial_rows=0 completed=1 pending=0 entries=%d canceled=%d returns=%d\n", impl, entries, canceled, returns)
 	return nil
 }
