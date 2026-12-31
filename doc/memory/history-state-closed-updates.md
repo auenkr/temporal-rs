@@ -44,16 +44,31 @@ both deliveries. Owner, branch and history were preserved with one fetch.
 Rust rejected the stale acceptance batch before publication and on replay,
 and kept writes active-only. Unknown update IDs returned NotFound.
 
+## Accepted update interrupted by workflow completion
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-interrupted`.
+Pinned Go keeps the acceptance pointer at event 5 when the workflow closes
+in the accepting task (event 6, batch 4) or the next task (event 9, batch 8).
+Neither history contains an update completion. Go's workflow update registry
+aborts the accepted update when rebuilding a closed workflow. Polling reports
+COMPLETED with the non-retryable Server failure `AcceptedUpdateCompletedWorkflow`.
+Keep that synthesized outcome separate from the persisted acceptance.
+
+[Focused run 52924887973](https://github.com/auenkr/temporal-rs/actions/runs/52924887973)
+at `2c7485d8c` passed 27 Rust tests and all eight Go/Rust comparisons.
+The source and standby agreed on the failure. Duplicate delivery preserved
+ownership, branch, history and acceptance with one fetch. Rust rejected
+fabricated completion pointers before publication and on replay. Standby
+writes remained blocked and unknown IDs returned NotFound.
+
 ## Remaining recovery priorities
 
-1. Test an accepted update interrupted by closure before a worker response.
-   Do not manufacture a completion pointer.
-2. Multiple updates and linked runs. Test mixed outcomes, swapped pointers,
+1. Multiple updates and linked runs. Test mixed outcomes, swapped pointers,
    reused IDs and stale predecessors without changing the current owner.
-3. Reset admissions, callbacks and Nexus context. Go can omit the accepted
+2. Reset admissions, callbacks and Nexus context. Go can omit the accepted
    request after an admission event. Require that durable evidence before
    accepting a missing request or restoring callback state.
-4. Other guarded snapshot families include pending external cancellation
+3. Other guarded snapshot families include pending external cancellation
    requests, multiple or nested children and mixed pending work with updates.
    Keep buffered events, forks and transition-based recovery separate from
    this standalone single-branch case.
