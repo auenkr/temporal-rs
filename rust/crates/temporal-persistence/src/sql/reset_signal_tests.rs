@@ -1027,4 +1027,36 @@ async fn sql_conflict_rollback() {
         }
         std::fs::write(gate.with_extension("done"), []).unwrap();
     }
+    check_concrete_listing(store, &dir).await;
+}
+
+async fn check_concrete_listing(store: SqlExecutionStore, dir: &std::path::Path) {
+    use crate::manager::{Calls, ExecutionManager, ExecutionOptions, RetryPolicy};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::sync::Arc;
+
+    let store = Arc::new(store);
+    let manager = ExecutionManager::new(
+        store.clone(),
+        Calls::new(RetryPolicy::NEVER, None),
+        ExecutionOptions::default(),
+    );
+    for index in 230..240 {
+        let gate = dir.join(index.to_string());
+        wait_for_gate(&gate.with_extension("start")).await;
+        let input = std::fs::read(gate.with_extension("input")).unwrap();
+        let (shard, page_size, token): (i32, i32, Option<String>) =
+            serde_json::from_slice(&input).unwrap();
+        let page = PageRequest {
+            page_size,
+            next_page_token: STANDARD.decode(token.unwrap_or_default()).unwrap(),
+        };
+        let direct = store.list_concrete_executions(shard, &page).await.unwrap_err();
+        let managed = manager.list_concrete_executions(shard, &page).await.unwrap_err();
+        assert_eq!(direct.go_type_name(), managed.go_type_name());
+        assert_eq!(direct.to_string(), managed.to_string());
+        let actual = serde_json::json!([direct.go_type_name(), direct.to_string()]);
+        std::fs::write(gate.with_extension("json"), actual.to_string()).unwrap();
+        std::fs::write(gate.with_extension("done"), []).unwrap();
+    }
 }

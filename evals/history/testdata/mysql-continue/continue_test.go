@@ -123,6 +123,7 @@ func runWorkflowStore(t *testing.T, plugin string) {
 		interrupted, err := storeSQL.NewSQLExecutionStore(&gatedDB{DB: conn, abortDelete: true}, logger, serializer)
 		require.NoError(t, err)
 		deleteRecovery(t, db, store, interrupted, lost, seed)
+		listConcrete(t, db, store, p.NewExecutionManager(store, serializer, nil, logger, nil, nil))
 		return
 	}
 	if os.Getenv("STALE_WRITES") == "true" {
