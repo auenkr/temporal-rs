@@ -147,9 +147,7 @@ impl Components {
                     .value(namespace),
             )
         {
-            return Err(
-                "deployment registration requires revision 2 and 1-100 versions".into(),
-            );
+            return Err("deployment registration requires revision 2 and 1-100 versions".into());
         }
         self.bind_deployment(Deployment::Registration(matching))?;
         Ok(self)
@@ -317,8 +315,9 @@ impl NamespaceRuntime for Components {
                     use crate::deployment::workflow;
                     match &self.deployment {
                         Some(Deployment::Registration(matching)) if component == REGISTRATION => {
-                            let demotion = keys::MATCHING_ENABLE_WORKER_DEPLOYMENT_VERSION_DEMOTION_SIGNAL
-                                .get(&self.dependencies.config);
+                            let demotion =
+                                keys::MATCHING_ENABLE_WORKER_DEPLOYMENT_VERSION_DEMOTION_SIGNAL
+                                    .get(&self.dependencies.config);
                             if demotion.get() && !self.deployment_deletion {
                                 return Err(RuntimeError::Fatal(
                                     "signal demotion requires scoped deployment drainage".into(),

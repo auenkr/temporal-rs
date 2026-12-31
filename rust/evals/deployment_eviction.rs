@@ -6,6 +6,7 @@ async fn replay_eviction_histories() {
 
     let root = std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap());
     for owner in ["go", "rust"] {
+        let namespace = std::fs::read_to_string(root.join(format!("{owner}-go/namespace"))).unwrap();
         let demotion = std::env::var("DEPLOYMENT_DEMOTION").as_deref() == Ok("1");
         let count = if demotion { 2 } else if std::env::var("DEPLOYMENT_INTERRUPT").as_deref() == Ok("1") { 4 } else { 3 };
         for index in 0..count {
@@ -21,7 +22,7 @@ async fn replay_eviction_histories() {
             });
             temporal_workflow::replay(
                 Arc::new(registry),
-                "evals-deployment-replay",
+                &namespace,
                 WorkflowExecution {
                     workflow_id: if demotion && index == 1 {
                         "temporal-sys-worker-deployment-version:provider:build"

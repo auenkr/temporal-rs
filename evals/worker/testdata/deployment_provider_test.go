@@ -176,6 +176,7 @@ func TestDeploymentProvider(t *testing.T) {
 		t.Fatal("invalid worker")
 	}
 	target := "evals-deployment-" + uuid.NewString()
+	must(os.WriteFile(filepath.Join(os.Getenv("RESULTS"), "namespace"), []byte(target), 0600))
 	limit := 100
 	eviction := os.Getenv("DEPLOYMENT_EVICTION") == "1"
 	demotion := os.Getenv("DEPLOYMENT_DEMOTION") == "1"
