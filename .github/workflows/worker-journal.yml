@@ -85,11 +85,10 @@ jobs:
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 evals/batch_journal.rs
-          cat evals/batch_journal.rs
+          rustfmt --check --edition 2024 evals/batch_journal.rs
           cargo build --locked -p temporal-server --features worker-batch
           sha256sum "$RUST_SERVER" >> "$RESULTS/binaries.sha256"
-      - name: Run identical public cancellation jobs with only the system Worker changed
+      - name: Restart the journal-enabled Rust Worker against stock Go peers
         shell: bash
         run: |
           hostname > "$RESULTS/hostname.txt"

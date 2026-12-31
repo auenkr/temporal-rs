@@ -3,7 +3,9 @@ from stock_query_restart import edit, Path
 
 launcher = 'cmd/canary-cluster/main.go'
 edit(launcher, '"BATCH_GATE_DIR="+dir, "BATCH_GATE_NS="+ns', '"EVAL_BATCH_JOURNAL="+ns')
-edit(launcher, 'pid, err := c.CrashCanaryService("worker")', '''for {
+edit(launcher, 'pid, err := c.CrashCanaryService("worker")', '''deadline := time.Now().Add(15*time.Second)
+for {
+    if time.Now().After(deadline) {return fmt.Errorf("missing PostgreSQL barrier")}
     probe := exec.CommandContext(ctx,"psql","-h","127.0.0.1","-U","temporal","-d","canary_gggr","-Atc","SELECT count(*) FROM barrier")
     probe.Env = append(os.Environ(),"PGPASSWORD=temporal")
     result, err := probe.Output()
@@ -34,8 +36,9 @@ for old, new in [
     ('use std::sync::Arc;', 'mod journal;\nuse std::sync::Arc;'),
     ('struct Selection {', 'struct Selection {\n    durable: bool,'),
     ('let selection = Selection {', '''let selection = Selection {
-            durable: journal::enabled(&namespace, &context.info.workflow_execution.workflow_id)
-                && input.batch_type() == BatchOperationType::CancelWorkflow && admin.is_none() && !query.is_empty(),'''),
+            durable: admin.is_none() && !query.is_empty() && input.request.as_ref().is_some_and(|req|
+                journal::enabled(&namespace, &req.job_id) && matches!(req.operation.as_ref(),
+                    Some(temporal_proto::temporal::api::workflowservice::v1::start_batch_operation_request::Operation::CancellationOperation(_)))),'''),
     ('let list = async {', '''let incoming = token.clone();
         if selection.durable {
             if let Some(page) = journal::lookup(context, selection, number, &token).await? {return Ok(page)}
