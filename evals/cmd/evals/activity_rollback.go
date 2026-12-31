@@ -208,6 +208,9 @@ func (f *continuityFixture) finishRunningCancel(ctx context.Context, passive, ow
 			return fmt.Errorf("expected pending cancellation before restart: %v %v", pending, err)
 		}
 		f.canceledHistory = pending
+		cursor, cursorErr := reverseReaderNext(ctx)
+		fmt.Printf("before cancellation restart reverse reader=%d err=%v\n", cursor, cursorErr)
+		restart := time.Now()
 		if err := f.restartCancelOwner(ctx, owner); err != nil {
 			return err
 		}
@@ -219,6 +222,9 @@ func (f *continuityFixture) finishRunningCancel(ctx context.Context, passive, ow
 			return err
 		}
 		fmt.Println("repeat heartbeat saw cancellation before acknowledgment")
+		if err := waitForReplicationAcks(ctx, passive.name, restart, time.Time{}); err != nil {
+			return fmt.Errorf("reverse stream before worker acknowledgment: %w", err)
+		}
 	}
 	details := payloads.EncodeString("worker-canceled-" + a.execution.RunId)
 	if _, err := owner.workflow.RespondActivityTaskCanceled(ctx, &wf.RespondActivityTaskCanceledRequest{
