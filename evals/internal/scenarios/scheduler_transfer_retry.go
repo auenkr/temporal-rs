@@ -166,7 +166,8 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 		_, err := executionRows(ctx, ns, id, "", `CREATE TABLE eval_scheduler_grant (
 			slot integer PRIMARY KEY CHECK (slot=1), decision bytea NOT NULL, reserved text NOT NULL,
 			phase text NOT NULL CHECK (phase IN ('issued','claimed','rearmed','resumed')),
-			issuer bigint NOT NULL, holder bigint);`)
+			issuer bigint NOT NULL, holder bigint, winner integer,
+			epoch bigint NOT NULL DEFAULT 0, deadline timestamptz);`)
 		if err != nil {
 			return nil, err
 		}
@@ -250,6 +251,17 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 					count := 0
 					if committed {
 						count = 1
+						if err := eventually(ctx, 10*time.Second, func() error {
+							row, err := executionRows(ctx, ns, id, reserved, `SELECT count(*) FROM eval_scheduler_grant
+								WHERE reserved=:'rid' AND winner>0 AND holder=issuer AND phase='claimed'
+								AND epoch=1 AND deadline<=clock_timestamp();`)
+							if err != nil || row != "1" {
+								return fmt.Errorf("waiting for expired winning lease: %q %v", row, err)
+							}
+							return nil
+						}); err != nil {
+							return err
+						}
 						row, err := executionRows(ctx, ns, previous.WorkflowId, reserved, "SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid);")
 						if err != nil || row != "1" {
 							return fmt.Errorf("missing reserved execution %s: %q %v", reserved, row, err)
@@ -416,7 +428,11 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 		}
 	}
 	if postgres {
-		row, err := executionRows(ctx, ns, id, target, `SELECT issuer,holder FROM eval_scheduler_grant WHERE reserved=:'rid' AND phase='resumed' AND issuer<>holder;`)
+		query := `SELECT issuer,holder FROM eval_scheduler_grant WHERE reserved=:'rid' AND phase='resumed' AND issuer<>holder`
+		if committed {
+			query += ` AND epoch=2 AND winner>0`
+		}
+		row, err := executionRows(ctx, ns, id, target, query+";")
 		if err != nil || row != fmt.Sprintf("%d %d", issuer, recovery) {
 			return nil, fmt.Errorf("unexpected durable grant owners %q: %v", row, err)
 		}

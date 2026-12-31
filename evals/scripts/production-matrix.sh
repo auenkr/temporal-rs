@@ -134,6 +134,12 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
   run_candidate rust_history history
   if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_retry ]]; then
     if [[ ${SCHEDULER_FIRST_GRANT:-} == 1 ]]; then
+      if [[ ${SCHEDULER_CLAIM_COMMITTED:-} == 1 ]]; then
+        grep -rh '^scheduler lease ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-lease.txt" |
+          awk '$3 == "race" && $4 != $5 { race++; runs[$6]++ }
+               $3 == "fenced" && $4 != $5 { fenced++; runs[$6]++ }
+               END { exit (NR != 2 || race != 1 || fenced != 1 || length(runs) != 1) }'
+      fi
       if [[ ${SCHEDULER_CLAIM_RECOVERY:-} == 1 ]]; then
         if [[ ${SCHEDULER_CLAIM_ADVANCE:-} == 1 ]]; then
           grep -rh '^scheduler recovery versions ' "$RESULTS/rust_history-logs" |

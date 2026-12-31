@@ -67,11 +67,135 @@ pub(super) async fn load(expected: &str) -> Result<Grant> {
     Ok(grant)
 }
 
+async fn compete(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    bytes: &[u8],
+    run: &str,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "UPDATE eval_scheduler_grant SET phase='claimed', holder=$1, winner=pg_backend_pid(),
+         epoch=1, deadline=clock_timestamp()+interval '3 seconds'
+         WHERE slot=1 AND phase='issued' AND epoch=0 AND decision=$2 AND reserved=$3",
+    )
+    .bind(i64::from(std::process::id()))
+    .bind(bytes)
+    .bind(run)
+    .execute(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(result.rows_affected() == 1)
+}
+
+async fn race(grant: &Grant) -> Result<()> {
+    let mut left = connect().await?;
+    let mut right = connect().await?;
+    let mut first = left.begin().await.map_err(unavailable)?;
+    let mut second = right.begin().await.map_err(unavailable)?;
+    let observed = snapshot(&mut first).await?;
+    if observed.0 != *grant || observed.2 != "issued" || snapshot(&mut second).await? != observed {
+        return Err(Error::invalid_argument("inactive scheduler claim"));
+    }
+    let (one, two) = tokio::try_join!(
+        compete(first, &observed.1, &grant.target_run),
+        compete(second, &observed.1, &grant.target_run),
+    )?;
+    if one == two {
+        return Err(Error::internal("expected exactly one scheduler claimant"));
+    }
+    let loser = if one { &mut right } else { &mut left };
+    let loser_id: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *loser)
+        .await
+        .map_err(unavailable)?;
+    if confirm(loser, &observed.1, &grant.target_run, 1, i64::from(std::process::id()), loser_id).await? {
+        return Err(Error::internal("losing scheduler claimant confirmed"));
+    }
+    let winner: i32 = sqlx::query_scalar(
+        "SELECT winner FROM eval_scheduler_grant WHERE slot=1 AND deadline>clock_timestamp()",
+    )
+    .fetch_one(loser)
+    .await
+    .map_err(unavailable)?;
+    if winner == loser_id {
+        return Err(Error::internal("scheduler claimant identity mismatch"));
+    }
+    eprintln!("scheduler lease race {winner} {loser_id} {}", grant.target_run);
+    Ok(())
+}
+
+async fn confirm(
+    db: &mut PgConnection,
+    bytes: &[u8],
+    run: &str,
+    epoch: i64,
+    owner: i64,
+    winner: i32,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "UPDATE eval_scheduler_grant SET phase='resumed' WHERE slot=1 AND decision=$1
+         AND reserved=$2 AND epoch=$3 AND holder=$4 AND deadline > clock_timestamp()
+         AND winner=$5 AND phase IN ('claimed','rearmed')",
+    )
+    .bind(bytes)
+    .bind(run)
+    .bind(epoch)
+    .bind(owner)
+    .bind(winner)
+    .execute(db)
+    .await
+    .map_err(unavailable)?;
+    Ok(result.rows_affected() == 1)
+}
+
 pub(super) async fn advance(grant: &Grant, from: &str, to: &str) -> Result<()> {
     let mut db = connect().await?;
     let (stored, bytes, phase) = snapshot(&mut db).await?;
     if &stored != grant || phase != from {
         return Err(Error::invalid_argument("inactive scheduler claim"));
+    }
+    if committed_fixture() {
+        let owner = i64::from(std::process::id());
+        let winner: i32 = sqlx::query_scalar("SELECT winner FROM eval_scheduler_grant WHERE slot=1")
+            .fetch_one(&mut db)
+            .await
+            .map_err(unavailable)?;
+        if to == "resumed" {
+            if !confirm(&mut db, &bytes, &grant.target_run, 2, owner, winner).await? {
+                return Err(Error::invalid_argument("inactive scheduler claim"));
+            }
+            return Ok(());
+        }
+        let issuer: i64 = sqlx::query_scalar(
+            "SELECT issuer FROM eval_scheduler_grant WHERE slot=1 AND epoch=1
+             AND holder=issuer AND deadline <= clock_timestamp()",
+        )
+        .fetch_one(&mut db)
+        .await
+        .map_err(unavailable)?;
+        if confirm(&mut db, &bytes, &grant.target_run, 1, issuer, winner).await? {
+            return Err(Error::internal("expired scheduler confirmation accepted"));
+        }
+        let result = sqlx::query(
+            "UPDATE eval_scheduler_grant SET phase='rearmed', holder=$1, epoch=2,
+             deadline=clock_timestamp()+interval '30 seconds' WHERE slot=1 AND epoch=1
+             AND phase='claimed' AND issuer<>$1 AND deadline<=clock_timestamp()
+             AND decision=$2 AND reserved=$3",
+        )
+        .bind(owner)
+        .bind(&bytes)
+        .bind(&grant.target_run)
+        .execute(&mut db)
+        .await
+        .map_err(unavailable)?;
+        if result.rows_affected() != 1
+            || confirm(&mut db, &bytes, &grant.target_run, 1, owner, winner).await?
+            || confirm(&mut db, &bytes, &grant.target_run, 2, issuer, winner).await?
+        {
+            return Err(Error::internal("scheduler lease fencing failed"));
+        }
+        eprintln!("scheduler lease fenced {issuer} {owner} {}", grant.target_run);
+        return Ok(());
     }
     let updated = sqlx::query(
         "UPDATE eval_scheduler_grant SET phase = $1, holder = $2
@@ -102,9 +226,11 @@ pub(super) async fn claim(input: &api::StartWorkflowExecutionRequest) -> Result<
             return Err(Error::invalid_argument("missing committed scheduler target"));
         }
         advance(&grant, "rearmed", "resumed").await?;
+    } else if committed_fixture() {
+        race(&grant).await?;
     } else {
         advance(&grant, "issued", "claimed").await?;
-        if !committed_fixture() && std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("hold") {
+        if std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("hold") {
             std::future::pending::<()>().await;
         }
     }
