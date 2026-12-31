@@ -488,3 +488,35 @@ concurrent runs consumed exactly two actions, with token 3, zero remaining
 and no skips. The same two run IDs survived the exhausted boundary without
 duplicates. Rust restart changed PID 32369 → 33521. No runtime or guard
 changes were needed.
+
+## Production activation boundary: tracked starts
+
+Pinned Go resolves an unspecified policy to SKIP
+(`go/chasm/lib/scheduler/internal/overlap.go`, ResolveOverlapPolicy).
+ALLOW_ALL is not a substitute: it omits completion callbacks. Production
+CreateSchedule in `temporal-history/src/handler/scheduler.rs` requires
+`active::fresh`, whose period validator accepts only ALLOW_ALL. The mixed
+SKIP eval uses migration plus eval-scheduler-chain, not public creation.
+
+One transport dependency is removed: tracked scheduler.execute **transfers**
+now use the WorkflowService injected by History's transfer executor and the
+same start RPC helper as ALLOW_ALL. The separate outbound fixture still uses
+its fixed destination. Namespace and queue restrictions, empty-run rejection,
+ownership fences and revalidation of the exact request remain in place.
+
+Do not enable tracked production schedules by changing the policy predicate.
+The production dispatcher still rejects tracked transfers. New internal
+callback registration in mutable_state/chasm.rs requires eval-scheduler-start;
+callbacks/mutation.rs gates automatic token handling on eval-scheduler-delivery.
+The chain path validates fixture-specific shapes and lacks general tracked
+start retry/outcome handling. Activation needs trusted registration and
+delivery, durable tracked retries and non-fixture selection together. The
+separate UserTimer write failure in run 52889510983 also rules out claiming
+general workflow support from the short completion fixtures.
+
+[Focused run 52918979743](https://github.com/auenkr/temporal-rs/actions/runs/52918979743)
+passed at `27f2019d9`. The configured Frontend log in 06-history-rust.log
+matched the Go→Rust tick-3 run `8bb2eeb9-1c48-4a22-960a-251c88307334`;
+07-history-rust.log matched the Rust→Go leader
+`a4b61bf7-7d02-45e1-8980-f9ca261d91a0`. Both matched Go→Go: one skip,
+one action left at tick 2, exactly two runs and zero budget through tick 4.
