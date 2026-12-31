@@ -39,22 +39,33 @@ text = text.replace(before, r'''
     }
 ''' + before)
 replacement = out / 'scheduler-invoker.go'
+record = 'newlyStarted, droppedDuplicates, latestStartTime, startOnlyActions := i.recordExecuteResult(ctx, &result)'
+assert text.count(record) == 1
+text = text.replace(anchor, 'recorded, _ := ctx.Value("eval-scheduler-recorded").(*bool)\n' + anchor)
+text = text.replace(record, record + '''
+            if recorded != nil && newlyStarted == 1 { *recorded = true }
+''')
 replacement.write_text(text)
 replacements = {str(source): str(replacement)}
 
 # Lose the queue acknowledgment only after the actual Go handler returns.
-# The recovery process must see the stale-task error from CHASM itself.
+# History converts CHASM NotFound errors to the scheduler display name.
 executor = pathlib.Path('service/history/transfer_queue_active_task_executor.go').resolve()
 transfer = executor.read_text()
 call = 'err = t.executeChasmSideEffectTransferTask(ctx, task)'
 assert transfer.count(call) == 1
-transfer = transfer.replace('import (', 'import (\n\t"os"', 1).replace(call, call + r'''
+transfer = transfer.replace('import (', 'import (\n\t"os"', 1).replace(call, r'''
+        var recorded bool
+        if os.Getenv("EVALS_SCHEDULER_QUEUE") == "hold:"+task.RunID {
+            ctx = context.WithValue(ctx, "eval-scheduler-recorded", &recorded)
+        }
+''' + call + r'''
         if probe := os.Getenv("EVALS_SCHEDULER_QUEUE"); probe != "" && task.Info.GetTypeId() == chasm.GenerateTypeID("scheduler.execute") {
             var missing *serviceerror.NotFound
-            stale := errors.As(err, &missing) && missing.Error() == "task is no longer valid"
+            stale := errors.As(err, &missing) && missing.Error() == "scheduler not found for ID: "+task.WorkflowID
             fmt.Fprintf(os.Stderr, "scheduler queue result %s %d %d %v\n", task.RunID, task.TaskID, task.Attempt, err)
-            if probe == "hold:"+task.RunID && (err == nil || stale) {
-                if err == nil {
+            if probe == "hold:"+task.RunID && ((err == nil && recorded) || stale) {
+                if err == nil && recorded {
                     fmt.Fprintf(os.Stderr, "scheduler queue hold %s %d %d\n", task.RunID, task.TaskID, task.Attempt)
                 }
                 err = serviceerror.NewUnavailable("injected lost scheduler queue acknowledgment")
