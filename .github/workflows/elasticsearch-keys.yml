@@ -27,10 +27,20 @@ jobs:
       - name: Format focused sources and prepare comparison
         run: |
           mkdir results
-          gofmt -w evals/visibility/{bulk,acks,lifecycle}.go.inc
+          gofmt -w evals/visibility/{bulk,acks,lifecycle,http}.go.inc
           cd rust
-          rustfmt --edition 2024 evals/elasticsearch_{bulk,acks,lifecycle}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
+          rustfmt --edition 2024 evals/elasticsearch_{bulk,acks,lifecycle,http}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
           git diff -- . ../evals > ../results/format.patch
+      - name: Build isolated Rust HTTP client for the Go loopback fixture
+        working-directory: rust
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          dir=crates/temporal-persistence-visibility/examples
+          mkdir -p "$dir"
+          cp evals/elasticsearch_http.rs "$dir/"
+          cargo build --locked -p temporal-persistence-visibility --example elasticsearch_http
       - name: Capture pinned Go processor requests
         working-directory: go
         run: |
@@ -38,9 +48,11 @@ jobs:
           cp ../evals/visibility/bulk.go.inc "$pkg/bulk_eval_test.go"
           cp ../evals/visibility/acks.go.inc "$pkg/acks_eval_test.go"
           cp ../evals/visibility/lifecycle.go.inc "$pkg/lifecycle_eval_test.go"
+          cp ../evals/visibility/http.go.inc "$pkg/http_eval_test.go"
+          export RUST_HTTP_EVAL="$GITHUB_WORKSPACE/rust/target/debug/examples/elasticsearch_http"
           export LIFECYCLE_OUTPUT="$GITHUB_WORKSPACE/results/go-lifecycle.txt"
           export ACK_INPUT="$GITHUB_WORKSPACE/evals/visibility/acks.json" ACK_OUTPUT="$GITHUB_WORKSPACE/results/go-acks.txt"
-          BULK_OUTPUT="$GITHUB_WORKSPACE/results/go.jsonl" go test -timeout 90s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^Test(ESVisibilitySuite|ElasticsearchProcessorSuite|VisibilityLifecycle)$/^Test(Bulk|Ack)Parity$' "./$pkg"
+          BULK_OUTPUT="$GITHUB_WORKSPACE/results/go.jsonl" go test -timeout 180s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v -run '^Test(ESVisibilitySuite|ElasticsearchProcessorSuite|VisibilityLifecycle|VisibilityHTTP)$/^Test(Bulk|Ack)Parity$' "./$pkg"
           test -s ../results/go.jsonl
       - name: Construct Rust bulk requests
         if: success() || failure()

@@ -1,0 +1,125 @@
+//! Elasticsearch v7 bulk wire format and whole-call retries.
+
+use std::{io::Write, time::Duration};
+
+use async_trait::async_trait;
+use flate2::{Compression, write::GzEncoder};
+use reqwest::{Client, Url, header};
+use serde_json::json;
+use temporal_common::go;
+
+use super::{BulkRequest, BulkResponse, BulkTransport};
+
+impl BulkRequest {
+    /// The v7 client uses an optional pointer for index versions and omits
+    /// zero-valued delete versions. A delete has no second line.
+    pub(super) fn ndjson(&self) -> Vec<u8> {
+        let mut metadata = serde_json::Map::new();
+        if !self.index.is_empty() {
+            metadata.insert("_index".into(), json!(self.index));
+        }
+        if !self.id.is_empty() {
+            metadata.insert("_id".into(), json!(self.id));
+        }
+        if self.document.is_some() || self.version != 0 {
+            metadata.insert("version".into(), json!(self.version));
+        }
+        metadata.insert("version_type".into(), json!("external"));
+        let action = if self.document.is_some() { "index" } else { "delete" };
+        let mut bytes = go::json::to_vec(&json!({(action): metadata})).expect("JSON metadata");
+        bytes.push(b'\n');
+        if let Some(doc) = &self.document {
+            bytes.extend(go::json::to_vec(doc).expect("JSON document"));
+            bytes.push(b'\n');
+        }
+        bytes
+    }
+}
+
+/// A single configured Elasticsearch endpoint. The supplied HTTP client owns
+/// connection pooling, TLS and timeouts. Use a client with redirects disabled.
+pub struct HttpBulkTransport {
+    client: Client,
+    endpoint: Url,
+    gzip: bool,
+    auth: Option<(String, String)>,
+}
+
+impl HttpBulkTransport {
+    pub fn new(client: Client, mut base: Url, gzip: bool) -> Self {
+        let path = format!("{}/_bulk", base.path().trim_end_matches('/'));
+        base.set_path(&path);
+        base.set_query(None);
+        base.set_fragment(None);
+        Self { client, endpoint: base, gzip, auth: None }
+    }
+
+    pub fn basic_auth(mut self, username: String, password: String) -> Self {
+        self.auth = (!username.is_empty() || !password.is_empty()).then_some((username, password));
+        self
+    }
+
+    async fn call(&self, body: &[u8]) -> Option<BulkResponse> {
+        let mut attempt = 1;
+        loop {
+            let mut request = self.client.post(self.endpoint.clone())
+                .header(header::CONTENT_TYPE, "application/x-ndjson")
+                .body(body.to_vec());
+            if let Some((user, password)) = &self.auth {
+                request = request.basic_auth(user, Some(password));
+            }
+            if self.gzip {
+                request = request.header(header::CONTENT_ENCODING, "gzip")
+                    .header(header::VARY, "Accept-Encoding");
+            }
+            match request.send().await {
+                Ok(response) => {
+                    if !response.status().is_success() {
+                        return None;
+                    }
+                    return serde_json::from_slice(&response.bytes().await.ok()?).ok();
+                }
+                Err(e) if e.is_timeout() || e.is_builder() => return None,
+                Err(_) => {
+                    // Temporal's v7 HTTP client has a separate connection retrier.
+                    let delay = backoff(128, 513, attempt)?;
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+}
+
+// olivere/elastic v7.0.32 starts at retry 1 and stops when the jittered
+// interval reaches the ceiling, rather than sleeping at the ceiling.
+fn backoff(initial: u64, ceiling: u64, attempt: u32) -> Option<Duration> {
+    let floor = initial << attempt;
+    let millis = rand::random_range(floor..2 * floor);
+    (millis < ceiling).then(|| Duration::from_millis(millis))
+}
+
+#[async_trait]
+impl BulkTransport for HttpBulkTransport {
+    async fn submit(&self, batch: &[BulkRequest]) -> Option<BulkResponse> {
+        if batch.is_empty() {
+            return None;
+        }
+        let mut body = batch.iter().flat_map(BulkRequest::ndjson).collect::<Vec<_>>();
+        if self.gzip {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&body).ok()?;
+            body = encoder.finish().ok()?;
+        }
+        let mut attempt = 1;
+        loop {
+            if let Some(response) = self.call(&body).await {
+                // Even errors:true is a completed bulk. History retries failed items.
+                return Some(response);
+            }
+            let delay = backoff(200, 10_000, attempt)?;
+            tokio::time::sleep(delay).await;
+            attempt += 1;
+        }
+    }
+}

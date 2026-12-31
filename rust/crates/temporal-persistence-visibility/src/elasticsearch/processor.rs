@@ -4,7 +4,6 @@
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use serde_json::json;
 use temporal_persistence::{PersistenceError, Result};
 use tokio::{
     sync::{Mutex, mpsc, oneshot},
@@ -200,7 +199,7 @@ async fn worker(
         match command {
             Some(Some(Command::Add(request))) => {
                 if config.bytes.is_some() {
-                    bytes += estimated_size(&request);
+                    bytes += request.ndjson().len();
                 }
                 batch.push(request);
                 if !config.actions.is_some_and(|n| batch.len() >= n.get())
@@ -228,20 +227,3 @@ async fn worker(
     }
 }
 
-fn estimated_size(request: &BulkRequest) -> usize {
-    let operation = if request.document.is_some() {
-        "index"
-    } else {
-        "delete"
-    };
-    let header = json!({(operation): {
-        "_index": request.index, "_id": request.id,
-        "version": request.version, "version_type": "external"
-    }});
-    header.to_string().len()
-        + 1
-        + request
-            .document
-            .as_ref()
-            .map_or(0, |doc| json!(doc).to_string().len() + 1)
-}

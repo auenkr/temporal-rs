@@ -12,6 +12,7 @@ use super::BulkRequest;
 #[derive(Debug, Deserialize)]
 pub struct BulkResponse {
     // Each operation (index, delete, ...) wraps one response item.
+    #[serde(default)]
     items: Vec<HashMap<String, Item>>,
 }
 

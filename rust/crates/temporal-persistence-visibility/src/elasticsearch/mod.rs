@@ -1,12 +1,14 @@
 //! Elasticsearch visibility writes and bulk processor lifecycle.
 
 mod ack;
+mod http;
 mod keys;
 mod processor;
 
 pub use processor::{BulkProcessor, BulkTransport, ProcessorConfig};
 
 pub use ack::{Acknowledgement, BulkResponse, PendingWrites};
+pub use http::HttpBulkTransport;
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub use keys::{document_id, visibility_task_key};
 use serde_json::{Map, Value, json};
