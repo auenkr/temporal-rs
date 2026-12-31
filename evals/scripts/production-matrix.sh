@@ -132,6 +132,21 @@ if [[ ${EVALS_SCENARIO:-} == history_eager_lost_combined ]]; then
 fi
 if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == scheduler_transfer_retry || ${EVALS_SCENARIO:-} == scheduler_predispatch || ${EVALS_SCENARIO:-} == scheduler_pending_patch || ${EVALS_SCENARIO:-} == scheduler_timer_cancel_restart || ${EVALS_SCENARIO:-} == scheduler_timer_cancel_pending || ${EVALS_SCENARIO:-} == scheduler_timer_terminate || ${EVALS_SCENARIO:-} == scheduler_timer_terminate_restart || ${EVALS_SCENARIO:-} == scheduler_timer_skip || ${EVALS_SCENARIO:-} == scheduler_delivery_retry || ${EVALS_SCENARIO:-} == scheduler_delivery_lost_ack || ${EVALS_SCENARIO:-} == scheduler_delivery_terminal || ${EVALS_SCENARIO:-} == scheduler_delivery_repeated || ${EVALS_SCENARIO:-} == scheduler_timer_allow_all || ${EVALS_SCENARIO:-} == scheduler_timer_cancel || ${EVALS_SCENARIO:-} == scheduler_timer_all_mixed || ${EVALS_SCENARIO:-} == scheduler_timer_all_limited || ${EVALS_SCENARIO:-} == scheduler_timer_all || ${EVALS_SCENARIO:-} == scheduler_timer_queued || ${EVALS_SCENARIO:-} == scheduler_timer_full || ${EVALS_SCENARIO:-} == scheduler_timer_overlap || ${EVALS_SCENARIO:-} == scheduler_timer_restart || ${EVALS_SCENARIO:-} == scheduler_pending_timers || ${EVALS_SCENARIO:-} == scheduler_pending_hourly || ${EVALS_SCENARIO:-} == scheduler_pending_due || ${EVALS_SCENARIO:-} == scheduler_pending_budget || ${EVALS_SCENARIO:-} == history_eager_lost || ${EVALS_SCENARIO:-} == history_eager_lost_swap || ${EVALS_SCENARIO:-} == history_eager_lost_cancel || ${EVALS_SCENARIO:-} == history_eager_completion_loss || ${EVALS_SCENARIO:-} == history_eager_failure_loss || ${EVALS_SCENARIO:-} == history_eager_cancel || ${EVALS_SCENARIO:-} == history_activity_by_id || ${EVALS_SCENARIO:-} == history_activity_terminal || ${EVALS_SCENARIO:-} == history_activity_force || ${EVALS_SCENARIO:-} == history_activity_start || ${EVALS_SCENARIO:-} == nexus_backoff || ${EVALS_SCENARIO:-} == nexus_overdue || ${EVALS_SCENARIO:-} == nexus_cancel_pending || ${EVALS_SCENARIO:-} == nexus_cancel_swap ]]; then
   run_candidate rust_history history
+  if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_retry ]]; then
+    # Both Rust owners must send from a fresh record and reject the same
+    # transfer after committing backoff. Log files may arrive out of order.
+    grep -rh 'scheduler source ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-source.txt" |
+      awk '/scheduler source/ {
+        if (NF != 7 || ($6 != 2 && $6 != 3)) bad = 1
+        ids[$4, $5]++
+        if ($3 == "bound") bound[$6] = $7
+        if ($3 == "revoked") revoked[$6] = $7
+      } END {
+        exit (bad || NR != 4 || length(ids) != 1 ||
+          bound[2] <= 0 || revoked[2] <= bound[2] ||
+          bound[3] <= revoked[2] || revoked[3] <= bound[3])
+      }'
+  fi
   if [[ ${EVALS_SCENARIO:-} == scheduler_timer_queued ]]; then
     # One Rust leader and one Rust replacement across the two owner pairs.
     # A blocked sender may see its transfer more than once.

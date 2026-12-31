@@ -615,6 +615,49 @@ impl WorkflowApi {
             .await
     }
 
+    // Rebuild from storage after dropping the queue lease. This is a source
+    // check only. The snapshot cannot authorize a later target-shard write.
+    #[cfg(feature = "eval-scheduler-chain")]
+    async fn persisted_scheduler_start(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        key: &WorkflowKey,
+        queued: &crate::tasks::Chasm,
+        request: &public::StartWorkflowExecutionRequest,
+        attempt: i64,
+    ) -> Result<(i64, Option<public::StartWorkflowExecutionRequest>)> {
+        let mut lookup = WorkflowKeyRequest {
+            namespace_id: key.namespace_id.clone(),
+            workflow_id: key.workflow_id.clone(),
+            run_id: key.run_id.clone(),
+            archetype_id: archetype(),
+            shard_id: shard.shard_id(),
+        };
+        let namespace = shard.services().namespaces.by_id(&key.namespace_id).await?;
+        let record = shard.get_workflow_execution(lookup.clone()).await?;
+        let version = record.db_record_version;
+        let mut state = MutableState::from_record(
+            shard.clone(),
+            (self.settings)(&key.namespace_id),
+            namespace,
+            record.state,
+            version,
+        )?;
+        super::child::require_active(&state, shard.as_ref())?;
+        let bound = state
+            .resolve_scheduler_transfer(&shard.services().metrics)?
+            .and_then(|transfer| transfer.bind(key, queued, request));
+        lookup.run_id.clear();
+        let current = shard.get_current_execution(lookup).await?;
+        shard.assert_ownership().await?;
+        if current.run_id != key.run_id
+            || (bound.is_some() && state.scheduler_attempt(&request.request_id)?.number != attempt)
+        {
+            return Ok((version, None));
+        }
+        Ok((version, bound))
+    }
+
     #[cfg(feature = "eval-scheduler-chain")]
     async fn dispatch_tracked_start(
         &self,
@@ -661,9 +704,19 @@ impl WorkflowApi {
                 return Err(Error::NotPorted("tracked start outside scheduler fixture"));
             }
             let started = if let Some(attempt) = retry {
+                let number = attempt.number;
+                let (version, bound) = self
+                    .persisted_scheduler_start(shard, key, c, &request, number)
+                    .await?;
+                let Some(bound) = bound else {
+                    return Err(Error::unavailable("scheduler transfer no longer bound"));
+                };
+                scheduler_marker!(
+                    "scheduler source bound {} {} {} {}",
+                    key.run_id, request.request_id, number, version
+                );
                 let outcome =
-                    Self::start_scheduled_workflow(shard, attempt, request.clone(), frontend)
-                        .await?;
+                    Self::start_scheduled_workflow(shard, attempt, bound, frontend).await?;
                 match outcome.result {
                     Ok(started) => started,
                     Err(_) => {
@@ -672,12 +725,13 @@ impl WorkflowApi {
                         let state = lease.state().expect("loaded scheduler");
                         super::child::require_active(state, shard.as_ref())?;
                         let metrics = &shard.services().metrics;
-                        if state.scheduler_requests(c, metrics)?.as_slice() != [request]
+                        if state.scheduler_requests(c, metrics)?.as_slice()
+                            != std::slice::from_ref(&request)
                             || !state.record_scheduler_outcomes(vec![outcome], metrics)?
                         {
                             return lease.release();
                         }
-                        return lease
+                        lease
                             .persist(
                                 shard.as_ref(),
                                 Write::Update(UpdateWorkflowMode::UpdateCurrent),
@@ -686,7 +740,18 @@ impl WorkflowApi {
                                 WriteEffects::default(),
                             )
                             .await?
-                            .release();
+                            .release()?;
+                        let (next, stale) = self
+                            .persisted_scheduler_start(shard, key, c, &request, number)
+                            .await?;
+                        if next <= version || stale.is_some() {
+                            return Err(Error::internal("scheduler source binding survived retry"));
+                        }
+                        scheduler_marker!(
+                            "scheduler source revoked {} {} {} {}",
+                            key.run_id, request.request_id, number, next
+                        );
+                        return Ok(());
                     }
                 }
             } else {
