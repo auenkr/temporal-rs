@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -175,6 +176,16 @@ func TestDeploymentProvider(t *testing.T) {
 		t.Fatal("invalid worker")
 	}
 	target := "evals-deployment-" + uuid.NewString()
+	limit := 100
+	if frontend == cluster.Rust {
+		limit = 3
+		base, err := os.ReadFile(os.Getenv("DYNAMIC_CONFIG"))
+		must(err)
+		config := filepath.Join(t.TempDir(), "deployment.yaml")
+		override := fmt.Sprintf("\nmatching.maxVersionsInDeployment:\n  - value: %d\n    constraints:\n      namespace: %s\n", limit, target)
+		must(os.WriteFile(config, append(base, override...), 0600))
+		t.Setenv("DYNAMIC_CONFIG", config)
+	}
 	env, err := serverEnvironment()
 	must(err)
 	interrupt := os.Getenv("DEPLOYMENT_INTERRUPT") == "1"
@@ -452,12 +463,24 @@ func TestDeploymentProvider(t *testing.T) {
 	after := state()
 	require.Equal(t, key, after.RoutingConfig.CurrentVersion)
 	require.Equal(t, int64(1), after.RoutingConfig.RevisionNumber)
+	limitSeen := false
 	for _, id := range ids {
 		it := selected.GetWorkflowHistory(ctx, id, first[id], false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		seen := false
 		for it.HasNext() {
 			event, err := it.Next()
 			must(err)
+			if a := event.GetMarkerRecordedEventAttributes(); id == parent && a.GetMarkerName() == "MutableSideEffect" {
+				var marker string
+				var nested common.Payloads
+				must(sdk.PreferProtoDataConverter.FromPayloads(a.Details["data"], &marker, &nested))
+				if marker == "getMaxVersions" {
+					var recorded int
+					must(sdk.PreferProtoDataConverter.FromPayloads(&nested, &recorded))
+					require.Equal(t, limit, recorded)
+					limitSeen = true
+				}
+			}
 			if a := event.GetWorkflowTaskCompletedEventAttributes(); a != nil {
 				require.NotEmpty(t, a.Identity)
 				if owner == cluster.Rust {
@@ -469,6 +492,8 @@ func TestDeploymentProvider(t *testing.T) {
 		}
 		require.True(t, seen)
 	}
+	require.True(t, limitSeen)
+	t.Logf("recorded getMaxVersions=%d", limit)
 	if services["worker"] == cluster.Rust {
 		for _, kind := range []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW, e.TASK_QUEUE_TYPE_ACTIVITY} {
 			r, err := control.WorkflowService().DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{Namespace: other, TaskQueue: &tq.TaskQueue{Name: queue}, TaskQueueType: kind})
@@ -491,6 +516,43 @@ func TestDeploymentProvider(t *testing.T) {
 
 	if os.Getenv("DEPLOYMENT_CONTROLLER_RESTART") != "1" {
 		return
+	}
+	token := after.ConflictToken
+	for i, percent := range []float32{25, 50, 0} {
+		ramp := "__unversioned__"
+		if percent == 0 {
+			ramp = ""
+		}
+		u, err := selected.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: parent, UpdateName: wd.SetRampingVersion, Args: []any{&d.SetRampingVersionArgs{
+			Identity: "operator", Version: ramp, Percentage: percent, ConflictToken: token,
+		}}, WaitForStage: client.WorkflowUpdateStageCompleted})
+		must(err)
+		var response d.SetRampingVersionResponse
+		must(u.Get(ctx, &response))
+		require.Equal(t, []float32{0, 25, 50}[i], response.PreviousPercentage)
+		require.NotEmpty(t, response.ConflictToken)
+		require.NotEqual(t, token, response.ConflictToken)
+		token = response.ConflictToken
+		rev := int64(i + 2)
+		for _, q := range families {
+			check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, rev)
+		}
+		require.Eventually(t, func() bool {
+			s := state()
+			r := s.RoutingConfig
+			if r.RevisionNumber != rev || r.CurrentVersion != key || r.RampingVersion != ramp || r.RampingVersionPercentage != percent || !bytes.Equal(s.ConflictToken, token) || len(s.PropagatingRevisions) != 0 {
+				return false
+			}
+			for _, q := range families {
+				data, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: q, TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
+				stored := data.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[name]
+				if err != nil || !proto.Equal(r, stored.GetRoutingConfig()) {
+					return false
+				}
+			}
+			return true
+		}, 45*time.Second, 250*time.Millisecond)
+		t.Logf("verified routing revision=%d percentage=%.0f families=2", rev, percent)
 	}
 	// Restore an existing controller on its own SDK queue. The server Worker owns
 	// only the deployment side of this interaction.
@@ -588,7 +650,7 @@ func TestDeploymentProvider(t *testing.T) {
 	require.Equal(t, 1, completed)
 	require.Equal(t, 2, signals)
 	for _, q := range families {
-		check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 1)
+		check(q, e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 4)
 	}
 	t.Logf("verified controller queries=%d completed=%d signals=%d failed-recovered-failed", queries, completed, signals)
 }

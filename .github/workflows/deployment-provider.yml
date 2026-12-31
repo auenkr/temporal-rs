@@ -99,6 +99,7 @@ jobs:
               denials=3
               grep -F 'verified interruption accepted=true attempt=2 timeout=start_to_close completions=1' "$RESULTS/provider.log"
             else
+              test "$(grep -c 'verified routing revision=' "$RESULTS/provider.log")" = 3
               grep -F 'verified controller queries=1 completed=1 signals=2 failed-recovered-failed' "$RESULTS/provider.log"
             fi
             test "$(grep -c 'verified deletion controller=' "$RESULTS/provider.log")" = "$spares"
@@ -108,7 +109,7 @@ jobs:
             fi
             test "$(grep -c 'verified description phase=' "$RESULTS/provider.log")" = 3
             test "$(grep -c 'verified membership phase=' "$RESULTS/provider.log")" = 8
-            grep -oE 'verified (membership|description|provider|deletion|controller|public|interruption) .*' "$RESULTS/provider.log" > "$RESULTS/outcome"
+            grep -oE 'verified (routing|membership|description|provider|deletion|controller|public|interruption) .*' "$RESULTS/provider.log" > "$RESULTS/outcome"
             diff -u "$root/go-go/outcome" "$RESULTS/outcome"
           }
           for frontend in go rust; do

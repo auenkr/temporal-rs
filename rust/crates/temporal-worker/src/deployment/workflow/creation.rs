@@ -142,7 +142,7 @@ async fn create(ctx: &Context, state: &Shared, name: &str, args: Create) -> Resu
             return Ok(());
         }
     }
-    let limit = recorded(ctx, "getMaxVersions", || 100);
+    let limit = read(state).max_versions(ctx)?;
     let supported = {
         let s = read(state);
         (s.data.versions.len() as i64) < limit && (args.compute_config.is_none() || s.provisioning)

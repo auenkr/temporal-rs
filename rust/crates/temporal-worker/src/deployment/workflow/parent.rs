@@ -62,7 +62,7 @@ async fn poll(
         let mut s = read(state);
         validate_poll(&s, name, &args)?;
         if !s.data.versions.contains_key(&key) {
-            let limit = recorded(ctx, "getMaxVersions", || 100);
+            let limit = s.max_versions(ctx)?;
             if s.data.versions.len() as i64 >= limit {
                 return Err(unsupported());
             }

@@ -141,16 +141,17 @@ impl Components {
             .get(config)
             .value(namespace)
             != 2
-            || keys::MATCHING_MAX_VERSIONS_IN_DEPLOYMENT
-                .get(config)
-                .value(namespace)
-                != 100
+            || !(1..=100).contains(
+                &keys::MATCHING_MAX_VERSIONS_IN_DEPLOYMENT
+                    .get(config)
+                    .value(namespace),
+            )
             || keys::MATCHING_ENABLE_WORKER_DEPLOYMENT_VERSION_DEMOTION_SIGNAL
                 .get(config)
                 .get()
         {
             return Err(
-                "deployment registration requires revision 2 and default routing settings".into(),
+                "deployment registration requires revision 2, 1-100 versions and no demotion signals".into(),
             );
         }
         self.bind_deployment(Deployment::Registration(matching))?;
@@ -319,7 +320,13 @@ impl NamespaceRuntime for Components {
                     use crate::deployment::workflow;
                     match &self.deployment {
                         Some(Deployment::Registration(matching)) if component == REGISTRATION => {
-                            workflow::register(&mut registry, || 2);
+                            let limit = keys::MATCHING_MAX_VERSIONS_IN_DEPLOYMENT
+                                .get(&self.dependencies.config);
+                            let scope = namespace.name().to_owned();
+                            workflow::register_scoped(
+                                &mut registry,
+                                Arc::new(move || limit.value(&scope)),
+                            );
                             workflow::reads::register_discovery(
                                 &mut registry,
                                 workflow::reads::VersionDiscovery::new(
