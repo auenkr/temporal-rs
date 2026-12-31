@@ -6,8 +6,25 @@ on:
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
     inputs:
+      concurrent_cancel_ids:
+        description: Nexus cancellation acknowledgment timing (true races, ordered gates on History, membership traces replacements, startup tests readiness)
+        type: choice
+        options: ['false', 'true', ordered, membership, startup]
+        default: 'false'
+      concurrent_start_ids:
+        description: Race Nexus callbacks with worker start acknowledgment and measure client overlap
+        type: boolean
+        default: false
+      early_business_ids:
+        description: Deliver asynchronous Nexus success and failure before start acknowledgment
+        type: boolean
+        default: false
+      race_business_ids:
+        description: Race conflicting standalone Nexus callbacks through Go and Rust Frontend and History
+        type: boolean
+        default: false
       async_business_ids:
-        description: Compare async Nexus callback and activity completions through Go and Rust frontends
+        description: Compare async Nexus success, failure and duplicate visibility through both frontends and History
         type: boolean
         default: false
       completed_business_ids:
@@ -105,12 +122,12 @@ concurrency:
 
 jobs:
   live-business-ids:
-    if: inputs.live_business_ids || inputs.rust_history_business_ids || inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids
+    if: inputs.concurrent_cancel_ids == 'startup' || inputs.live_business_ids || inputs.rust_history_business_ids || inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')
     strategy:
       fail-fast: false
       matrix:
-        writer: ${{ fromJSON(inputs.async_business_ids && '["go","rust"]' || '["go"]') }}
-        history: ${{ fromJSON((inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids) && '["go","rust"]' || inputs.rust_history_business_ids && '["rust"]' || '["go"]') }}
+        writer: ${{ fromJSON((inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && '["go","rust"]' || '["go"]') }}
+        history: ${{ fromJSON(inputs.concurrent_cancel_ids == 'membership' && '["go"]' || (inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && '["go","rust"]' || inputs.rust_history_business_ids && '["rust"]' || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -136,8 +153,15 @@ jobs:
       RESULTS: ${{ github.workspace }}/results
       CHASM_BUSINESS_IDS: 'true'
       CHASM_RUST_HISTORY: ${{ matrix.history == 'rust' }}
-      CHASM_ASYNC_WRITER: ${{ inputs.async_business_ids && matrix.writer || '' }}
-      CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids }}
+      CHASM_CONCURRENT_CANCEL: ${{ inputs.concurrent_cancel_ids == 'true' }}
+      CHASM_ORDERED_CANCEL: ${{ inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership' }}
+      CHASM_STARTUP: ${{ inputs.concurrent_cancel_ids == 'startup' }}
+      CHASM_MEMBERSHIP: ${{ inputs.concurrent_cancel_ids == 'membership' }}
+      CHASM_CONCURRENT_START: ${{ inputs.concurrent_start_ids }}
+      CHASM_EARLY: ${{ inputs.early_business_ids }}
+      CHASM_RACE: ${{ inputs.race_business_ids }}
+      CHASM_ASYNC_WRITER: ${{ (inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && matrix.writer || '' }}
+      CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -150,6 +174,10 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             evals/go.sum
+      - if: inputs.concurrent_cancel_ids == 'startup'
+        run: python3 evals/scripts/frontend-membership.py startup
+      - if: inputs.concurrent_cancel_ids == 'membership'
+        run: python3 evals/scripts/frontend-membership.py instrument
       - working-directory: go
         env:
           CGO_ENABLED: '0'
@@ -171,18 +199,43 @@ jobs:
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
+          if [[ "$CHASM_STARTUP" == true ]]; then
+            test "$(grep -Fc 'Frontend startup verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
+            exit 0
+          fi
           grep -F 'Rust frontend verified same run IDs and division isolation' "$RUNNER_TEMP/business-ids.log"
           if [[ "$CHASM_RUST_HISTORY" == true ]]; then
             grep -F 'Rust History producer verified across frontend replacement' "$RUNNER_TEMP/business-ids.log"
           fi
-          if [[ -n "$CHASM_ASYNC_WRITER" ]]; then
+          if [[ "$CHASM_ORDERED_CANCEL" == true ]]; then
+            test "$(grep -Fc 'Ordered cancellation verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
+          fi
+          if [[ "$CHASM_CONCURRENT_CANCEL" == true ]]; then
+            test "$(grep -Fc 'Nexus cancel timing ' "$RUNNER_TEMP/business-ids.log")" -eq 2
+            grep -F 'client_overlap=true' "$RUNNER_TEMP/business-ids.log"
+          fi
+          if [[ "$CHASM_CONCURRENT_START" == true ]]; then
+            test "$(grep -Fc 'Nexus start timing ' "$RUNNER_TEMP/business-ids.log")" -eq 2
+            grep -F 'client_overlap=true' "$RUNNER_TEMP/business-ids.log"
+          fi
+          if [[ "$CHASM_EARLY" == true ]]; then
+            test "$(grep -Fc 'Early Nexus callback accepted before worker start acknowledgment' "$RUNNER_TEMP/business-ids.log")" -eq 2
+          fi
+          if [[ "$CHASM_RACE" == true ]]; then
+            test "$(grep -Fc 'Conflicting callback outcome verified through both frontends' "$RUNNER_TEMP/business-ids.log")" -eq 2
+          elif [[ -n "$CHASM_ASYNC_WRITER" ]]; then
+            grep -F 'Nexus succeeded duplicate=true HTTP 400' "$RUNNER_TEMP/business-ids.log"
+            grep -F 'Nexus failed duplicate=true HTTP 400' "$RUNNER_TEMP/business-ids.log"
+            grep -F 'Failed Nexus projections match through both frontends after duplicate' "$RUNNER_TEMP/business-ids.log"
             grep -F "Activity and async Nexus completed through $CHASM_ASYNC_WRITER frontend" "$RUNNER_TEMP/business-ids.log"
           fi
-          if [[ "$CHASM_COMPLETED" == true ]]; then
+          if [[ "$CHASM_COMPLETED" == true && "$CHASM_RACE" != true ]]; then
             grep -F 'Completed projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
           elif [[ "$CHASM_TERMINAL" == true ]]; then
             grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
           fi
+      - if: always() && inputs.concurrent_cancel_ids == 'membership'
+        run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -278,7 +331,7 @@ jobs:
           !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter && !inputs.visibility_keyword_lists &&
           !inputs.visibility_write_order && !inputs.mysql_chasm_write_order && !inputs.mysql_chasm_manager &&
           !inputs.chasm_business_ids && !inputs.live_business_ids && !inputs.rust_history_business_ids &&
-          !inputs.terminal_business_ids && !inputs.completed_business_ids && !inputs.async_business_ids }}
+          !inputs.terminal_business_ids && !inputs.completed_business_ids && !inputs.async_business_ids && !inputs.race_business_ids && !inputs.early_business_ids && !inputs.concurrent_start_ids && inputs.concurrent_cancel_ids != 'true' && inputs.concurrent_cancel_ids != 'ordered' && inputs.concurrent_cancel_ids != 'membership' && inputs.concurrent_cancel_ids != 'startup' }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-persistence temporal-persistence-interop

@@ -57,6 +57,9 @@ func namespaceSmoke() (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, c.Stop()) }()
+	if os.Getenv("CHASM_STARTUP") == "true" {
+		return c.VerifyFrontendStartup(ctx)
+	}
 	if os.Getenv("CHASM_BUSINESS_IDS") == "true" {
 		return liveBusinessIDs(ctx, c)
 	}

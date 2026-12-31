@@ -9,6 +9,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
@@ -19,6 +20,31 @@ import (
 // Use three distinct executions with the same business ID. A missing division
 // predicate must be observable even if the frontend returns only one page.
 func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
+	writer := os.Getenv("CHASM_ASYNC_WRITER")
+	orders := []string{""}
+	if os.Getenv("CHASM_ORDERED_CANCEL") == "true" {
+		orders = []string{"ack-first", "callback-first"}
+	}
+	for i, order := range orders {
+		for _, failed := range []bool{false, true} {
+			// Each case starts on Go. Rust writers already ended on Go.
+			if (i > 0 || failed) && writer == cluster.Go {
+				if err := c.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
+					return err
+				}
+			}
+			if err := businessIDCase(ctx, c, writer, failed, order); err != nil {
+				return err
+			}
+			if writer == "" {
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, failed bool, order string) error {
 	rustHistory := os.Getenv("CHASM_RUST_HISTORY") == "true"
 	historyPID := c.PIDs()["history"]
 	if rustHistory {
@@ -36,10 +62,18 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticks.C:
+			if timing, ok := ctx.Value(startTimingKey{}).(*startTiming); ok {
+				select {
+				case <-timing.httpReady:
+					close(timing.rpcReady)
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			return invoke(ctx, method, req, reply, cc, opts...)
 		}
 	})
-	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), pace)
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), pace, grpc.WithStatsHandler(startTimingHandler{}))
 	if err != nil {
 		return err
 	}
@@ -50,13 +84,28 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	}); err != nil {
 		return err
 	}
-	var targets standaloneTargets
+	targets := standaloneTargets{
+		failedNexus:     failed,
+		raceCallbacks:   os.Getenv("CHASM_RACE") == "true",
+		cancelOrder:     order,
+		membershipProbe: os.Getenv("CHASM_MEMBERSHIP") == "true",
+		cancelAckRace:   order != "" || os.Getenv("CHASM_CONCURRENT_CANCEL") == "true",
+		concurrentStart: os.Getenv("CHASM_CONCURRENT_START") == "true",
+		earlyCallback:   os.Getenv("CHASM_EARLY") == "true",
+	}
 	completed := os.Getenv("CHASM_COMPLETED") == "true"
 	if completed {
 		targets.completionQueue = "complete-" + uuid.NewString()
 	}
 	if err := targets.start(ctx, conn, goAPI, ns); err != nil {
 		return fmt.Errorf("prepare standalone targets: %w", err)
+	}
+	if order != "" {
+		d, err := goAPI.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
+		if err != nil || d.GetNamespaceInfo().GetId() == "" {
+			return fmt.Errorf("resolve cancellation namespace: %v", err)
+		}
+		targets.namespaceID = d.NamespaceInfo.Id
 	}
 	workflow, err := goAPI.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
 		Namespace: ns, WorkflowId: "target-0", RequestId: uuid.NewString(),
@@ -71,7 +120,6 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	if run == "" || run == targets.activity[0] || run == targets.nexus[0] || targets.activity[0] == targets.nexus[0] {
 		return fmt.Errorf("expected three distinct run IDs")
 	}
-	writer := os.Getenv("CHASM_ASYNC_WRITER")
 	first, second := cluster.Go, cluster.Rust
 	firstAPI := goAPI
 	swap := func(impl string) (*grpc.ClientConn, error) {
@@ -90,7 +138,7 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 				return nil, err
 			}
 		}
-		return grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), pace)
+		return grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), pace, grpc.WithStatsHandler(startTimingHandler{}))
 	}
 	var terminal *terminalProjection
 	if completed || os.Getenv("CHASM_TERMINAL") == "true" {
@@ -98,12 +146,24 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 			var writerConn *grpc.ClientConn
 			err := targets.completePair(ctx, goAPI, ns, writer, func() (wf.WorkflowServiceClient, error) {
 				var err error
-				writerConn, err = swap(cluster.Rust)
+				writerConn, err = swap(writer)
 				if err != nil {
 					return nil, err
 				}
-				first, second = cluster.Rust, cluster.Go
+				if writer == cluster.Rust {
+					first, second = cluster.Rust, cluster.Go
+				}
 				firstAPI = wf.NewWorkflowServiceClient(writerConn)
+				if targets.membershipProbe {
+					fmt.Printf("membership %d replacement-ready writer=%s pid=%d order=%s busy=%t\n", time.Now().UnixNano(), writer, c.PIDs()["frontend"], order, failed)
+					if failed {
+						// Exercise the replacement before canceling, without
+						// checking or waiting on the History resolver.
+						if err := checkBusinessIDs(ctx, firstAPI, ns, run, targets); err != nil {
+							return nil, err
+						}
+					}
+				}
 				return firstAPI, nil
 			})
 			if writerConn != nil {
@@ -122,11 +182,68 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 		}); err != nil {
 			return fmt.Errorf("%s terminal visibility: %w", first, err)
 		}
+		if writer != "" {
+			if targets.raceCallbacks {
+				loser := targets
+				loser.failedNexus = !targets.failedNexus
+				if err := loser.deliverCallback(ctx, ns, true); err != nil {
+					return fmt.Errorf("loser replay: %w", err)
+				}
+			}
+			if err := targets.deliverCallback(ctx, ns, true); err != nil {
+				return err
+			}
+			afterReplay, err := targets.closedPair(ctx, firstAPI, ns, run, completed)
+			if err != nil {
+				return fmt.Errorf("%s visibility after duplicate: %w", first, err)
+			}
+			if err := terminal.compare(afterReplay); err != nil {
+				return fmt.Errorf("duplicate changed visibility: %w", err)
+			}
+		}
 	}
 	if err := retryStandalone(ctx, func() error {
 		return checkBusinessIDs(ctx, firstAPI, ns, run, targets)
 	}); err != nil {
 		return fmt.Errorf("%s frontend: %w", first, err)
+	}
+	checkOutcome := func(reader wf.WorkflowServiceClient) error {
+		desc, err := reader.DescribeNexusOperationExecution(ctx, &wf.DescribeNexusOperationExecutionRequest{
+			Namespace: ns, OperationId: "target-0", RunId: targets.nexus[0], IncludeOutcome: true,
+		})
+		if err != nil || desc.GetRunId() != targets.nexus[0] {
+			return fmt.Errorf("Go describe after duplicate: %v %v", desc, err)
+		}
+		if targets.cancelAckRace {
+			info := desc.GetInfo().GetCancellationInfo()
+			if info.GetReason() != visibilityCancelReason {
+				return fmt.Errorf("missing durable cancellation request: %v", info)
+			}
+			if order != "" {
+				want := enumspb.NEXUS_OPERATION_CANCELLATION_STATE_SCHEDULED
+				if order == "ack-first" {
+					want = enumspb.NEXUS_OPERATION_CANCELLATION_STATE_SUCCEEDED
+				}
+				if info.GetAttempt() != targets.cancelAttempt || info.GetState() != want {
+					return fmt.Errorf("%s changed cancellation after replay: %v", order, info)
+				}
+				fmt.Printf("Ordered cancellation verified order=%s failed=%t state=%s attempt=%d\n", order, failed, want, info.GetAttempt())
+			}
+			fmt.Printf("Cancellation after callback failed=%t state=%s attempt=%d\n", targets.failedNexus, info.GetState(), info.GetAttempt())
+		}
+		if targets.failedNexus {
+			if desc.GetInfo().GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_FAILED || desc.GetFailure().GetMessage() != "visibility failure" || desc.GetResult() != nil {
+				return fmt.Errorf("wrong failed outcome: %v", desc)
+			}
+		} else if desc.GetInfo().GetStatus() != enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED || string(desc.GetResult().GetData()) != `"done"` || desc.GetFailure() != nil {
+			return fmt.Errorf("wrong completed outcome: %v", desc)
+		}
+		return nil
+	}
+	if writer != "" && first == cluster.Go {
+		if err := checkOutcome(firstAPI); err != nil {
+			return err
+		}
 	}
 	before := c.PIDs()
 	fmt.Printf("%s frontend verified shared ID target-0: workflow=%s activity=%s nexus=%s\n", first, run, targets.activity[0], targets.nexus[0])
@@ -140,6 +257,11 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 	if err := checkBusinessIDs(ctx, secondAPI, ns, run, targets); err != nil {
 		return fmt.Errorf("%s frontend: %w", second, err)
 	}
+	if writer != "" && second == cluster.Go {
+		if err := checkOutcome(secondAPI); err != nil {
+			return err
+		}
+	}
 	if terminal != nil {
 		got, err := targets.closedPair(ctx, secondAPI, ns, run, completed)
 		if err != nil {
@@ -148,7 +270,11 @@ func liveBusinessIDs(ctx context.Context, c *cluster.Cluster) error {
 		if err := terminal.compare(got); err != nil {
 			return err
 		}
-		if completed {
+		if targets.raceCallbacks {
+			fmt.Println("Conflicting callback outcome verified through both frontends")
+		} else if targets.failedNexus {
+			fmt.Println("Failed Nexus projections match through both frontends after duplicate")
+		} else if completed {
 			fmt.Println("Completed projections match through both frontends")
 		} else {
 			fmt.Println("Terminal projections match through both frontends")

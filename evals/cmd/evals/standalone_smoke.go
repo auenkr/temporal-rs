@@ -23,6 +23,16 @@ type standaloneTargets struct {
 	activity, nexus [3]string
 	endpoint        string
 	completionQueue string
+	failedNexus     bool
+	raceCallbacks   bool
+	earlyCallback   bool
+	concurrentStart bool
+	cancelAckRace   bool
+	cancelOrder     string
+	membershipProbe bool
+	namespaceID     string
+	cancelAttempt   int32
+	callbackToken   string
 }
 
 func retryStandalone(ctx context.Context, fn func() error) error {
