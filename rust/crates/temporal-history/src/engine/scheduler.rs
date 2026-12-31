@@ -36,7 +36,7 @@ macro_rules! scheduler_marker {
 pub(crate) enum SchedulerDispatch {
     Starts(Vec<public::StartWorkflowExecutionRequest>),
     #[cfg(feature = "eval-scheduler-chain")]
-    Cancel(public::RequestCancelWorkflowExecutionRequest),
+    Overlap(temporal_chasm::scheduler::outbound::OverlapRequest),
 }
 
 pub(crate) enum Operation<'a> {
@@ -452,28 +452,39 @@ impl WorkflowApi {
         #[cfg(feature = "eval-scheduler-chain")]
         let mut pending = match dispatch {
             SchedulerDispatch::Starts(starts) => starts,
-            SchedulerDispatch::Cancel(request) => {
+            SchedulerDispatch::Overlap(request) => {
+                use temporal_chasm::scheduler::outbound::OverlapRequest;
                 lease.release()?;
-                let history =
-                    history.ok_or(Error::NotPorted("scheduler cancellation requires History"))?;
+                let history = history.ok_or(Error::NotPorted("scheduler overlap requires History"))?;
                 shard.assert_ownership().await?;
-                history
-                    .request_cancel_workflow_execution(tonic::Request::new(
-                        api::RequestCancelWorkflowExecutionRequest {
-                            namespace_id: task.workflow_key.namespace_id.clone(),
-                            cancel_request: Some(request.clone()),
-                            ..Default::default()
-                        },
-                    ))
-                    .await
-                    .map_err(ServiceError::from)?;
+                let namespace_id = task.workflow_key.namespace_id.clone();
+                match &request {
+                    OverlapRequest::Cancel(cancel) => {
+                        history.request_cancel_workflow_execution(tonic::Request::new(
+                            api::RequestCancelWorkflowExecutionRequest {
+                                namespace_id,
+                                cancel_request: Some(cancel.clone()),
+                                ..Default::default()
+                            },
+                        )).await.map_err(ServiceError::from)?;
+                    }
+                    OverlapRequest::Terminate(terminate) => {
+                        history.terminate_workflow_execution(tonic::Request::new(
+                            api::TerminateWorkflowExecutionRequest {
+                                namespace_id,
+                                terminate_request: Some(terminate.clone()),
+                                ..Default::default()
+                            },
+                        )).await.map_err(ServiceError::from)?;
+                    }
+                }
                 shard.assert_ownership().await?;
                 let mut lease = self
                     .any_run(&shard, &task.workflow_key, archetype())
                     .await?;
                 let state = lease.state().expect("loaded scheduler");
                 super::child::require_active(state, shard.as_ref())?;
-                if !state.acknowledge_scheduler_cancel(&request, &shard.services().metrics)? {
+                if !state.acknowledge_scheduler_overlap(&request, &shard.services().metrics)? {
                     return lease.release();
                 }
                 return lease

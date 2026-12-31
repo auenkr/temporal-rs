@@ -38,7 +38,11 @@ pub(super) fn cancel_other(s: &SchedulerState) -> bool {
     s.schedule_id.starts_with("chain-timers-cancel-")
 }
 
-pub(super) fn cancel_pair(inv: &InvokerState) -> Option<&BufferedStart> {
+pub(super) fn terminate_other(s: &SchedulerState) -> bool {
+    s.schedule_id.starts_with("chain-timers-terminate-")
+}
+
+pub(super) fn replacement_pair(inv: &InvokerState) -> Option<&BufferedStart> {
     let [leader, waiting] = inv.buffered_starts.as_slice() else {
         return None;
     };
@@ -95,7 +99,6 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
     let period = if timers { TIMER_SECONDS } else { 3600 };
     if !(timers || s.schedule_id.starts_with("chain-hourly-"))
         || !outbound::supported(s, period)
-        || !inv.terminate_workflows.is_empty()
     {
         return false;
     }
@@ -109,15 +112,21 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
         (ScheduleOverlapPolicy::BufferAll as i32, fifo_budget(s))
     } else if cancel_other(s) {
         (ScheduleOverlapPolicy::CancelOther as i32, 2)
+    } else if terminate_other(s) {
+        (ScheduleOverlapPolicy::TerminateOther as i32, 2)
     } else {
         (ScheduleOverlapPolicy::BufferOne as i32, 2)
     };
-    if !inv.cancel_workflows.is_empty()
-        && !(cancel_other(s)
-            && matches!(inv.cancel_workflows.as_slice(), [target] if cancel_pair(inv).is_some_and(|leader|
-            leader.workflow_id == target.workflow_id && leader.run_id == target.run_id)))
-    {
-        return false;
+    for (allowed, targets) in [
+        (cancel_other(s), &inv.cancel_workflows),
+        (terminate_other(s), &inv.terminate_workflows),
+    ] {
+        if !targets.is_empty() && !(allowed && matches!(targets.as_slice(), [target]
+            if replacement_pair(inv).is_some_and(|leader| leader.workflow_id == target.workflow_id
+                && leader.run_id == target.run_id)))
+        {
+            return false;
+        }
     }
     if state.paused
         || !state.limited_actions
@@ -154,18 +163,10 @@ pub(super) fn automatic(s: &SchedulerState, inv: &InvokerState) -> bool {
             times[0]
         }
         [only] if timers => time(only),
-        [leader, _, incoming]
-            if timers
-                && !cancel_other(s)
-                && incoming.attempt == 0
-                && incoming.run_id.is_empty()
-                && incoming.start_time.is_none()
-                && !incoming.has_callback
-                && incoming.completed.is_none()
-                && full_slot(&starts[..2], time(incoming)) =>
-        {
-            time(leader)
-        }
+        [leader, _, incoming] if timers && !cancel_other(s) && !terminate_other(s) && incoming.attempt == 0
+            && incoming.run_id.is_empty() && incoming.start_time.is_none()
+            && !incoming.has_callback && incoming.completed.is_none()
+            && full_slot(&starts[..2], time(incoming)) => time(leader),
         [left, right] if (time(left) - time(right)).abs() == chrono::Duration::seconds(period) => {
             time(left).min(time(right))
         }
@@ -288,13 +289,10 @@ impl PureTaskHandler for Process {
             return Err(invalid());
         }
         let scheduler = ctx.data(root)?;
-        let cancel = charge && cancel_other(scheduler);
-        let exhausted = charge
-            && fifo(scheduler)
-            && scheduler
-                .schedule
-                .as_ref()
-                .and_then(|schedule| schedule.state.as_ref())
+        let terminate = charge && terminate_other(scheduler);
+        let replace = terminate || (charge && cancel_other(scheduler));
+        let exhausted = charge && fifo(scheduler)
+            && scheduler.schedule.as_ref().and_then(|schedule| schedule.state.as_ref())
                 .is_some_and(|state| state.remaining_actions == 0);
         let now = to_proto_timestamp(ctx.now());
         let i = ctx.data_mut(h)?;
@@ -317,7 +315,7 @@ impl PureTaskHandler for Process {
                 b.attempt = 1;
                 busy = true;
                 dispatch = true;
-            } else if cancel || b.overlap_policy == ScheduleOverlapPolicy::BufferAll as i32 {
+            } else if replace || b.overlap_policy == ScheduleOverlapPolicy::BufferAll as i32 {
                 b.attempt = -1;
             } else if !deferred && b.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32 {
                 // Go applies the incoming trigger's policy. SKIP never consumes the slot.
@@ -330,21 +328,21 @@ impl PureTaskHandler for Process {
             true
         });
         i.last_processed_time = Some(now);
-        if cancel && !dispatch {
-            let leader = cancel_pair(i).ok_or_else(invalid)?;
+        if replace && !dispatch {
+            let leader = replacement_pair(i).ok_or_else(invalid)?;
             let target = temporal_proto::temporal::api::common::v1::WorkflowExecution {
                 workflow_id: leader.workflow_id.clone(),
                 run_id: leader.run_id.clone(),
             };
-            if !i.cancel_workflows.is_empty() {
+            if !i.cancel_workflows.is_empty() || !i.terminate_workflows.is_empty() {
                 return Err(invalid());
             }
-            i.cancel_workflows.push(target);
-            return ctx.add_task::<Execute>(
-                h,
-                TaskAttributes::immediate(),
-                InvokerExecuteTask::default(),
-            );
+            if terminate {
+                i.terminate_workflows.push(target);
+            } else {
+                i.cancel_workflows.push(target);
+            }
+            return ctx.add_task::<Execute>(h, TaskAttributes::immediate(), InvokerExecuteTask::default());
         }
         let info = ctx.data_mut(root)?.info.as_mut().ok_or_else(invalid)?;
         info.overlap_skipped = info

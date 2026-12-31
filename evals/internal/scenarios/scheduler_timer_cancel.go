@@ -22,6 +22,46 @@ func SchedulerTimerCancelPending(original string) Scenario {
 	return schedulerScenario(original, "scheduler_timer_cancel_pending")
 }
 
+func SchedulerTimerTerminate(original string) Scenario {
+	return schedulerScenario(original, "scheduler_timer_terminate")
+}
+
+func checkTimerTermination(ctx context.Context, env *Env, id string, inv *schedulerpb.InvokerState) error {
+	if len(inv.CancelWorkflows) != 0 || len(inv.TerminateWorkflows) != 0 {
+		return fmt.Errorf("waiting for termination acknowledgment: %v", inv)
+	}
+	leader, replacement := inv.BufferedStarts[0], inv.BufferedStarts[1]
+	history := env.Client.GetWorkflowHistory(ctx, leader.WorkflowId, leader.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var closed time.Time
+	for history.HasNext() {
+		event, err := history.Next()
+		if err != nil {
+			return err
+		}
+		if event.GetWorkflowExecutionCancelRequestedEventAttributes() != nil {
+			return fmt.Errorf("unexpected cancel before termination: %v", event)
+		}
+		if termination := event.GetWorkflowExecutionTerminatedEventAttributes(); termination != nil {
+			if !closed.IsZero() || termination.Identity != "temporal-scheduler-"+env.Namespace+"-"+id || termination.Reason != "terminated by schedule overlap policy" {
+				return fmt.Errorf("unexpected termination: %v", event)
+			}
+			closed = event.EventTime.AsTime()
+		}
+	}
+	if closed.IsZero() || !closed.Equal(leader.Completed.CloseTime.AsTime()) || !closed.Equal(replacement.DesiredTime.AsTime()) {
+		return fmt.Errorf("termination close %v did not release replacement: %v", closed, inv)
+	}
+	started, err := env.Client.GetWorkflowHistory(ctx, replacement.WorkflowId, replacement.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+	if err != nil {
+		return err
+	}
+	if started.GetWorkflowExecutionStartedEventAttributes() == nil || started.EventTime.AsTime().Before(closed) {
+		return fmt.Errorf("replacement started before termination at %v: %v", closed, started)
+	}
+	fmt.Printf("scheduler terminate leader=%s closed=%v replacement=%s started=%v\n", leader.RunId, closed, replacement.RunId, started.EventTime.AsTime())
+	return nil
+}
+
 func cancelTimerWorkflow(ctx workflow.Context, input string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
