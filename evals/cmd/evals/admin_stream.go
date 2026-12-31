@@ -161,7 +161,7 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 							continue
 						}
 						if (!r.split && held == nil) || !proto.Equal(&events, &history.History{Events: winning.Events[7:]}) {
-							return fmt.Errorf("unexpected reverse task: %v", events)
+							return fmt.Errorf("unexpected reverse task: %v", &events)
 						}
 						if r.replayID != 0 {
 							if task.SourceTaskId != r.replayID || len(blobs) != 1 {
