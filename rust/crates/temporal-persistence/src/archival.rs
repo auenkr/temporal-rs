@@ -24,6 +24,18 @@ pub struct VisibilityProvider(HistoryProvider);
 
 impl VisibilityProvider {
     pub async fn archive(&self, uri: &str, record: VisibilityRecord) -> Result<(), ServiceError> {
+        self.archive_with_deduplication(uri, record, false).await
+    }
+
+    pub async fn archive_with_deduplication(
+        &self,
+        uri: &str,
+        record: VisibilityRecord,
+        deduplicate: bool,
+    ) -> Result<(), ServiceError> {
+        if let Some(bucket) = self.0.bucket(uri)? {
+            return bucket.archive_visibility(&record, deduplicate).await;
+        }
         let directory = self.resolve(uri)?;
         let (file_mode, dir_mode) = self.0.modes.expect("resolved filestore");
         tokio::task::spawn_blocking(move || {

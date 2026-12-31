@@ -105,3 +105,84 @@ async fn archive_sqlite_pages() {
     }
     assert_eq!(read_history_page(&output, &read).unwrap().batches, batches);
 }
+
+#[tokio::test]
+#[ignore = "requires loopback S3 fixture and pinned Go cursors"]
+async fn mixed_s3_pages() {
+    use std::fs;
+
+    let root = PathBuf::from(env::var_os("ARCHIVE_DIR").unwrap());
+    let endpoint = env::var("S3_FIXTURE").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    let provider = VisibilityProvider::register(&ArchivalTarget {
+        state: ARCHIVAL_ENABLED.into(),
+        provider: Some(ArchiverProvider {
+            s3store: Some(temporal_config::S3Archiver {
+                endpoint: Some(endpoint),
+                region: "us-east-1".into(),
+                s3_force_path_style: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let uri = "s3://bucket/archive";
+    let data = fs::read(root.join("retry.json")).unwrap();
+    let mut record: temporal_proto::temporal::server::api::archiver::v1::VisibilityRecord =
+        temporal_common::archival::decode_archive(&data).unwrap();
+    provider.archive(uri, record.clone()).await.unwrap();
+    provider.archive(uri, record.clone()).await.unwrap();
+    let puts = |run: &str| fs::read_to_string(root.join(format!("{run}.puts"))).unwrap();
+    assert_eq!(puts("go-first"), "11");
+    record.run_id = "hash-go".into();
+    for (length, expected) in [(42, "5"), (43, "9")] {
+        record.history_length = length;
+        for _ in 0..2 {
+            provider
+                .archive_with_deduplication(uri, record.clone(), true)
+                .await
+                .unwrap();
+            assert_eq!(puts("hash-go"), expected);
+        }
+    }
+    record.history_length = 42;
+    record.run_id = "hash-rust".into();
+    let failed = provider
+        .archive_with_deduplication(uri, record.clone(), true)
+        .await;
+    assert!(failed.is_err());
+    assert_eq!(puts("hash-rust"), "3");
+    record.run_id = "rust-first".into();
+    let error = provider.archive(uri, record).await.unwrap_err();
+    assert!(matches!(error.kind(), ErrorKind::Unavailable));
+
+    let page = |query: &str, size, token| {
+        provider.query(
+            "s3://bucket/archive".into(),
+            "ns".into(),
+            size,
+            token,
+            query.into(),
+        )
+    };
+    let saved = fs::read(root.join("all.go")).unwrap();
+    let middle = page("", 2, saved).await.unwrap();
+    assert_eq!(middle.records.len(), 2);
+    assert_eq!(middle.records[0].run_id, "b");
+    assert_eq!(middle.records[1].run_id, "c");
+    fs::write(root.join("all.rust"), middle.next_page_token).unwrap();
+
+    let query = "WorkflowType='sample' AND CloseTime='2023-11-15T0:00:00.999+02:00' AND SearchPrecision='Second'";
+    let first = page(query, 1, Vec::new()).await.unwrap();
+    assert_eq!(first.records.len(), 1);
+    assert_eq!(first.records[0].run_id, "b");
+    let saved = fs::read(root.join("second.go")).unwrap();
+    assert_eq!(first.next_page_token, saved);
+    fs::write(root.join("second.rust"), first.next_page_token).unwrap();
+    let last = page(query, 1, saved).await.unwrap();
+    assert_eq!(last.records.len(), 1);
+    assert_eq!(last.records[0].run_id, "c");
+    assert!(last.next_page_token.is_empty());
+}

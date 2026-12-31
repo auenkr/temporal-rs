@@ -120,6 +120,12 @@ static VISIBILITY: LazyLock<MessageDescriptor> = LazyLock::new(|| {
         .expect("visibility descriptor")
 });
 
+pub fn encode_visibility(record: &VisibilityRecord) -> Result<Vec<u8>, ServiceError> {
+    let message = DynamicMessage::decode(VISIBILITY.clone(), record.encode_to_vec().as_slice())
+        .map_err(internal)?;
+    serde_json::to_vec(&message).map_err(internal)
+}
+
 pub fn write_visibility(
     directory: &Path,
     record: &VisibilityRecord,

@@ -1,4 +1,4 @@
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus as Status;
 use temporal_sqlparser::Expr;
 
@@ -94,7 +94,7 @@ impl Filter {
                 self.empty |= *self.status.get_or_insert(status) != status;
             }
             "CloseTime" => {
-                let time = filestore_close_time(literal)?;
+                let time = go_time(literal)?.to_utc();
                 let tick = TimeDelta::nanoseconds(1);
                 match op {
                     "=" => {
@@ -135,7 +135,7 @@ pub(super) fn unquote(literal: &str) -> Result<&str, String> {
         .ok_or_else(|| format!("value {literal} is not a string value"))
 }
 
-fn filestore_close_time(literal: &str) -> Result<DateTime<Utc>, String> {
+pub(super) fn go_time(literal: &str) -> Result<DateTime<FixedOffset>, String> {
     // Go's time.Parse(time.RFC3339, ...) accepts a single-digit hour.
     if let Ok(text) = unquote(literal)
         && let Some([b'T', b'0'..=b'9', b':']) = text.as_bytes().get(10..13)
@@ -145,9 +145,10 @@ fn filestore_close_time(literal: &str) -> Result<DateTime<Utc>, String> {
     close_time(literal)
 }
 
-pub(super) fn close_time(literal: &str) -> Result<DateTime<Utc>, String> {
+pub(super) fn close_time(literal: &str) -> Result<DateTime<FixedOffset>, String> {
     if let Ok(nanos) = literal.parse::<i64>() {
-        return Ok(DateTime::from_timestamp_nanos(nanos.max(0)));
+        let time = DateTime::from_timestamp_nanos(nanos.max(0));
+        return Ok(time.fixed_offset());
     }
     let text = unquote(literal)?;
     let invalid = || format!("invalid RFC3339 close time: {text}");
@@ -158,5 +159,5 @@ pub(super) fn close_time(literal: &str) -> Result<DateTime<Utc>, String> {
     if time.timestamp_subsec_nanos() >= 1_000_000_000 {
         return Err(invalid());
     }
-    Ok(time.to_utc())
+    Ok(time)
 }

@@ -8,6 +8,7 @@ on:
       - rust/crates/temporal-common/src/archival/**
       - rust/crates/temporal-common/tests/archival.rs
       - rust/crates/temporal-persistence/src/archival.rs
+      - rust/crates/temporal-persistence/src/archival/s3.rs
       - rust/crates/temporal-persistence/tests/archival.rs
       - rust/crates/temporal-history/src/engine/delete/archival.rs
       - rust/crates/temporal-history/src/engine/delete/archival/**
@@ -45,11 +46,26 @@ jobs:
           }
           compare
           test -s "$ARCHIVE_DIR/go.token"
+          s3_source="$PWD/evals/archival/testdata/s3_time_test.go"
+          s3_target="$PWD/go/common/archiver/s3store/rust_time_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$s3_target" "$s3_source" > "$RUNNER_TEMP/s3-overlay.json"
+          python3 evals/archival/testdata/s3_pages.py &
+          server=$!
+          trap 'kill "$server" || true; rm -rf "$ARCHIVE_DIR"' EXIT
+          for attempt in {1..50}; do test -s "$ARCHIVE_DIR/endpoint" && break; sleep 0.1; done
+          export S3_FIXTURE=$(cat "$ARCHIVE_DIR/endpoint")
+          export AWS_EC2_METADATA_DISABLED=true AWS_ACCESS_KEY_ID=fixture AWS_SECRET_ACCESS_KEY=fixture
+          s3_compare() {
+            (cd go && go test -overlay "$RUNNER_TEMP/s3-overlay.json" -count=1 -run "$1" ./common/archiver/s3store)
+          }
+          s3_compare "^TestRustS3(Time|Pages)$"
+          test -z "$(gofmt -l "$s3_source")"
           (cd rust && rustup toolchain install --no-self-update && cargo test --locked -p temporal-common --test archival -- --ignored)
           test -s "$ARCHIVE_DIR/rust.token"
           READ_RUST=rust compare
           (cd rust && cargo test --locked -p temporal-persistence --test archival -- --include-ignored)
           test -d "$ARCHIVE_DIR/sqlite"
+          READ_RUST=rust s3_compare "^TestRustS3Pages$"
           READ_RUST=sqlite compare
           (cd rust && cargo test --locked -p temporal-history --lib archive_task_guards -- --ignored) | tee "$RUNNER_TEMP/task.log"
           grep -F 'test result: ok. 2 passed' "$RUNNER_TEMP/task.log"
