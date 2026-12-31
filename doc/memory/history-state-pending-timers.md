@@ -49,6 +49,26 @@ rows with one fetch. Rust rejected substituting ended rows before publication
 and adding them back on replay. All eight standby audits saw zero user timer,
 activity timer or activity transfer inserts.
 
-Scope remains standalone closed runs. Other fire/cancel sequences, running
-workflows, linked runs, cron, children, workflow retries and mixed pending
-operations remain outside this path.
+## Reused IDs across Continue-As-New and finite retries
+
+Dispatch `history-state-backfill.yml` with `cancellation=timer-chains`.
+`timer-chain` continues as new and `timer-retry` fails with retry in progress;
+both end in a completed run. Each run starts the same timer ID (workflow ID)
+at event 5, schedules another workflow task at 6 and closes at 9. Pinned Go
+retains one row per run with task status 1, not a shared timer. The timeout
+increases by one second per run, so substituting a sibling row changes expiry
+even though the ID and start event number match. Rust reconstructs the marker
+at workflow task scheduling without enqueueing work and validates the entire
+row against that run's history. Existing successor and retry checks apply.
+
+[Focused run 52899791569](https://github.com/auenkr/temporal-rs/actions/runs/52899791569)
+at `5eddb54b4` passed 26 Rust tests and eight paired jobs. Each pairing tested
+both two-run orders and all six three-run orders per case, with 22 history
+fetches per case. Duplicate and stale delivery preserved the terminal owner,
+history and isolated rows. Rust rejected replay with the next run's timer.
+All eight audits observed zero standby user timer, activity timer or activity
+transfer inserts.
+
+Linked support is limited to this single pending timer and two-task shape.
+Timeout retries, cron, children, running workflows, mixed pending operations
+and linked fire/cancel sequences remain outside this path.
