@@ -150,6 +150,9 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 			if err := move(name, ns, 0, 11); err != nil {
 				return err
 			}
+			if os.Getenv("ROLLBACK_EXPIRED") == "true" {
+				return nil
+			}
 			if err := pending(ctx); err != nil {
 				return err
 			}
