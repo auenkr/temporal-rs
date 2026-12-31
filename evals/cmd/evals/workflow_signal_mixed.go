@@ -81,7 +81,13 @@ func mixedSignalFrontends(ctx context.Context, c *cluster.Cluster, env []string)
 	if err := verify(); err != nil {
 		return err
 	}
-	if err := createDelayedWithSignal(ctx, api, ns, "mixed"); err != nil {
+	if os.Getenv("EVALS_SWS_DISTINCT") == "true" {
+		for _, name := range []string{ns, backoffNamespace} {
+			if err := distinctSignalCreate(ctx, api, name); err != nil {
+				return fmt.Errorf("distinct SignalWithStart namespace=%s: %w", name, err)
+			}
+		}
+	} else if err := createDelayedWithSignal(ctx, api, ns, "mixed"); err != nil {
 		return err
 	}
 	if err := verify(); err != nil {
@@ -94,7 +100,7 @@ func mixedSignalFrontends(ctx context.Context, c *cluster.Cluster, env []string)
 
 // Compare the entire closed history through both listeners, including the
 // implicit current run on Rust and the explicit run on Go.
-func mixedSignalReadback(ctx context.Context, api wf.WorkflowServiceClient, ns string, run *commonpb.WorkflowExecution) error {
+func mixedSignalReadback(ctx context.Context, api wf.WorkflowServiceClient, ns string, run *commonpb.WorkflowExecution, events int) error {
 	conn, err := grpc.NewClient("passthrough:///"+signalRustAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
 	if err != nil {
 		return err
@@ -105,7 +111,7 @@ func mixedSignalReadback(ctx context.Context, api wf.WorkflowServiceClient, ns s
 		return err
 	}
 	rustHistory, err := fullLocalHistory(ctx, wf.NewWorkflowServiceClient(conn), ns, &commonpb.WorkflowExecution{WorkflowId: run.WorkflowId})
-	if err != nil || len(goHistory.GetEvents()) != 6 || !proto.Equal(goHistory, rustHistory) {
+	if err != nil || len(goHistory.GetEvents()) != events || !proto.Equal(goHistory, rustHistory) {
 		return fmt.Errorf("mixed readback go=%v rust=%v err=%v", goHistory, rustHistory, err)
 	}
 	return nil

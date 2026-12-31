@@ -20,6 +20,19 @@ import (
 // The visibility fixture paces RPCs. Use separate warmed HTTP/2 connections
 // for creation only and require overlap in client transport observations.
 func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflowExecutionRequest, opts ...grpc.CallOption) (*wf.SignalWithStartWorkflowExecutionResponse, error) {
+	replies, err := signalBurst(ctx, [4]*wf.SignalWithStartWorkflowExecutionRequest{req, req, req, req}, opts...)
+	if err != nil {
+		return nil, err
+	}
+	for _, reply := range replies[1:] {
+		if !proto.Equal(reply, replies[0]) {
+			return nil, fmt.Errorf("same-ID responses differ: %v", replies)
+		}
+	}
+	return replies[0], nil
+}
+
+func signalBurst(ctx context.Context, requests [4]*wf.SignalWithStartWorkflowExecutionRequest, opts ...grpc.CallOption) ([]*wf.SignalWithStartWorkflowExecutionResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	addresses := []string{cluster.FrontendAddress}
@@ -41,7 +54,7 @@ func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflow
 		clients = append(clients, api)
 	}
 
-	const calls = 4
+	const calls = len(requests)
 	var results [calls]struct {
 		timing startTiming
 		remote peer.Peer
@@ -57,7 +70,7 @@ func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflow
 		r.timing.origin = origin
 		done.Go(func() {
 			call := context.WithValue(ctx, startTimingKey{}, &r.timing)
-			request := proto.CloneOf(req)
+			request := proto.CloneOf(requests[i])
 			ready.Done()
 			<-gate
 			api := clients[i%len(clients)]
@@ -73,7 +86,7 @@ func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflow
 		r := &results[i]
 		sent, reply := r.timing.rpcSent.Load(), r.timing.rpcReply.Load()
 		fmt.Printf("SignalWithStart request=%s call=%d peer=%v sent_ns=%d reply_ns=%d run=%s started=%t err=%v\n",
-			req.RequestId, i, r.remote.Addr, sent, reply, r.resp.GetRunId(), r.resp.GetStarted(), r.err)
+			requests[i].RequestId, i, r.remote.Addr, sent, reply, r.resp.GetRunId(), r.resp.GetStarted(), r.err)
 		lastSend = max(lastSend, sent)
 		if i == 0 || reply < firstReply {
 			firstReply = reply
@@ -81,7 +94,7 @@ func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflow
 	}
 	for i := range results {
 		r := &results[i]
-		if r.err != nil || r.timing.rpcSent.Load() == 0 || !proto.Equal(results[0].resp, r.resp) {
+		if r.err != nil || r.timing.rpcSent.Load() == 0 || r.resp == nil {
 			return nil, fmt.Errorf("concurrent call %d: response=%v error=%v first=%v", i, r.resp, r.err, results[0].resp)
 		}
 		if want := addresses[i%len(addresses)]; r.remote.Addr == nil || r.remote.Addr.String() != want {
@@ -91,11 +104,15 @@ func concurrentSignalCreate(ctx context.Context, req *wf.SignalWithStartWorkflow
 	if lastSend >= firstReply {
 		return nil, fmt.Errorf("inconclusive overlap: last send %d first reply %d", lastSend, firstReply)
 	}
-	fmt.Printf("SignalWithStart request=%s calls=%d common_overlap_ns=%d\n", req.RequestId, calls, firstReply-lastSend)
-	return results[0].resp, nil
+	fmt.Printf("SignalWithStart request=%s calls=%d common_overlap_ns=%d\n", requests[0].RequestId, calls, firstReply-lastSend)
+	replies := make([]*wf.SignalWithStartWorkflowExecutionResponse, calls)
+	for i := range results {
+		replies[i] = results[i].resp
+	}
+	return replies, nil
 }
 
-func checkSignalCreateRows(ctx context.Context, api wf.WorkflowServiceClient, req *wf.SignalWithStartWorkflowExecutionRequest, runID string) error {
+func checkSignalCreateRows(ctx context.Context, api wf.WorkflowServiceClient, req *wf.SignalWithStartWorkflowExecutionRequest, runID string, events int) error {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "temporal_business_ids" {
 		return fmt.Errorf("concurrent creation requires disposable Actions persistence")
 	}
@@ -115,11 +132,11 @@ func checkSignalCreateRows(ctx context.Context, api wf.WorkflowServiceClient, re
 	defer db.Close(ctx)
 	var runs, matches int
 	err = db.QueryRow(ctx, `SELECT count(*), count(*) FILTER (
-		WHERE e.run_id=uuid_send($3::text::uuid) AND e.next_event_id=7
+		WHERE e.run_id=uuid_send($3::text::uuid) AND e.next_event_id=$6
 		AND c.run_id=e.run_id AND c.create_request_id=$4 AND c.status=$5)
 		FROM executions e LEFT JOIN current_executions c USING (shard_id, namespace_id, workflow_id)
 		WHERE e.namespace_id=uuid_send($1::text::uuid) AND e.workflow_id=$2`,
-		ns.GetNamespaceInfo().GetId(), req.WorkflowId, runID, req.RequestId, int32(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED)).Scan(&runs, &matches)
+		ns.GetNamespaceInfo().GetId(), req.WorkflowId, runID, req.RequestId, int32(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED), events+1).Scan(&runs, &matches)
 	if err != nil || runs != 1 || matches != 1 {
 		return fmt.Errorf("workflow %s expected only completed run %s: runs=%d matches=%d err=%v", req.WorkflowId, runID, runs, matches, err)
 	}

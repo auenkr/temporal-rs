@@ -96,11 +96,11 @@ func signalCreateCase(ctx context.Context, api wf.WorkflowServiceClient, ns, imp
 	}
 	if concurrent {
 		if os.Getenv("EVALS_SWS_MIXED") == "true" {
-			if err := mixedSignalReadback(ctx, api, ns, run); err != nil {
+			if err := mixedSignalReadback(ctx, api, ns, run, 6); err != nil {
 				return err
 			}
 		}
-		if err := checkSignalCreateRows(ctx, api, req, run.RunId); err != nil {
+		if err := checkSignalCreateRows(ctx, api, req, run.RunId, 6); err != nil {
 			return err
 		}
 		fmt.Printf("Concurrent creation frontend=%s backoff=%t run=%s rows=1 signals=1\n", impl, ns == backoffNamespace, run.RunId)
