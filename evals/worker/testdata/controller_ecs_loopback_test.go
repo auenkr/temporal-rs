@@ -2,6 +2,7 @@ package ecsprobe
 
 import (
 	"context"
+ "bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -242,4 +243,47 @@ func TestRustECSLoopback(t *testing.T) {
 			t.Logf("rust delayed=%t primary=%v independent=%v reads=%d claim=retained", delay, s.writes, s.independent, s.reads)
 		})
 	}
+}
+
+func TestPostgresECSClaims(t *testing.T){
+ root:=t.TempDir();data:=filepath.Join(root,"db")
+ command:=func(name string,args ...string)string{out,err:=exec.CommandContext(t.Context(),name,args...).CombinedOutput();require.NoError(t,err,"%s",out);return strings.TrimSpace(string(out))}
+ command("initdb","-U","postgres","-A","trust","--no-locale","-E","UTF8","-D",data)
+ running:=false
+ start:=func(){command("pg_ctl","-D",data,"-l",filepath.Join(root,"pg.log"),"-o","-k "+root+" -p 55432 -h 127.0.0.1 -c fsync=on -c synchronous_commit=on","-w","start");running=true}
+ stop:=func(){command("pg_ctl","-D",data,"-m","fast","-w","stop");running=false}
+ defer func(){if running{stop()}}();start()
+ query:=func(statement string)string{return command("psql","-XAtq","-v","ON_ERROR_STOP=1","-h","127.0.0.1","-p","55432","-U","postgres","-d","postgres","-c",statement)}
+ query(`CREATE TABLE eval_ecs_claims(target text PRIMARY KEY, owner text NOT NULL, operation text NOT NULL)`)
+ s:=&service{t:t,delay:true,desired:7};server:=httptest.NewServer(s);defer server.Close()
+ probe:=func(service,id string,attempt,size int,expected string)*exec.Cmd{
+ cmd:=exec.CommandContext(t.Context(),os.Getenv("RUST_PROBE"),"--ignored","--exact","deployment::ecs_loopback::deliver","--nocapture")
+ cmd.Dir=t.TempDir()
+ cmd.Env=[]string{"PG_CLAIMS=127.0.0.1:55432","ENDPOINT="+strings.TrimPrefix(server.URL,"http://"),"SERVICE="+service,"ACTIVITY="+id,fmt.Sprintf("ATTEMPT=%d",attempt),fmt.Sprintf("SIZE=%d",size),"EXPECTED="+expected}
+ return cmd
+ }
+ // All processes wait on stdin before competing for the same target.
+ const count=8
+ var cmds [count]*exec.Cmd;var logs [count]bytes.Buffer
+ r,w,err:=os.Pipe();require.NoError(t,err);defer r.Close();defer w.Close()
+ for i:=range cmds{
+ cmd:=probe("example",fmt.Sprintf("race-%d",i),1,7,"race");cmd.Stdin=r;cmd.Stdout=&logs[i];cmd.Stderr=&logs[i];cmds[i]=cmd;require.NoError(t,cmd.Start())
+ }
+ _,err=w.Write(make([]byte,count));require.NoError(t,err);require.NoError(t,w.Close())
+ winner:=""
+ for i,cmd:=range cmds{err:=cmd.Wait();output:=logs[i].String();require.NoError(t,err,"%s",output);require.Contains(t,output,"delivery pid=");if strings.Contains(output,"race winner"){require.Empty(t,winner);winner=fmt.Sprintf("race-%d",i)}else{require.Contains(t,output,"race blocked")}}
+ require.NotEmpty(t,winner)
+ readClaim:=func()string{return query(`SELECT target || '|' || owner || '|' || operation FROM eval_ecs_claims ORDER BY target`)}
+ claim:=readClaim();require.Contains(t,claim,"us-east-1/fixture/example|");require.Contains(t,claim,`["fixture","ecs","run","`+winner+`",7]`)
+ deliver:=func(service,id string,attempt,size int,expected string){cmd:=probe(service,id,attempt,size,expected);out,err:=cmd.CombinedOutput();require.NoError(t,err,"%s",out);require.Contains(t,string(out),"delivery pid=");t.Logf("postgres pid=%d target=%s activity=%s attempt=%d result=%s",cmd.Process.Pid,service,id,attempt,expected)}
+ deliver("example",winner,2,7,"dispatch blocked")
+ deliver("independent","a",1,4,"ok")
+ stop()
+ deliver("independent","outage",1,5,"claim storage unavailable")
+ deliver("example","outage",1,4,"claim storage unavailable")
+ start();require.Equal(t,claim,readClaim())
+ s.drain();deliver("example",winner,3,7,"dispatch blocked");deliver("example","new",1,4,"dispatch blocked")
+ deliver("independent","b",1,2,"ok");require.Equal(t,claim,readClaim())
+ s.mu.Lock();defer s.mu.Unlock();require.Equal(t,[]int{7},s.writes);require.Equal(t,[]int{4,2},s.independent);require.Zero(t,s.reads)
+ t.Logf("postgres processes=%d winner=%s blocked=7 primary=%v independent=%v reads=%d claim retained through restart",count,winner,s.writes,s.independent,s.reads)
 }
