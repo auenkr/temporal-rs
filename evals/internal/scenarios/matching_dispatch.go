@@ -15,9 +15,15 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	serverenumspb "go.temporal.io/server/api/enums/v1"
+	detailspb "go.temporal.io/server/api/errordetails/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
+	queuepb "go.temporal.io/server/api/taskqueue/v1"
+	"go.temporal.io/server/common/number"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -133,6 +139,12 @@ func dispatchBacklog(ctx context.Context, env *Env, perKey bool) error {
 	}); err != nil {
 		return err
 	}
+	checkScale := func(want int64) error {
+		return dispatchScale(ctx, matchingservice.NewMatchingServiceClient(conn), namespace.GetNamespaceInfo().GetId(), env.Namespace, queue, want)
+	}
+	if err := checkScale(total); err != nil {
+		return err
+	}
 	type delivery struct {
 		at   time.Time
 		task *workflowservice.PollActivityTaskQueueResponse
@@ -204,5 +216,63 @@ func dispatchBacklog(ctx context.Context, env *Env, perKey bool) error {
 			return err
 		}
 	}
+	return checkScale(0)
+}
+
+func dispatchScale(ctx context.Context, svc matchingservice.MatchingServiceClient, nsID, ns string, q *taskqueuepb.TaskQueue, want int64) error {
+	req := &matchingservice.DescribeTaskQueuePartitionRequest{
+		NamespaceId: nsID, OnlyIfLoaded: true, ReportStats: true,
+		TaskQueuePartition: &queuepb.TaskQueuePartition{
+			TaskQueue: q.Name, TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			PartitionId: &queuepb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 0},
+		},
+		Versions: &taskqueuepb.TaskQueueVersionSelection{Unversioned: true},
+	}
+	expected := &queuepb.ClientPartitionCounts{
+		Read: 1, Write: 1, BacklogCap: int32(number.EncodeCompact8(128)), BacklogCount: []byte{number.EncodeCompact8(want)},
+	}
+	if err := eventually(ctx, 30*time.Second, func() error {
+		r, err := svc.DescribeTaskQueuePartition(ctx, req)
+		if err != nil {
+			return err
+		}
+		stats := r.VersionsInfoInternal[""].GetPhysicalTaskQueueInfo().GetTaskQueueStats()
+		s := r.GetScaleInfo()
+		if stats == nil || stats.ApproximateBacklogCount != want || s.GetRead() != 1 || s.GetWrite() != 1 ||
+			s.GetBacklogCap() != expected.BacklogCap || string(s.GetBacklogCounts()) != string(expected.BacklogCount) {
+			return fmt.Errorf("want backlog %d and counts %v, got stats %v scale %v", want, expected, stats, s)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	// A stale poll must return the current scale without consuming an activity.
+	stale, err := proto.Marshal(&queuepb.ClientPartitionCounts{Read: 100, Write: 100})
+	if err != nil {
+		return err
+	}
+	poll, cancel := context.WithTimeout(metadata.AppendToOutgoingContext(ctx, "pcnt-bin", string(stale)), 5*time.Second)
+	defer cancel()
+	var trailer metadata.MD
+	_, err = svc.PollActivityTaskQueue(poll, &matchingservice.PollActivityTaskQueueRequest{
+		NamespaceId: nsID, PollerId: uuid.NewString(),
+		PollRequest: &workflowservice.PollActivityTaskQueueRequest{Namespace: ns, TaskQueue: q, Identity: "stale-dispatch"},
+	}, grpc.Trailer(&trailer))
+	if status.Code(err) != codes.Aborted {
+		return fmt.Errorf("stale poll expected Aborted, got %v", err)
+	}
+	details := status.Convert(err).Details()
+	if len(details) != 1 {
+		return fmt.Errorf("unexpected stale poll details %v", details)
+	}
+	if _, ok := details[0].(*detailspb.StalePartitionCountsFailure); !ok {
+		return fmt.Errorf("unexpected stale poll detail %T", details[0])
+	}
+	var got queuepb.ClientPartitionCounts
+	values := trailer.Get("pcnt-bin")
+	if len(values) != 1 || proto.Unmarshal([]byte(values[0]), &got) != nil || !proto.Equal(&got, expected) {
+		return fmt.Errorf("stale poll expected %v, got %q", expected, values)
+	}
+	fmt.Printf("verified backlog %d and stale poll trailer %v\n", want, &got)
 	return nil
 }

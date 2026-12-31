@@ -4,3 +4,12 @@ matching.numTaskqueueWritePartitions:
   - value: 1
 matching.numTaskqueueReadPartitions:
   - value: 1
+matching.partitionScaleManager:
+  - value:
+      enabled: true
+      backgroundInterval: 1s
+matching.partitionScaler:
+  - value:
+      enabled: true
+      fixed: 1
+      backlogCap: 128
