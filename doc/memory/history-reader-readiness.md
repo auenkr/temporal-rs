@@ -361,3 +361,33 @@ No cleanup or service change was needed for logical continuity.
 Coverage is one signal with native replication active and a stable source
 afterward. A stalled stream needing suffix repair, continuous writes and
 failover during import remain unverified. The diagnostic stays read-only.
+
+## Bounded writes through a stalled replication stream
+
+[First run](https://github.com/auenkr/temporal-rs/actions/runs/53021996860)
+passed with both Go receivers. Both Rust receivers returned Invalid import
+token at the suffix commit. Replaying the initial batch of a persisted run
+can resume on its existing branch. Appending then advances the version
+endpoint in place, so comparing entire untrimmed histories rejected a
+legitimate extension.
+
+At `d2741d2c1` Rust also accepts a strictly longer current branch when
+the original size, branch count and current index match and the entire
+inventory truncated to the persisted endpoint equals the stored inventory.
+This comparison includes physical tokens, sibling histories and versions.
+The existing fork and record-version paths remain in place.
+
+[Focused Actions 53023167475](https://github.com/auenkr/temporal-rs/actions/runs/53023167475)
+passed all four History pairings with `reader_stall=true`. A disposable
+loopback relay held shard 1 delivery at task 1048605 with durable next
+1048603. Two signals arrived during initial staging and two during the
+next bounded export's import. Admin advanced the standby from two to four
+events while the source reached six. A fifth signal followed release.
+Each request was sent twice with its original request ID. Native replication
+passed cutoff 1048617 and produced exactly seven events in order before
+the final replay. Reimport preserved execution, current, tree and node
+versions. Both offline continuity checks passed without diagnostic changes.
+
+The fixture uses bounded interleaved writes, a held stream and available
+Admin APIs. It does not cover unbounded traffic, failover, or simultaneous
+independent importers.
