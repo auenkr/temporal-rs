@@ -23,6 +23,8 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/grpc"
+	grpcpeer "google.golang.org/grpc/peer"
 )
 
 func rollingWorkflow(ctx workflow.Context) (string, error) {
@@ -39,6 +41,8 @@ type rollingSample struct {
 	SentMS, AckMS, LatencyUS   [3]int64
 	LagMS, LifetimeUS, Signals int64
 	OpenedUS, ClosedUS         int64
+	SentUS                     [3]int64
+	Local, Remote              [3]string
 }
 
 func (s *rollingSample) drive(ctx context.Context, origin, due time.Time, ns string, peers []client.Client, phase *atomic.Int32) error {
@@ -55,7 +59,9 @@ func (s *rollingSample) drive(ctx context.Context, origin, due time.Time, ns str
 		call, cancel := context.WithTimeout(ctx, 5*time.Second)
 		s.Phase[i] = phase.Load()
 		peer := peers[s.Phase[i]]
+		var socket grpcpeer.Peer
 		start := time.Now()
+		s.SentUS[i] = start.UnixMicro()
 		s.SentMS[i] = start.Sub(origin).Milliseconds()
 		var err error
 		if i == 0 {
@@ -71,9 +77,12 @@ func (s *rollingSample) drive(ctx context.Context, origin, due time.Time, ns str
 			_, err = peer.WorkflowService().SignalWorkflowExecution(call, &wf.SignalWorkflowExecutionRequest{
 				Namespace: ns, WorkflowExecution: &common.WorkflowExecution{WorkflowId: s.ID, RunId: s.Run},
 				SignalName: "release", RequestId: s.RequestID,
-			})
+			}, grpc.Peer(&socket))
 		}
 		s.LatencyUS[i] = time.Since(start).Microseconds()
+		if socket.LocalAddr != nil && socket.Addr != nil {
+			s.Local[i], s.Remote[i] = socket.LocalAddr.String(), socket.Addr.String()
+		}
 		s.AckMS[i] = time.Since(origin).Milliseconds()
 		cancel()
 		if err != nil {
@@ -138,7 +147,7 @@ func TestFrontendRollingLoad(t *testing.T) {
 	pair := os.Getenv("ROLLING_PAIR")
 	repeated := pair != ""
 	if repeated {
-		if !slices.Contains([]string{"a", "b", "c", "d"}, pair) {
+		if !slices.Contains([]string{"a", "b", "c", "d", "a_release", "b_release", "c_release"}, pair) {
 			t.Fatal("invalid load pair")
 		}
 		store += pair + "_"

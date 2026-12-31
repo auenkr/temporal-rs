@@ -1,0 +1,105 @@
+name: Frontend signal timing
+on:
+  workflow_dispatch:
+  push:
+    branches: [wip/dec31-signal-timing-2ab236a19]
+    paths:
+      - .github/workflows/frontend-signal-timing.yml
+      - evals/scripts/signal-timing.py
+      - evals/cmd/evals/frontend_rolling_load_test.go
+permissions:
+  contents: read
+jobs:
+  rolling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/bin/temporal-server
+      ROLLING_LOAD: '1'
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
+      RESULTS: ${{ github.workspace }}/results/rolling
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build pinned Go with History timing overlay
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p bin
+          python3 evals/scripts/signal-timing.py overlay "$RUNNER_TEMP"
+          go -C go build -overlay="$RUNNER_TEMP/overlay.json" -o "$GO_SERVER" ./cmd/server
+          go -C go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build Rust dev server
+        working-directory: rust
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          cargo build --locked -p temporal-server
+          install -Dm755 target/debug/temporal-server "$RUST_SERVER"
+      - uses: ./.github/actions/rust-release
+        with:
+          destination: bin/temporal-server-release
+      - name: Rotate three Frontends on independent stores
+        working-directory: evals
+        env:
+          CGO_ENABLED: '0'
+        shell: bash
+        run: |
+          source scripts/frontend-databases.sh
+          root="$RESULTS"
+          dev="$RUST_SERVER"
+          for trial in a/go a/rust a/release b/rust b/release b/go c/release c/go c/rust; do
+            arm=${trial##*/}
+            export ROLLING_PAIR="${trial%/*}" RUST_SERVER="$dev"
+            if [[ "$arm" == release ]]; then
+              arm=rust
+              ROLLING_PAIR+=_release
+              RUST_SERVER="$dev-release"
+            fi
+            export ROLLING_CANDIDATE="$arm" RESULTS="$root/$trial"
+            mkdir -p "$RESULTS"
+            frontend_databases "frontend_rolling${ROLLING_PAIR:+_$ROLLING_PAIR}" "$arm"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            go test ./cmd/evals -count=1 -v -timeout 8m -run '^TestFrontendRollingLoad$' 2>&1 | tee "$RESULTS/test.log"
+            grep -F 'matched signals=224' "$RESULTS/test.log"
+            jq -e 'length == 480 and (map(.Run) | unique | length) == 480 and all(.[]; .Signals == 1)' "$RESULTS/ledger.json"
+            python3 scripts/signal-timing.py "$RESULTS" | tee "$RESULTS/timing.txt"
+          done
+      - name: Check formatting
+        if: always()
+        run: |
+          gofmt -d evals/cmd/evals/frontend_rolling_load_test.go | tee "$RUNNER_TEMP/rolling.diff"
+          test ! -s "$RUNNER_TEMP/rolling.diff"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: frontend-signal-timing
+          path: results/rolling
