@@ -1,0 +1,3 @@
+# Disposable Actions cluster. Include the registry's two copies of the ID.
+history.maxInFlightUpdatePayloads:
+  - value: 512

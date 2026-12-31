@@ -57,6 +57,10 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	defer c.Close()
 	w := worker.New(c, id, worker.Options{DisableRegistrationAliasing: true})
 	w.RegisterWorkflowWithOptions(heldCounter, workflow.RegisterOptions{Name: "HeldCounter"})
+	limit := mixed && os.Getenv("EVALS_UPDATE_BYTE_LIMIT") == "true"
+	if limit {
+		w.RegisterWorkflowWithOptions(policyCounter, workflow.RegisterOptions{Name: "PolicyCounter"})
+	}
 	links := mixed && os.Getenv("EVALS_UPDATE_LINKS") == "true"
 	if links {
 		w.RegisterWorkflowWithOptions(linkCounter, workflow.RegisterOptions{Name: "LinkCounter"})
@@ -118,6 +122,12 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	creator := 0
 	if mixed && impl == cluster.Rust {
 		creator = 1
+	}
+	if limit {
+		if err := startWorker(); err != nil {
+			return err
+		}
+		return updateByteBoundary(ctx, clients[creator], clients[1-creator], req, impl)
 	}
 	if links {
 		if replace == nil {
