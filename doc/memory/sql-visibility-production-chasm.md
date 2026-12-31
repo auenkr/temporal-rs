@@ -141,3 +141,24 @@ workflow remained open and isolated. No blocker or production change was
 needed. This covers successful late callbacks after durable start. Early,
 duplicate and failure callbacks, result retrieval and Rust task polling
 were outside this matrix.
+
+## Failed and duplicate asynchronous Nexus callbacks
+
+[Focused PostgreSQL run 52955518566](https://github.com/auenkr/temporal-rs/actions/runs/52955518566)
+passed at c4fd9d485. The async_business_ids matrix exercised all four Go
+and Rust completion frontend and History combinations. Each job used a
+fresh namespace per outcome and waited for a durable async start.
+
+For success and failure the namespace-scoped HTTP callback returned 200.
+After the first terminal visibility read, an identical replay through the
+same frontend returned 400, matching pinned Go for standalone operations.
+The writer reread the same terminal list protobufs after replay. The other
+frontend then returned identical records. Go DescribeNexusOperationExecution
+with IncludeOutcome confirmed the original run and either Completed with
+the JSON result "done" or Failed with the message "visibility failure".
+
+Each division had one closed target-0 and two open controls. The activity
+remained Completed even when Nexus failed. The ordinary workflow sharing
+that ID remained the sole open workflow match. No production changes were
+required. This covers sequential identical retries after visibility has
+converged. Concurrent, conflicting and early callbacks remain untested here.
