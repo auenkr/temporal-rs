@@ -270,3 +270,14 @@ candidate. A single observed candidate is diagnostic only. These consistency
 checks cannot detect every silent omission, especially a historical sibling
 with no visible reference. Public reads have no shared snapshot and the
 no-replay decision remains in force even after a positive control match.
+
+[Focused Actions run 53057700782](https://github.com/auenkr/temporal-rs/actions/runs/53057700782)
+passed both jobs on `31c6491cc` with driver `3219deb85`. All 64 observations
+remained unresolved across Go, Rust and both mixed sequences. Counts were
+16 real partial pages, 16 omitted current rows, 16 missing tags, eight
+missing continuation parents and eight duplicate matches. All eight lost
+reply workflows kept three runs, unchanged histories and creation IDs, and
+a running intervening execution. No automatic reset occurred. The
+[first attempt](https://github.com/auenkr/temporal-rs/actions/runs/53056823459)
+hit namespace visibility throttling. Pace the fixture's repeated list calls
+by 400 ms and require each fault to take effect. Server limits are unchanged.
