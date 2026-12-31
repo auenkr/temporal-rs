@@ -211,7 +211,7 @@ func (f *continuityFixture) finishRunningCancel(ctx context.Context, passive, ow
 		cursor, cursorErr := reverseReaderNext(ctx)
 		fmt.Printf("before cancellation restart reverse reader=%d err=%v\n", cursor, cursorErr)
 		if trace := owner.cancelStream; trace != nil {
-			if trace.mode == "durable" && (cursorErr != nil || cursor <= 0) {
+			if (trace.mode == "durable" || trace.bootstrap != nil) && (cursorErr != nil || cursor <= 0) {
 				return fmt.Errorf("missing pre-restart checkpoint: %d %v", cursor, cursorErr)
 			}
 			trace.hold.Store(true)

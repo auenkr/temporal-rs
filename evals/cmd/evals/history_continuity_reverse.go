@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -11,6 +12,9 @@ import (
 	pb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/protobuf/proto"
 )
+
+var errMissingQueue = errors.New("missing persisted replication queue")
+var errMissingReader = errors.New("missing persisted reverse reader")
 
 func reverseReaderNext(ctx context.Context) (int64, error) {
 	raw, err := standbyHeartbeatSQL(ctx, "SELECT encode(data,'hex') FROM shards WHERE shard_id=1")
@@ -24,11 +28,11 @@ func reverseReaderNext(ctx context.Context) (int64, error) {
 	}
 	queue := shard.QueueStates[3]
 	if queue == nil {
-		return 0, fmt.Errorf("missing persisted replication queue")
+		return 0, errMissingQueue
 	}
 	reader := queue.GetReaderStates()[1<<32|1]
 	if reader == nil {
-		return 0, fmt.Errorf("missing persisted reverse reader")
+		return 0, errMissingReader
 	}
 	return durableNext(reader)
 }

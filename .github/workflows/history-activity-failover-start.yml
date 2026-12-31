@@ -10,7 +10,7 @@ on:
       cancellation_stream:
         description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
         type: choice
-        options: ['off', compare, immediate, ready, durable, prevention]
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap]
         default: 'off'
       pending_cancel_restart:
         description: Restart promoted History between cancellation heartbeat and worker acknowledgment
@@ -165,7 +165,7 @@ jobs:
           mkdir -p "$RESULTS"
           echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA $RESTORE_RUST_PEERS $ACTIVITY_RETRY_STAMP partitions=$MATCHING_PARTITIONS" > "$RESULTS/revision.txt"
           printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
-          if [[ "$CANCEL_STREAM" == durable ]]; then
+          if [[ "$CANCEL_STREAM" == durable || "$CANCEL_STREAM" == bootstrap ]]; then
             printf 'history.shardFirstUpdateInterval:\n  - value: 0s\nhistory.shardUpdateMinInterval:\n  - value: 0s\n' >> "$DYNAMIC_CONFIG"
           fi
           if [[ "$ACTIVITY_MATCHING_START" == true ]]; then
@@ -186,6 +186,10 @@ jobs:
           for cluster in active standby; do
             scripts/setup-postgres.sh "global_$cluster" "visibility_$cluster" > "$RESULTS/setup-$cluster.log" 2>&1
           done
+          if [[ "$CANCEL_STREAM" == bootstrap ]]; then
+            psql -X -v ON_ERROR_STOP=1 -h "$SQL_HOST" -U "$SQL_USER" -d global_standby -c \
+              'CREATE TABLE eval_reverse_subscription (initialized boolean NOT NULL); INSERT INTO eval_reverse_subscription VALUES (false);'
+          fi
           outcome=passed
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/control.log" || outcome=failed
           if [[ "$ACTIVITY_RETRY_ROLLBACK" == true ]]; then

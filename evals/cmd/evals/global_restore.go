@@ -599,8 +599,11 @@ func globalRestore() (err error) {
 		}
 	}
 	var outboundAddress string
-	if mode := os.Getenv("CANCEL_STREAM"); mode == "immediate" || mode == "ready" || mode == "durable" {
+	if mode := os.Getenv("CANCEL_STREAM"); mode == "immediate" || mode == "ready" || mode == "durable" || mode == "bootstrap" {
 		standby.cancelStream = &cancelStreamTrace{mode: mode, release: make(chan struct{})}
+		if mode == "bootstrap" {
+			standby.cancelStream.bootstrap = &reverseBootstrap{first: make(chan struct{}), denied: make(chan struct{})}
+		}
 		observer := &gapRelay{source: standby.conn, cancelStream: standby.cancelStream}
 		address, stop, err := observer.listen()
 		if err != nil {
@@ -672,6 +675,11 @@ func globalRestore() (err error) {
 		return nil
 	}); err != nil {
 		return err
+	}
+	if trace := standby.cancelStream; trace != nil && trace.bootstrap != nil {
+		if err := trace.bootstrap.initialize(ctx, standby); err != nil {
+			return err
+		}
 	}
 	if os.Getenv("READER_READINESS") == "true" {
 		if err := fixtureReaders(ctx, "caught-up", active, standby); err != nil {

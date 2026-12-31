@@ -299,6 +299,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		case <-trace.release:
 		}
 	}
+	if trace != nil && trace.bootstrap != nil {
+		if err := trace.bootstrap.admit(ctx); err != nil {
+			return status.Error(codes.Unavailable, err.Error())
+		}
+	}
 	if r.updateQueue != nil && firstShard {
 		select {
 		case <-ctx.Done():
@@ -348,6 +353,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if trace != nil {
 				state := req.GetSyncReplicationState()
 				fmt.Printf("cancel receiver stream=%d base=%d high=%d\n", stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				if bootstrap := trace.bootstrap; bootstrap != nil && !bootstrap.restarted.Load() {
+					bootstrap.firstOnce.Do(func() { close(bootstrap.first) })
+					<-ctx.Done()
+					return
+				}
 				if up.Send(req) != nil {
 					return
 				}

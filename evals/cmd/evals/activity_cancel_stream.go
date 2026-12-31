@@ -9,9 +9,10 @@ import (
 )
 
 type cancelStreamTrace struct {
-	mode    string
-	hold    atomic.Bool
-	release chan struct{}
+	mode      string
+	hold      atomic.Bool
+	release   chan struct{}
+	bootstrap *reverseBootstrap
 
 	mu         sync.Mutex
 	stream     int32
@@ -66,11 +67,29 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 	}
 	next, readerErr := reverseReaderNext(ctx)
 	fmt.Printf("cancel durable task=%d events=[11,14) next=%d readerErr=%v\n", task, next, readerErr)
-	if t.mode == "durable" && (readerErr != nil || next <= 0 || next > task) {
+	durable := t.mode == "durable" || t.bootstrap != nil
+	if durable && (readerErr != nil || next <= 0 || next > task) {
 		return fmt.Errorf("unsafe restart checkpoint %d for task %d: %v", next, task, readerErr)
+	}
+	if t.bootstrap != nil {
+		t.bootstrap.missing.Store(true)
 	}
 	if t.mode != "ready" {
 		close(t.release)
+	}
+	if t.bootstrap != nil {
+		select {
+		case <-t.bootstrap.denied:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(30 * time.Second):
+			return fmt.Errorf("missing checkpoint not rejected")
+		}
+		h, err := fullLocalHistory(ctx, passive.workflow, f.name, run)
+		if err != nil || len(h.GetEvents()) != 10 {
+			return fmt.Errorf("passive changed during checkpoint loss: %v", err)
+		}
+		t.bootstrap.missing.Store(false)
 	}
 	var previous int32
 	for round := 1; round <= 2; round++ {
@@ -103,12 +122,16 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		next, readerErr := reverseReaderNext(call)
 		t.mu.Lock()
 		delivered := t.deliveries[task]
+		unique := len(t.deliveries)
 		t.mu.Unlock()
+		if t.bootstrap != nil && unique > 1 {
+			return fmt.Errorf("unexpected reverse history deliveries: %d distinct tasks", unique)
+		}
 		h, err := fullLocalHistory(call, passive.workflow, f.name, run)
 		if err != nil {
 			return err
 		}
-		if delivered != 1 || len(h.Events) != 13 || (t.mode == "durable" && (readerErr != nil || next <= task)) {
+		if delivered != 1 || len(h.Events) != 13 || (durable && (readerErr != nil || next <= task)) {
 			return fmt.Errorf("cancel recovery incomplete task=%d durable=%d readerErr=%v delivered=%d passive=%d", task, next, readerErr, delivered, len(h.Events))
 		}
 		return f.checkCanceledHistory(call, passive)
