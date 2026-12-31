@@ -129,13 +129,11 @@ impl RootBatch {
         batch: &[Stored<HistoryEvent>],
         prior: &[Vec<Stored<HistoryEvent>>],
         last: i64,
+        count: usize,
     ) -> Result<Self> {
         let invalid = || Error::invalid_argument("invalid snapshot update chain");
         let (done, accepted, completed, close) = match (last, batch) {
-            (6..=8, [done, accepted, result @ .., close]) if done.event_id == 4 => {
-                (done, accepted, result, close)
-            }
-            (9 | 10, [done, accepted, schedule]) if done.event_id == 4 => {
+            (9 | 10, [done, accepted, schedule]) if count == 1 && done.event_id == 4 => {
                 if done.event_type() != EventType::WorkflowTaskCompleted
                     || accepted.event_type() != EventType::WorkflowExecutionUpdateAccepted
                     || schedule.event_type() != EventType::WorkflowTaskScheduled
@@ -146,7 +144,10 @@ impl RootBatch {
                 WorkflowTaskScheduledEventAttributes::of(schedule)?;
                 return Ok(Self::TaskStart);
             }
-            (9 | 10, [done, result @ .., close]) if done.event_id == 8 => {
+            (_, [done, accepted, result @ .., close]) if done.event_id == 4 => {
+                (done, accepted, result, close)
+            }
+            (9 | 10, [done, result @ .., close]) if count == 1 && done.event_id == 8 => {
                 let accepted = prior
                     .iter()
                     .flatten()
@@ -175,7 +176,7 @@ impl RootBatch {
         let mut ids = std::collections::HashSet::new();
         for event in std::iter::once(accepted).chain(completed) {
             match event.event_type() {
-                EventType::WorkflowExecutionUpdateAccepted if event.event_id == 5 || last == 8 => {
+                EventType::WorkflowExecutionUpdateAccepted if ids.len() < count => {
                     let acceptance = WorkflowExecutionUpdateAcceptedEventAttributes::of(event)?;
                     let request = acceptance.accepted_request.as_ref().ok_or_else(invalid)?;
                     let meta = request.meta.as_ref().ok_or_else(invalid)?;
@@ -206,6 +207,9 @@ impl RootBatch {
                 }
                 _ => return Err(invalid()),
             }
+        }
+        if ids.len() != count {
+            return Err(invalid());
         }
         Ok(Self::Closed)
     }
@@ -1519,12 +1523,15 @@ impl WorkflowApi {
                 || info.child_execution_count != 0
                 || !snapshot.signal_requested_ids.is_empty()
                 || status != WorkflowExecutionStatus::Completed
-                || !matches!(last.event_id, 6..=10)
             {
                 return Err(Error::NotPorted("unsupported update snapshot"));
             }
-            let expected_updates = if last.event_id == 8 { 2 } else { 1 };
-            if info.update_count != expected_updates
+            // One task has one acceptance and at most one completion per ID.
+            // Only a single update may span the second task.
+            let count = info.update_infos.len() as i64;
+            let split = count == 1 && matches!(last.event_id, 9 | 10);
+            if !(1..=4).contains(&count)
+                || (!split && !(5 + count..=5 + 2 * count).contains(&last.event_id))
                 || info.update_infos.len() != info.update_count as usize
                 || info.root_workflow_id != info.workflow_id
                 || info.root_run_id != execution.run_id
@@ -1692,7 +1699,12 @@ impl WorkflowApi {
                     expected += 1;
                 }
                 phase = if update && phase == RootBatch::TaskCompletion {
-                    RootBatch::closed_update(&batch, &batches, last.event_id)?
+                    RootBatch::closed_update(
+                        &batch,
+                        &batches,
+                        last.event_id,
+                        info.update_infos.len(),
+                    )?
                 } else if phase == RootBatch::ChildStarted {
                     let invalid = || Error::invalid_argument("invalid child start batch");
                     let [started, schedule] = batch.as_slice() else {
