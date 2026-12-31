@@ -41,3 +41,39 @@ This is a pinned Go behavior independent of swapping. Only the Rust-first merge 
 `evals/scripts/namespace-dlq-visibility.sql` is a single PostgreSQL SELECT for the pinned JSON metadata format, separate from the destructive harness. Use a read-only role against the correct cluster's primary persistence database, not visibility. It reports metadata version, namespace ack, physical count, count at or below ack and the first/last such IDs without returning task payloads. No result means missing metadata, not a clean queue. All 18 checks compared metadata version, bytes, encoding, row IDs, encodings and payload bytes against the original refill snapshot; all were unchanged. The diagnostic returned `1|1|3|2|0|1` for hidden refills and `0|-1|3|0||` for the visible refill.
 
 The query detects rows excluded by a normal fresh listing at one snapshot. It cannot prove ID reuse by itself: generation is absent, and a bound can exceed the highest allocated ID. Proving reuse here required the writer observations, empty queue check and new payload markers. Zero hidden rows does not rule out earlier loss. If hidden rows exist, pause destructive administration, retain a consistent snapshot and correlate with enqueue and application records before any recovery decision. Do not automatically reset the ack, replay rows or reuse saved purge bounds. No runtime behavior or schema changes are part of this follow-up.
+
+## Refill cursors across Frontend replacement
+
+Candidate `3eec569c5` from `b48b96bcf`, Go `6f1263af4`. In
+`go/common/persistence/sql/queue.go`, ReadMessagesFromDLQ formats a
+malformed cursor with Go's `%v`. Rust SQL used debug formatting, returning
+`invalid next page token [0, 17, 255]` instead of
+`invalid next page token [0 17 255]`. Both reject nonempty tokens whose
+length differs from eight. The change preserves Internal and matches the
+decimal byte separators. It leaves valid little-endian cursors unchanged.
+
+The disposable PostgreSQL fixture in `evals/cmd/evals/admin_dlq_positive.go`
+checks the exact malformed-token status on every owner, retries the listing
+and compares it with the physical refill. The first owner reads one task.
+The next two independently resume its cursor. With ack 1 the first task is
+ID 2 and the continuation must be empty. With ack -1 the first task is ID 0
+and the continuation must contain the exact payloads for IDs 1 and 2.
+Each window still compares row and metadata bytes against the original
+snapshot. The trace requires two successful reads and one Internal per
+window in addition to the initial drain where applicable.
+
+The saved cursor is issued **after** refill. This does not establish that
+a pre-drain cursor identifies a later generation. The namespace DLQ
+rollout blocker remains open. Advancing Rust's merge ack to mimic Go
+would hide recycled IDs, and dropping a stored ack would expose tasks
+without evidence that replay is safe. No allocator, merge, purge, schema
+or recovery behavior changed.
+
+[Focused Actions run 53019593767](https://github.com/auenkr/temporal-rs/actions/runs/53019593767)
+passed job 164169219440 on the candidate with the two selectors above.
+All 18 listener windows matched the error and read checks, including
+12 resumptions across replacement processes. All snapshots stayed
+unchanged. Only the three Rust-first merge windows exposed all three
+rows. The other 15 still exposed only ID 2. The pre-fix punctuation
+difference was established by source inspection. This run exercised
+pinned Go and the corrected Rust build.
