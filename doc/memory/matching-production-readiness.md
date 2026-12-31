@@ -99,9 +99,11 @@ change is justified by the incomplete comparison.
   Go/Go on both mixed pairings and Rust/Rust for forwarded dispatch, timeout,
   child cancellation and replacement delivery after fixing a missed root
   timeout counter. Graceful child replacement in both directions also
-  matched on surviving root counters, waiter cleanup and delivery. Abrupt
-  process loss, root replacement and complete OpenTelemetry export remain
-  unverified by this check.
+  matched on surviving root counters, waiter cleanup and delivery. Graceful
+  root replacement passed with surviving child polls after verifying child
+  connectivity to the new root. Immediate delivery at resolver convergence,
+  abrupt process loss and complete OpenTelemetry export remain unverified
+  by this check.
 - [Cassandra configuration](matching-cassandra-config.md) documents separate
   write and response budgets and a mutual-TLS relay test. DNS-SNI proxy
   routing and hot certificate reload are unsupported there. This evidence
