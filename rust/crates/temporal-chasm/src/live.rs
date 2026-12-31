@@ -11,6 +11,8 @@ mod tasks;
 pub(crate) mod tests;
 
 pub use tasks::SideEffectTaskState;
+#[cfg(feature = "eval-scheduler-chain")]
+pub use tasks::category as side_effect_category;
 
 use std::any::{Any, type_name};
 use std::collections::{BTreeMap, BTreeSet};

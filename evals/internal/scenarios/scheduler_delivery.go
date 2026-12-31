@@ -131,6 +131,8 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			seed.State.GeneratorState.LastProcessedTime = timestamppb.New(time.Now().UTC().Truncate(time.Hour).Add(-time.Hour))
 		}
 		var pending *schedulespb.BufferedStart
+		var originalTransfer schedulerTask
+		var observedAttempt int64
 		var rid string
 		for attempt := 0; attempt < 3; attempt++ {
 			env.Cluster.BlockSchedulerDispatch = pre && attempt == 0
@@ -204,6 +206,21 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					if err := singleSchedulerTarget(ctx, ns, id); err != nil {
 						return err
 					}
+					if originalTransfer != nil {
+						observedAttempt = b.Attempt
+						info := originalTransfer.GetChasmTaskInfo()
+						version := info.TaskVersionedTransition
+						identity := fmt.Sprintf("%s %s %d %d %d %d", b.RequestId, originalTransfer.GetRunId(), originalTransfer.GetTaskId(), version.NamespaceFailoverVersion, version.TransitionCount, info.TaskVersionedTransitionOffset)
+						if owner == cluster.Rust && !env.Cluster.SchedulerTransferObserved(identity, b.RequestId, originalTransfer.GetTaskId(), attempt == 2) {
+							return fmt.Errorf("waiting for original transfer %s on attempt %d", identity, attempt)
+						}
+						if attempt == 2 {
+							if err := checkRetiredTransfer(ctx, originalTransfer); err != nil {
+								return err
+							}
+						}
+						fmt.Printf("scheduler persisted transfer owner=%s retired=%t identity=%s\n", owner, attempt == 2, identity)
+					}
 					fmt.Printf("scheduler outbound owner=%s attempt=%d request=%s run=%s recorded=%t invokerAttempt=%d\n", owner, attempt, b.RequestId, rid, b.HasCallback, b.Attempt)
 					return nil
 				})
@@ -244,8 +261,25 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return err
 					}
 				}
-				if err := pendingSchedulerTask(ctx, ns, id, reverse || due); err != nil {
+				task, err := readPendingSchedulerTask(ctx, ns, id, reverse || due)
+				if err != nil {
 					return err
+				}
+				if pre && reverse {
+					if attempt == 0 {
+						originalTransfer = task
+					} else if !proto.Equal(originalTransfer, task) {
+						// Go may already have durably advanced the retry while we
+						// inspected the target. Rust drops the reply before writing.
+						prev, next := originalTransfer.GetChasmTaskInfo(), task.GetChasmTaskInfo()
+						if owner != cluster.Go || observedAttempt <= pending.Attempt ||
+							task.GetRunId() != originalTransfer.GetRunId() || task.GetTaskId() <= originalTransfer.GetTaskId() ||
+							!proto.Equal(prev.ComponentInitialVersionedTransition, next.ComponentInitialVersionedTransition) ||
+							next.TaskVersionedTransition.TransitionCount <= prev.TaskVersionedTransition.TransitionCount {
+							return fmt.Errorf("unexpected transfer change across lost reply: %v -> %v", originalTransfer, task)
+						}
+						fmt.Printf("scheduler Go retry replaced transfer %d with %d for request=%s\n", originalTransfer.GetTaskId(), task.GetTaskId(), pending.RequestId)
+					}
 				}
 				if concurrent {
 					if err := replaceSchedulerOwner(ctx, env, ns, id, pending, rid, owner, recovery); err != nil {

@@ -329,6 +329,26 @@ impl WorkflowApi {
             .await?;
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
+        #[cfg(feature = "eval-scheduler-chain")]
+        if let Ok(invoker) = state.scheduler_invoker_state()
+            && invoker
+                .buffered_starts
+                .iter()
+                .any(|b| !b.run_id.is_empty() && b.completed.is_none() && b.has_callback)
+            && invoker
+                .buffered_starts
+                .iter()
+                .any(|b| b.run_id.is_empty() && b.attempt == -1 && b.completed.is_none())
+        {
+            let idle = matches!(
+                state.resolve_scheduler_transfer(&shard.services().metrics),
+                Ok(None)
+            );
+            scheduler_marker!(
+                "scheduler shadow waiting {idle} {}",
+                task.workflow_key.run_id
+            );
+        }
         if !state.process_scheduler_timer(task.visibility_time, &shard.services().metrics)? {
             return lease.release();
         }
@@ -515,6 +535,31 @@ impl WorkflowApi {
             }
         };
         if let Some(tracked) = pending.pop_if(|r| !r.completion_callbacks.is_empty()) {
+            #[cfg(feature = "eval-scheduler-chain")]
+            if c.destination.is_empty() {
+                let owner = &task.workflow_key;
+                let matched = state
+                    .resolve_scheduler_transfer(&shard.services().metrics)
+                    .is_ok_and(|resolved| {
+                        resolved.is_some_and(|p| {
+                            state.scheduler_invoker_state().is_ok_and(|invoker| {
+                                p.check_controls(owner, c, &tracked, (*invoker).clone())
+                            })
+                        })
+                    });
+                scheduler_marker!("scheduler shadow transfer {matched} {}", tracked.request_id);
+                if matched && let Some(version) = c.info.task_versioned_transition {
+                    scheduler_marker!(
+                        "scheduler resolved {} {} {} {} {} {}",
+                        tracked.request_id,
+                        owner.run_id,
+                        task.task_id,
+                        version.namespace_failover_version,
+                        version.transition_count,
+                        c.info.task_versioned_transition_offset
+                    );
+                }
+            }
             lease.release()?;
             #[cfg(not(feature = "eval-scheduler-chain"))]
             {
@@ -648,7 +693,7 @@ impl WorkflowApi {
             return Err(Error::unavailable("scheduler request changed"));
         }
         state.acknowledge_scheduler_start(result, &shard.services().metrics)?;
-        lease
+        let mut lease = lease
             .persist(
                 shard.as_ref(),
                 Write::Update(UpdateWorkflowMode::UpdateCurrent),
@@ -656,8 +701,26 @@ impl WorkflowApi {
                 None,
                 WriteEffects::default(),
             )
-            .await?
-            .release()
+            .await?;
+        if c.destination.is_empty() {
+            let state = lease.state().expect("persisted scheduler");
+            let retired = state
+                .resolve_scheduler_transfer(&shard.services().metrics)
+                .is_ok_and(|next| next.is_none_or(|p| p.request_id() != request.request_id));
+            scheduler_marker!("scheduler shadow retired {retired} {}", request.request_id);
+            // Revalidate the actual physical task under the same lease after
+            // commit. Never issue another RPC for this stale delivery.
+            let stale = matches!(
+                state.scheduler_dispatch(c, &shard.services().metrics),
+                Ok(SchedulerDispatch::Starts(starts)) if starts.is_empty()
+            );
+            scheduler_marker!(
+                "scheduler stale transfer {stale} {} {}",
+                request.request_id,
+                task.task_id
+            );
+        }
+        lease.release()
     }
 }
 

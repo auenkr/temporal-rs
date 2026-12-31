@@ -35,6 +35,11 @@ type schedulerTask interface {
 // Queue rows may outlive completed tasks. Require the matching live logical
 // task as well as the physical task, including its transition offset.
 func pendingSchedulerTask(ctx context.Context, ns, id string, transfer bool) error {
+	_, err := readPendingSchedulerTask(ctx, ns, id, transfer)
+	return err
+}
+
+func readPendingSchedulerTask(ctx context.Context, ns, id string, transfer bool) (schedulerTask, error) {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", "|", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+id)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	query := `SELECT encode(t.data,'hex'),encode(c.metadata,'hex'),encode(c.run_id,'hex') FROM transfer_tasks t JOIN chasm_node_maps c USING(shard_id) WHERE c.namespace_id=uuid_send(:'ns'::uuid) AND c.workflow_id=:'wid' AND c.chasm_path=convert_to('Invoker','UTF8') AND position(convert_to(:'wid','UTF8') IN t.data)>0;`
@@ -47,7 +52,7 @@ func pendingSchedulerTask(ctx context.Context, ns, id string, transfer bool) err
 	cmd.Stdin = strings.NewReader(query)
 	data, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("transfer inspection: %w %s", err, data)
+		return nil, fmt.Errorf("transfer inspection: %w %s", err, data)
 	}
 	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 		fields := strings.Split(line, "|")
@@ -62,10 +67,10 @@ func pendingSchedulerTask(ctx context.Context, ns, id string, transfer bool) err
 		for n, m := range []proto.Message{task, &node} {
 			raw, err := hex.DecodeString(fields[n])
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if err := proto.Unmarshal(raw, m); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if outbound, ok := task.(*persistencepb.OutboundTaskInfo); ok && outbound.Destination != destination {
@@ -78,9 +83,37 @@ func pendingSchedulerTask(ctx context.Context, ns, id string, transfer bool) err
 		for _, logical := range node.GetComponentAttributes().GetSideEffectTasks() {
 			if logical.TypeId == info.TypeId && logical.Destination == destination && proto.Equal(logical.VersionedTransition, info.TaskVersionedTransition) && logical.VersionedTransitionOffset == info.TaskVersionedTransitionOffset {
 				fmt.Printf("verified pending scheduler task=%d destination=%q schedule=%s run=%s\n", task.GetTaskId(), destination, id, task.GetRunId())
-				return nil
+				return task, nil
 			}
 		}
 	}
-	return fmt.Errorf("no matching pending scheduler.execute task for %s", id)
+	return nil, fmt.Errorf("no matching pending scheduler.execute task for %s", id)
+}
+
+func checkRetiredTransfer(ctx context.Context, task schedulerTask) error {
+	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+task.GetNamespaceId(), "-v", "wid="+task.GetWorkflowId(), "-v", "rid="+task.GetRunId())
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stdin = strings.NewReader(`SELECT encode(metadata,'hex') FROM chasm_node_maps WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid) AND chasm_path=convert_to('Invoker','UTF8');`)
+	data, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("retired transfer inspection: %w %s", err, data)
+	}
+	raw, err := hex.DecodeString(strings.TrimSpace(string(data)))
+	if err != nil {
+		return err
+	}
+	var node persistencepb.ChasmNodeMetadata
+	if err := proto.Unmarshal(raw, &node); err != nil {
+		return err
+	}
+	info := task.GetChasmTaskInfo()
+	if node.GetComponentAttributes() == nil || !proto.Equal(node.InitialVersionedTransition, info.ComponentInitialVersionedTransition) {
+		return fmt.Errorf("missing or replaced Invoker after task %d", task.GetTaskId())
+	}
+	for _, logical := range node.GetComponentAttributes().GetSideEffectTasks() {
+		if logical.TypeId == info.TypeId {
+			return fmt.Errorf("live scheduler.execute after acknowledgment of %d: %v", task.GetTaskId(), logical)
+		}
+	}
+	return nil
 }
