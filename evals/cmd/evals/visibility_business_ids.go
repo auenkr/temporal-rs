@@ -88,6 +88,7 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 		failedNexus:     failed,
 		raceCallbacks:   os.Getenv("CHASM_RACE") == "true",
 		cancelOrder:     order,
+		membershipProbe: os.Getenv("CHASM_MEMBERSHIP") == "true",
 		cancelAckRace:   order != "" || os.Getenv("CHASM_CONCURRENT_CANCEL") == "true",
 		concurrentStart: os.Getenv("CHASM_CONCURRENT_START") == "true",
 		earlyCallback:   os.Getenv("CHASM_EARLY") == "true",
@@ -145,12 +146,24 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 			var writerConn *grpc.ClientConn
 			err := targets.completePair(ctx, goAPI, ns, writer, func() (wf.WorkflowServiceClient, error) {
 				var err error
-				writerConn, err = swap(cluster.Rust)
+				writerConn, err = swap(writer)
 				if err != nil {
 					return nil, err
 				}
-				first, second = cluster.Rust, cluster.Go
+				if writer == cluster.Rust {
+					first, second = cluster.Rust, cluster.Go
+				}
 				firstAPI = wf.NewWorkflowServiceClient(writerConn)
+				if targets.membershipProbe {
+					fmt.Printf("membership %d replacement-ready writer=%s pid=%d order=%s busy=%t\n", time.Now().UnixNano(), writer, c.PIDs()["frontend"], order, failed)
+					if failed {
+						// Exercise the replacement before canceling, without
+						// checking or waiting on the History resolver.
+						if err := checkBusinessIDs(ctx, firstAPI, ns, run, targets); err != nil {
+							return nil, err
+						}
+					}
+				}
 				return firstAPI, nil
 			})
 			if writerConn != nil {

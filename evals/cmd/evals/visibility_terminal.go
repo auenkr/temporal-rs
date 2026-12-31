@@ -135,7 +135,7 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 	if err != nil || started.GetRunId() != s.nexus[0] || started.GetWaitStage() != enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED || started.GetOperationToken() != visibilityOperationToken {
 		return fmt.Errorf("async start not persisted: %v %v", started, err)
 	}
-	if writer == "rust" {
+	if writer == "rust" || s.membershipProbe {
 		api, err = handoff()
 		if err != nil {
 			return err
@@ -169,6 +169,9 @@ func (s *standaloneTargets) raceCancelAck(ctx context.Context, api wf.WorkflowSe
 	request := &wf.RequestCancelNexusOperationExecutionRequest{
 		Namespace: ns, OperationId: "target-0", RunId: s.nexus[0],
 		RequestId: "cancel-" + s.nexus[0], Reason: visibilityCancelReason,
+	}
+	if s.membershipProbe {
+		fmt.Printf("membership %d cancel-request run=%s\n", time.Now().UnixNano(), s.nexus[0])
 	}
 	if _, err := api.RequestCancelNexusOperationExecution(ctx, request); err != nil {
 		return fmt.Errorf("request cancellation: %w", err)

@@ -29,6 +29,7 @@ type standaloneTargets struct {
 	concurrentStart bool
 	cancelAckRace   bool
 	cancelOrder     string
+	membershipProbe bool
 	namespaceID     string
 	cancelAttempt   int32
 	callbackToken   string

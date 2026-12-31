@@ -37,6 +37,7 @@ struct Frontend {
     chain: Arc<Chain>,
     routes: Routes,
     health: HealthReporter,
+    readiness: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     stores: temporal_frontend::workflow_handler::Stores,
     endpoints: Option<Arc<EndpointRegistry>>,
     polls: TaskTracker,
@@ -115,24 +116,25 @@ pub async fn workflow_service(
         chain,
         routes,
         health,
+        readiness: tokio::sync::Mutex::new(None),
         stores,
         endpoints,
         polls,
         http: http_api::Server::default(),
     };
-    service.set_status(ServingStatus::NotServing).await;
+    Frontend::set_status(&service.health, ServingStatus::NotServing).await;
     Ok(Box::new(service))
 }
 
 impl Frontend {
-    async fn set_status(&self, status: ServingStatus) {
+    async fn set_status(health: &HealthReporter, status: ServingStatus) {
         for name in [
             "",
             WORKFLOW,
             "temporal.api.operatorservice.v1.OperatorService",
             "temporal.api.adminservice.v1.AdminService",
         ] {
-            self.health.set_service_status(name, status).await;
+            health.set_service_status(name, status).await;
         }
     }
 }
@@ -161,13 +163,27 @@ impl Service for Frontend {
         if let Some(endpoints) = &self.endpoints {
             endpoints.start();
         }
-        self.chain.set_healthy(true);
-        self.set_status(ServingStatus::Serving).await;
+        // The server starts membership after start() returns. Match Go's
+        // WorkflowHandler by publishing readiness only after the local join.
+        let monitor = self.shared.monitor.clone();
+        let health = self.health.clone();
+        let chain = self.chain.clone();
+        *self.readiness.lock().await = Some(tokio::spawn(async move {
+            if monitor.wait_until_initialized().await.is_ok() {
+                chain.set_healthy(true);
+                Self::set_status(&health, ServingStatus::Serving).await;
+            }
+        }));
         Ok(())
     }
 
     async fn drain(&self) {
-        self.set_status(ServingStatus::NotServing).await;
+        // A late join must never republish readiness during shutdown.
+        if let Some(task) = self.readiness.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        Self::set_status(&self.health, ServingStatus::NotServing).await;
         if let Err(error) = self.shared.monitor.set_draining(true) {
             tracing::warn!(%error, "failed to mark frontend as draining");
         }
