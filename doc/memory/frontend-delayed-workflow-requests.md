@@ -172,3 +172,46 @@ pointer, one signal and a six-event history. First tasks were scheduled
 closed replay, formatting and Go vet passed. No production changes were
 indicated. This does not test different Frontends concurrently handling
 the same workflow ID.
+
+## Concurrent retries split between live Frontends
+
+Set EVALS_SWS_MIXED=true, EVALS_SWS_CONCURRENT=true and
+DYNAMIC_CONFIG=config/signal-with-start-backoff.yaml in the focused
+terminal_business_ids matrix. This namespace-smoke mode runs directly
+after cluster startup, skipping the single-Frontend replacement cases.
+The Go public listener stays on 7233. The production Rust Frontend
+uses gRPC 9233, membership 9933 and HTTP 9243 on the same loopback
+host and shares the cluster's persistence and one History service.
+
+ExpectSecondFrontend requires both WorkflowService health probes to
+serve and both Admin DescribeCluster calls to report the same two
+Frontend listeners and single History, Matching and Worker members.
+Check the live server binaries and PIDs before and after both namespace
+cases. Two warmed gRPC channels use explicit passthrough targets.
+Call indexes 0 and 2 target Go, 1 and 3 target Rust. Each RPC's gRPC
+peer address must equal its assigned listener. Four client payloads
+must be sent before the first reply is observed.
+
+The concurrent response, open and closed replay, timer, worker and SQL
+checks above still apply. Replay and task completion go through Go.
+After replay, the explicit run history on Go must equal the entire
+six-event current run history on Rust. These are concurrent public
+requests. The test does not force simultaneous execution inside History.
+
+[Focused run 52991306679](https://github.com/auenkr/temporal-rs/actions/runs/52991306679)
+checked out fe7391b9b via 1c2893f3d. Both jobs passed membership and
+process checks. The 16 concurrent calls split evenly between the two
+listeners. All four replies per burst were identical with Started=true.
+Every burst produced one completed execution, one matching current
+pointer, one signal and identical six-event histories on both listeners.
+Sequential replay during backoff and after closure also passed.
+
+| Shared History | Backoff | Four-call overlap (ms) | Start to first task scheduled (s) |
+| --- | --- | ---: | ---: |
+| Go | default | 7.235701 | 10.002650707 |
+| Go | enabled | 5.718498 | 10.002193502 |
+| Rust | default | 17.943351 | 10.003315066 |
+| Rust | enabled | 14.633649 | 10.002724355 |
+
+These are single observations per setting. Formatting and Go vet passed.
+No production or schema changes were needed.
