@@ -848,7 +848,7 @@ async fn limit_of_the_size() {
     let mut events = Events::default();
     admit(&update, &mut events);
     let request = request("1", "", 0);
-    let size = 2 + pack(&request).unwrap().encoded_len();
+    let size = 2 + Any::from_msg(&request).unwrap().encoded_len();
     assert_eq!(probe.size(), size);
 
     let limit = 2 + request.encoded_len() as i64;
@@ -863,6 +863,35 @@ async fn limit_of_the_size() {
     let update = create(&registry, "1").await;
     limits.lock().unwrap().in_flight_size += 1;
     admit(&update, &mut events);
+}
+
+#[tokio::test]
+async fn limit_includes_go_map_entries_in_pending_updates() {
+    let mut first = request("1", "", 0);
+    let payload = Payload {
+        metadata: [("k".to_owned(), Default::default())].into(),
+        ..Default::default()
+    };
+    first.input.as_mut().unwrap().args = Some(Payloads {
+        payloads: vec![payload],
+    });
+    // Go writes the empty metadata value as a tag and a zero length.
+    let packed = Any::from_msg(&first).unwrap().encoded_len() + 2;
+    let second = request("2", "", 0);
+    let limit = (4 + packed + second.encoded_len()) as i64;
+    let (registry, _) = limited_registry(Limits {
+        in_flight_size: limit,
+        ..Default::default()
+    });
+    let mut events = Events::default();
+    let one = create(&registry, "1").await;
+    one.admit(&first, &mut events).unwrap();
+    events.effects.apply();
+    assert_eq!(registry.size(), 2 + packed);
+    let two = create(&registry, "2").await;
+    let refused = two.admit(&second, &mut events);
+    assert_error(refused, &format!("has been reached ({limit} bytes)"));
+    assert_eq!(registry.size(), 2 + packed);
 }
 
 #[tokio::test]

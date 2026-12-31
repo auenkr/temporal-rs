@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use temporal_proto::temporal::api::common::v1::{
     Callback, Header, Memo, Payload, Payloads, callback,
 };
+use temporal_proto::temporal::api::update::v1::Request;
 
 /// The size of a field with a length and a tag that takes `tag` bytes.
 fn field(tag: usize, len: usize) -> usize {
@@ -54,6 +55,30 @@ pub fn header(header: &Header) -> usize {
 
 pub fn memo(memo: &Memo) -> usize {
     named_payloads(&memo.fields)
+}
+
+/// Go's update.Request.Size, including length prefixes around nested maps.
+pub fn update_request(request: &Request) -> usize {
+    let input = request.input.as_ref().map_or(0, |input| {
+        let headers = input.header.as_ref().map_or(0, |h| field(1, header(h)));
+        let args = input.args.as_ref().map_or(0, |a| field(1, payloads(a)));
+        field(1, headers + scalar(input.name.len()) + args)
+    });
+    let callbacks = request.completion_callbacks.iter();
+    let links = request.links.iter();
+    let meta = request.meta.as_ref();
+    let context = request.propagated_nexus_serialization_context.as_ref();
+    meta.map_or(0, |m| field(1, m.encoded_len()))
+        + input
+        + scalar(request.request_id.len())
+        + callbacks.map(|c| field(1, callback(c))).sum::<usize>()
+        + links.map(|l| field(1, l.encoded_len())).sum::<usize>()
+        + context.map_or(0, |c| field(1, c.encoded_len()))
+}
+
+/// A packed update includes Any's type URL and its serialized request bytes.
+pub fn packed_update(type_url: &str, request_size: usize) -> usize {
+    scalar(type_url.len()) + scalar(request_size)
 }
 
 pub fn callback(callback: &Callback) -> usize {

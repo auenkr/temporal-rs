@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use prost::Message as _;
 use temporal_common::error::ServiceError;
 use temporal_common::metrics::{Handler, defs};
 use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
@@ -69,13 +68,12 @@ impl Shared {
         size
     }
 
-    pub fn check_size(&self, request: &Request) -> Result<()> {
+    pub fn check_size(&self, payload_size: usize) -> Result<()> {
         let limit = (self.limits)().in_flight_size;
         if limit == 0 {
             return Ok(());
         }
         let size = self.size();
-        let payload_size = request.encoded_len();
         if ((size + payload_size) as i64) < limit {
             return Ok(());
         }
@@ -207,7 +205,7 @@ impl Registry {
         let Some(request) = request else {
             return Ok(None);
         };
-        let body = pack(&request)?;
+        let body = pack(&request, size::update_request(&request))?;
         let update = Update::admitted(
             &message.protocol_instance_id,
             &self.shared,
