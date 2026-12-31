@@ -92,6 +92,12 @@ func (f *continuityFixture) finishRetry(ctx context.Context, old, owner *restore
 			return err
 		}
 		old, owner = owner, old
+		if os.Getenv("ROLLBACK_CANCEL") == "true" {
+			return f.verifyCanceledRetry(ctx, old, owner, timing.due)
+		}
+		if os.Getenv("ROLLBACK_EXPIRED") == "true" {
+			return f.verifyExpiredRetry(ctx, old, owner, timing)
+		}
 	}
 	call, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()

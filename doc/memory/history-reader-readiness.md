@@ -738,3 +738,76 @@ rejected the superseded completion while attempt 2 ran and rejected both
 tokens after completion. Each pair of histories agreed on one completion,
 and two worker calls retained one keyed claim. These observations cover
 incrementing stamps and the temporary owner's stale queue only.
+
+### Retry deadline during a History outage
+
+Run `history-activity-failover-start.yml` with `probe=rollback`,
+`rollback_matching=rust` and `rollback_overdue=true`. The outage is opt-in.
+[Actions 53045793030](https://github.com/auenkr/temporal-rs/actions/runs/53045793030)
+passed both directions sequentially at `15848dd60` with stable Rust Matching.
+
+The namespace still named the temporary owner at version 2. Its isolated
+History process had exited more than 34 seconds before the deadline.
+Two seconds after expiry its database still held the unstarted stamp-1
+retry with the original deadline. The original History owner still rejected
+a same-shard write. Only then did the fixture request rollback. Both clusters
+observed version 11 before the former owner restarted as passive.
+
+| History sequence | Final ownership check after due | Delivery after due |
+| --- | ---: | ---: |
+| Go → Rust → Go | 6.065 s | 6.074 s |
+| Rust → Go → Rust | 5.106 s | 5.119 s |
+
+Polling began after all four shard checks and a second comparison of pending
+state. These offsets include the intentional wait and ownership checks, so
+they cannot establish timer dispatch latency. Both deliveries carried the
+original heartbeat. Both runs rejected stale completions, converged on one
+version-11 completion and retained one keyed effect across two worker calls.
+
+### Retry and schedule-to-close both expire during rollback
+
+Use `probe=rollback`, `rollback_matching=rust`, `rollback_expired=true`
+in `history-activity-failover-start.yml`. This implies the overdue outage.
+The first attempt fails before the 55-second schedule-to-close budget
+expires, leaving room for a 35-second retry. Compute the outer deadline
+from persisted FirstScheduledTime, not the rescheduled attempt timestamp.
+Keep temporary History stopped through both deadlines and wait two more
+seconds before requesting version 11. Matching stays up on both clusters.
+
+[Actions 53048153780](https://github.com/auenkr/temporal-rs/actions/runs/53048153780)
+passed at `5e3ffa75d`. Returning Go History recorded the terminal timeout
+3.058 seconds after the outer deadline and returning Rust History did so
+2.390 seconds after it. Both histories converged on seven events including
+event 6 ScheduleToClose with retry state Timeout, scheduled ID 5, no started
+ID, the last heartbeat and the original failure cause. Event 7 scheduled
+the workflow task. Both rejected the stale completion with NotFound.
+
+The returning owner delivered no activity token over an eight-second poll
+window. Only the initial worker call and keyed claim existed. The first
+run exposed a fixture issue when an empty poll left too little time for
+another Frontend RPC. Use the existing two-second RPC margin beyond the
+observation window. No service change was needed.
+
+### Cancellation committed during backoff before rollback
+
+Use `probe=rollback`, `rollback_cancel=true` and `rollback_matching=rust`
+in `history-activity-failover-start.yml`. Leave both outage options off.
+[Actions 53049496654](https://github.com/auenkr/temporal-rs/actions/runs/53049496654)
+passed both mixed directions at `bfb001ddc` with stable Rust Matching and
+incrementing retry stamps. The version-2 owner failed the first attempt,
+waited for the pending retry to replicate, then handled a workflow command
+to cancel scheduled event 5. The workflow stayed open.
+
+Pinned Go's handleCommandRequestCancelActivity cancels immediately when
+the started ID is empty. Both implementations recorded cancel request 10
+linked to workflow task completion 9, cancellation 11 with started ID 0,
+request ID 10, worker identity and `ACTIVITY_ID_NOT_STARTED` details, then
+workflow task scheduled 12. The complete history replicated before rollback
+and remained identical on both clusters after the original retry deadline.
+
+Go → Rust → Go returned ownership with 30.802 seconds remaining and
+finished checks 9.015 seconds past due. Rust → Go → Rust returned with
+32.853 seconds remaining and finished 9.047 seconds past due. The original
+token returned NotFound on both sides of rollback. Polling the returning
+owner through at least eight seconds past due yielded no late task. Only
+the initial call and keyed claim remained, with zero activity completions.

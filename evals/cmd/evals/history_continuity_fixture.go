@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	history "go.temporal.io/api/history/v1"
 	replication "go.temporal.io/api/replication/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc/codes"
@@ -22,6 +23,8 @@ import (
 )
 
 type continuityFixture struct {
+	canceledHistory *history.History
+
 	inflight *failoverActivity
 	dir      string
 	loss     *reverseLoss
