@@ -216,3 +216,29 @@ nonzero cursor transfers passed (four handoffs times two boundaries times
 three pairs). Each original archive still had exactly three PUT attempts.
 No Rust reader change was needed. Prefix discovery used a single listing
 page and all generations were complete before reads began.
+
+## Direct publication with a global namespace
+
+[Run 53057563929](https://github.com/auenkr/temporal-rs/actions/runs/53057563929)
+passed at b4dc02183. The disposable config enables global namespaces with
+one active cluster (initial version 1, increment 10) and a one-second minimum
+global retention. The test registers a global namespace through Go Frontend,
+checks DescribeNamespace and uses 12-second workflow retention. All seven
+live events, all three object key versions, both failover fields on every
+header, and both Frontend cursors carried version 1. The global branch never
+seeds or encodes archive objects. All objects came from History PUTs.
+
+| First History | Replacement | Task ID in isolated database | Case time |
+| --- | --- | ---: | ---: |
+| Go | Go | 1048594 | 21.70 s |
+| Go | Rust | 1048603 | 21.27 s |
+| Rust | Go | 1048594 | 20.82 s |
+| Rust | Rust | 1048594 | 22.45 s |
+
+All four retained the original task and execution across lost acknowledgement
+of part 1, with no retention attempt at that point. The transaction barrier
+held deletion until exact stored content was verified. Each observed PUTs
+0, 1, 2 once each. After deletion Go and Rust both read the complete history
+and resumed both cursor boundaries in both directions, 16 transfers total.
+The three original local namespace controls passed too. No production change
+was needed. This matrix alone does not move namespace ownership.
