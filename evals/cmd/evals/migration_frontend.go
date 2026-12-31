@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -28,16 +33,13 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 	}
 	ns := "evals-migration-" + uuid.NewString()
 	const query = "WorkflowType = 'MigrationSeed'"
-	type target struct {
-		id, run      string
-		start, close int64
-	}
 	type page struct {
-		rows  []target
+		rows  []migrationTarget
 		token []byte
 	}
+	ties := os.Getenv("MIGRATION_TIES") == "true"
 	var first page
-	var baseline []target
+	var baseline []migrationTarget
 	expected := map[string]string{}
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
@@ -110,7 +112,7 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 					continue
 				}
 				expected[id] = started.RunId
-				if i%2 == 0 {
+				if ties || i%2 == 0 {
 					_, err = api.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.RunId}, Reason: "migration fixture"})
 					if err != nil {
 						return err
@@ -120,8 +122,21 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			if err := wait("", 7); err != nil {
 				return err
 			}
-			if err := wait(query+" AND ExecutionStatus = 'Terminated'", 3); err != nil {
+			terminated := 3
+			if ties {
+				terminated = 6
+			}
+			if err := wait(query+" AND ExecutionStatus = 'Terminated'", int64(terminated)); err != nil {
 				return err
+			}
+			if ties {
+				desc, err := api.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: ns})
+				if err != nil {
+					return err
+				}
+				if err := tieMigrationRows(ctx, desc.GetNamespaceInfo().GetId(), expected); err != nil {
+					return err
+				}
 			}
 		}
 		if err := wait(query, 6); err != nil {
@@ -139,7 +154,7 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 				if row.Execution == nil || row.StartTime == nil {
 					return page{}, fmt.Errorf("missing migration identity or start")
 				}
-				item := target{id: row.Execution.WorkflowId, run: row.Execution.RunId, start: row.StartTime.AsTime().UnixMicro()}
+				item := migrationTarget{id: row.Execution.WorkflowId, run: row.Execution.RunId, start: row.StartTime.AsTime().UnixMicro()}
 				if row.CloseTime != nil {
 					item.close = row.CloseTime.AsTime().UnixMicro()
 				}
@@ -174,6 +189,13 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			if len(rows) != len(expected) || !maps.Equal(seen, expected) {
 				return fmt.Errorf("target mismatch: %v want %v", rows, expected)
 			}
+			if ties {
+				for i, row := range rows {
+					if row.start != tiedStart.UnixMicro() || row.close != tiedClose.UnixMicro() || (i > 0 && row.run <= rows[i-1].run) {
+						return fmt.Errorf("invalid tied migration order or precision: %v", rows)
+					}
+				}
+			}
 			if baseline == nil {
 				baseline = rows
 			}
@@ -201,9 +223,198 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 				return err
 			}
 		}
+		if err := captureMigrationPages(ctx, ns, query, phase, baseline); err != nil {
+			return err
+		}
+		if err := migrationWorkflowReplay(ctx, ns, phase, baseline); err != nil {
+			return err
+		}
 		if err := conn.Close(); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+type migrationTarget struct {
+	id, run      string
+	start, close int64
+}
+
+// Compare actual activity output with the independently checked gRPC baseline.
+// A checkpoint is the previous completed activity payload, including its cursor.
+func captureMigrationPages(ctx context.Context, ns, query string, phase int, baseline []migrationTarget) error {
+	dir := filepath.Join(os.Getenv("RESULTS"), "migration-capture", ns)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	type capturedPage struct {
+		Executions []struct {
+			ID        string `json:"business_id"`
+			Run       string `json:"run_id"`
+			Archetype uint32 `json:"archetype_id"`
+		}
+		NextPageToken                []byte
+		LastStartTime, LastCloseTime time.Time
+	}
+	invoke := func(previous, output string, size int32, from, to int) ([]byte, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+		input, err := json.Marshal(map[string]any{"Namespace": ns, "Query": query, "Previous": previous, "Output": output, "Size": size})
+		if err != nil {
+			return nil, err
+		}
+		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestCapturedMigrationList$", "-test.timeout=20s")
+		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+dir)
+		cmd.Stdin = bytes.NewReader(input)
+		if log, err := cmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("list activity %s: %w: %s", output, err, log)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, output+".json"))
+		if err != nil {
+			return nil, err
+		}
+		var page capturedPage
+		if err := json.Unmarshal(data, &page); err != nil {
+			return nil, err
+		}
+		if len(page.Executions) != to-from || (len(page.NextPageToken) > 0) != (to > from) {
+			return nil, fmt.Errorf("unexpected activity page %s: %s", output, data)
+		}
+		var start, close time.Time
+		for i, row := range page.Executions {
+			want := baseline[from+i]
+			if row.ID != want.id || row.Run != want.run || row.Archetype != 0 {
+				return nil, fmt.Errorf("activity target mismatch %s index %d: %v want %v", output, i, row, want)
+			}
+			start = time.UnixMicro(want.start)
+			if want.close != 0 {
+				close = time.UnixMicro(want.close)
+			}
+		}
+		if !start.Equal(page.LastStartTime) || !close.Equal(page.LastCloseTime) {
+			return nil, fmt.Errorf("activity watermark mismatch %s: %s", output, data)
+		}
+		fmt.Printf("ListWorkflows capture=%s pid=%d rows=%d cursor=%d\n", output, cmd.Process.Pid, len(page.Executions), len(page.NextPageToken))
+		return data, nil
+	}
+	if phase > 0 {
+		prefix := []string{"", "go-rust", "rust-go"}[phase]
+		// Restart twice from the same saved first page. Only the replay is
+		// used for continuation, so the abandoned result cannot inflate totals.
+		attempt, err := invoke(prefix+"-first", prefix+"-attempt", 1, 2, 3)
+		if err != nil {
+			return err
+		}
+		replay, err := invoke(prefix+"-first", prefix+"-replay", 1, 2, 3)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(attempt, replay) {
+			return fmt.Errorf("%s restart changed the activity payload", prefix)
+		}
+		if _, err := invoke(prefix+"-replay", prefix+"-last", 3, 3, 6); err != nil {
+			return err
+		}
+		if _, err := invoke(prefix+"-last", prefix+"-end", 1000, 6, 6); err != nil {
+			return err
+		}
+		fmt.Printf("Migration activity verified %s targets=6 restart=identical terminal=empty\n", prefix)
+	}
+	if phase < 2 {
+		prefix := []string{"go-rust", "rust-go"}[phase]
+		_, err := invoke("", prefix+"-first", 2, 0, 2)
+		return err
+	}
+	return nil
+}
+
+func migrationWorkflowReplay(ctx context.Context, ns string, phase int, baseline []migrationTarget) error {
+	var expected []map[string]string
+	for _, row := range baseline {
+		expected = append(expected, map[string]string{"business_id": row.id, "run_id": row.run})
+	}
+	type stage struct {
+		direction         string
+		resume, interrupt bool
+	}
+	stages := [][]stage{
+		{{"go-go", false, false}, {"go-go", true, false}, {"go-go", false, true}, {"go-go", true, true}, {"go-rust", false, false}, {"go-rust", false, true}},
+		{{"go-rust", true, true}, {"go-rust", true, false}, {"rust-go", false, false}, {"rust-go", false, true}},
+		{{"rust-go", true, true}, {"rust-go", true, false}},
+	}
+	for _, step := range stages[phase] {
+		direction := step.direction
+		input, err := json.Marshal(map[string]any{"Namespace": ns, "Direction": direction, "Resume": step.resume, "Interrupt": step.interrupt, "Expected": expected})
+		if err != nil {
+			return err
+		}
+		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestMigrationHistoryReplay$", "-test.v", "-test.timeout=80s")
+		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+filepath.Join(os.Getenv("RESULTS"), "migration-capture", ns))
+		cmd.Stdin = bytes.NewReader(input)
+		log, err := cmd.CombinedOutput()
+		fmt.Print(string(log))
+		if step.interrupt && !step.resume {
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 73 {
+				return fmt.Errorf("expected page two interruption for %s, got %v", direction, err)
+			}
+			fmt.Printf("Migration page two interrupted %s pid=%d\n", direction, cmd.Process.Pid)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("migration history %s phase %d: %w", direction, phase, err)
+		}
+	}
+	return nil
+}
+
+var (
+	tiedStart = time.Date(2025, 1, 2, 3, 4, 5, 123456000, time.UTC)
+	tiedClose = tiedStart.Add(987654 * time.Microsecond)
+)
+
+// Rewrite only the six private visibility projections after their close writes.
+// The scheduled listing workflow uses real history and never acts on these IDs.
+func tieMigrationRows(ctx context.Context, ns string, expected map[string]string) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("VISIBILITY_DBNAME") != "temporal_visibility_business_ids" {
+		return fmt.Errorf("tied migration rows require disposable visibility")
+	}
+	namespace, err := uuid.Parse(ns)
+	if err != nil {
+		return err
+	}
+	var sql strings.Builder
+	sql.WriteString("BEGIN;\n")
+	for i, suffix := range []string{"ff", "09", "b0", "0a", "a9", "10"} {
+		id := fmt.Sprintf("migration-%d", i)
+		old, err := uuid.Parse(expected[id])
+		if err != nil {
+			return err
+		}
+		run := "12345678-1234-4123-8123-0000000000" + suffix
+		fmt.Fprintf(&sql, `UPDATE executions_visibility SET start_time='%s', execution_time='%s', close_time='%s', run_id='%s', root_run_id='%s'
+WHERE namespace_id='%s' AND workflow_id='%s' AND run_id='%s' AND workflow_type_name='MigrationSeed' AND close_time IS NOT NULL;
+`, tiedStart.Format(time.DateTime+".000000"), tiedStart.Format(time.DateTime+".000000"), tiedClose.Format(time.DateTime+".000000"), run, run, namespace, id, old)
+		expected[id] = run
+	}
+	sql.WriteString("COMMIT;\n")
+	var cmd *exec.Cmd
+	switch os.Getenv("SQL_PORT") {
+	case "33306":
+		cmd = exec.CommandContext(ctx, "mysql", "--no-defaults", "-h", "127.0.0.1", "-P", "33306", "-u", "root", "temporal_visibility_business_ids")
+		cmd.Env = append(os.Environ(), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
+	case "5432":
+		cmd = exec.CommandContext(ctx, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "5432", "-U", "temporal", "temporal_visibility_business_ids")
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	default:
+		return fmt.Errorf("unexpected migration SQL port")
+	}
+	cmd.Stdin = strings.NewReader(sql.String())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("tie visibility timestamps: %w: %s", err, out)
 	}
 	return nil
 }
