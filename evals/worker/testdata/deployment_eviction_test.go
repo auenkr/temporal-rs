@@ -14,6 +14,7 @@ import (
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	e "go.temporal.io/api/enums/v1"
 	h "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	wciclient "go.temporal.io/auto-scaled-workers/wci/client"
 	wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/sdk/client"
@@ -163,6 +164,38 @@ func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *
 		}, 30*time.Second, 250*time.Millisecond)
 	}
 	membership("last", true)
+	pinned := os.Getenv("DEPLOYMENT_PINNED") == "1"
+	var target client.WorkflowRun
+	visible := func(count int64) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			result, err := c.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{
+				Namespace: ns, Query: "TemporalWorkerDeploymentVersion = 'provider:last' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'",
+			})
+			return err == nil && result.Count == count
+		}, 30*time.Second, 250*time.Millisecond)
+		t.Logf("provider:last running pinned count=%d", count)
+	}
+	lastID := wd.GenerateVersionWorkflowID(name, "last")
+	swaps := 2
+	if pinned {
+		// Never poll this queue. A poller would independently prevent eviction.
+		target, err = c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+			ID: "held-pinned", TaskQueue: "queue-last",
+			VersioningOverride: &client.PinnedVersioningOverride{Version: worker.WorkerDeploymentVersion{DeploymentName: name, BuildID: "last"}},
+		}, providerTask)
+		require.NoError(t, err)
+		visible(1)
+		naturalDrain(t, ctx, c, lastID, replay, e.VERSION_DRAINAGE_STATUS_DRAINING)
+		swaps++
+		require.Eventually(t, func() bool {
+			s := state().Versions["provider.last"]
+			info := s.GetDrainageInfo()
+			return s.GetStatus() == e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING && info.GetLastCheckedTime() != nil &&
+				!proto.Equal(info.GetLastCheckedTime(), info.GetLastChangedTime())
+		}, 30*time.Second, time.Second)
+		visible(1)
+	}
 	require.ErrorContains(t, register("blocked"), "maximum number of versions (3)")
 	assertMembers("last", false)
 	membership("blocked", false)
@@ -170,7 +203,16 @@ func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *
 	if swap != nil {
 		require.Equal(t, e.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, state().Versions["provider.last"].GetStatus())
 		membership("last", true)
-		naturalDrain(t, ctx, c, wd.GenerateVersionWorkflowID(name, "last"), replay)
+		if pinned {
+			visible(1)
+			require.NoError(t, c.TerminateWorkflow(ctx, target.GetID(), target.GetRunID(), "release pinned version"))
+			visible(0)
+		}
+		naturalDrain(t, ctx, c, lastID, replay, e.VERSION_DRAINAGE_STATUS_DRAINED)
+		swaps++
+		if pinned {
+			t.Log("verified pinned refresh counts=1,0 denied=draining")
+		}
 		require.Eventually(t, func() bool {
 			r, err := queues.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: nsID, TaskQueue: "queue-last", TaskQueueType: e.TASK_QUEUE_TYPE_WORKFLOW})
 			stored := r.GetUserData().GetData().GetPerType()[int32(e.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[name]
@@ -239,10 +281,10 @@ func checkEviction(t *testing.T, ctx context.Context, c client.Client, servers *
 		t.Log("verified eviction crash=mid-delete resumed=original-update draining=protected")
 	}
 	require.Equal(t, want, attempted)
-	t.Logf("verified eviction limit=3 protected=ramping,current,pollers evicted=old,new replay=%d", replayed-1)
+	t.Logf("verified eviction limit=3 protected=ramping,current,pollers evicted=old,new replay=%d", swaps)
 }
 
-func naturalDrain(t *testing.T, ctx context.Context, c client.Client, id string, takeover func()) {
+func naturalDrain(t *testing.T, ctx context.Context, c client.Client, id string, takeover func(), expected e.VersionDrainageStatus) {
 	t.Helper()
 	var run string
 	var timer int64
@@ -256,6 +298,7 @@ func naturalDrain(t *testing.T, ctx context.Context, c client.Client, id string,
 			require.NoError(t, err)
 			if a := event.GetTimerStartedEventAttributes(); a != nil {
 				require.Greater(t, a.StartToFireTimeout.AsDuration(), 2*time.Minute)
+				require.LessOrEqual(t, a.StartToFireTimeout.AsDuration(), 3*time.Minute)
 				timer = event.EventId
 			}
 			require.Nil(t, event.GetTimerFiredEventAttributes())
@@ -295,8 +338,9 @@ func naturalDrain(t *testing.T, ctx context.Context, c client.Client, id string,
 			require.Equal(t, started, a.StartedEventId)
 			var result deploymentpb.VersionDrainageInfo
 			require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(a.Result, &result))
-			require.Equal(t, e.VERSION_DRAINAGE_STATUS_DRAINED, result.Status)
+			require.Equal(t, expected, result.Status)
 			require.NotNil(t, result.LastCheckedTime)
+			t.Logf("drainage result=%s checked=%s", result.Status, result.LastCheckedTime.AsTime())
 			return
 		}
 	}

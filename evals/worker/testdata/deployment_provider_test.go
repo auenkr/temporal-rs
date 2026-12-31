@@ -163,7 +163,7 @@ func TestDeploymentProvider(t *testing.T) {
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != db {
 		t.Fatal("requires disposable Actions PostgreSQL")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()
 	must := func(err error) {
 		t.Helper()
@@ -188,6 +188,9 @@ func TestDeploymentProvider(t *testing.T) {
 	env, err := serverEnvironment()
 	must(err)
 	interrupt := os.Getenv("DEPLOYMENT_INTERRUPT") == "1"
+	if os.Getenv("DEPLOYMENT_PINNED") == "1" {
+		require.True(t, eviction && interrupt, "pinned refresh requires eviction and interrupt")
+	}
 	if interrupt {
 		require.True(t, public)
 	}

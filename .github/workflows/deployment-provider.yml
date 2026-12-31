@@ -2,6 +2,10 @@ name: Isolated deployment provider
 on:
   workflow_dispatch:
     inputs:
+      pinned:
+        description: Hold a pinned execution through the first drainage check and swap again for refresh
+        type: boolean
+        default: false
       eviction:
         description: Force configured capacity and replay eviction across Worker replacements
         type: boolean
@@ -39,6 +43,7 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
+      DEPLOYMENT_PINNED: ${{ inputs.pinned && '1' || '0' }}
       DEPLOYMENT_EVICTION: ${{ inputs.eviction && '1' || '0' }}
       DEPLOYMENT_CONTROLLER_RESTART: ${{ inputs.interrupt && '0' || '1' }}
       DEPLOYMENT_DELETE: '1'
@@ -98,12 +103,16 @@ jobs:
             export VISIBILITY_DBNAME="${DBNAME}_visibility"
             mkdir -p "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-            ../bin/provider.test -test.v -test.timeout=10m -test.run '^TestDeploymentProvider$' | tee "$RESULTS/provider.log"
+            ../bin/provider.test -test.v -test.timeout=13m -test.run '^TestDeploymentProvider$' | tee "$RESULTS/provider.log"
             grep -F -- '--- PASS: TestDeploymentProvider' "$RESULTS/provider.log"
             if [[ "$DEPLOYMENT_EVICTION" == 1 ]]; then
               local swaps=2
               if [[ "$DEPLOYMENT_INTERRUPT" == 1 ]]; then
                 swaps=3
+                if [[ "$DEPLOYMENT_PINNED" == 1 ]]; then
+                  swaps=4
+                  grep -F 'verified pinned refresh counts=1,0 denied=draining' "$RESULTS/provider.log"
+                fi
                 grep -F 'verified natural drainage matching=drained evicted=last protected=current,busy' "$RESULTS/provider.log"
                 grep -F 'verified interruption accepted=true attempt=2 timeout=start_to_close completions=1' "$RESULTS/provider.log"
                 grep -F 'verified eviction crash=mid-delete resumed=original-update draining=protected' "$RESULTS/provider.log"
