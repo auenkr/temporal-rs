@@ -1,7 +1,7 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset};
 use temporal_sqlparser::Expr;
 
-use super::query::{close_time, unquote};
+use super::query::{close_time, go_time, unquote};
 
 #[derive(Default)]
 struct Index {
@@ -9,7 +9,7 @@ struct Index {
     hashes: [Option<String>; 3],
     empty: bool,
     primary: Option<(&'static str, String)>,
-    time: Option<(&'static str, DateTime<Utc>)>,
+    time: Option<(&'static str, DateTime<FixedOffset>)>,
     precision: Option<&'static str>,
 }
 
@@ -28,7 +28,7 @@ pub fn gcs_filter(query: &str) -> Result<(String, impl Fn(&str) -> bool), String
         let precision = index
             .precision
             .ok_or("SearchPrecision is required when searching for a StartTime or CloseTime")?;
-        format!("{field}_{}", time.format(precision))
+        format!("{field}_{}", time.to_utc().format(precision))
     };
     Ok((prefix, move |key: &str| {
         let Some(name) = key
@@ -137,7 +137,13 @@ impl Index {
                         "only one of StartTime or CloseTime can be specified in a query".into(),
                     );
                 }
-                self.time = Some((key, close_time(&value)?));
+                // Go's S3 key builder formats the supplied wall time in its own offset.
+                let time = if self.gcs {
+                    close_time(&value)?
+                } else {
+                    s3_time(&value)?
+                };
+                self.time = Some((key, time));
             }
             "SearchPrecision" => {
                 let precision = match unquote(&value)? {
@@ -159,4 +165,15 @@ impl Index {
         }
         Ok(())
     }
+}
+
+fn s3_time(literal: &str) -> Result<DateTime<FixedOffset>, String> {
+    if let Ok(text) = unquote(literal)
+        && text.as_bytes().get(10) == Some(&b'T')
+        && let Some(hour) = text.get(11..13)
+        && hour.parse::<u8>().is_ok_and(|value| value >= 24)
+    {
+        return Err(format!("parsing time {text:?}: hour out of range"));
+    }
+    go_time(literal)
 }

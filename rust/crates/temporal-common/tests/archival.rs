@@ -30,6 +30,11 @@ fn s3_time_prefixes() {
         }
     }
     assert!(differences.is_empty(), "{differences:#?}");
+
+    // The shared index parser must still format GCS filters in UTC.
+    let query = "CloseTime='2023-11-15T00:13:21+02:00' AND SearchPrecision='Hour'";
+    let (prefix, _) = temporal_common::archival::gcs_filter(query).unwrap();
+    assert_eq!(prefix, "closeTimeout_2023-11-14T22");
 }
 
 #[test]
