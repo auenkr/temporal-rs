@@ -20,3 +20,24 @@ pointer twice leaves the successor execution, then deleting that run twice
 clears both execution and signal sets. History nodes, branch metadata and
 replication tasks remain byte-identical throughout. These store operations
 are separate from service-level retention and history cleanup.
+
+## Interrupted predecessor cleanup
+
+[Actions 53045645064](https://github.com/auenkr/temporal-rs/actions/runs/53045645064)
+passed at 4853c5484 on PostgreSQL 17.5 and MySQL 8.4. The same sql_rollback
+selection includes Go interrupting and retrying on shard 210, Go interrupting
+and Rust retrying on 211, and Rust interrupting and Go retrying on 212.
+
+The Go transaction wrapper and Rust test-only task scope inject an error
+after the final executions DELETE succeeds, before commit. This tests a
+known rollback through the normal error path. It does not simulate a crash
+or a lost reply. Both stores returned Unavailable identifying the failed
+DeleteFromExecutions operation. A separate connection read the original
+rows in executions, activity, child, request cancel, signal and timer maps,
+requested signal sets, CHASM nodes and buffered events. Compare each shard
+with its own pre-delete rows so generated buffered IDs are checked too.
+
+The retry removed only the predecessor in all nine tables. A further Go
+delete succeeded without changing any row. The successor's current pointer,
+history nodes, branch metadata and replication tasks remained unchanged at
+every observation. No production cleanup change was needed.
