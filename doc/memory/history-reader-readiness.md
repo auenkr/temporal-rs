@@ -308,3 +308,29 @@ divergence appeared. This covers same-cluster raw imports before their
 deadline, with accelerated retention and pre-aged inventory records.
 It does not establish behavior for imports already past deadline,
 archival, or production scanner scheduling. No manual deletion was used.
+
+## Reimport after the original retention deadline
+
+[Actions 53017821942](https://github.com/auenkr/temporal-rs/actions/runs/53017821942)
+at `f649fbf4d` passed all four Go/Rust History and scanner pairings.
+The disposable imported_only fixture retained the raw batches before
+expiry. After normal removal and at least 33 seconds from close (30 seconds
+retention plus up to one second jitter), it imported the same execution
+twice, waiting for reclamation between commits.
+
+Each fresh stage applied events. Repeating the batch with its token returned
+EventsApplied=false and kept one tree, one node per batch and no published
+execution or current row. Each commit produced an observed branch-specific
+deletion timer due within one second of the commit request. All eight
+passes reached NotFound and zero execution, current, tree and node rows
+within 1.05 seconds. Neither implementation granted a fresh retention period.
+
+Go's first passes were gone by the first Describe call. Both Go second
+passes and all Rust passes briefly returned terminated status. Callers
+cannot rely on immediate invisibility or on a guaranteed read window.
+The measured timing is fixture evidence, not a service deadline.
+Running history stayed unchanged across both passes. Both scanners then
+removed the expired inventory siblings and preserved the live pair.
+The scanner inventory remains separate from the real History timer store.
+This covers serial replay with saved raw history, excluding concurrent
+imports, archival and ambiguous commit responses.
