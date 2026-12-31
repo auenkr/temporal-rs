@@ -118,7 +118,12 @@ fn interrupted_history_read() {
     assert_eq!(middle.batches, all.batches[1..3]);
     let cursor = middle.next_page_token.unwrap();
     assert_eq!(cursor, fs::read(root.join("interrupt-want.token")).unwrap());
-    fs::write(root.join("interrupt-rust.token"), cursor).unwrap();
+    fs::write(root.join("interrupt-rust.token"), &cursor).unwrap();
+    request.next_page_token = Some(&cursor);
+    request.page_size = 10;
+    let tail = read_history_page(&root, &request).unwrap();
+    assert_eq!(tail.batches, all.batches[3..]);
+    assert!(tail.next_page_token.is_none());
 
     let archive = ArchiveRequest {
         namespace_id: request.namespace_id,
@@ -127,7 +132,23 @@ fn interrupted_history_read() {
         close_failover_version: 10,
         next_event_id: 11,
     };
-    write_history(&root.join("rust"), &archive, &all.batches).unwrap();
+    let output = root.join("rust");
+    let ids = [archive.namespace_id, archive.workflow_id, archive.run_id];
+    let prefix = temporal_common::archival::prefix(ids);
+    let target = output.join(format!("{prefix}_10.history"));
+    // A directory at the final path blocks the staged file's rename.
+    fs::create_dir_all(&target).unwrap();
+    assert!(write_history(&output, &archive, &all.batches).is_err());
+    fs::remove_dir(&target).unwrap();
+    // Retry over the same partial bytes an interrupted Go writer could leave.
+    let original = fs::read(root.join(target.file_name().unwrap())).unwrap();
+    fs::write(&target, &original[..original.len() / 2]).unwrap();
+    request.next_page_token = None;
+    assert!(read_history_page(&output, &request).is_err());
+    write_history(&output, &archive, &all.batches).unwrap();
+    let retried = read_history_page(&output, &request).unwrap();
+    assert_eq!(retried.batches, all.batches);
+    assert!(retried.next_page_token.is_none());
 }
 
 #[test]

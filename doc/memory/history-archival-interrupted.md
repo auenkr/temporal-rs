@@ -22,3 +22,18 @@ completed page boundaries, without testing a crash during publication.
 [Run 53036122280](https://github.com/auenkr/temporal-rs/actions/runs/53036122280)
 passed at d8d5cbca2, including `interrupted_history_read` and Go readback.
 No skipped or repeated events were observed. No reader change was needed.
+
+## Writer retry
+
+The extended fixture uses pinned Go's filestore Archive with a mock
+iterator returning two blobs of three batches each. It truncates the
+published file halfway, requires a read failure, and repeats Archive with
+a fresh iterator. Rust reads the repaired file through the terminal page.
+
+For Rust, a directory at the final filename forces publication to fail.
+The fixture removes that obstruction, seeds half the Go file at the
+destination, checks that retrieval fails, and retries write_history.
+Go then pages through all six Rust-written batches, checking protobuf
+equality and exchanging the cursor after batch three. These are controlled
+filesystem faults. They do not establish crash durability or exercise a
+live persistence backend.

@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/common/archiver"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/searchattribute"
+	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -226,11 +227,35 @@ func TestRustHistoryPage(t *testing.T) {
 		return history
 	}
 	sequence := []*historypb.History{batch(1, 2), batch(3), batch(4, 5, 6), batch(7), batch(8, 9), batch(10)}
-	encoded, err := encodeHistories(sequence)
+	writeSequence := func() {
+		iterator := archiver.NewMockHistoryIterator(gomock.NewController(t))
+		gomock.InOrder(
+			iterator.EXPECT().HasNext().Return(true),
+			iterator.EXPECT().Next(gomock.Any()).Return(&archiverpb.HistoryBlob{
+				Header: &archiverpb.HistoryBlobHeader{}, Body: sequence[:3],
+			}, nil),
+			iterator.EXPECT().HasNext().Return(true),
+			iterator.EXPECT().Next(gomock.Any()).Return(&archiverpb.HistoryBlob{
+				Header: &archiverpb.HistoryBlobHeader{IsLast: true}, Body: sequence[3:],
+			}, nil),
+			iterator.EXPECT().HasNext().Return(false),
+		)
+		writer := &historyArchiver{logger: log.NewNoopLogger(), historyIterator: iterator, fileMode: 0600, dirMode: 0700}
+		require.NoError(t, writer.Archive(t.Context(), uri, &archiver.ArchiveHistoryRequest{
+			NamespaceID: "ns", Namespace: "archive", WorkflowID: "workflow/雪", RunID: "interrupted",
+			BranchToken: []byte("fixture"), CloseFailoverVersion: 10, NextEventID: 11,
+		}))
+	}
+	writeSequence()
+	path := filepath.Join(dir, constructHistoryFilename("ns", "workflow/雪", "interrupted", 10))
+	complete, err := os.ReadFile(path)
 	require.NoError(t, err)
-	name := constructHistoryFilename("ns", "workflow/雪", "interrupted", 10)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, name), encoded, 0600))
+	// Reproduce the partial destination left by an interrupted in-place write.
+	require.NoError(t, os.Truncate(path, int64(len(complete)/2)))
 	start := &archiver.GetHistoryRequest{NamespaceID: "ns", WorkflowID: "workflow/雪", RunID: "interrupted", PageSize: 1}
+	_, err = store.Get(t.Context(), uri, start)
+	require.Error(t, err)
+	writeSequence()
 	first, err := store.Get(t.Context(), uri, start)
 	require.NoError(t, err)
 	require.Len(t, first.HistoryBatches, 1)
@@ -287,8 +312,22 @@ func finishInterruptedRead(t *testing.T, dir string, original, rewritten archive
 	all, err := store.Get(t.Context(), original, request)
 	require.NoError(t, err)
 	require.Len(t, all.HistoryBatches, 6)
+	request.PageSize = 1
+	first, err := store.Get(t.Context(), rewritten, request)
+	require.NoError(t, err)
+	require.Len(t, first.HistoryBatches, 1)
+	require.True(t, proto.Equal(all.HistoryBatches[0], first.HistoryBatches[0]))
+	require.NotEmpty(t, first.NextPageToken)
+	request.NextPageToken, request.PageSize = first.NextPageToken, 3
+	middle, err := store.Get(t.Context(), rewritten, request)
+	require.NoError(t, err)
+	require.Len(t, middle.HistoryBatches, 2)
+	for i, batch := range middle.HistoryBatches {
+		require.True(t, proto.Equal(all.HistoryBatches[i+1], batch))
+	}
 	request.NextPageToken, err = os.ReadFile(filepath.Join(dir, "interrupt-rust.token"))
 	require.NoError(t, err)
+	require.Equal(t, middle.NextPageToken, request.NextPageToken)
 	request.PageSize = 2
 	page, err := store.Get(t.Context(), rewritten, request)
 	require.NoError(t, err)
