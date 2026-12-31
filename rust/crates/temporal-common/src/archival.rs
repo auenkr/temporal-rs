@@ -236,9 +236,9 @@ fn valid_namespace(namespace: &str) -> bool {
 
 #[derive(Serialize, Deserialize)]
 struct VisibilityToken {
-    #[serde(rename = "LastCloseTime")]
+    #[serde(rename = "LastCloseTime", alias = "lastCloseTime")]
     close: String,
-    #[serde(rename = "LastRunID")]
+    #[serde(rename = "LastRunID", alias = "lastRunID", alias = "lastRunId")]
     run_id: String,
 }
 

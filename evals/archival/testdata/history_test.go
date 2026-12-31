@@ -1,6 +1,7 @@
 package filestore
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -45,6 +46,7 @@ func TestRustVisibility(t *testing.T) {
 		HistoryArchivalUri: "file:///history",
 	}
 	compareFilters(t, store, uri, dir, source, record)
+	compareMixedVisibility(t, store, dir, source, record)
 	if source == "" {
 		require.NoError(t, store.Archive(t.Context(), uri, record))
 		other := proto.Clone(record).(*archiverpb.VisibilityRecord)
@@ -72,6 +74,53 @@ func TestRustVisibility(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, next.Executions, 1)
 	require.NotEqual(t, page.Executions[0].Execution.RunId, next.Executions[0].Execution.RunId)
+}
+
+func compareMixedVisibility(t *testing.T, store *visibilityArchiver, dir, source string, base *archiverpb.VisibilityRecord) {
+	t.Helper()
+	uri, err := archiver.NewURI("file://" + dir)
+	require.NoError(t, err)
+	query := "CloseTime > 1700000001123456789 AND CloseTime <= '2023-11-14T22:13:21.123456793Z'"
+	request := &archiver.QueryVisibilityRequest{NamespaceID: "mixed", Query: query, PageSize: 1}
+	if source == "" {
+		for _, offset := range []int{0, 1, 2, 4, 5} {
+			record := proto.Clone(base).(*archiverpb.VisibilityRecord)
+			record.NamespaceId = "mixed"
+			record.RunId = fmt.Sprintf("go-%d", offset)
+			record.CloseTime.Nanos += int32(offset)
+			require.NoError(t, store.Archive(t.Context(), uri, record))
+		}
+		first, err := store.Query(t.Context(), uri, request, searchattribute.TestNameTypeMap())
+		require.NoError(t, err)
+		require.Len(t, first.Executions, 1)
+		require.Equal(t, "go-4", first.Executions[0].Execution.RunId)
+		require.NotEmpty(t, first.NextPageToken)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "mixed-go.token"), first.NextPageToken, 0600))
+		return
+	}
+	token, err := os.ReadFile(filepath.Join(dir, "mixed-go.token"))
+	require.NoError(t, err)
+	token = bytes.ReplaceAll(token, []byte("LastCloseTime"), []byte("lastCloseTime"))
+	request.NextPageToken = bytes.ReplaceAll(token, []byte("LastRunID"), []byte("lastRunId"))
+	request.PageSize = 2
+	middle, err := store.Query(t.Context(), uri, request, searchattribute.TestNameTypeMap())
+	require.NoError(t, err)
+	require.Len(t, middle.Executions, 2)
+	require.Equal(t, "rust-3", middle.Executions[0].Execution.RunId)
+	request.NextPageToken, err = os.ReadFile(filepath.Join(dir, "mixed-rust.token"))
+	require.NoError(t, err)
+	require.Equal(t, middle.NextPageToken, request.NextPageToken)
+	last, err := store.Query(t.Context(), uri, request, searchattribute.TestNameTypeMap())
+	require.NoError(t, err)
+	require.Len(t, last.Executions, 2)
+	require.ElementsMatch(t, []string{"go-2", "rust-2"}, []string{middle.Executions[1].Execution.RunId, last.Executions[0].Execution.RunId})
+	require.Equal(t, "go-1", last.Executions[1].Execution.RunId)
+	require.NotEmpty(t, last.NextPageToken)
+	request.NextPageToken = last.NextPageToken
+	end, err := store.Query(t.Context(), uri, request, searchattribute.TestNameTypeMap())
+	require.NoError(t, err)
+	require.Empty(t, end.Executions)
+	require.Empty(t, end.NextPageToken)
 }
 
 func compareFilters(t *testing.T, store *visibilityArchiver, uri archiver.URI, dir, source string, base *archiverpb.VisibilityRecord) {

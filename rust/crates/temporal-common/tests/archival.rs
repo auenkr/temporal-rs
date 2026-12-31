@@ -36,6 +36,49 @@ fn cross_read_visibility() {
 
 #[test]
 #[ignore = "requires pinned Go filestore fixtures"]
+fn mixed_visibility_resume() {
+    use temporal_common::archival::{query_visibility_page, write_visibility};
+
+    let root = PathBuf::from(env::var_os("ARCHIVE_DIR").unwrap());
+    let query = "CloseTime > 1700000001123456789 AND CloseTime <= '2023-11-14T22:13:21.123456793Z'";
+    let first = query_visibility_page(&root, "mixed", 1, &[], query).unwrap();
+    let saved = fs::read_to_string(root.join("mixed-go.token")).unwrap();
+    assert_eq!(first.next_page_token, saved.as_bytes());
+    assert_eq!(first.records[0].run_id, "go-4");
+    for offset in [2, 3] {
+        let mut record = first.records[0].clone();
+        record.run_id = format!("rust-{offset}");
+        record.close_time.as_mut().unwrap().nanos = 123_456_789 + offset;
+        write_visibility(&root, &record, 0o600, 0o700).unwrap();
+    }
+
+    let resume = |token| query_visibility_page(&root, "mixed", 2, token, query).unwrap();
+    let middle = resume(saved.as_bytes());
+    assert_eq!(middle.records.len(), 2);
+    assert_eq!(middle.records[0].run_id, "rust-3");
+    for field in ["lastRunId", "lastRunID"] {
+        let camel = saved
+            .replace("LastCloseTime", "lastCloseTime")
+            .replace("LastRunID", field);
+        let alternate = resume(camel.as_bytes());
+        assert_eq!(alternate.records, middle.records);
+        assert_eq!(alternate.next_page_token, middle.next_page_token);
+    }
+    let last = resume(&middle.next_page_token);
+    assert_eq!(last.records.len(), 2);
+    assert_eq!(last.records[1].run_id, "go-1");
+    let mut tied = [&middle.records[1].run_id, &last.records[0].run_id];
+    tied.sort();
+    assert_eq!(tied.map(String::as_str), ["go-2", "rust-2"]);
+    assert!(!last.next_page_token.is_empty());
+    let end = resume(&last.next_page_token);
+    assert!(end.records.is_empty());
+    assert!(end.next_page_token.is_empty());
+    fs::write(root.join("mixed-rust.token"), middle.next_page_token).unwrap();
+}
+
+#[test]
+#[ignore = "requires pinned Go filestore fixtures"]
 fn cross_read_filters() {
     use temporal_common::archival::{
         query_visibility_page, read_visibility_page, write_visibility,
