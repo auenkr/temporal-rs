@@ -297,3 +297,11 @@ waiter protobuf immediately after takeover and again after each competing
 arrival. Only this selector gets a five-minute timeout: its candidate runs
 two five-tick sequences at 20-second intervals. Production guards and the
 instrumented Rust scheduler are unchanged.
+
+[Focused Actions run 52866632377](https://github.com/auenkr/temporal-rs/actions/runs/52866632377)
+passed on `f345375f4` (PostgreSQL, one iteration). Go→Rust and Rust→Go
+matched Go→Go. Each replacement saw the original active run and identical
+tick-two waiter. Ticks three and four raised skips to one and two without
+changing that waiter or consuming the remaining action. Release ran the
+original waiter once. Tick five retained exactly two completed executions,
+zero remaining actions and two token increments. The candidate took 210 s.
