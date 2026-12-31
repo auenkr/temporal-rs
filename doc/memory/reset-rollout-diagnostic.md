@@ -214,3 +214,40 @@ the intervening run and produced four runs. Eight receipt cases reported
 withheld cases retained three runs, unchanged histories and creation IDs,
 and a running intervening execution. The experiment changes no server or
 SDK behavior and makes no atomicity claim for the read.
+
+## Public evidence after a lost response
+
+Set `EVALS_RESET_ATTRIBUTE=true` in the delayed reset fixture. This selects
+only lost replies and skips recovery reads before the intervening action.
+No retry of the original reset is sent. `resetPublicEvidence` receives only
+the original request and a reader exposing List, GetWorkflowExecutionHistory
+and Describe. The harness separately checks its findings against the dropped
+reply and SQL state. It waits for the known three disposable runs to appear
+in visibility. That count is a test assertion, unavailable to a real caller.
+
+The public `WorkflowTaskFailed` reset marker identifies the base, fork event
+and new run. Its failure message can repeat across requests. Task-start
+request IDs identify other operations. `WorkflowExecutionExtendedInfo`
+exposes `request_id_infos` through Describe. The pinned schema documents
+start requests there. Go's `service/history/api/describeworkflow/api.go`
+and Rust's `temporal-history/src/engine/continuation.rs` populate it from
+execution state. The fixture checks for an exact request ID mapped to an
+unbuffered workflow start at event 1 on a matching reset fork. Neither
+reason nor timing participates in selecting a match.
+
+[Focused Actions run 53055892972](https://github.com/auenkr/temporal-rs/actions/runs/53055892972)
+passed on `755cb4e06` with driver `390dbea40`. Eight lost replies covered Go,
+Rust and both mixed History sequences. In all 16 reader checks, serialized
+public histories lacked the original request ID. Describe matched exactly
+the original tagged fork, including after Continue-As-New. The other reset
+had the same reason and reset point but a different ID. An unrelated fresh
+ID matched zero forks. All eight cases retained three runs with unchanged
+histories and a running intervening execution. No original reset was replayed.
+
+Treat this as corroboration for these pinned versions with tagging enabled.
+The public schema does not promise reset receipts. A missing tag, delayed
+visibility, expired run or incomplete page can hide a candidate. A repeated
+ID can appear on multiple forks as demonstrated by the delayed replay test.
+Even a single visible match cannot prove uniqueness across unseen runs.
+Keep the no-replay decision for ambiguous outcomes. No history-only lookup
+or current-run read provides an atomic precondition for a subsequent write.
