@@ -1,7 +1,5 @@
 name: Seed replication consumer replay
 on:
-  push:
-    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
     inputs:
       scope:
