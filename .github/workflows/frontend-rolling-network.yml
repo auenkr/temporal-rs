@@ -34,12 +34,17 @@ on:
         description: Kill History during PostgreSQL outage and replace after WAL recovery
         type: boolean
         default: false
+      early_history:
+        description: Launch replacement History during PostgreSQL outage
+        type: boolean
+        default: false
   push:
-    branches: [wip/rollout-overlap-085e65456]
+    branches: [wip/rollout-early-e30dd7b16]
     paths:
       - .github/workflows/frontend-rolling-network.yml
       - evals/scripts/rolling-network.py
       - evals/cmd/evals/frontend_rolling_load_test.go
+      - evals/internal/cluster/early_history.go
 permissions:
   contents: read
 jobs:
@@ -58,12 +63,13 @@ jobs:
       ROLLING_VETH: '1'
       ROLLING_INTERRUPT: ${{ inputs.interrupt && '1' || '0' }}
       ROLLING_RESET: ${{ inputs.reset && '1' || '0' }}
-      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart || inputs.history_crash || inputs.postgres_restart || inputs.postgres_crash || inputs.overlapping_crash) && '1' || '0' }}
+      ROLLING_COMMIT: ${{ (github.event_name == 'push' || inputs.commit_loss || inputs.history_restart || inputs.history_crash || inputs.postgres_restart || inputs.postgres_crash || inputs.overlapping_crash || inputs.early_history) && '1' || '0' }}
       ROLLING_HISTORY: ${{ (inputs.history_restart || inputs.history_crash) && '1' || '0' }}
       ROLLING_CRASH: ${{ inputs.history_crash && '1' || '0' }}
-      ROLLING_POSTGRES: ${{ (github.event_name == 'push' || inputs.postgres_restart || inputs.postgres_crash || inputs.overlapping_crash) && '1' || '0' }}
-      ROLLING_PG_CRASH: ${{ (github.event_name == 'push' || inputs.postgres_crash || inputs.overlapping_crash) && '1' || '0' }}
-      ROLLING_OVERLAP: ${{ (github.event_name == 'push' || inputs.overlapping_crash) && '1' || '0' }}
+      ROLLING_POSTGRES: ${{ (github.event_name == 'push' || inputs.postgres_restart || inputs.postgres_crash || inputs.overlapping_crash || inputs.early_history) && '1' || '0' }}
+      ROLLING_PG_CRASH: ${{ (github.event_name == 'push' || inputs.postgres_crash || inputs.overlapping_crash || inputs.early_history) && '1' || '0' }}
+      ROLLING_OVERLAP: ${{ (github.event_name == 'push' || inputs.overlapping_crash || inputs.early_history) && '1' || '0' }}
+      ROLLING_EARLY: ${{ (github.event_name == 'push' || inputs.early_history) && '1' || '0' }}
       EVALS_UNMODIFIED_GO: '1'
       SQL_HOST: 127.0.0.1
       SQL_PORT: 5432
@@ -150,6 +156,10 @@ jobs:
               grep -F 'postgres-restart' "$RESULTS/test.log"
               if [[ "$ROLLING_OVERLAP" == 1 ]]; then
                 grep -F "overlap replacement=$arm" "$RESULTS/test.log"
+                if [[ "$ROLLING_EARLY" == 1 ]]; then
+                  grep -F "offline history=$arm" "$RESULTS/test.log"
+                  grep -F "ready history=$arm" "$RESULTS/test.log"
+                fi
               fi
               if [[ "$ROLLING_PG_CRASH" == 1 ]]; then
                 grep -F 'postgres SIGKILL exit=137' "$RESULTS/test.log"
@@ -180,7 +190,7 @@ jobs:
       - name: Check formatting
         if: always()
         run: |
-          gofmt -d evals/cmd/evals/frontend_rolling_load_test.go | tee "$RUNNER_TEMP/rolling.diff"
+          gofmt -d evals/cmd/evals/frontend_rolling_load_test.go evals/internal/cluster/early_history.go | tee "$RUNNER_TEMP/rolling.diff"
           test ! -s "$RUNNER_TEMP/rolling.diff"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()

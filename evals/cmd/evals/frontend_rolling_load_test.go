@@ -174,7 +174,9 @@ func crashSignalStore(t *testing.T, ctx context.Context, id string, stopped, cra
 		stopped()
 		crashHistory()
 	}
-	time.Sleep(heartbeats)
+	if os.Getenv("ROLLING_EARLY") != "1" {
+		time.Sleep(heartbeats)
+	}
 	stopped()
 	start := time.Now()
 	docker("start")
@@ -295,6 +297,8 @@ func committedHistoryRestart(t *testing.T, ctx context.Context, c *cluster.Clust
 	stopping := time.Now().UnixMicro()
 	postgres := os.Getenv("ROLLING_POSTGRES") == "1"
 	overlap := os.Getenv("ROLLING_OVERLAP") == "1"
+	early := os.Getenv("ROLLING_EARLY") == "1"
+	owner := os.Getenv("ROLLING_RECOVER")
 	var killed, recovered int64
 	var postmaster time.Time
 	if postgres {
@@ -306,6 +310,11 @@ func committedHistoryRestart(t *testing.T, ctx context.Context, c *cluster.Clust
 					t.Fatalf("History SIGKILL pid=%d expected=%d: %v", pid, before["history"], err)
 				}
 				killed = time.Now().UnixMicro()
+				if early {
+					if err := c.StartHistoryOffline(ctx, owner, heartbeats); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 		}
 		postmaster, err = restartSignalStore(t, ctx, &s, crashHistory)
@@ -314,11 +323,17 @@ func committedHistoryRestart(t *testing.T, ctx context.Context, c *cluster.Clust
 		}
 		if overlap {
 			recovered = time.Now().UnixMicro()
-			if killed == 0 || recovered-killed < heartbeats.Microseconds() || c.PIDs()["history"] != 0 {
+			if killed == 0 || recovered-killed < heartbeats.Microseconds() || (c.PIDs()["history"] != 0) != early {
 				return fmt.Errorf("missing overlapping History and SQL outage")
 			}
-			owner := os.Getenv("ROLLING_RECOVER")
-			if err := c.RecoverHistory(ctx, owner); err != nil {
+			if early {
+				if err := c.FinishHistoryStartup(ctx); err != nil {
+					return err
+				}
+				if _, err := verifiedExecutable(c.PIDs()["history"], owner); err != nil {
+					return err
+				}
+			} else if err := c.RecoverHistory(ctx, owner); err != nil {
 				return err
 			}
 			fmt.Printf("overlap replacement=%s SIGKILL pid=%d new=%d\n", owner, before["history"], c.PIDs()["history"])
@@ -522,6 +537,9 @@ func TestFrontendRollingLoad(t *testing.T) {
 }
 
 func TestFrontendCommittedPostgresRestart(t *testing.T) {
+	if os.Getenv("ROLLING_EARLY") == "1" && os.Getenv("ROLLING_OVERLAP") != "1" {
+		t.Fatal("early History requires overlapping outage")
+	}
 	if os.Getenv("ROLLING_POSTGRES") != "1" || os.Getenv("ROLLING_COMMIT") != "1" || os.Getenv("ROLLING_VETH") != "1" {
 		t.Skip("dedicated PostgreSQL restart fixture")
 	}
