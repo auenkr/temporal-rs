@@ -102,3 +102,43 @@ does not establish that the original response arrived. A future failure
 with only receipt 6 would instead localize the missing first response to
 before the SDK interceptor. Keep the strict first-attempt checks. The
 original incident remains unresolved and no production change was made.
+
+## Timeout reproduced after overlapping recovery
+
+[Run 53012610144](https://github.com/auenkr/temporal-rs/actions/runs/53012610144)
+on 7c8deb6a8 kept the default forwarding settings. The crash fixture now
+holds one recovered SDK completion while submitting 12 additional workflows.
+It joins poll and completion RPCs using a task-token digest in memory. For
+each first delivery it checks poll invocation, History start, receipt,
+completion submission, History completion and acknowledgement in order on
+the same runner. The survivor retry is a direct Matching poll. The remaining
+receipts come from the SDK's public WorkflowService transport.
+
+Go/Go, Rust/Rust and Go/Rust passed. Rust primary with a killed Go peer
+passed the original 48, all 12 overlapping workflows and the first fresh
+wave. The held run b142a4fcd40deef6 started at 18:12:16.868 UTC, reached
+the SDK at 16.875, submitted at 17.004, completed at 17.005 and was
+acknowledged at 17.015. The first overlapping workflow had already
+completed at 16.980. All 240 recovery timelines passed across the four arms.
+
+The second fresh batch failed on 9852a2e0dbcc5622. History started event 3,
+timed it out at 4 and scheduled attempt two at 5. Only event 6 reached the
+SDK at 18:12:28.517. Its completion RPC succeeded at 28.521. No event 3
+receipt or completion RPC was observed. This distinguishes the failure
+from the earlier dead-endpoint retry and the deliberate unanswered poll,
+which has receipts for both 3 and 6. The Rust survivor logged
+TaskAlreadyStarted at 18:12:18.511. The preceding wave had seven sticky
+receipts, then the failing wave had only normal receipts. The logs cannot
+identify the exact hop where the first response was lost.
+
+Commit 6f07a1af7 also logs individual History and poll timestamps before
+assertions so a failing batch retains them. [Control 53015926724](https://github.com/auenkr/temporal-rs/actions/runs/53015926724)
+at 5a116cff6 differs from that commit only by disabling
+`matching.priorityBacklogForwarding` on the separate control branch.
+All four pairings passed with 624 ordered timelines, no sticky receipts
+and only deliberate control timeouts. One passing control cannot establish
+causality. Both Go pri_matcher.go and Rust matcher.rs cancel priority
+forwarders when the advertised backlog disappears. Capture in-flight
+forwarder cancellation and target History RPC outcomes together before
+attributing this to that race. The default fixture still fails on a
+missing first receipt. No runtime or production configuration was changed.
