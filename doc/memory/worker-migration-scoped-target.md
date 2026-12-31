@@ -22,3 +22,10 @@ seeded before startup. Go temporal/cluster_metadata_loader.go backfills zero
 from the local shard count during startup. To exercise the actual activity
 error on both owners, insert after startup and allow three one-second refresh
 intervals. Startup backfill parity remains outside this provider change.
+
+[Run 53035023792](https://github.com/auenkr/temporal-rs/actions/runs/53035023792)
+passed at 8c411d8b4. [Artifact 18359337571](https://github.com/auenkr/temporal-rs/actions/runs/53035023792/artifacts/18359337571)
+contains matching 23-row traces and an empty formatting patch. Both routes
+returned 32 for west, TargetClusterNotRegistered for missing, and
+InvalidTargetShardCount for zero and -3. Both owners left activity, replication
+and replication DLQ tables empty. The temporary push trigger was removed.
