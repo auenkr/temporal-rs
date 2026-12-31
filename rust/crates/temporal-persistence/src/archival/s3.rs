@@ -4,6 +4,7 @@ use aws_sdk_s3::{
     Client, Config,
     config::{Credentials, Region, timeout::TimeoutConfig},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -74,6 +75,45 @@ struct Token {
     batch_idx: usize,
 }
 
+#[derive(Serialize, Deserialize)]
+struct UploadProgress {
+    #[serde(rename = "BatchIdx")]
+    index: usize,
+    #[serde(rename = "IteratorState")]
+    state: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct IteratorState {
+    #[serde(rename = "NextEventID")]
+    next: i64,
+    #[serde(rename = "FinishedIteration")]
+    finished: bool,
+}
+
+fn resume(bytes: Vec<u8>, end: i64) -> Option<(usize, i64)> {
+    let saved: UploadProgress = serde_json::from_slice(&bytes).ok()?;
+    let state: IteratorState = serde_json::from_slice(&STANDARD.decode(saved.state).ok()?).ok()?;
+    let next = match (state.finished, state.next) {
+        (true, 0) => end,
+        (false, id) if (2..end).contains(&id) => id,
+        _ => return None,
+    };
+    (saved.index > 0 && saved.index < next as usize).then_some((saved.index, next))
+}
+
+fn checkpoint(index: usize, next: i64, finished: bool) -> Option<Vec<u8>> {
+    let state = IteratorState {
+        next: if finished { 0 } else { next },
+        finished,
+    };
+    serde_json::to_vec(&UploadProgress {
+        index,
+        state: STANDARD.encode(serde_json::to_vec(&state).ok()?),
+    })
+    .ok()
+}
+
 pub(super) struct Bucket<'a> {
     client: &'a Client,
     name: String,
@@ -85,6 +125,7 @@ impl<'a> Bucket<'a> {
         &self,
         request: &temporal_common::archival::ArchiveRequest<'_>,
         batches: Vec<History>,
+        progress: Option<&dyn super::HistoryProgress>,
     ) -> Result<(), ServiceError> {
         use temporal_common::archival::encode_archive;
 
@@ -109,18 +150,34 @@ impl<'a> Bucket<'a> {
             self.path, request.namespace_id, request.workflow_id, request.run_id
         );
         let mut batches = batches.into_iter().peekable();
+        let mut saved = progress
+            .and_then(|manager| manager.load())
+            .and_then(|bytes| resume(bytes, request.next_event_id));
         let mut index = 0;
         while batches.peek().is_some() {
             let key = format!("{}/{index}", prefix.trim_start_matches('/'));
             index += 1;
-            let head = self.client.head_object().bucket(&self.name).key(&key);
-            let stored: Option<HistoryBlob> = match head.send().await {
-                Ok(_) => Some(decode_archive(&self.download(&key).await?)?),
-                Err(error) => {
-                    if !error.as_service_error().is_some_and(|e| e.is_not_found()) {
-                        return Err(ServiceError::unavailable("S3 history metadata failed"));
+            // Go heartbeats carry no source fingerprint. Skip only the HEAD,
+            // never the full comparison against the source below.
+            let stored: Option<HistoryBlob> = if saved.is_some() {
+                match self.download(&key).await {
+                    Ok(data) => Some(decode_archive(&data)?),
+                    Err(e) if matches!(e.kind(), temporal_common::error::ErrorKind::NotFound(_)) => {
+                        saved = None;
+                        None
                     }
-                    None
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let head = self.client.head_object().bucket(&self.name).key(&key);
+                match head.send().await {
+                    Ok(_) => Some(decode_archive(&self.download(&key).await?)?),
+                    Err(error) => {
+                        if !error.as_service_error().is_some_and(|e| e.is_not_found()) {
+                            return Err(ServiceError::unavailable("S3 history metadata failed"));
+                        }
+                        None
+                    }
                 }
             };
             let mut body = Vec::new();
@@ -155,6 +212,8 @@ impl<'a> Bucket<'a> {
                 last_event_id: last.event_id,
                 event_count: last.event_id - first.event_id + 1,
             };
+            let next = last.event_id + 1;
+            let finished = header.is_last;
             let blob = HistoryBlob {
                 header: Some(header),
                 body,
@@ -163,16 +222,27 @@ impl<'a> Bucket<'a> {
                 if part != blob {
                     return Err(ServiceError::internal("conflicting S3 history part"));
                 }
-                continue;
+            } else {
+                self.client
+                    .put_object()
+                    .bucket(&self.name)
+                    .key(key)
+                    .body(encode_archive(&blob)?.into())
+                    .send()
+                    .await
+                    .map_err(|_| ServiceError::unavailable("S3 history upload failed"))?;
             }
-            self.client
-                .put_object()
-                .bucket(&self.name)
-                .key(key)
-                .body(encode_archive(&blob)?.into())
-                .send()
-                .await
-                .map_err(|_| ServiceError::unavailable("S3 history upload failed"))?;
+            if let Some((part, event)) = saved {
+                if index < part && next < event {
+                    continue;
+                }
+                saved = None;
+            }
+            if let Some(manager) = progress
+                && let Some(bytes) = checkpoint(index, next, finished)
+            {
+                manager.record(&bytes);
+            }
         }
         Ok(())
     }
