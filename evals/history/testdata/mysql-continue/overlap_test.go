@@ -69,9 +69,10 @@ func awaitFile(t *testing.T, shard int32, phase string) {
 }
 
 func deadlockCount(t *testing.T, db *sql.DB) int {
-	var name string
+	var status string
 	var count int
-	require.NoError(t, db.QueryRow("SHOW GLOBAL STATUS LIKE 'Innodb_deadlocks'").Scan(&name, &count))
+	require.NoError(t, db.QueryRow("SELECT STATUS, COUNT FROM information_schema.INNODB_METRICS WHERE NAME='lock_deadlocks'").Scan(&status, &count))
+	require.Equal(t, "enabled", status)
 	return count
 }
 
