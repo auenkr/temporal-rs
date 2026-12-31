@@ -28,35 +28,36 @@ import (
 
 // Both workers use the same logical effect key. The append and exclusive
 // create expose the difference between invocation count and deduplication.
-func timerWorkerWorkflow(dir, owner string) func(workflow.Context) (string, error) {
-	effect := func(ctx context.Context) (string, error) {
-		info := activity.GetInfo(ctx)
-		key := info.WorkflowExecution.RunID + "-timer"
-		line := fmt.Sprintf("%s attempt=%d", owner, info.Attempt)
-		log, err := os.OpenFile(filepath.Join(dir, "calls"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-		if err != nil {
-			return "", err
-		}
-		_, err = fmt.Fprintln(log, line)
-		closeErr := log.Close()
-		if err != nil || closeErr != nil {
-			return "", errors.Join(err, closeErr)
-		}
-		claim, err := os.OpenFile(filepath.Join(dir, key), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err == nil {
-			_, err = fmt.Fprintln(claim, line)
-			if err := errors.Join(err, claim.Close()); err != nil {
-				return "", err
-			}
-		} else if !errors.Is(err, os.ErrExist) {
-			return "", err
-		}
-		fmt.Printf("timer effect key=%s %s\n", key, line)
-		if owner == "v2" && info.Attempt == 1 {
-			return "", errors.New("retry after effect")
-		}
-		return line, nil
+func recordTimerEffect(ctx context.Context, dir, owner string) (string, error) {
+	info := activity.GetInfo(ctx)
+	key := info.WorkflowExecution.RunID + "-timer"
+	line := fmt.Sprintf("%s attempt=%d", owner, info.Attempt)
+	log, err := os.OpenFile(filepath.Join(dir, "calls"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", err
 	}
+	_, err = fmt.Fprintln(log, line)
+	closeErr := log.Close()
+	if err != nil || closeErr != nil {
+		return "", errors.Join(err, closeErr)
+	}
+	claim, err := os.OpenFile(filepath.Join(dir, key), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err == nil {
+		_, err = fmt.Fprintln(claim, line)
+		if err := errors.Join(err, claim.Close()); err != nil {
+			return "", err
+		}
+	} else if !errors.Is(err, os.ErrExist) {
+		return "", err
+	}
+	fmt.Printf("timer effect key=%s %s\n", key, line)
+	if owner == "v2" && info.Attempt == 1 {
+		return "", errors.New("retry after effect")
+	}
+	return line, nil
+}
+
+func timerWorkerWorkflow(dir, owner string) func(workflow.Context) (string, error) {
 	return func(ctx workflow.Context) (string, error) {
 		if err := workflow.Sleep(ctx, 5*time.Second); err != nil {
 			return "", err
@@ -66,7 +67,7 @@ func timerWorkerWorkflow(dir, owner string) func(workflow.Context) (string, erro
 			RetryPolicy:            &temporal.RetryPolicy{InitialInterval: 100 * time.Millisecond, MaximumAttempts: 2},
 		})
 		var result string
-		err := workflow.ExecuteLocalActivity(ctx, effect).Get(ctx, &result)
+		err := workflow.ExecuteLocalActivity(ctx, recordTimerEffect, dir, owner).Get(ctx, &result)
 		return result, err
 	}
 }
