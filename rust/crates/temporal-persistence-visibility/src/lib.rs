@@ -8,6 +8,7 @@ use temporal_common::error::{ErrorKind, ServiceError};
 use temporal_persistence::PersistenceError;
 
 mod dual;
+pub mod elasticsearch;
 mod factory;
 mod manager;
 mod memo;
