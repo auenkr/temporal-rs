@@ -132,3 +132,40 @@ field, writer bypass, unknown rollback, stale references, unbounded purge,
 contradictory metadata, exhausted IDs and malformed input. This run used
 only offline fixtures. Production behavior and the rollout decision above
 remain unchanged.
+
+### Frozen PostgreSQL windows
+
+The [18 saved summaries](../../evals/scripts/testdata/namespace-dlq/53021322015.txt)
+are the `Admin dlq-… unchanged=true` portions of the log from
+[job 164175054693](https://github.com/auenkr/temporal-rs/actions/runs/53021322015/job/164175054693)
+at `51d513ed1`. These are six refill cases observed by three successive
+Frontend owners each. They preserve the diagnostic and stored IDs. Raw
+queue payloads and metadata blobs are absent. The original fixture checked
+those bytes before reporting each summary.
+
+The offline fixture requires all owner positions exactly once. It derives
+`ack`, `max_stored` and `hidden_count` from the reported ack and stored IDs,
+then checks the diagnostic bounds, counts and visible total before passing
+only those three fields to the checker.
+
+| Frozen observation | Windows | Result |
+| --- | ---: | --- |
+| Go-first merge or either purge, ack 1, IDs 0 and 1 hidden | 15 | Blocked with incomplete evidence |
+| Rust-first merge, ack -1, all three IDs visible | 3 | Indeterminate |
+
+A listener identity cannot establish writer coverage or rollback fencing.
+The highest remaining ID does not establish the historical maximum or next
+allocation. A successful stale-cursor probe establishes behavior for that
+token only. It cannot enumerate retained references or prove that all old
+purge requests expired. An unchanged sample cannot certify quiescence,
+commit ordering, restore safety or future delete guards. All these fields
+remain indeterminate even when hidden rows already block the check.
+
+Keep destructive administration gated in both groups. Preserve evidence
+for reconciliation of hidden rows and obtain independent writer, allocation
+and reference records before reassessment. No window authorizes replay.
+
+[Offline Actions run 53023198699](https://github.com/auenkr/temporal-rs/actions/runs/53023198699)
+passed at `6edfcbc56` with 15 blocked and three indeterminate. Every
+report denied replay and listed every omitted field as indeterminate.
+The job used the saved summaries without opening a queue.
