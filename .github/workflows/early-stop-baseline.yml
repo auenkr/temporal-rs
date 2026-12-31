@@ -1,0 +1,46 @@
+name: History startup SIGTERM baseline
+on:
+  push:
+    branches: [wip/rollout-stop-baseline-4120c577a]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52992704569
+          pattern: bin-*
+          merge-multiple: true
+          path: bin
+      - run: |
+          chmod +x bin/temporal-server{,-go}
+          python3 - <<'PY'
+          import os, socket, subprocess, time
+          with socket.socket() as refused:
+              refused.bind(("127.0.0.1", 0))
+              env = dict(PATH=os.environ["PATH"], HOME=os.environ["HOME"], DB="postgres12",
+                         DB_PORT=str(refused.getsockname()[1]), POSTGRES_SEEDS="127.0.0.1",
+                         POSTGRES_USER="temporal", POSTGRES_PWD="temporal", DBNAME="startup_probe",
+                         VISIBILITY_DBNAME="visibility_probe", NUM_HISTORY_SHARDS="4",
+                         BIND_ON_IP="127.0.0.1", TEMPORAL_BROADCAST_ADDRESS="127.0.0.1")
+              for name in ["temporal-server-go", "temporal-server"]:
+                  start = time.monotonic()
+                  with open(name+".log", "w") as log:
+                      p = subprocess.Popen(["bin/"+name, "--allow-no-auth", "start", "--service", "history"],
+                                           env=env, stdout=log, stderr=log)
+                      try:
+                          p.wait(timeout=2)
+                      except subprocess.TimeoutExpired:
+                          p.terminate()
+                          print(name, "SIGTERM at", time.monotonic()-start)
+                          p.wait(timeout=40)
+                  print(name, "exit", p.returncode, "after", time.monotonic()-start)
+                  text = open(name+".log").read()
+                  print(text[-500:])
+                  assert "schema version compatibility check failed" in text
+          PY
