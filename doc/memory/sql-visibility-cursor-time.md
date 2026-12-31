@@ -92,3 +92,17 @@ showed the pinned Go error has no additional Time.MarshalJSON prefix.
 [Run 52935925322](https://github.com/auenkr/temporal-rs/actions/runs/52935925322)
 passed the corrected comparison on PostgreSQL (default plugin), MySQL and
 SQLite at 4a7052b86. No schema change is needed.
+
+### pgx year limits and tied sort keys
+
+[Focused run 52936900902](https://github.com/auenkr/temporal-rs/actions/runs/52936900902)
+passed TestRustVisibilityCursorYearPGX at 5486d2e48. Dispatch Persistence
+with only visibility_cursor_pgx enabled. The test explicitly selects
+postgres12_pgx for both stores. It repeats the UTC overflow, exact error,
+short page and valid continuation comparisons described above.
+
+Five pairs of rows have equal start and close keys, including open rows.
+Within each pair the run IDs ascend. Starting with Go and then with Rust,
+the test alternates readers after each page for sizes 1 and 3. All four
+walks matched the ten unique rows of the unpaginated Go reference. Size 1
+ended with an empty page and size 3 with one row. No SQL change was needed.
