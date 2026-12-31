@@ -118,6 +118,12 @@ impl Running {
         tokio::spawn(join.instrument(self.span()));
     }
 
+    // Service drain and stop hooks require a successful start.
+    pub(super) async fn close_unstarted(&self) {
+        drop(self.replace(State::Stopped));
+        self.shared.stop().await;
+    }
+
     pub(super) async fn stop(&self) {
         async {
             let name = self.name();

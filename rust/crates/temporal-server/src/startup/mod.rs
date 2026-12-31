@@ -185,10 +185,19 @@ pub async fn run_until(
     let server = Server::new(process, names, services, database)
         .await
         .map_err(creation_error)?;
-    server
-        .start()
-        .await
-        .map_err(|e| format!("Unable to start server. Error: {e}"))?;
+    let start_error = |e: String| format!("Unable to start server. Error: {e}");
+    // Listeners are bound, but no service has started or joined membership.
+    tokio::select! {
+        _ = &mut stop => {
+            tracing::info!("Stopping during system namespace initialization");
+            for service in server.services.iter().rev() {
+                service.close_unstarted().await;
+            }
+            return Ok(());
+        }
+        result = server.prepare_start() => result.map_err(start_error)?,
+    }
+    server.start().await.map_err(start_error)?;
     stop.await;
     tracing::info!("Received interrupt signal, stopping the server.");
     server.stop().await;
@@ -277,13 +286,15 @@ impl Server {
         })
     }
 
-    async fn start(&self) -> Result<(), String> {
+    async fn prepare_start(&self) -> Result<(), String> {
         let names: Vec<&str> = self.services.iter().map(|s| s.name().as_str()).collect();
         tracing::info!(value = ?names, "Starting server for services");
         self.initialize_system_namespaces()
             .await
-            .map_err(|e| format!("unable to initialize system namespace: {e}"))?;
+            .map_err(|e| format!("unable to initialize system namespace: {e}"))
+    }
 
+    async fn start(&self) -> Result<(), String> {
         let join = self.config.global.membership.max_join_duration.to_std();
         let deadline = tokio::time::Instant::now() + START_TIMEOUT.max(2 * join);
         let mut errors = Vec::new();

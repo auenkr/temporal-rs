@@ -7,9 +7,9 @@ on:
       - .github/workflows/namespace-shutdown.yml
       - evals/cmd/evals/namespace_shutdown_test.go
       - rust/crates/temporal-server/src/startup/mod.rs
+      - rust/crates/temporal-server/src/startup/running.rs
 permissions:
   contents: read
-  actions: read
 jobs:
   rolling:
     runs-on: ubuntu-latest
@@ -48,13 +48,7 @@ jobs:
       - uses: ./.github/actions/go-server-tools
       - working-directory: rust
         run: rustup toolchain install --no-self-update
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          github-token: ${{ github.token }}
-          run-id: 53028523855
-          name: bin-rust
-          path: baseline
-      - run: install -Dm755 baseline/temporal-server "$RUST_SERVER"
+      - uses: ./.github/actions/rust-release
 
       - name: Compare History shutdown during system namespace initialization
         working-directory: evals
@@ -77,6 +71,7 @@ jobs:
             grep -F "normal restart impl=$arm signals=1" "$RESULTS/test.log"
           done
           test "$failed" = 0
+          grep -F 'Stopping during system namespace initialization' "$root/rust/pending.log"
       - name: Check formatting
         if: always()
         run: |
