@@ -190,3 +190,26 @@ open and the ordinary workflow remained open and isolated.
 Each race used one frontend for both requests. The other frontend read
 the same database after replacement. Winner order is observational and
 is not asserted. No production, schema or guard changes were needed.
+
+## Standalone Nexus callbacks before start acknowledgment
+
+[Focused PostgreSQL run 52957504567](https://github.com/auenkr/temporal-rs/actions/runs/52957504567)
+passed at e45bb2392 with early_business_ids=true. Each Go/Rust Frontend
+and History combination ran success and failure in separate namespaces.
+The selected frontend polled the real Nexus task. Rust jobs switched
+frontend before the Nexus poll. The worker held RespondNexusTaskCompleted
+until the namespace-scoped HTTP callback returned 200, then sent the
+asynchronous start response with the same operation token. This ordering
+follows pinned Go's TestHandlerCompletionLinksAreSanitized fixture.
+
+All eight delayed start responses were accepted. After visibility converged,
+identical callback replays returned HTTP 400. Go Describe with IncludeOutcome
+confirmed the original run with only the expected JSON result or failure.
+Both frontends returned the same terminal list protobufs, one matching
+terminal run and zero opposite-status matches. The same-ID activity stayed
+Completed, both divisions retained two open controls and the ordinary
+workflow remained open and isolated.
+
+This covers ordered early delivery through a worker endpoint. It does not
+race the acknowledgment against the callback or test callback links.
+No production, guard or schema changes were needed.
