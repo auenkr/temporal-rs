@@ -1,7 +1,5 @@
 name: History early terminal resend
 on:
-  push:
-    branches: [t3/appointy-history-reverse-pagination]
   workflow_dispatch:
 permissions:
   contents: read
