@@ -25,7 +25,7 @@ temporal-proto.workspace = true
 temporal-searchattribute = { path = "../temporal-searchattribute" }
 temporal-sqlparser = { path = "../temporal-sqlparser" }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [lints]
