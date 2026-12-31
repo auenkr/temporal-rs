@@ -1,5 +1,6 @@
 //! Shared pieces of the system worker service. See `doc/memory/worker.md`.
 
+pub mod archival;
 #[cfg(feature = "sdk")]
 mod batch;
 pub mod batcher;
