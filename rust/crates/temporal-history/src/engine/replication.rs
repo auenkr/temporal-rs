@@ -364,6 +364,12 @@ impl WorkflowApi {
             .acquire(key.clone(), workflow_archetype_id(), Priority::High)
             .await?;
         let mut loaded = lease.load(shard.clone(), settings.clone()).await;
+        let split_close = former
+            && !direct
+            && task.base_execution_info.is_none()
+            && lease
+                .state()
+                .is_some_and(|s| completion::split_close(s, &history, &batches));
         if matches!(loaded, Ok(Start::FlushBeforeUse))
             && former
             && !initial_flush
@@ -372,7 +378,7 @@ impl WorkflowApi {
             && task.base_execution_info.is_none()
             && successor.history.is_empty()
             && batches.len() == 1
-            && completion::closing_task(batches[0].iter().map(|event| &**event))
+            && (split_close || completion::closing_task(batches[0].iter().map(|event| &**event)))
         {
             // Go LoadMutableState persists the failover failure and reschedule
             // before NDC handles the old completion. Keep the run locked across
@@ -384,6 +390,7 @@ impl WorkflowApi {
                 first,
                 last,
                 active_version,
+                split_close,
             ))
             .await?;
             lease = Box::pin(lease.persist(
@@ -492,7 +499,8 @@ impl WorkflowApi {
                     {
                         if !direct
                             && task.base_execution_info.is_none()
-                            && completion::winning_update(state, &history, &batches)
+                            && (completion::winning_update(state, &history, &batches)
+                                || completion::split_start(state, &history, &batches))
                         {
                             let fork = self.resolve_replication_fork(lease, history, batches, None);
                             return Box::pin(fork).await;
@@ -517,6 +525,7 @@ impl WorkflowApi {
                             && info.reset_run_id.is_empty()
                             && state.has_pending_workflow_task()
                             && !state.has_started_workflow_task()
+                            && !split_close
                             && (first.event_type() != EventType::WorkflowTaskCompleted
                                 || !completion::closing_task(batches[0].iter().map(|e| &**e)))
                         {
