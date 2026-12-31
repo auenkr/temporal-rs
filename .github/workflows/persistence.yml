@@ -164,11 +164,12 @@ jobs:
       CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
       CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
       EVALS_MIXED_HELD_UPDATE: "true"
-      EVALS_UPDATE_WAITS: "true"
+      EVALS_CANCEL_UPDATE_START: "true"
+      EVALS_MULTI_WAITS: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 6b3d4c833ac861d3b63b2be1e295f7940c26453e
+          ref: 43d03b8b6ee1f737a9aabf23653a5bb4cec967df
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -190,7 +191,7 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
-          gofmt -d cmd/evals/{workflow_held_update,workflow_update_wait}.go
+          gofmt -d cmd/evals/{workflow_held_update,workflow_update_cancel}.go
           go vet ./cmd/evals
           go build -o ../bin/evals ./cmd/evals
           scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
@@ -208,7 +209,9 @@ jobs:
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
           for creator in go rust; do
-            grep -F "Ordinary update waits frontend=$creator canceled=2 pending=0 outcomes=1,2" "$RUNNER_TEMP/business-ids.log"
+            for accepted in false true; do
+              grep -F "Multi wait frontend=$creator accepted=$accepted canceled=1 pending=0 outcomes=1,2" "$RUNNER_TEMP/business-ids.log"
+            done
           done
           grep "Mixed Update-with-Start verified .* rust_history=$CHASM_RUST_HISTORY" "$RUNNER_TEMP/business-ids.log"
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
