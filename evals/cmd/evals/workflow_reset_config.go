@@ -44,19 +44,25 @@ func resetConfigSwap(ctx context.Context, c *cluster.Cluster, ns, owner string, 
 	var delayed []func(int) error
 	if late {
 		exports = []string{"config/dynamicconfig.yaml", "config/dynamicconfig.yaml"}
+		modes := []string{"stock"}
+		if os.Getenv("EVALS_RESET_WITHHOLD") == "true" {
+			modes = append(modes, "receipt", "lost")
+		}
 		for _, mixed := range []bool{false, true} {
-			for _, continueRun := range []bool{false, true} {
-				step, err := prepareLateReset(ctx, ns, clients, continueRun, mixed)
-				if err != nil {
-					return err
-				}
-				if mixed {
-					delayed = append(delayed, step)
-					continue
-				}
-				for stage := range 2 {
-					if err := step(stage); err != nil {
+			for _, mode := range modes {
+				for _, continueRun := range []bool{false, true} {
+					step, err := prepareLateReset(ctx, ns, clients, continueRun, mixed, mode)
+					if err != nil {
 						return err
+					}
+					if mixed {
+						delayed = append(delayed, step)
+						continue
+					}
+					for stage := range 2 {
+						if err := step(stage); err != nil {
+							return err
+						}
 					}
 				}
 			}

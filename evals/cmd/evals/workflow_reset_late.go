@@ -11,12 +11,14 @@ import (
 	history "go.temporal.io/api/history/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
 // Always address the original base. A continued run has no completed task
 // at event 4, so an omitted run ID would test a different reset point.
-func prepareLateReset(ctx context.Context, ns string, clients []wf.WorkflowServiceClient, continued, mixed bool) (func(int) error, error) {
+func prepareLateReset(ctx context.Context, ns string, clients []wf.WorkflowServiceClient, continued, mixed bool, mode string) (func(int) error, error) {
 	first, other := clients[0], clients[0]
 	if mixed {
 		other = clients[1]
@@ -27,13 +29,19 @@ func prepareLateReset(ctx context.Context, ns string, clients []wf.WorkflowServi
 		return nil, err
 	}
 	original := &wf.ResetWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: base, WorkflowTaskFinishEventId: 4, RequestId: uuid.NewString(), Reason: "late original reset"}
-	resp, err := first.ResetWorkflowExecution(ctx, proto.CloneOf(original))
-	if err != nil {
+	var observed string
+	resp, err := initialReset(ctx, first, original, mode == "lost", &observed)
+	if mode == "lost" {
+		if status.Code(err) != codes.Unavailable || resp != nil || observed == "" {
+			return nil, fmt.Errorf("expected dropped reset success: %v", err)
+		}
+	} else if err != nil {
 		return nil, err
 	}
-	runs := []string{base.RunId, resp.RunId}
+	receipt := resp.GetRunId()
+	runs := []string{base.RunId, observed}
 	ids := []string{start.RequestId, original.RequestId}
-	closed := map[string]*history.History{}
+	snapshots := map[string]*history.History{}
 	check := func(client wf.WorkflowServiceClient) error {
 		db, err := workflowEvalDB(ctx)
 		if err != nil {
@@ -71,8 +79,8 @@ func prepareLateReset(ctx context.Context, ns string, clients []wf.WorkflowServi
 				return fmt.Errorf("run %d unexpected creation ID %q expected %q", i, state.CreateRequestId, ids[i])
 			}
 			h, err := fullLocalHistory(ctx, client, ns, &common.WorkflowExecution{WorkflowId: start.WorkflowId, RunId: run})
-			if err != nil || len(h.GetEvents()) < 2 || (closed[run] != nil && !proto.Equal(closed[run], h)) {
-				return fmt.Errorf("run %d missing or changed closed history: %v", i, err)
+			if err != nil || len(h.GetEvents()) < 2 || (snapshots[run] != nil && !proto.Equal(snapshots[run], h)) {
+				return fmt.Errorf("run %d missing or changed snapshot: %v", i, err)
 			}
 			size := 5
 			switch {
@@ -99,24 +107,34 @@ func prepareLateReset(ctx context.Context, ns string, clients []wf.WorkflowServi
 					return fmt.Errorf("unexpected current run %d status=%v events=%d", i, state.Status, len(h.Events))
 				}
 				if i == 3 {
-					closed[run] = h // The immediate duplicate must leave this snapshot unchanged.
+					snapshots[run] = h // The immediate duplicate must leave this snapshot unchanged.
 				}
 			case i == 1 && continued:
 				if state.Status != enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW || len(h.Events) != 8 || last.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId() != runs[2] {
 					return fmt.Errorf("unexpected continuation close")
 				}
-				closed[run] = h
+				snapshots[run] = h
 			default:
 				if state.Status != enums.WORKFLOW_EXECUTION_STATUS_TERMINATED || len(h.Events) != size+1 || last.GetWorkflowExecutionTerminatedEventAttributes() == nil {
 					return fmt.Errorf("unexpected termination run=%d status=%v events=%d", i, state.Status, len(h.Events))
 				}
-				closed[run] = h
+				snapshots[run] = h
 			}
 		}
 		return nil
 	}
 	if err := check(first); err != nil {
 		return nil, err
+	}
+	if mode != "stock" {
+		want := "recorded"
+		if mode == "lost" {
+			want = "unresolved"
+		}
+		decision, current, err := reconcileReset(ctx, first, ns, base.WorkflowId, receipt)
+		if err != nil || decision != want || current != observed {
+			return nil, fmt.Errorf("initial recovery %s current=%s: %v", decision, current, err)
+		}
 	}
 	return func(stage int) error {
 		if stage == 0 {
@@ -159,7 +177,34 @@ func prepareLateReset(ctx context.Context, ns string, clients []wf.WorkflowServi
 				next, id = r.RunId, second.RequestId
 			}
 			runs, ids = append(runs, next), append(ids, id)
-			return check(other)
+			if err := check(other); err != nil {
+				return err
+			}
+			if mode != "stock" {
+				h, err := fullLocalHistory(ctx, other, ns, &common.WorkflowExecution{WorkflowId: base.WorkflowId, RunId: next})
+				if err != nil {
+					return err
+				}
+				snapshots[next] = h
+			}
+			return nil
+		}
+		if mode != "stock" {
+			want := "superseded"
+			if mode == "lost" {
+				want = "unresolved"
+			}
+			for _, reader := range []wf.WorkflowServiceClient{other, first} {
+				decision, current, err := reconcileReset(ctx, reader, ns, base.WorkflowId, receipt)
+				if err != nil || decision != want || current != runs[2] {
+					return fmt.Errorf("late recovery %s current=%s: %v", decision, current, err)
+				}
+				if err := check(reader); err != nil {
+					return err
+				}
+			}
+			fmt.Printf("Withheld reset mixed=%t continued=%t mode=%s decision=%s runs=3\n", mixed, continued, mode, want)
+			return nil
 		}
 		for i, client := range []wf.WorkflowServiceClient{other, first} {
 			r, err := client.ResetWorkflowExecution(ctx, proto.CloneOf(original))
