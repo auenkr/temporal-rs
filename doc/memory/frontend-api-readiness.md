@@ -80,8 +80,10 @@ give the evidence needed to close a gap. Priorities below are rollout recommenda
   restart and retries attached without duplicating effects.
 - [x] **History loss before acceptance.** [Four cross-language replacements](frontend-workflow-id-policies.md#history-loss-after-admission-and-before-acceptance)
   lost the volatile admission. The same request restored it on the original
-  run. Replacement waiters exited and each update completed once. Failure
-  before admission remains unverified.
+  run. Replacement waiters exited and each update completed once.
+- [x] **History loss before admission.** [Four exact-ID retries](frontend-workflow-id-policies.md#history-failure-before-update-admission)
+  started with zero execution rows and no pending wait. Each produced one
+  durable completion with all observed wait entries accounted for.
 - [x] **Ordinary update cancellation.** [History wait probes](frontend-workflow-id-policies.md#ordinary-update-wait-cleanup)
   observed all eight pending waits exit before handler release across the
   four Frontend and History pairings. Original and subsequent updates completed.

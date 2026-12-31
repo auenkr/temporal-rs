@@ -659,3 +659,45 @@ one linked completion, with workflow result 2 and one completed PostgreSQL
 run. This covers loss before acceptance with no worker delivery. It does
 not establish exactly-once external side effects or failure before admission.
 No production code or guard changed.
+
+## History failure before update admission
+
+From `b14d61170`, the [Actions-only probe](../../evals/scripts/update-wait-probe.py)
+adds an opt-in hold immediately before Go UpdateRegistry.FindOrCreate
+and Rust Registry::find_or_create. Set `EVALS_BEFORE_ADMISSION=true`
+with the mixed held-update cancellation and waiter flags. The runner
+arms one generated update ID. Only the matching call writes the marker
+inside History and blocks with the workflow lease held. The
+[fixture](../../evals/cmd/evals/workflow_before_admission.go) waits for
+that ID before killing History, verifies process exit and disarms the
+hold. The original RPC has a 12-second bound. The replacement starts
+only after that call ends and the old member departs.
+
+The worker remains stopped. Both Frontends must report the workflow
+missing after the handoff. Require zero executions and current executions
+for the generated workflow ID and no outcome wait entry for the update.
+The opposite Frontend resends the same request with unchanged workflow,
+start request and update IDs. Only this retry should reach ADMITTED.
+Cancel its pending completion wait and require History to exit the wait
+within five seconds before starting the worker. Check unchanged state
+on malformed retry and attachment to the same run on corrected retry.
+
+This case intentionally omits the distinct second update used in the
+post-admission tests. Require workflow result 1, a single matching
+acceptance and linked completion, identical outcome on replay after
+closure and one completed PostgreSQL execution with the original start
+request ID. For this update ID every pending outcome wait entry must have
+a cancellation or normal return, including exactly one cancellation.
+This is evidence for the selected wait path and durable workflow history.
+It does not measure unrelated server tasks or external side effects.
+
+[Focused Actions 53036206479](https://github.com/auenkr/temporal-rs/actions/runs/53036206479)
+passed candidate `dfae2c256` using driver `a3cdc9c56` on
+`wip/dec31-check-before-admit`. Job 164224390564 replaced Go → Rust
+→ Go History. Job 164224390371 replaced Rust → Go → Rust History.
+Both initiated through Go and then Rust Frontend with retries through
+the opposite listener. All four interrupted calls returned Unavailable.
+Each case had zero initial rows and no initial wait. After retry each
+had one durable completion and two outcome wait entries balanced by one
+cancellation and one normal return. The driver echoes the same markers
+with grep. No production difference was observed or runtime fix needed.
