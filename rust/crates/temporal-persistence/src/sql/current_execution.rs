@@ -75,7 +75,10 @@ impl CurrentRow {
 
     fn execution_state(&self) -> Result<WorkflowExecutionState> {
         if !self.data.is_empty() && !self.data_encoding.is_empty() {
-            return wire::decode(&DataBlob::from_row(self.data.clone(), &self.data_encoding));
+            return super::execution::decode_state(&DataBlob::from_row(
+                self.data.clone(),
+                &self.data_encoding,
+            ));
         }
         // Old rows have no serialized state.
         Ok(WorkflowExecutionState {

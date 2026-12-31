@@ -74,15 +74,7 @@ func creationConflicts(t *testing.T, db *sql.DB, store p.ExecutionStore,
 				req.NewWorkflowSnapshot.ExecutionStateBlob = fixture.UpdateWorkflowMutation.ExecutionStateBlob
 			}
 			_, err = store.CreateWorkflowExecution(ctx, req)
-			var conflict *p.CurrentWorkflowConditionFailedError
-			require.ErrorAs(t, err, &conflict)
-			require.NotNil(t, conflict.StartTime)
-			ids := map[string][3]int64{}
-			for key, info := range conflict.RequestIDs {
-				ids[key] = [3]int64{int64(info.EventType), info.EventId, int64(info.BufferedEventPosition)}
-			}
-			expected = append(expected, []any{conflict.Msg, conflict.RunID, conflict.FirstExecutionRunID,
-				int32(conflict.State), int32(conflict.Status), conflict.LastWriteVersion, conflict.StartTime.UnixMicro(), ids})
+			expected = append(expected, conflictDetails(t, err))
 		}
 		require.Equal(t, before, creationRows(t, db, shard))
 		require.NoError(t, os.WriteFile(marker(shard, "start"), nil, 0600))
@@ -104,4 +96,17 @@ func creationRows(t *testing.T, db *sql.DB, shard int32) [][][]byte {
 		result = append(result, readRows(t, db, table, shard)...)
 	}
 	return result
+}
+
+func conflictDetails(t *testing.T, err error) []any {
+	t.Helper()
+	var conflict *p.CurrentWorkflowConditionFailedError
+	require.ErrorAs(t, err, &conflict)
+	require.NotNil(t, conflict.StartTime)
+	ids := map[string][3]int64{}
+	for key, info := range conflict.RequestIDs {
+		ids[key] = [3]int64{int64(info.EventType), info.EventId, int64(info.BufferedEventPosition)}
+	}
+	return []any{conflict.Msg, conflict.RunID, conflict.FirstExecutionRunID,
+		int32(conflict.State), int32(conflict.Status), conflict.LastWriteVersion, conflict.StartTime.UnixMicro(), ids}
 }

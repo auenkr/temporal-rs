@@ -42,7 +42,10 @@ fn unavailable(prefix: &str) -> impl FnOnce(PersistenceError) -> PersistenceErro
     move |e| PersistenceError::Unavailable(format!("{prefix}: {e}"))
 }
 
-fn decode_state(blob: &DataBlob) -> Result<WorkflowExecutionState> {
+pub(super) fn decode_state(blob: &DataBlob) -> Result<WorkflowExecutionState> {
+    if blob.encoding_type == crate::blob::EncodingType::Json {
+        return crate::serialization::json::decode(&blob.data, false);
+    }
     wire::decode(blob)
 }
 

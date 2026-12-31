@@ -34,6 +34,11 @@ func TestPostgresCreationConflicts(t *testing.T) {
 	runWorkflowStore(t, sqlplugin.PluginNamePostgreSQL)
 }
 
+func TestSQLStaleWrites(t *testing.T) {
+	require.Contains(t, []string{sqlplugin.PluginNameMySQL, sqlplugin.PluginNamePostgreSQL}, os.Getenv("RESET_FENCE_STORE"))
+	runWorkflowStore(t, os.Getenv("RESET_FENCE_STORE"))
+}
+
 func runWorkflowStore(t *testing.T, plugin string) {
 	require.Equal(t, plugin, os.Getenv("RESET_FENCE_STORE"))
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
@@ -99,6 +104,10 @@ func runWorkflowStore(t *testing.T, plugin string) {
 			},
 			UpdateWorkflowNewEvents: node(6), NewWorkflowSnapshot: &next, NewWorkflowNewEvents: node(1),
 		}
+	}
+	if os.Getenv("STALE_WRITES") == "true" {
+		staleWrites(t, db, store, seed)
+		return
 	}
 	if plugin == sqlplugin.PluginNamePostgreSQL {
 		creationConflicts(t, db, store, seed)

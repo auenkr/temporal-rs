@@ -650,31 +650,7 @@ async fn creation_conflicts(store: &SqlExecutionStore, shard: i32) {
             request.previous_last_write_version = 91;
         }
         let error = store.create_workflow_execution(&request).await.unwrap_err();
-        let PersistenceError::CurrentWorkflowConditionFailed(conflict) = error else {
-            panic!("unexpected create result on {shard} for {mode:?}: {error:?}");
-        };
-        let ids: serde_json::Map<_, _> = conflict
-            .request_ids
-            .iter()
-            .map(|(key, info)| {
-                let value = serde_json::json!([
-                    info.event_type,
-                    info.event_id,
-                    info.buffered_event_position
-                ]);
-                (key.clone(), value)
-            })
-            .collect();
-        results.push(serde_json::json!([
-            conflict.msg,
-            conflict.run_id,
-            conflict.first_execution_run_id,
-            conflict.state,
-            conflict.status,
-            conflict.last_write_version,
-            conflict.start_time.unwrap().timestamp_micros(),
-            ids
-        ]));
+        results.push(conflict_details(error));
     }
     std::fs::write(gate.with_extension("json"), serde_json::to_vec(&results).unwrap()).unwrap();
     std::fs::write(gate.with_extension("done"), []).unwrap();
@@ -699,5 +675,116 @@ async fn postgres_creation_conflicts() {
     std::fs::write(dir.join("postgres.ready"), []).unwrap();
     for shard in 80..=88 {
         creation_conflicts(&store, shard).await;
+    }
+}
+
+fn conflict_details(error: PersistenceError) -> serde_json::Value {
+    let PersistenceError::CurrentWorkflowConditionFailed(conflict) = error else {
+        panic!("expected a current workflow conflict, got {error:?}");
+    };
+    let ids: serde_json::Map<_, _> = conflict
+        .request_ids
+        .iter()
+        .map(|(key, info)| {
+            let value = serde_json::json!([
+                info.event_type,
+                info.event_id,
+                info.buffered_event_position
+            ]);
+            (key.clone(), value)
+        })
+        .collect();
+    serde_json::json!([
+        conflict.msg,
+        conflict.run_id,
+        conflict.first_execution_run_id,
+        conflict.state,
+        conflict.status,
+        conflict.last_write_version,
+        conflict.start_time.unwrap().timestamp_micros(),
+        ids
+    ])
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable SQL schema and pinned Go writer"]
+async fn sql_stale_writes() {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let plugin = std::env::var("RESET_FENCE_STORE").unwrap();
+    let (port, user) = match plugin.as_str() {
+        "postgres12" => (5432, "temporal"),
+        "mysql8" => (33306, "root"),
+        _ => panic!("unexpected SQL store"),
+    };
+    let cfg = Sql {
+        plugin_name: plugin,
+        database_name: "reset_fences".into(),
+        connect_protocol: "tcp".into(),
+        connect_addr: format!("127.0.0.1:{port}"),
+        user: user.into(),
+        password: "temporal".into(),
+        ..Sql::default()
+    };
+    let store = SqlExecutionStore::new(connect(DbKind::Main, &cfg).await.unwrap());
+    let dir = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap());
+    std::fs::write(dir.join("stale.ready"), []).unwrap();
+    for shard in 90..=93 {
+        let gate = dir.join(shard.to_string());
+        wait_for_gate(&gate.with_extension("start")).await;
+        let state = |name: &str| {
+            let bytes = std::fs::read(gate.with_extension(name)).unwrap();
+            if shard >= 92 {
+                DataBlob::new(bytes, crate::blob::EncodingType::Json)
+            } else {
+                DataBlob::proto3(bytes)
+            }
+        };
+        let (_, _, mut update) = continue_fixture(shard, 10, 0);
+        update.update_workflow_new_events.clear();
+        update.new_workflow_new_events.clear();
+        let mut other = update.new_workflow_snapshot.take().unwrap();
+        other.execution_state = state("other");
+        let mut current = update.update_workflow_mutation.clone();
+        current.execution_state = state("current");
+        let mut stale = current.clone();
+        stale.run_id.clone_from(&other.run_id);
+        stale.execution_state = other.execution_state.clone();
+        let mut reset = other.clone();
+        reset.run_id.clone_from(&current.run_id);
+        reset.execution_state = current.execution_state.clone();
+        update.update_workflow_mutation = stale.clone();
+        let mut results = Vec::new();
+        for mode in [UpdateWorkflowMode::UpdateCurrent, UpdateWorkflowMode::BypassCurrent] {
+            update.mode = mode;
+            if mode == UpdateWorkflowMode::BypassCurrent {
+                update.update_workflow_mutation = current.clone();
+            }
+            results.push(conflict_details(store.update_workflow_execution(&update).await.unwrap_err()));
+        }
+        // Without an explicit mutation the reset run must be current. With
+        // one, its run ID takes precedence even when reset matches the pointer.
+        use ConflictResolveWorkflowMode::{BypassCurrent, UpdateCurrent};
+        for (mode, snapshot, mutation) in [
+            (UpdateCurrent, other, None),
+            (UpdateCurrent, reset.clone(), Some(stale)),
+            (BypassCurrent, reset, None),
+        ] {
+            let request = ConflictResolveWorkflowExecutionRequest {
+                shard_id: shard,
+                range_id: 10,
+                mode,
+                archetype_id: workflow_archetype_id(),
+                reset_workflow_snapshot: snapshot,
+                reset_workflow_new_events: vec![],
+                new_workflow_snapshot: None,
+                new_workflow_new_events: vec![],
+                current_workflow_mutation: mutation,
+                current_workflow_new_events: vec![],
+            };
+            let error = store.conflict_resolve_workflow_execution(&request).await.unwrap_err();
+            results.push(conflict_details(error));
+        }
+        std::fs::write(gate.with_extension("json"), serde_json::to_vec(&results).unwrap()).unwrap();
+        std::fs::write(gate.with_extension("done"), []).unwrap();
     }
 }

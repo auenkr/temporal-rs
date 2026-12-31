@@ -1,0 +1,24 @@
+# SQL stale workflow writes
+
+Dispatch Persistence with reset_fences=sql_stale. This selects just the
+PostgreSQL 17.5 and MySQL 8.4 stale-write comparison. Go and Rust use the
+same rows and the request state bytes produced by pinned Go. No history
+batches are supplied, so the test isolates the current-run checks.
+
+Go common/persistence/sql/execution.go uses the request's decoded state
+to choose the previous run. On a mismatch, execution_util.go reads the
+current blob through WorkflowExecutionStateFromBlob, which accepts both
+Proto3 and Json. Rust used the binary-only wire decoder for the incoming
+state and the current row. For JSON the SQL path now uses the persistence
+descriptor to decode the same subset of fields as the binary path. It
+does not rewrite stored bytes or weaken the range or run checks.
+
+Shards 90–93 pair stored and incoming Proto3 and Json in all four ways.
+Each checks an update with a stale run, a bypass of the actual current
+run, a stale reset, a reset with a stale explicit current mutation even
+though the reset itself matches, and a bypass reset of the current run.
+The comparison includes the conflict text, request event metadata, run
+and chain IDs, state, status, start time and current-row version. Unlike
+the creation join, these methods take the version from current_executions.
+Both execution and pointer tables must remain unchanged. The JSON fixtures
+use Go's current protobuf JSON encoder, not historical enum aliases.

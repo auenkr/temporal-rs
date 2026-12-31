@@ -14,6 +14,11 @@ case ${RESET_FENCE_STORE:-} in
     ;;
   *) exit 1 ;;
 esac
+if [[ ${STALE_WRITES:-false} == true ]]; then
+  rust_test=sql_stale_writes
+  go_test=TestSQLStaleWrites
+  ready=stale.ready
+fi
 repo=$PWD
 export CONTINUE_GATE
 CONTINUE_GATE=$(mktemp -d)
