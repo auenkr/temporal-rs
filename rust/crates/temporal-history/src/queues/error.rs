@@ -45,6 +45,22 @@ pub enum TaskError {
     DeadLetter(String),
 }
 
+// Go's executable uses errors.As for these decisions, in this order. Other
+// checks (notably DataLoss) use a direct type assertion on the outer error.
+fn joined_task_error(error: &PersistenceError) -> Option<ServiceError> {
+    use PersistenceError as P;
+    fn find(error: &P, matches: fn(&P) -> bool) -> Option<&P> {
+        match error {
+            P::Joined { primary, secondary } => find(primary, matches).or_else(|| find(secondary, matches)),
+            _ => matches(error).then_some(error),
+        }
+    }
+    let cause = find(error, |e| matches!(e, P::NotFound(_)))
+        .or_else(|| find(error, |e| matches!(e, P::ResourceExhausted { .. })))
+        .or_else(|| find(error, |e| matches!(e, P::Internal(_))))?;
+    Some(ServiceError::from(cause.clone()).with_message(error.to_string()))
+}
+
 impl From<Error> for TaskError {
     fn from(error: Error) -> Self {
         // Go turns the errors of its codecs into service errors only at the edge of the service. Here
@@ -58,6 +74,12 @@ impl From<Error> for TaskError {
         if let Error::Persistence(ref cause) = error
             && !is_codec
         {
+            if matches!(cause, PersistenceError::Joined { .. }) {
+                return match joined_task_error(cause) {
+                    Some(service) => service.into(),
+                    None => Self::History(error),
+                };
+            }
             let service = ServiceError::from(cause.clone());
             if !matches!(service.kind(), ErrorKind::Unknown) {
                 return service.into();
