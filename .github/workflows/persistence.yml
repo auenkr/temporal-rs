@@ -167,10 +167,11 @@ jobs:
       EVALS_CANCEL_UPDATE_START: "true"
       EVALS_MULTI_WAITS: "true"
       EVALS_BEFORE_ADMISSION: "true"
+      EVALS_PAIRED_RETRY: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: dfae2c25647a7f6a46f406a316c3c32cecd7bb0f
+          ref: 45a2f00816ab8a7b7233d98344ccdfc44eb9ca41
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -210,7 +211,7 @@ jobs:
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
           for creator in go rust; do
-            grep -F "Pre-admission retry frontend=$creator initial_rows=0 completed=1 pending=0" "$RUNNER_TEMP/business-ids.log"
+            grep -F "Paired retry frontend=$creator concurrent=2 canceled=1 completed=1 pending=0" "$RUNNER_TEMP/business-ids.log"
             grep -F "Pre-admission History loss frontend=$creator " "$RUNNER_TEMP/business-ids.log"
           done
           grep "Mixed Update-with-Start verified .* rust_history=$CHASM_RUST_HISTORY" "$RUNNER_TEMP/business-ids.log"
