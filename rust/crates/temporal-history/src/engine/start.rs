@@ -540,6 +540,44 @@ impl WorkflowApi {
             status: Status::Running as i32,
             ..Default::default()
         };
+        // Go creates the retry fixture's target. Rust may only replay that
+        // durable decision, even when the source transfer has been retired.
+        #[cfg(feature = "eval-scheduler-chain")]
+        if workflow_id.starts_with("chain-reverse-retry-replay-") {
+            let current = match shard
+                .get_current_execution(temporal_persistence::types::WorkflowKeyRequest {
+                    namespace_id: input.namespace_id.clone(),
+                    workflow_id: workflow_id.clone(),
+                    run_id: String::new(),
+                    archetype_id: workflow_archetype_id(),
+                    shard_id: shard.shard_id(),
+                })
+                .await
+            {
+                Ok(current) => current,
+                Err(Error::Persistence(PersistenceError::NotFound(_))) => {
+                    return Err(Error::not_found("missing scheduler replay target"));
+                }
+                Err(err) => return Err(err),
+            };
+            let mut lease = self.request_lease(&shard, run_key(&current.run_id)).await?;
+            let state = lease.state().expect("loaded");
+            let matches = state.execution_state().run_id == current.run_id
+                && state.execution_info().first_execution_run_id == current.run_id
+                && state.scheduler_registration_matches(
+                    &request_id,
+                    &request.completion_callbacks,
+                )?;
+            lease.release()?;
+            pointer.release()?;
+            if !matches {
+                return Err(Error::invalid_argument("scheduler registration mismatch"));
+            }
+            shard.assert_ownership().await?;
+            let mut response = started(current.run_id);
+            response.clock = Some(shard.new_vector_clock()?);
+            return Ok(response);
+        }
         let run_id = Uuid::new_v4().to_string();
         let mut previous = None;
         let mut initial_branch = None;

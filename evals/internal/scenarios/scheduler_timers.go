@@ -62,7 +62,7 @@ func checkTimerRegistration(ctx context.Context, env *Env, ref []byte, start *sc
 	return nil
 }
 
-func replayTimerRegistration(ctx context.Context, env *Env, id string, target *workflowpb.NewWorkflowExecutionInfo, start *schedulespb.BufferedStart, saved *callbackpb.CallbackState) error {
+func replayTimerRegistration(ctx context.Context, env *Env, id string, target *workflowpb.NewWorkflowExecutionInfo, start *schedulespb.BufferedStart, saved *callbackpb.CallbackState, replayOnly bool) error {
 	raw, key, err := chasm.UnpackNexusCallbackToken(saved.GetCallback().GetNexus().GetHeader()["temporal-callback-token"])
 	if err != nil || key != start.RequestId {
 		return fmt.Errorf("invalid saved scheduler token: %v", err)
@@ -83,6 +83,22 @@ func replayTimerRegistration(ctx context.Context, env *Env, id string, target *w
 	var unrelated persistencepb.ChasmComponentRef
 	if err := proto.Unmarshal(raw, &unrelated); err != nil {
 		return err
+	}
+	if replayOnly {
+		unrelated.RunId = uuid.NewString()
+		stale, err := proto.Marshal(&unrelated)
+		if err != nil {
+			return err
+		}
+		_, err = send(start.WorkflowId, start.RequestId, stale)
+		if rejection := serviceerror.ToStatus(err); rejection.Code() != codes.InvalidArgument || rejection.Message() != "scheduler registration mismatch" {
+			return fmt.Errorf("expected stale scheduler run rejection: %v", err)
+		}
+		_, err = send(start.WorkflowId+"-missing", start.RequestId, raw)
+		if serviceerror.ToStatus(err).Code() != codes.NotFound {
+			return fmt.Errorf("expected missing replay target rejection: %v", err)
+		}
+		fmt.Printf("scheduler replay rejected stale generation and missing target for %s\n", start.RequestId)
 	}
 	unrelated.NamespaceId = uuid.NewString()
 	foreign, err := proto.Marshal(&unrelated)
@@ -358,7 +374,7 @@ func checkSchedulerTimers(ctx context.Context, env *Env, run func(string, func(s
 			} else if err := check(handoffTick); err != nil {
 				return err
 			} else if skipOverlap {
-				if err := replayTimerRegistration(ctx, env, id, target, leader, registration); err != nil {
+				if err := replayTimerRegistration(ctx, env, id, target, leader, registration, false); err != nil {
 					return err
 				}
 				if err := check(handoffTick); err != nil {

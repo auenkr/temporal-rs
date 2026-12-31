@@ -16,12 +16,33 @@ import (
 	persistencepb "go.temporal.io/server/api/persistence/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	"go.temporal.io/server/chasm"
+	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"go.temporal.io/server/common"
 	"google.golang.org/protobuf/proto"
 )
 
 func SchedulerTransferRetry(original string) Scenario {
 	return schedulerScenario(original, "scheduler_transfer_retry")
+}
+
+// Allow for History startup before the first automatic tick. Verify actual
+// placement from the persisted rows once the target exists.
+func crossShardRetryID(ns string, interval time.Duration) string {
+	first := time.Now().UTC().Truncate(interval)
+	for {
+		id := "chain-reverse-retry-replay-" + uuid.NewString()
+		source := common.WorkflowIDToHistoryShard(ns, id, 4)
+		for i := 0; i <= 8; i++ {
+			target := id + "-target-" + first.Add(time.Duration(i)*interval).Format(time.RFC3339)
+			if common.WorkflowIDToHistoryShard(ns, target, 4) == source {
+				break
+			}
+			if i == 8 {
+				return id
+			}
+		}
+	}
 }
 
 func checkTransferRetryTimer(ctx context.Context, ns, id string, start *schedulespb.BufferedStart) error {
@@ -163,6 +184,37 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 		})
 		if err != nil {
 			return nil, fmt.Errorf("retry phase %d owner %s: %w", phase, owner, err)
+		}
+	}
+	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "source="+root, "-v", "target="+target)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stdin = strings.NewReader(`SELECT shard_id FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND run_id IN (uuid_send(:'source'::uuid),uuid_send(:'target'::uuid)) ORDER BY run_id=uuid_send(:'target'::uuid);`)
+	rows, err := cmd.CombinedOutput()
+	shards := strings.Fields(string(rows))
+	if err != nil || len(shards) != 2 || shards[0] == shards[1] {
+		return nil, fmt.Errorf("expected distinct persisted scheduler and target shards: %s %v", rows, err)
+	}
+	ref, _, _, err := schedulerCallbackRows(ctx, ns, id)
+	if err != nil {
+		return nil, err
+	}
+	var saved *callbackpb.CallbackState
+	if err := checkTimerRegistration(ctx, env, ref, previous, &saved); err != nil {
+		return nil, err
+	}
+	for _, owner := range []string{original, cluster.Go} {
+		err := run(owner, func(_ schedulerpb.SchedulerServiceClient) error {
+			if err := replayTimerRegistration(ctx, env, id, seed.State.SchedulerState.Schedule.Action.GetStartWorkflow(), previous, saved, owner == cluster.Rust); err != nil {
+				return err
+			}
+			if err := checkTimerRegistration(ctx, env, ref, previous, &saved); err != nil {
+				return err
+			}
+			fmt.Printf("scheduler durable replay owner=%s sourceShard=%s targetShard=%s target=%s\n", owner, shards[0], shards[1], target)
+			return singleSchedulerTarget(ctx, ns, id)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("post-commit replay on %s: %w", owner, err)
 		}
 	}
 	return previous, nil
