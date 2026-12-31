@@ -215,6 +215,18 @@ async fn mixed_s3_pages() {
     assert!(last.next_page_token.is_empty());
 }
 
+struct FileProgress(PathBuf);
+
+impl temporal_persistence::archival::HistoryProgress for FileProgress {
+    fn load(&self) -> Option<Vec<u8>> {
+        std::fs::read(&self.0).ok()
+    }
+
+    fn record(&self, checkpoint: &[u8]) {
+        std::fs::write(&self.0, checkpoint).unwrap();
+    }
+}
+
 async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path, name: &str) {
     use std::fs;
     use temporal_proto::temporal::server::api::archiver::v1::HistoryBlob;
@@ -254,6 +266,9 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path,
     let token = fs::read(root.join(format!("{name}.go"))).unwrap();
     if name == "edges" {
         for run_id in ["shifted", "conflict"] {
+            // A stale four-part heartbeat over just one shorter part.
+            let progress = FileProgress(root.join(format!("{run_id}.progress")));
+            fs::copy(root.join("edges.interrupted"), &progress.0).unwrap();
             let request = ArchiveRequest {
                 namespace: "fixture",
                 namespace_id: "ns",
@@ -263,14 +278,15 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path,
                 next_event_id: blob.body.len() as i64 + 1,
             };
             let result = provider
-                .archive(uri, manager, &request, 1, branch.clone(), 2)
+                .archive_with_progress(uri, manager, &request, 1, branch.clone(), 2, Some(&progress))
                 .await;
             if run_id == "conflict" {
                 assert!(result.is_err());
                 assert_eq!(fs::read(root.join("conflict.parts")).unwrap(), b"0");
                 continue;
             }
-            result.unwrap();
+            assert_eq!(result.unwrap(), blob.body.len());
+            assert_eq!(fs::read(root.join("shifted.gets")).unwrap(), b"01");
             let read = HistoryRequest {
                 namespace_id: request.namespace_id,
                 workflow_id: request.workflow_id,
@@ -295,8 +311,15 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path,
             close_failover_version: 10,
             next_event_id: blob.body.len() as i64 + 1,
         };
+        let progress = FileProgress(root.join(format!("{run}.progress")));
+        if writer == "rust" {
+            fs::write(&progress.0, br#"{"BatchIdx":1,"IteratorState":"!"}"#).unwrap();
+        }
+        let log = |kind| fs::read(root.join(format!("{run}.{kind}"))).unwrap_or_default();
+        let heads = log("heads").len();
+        let gets = log("gets").len();
         let result = provider
-            .archive(uri, manager, &request, 1, branch.clone(), 1)
+            .archive_with_progress(uri, manager, &request, 1, branch.clone(), 1, Some(&progress))
             .await;
         let mut read = HistoryRequest {
             namespace_id: "ns",
@@ -307,7 +330,13 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path,
             page_size: 1,
         };
         if writer == "go" {
-            result.unwrap();
+            assert_eq!(result.unwrap(), blob.body.len());
+            let (prefix, suffix): (&[u8], &[u8]) = match name {
+                "parts" => (b"0", b"12"),
+                _ => (b"0123", b"4"),
+            };
+            assert_eq!(&log("heads")[heads..], suffix);
+            assert_eq!(&log("gets")[gets..], prefix);
             read.next_page_token = Some(&token);
             read.page_size = blob.body.len() as i64 - 2;
             let tail = provider.read(uri.into(), read).await.unwrap();
@@ -315,6 +344,7 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path,
             assert!(tail.next_page_token.is_none());
         } else {
             assert!(matches!(result.unwrap_err().kind(), ErrorKind::Unavailable));
+            assert_eq!(log("gets").len(), gets);
             let first = provider.read(uri.into(), read).await.unwrap();
             assert!(first.batches == blob.body[..2]);
             let cursor = first.next_page_token.unwrap();
