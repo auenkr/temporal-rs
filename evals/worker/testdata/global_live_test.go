@@ -62,7 +62,7 @@ func TestRegisteredGlobalLive(t *testing.T) {
 	ns := "temporal-system"
 	dir := os.Getenv("RESULTS")
 	cfg := filepath.Join(dir, "non-eager.yaml")
-	require.NoError(t, os.WriteFile(cfg, []byte("worker.perNamespaceWorkerCount:\n  - value: 0\nsystem.enableActivityEagerExecution:\n  - value: false\n"), 0600))
+	require.NoError(t, os.WriteFile(cfg, []byte("system.clusterMetadataRefreshInterval:\n  - value: 1s\nworker.perNamespaceWorkerCount:\n  - value: 0\nsystem.enableActivityEagerExecution:\n  - value: false\n"), 0600))
 	t.Setenv("DYNAMIC_CONFIG", cfg)
 	env, err := serverEnvironment()
 	require.NoError(t, err)
@@ -71,7 +71,6 @@ func TestRegisteredGlobalLive(t *testing.T) {
 		ns = "evals-migration-" + uuid.NewString()
 		env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_MIGRATION_METADATA=1", "TEMPORAL_WORKER_MIGRATION_TARGET=1", "TEMPORAL_WORKER_MIGRATION_COUNTS=1", "TEMPORAL_WORKER_MIGRATION_LIST=1", "TEMPORAL_WORKER_GLOBAL_PER_HOST_EVAL=1")
 	}
-	seedTargetClusters(t, ctx, "temporal_glive_"+kind)
 	bins := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	impl := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": kind}
 	c, err := cluster.Start(ctx, cluster.Config{Impl: impl, Env: env, LogDir: dir, Binaries: bins})
@@ -283,6 +282,9 @@ func TestRegisteredGlobalLive(t *testing.T) {
 			}
 		}
 	}
+	// Go startup backfills zero shard counts. Exercise the live cache on both owners.
+	seedTargetClusters(t, ctx, "temporal_glive_"+kind)
+	time.Sleep(3 * time.Second)
 	for _, queue := range []string{def, primitives.MigrationShardedActivityTQ} {
 		for _, name := range []string{"evals-migration-west", "evals-migration-missing", "evals-migration-zero", "evals-migration-negative"} {
 			probe(queue, targetMethod, name)

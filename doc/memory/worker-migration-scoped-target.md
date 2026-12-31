@@ -15,3 +15,10 @@ and a non-mock Rust build. Both disposable databases get disabled, addressless
 targets with 32, zero and negative shard counts. A missing target covers the
 other non-retryable error. Eight new traces per owner require linked history
 events, exact inputs, identity, attempt and result or failure on both routes.
+
+[Run 53033470801](https://github.com/auenkr/temporal-rs/actions/runs/53033470801)
+passed isolation and compilation. Go returned success for a zero-shard row
+seeded before startup. Go temporal/cluster_metadata_loader.go backfills zero
+from the local shard count during startup. To exercise the actual activity
+error on both owners, insert after startup and allow three one-second refresh
+intervals. Startup backfill parity remains outside this provider change.

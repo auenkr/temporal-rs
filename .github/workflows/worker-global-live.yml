@@ -1,5 +1,7 @@
 name: Scoped live global Worker registrations
 on:
+  push:
+    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
 permissions:
   contents: read
