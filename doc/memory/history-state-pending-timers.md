@@ -141,5 +141,28 @@ inserts.
 
 Linked support requires one pending timer. Combined policies permit zero
 or limits above one; negative limits and limit one remain guarded here.
-Children, running workflows, mixed pending operations and linked fire/cancel
+Children, running workflows, linked mixed operations and linked fire/cancel
 sequences remain outside this path.
+
+## Standalone close with activities and timers
+
+Dispatch `history-state-backfill.yml` with `cancellation=work-mixed`.
+Go and Rust allow the same string as an activity ID and a timer ID.
+Validate uniqueness within each map, not across them. The activity map is
+keyed by schedule event ID, not ordinal: timer starts consume event IDs too.
+
+- `work-completed`: activity 5 and timers 6 and 7 share the completion
+  batch. Neither user timer is armed and the activity has no progress.
+- `work-terminated`: activity 5 waits for retry, 6 has started and
+  heartbeated, and 8 is queued. Timer 7 is due later than 9, so only 9
+  retains its task marker. Termination is event 10. The verifier counts
+  each schedule kind separately before comparing persisted counters.
+
+[Focused run 52906179743](https://github.com/auenkr/temporal-rs/actions/runs/52906179743)
+at `3ff0bc864` passed 26 Rust tests and both cases across all four peer
+pairs. Duplicate delivery preserved both complete maps, history and owner
+with one successful fetch. Rust rejected cross-kind event links before
+publication and independent mutations of either map on replay. All eight
+audits saw no standby activity transfers, activity timers or user timers.
+This mixed path excludes linked runs, cron, workflow retries, children,
+signals, cancellation and fired or canceled timers.
