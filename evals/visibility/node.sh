@@ -85,6 +85,18 @@ test "$(pg_history -Atc 'SELECT count(*) FROM visibility_tasks WHERE shard_id=1'
 grep -Fx "$(cat results/start.task)" results/pending.ids
 grep -F "tasks=[$(paste -sd, results/pending.ids | sed 's/,/, /g')]" results/history-rust.log
 echo "PostgreSQL shard reacquired range $seed_range -> $recovered_range, pending visibility tasks 2 -> 0" | tee results/recovery.log
+# A new process must restore the committed checkpoint and advance without redelivery.
+(cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-history --lib \
+  shard::tests::queues::elasticsearch_history::settled_visibility -- --exact --nocapture | tee ../results/history-settled.log)
+last_high=$(sed -n 's/^durable visibility checkpoint .* high=\([0-9]*\) .*/\1/p' results/history-rust.log | tail -1)
+test -n "$last_high"
+grep -E "^settled visibility restored=$last_high advanced=[0-9]+ deliveries=0$" results/history-settled.log
+settled_range=$(pg_history -Atc 'SELECT range_id FROM shards WHERE shard_id=1')
+test "$settled_range" -gt "$recovered_range"
+test "$(pg_history -Atc 'SELECT count(*) FROM visibility_tasks WHERE shard_id=1')" -eq 0
+doc_id=$(jq -r '._id' results/close.json)
+curl -fsS "$base/temporal_visibility_v1_eval_history_rust/_doc/$doc_id" | jq -e --slurpfile close results/close.json '. == $close[0]'
+echo "PostgreSQL second restart range $settled_range restored high $last_high, no pending tasks or deliveries" | tee -a results/recovery.log
 grep -F "History to both Frontends close" results/history-frontend-go.log
 test -s results/close.pb
 cp evals/visibility/history.go.inc "go/$pkg/history_eval_test.go"

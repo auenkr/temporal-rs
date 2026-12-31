@@ -1,6 +1,6 @@
 // Appended to the workflow task test module only in the Actions checkout.
 impl Run {
-    pub(super) async fn postgres_run(seed: bool) -> Self {
+    pub(super) async fn postgres_run(seed: bool, settled: bool) -> Self {
         use temporal_persistence::{sql::SqlFactory, store::DataStoreFactory};
         let sql = temporal_config::Sql {
             plugin_name: "postgres12".into(),
@@ -16,6 +16,9 @@ impl Run {
         let db = SqlFactory::new(&sql, ACTIVE).await.unwrap();
         // Reuse the host's test clock, namespaces and engine notifications only.
         let host = Host::with(FakeStore::new(), |services| {
+            services.config.shard_update_min_tasks_completed=Property::fixed(1);
+            services.config.shard_update_min_interval=Property::fixed(Duration::ZERO);
+            services.config.shard_first_update_interval=Property::fixed(Duration::ZERO);
             let calls = Calls::new(RetryPolicy::NEVER, None);
             services.shard_manager =
                 ShardManager::new(db.new_shard_store().unwrap(), calls.clone());
@@ -69,6 +72,7 @@ impl Run {
             }
         }
         let tasks = run.persisted(Category::VISIBILITY).await;
+        if settled {assert!(tasks.is_empty());return run;}
         assert_eq!(tasks.len(), 2);
         let wf = tasks
             .iter()
@@ -106,20 +110,5 @@ impl Run {
             .map(|row| crate::tasks::serialization::deserialize(category, &row.blob).unwrap())
             .collect()
     }
-    pub(super) async fn complete_visibility(&self, tasks: &[&Task]) {
-        for task in tasks {
-            self.host
-                .services
-                .execution_manager
-                .complete_history_task(&types::CompleteHistoryTaskRequest {
-                    shard_id: SHARD,
-                    task_category: Category::VISIBILITY,
-                    task_key: Key::immediate(task.task_id),
-                    best_effort: false,
-                })
-                .await
-                .unwrap();
-        }
-        assert!(self.persisted(Category::VISIBILITY).await.is_empty());
-    }
+    pub(super) fn visibility_shard(&self)->Arc<dyn ShardContext>{self._shard.clone()}
 }
