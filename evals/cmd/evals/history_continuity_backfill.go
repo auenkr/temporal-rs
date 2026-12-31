@@ -31,7 +31,13 @@ func (f *continuityFixture) backfill(ctx context.Context, active, standby *resto
 		for i, run := range f.runs {
 			pair := &pairs[i]
 			if i < 2 {
-				if err := importKnownRun(ctx, source, target, f.name, run, *pair); err != nil {
+				var checkpoint func(*admin.ImportWorkflowExecutionRequest) error
+				if pass == 1 && os.Getenv("READER_RESUME") == "true" {
+					checkpoint = func(req *admin.ImportWorkflowExecutionRequest) error {
+						return f.resumeImport(ctx, standby, target, i, req)
+					}
+				}
+				if err := importKnownRun(ctx, source, target, f.name, run, *pair, checkpoint); err != nil {
 					return fmt.Errorf("import pass=%d run=%d: %w", pass, i, err)
 				}
 			}
@@ -84,7 +90,7 @@ FROM k`, id[:], pair.SourceNext, run.WorkflowId))
 	return nil
 }
 
-func importKnownRun(ctx context.Context, source, target admin.AdminServiceClient, name string, run *common.WorkflowExecution, pair historyPair) error {
+func importKnownRun(ctx context.Context, source, target admin.AdminServiceClient, name string, run *common.WorkflowExecution, pair historyPair, checkpoint func(*admin.ImportWorkflowExecutionRequest) error) error {
 	var want history.History
 	if err := proto.Unmarshal(pair.Source, &want); err != nil || len(want.Events) == 0 || pair.RunID != run.RunId || pair.WorkflowID != run.WorkflowId {
 		return fmt.Errorf("invalid known run")
@@ -115,6 +121,11 @@ func importKnownRun(ctx context.Context, source, target admin.AdminServiceClient
 			return fmt.Errorf("stage batch %d: %v", index, err)
 		}
 		req.Token = resp.Token
+		if index == 0 && checkpoint != nil {
+			if err := checkpoint(req); err != nil {
+				return err
+			}
+		}
 	}
 	req.HistoryBatches = nil
 	resp, err := target.ImportWorkflowExecution(ctx, req)
