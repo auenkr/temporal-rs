@@ -40,8 +40,13 @@ pub(super) fn activate(
     let data = &mut version.data;
     validate(data, &args)?;
     let status = target(data, &routing)?;
-    if !revisioned && !(scoped_v1 && data.status() == Status::Ramping && status == Status::Ramping)
-    {
+    let legacy_route = scoped_v1 && matches!(
+        (data.status(), status),
+        (Status::Ramping, Status::Ramping)
+            | (Status::Inactive, Status::Ramping | Status::Current)
+            | (Status::Current | Status::Ramping, Status::Draining)
+    );
+    if !revisioned && !legacy_route {
         return Err(unsupported("legacy async propagation"));
     }
     if status == Status::Draining {
@@ -54,7 +59,7 @@ pub(super) fn activate(
             ..Default::default()
         });
     }
-    if data.status != status as i32 {
+    if revisioned && data.status != status as i32 {
         data.revision_number += 1;
     }
     let mut normalized = args;
@@ -81,15 +86,18 @@ pub(super) fn activate(
 
 pub(super) fn demote(ctx: &Context, handle: &Handle, routing: RoutingConfig) -> Result<(), Error> {
     let mut version = state(handle);
-    if !version.revisioned || target(&version.data, &routing)? != Status::Draining {
+    if !(version.revisioned || version.scoped_v1) || target(&version.data, &routing)? != Status::Draining {
         return Err(unsupported("non-demotion signal"));
     }
+    let revisioned = version.revisioned;
     let data = &mut version.data;
     data.current_since_time = None;
     data.ramping_since_time = None;
     data.ramp_percentage = 0.;
     data.status = Status::Draining as i32;
-    data.revision_number += 1;
+    if revisioned {
+        data.revision_number += 1;
+    }
     data.routing_update_time = [
         routing.current_version_changed_time,
         routing.ramping_version_changed_time,

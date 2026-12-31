@@ -178,7 +178,18 @@ impl Route {
             && d.versions
                 .get(&self.key)
                 .is_some_and(|v| v.status == Status::Ramping as i32);
-        if (!batched && !legacy_percentage) || s.deleted {
+        let available = |key: &str, status: Status| {
+            versions::external_from_string_v31(key).is_some()
+                && d.versions.get(key).is_some_and(|v| {
+                    v.status == status as i32 && v.compute_config.is_none()
+                })
+        };
+        let legacy_switch = s.revision == 1
+            && s.scoped.as_ref().is_some_and(|settings| settings.eviction)
+            && available(&self.key, Status::Inactive)
+            && available(&r.current_version, Status::Current)
+            && available(&r.ramping_version, Status::Ramping);
+        if (!batched && !legacy_percentage && !legacy_switch) || s.deleted {
             ready(s)?;
         }
         if self.unchanged(r) && self.identity == d.last_modifier_identity {
@@ -257,6 +268,7 @@ impl Route {
                 }));
         if summary.compute_config.is_some()
             || (!demoting
+                && !legacy_switch
                 && !scoped_ramp
                 && !self.unchanged(r)
                 && (r.current_version != UNVERSIONED
@@ -321,11 +333,22 @@ impl Route {
         } else if !self.unchanged(&r) {
             let now = Some(to_proto_timestamp(ctx.now()));
             let via_current = self.unversioned_ramp(&read(state));
-            let previous_ramp = (self.percentage.is_some()
+            let previous = if self.percentage.is_none()
+                && self.key != UNVERSIONED
+                && r.current_version != UNVERSIONED
+                && read(state).revision == 1
+            {
+                if !self.ignore_missing_task_queues {
+                    check_queues(ctx, &r.current_version, &self.key, "current").await?;
+                }
+                Some(r.current_version.clone())
+            } else {
+                (self.percentage.is_some()
                 && !via_current
                 && !r.ramping_version.is_empty()
                 && r.ramping_version != self.key)
-                .then(|| r.ramping_version.clone());
+                .then(|| r.ramping_version.clone())
+            };
             let demoting = self.key == UNVERSIONED && !via_current;
             let key = if demoting || via_current {
                 r.current_version.clone()
@@ -351,7 +374,7 @@ impl Route {
                     && r.current_version != UNVERSIONED
                     && r.ramping_version != self.key
                 {
-                    check_ramp_queues(ctx, &r.current_version, &self.key).await?;
+                    check_queues(ctx, &r.current_version, &self.key, "ramping").await?;
                 }
                 if self.key.is_empty() || r.ramping_version != self.key {
                     r.ramping_version_changed_time = now;
@@ -395,13 +418,14 @@ impl Route {
                     last_checked_time: now,
                     ..Default::default()
                 });
-                demotion_mode(ctx, state)?;
+                if previous.is_none() {
+                    demotion_mode(ctx, state)?;
+                }
             }
             store_summary(state, key, summary);
-            if let Some(previous) = previous_ramp {
+            if let Some(previous) = previous {
                 let old = versions::external_from_string_v31(&previous).ok_or_else(unsupported)?;
-                // Match Go's setRamp ordering. A failed activation must never
-                // demote the still-active ramp or commit the pending config.
+                // Go activates the incoming version before demoting the old one.
                 let summary = if demotion_mode(ctx, state)? {
                     signal_demotion(ctx, state, &previous, old.build_id, &r, now).await?
                 } else {
@@ -433,7 +457,7 @@ impl Route {
     }
 }
 
-async fn check_ramp_queues(ctx: &Context, current: &str, next: &str) -> Result<(), Error> {
+async fn check_queues(ctx: &Context, current: &str, next: &str, role: &str) -> Result<(), Error> {
     use temporal_proto::temporal::server::api::deployment::v1::{
         IsVersionMissingTaskQueuesArgs, IsVersionMissingTaskQueuesResult,
     };
@@ -456,7 +480,7 @@ async fn check_ramp_queues(ctx: &Context, current: &str, next: &str) -> Result<(
         let version = versions::to_string_v32(id.as_ref());
         return Err(Error::application(
             format!(
-                "proposed ramping version '{version}' is missing active task queues from the current version; these would become unversioned if it is set as the ramping version"
+                "proposed {role} version '{version}' is missing active task queues from the current version; these would become unversioned if it is set as the {role} version"
             ),
             "FailedPrecondition",
             false,
