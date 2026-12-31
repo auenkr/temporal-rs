@@ -60,6 +60,27 @@ history (start and first task schedule). One parent history fetch and one
 standby start transfer occurred in total, with no standby child. Rust
 rejected changed child identity and policy. Parent ownership stayed intact.
 
-Other started-child policies, multiple children, cross-namespace
+## TERMINATE and REQUEST_CANCEL after the child starts
+
+Dispatch `history-state-backfill.yml` with `cancellation=child-effects`.
+Wait for the child's first task to be scheduled before completing the
+parent at event 10. Go's `applyParentClosePolicy` targets the first run ID
+and checks the parent relationship. In both cases the closed parent still
+retains its child row. Inspect the child's own history for the effect:
+
+- TERMINATE: event 3 terminates the child with reason `by parent close policy`
+  and identity `history-service`. Its current run stays terminated.
+- REQUEST_CANCEL: event 3 requests cancellation from the exact parent run,
+  with external initiated event ID zero and identity `history-service`.
+  The child stays running until a worker acts on the request.
+
+[Focused run 52912942216](https://github.com/auenkr/temporal-rs/actions/runs/52912942216)
+at `7e505c582` passed 26 Rust tests and eight Go/Rust comparisons. Duplicate
+parent replay preserved both owners, ancestry, the child row and the exact
+three-event child history. Each case fetched once and recorded one standby
+start transfer total without creating a standby child. Rust rejected policy
+substitution before publication and on replay.
+
+Multiple children, cross-namespace
 targets, nested or linked parents, cron, workflow retries and mixed pending
 operations remain outside this recovery path.
