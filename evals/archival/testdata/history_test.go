@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,12 +127,15 @@ func compareMixedVisibility(t *testing.T, store *visibilityArchiver, dir, source
 func compareFilters(t *testing.T, store *visibilityArchiver, uri archiver.URI, dir, source string, base *archiverpb.VisibilityRecord) {
 	t.Helper()
 	records := map[string]*archiverpb.VisibilityRecord{}
-	for index, code := range []int32{2, 3, 4, 5, 6, 7, 2, 3, 2, 2} {
+	for index, code := range []int32{2, 3, 4, 5, 6, 7, 2, 3, 2, 2, 2, 2, 2, 2, 2} {
 		record := proto.Clone(base).(*archiverpb.VisibilityRecord)
 		record.NamespaceId = "filters"
 		record.RunId = fmt.Sprintf("run-%d", index)
 		record.Status = enumspb.WorkflowExecutionStatus(code)
 		record.CloseTime = timestamppb.New(base.CloseTime.AsTime().Add(time.Duration(index / 2)))
+		if index == 10 {
+			record.WorkflowId = "workflow/other"
+		}
 		if index%2 == 1 {
 			record.WorkflowTypeName = "alternate"
 		}
@@ -154,7 +158,10 @@ func compareFilters(t *testing.T, store *visibilityArchiver, uri archiver.URI, d
 		require.NoError(t, err)
 		require.NoError(t, json.Unmarshal(data, &tokens))
 	}
+	const combined = "WorkflowId='workflow/雪' AND WorkflowType='sample' AND ExecutionStatus='Completed' AND "
 	for _, query := range []string{
+		combined + "CloseTime > 1700000001123456789 AND CloseTime <= 1700000001123456795",
+		combined + "CloseTime > '2023-11-15T0:13:21.123456789+02:00' AND CloseTime <= '2023-11-15T0:13:21.123456795+02:00'",
 		`WorkflowId = "workflow/雪"`, `RunId = 'run-3'`, `RunId = 'missing'`, `WorkflowType = 'sample'`,
 		`(WorkflowType = 'sample' AND (WorkflowId='workflow/雪' AND ExecutionStatus = 2))`,
 		`ExecutionStatus = ' COMPLETED '`, `ExecutionStatus = 'Failed'`, `ExecutionStatus = 'Canceled'`,
@@ -169,7 +176,7 @@ func compareFilters(t *testing.T, store *visibilityArchiver, uri archiver.URI, d
 	} {
 		request := &archiver.QueryVisibilityRequest{NamespaceID: "filters", Query: query, PageSize: 2}
 		for pageIndex := 0; ; pageIndex++ {
-			require.Less(t, pageIndex, 7)
+			require.Less(t, pageIndex, len(records)+1)
 			result := result{Query: query, Input: string(request.NextPageToken), Runs: []string{}}
 			page, err := store.Query(t.Context(), uri, request, searchattribute.TestNameTypeMap())
 			if err != nil {
@@ -184,6 +191,13 @@ func compareFilters(t *testing.T, store *visibilityArchiver, uri archiver.URI, d
 					result.Runs = append(result.Runs, run)
 				}
 				result.Output = string(page.NextPageToken)
+			}
+			if strings.HasPrefix(query, combined) {
+				require.Empty(t, result.Error)
+				want := [][]string{{"run-12", "run-8"}, {"run-6"}}
+				require.Less(t, pageIndex, len(want))
+				require.Equal(t, want[pageIndex], result.Runs)
+				require.Equal(t, pageIndex == 1, result.Output == "")
 			}
 			if source != "" {
 				require.Equal(t, result.Output, tokens[len(results)], query)

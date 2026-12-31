@@ -99,7 +99,7 @@ fn cross_read_filters() {
     let data = fs::read(root.join("go.filtered.json")).unwrap();
     let cases: Vec<Case> = serde_json::from_slice(&data).unwrap();
     let all = read_visibility_page(&root, "filters", 20, &[]).unwrap();
-    assert_eq!(all.records.len(), 10);
+    assert_eq!(all.records.len(), 15);
     for record in &all.records {
         write_visibility(&root.join("rust"), record, 0o600, 0o700).unwrap();
     }
