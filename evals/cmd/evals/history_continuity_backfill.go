@@ -106,10 +106,14 @@ FROM k`, id[:], pair.SourceNext, run.WorkflowId))
 			}
 			two := i == 1 || (growth && i == 0)
 			if f.stall != nil && i == 0 {
-				if len(nodes) != 6 {
+				if len(nodes) != int(pair.SourceNext)-2 {
 					return fmt.Errorf("unexpected signal nodes %v", nodes)
 				}
-				for j, id := range []int{1, 3, 4, 5, 6, 7} {
+				for j := range nodes {
+					id := j + 2
+					if j == 0 {
+						id = 1
+					}
 					if !strings.HasPrefix(nodes[j], fmt.Sprintf("%d:", id)) {
 						return fmt.Errorf("unexpected signal node %s", nodes[j])
 					}

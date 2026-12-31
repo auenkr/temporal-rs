@@ -14,6 +14,10 @@ on:
         description: Restart standby History during disposable Admin backfill
         type: boolean
         default: false
+      reader_reverse:
+        description: Restart both History processes with reverse replication pending after failover
+        type: boolean
+        default: false
       reader_failover:
         description: Change namespace ownership before committing the staged suffix
         type: boolean
@@ -95,7 +99,7 @@ jobs:
             || inputs.reuse_outcomes == 'canceled_and_timed_out' && '["canceled","timed_out"]'
             || format('[{0}]', toJSON(inputs.reuse_outcomes))) }}
         standby_shards: ${{ fromJSON(inputs.mapped_closed_state && !inputs.existing_snapshot && '[2,8]' || '[4]') }}
-        peers: ${{ fromJSON(inputs.reader_scanner && '["go","receiver"]' || (inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) && '["go","receiver","sender","sender-rust"]' || (inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go","sender"]' || '["go","sender"]') }}
+        peers: ${{ fromJSON(inputs.reader_scanner && '["go","receiver"]' || (inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) && '["go","receiver","sender","sender-rust"]' || (inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go","sender"]' || '["go","sender"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -118,12 +122,13 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
-      READER_READINESS: ${{ inputs.reader_readiness || inputs.reader_continuity || (inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
-      READER_CONTINUITY: ${{ inputs.reader_continuity || (inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
-      READER_BACKFILL: ${{ (inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
-      READER_GROWTH: ${{ inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth }}
-      READER_STALL: ${{ inputs.reader_failover || inputs.reader_owner || inputs.reader_stall }}
-      READER_FAILOVER: ${{ inputs.reader_failover }}
+      READER_READINESS: ${{ inputs.reader_readiness || inputs.reader_continuity || (inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
+      READER_CONTINUITY: ${{ inputs.reader_continuity || (inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
+      READER_BACKFILL: ${{ (inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
+      READER_GROWTH: ${{ inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth }}
+      READER_STALL: ${{ inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall }}
+      READER_FAILOVER: ${{ inputs.reader_reverse || inputs.reader_failover }}
+      READER_REVERSE: ${{ inputs.reader_reverse }}
       READER_OWNER: ${{ inputs.reader_owner }}
       READER_RESUME: ${{ inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner }}
       READER_TOKEN_LOSS: ${{ inputs.reader_token_loss || inputs.reader_scanner }}
@@ -198,6 +203,9 @@ jobs:
                   grep -F 'resumed unpublished history run=0' "$RESULTS/tiered.log"
                   grep -F 'resumed unpublished history run=1' "$RESULTS/tiered.log"
                 fi
+                if [[ "$READER_REVERSE" == true ]]; then
+                  grep -F 'reverse checkpoint recovered' "$RESULTS/tiered.log"
+                fi
                 if [[ "$READER_FAILOVER" == true ]]; then
                   grep -F 'namespace backfill owner verified' "$RESULTS/tiered.log"
                 fi
@@ -250,7 +258,7 @@ jobs:
           grep -F 'direct History replay' "$RESULTS/tiered.log"
           grep -F 'native ack epoch=' "$RESULTS/tiered.log"
       - name: Check replication receiver guards
-        if: always() && matrix.peers == 'receiver' && !(inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner)
+        if: always() && matrix.peers == 'receiver' && !(inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner)
         working-directory: rust
         run: cargo test --locked -p temporal-server --lib services::history::replication::tests
       - name: Check replication sender guards

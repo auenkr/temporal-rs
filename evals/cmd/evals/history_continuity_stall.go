@@ -149,9 +149,16 @@ FROM executions WHERE run_id=decode('%x','hex')`, id[:]))
 		if err := f.verifyPromotedWrite(ctx, active, standby); err != nil {
 			return err
 		}
-		// The final event originates on the new active. The old active's
+		count := 5
+		if os.Getenv("READER_REVERSE") == "true" {
+			if err := f.restartReverse(ctx, active, standby); err != nil {
+				return err
+			}
+			count = 7
+		}
+		// The final events originate on the new active. The old active's
 		// replication task watermark need not advance for a passive write.
-		if err := advance(5); err != nil {
+		if err := advance(count); err != nil {
 			return err
 		}
 		if err := check(); err != nil {
@@ -159,6 +166,6 @@ FROM executions WHERE run_id=decode('%x','hex')`, id[:]))
 		}
 		fmt.Println("namespace backfill owner verified old=active new=standby version=2")
 	}
-	fmt.Printf("bounded stall recovered cutoff=%d signals=5 events=7\n", cutoff)
+	fmt.Printf("bounded stall recovered cutoff=%d signals=%d events=%d\n", cutoff, len(expected.Events)-2, len(expected.Events))
 	return nil
 }
