@@ -1,0 +1,99 @@
+# Frontend API migration readiness
+
+Snapshot through `b48b96bcf` on 2026-12-31, pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`.
+
+**Decision** — The evidence supports swapping Frontend in the tested configurations.
+Keep unrestricted rollout open. Namespace DLQ refill can hide persisted tasks,
+and several checks depend on specific peer implementations or test providers.
+A checked item records a completed observation at its linked revision. Open items
+give the evidence needed to close a gap. Priorities below are rollout recommendations.
+
+## P0 — Protect durable state and verify the target deployment
+
+- [ ] **Observed divergence.** Gate destructive namespace DLQ administration.
+  [Refill control](https://github.com/auenkr/temporal-rs/actions/runs/52009389016)
+  found three physical rows but only ID 2 visible after all-Go or Go-first
+  merge and after either purge. Rust-first merge exposed IDs 0, 1 and 2.
+  Require a recovery decision and agreement on acknowledgments, physical rows
+  and fresh listings across both swap orders before enabling this path.
+  Use the [read-only diagnostic and precautions](m5-frontend-admin-dlq.md)
+  if affected. Preserve the snapshot and avoid automatic ack resets.
+  This finding concerns namespace replication, separate from History DLQ jobs.
+- [ ] **Deployment evidence.** Require the intended listener, peer versions,
+  feature gates and storage backend to pass the deployment's required methods
+  together. The [single-cluster inventory](https://github.com/auenkr/temporal-rs/actions/runs/52007732611)
+  remained red on its strict check. Retain that result alongside the aggregate.
+  Verify response details and persisted effects for critical writes after rollback.
+- [x] **Live lifecycle.** [SDK handoff](https://github.com/auenkr/temporal-rs/actions/runs/51999233232)
+  kept an official Rust SDK worker across SIGTERM and SIGKILL replacements,
+  with one durable run and replay. [History, Matching and Worker stayed Go](m4-frontend-acceptance.md).
+  [Membership startup](https://github.com/auenkr/temporal-rs/actions/runs/52963863244)
+  checked delayed initialization, fatal failure and shutdown while blocked.
+  [Local readiness](sql-visibility-production-chasm.md) leaves network partitions,
+  remote resolver convergence and internal TLS outside that fixture.
+
+## P1 — Check API behavior beyond method availability
+
+- [x] **Live public gRPC inventory.** The [aggregate](https://github.com/auenkr/temporal-rs/actions/runs/52010946047)
+  paired calls on port 7233 across local, remote Admin and bootstrap fixtures
+  at `bf057affc` with Go peers. [Trace rules and artifacts](frontend-trace.md)
+  count each method once. HTTP, internal listeners and SDK checks are separate.
+  Keep this denominator tied to that revision.
+
+  | Service | Paired OK | Go rejection only | Total |
+  | --- | ---: | ---: | ---: |
+  | Workflow | 115 | 8 | 123 |
+  | Operator | 15 | 0 | 15 |
+  | Admin | 51 | 1 | 52 |
+  | Total | 181 | 9 | 190 |
+
+- [x] **Source and live rejection parity.** [Pinned handlers](frontend-go-limited.md)
+  have no success path for five deprecated deployment methods, FetchWorkerConfig,
+  UpdateWorkerConfig, TriggerWorkflowRule and Admin ResendReplicationTasks.
+  [Typed status checks](https://github.com/auenkr/temporal-rs/actions/runs/52007732497)
+  compared 47 calls per side including namespace precedence. Revisit these nine
+  when the Go pin changes. The other 181 each have at least one paired success.
+- [x] **Live delayed starts.** [Concurrent distinct requests](https://github.com/auenkr/temporal-rs/actions/runs/52992794662)
+  and [controlled Rust creation](https://github.com/auenkr/temporal-rs/actions/runs/52993997631)
+  covered both backoff settings and both History implementations. Each burst
+  produced one run, four signals and nine events. [Timing and retry cases](frontend-delayed-workflow-requests.md)
+  distinguish forced creator order from unconstrained races.
+- [x] **Live Update-with-Start.** [Accepted links](https://github.com/auenkr/temporal-rs/actions/runs/53010886382),
+  [rejections and attachments](https://github.com/auenkr/temporal-rs/actions/runs/53012631775)
+  and [legacy handoffs](https://github.com/auenkr/temporal-rs/actions/runs/53014050990)
+  cover replay and History replacement. All 16 ADMITTED replies in the legacy
+  fixture omitted links and outcomes. The [Go baseline](https://github.com/auenkr/temporal-rs/actions/runs/53015577390)
+  and [Rust History fix](https://github.com/auenkr/temporal-rs/actions/runs/53017647363)
+  matched through both Frontends on the configured 512-byte header boundary,
+  zero rejected rows and corrected 511-byte replay.
+- [ ] **Missing validation at cutoff.** Extend the [update evidence](frontend-workflow-id-policies.md)
+  to cancellation before and after acceptance. Compare client errors, durable
+  history and corrected retries through the opposite Frontend at each stage.
+- [ ] **Intentional behavior difference.** For sticky queries, [live reassignment](https://github.com/auenkr/temporal-rs/actions/runs/52662797926)
+  showed an old timeout clearing Go's newer binding while Rust retained it.
+  Keep the [stale-reset guard](frontend-gateway-sticky-reassignment.md) and
+  record acceptance of the routing difference for affected deployments.
+
+## P1 — Qualify production dependencies where enabled
+
+- [ ] **Providers.** [Worker configuration](frontend-config.md) used a test
+  invocation provider and an existing controller. Verify actual provisioning
+  and the absent-controller case. The latter timed out on Go.
+  [S3](m5-frontend-s3.md) and [GCS](m5-frontend-gcs.md) fixtures leave real IAM
+  unverified. Require archive publication and retrieval with deployment
+  credentials, including multipart GCS without the test overlay.
+- [ ] **Peer wiring, source inspection only.** Check the deployed configuration
+  supplies [History streaming](../../rust/crates/temporal-frontend/src/admin_handler/stream.rs),
+  [namespace replication execution](../../rust/crates/temporal-frontend/src/admin_handler/replication.rs)
+  and the [scheduler client](../../rust/crates/temporal-frontend/src/workflow_handler/schedules.rs)
+  where required. Missing dependencies can return Unimplemented. Confirm each
+  enabled operation reaches its peer and produces its expected effect.
+
+## P2 — Close observability gaps
+
+- [ ] **Missing functionality documented in source.** The [namespace handler](../../rust/crates/temporal-frontend/src/namespace_handler.rs)
+  records Go's namespace change wide events as unported. Compare emitted fields
+  on a namespace mutation before relying on equivalent audit telemetry.
+  Recheck older [interceptor and route notes](frontend.md) against current
+  handlers and live traces before classifying additional missing features.
