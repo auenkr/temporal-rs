@@ -17,7 +17,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence/visibility/manager"
-    "go.temporal.io/server/common/persistence/visibility/store"
+	"go.temporal.io/server/common/persistence/visibility/store"
 	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/client"
 	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/esconfig"
 )
@@ -25,19 +25,19 @@ import (
 const listIndex = "temporal_visibility_v1_eval_list"
 
 type listPage struct {
-    Missing string
-    Count int64
-    Groups [][]any
+	Missing string
+	Count   int64
+	Groups  [][]any
 	Rows    [][]any
 	Token   map[string]any
 	Invalid bool
 }
 
 func (s *ESVisibilitySuite) rustPage(query string, size int, token json.RawMessage) listPage {
-    return s.rustRead("list",query,size,token)
+	return s.rustRead("list", query, size, token)
 }
-func (s *ESVisibilitySuite) rustRead(operation,query string,size int,token json.RawMessage) listPage {
-    input,err:=json.Marshal(map[string]any{"operation":operation,"query":query,"size":size,"token":token})
+func (s *ESVisibilitySuite) rustRead(operation, query string, size int, token json.RawMessage) listPage {
+	input, err := json.Marshal(map[string]any{"operation": operation, "query": query, "size": size, "token": token})
 	s.NoError(err)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -60,7 +60,7 @@ func (s *ESVisibilitySuite) goPage(query string, size int, token []byte) listPag
 		s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 		return listPage{Invalid: true}
 	}
-    return s.normalizedPage(page)
+	return s.normalizedPage(page)
 }
 func (s *ESVisibilitySuite) normalizedPage(page *store.InternalListExecutionsResponse) listPage {
 	result := listPage{Rows: [][]any{}}
@@ -129,23 +129,40 @@ func (s *ESVisibilitySuite) TestListNode() {
 	s.NoError(err)
 	resp.Body.Close()
 	s.Equal(200, resp.StatusCode)
-    for _,id:=range []string{"a","b","d","e","g","absent"}{
-        got,err:=v.GetWorkflowExecution(context.Background(),&manager.GetWorkflowExecutionRequest{Namespace:testNamespace,NamespaceID:testNamespaceID,WorkflowID:"wf-"+id,RunID:id})
-        rust:=s.rustRead("get",id,0,nil)
-        if id=="absent"{s.ErrorAs(err,new(*serviceerror.NotFound));s.Equal(err.Error(),rust.Missing);continue}
-        s.NoError(err)
-        s.Equal(s.normalizedPage(&store.InternalListExecutionsResponse{Executions:[]*store.InternalExecutionInfo{got.Execution}}).Rows,rust.Rows,id)
-    }
-    for _,q:=range []string{"","RunId = 'absent'","AliasForCustomKeywordField = 'red'","TemporalNamespaceDivision = 'hidden'","GROUP BY ExecutionStatus","GROUP BY TemporalNamespaceDivision","AliasForCustomKeywordField = 'blue' GROUP BY ExecutionStatus","RunId = 'absent' GROUP BY ExecutionStatus","GROUP BY WorkflowId"}{
-        got,err:=v.CountWorkflowExecutions(context.Background(),&manager.CountWorkflowExecutionsRequest{Namespace:testNamespace,NamespaceID:testNamespaceID,Query:q})
-        rust:=s.rustRead("count",q,0,nil)
-        if q=="GROUP BY WorkflowId"{s.ErrorAs(err,new(*serviceerror.InvalidArgument));s.True(rust.Invalid);continue}
-        s.NoError(err);s.False(rust.Invalid);s.Equal(got.Count,rust.Count,q)
-        groups:=[][]any{}
-        for _,g:=range got.Groups{key:=g.GroupValues[0];meta:=map[string]any{};for k,b:=range key.Metadata{meta[k]=base64.StdEncoding.EncodeToString(b)};groups=append(groups,[]any{base64.StdEncoding.EncodeToString(key.Data),meta,json.Number(fmt.Sprint(g.Count))})}
-        s.Equal(groups,rust.Groups,q)
-        s.T().Logf("count %q matched %d with %d groups",q,got.Count,len(groups))
-    }
+	for _, id := range []string{"a", "b", "d", "e", "g", "absent"} {
+		got, err := v.GetWorkflowExecution(context.Background(), &manager.GetWorkflowExecutionRequest{Namespace: testNamespace, NamespaceID: testNamespaceID, WorkflowID: "wf-" + id, RunID: id})
+		rust := s.rustRead("get", id, 0, nil)
+		if id == "absent" {
+			s.ErrorAs(err, new(*serviceerror.Unavailable))
+			s.Equal(err.Error(), rust.Missing)
+			continue
+		}
+		s.NoError(err)
+		s.Equal(s.normalizedPage(&store.InternalListExecutionsResponse{Executions: []*store.InternalExecutionInfo{got.Execution}}).Rows, rust.Rows, id)
+	}
+	for _, q := range []string{"", "RunId = 'absent'", "AliasForCustomKeywordField = 'red'", "TemporalNamespaceDivision = 'hidden'", "GROUP BY ExecutionStatus", "GROUP BY TemporalNamespaceDivision", "AliasForCustomKeywordField = 'blue' GROUP BY ExecutionStatus", "RunId = 'absent' GROUP BY ExecutionStatus", "GROUP BY WorkflowId"} {
+		got, err := v.CountWorkflowExecutions(context.Background(), &manager.CountWorkflowExecutionsRequest{Namespace: testNamespace, NamespaceID: testNamespaceID, Query: q})
+		rust := s.rustRead("count", q, 0, nil)
+		if q == "GROUP BY WorkflowId" {
+			s.ErrorAs(err, new(*serviceerror.InvalidArgument))
+			s.True(rust.Invalid)
+			continue
+		}
+		s.NoError(err)
+		s.False(rust.Invalid)
+		s.Equal(got.Count, rust.Count, q)
+		groups := [][]any{}
+		for _, g := range got.Groups {
+			key := g.GroupValues[0]
+			meta := map[string]any{}
+			for k, b := range key.Metadata {
+				meta[k] = base64.StdEncoding.EncodeToString(b)
+			}
+			groups = append(groups, []any{base64.StdEncoding.EncodeToString(key.Data), meta, json.Number(fmt.Sprint(g.Count))})
+		}
+		s.Equal(groups, rust.Groups, q)
+		s.T().Logf("count %q matched %d with %d groups", q, got.Count, len(groups))
+	}
 	for _, tc := range []struct {
 		q    string
 		size int

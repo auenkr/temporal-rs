@@ -120,11 +120,19 @@ impl Store for WriteStore {
     }
 
     async fn count(&self, query: &Query) -> Result<Count> {
-        self.list.as_ref().ok_or_else(unsupported)?.count(&self.index, query).await
+        self.list
+            .as_ref()
+            .ok_or_else(unsupported)?
+            .count(&self.index, query)
+            .await
     }
 
     async fn get(&self, _: &str, run: &str, workflow: &str) -> Result<ExecutionInfo> {
-        self.list.as_ref().ok_or_else(unsupported)?.get(&self.index, workflow, run).await
+        self.list
+            .as_ref()
+            .ok_or_else(unsupported)?
+            .get(&self.index, workflow, run)
+            .await
     }
 
     async fn add_search_attributes(&self, _: &TypeMap) -> Result<()> {

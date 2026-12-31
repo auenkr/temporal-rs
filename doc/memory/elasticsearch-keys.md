@@ -82,3 +82,11 @@ The list fixture writes eight documents alternately with pinned Go and Rust into
 This scope does not enable CHASM or admin listing, get, count, schema operations or production factory selection. The eval targets workflow Store records, without a Frontend or production credentials.
 
 [Actions run 53040382888](https://github.com/auenkr/temporal-rs/actions/runs/53040382888) passed on a65229471 against Go 6f1263af4 and Elasticsearch 8.5.0. All 12 list scenarios and three invalid inputs matched. Default sizes 1 and 2 both returned cbaedf. Custom WorkflowType ties returned fedcba, and ascending custom integers above 2^53 returned abcdef. Filters covered status, missing close time, inclusive numeric bounds, aliases, prefix, membership, boolean combinations, division and NOW(). Invalid inputs covered GROUP BY, cursor width and a nonnumeric date cursor. The artifact includes list-go.log. Prior write and History checks passed. The follow-up applies runner formatting.
+
+## Opt-in workflow Get and Count
+
+The existing `with_workflow_list` attachment now enables `Store::get` and `Store::count` alongside listing. The default `WriteStore::start` still has no reader. The factory, History retry handling and schema administration are unchanged.
+
+Go `GetWorkflowExecution` performs a real-time GET using the bounded workflow and run document ID. It does not add a namespace or division predicate. Callers must already have established access to the execution. The Rust Store argument order is namespace ID, run ID, workflow ID. Reverse the last two for `document_id`. Run 53041680229 showed that a real missing-document HTTP 404 reaches the pinned Go client error path and yields `Unavailable`. Only a successful response with `found=false` reaches the store’s `NotFound` branch. Decode successful reads through the same typed source conversion used for list hits.
+
+Plain counts use `_count`. Grouped counts use a size-zero search with partial results disabled. The shared converter permits one group field and handles division selection. Grouping by `TemporalNamespaceDivision` suppresses the default division restriction and needs the empty-string missing bucket to include ordinary workflows. Keep Elasticsearch terms ordering and its default bucket limit, sum returned bucket counts and encode each group key with the search attribute type from the index.

@@ -12,7 +12,7 @@ use temporal_searchattribute::testing::{TestMapper, TestMapperProvider, TestProv
 
 #[derive(Deserialize)]
 struct Input {
-    operation:Option<String>,
+    operation: Option<String>,
     query: String,
     size: i32,
     token: Option<Value>,
@@ -63,15 +63,53 @@ async fn main() {
         .token
         .map(|t| serde_json::to_vec(&t).unwrap())
         .unwrap_or_default();
-    if input.operation.as_deref()==Some("count"){
-        let result=store.count(&query).await;store.close().await;
-        match result {Ok(count)=>{let groups:Vec<_>=count.groups.iter().map(|(keys,n)|{let key=&keys[0];let metadata:std::collections::BTreeMap<_,_>=key.metadata.iter().map(|(k,v)|(k,STANDARD.encode(v))).collect();json!([STANDARD.encode(&key.data),metadata,n])}).collect();println!("{}",json!({"count":count.count,"groups":groups}));},Err(PersistenceError::InvalidArgument(_))=>println!("{{\"invalid\":true}}"),Err(e)=>panic!("{e}")};return;
+    if input.operation.as_deref() == Some("count") {
+        let result = store.count(&query).await;
+        store.close().await;
+        match result {
+            Ok(count) => {
+                let groups: Vec<_> = count
+                    .groups
+                    .iter()
+                    .map(|(keys, n)| {
+                        let key = &keys[0];
+                        let metadata: std::collections::BTreeMap<_, _> = key
+                            .metadata
+                            .iter()
+                            .map(|(k, v)| (k, STANDARD.encode(v)))
+                            .collect();
+                        json!([STANDARD.encode(&key.data), metadata, n])
+                    })
+                    .collect();
+                println!("{}", json!({"count":count.count,"groups":groups}));
+            }
+            Err(PersistenceError::InvalidArgument(_)) => println!("{{\"invalid\":true}}"),
+            Err(e) => panic!("{e}"),
+        };
+        return;
     }
-    let result=if input.operation.as_deref()==Some("get"){store.get(&query.namespace_id,&query.query,&format!("wf-{}",query.query)).await.map(|execution|Page{executions:vec![execution],..Page::default()})}else{store.list(&query,input.size,&token).await};
+    let result = if input.operation.as_deref() == Some("get") {
+        store
+            .get(
+                &query.namespace_id,
+                &query.query,
+                &format!("wf-{}", query.query),
+            )
+            .await
+            .map(|execution| Page {
+                executions: vec![execution],
+                ..Page::default()
+            })
+    } else {
+        store.list(&query, input.size, &token).await
+    };
     store.close().await;
     let page = match result {
         Ok(page) => page,
-        Err(PersistenceError::NotFound(message))=>{println!("{}",json!({"missing":message}));return;}
+        Err(PersistenceError::Unavailable(message)) => {
+            println!("{}", json!({"missing":message}));
+            return;
+        }
         Err(PersistenceError::InvalidArgument(_)) => {
             println!("{{\"invalid\":true}}");
             return;
