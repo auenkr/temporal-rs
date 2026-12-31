@@ -849,7 +849,7 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 			}
 			require.NoError(t, servers.StopService("worker"))
 			if validate {
-				config := fmt.Sprintf("workercontroller.enabled:\n  - value: true\n    constraints:\n      namespace: %s\nworkercontroller.compute_providers.enabled:\n  - value: [test-invoke]\n    constraints:\n      namespace: %s\n", ns, ns)
+				config := fmt.Sprintf("workercontroller.enabled:\n  - value: true\n    constraints:\n      namespace: %s\nworkercontroller.compute_providers.enabled:\n  - value: [test-invoke, aws-ecs, aws-lambda]\n    constraints:\n      namespace: %s\n", ns, ns)
 				require.NoError(t, os.WriteFile(os.Getenv("DYNAMIC_CONFIG"), []byte(config), 0600))
 			}
 		}

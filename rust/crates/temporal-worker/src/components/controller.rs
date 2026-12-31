@@ -66,6 +66,7 @@ impl NamespaceRuntime for CleanupController {
         let version = settings::WORKER_CONTROLLER_VALIDATE_WORKFLOW_VERSION.get(&self.config);
         let enabled = settings::WORKER_CONTROLLER_ENABLED.get(&self.config);
         let providers = settings::WORKER_CONTROLLER_ENABLED_COMPUTE_PROVIDERS.get(&self.config);
+        let require_role = settings::WORKER_CONTROLLER_AWS_REQUIRE_ROLE_AND_EXTERNAL_ID.get(&self.config);
         let scope = namespace.clone();
         let target = namespace.clone();
         crate::deployment::workflow::validation::register(
@@ -74,6 +75,7 @@ impl NamespaceRuntime for CleanupController {
             move || version.value(scope.name()),
             move || enabled.value(target.name()),
             move || providers.value(namespace.name()),
+            move || require_role.get(),
         );
         // The invocation owns its registry, sticky cache and polling client.
         worker::run(self.frontend.clone(), config, Arc::new(registry), stop)

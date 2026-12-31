@@ -20,7 +20,7 @@ async fn replay_cleanup_controllers() {
                 let history = History::decode(std::fs::read(&path).unwrap().as_slice()).unwrap();
                 let mut registry = Registry::new();
                 let opposite = name == "eval-validate-disabled";
-                validation::register(&mut registry, ns.clone(), || 1, move || opposite, Vec::new);
+                validation::register(&mut registry, ns.clone(), || 1, move || opposite, Vec::new, || true);
                 let execution = WorkflowExecution {
                     workflow_id: name.into(),
                     run_id: "replay".into(),
@@ -30,7 +30,7 @@ async fn replay_cleanup_controllers() {
                     .unwrap_or_else(|error| panic!("{}: {error:?}", path.display()));
                 count += 1;
             }
-            assert_eq!(count, 12);
+            assert_eq!(count, 24);
             println!("validation replayed {owner} {count}");
         }
         for phase in ["before", "after"] {

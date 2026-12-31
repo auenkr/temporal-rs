@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,7 +38,7 @@ func validationWorkflow(enabled bool) func(workflow.Context, *wci.ValidateWorker
 func registerValidation(w worker.Worker, ns string, enabled bool) {
 	w.RegisterWorkflowWithOptions(validationWorkflow(enabled), workflow.RegisterOptions{Name: wci.WorkerControllerInstanceValidateWorkflowType})
 	dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{
-		wciclient.WorkerControllerEnabledComputeProviders.Key(): []string{"test-invoke"},
+		wciclient.WorkerControllerEnabledComputeProviders.Key(): []string{"test-invoke", "aws-ecs", "aws-lambda"},
 	}, log.NewNoopLogger())
 	entry := namespace.NewLocalNamespaceForTest(&persistence.NamespaceInfo{Name: ns}, nil, "active")
 	activities := controller.NewActivities(entry, dc, nil, nil)
@@ -62,13 +63,49 @@ func checkValidation(t *testing.T, ctx context.Context, c client.Client, enabled
 		{"unavailable", "primary: Could not instantiate compute provider with type 'test-worker-set'", true},
 		{"invalid-config", "primary: illegal_field found in config", true},
 		{"valid", "", true},
+		{"ecs-role", `primary: ECS compute provider requires "role" to be configured`, true},
+		{"ecs-id", `primary: ECS compute provider requires "role_external_id" to be configured`, true},
+		{"ecs-cluster", "primary: ECS cluster ARN or name not found or invalid", true},
+		{"ecs-service", "primary: ECS service name or ARN not found or invalid", true},
+		{"ecs-region", "primary: region must be specified when cluster is not an ARN", true},
+		{"ecs-arn", "primary: failed to extract region from cluster ARN: region not found in ARN: arn:aws:ecs::000000000000:cluster/fixture", true},
+		{"ecs-role-type", "primary: role ARN must be an IAM resource: arn:aws:ecs::000000000000:role/fixture", true},
+		{"ecs-role-resource", "primary: role ARN must reference a role: arn:aws:iam::000000000000:user/fixture", true},
+		{"lambda-role", `primary: AWS Lambda compute provider requires "role" to be configured`, true},
+		{"lambda-id", `primary: AWS Lambda compute provider requires "role_external_id" to be configured`, true},
+		{"lambda-arn", "primary: cannot connect to the compute provider: AWS Lambda Function ARN not found or invalid", true},
+		{"lambda-region", "primary: cannot connect to the compute provider: region not found in ARN: arn:aws:lambda::000000000000:function:fixture", true},
 	}
 	for _, tc := range cases {
 		if (tc.name == "disabled") == enabled {
 			continue
 		}
 		cfg := map[string]any{}
-		if tc.name == "invalid-config" {
+		// Every AWS fixture fails before pinned Go constructs a cloud client.
+		switch tc.name {
+		case "ecs-role", "lambda-role":
+			cfg["role"] = false
+		case "ecs-id", "lambda-id":
+			cfg["role"] = "fixture"
+		case "ecs-cluster", "lambda-arn":
+			cfg["role"], cfg["role_external_id"] = "fixture", "fixture"
+		case "lambda-region":
+			cfg["role"], cfg["role_external_id"] = "fixture", "fixture"
+			cfg["arn"] = "arn:aws:lambda::000000000000:function:fixture"
+		case "ecs-service", "ecs-region", "ecs-arn", "ecs-role-type", "ecs-role-resource":
+			cfg["role"], cfg["role_external_id"], cfg["cluster"] = "fixture", "fixture", "fixture"
+			if tc.name != "ecs-service" {
+				cfg["service"] = "example"
+			}
+			switch tc.name {
+			case "ecs-arn":
+				cfg["cluster"] = "arn:aws:ecs::000000000000:cluster/fixture"
+			case "ecs-role-type":
+				cfg["region"], cfg["role"] = "us-east-1", "arn:aws:ecs::000000000000:role/fixture"
+			case "ecs-role-resource":
+				cfg["region"], cfg["role"] = "us-east-1", "arn:aws:iam::000000000000:user/fixture"
+			}
+		case "invalid-config":
 			cfg["illegal_field"] = "present"
 		}
 		payload, err := sdk.PreferProtoDataConverter.ToPayload(cfg)
@@ -77,6 +114,11 @@ func checkValidation(t *testing.T, ctx context.Context, c client.Client, enabled
 			TaskTypes: []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW},
 			Compute:   wci.ComputeProviderSpec{ProviderType: wci.ComputeProviderTypeTestInvoke, Config: payload},
 		}}
+		if strings.HasPrefix(tc.name, "ecs-") {
+			change.Spec.Compute.ProviderType = wci.ComputeProviderTypeAWSECS
+		} else if strings.HasPrefix(tc.name, "lambda-") {
+			change.Spec.Compute.ProviderType = wci.ComputeProviderTypeAWSLambda
+		}
 		switch tc.name {
 		case "mask":
 			change.UpdateMask = []string{"provider.details"}
