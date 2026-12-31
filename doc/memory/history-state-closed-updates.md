@@ -317,8 +317,30 @@ pending retry to restart. Its post-commit restart acknowledged on stream 2.
 For both receivers, workflow-filtered PostgreSQL triggers counted exactly
 one committed terminal execution insert and one owner insert. Row identities,
 history and the terminal update result survived the post-commit restart.
-This covers orderly process replacement. A hard crash and sender restart
-remain separate cases. Production ancestry and retry behavior are unchanged.
+This covers orderly process replacement. Production ancestry and retry
+behavior are unchanged.
+
+## Hard crash during the middle-history read
+
+Dispatch `history-state-backfill.yml` with `cancellation=update-queue-crash`.
+[Focused run 52949805236](https://github.com/auenkr/temporal-rs/actions/runs/52949805236)
+at `5a6c86131` passed 27 Rust tests and both receiver comparisons with
+pinned Go as sender. The relay held the second middle-history request open.
+The fixture confirmed SIGKILL and request cancellation, then checked the
+durable checkpoint and empty standby tables while Rust History was offline.
+
+The replacement retried LOW task 1048659 on stream 3 while the outage
+remained active. The checkpoint still held at 1048659 with zero publications.
+Restoring history alone let stream 4 commit and acknowledge the task.
+After another SIGKILL, stream 5 acknowledged past it without another
+delivery, history fetch or SQL rewrite. No manual redelivery was used.
+
+Go bypassed the proof read and committed on stream 1. It had no pending
+read to interrupt. Its post-commit SIGKILL and restart passed on stream 2.
+Both receivers retained the terminal history, owner and update failure.
+The insert audit recorded one execution and one owner for the terminal
+run with a single PostgreSQL transaction ID. Sender crashes and a crash
+between commit and acknowledgment remain outside this test.
 
 ## Remaining recovery priorities
 
