@@ -66,13 +66,14 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 		}
 		return nil
 	}
-	if s.earlyCallback && writer == "rust" {
+	beforeStart := s.earlyCallback || s.concurrentStart
+	if beforeStart && writer == "rust" {
 		api, err = handoff()
 		if err != nil {
 			return err
 		}
 	}
-	if writer == "" || s.earlyCallback {
+	if writer == "" || beforeStart {
 		if err := completeActivity(); err != nil {
 			return err
 		}
@@ -108,16 +109,21 @@ func (s *standaloneTargets) completePair(ctx context.Context, api wf.WorkflowSer
 		}
 		fmt.Println("Early Nexus callback accepted before worker start acknowledgment")
 	}
-	if _, err := api.RespondNexusTaskCompleted(ctx, &wf.RespondNexusTaskCompletedRequest{
+	ack := &wf.RespondNexusTaskCompletedRequest{
 		Namespace: ns, Identity: worker, TaskToken: n.TaskToken, PollerGroupId: n.PollerGroupId,
 		Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: success}},
-	}); err != nil {
+	}
+	if s.concurrentStart {
+		if err := s.raceStart(ctx, api, ns, ack); err != nil {
+			return err
+		}
+	} else if _, err := api.RespondNexusTaskCompleted(ctx, ack); err != nil {
 		return fmt.Errorf("complete standalone Nexus: %w", err)
 	}
 	if writer == "" {
 		return nil
 	}
-	if s.earlyCallback {
+	if beforeStart {
 		if !s.failedNexus {
 			fmt.Printf("Activity and async Nexus completed through %s frontend\n", writer)
 		}
@@ -317,7 +323,7 @@ func (s *standaloneTargets) closedPair(ctx context.Context, api wf.WorkflowServi
 			out.activity, out.nexus = a, n
 		}
 	}
-	if s.raceCallbacks || s.earlyCallback {
+	if s.raceCallbacks || s.earlyCallback || s.concurrentStart {
 		loser := "Failed"
 		if s.failedNexus {
 			loser = "Completed"

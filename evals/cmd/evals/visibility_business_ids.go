@@ -55,10 +55,18 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticks.C:
+			if timing, ok := ctx.Value(startTimingKey{}).(*startTiming); ok {
+				select {
+				case <-timing.httpReady:
+					close(timing.rpcReady)
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			return invoke(ctx, method, req, reply, cc, opts...)
 		}
 	})
-	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), pace)
+	conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), pace, grpc.WithStatsHandler(startTimingHandler{}))
 	if err != nil {
 		return err
 	}
@@ -70,9 +78,10 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 		return err
 	}
 	targets := standaloneTargets{
-		failedNexus:   failed,
-		raceCallbacks: os.Getenv("CHASM_RACE") == "true",
-		earlyCallback: os.Getenv("CHASM_EARLY") == "true",
+		failedNexus:     failed,
+		raceCallbacks:   os.Getenv("CHASM_RACE") == "true",
+		concurrentStart: os.Getenv("CHASM_CONCURRENT_START") == "true",
+		earlyCallback:   os.Getenv("CHASM_EARLY") == "true",
 	}
 	completed := os.Getenv("CHASM_COMPLETED") == "true"
 	if completed {
@@ -112,7 +121,7 @@ func businessIDCase(ctx context.Context, c *cluster.Cluster, writer string, fail
 				return nil, err
 			}
 		}
-		return grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), pace)
+		return grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), pace, grpc.WithStatsHandler(startTimingHandler{}))
 	}
 	var terminal *terminalProjection
 	if completed || os.Getenv("CHASM_TERMINAL") == "true" {

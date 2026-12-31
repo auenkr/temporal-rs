@@ -26,6 +26,7 @@ type standaloneTargets struct {
 	failedNexus     bool
 	raceCallbacks   bool
 	earlyCallback   bool
+	concurrentStart bool
 	callbackToken   string
 }
 
