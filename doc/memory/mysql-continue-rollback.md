@@ -76,3 +76,9 @@ trees before release, after rejection and after retry. Only ordinary writes
 publish history early. Each round compares all four tables against Go,
 including previous rounds, and checks the enabled InnoDB deadlock counter.
 This is six controlled handoffs per path, not a throughput benchmark.
+
+[Actions 53036094956](https://github.com/auenkr/temporal-rs/actions/runs/53036094956)
+passed at 5a93a9ed4. Each path completed 24 workflows across six handoffs,
+including 12 stale requests recovered on their first retry. Final state per
+shard was 48 execution rows, 24 current pointers, 48 nodes and 24 trees.
+No InnoDB deadlocks were recorded during the measured rounds.
