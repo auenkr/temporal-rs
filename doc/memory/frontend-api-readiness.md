@@ -72,7 +72,9 @@ give the evidence needed to close a gap. Priorities below are rollout recommenda
   both Frontends with Go and Rust History. Corrected retries attached to
   the original run. All 48 missing-update status checks matched pinned Go
   after the [quoted ID fix](frontend-workflow-id-policies.md#update-with-start-cancellation-and-missing-update-polling).
-  Multi-operation wait cleanup and process loss during admission remain unverified.
+  [Multi-operation wait probes](frontend-workflow-id-policies.md#multi-operation-wait-cleanup)
+  verified all eight canceled waits exited within five seconds before retry.
+  Subsequent updates completed once. Process loss during admission remains unverified.
 - [x] **Ordinary update cancellation.** [History wait probes](frontend-workflow-id-policies.md#ordinary-update-wait-cleanup)
   observed all eight pending waits exit before handler release across the
   four Frontend and History pairings. Original and subsequent updates completed.

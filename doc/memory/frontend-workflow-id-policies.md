@@ -549,3 +549,39 @@ in every pairing. No production divergence was observed.
 The counts apply only to the selected update's pending outcome waits.
 This does not measure all server tasks, concurrent fan-out, process loss,
 or cleanup of ExecuteMultiOperation itself. No production code changed.
+
+## Multi-operation wait cleanup
+
+From `d2f5c4ae5`, the [cancellation fixture](../../evals/cmd/evals/workflow_update_cancel.go)
+uses the same [History outcome probe](../../evals/scripts/update-wait-probe.py)
+as ordinary updates. The disposable verification driver enables
+`EVALS_MIXED_HELD_UPDATE`, `EVALS_CANCEL_UPDATE_START` and
+`EVALS_MULTI_WAITS`. Each public listener initiates ExecuteMultiOperation
+with a COMPLETED wait on a new workflow. The opposite listener checks
+ADMITTED before worker startup or ACCEPTED with the handler blocked.
+Each barrier uses its own workflow and update ID.
+
+Require one pending History outcome wait before canceling the client.
+Within five seconds of the Canceled response require one corresponding
+cancellation exit and no normal return. Check this before retry, worker
+startup or handler release. The Go probe observes cancellation of the
+outcome future and the Rust probe observes drop of the pending wait.
+Poll state and history must survive cancellation and the malformed retry.
+
+The corrected multi-operation retry attaches through the opposite listener.
+Release the original handler and require result 1. Send a distinct ordinary
+update to the same run through the first listener, release it and verify
+result 2 through the other. Require workflow result 2, closed replay of
+the original result, one matching acceptance and completion per ID and
+one completed run in PostgreSQL. This checks cleanup of the two tested
+wait stages per pairing. It does not measure concurrent waiter fan-out,
+all server tasks or loss of the process before an admission is durable.
+
+[Focused Actions 53032560974](https://github.com/auenkr/temporal-rs/actions/runs/53032560974)
+tested `43d03b8b6` through driver `86a195569` on
+`wip/dec31-check-multi-waits`. Pinned Go History job 164212330398
+and Rust History job 164212330061 passed both stages through both
+Frontend implementations. Each of eight cases recorded one canceled
+wait, zero remaining observed waits before retry and outcomes 1 and 2.
+The driver repeats markers with grep. These are eight distinct cases.
+No production difference was observed and no runtime code changed.
