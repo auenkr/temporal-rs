@@ -57,3 +57,44 @@ No production change was indicated. This checks default SignalWithStart
 behavior on an existing run. It does not cover starting a new run via
 SignalWithStart, enabling the backoff setting, or waiting for the
 original five-minute timer to fire.
+
+## Namespace override and timer delivery
+
+Use terminal_business_ids=true with EVALS_DELAYED_REQUESTS=true,
+EVALS_SWS_BACKOFF=true and DYNAMIC_CONFIG=config/signal-with-start-backoff.yaml
+in the focused evals job. The fixture enables
+history.enableSignalWithStartWorkflowTaskBackoff only for the
+delayed-sws-backoff namespace. The randomly named namespace in the same
+server processes retains the false default. This exercises configuration
+selection without restarting History or changing production defaults.
+
+Each case starts an existing delayed run and reads its entire history
+immediately after the first signal and again after replaying the same
+request ID. Both signal responses must link to that run and request.
+The histories must be protobuf-equal, including timestamps and event IDs.
+The configured SignalWithStart cases must still have just Started and
+Signaled after replay.
+
+* For five-minute backoff, cancellation requests the first task.
+  CancelRequested must be event 3 and TaskScheduled event 4, as in the
+  plain signal column above. The default SignalWithStart control must
+  retain the opposite order.
+* For ten-second backoff, a worker polls without any intervening
+  cancellation or other mutation. The first task must carry the original
+  two events followed by TaskScheduled and TaskStarted. The eval compares
+  the server's schedule and start event times with a one-millisecond
+  tolerance for persisted timer precision. Completing that task must
+  append exactly TaskCompleted and ExecutionCompleted, with matching
+  event references. This case checks timer delivery without assuming
+  the runner's wall clock matches the server's clock.
+
+[Focused run 52986971661](https://github.com/auenkr/temporal-rs/actions/runs/52986971661)
+used verification commit 6d01f0e1b to check out 2a2948a0c. All four
+Frontend/History pairs passed the two default controls and two configured
+cases, including replay and exact event ordering. On Go History, task
+scheduling followed start by 10.002911572s with Go Frontend and
+10.002231432s with Rust Frontend. On Rust History the corresponding
+intervals were 10.002725889s and 10.003629742s. All four timer histories
+closed with six events. All twelve cancellation histories closed with
+seven. Go formatting and vet passed. No production change was needed.
+These cases apply to existing delayed runs, not creation via SignalWithStart.
