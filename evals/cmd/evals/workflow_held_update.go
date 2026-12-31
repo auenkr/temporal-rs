@@ -39,11 +39,15 @@ func heldCounter(ctx workflow.Context) (int, error) {
 }
 
 func heldUpdateRetries(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string) error {
-	return runHeldUpdate(ctx, api, ns, impl, false)
+	return runHeldUpdate(ctx, api, ns, impl, false, nil)
 }
 
-func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, mixed bool) error {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, mixed bool, replace func(context.Context) error) error {
+	timeout := 90 * time.Second
+	if replace != nil {
+		timeout = 150 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	id := uuid.NewString()
 	c, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
@@ -124,8 +128,8 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 		if err := startWorker(); err != nil {
 			return err
 		}
-		if mixed && os.Getenv("EVALS_LOST_UPDATE_ACCEPTANCE") == "true" {
-			initial, err = loseUpdateAcceptance(ctx, clients, addresses, creator, req)
+		if mixed && (replace != nil || os.Getenv("EVALS_LOST_UPDATE_ACCEPTANCE") == "true") {
+			initial, err = loseUpdateAcceptance(ctx, clients, addresses, creator, req, replace)
 		} else {
 			var first peer.Peer
 			initial, err = clients[creator].ExecuteMultiOperation(ctx, req, grpc.Peer(&first))

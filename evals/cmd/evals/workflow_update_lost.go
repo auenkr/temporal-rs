@@ -44,8 +44,12 @@ func (p *acceptanceProxy) ExecuteMultiOperation(ctx context.Context, req *wf.Exe
 	return nil, ctx.Err()
 }
 
-func loseUpdateAcceptance(ctx context.Context, clients []wf.WorkflowServiceClient, addresses []string, creator int, req *wf.ExecuteMultiOperationRequest) (*wf.ExecuteMultiOperationResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+func loseUpdateAcceptance(ctx context.Context, clients []wf.WorkflowServiceClient, addresses []string, creator int, req *wf.ExecuteMultiOperationRequest, replace func(context.Context) error) (*wf.ExecuteMultiOperationResponse, error) {
+	timeout := 30 * time.Second
+	if replace != nil {
+		timeout = 120 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -116,6 +120,16 @@ func loseUpdateAcceptance(ctx context.Context, clients []wf.WorkflowServiceClien
 	lost := <-caller
 	if lost.resp != nil || status.Code(lost.err) != codes.Unavailable || proxy.calls.Load() != 1 {
 		return nil, fmt.Errorf("expected one lost reply: calls=%d response=%v error=%v", proxy.calls.Load(), lost.resp, lost.err)
+	}
+	if replace != nil {
+		if err := replace(ctx); err != nil {
+			return nil, fmt.Errorf("replace History after acceptance %d: %w", accepted, err)
+		}
+		restored, err := fullLocalHistory(ctx, clients[other], req.Namespace, run)
+		if err != nil || !proto.Equal(before, restored) {
+			return nil, fmt.Errorf("accepted history changed before retry: %v %v %v", before, restored, err)
+		}
+		fmt.Printf("Accepted history restored before retry run=%s update=%s event=%d\n", run.RunId, id, accepted)
 	}
 	// The retry gets only the original request, without any learned run ID.
 	var remote peer.Peer
