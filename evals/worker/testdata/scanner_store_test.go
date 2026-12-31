@@ -210,6 +210,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	before := map[string]*historypb.History{}
 	published := map[uuid.UUID]uuid.UUID{}
 	var clusterDB *dbsql.DB
+	var expiredImport *historyservice.ImportWorkflowExecutionRequest
 	if staging {
 		if desc.Config.WorkflowExecutionRetentionTtl.AsDuration() != 30*time.Second {
 			t.Fatal("unexpected staging retention")
@@ -235,6 +236,9 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 				target := &commonpb.WorkflowExecution{WorkflowId: strings.TrimPrefix(original.GetID(), "source-"), RunId: uuid.NewString()}
 				req := &historyservice.ImportWorkflowExecutionRequest{
 					NamespaceId: nsid, Execution: target, HistoryBatches: page.HistoryBatches, VersionHistory: page.VersionHistory,
+				}
+				if target.WorkflowId == "closed" {
+					expiredImport = proto.Clone(req).(*historyservice.ImportWorkflowExecutionRequest)
 				}
 				stage, err := history.ImportWorkflowExecution(ctx, req)
 				must(err)
@@ -779,6 +783,97 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 				if executions != expected || current != expected || trees != expected || nodes != expected {
 					t.Fatalf("after retention %s execution=%d current=%d trees=%d nodes=%d", r.GetID(), executions, current, trees, nodes)
 				}
+			}
+		}
+		if imported {
+			events := before["closed"].Events
+			// Allow the full jitter window to elapse even if the first
+			// deletion happened near the beginning of that window.
+			deadline := events[len(events)-1].EventTime.AsTime().Add(33 * time.Second)
+			select {
+			case <-bounded.Done():
+				t.Fatal(bounded.Err())
+			case <-time.After(time.Until(deadline)):
+			}
+			for pass := 1; pass <= 2; pass++ {
+				req := proto.Clone(expiredImport).(*historyservice.ImportWorkflowExecutionRequest)
+				tree := uuid.MustParse(closed.GetRunID())
+				checkRows := func(trees, nodes int) {
+					t.Helper()
+					var e, c, b, n int
+					must(clusterDB.QueryRowContext(ctx, `SELECT
+ (SELECT count(*) FROM executions WHERE run_id=$1),
+ (SELECT count(*) FROM current_executions WHERE run_id=$1),
+ (SELECT count(*) FROM history_tree WHERE tree_id=$1),
+ (SELECT count(*) FROM history_node WHERE tree_id=$1)`, tree[:]).Scan(&e, &c, &b, &n))
+					if e != 0 || c != 0 || b != trees || n != nodes {
+						t.Fatalf("overdue pass=%d execution=%d current=%d trees=%d nodes=%d", pass, e, c, b, n)
+					}
+				}
+				checkRows(0, 0)
+				for _, applied := range []bool{true, false} {
+					stage, err := history.ImportWorkflowExecution(ctx, req)
+					must(err)
+					if len(stage.Token) == 0 || stage.EventsApplied != applied {
+						t.Fatalf("overdue pass=%d applied=%t want=%t", pass, stage.EventsApplied, applied)
+					}
+					req.Token = stage.Token
+					checkRows(1, len(req.HistoryBatches))
+				}
+				var branch []byte
+				must(clusterDB.QueryRowContext(ctx, "SELECT branch_id FROM history_tree WHERE tree_id=$1", tree[:]).Scan(&branch))
+				req.HistoryBatches = nil
+				started := time.Now()
+				commit, err := history.ImportWorkflowExecution(ctx, req)
+				must(err)
+				if len(commit.Token) != 0 {
+					t.Fatal("overdue import did not commit")
+				}
+				// A timer may already have fired. Exclude older tasks from the
+				// same run by matching the freshly staged branch.
+				timers, err := clusterDB.QueryContext(ctx, "SELECT data FROM timer_tasks WHERE position(convert_to($1,'UTF8') IN data)>0", closed.GetRunID())
+				must(err)
+				found := 0
+				for timers.Next() {
+					var data []byte
+					must(timers.Scan(&data))
+					var task pb.TimerTaskInfo
+					must(proto.Unmarshal(data, &task))
+					if task.TaskType != serverenum.TASK_TYPE_DELETE_HISTORY_EVENT {
+						continue
+					}
+					var token pb.HistoryBranch
+					must(proto.Unmarshal(task.BranchToken, &token))
+					if token.BranchId != uuid.Must(uuid.FromBytes(branch)).String() {
+						continue
+					}
+					found++
+					delay := task.VisibilityTime.AsTime().Sub(started)
+					if found > 1 || delay >= 25*time.Second || task.NamespaceId != nsid || task.WorkflowId != closed.GetID() {
+						t.Fatalf("unexpected overdue timer pass=%d count=%d delay=%s", pass, found, delay)
+					}
+					t.Logf("overdue timer pass=%d due relative to commit=%s", pass, delay)
+				}
+				must(timers.Err())
+				must(timers.Close())
+				visible := false
+				for ; ; time.Sleep(100 * time.Millisecond) {
+					state, err := fixture.DescribeWorkflowExecution(ctx, closed.GetID(), closed.GetRunID())
+					var missing *apierror.NotFound
+					if errors.As(err, &missing) {
+						break
+					}
+					must(err)
+					if state.WorkflowExecutionInfo.Status != enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED || time.Since(started) >= 25*time.Second {
+						t.Fatalf("overdue pass=%d status=%s elapsed=%s", pass, state.WorkflowExecutionInfo.Status, time.Since(started))
+					}
+					visible = true
+				}
+				checkRows(0, 0)
+				if !proto.Equal(before["live"], read(live)) {
+					t.Fatal("live history changed during overdue import")
+				}
+				t.Logf("overdue pass=%d visible=%t elapsed=%s duplicate stage suppressed and rows reclaimed", pass, visible, time.Since(started))
 			}
 		}
 		for _, table := range tables {
