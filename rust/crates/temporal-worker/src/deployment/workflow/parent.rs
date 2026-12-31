@@ -377,7 +377,16 @@ impl Route {
                         routing_config: Some(r.clone()),
                         ..Default::default()
                     };
-                    sync(ctx, state, name, &previous, old.build_id, update, r.revision_number).await?
+                    sync(
+                        ctx,
+                        state,
+                        name,
+                        &previous,
+                        old.build_id,
+                        update,
+                        r.revision_number,
+                    )
+                    .await?
                 };
                 store_summary(state, previous, summary);
             }
