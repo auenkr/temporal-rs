@@ -9,3 +9,16 @@ The first workflow task upserts the value with suffix -first. A signal schedules
 All eight replays across both implementations returned five pages and consecutive event IDs 1–10. The start and upserts at 5 and 10 each had only the expected alias, type Keyword and exact run-specific value. No physical name or other namespace alias leaked. Duplicate query completion rejection remained intact.
 
 No additional runtime gap surfaced. Only Matching varied. Go Frontend and History served continuation pages on PostgreSQL. The probe covers sequential namespaces, without concurrent alias reassignment.
+
+## Rust continuation services
+
+[Focused Evals 52968930530](https://github.com/auenkr/temporal-rs/actions/runs/52968930530) passed at c3f57b5a3 against the same Go pin. Artifact evals 18331288646 contains the reports. Select matching_query with matching_query_pages=true, one iteration, frontend=rust, history=rust, matching=rust and worker=go. This explicit combination runs three isolated candidates against one Go baseline. Auto selection retains the original Matching-only comparison. The existing lane checks verify the registered services, distinct binaries, PIDs and executable paths.
+
+| Frontend | History | Matching | Replays | Observed events per page |
+| --- | --- | --- | ---: | --- |
+| Go | Go | Go | 4 | 5, 2, 1, 2, 0 |
+| Rust | Go | Rust | 4 | 5, 2, 1, 2, 0 |
+| Go | Rust | Rust | 4 | 5, 2, 1, 2, 0 |
+| Rust | Rust | Rust | 4 | 5, 2, 1, 2, 0 |
+
+Every arm read Keyword01 directly from History in two namespaces and required different Blue and Green aliases on the worker side. Both fallback and normal query replays preserved the typed start value and both updates, with consecutive IDs 1–10. The second upsert arrived through public History pagination. The final empty response exhausted the token. Page sizes are observations, while event continuity, values, types, isolation and bounded exhaustion are assertions. No production change was required.
