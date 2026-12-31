@@ -10,6 +10,11 @@ jobs:
   compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -27,9 +32,9 @@ jobs:
       - name: Format focused sources and prepare comparison
         run: |
           mkdir results
-          gofmt -w evals/visibility/{bulk,acks,lifecycle,http,node}.go.inc
+          gofmt -w evals/visibility/{bulk,acks,lifecycle,http,node,history}.go.inc
           cd rust
-          rustfmt --edition 2024 evals/elasticsearch_{bulk,acks,lifecycle,http,node}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
+          rustfmt --edition 2024 evals/elasticsearch_{bulk,acks,lifecycle,http,node,history}.rs crates/temporal-persistence-visibility/src/elasticsearch/mod.rs
           git diff -- . ../evals > ../results/format.patch
       - name: Build isolated Rust HTTP client for the Go loopback fixture
         working-directory: rust
@@ -89,6 +94,8 @@ jobs:
               assert expected == actual, (operation, expected, actual)
               print(operation, "matched")
           PY
+      - name: Build scoped History shard and queue fixture
+        run: bash evals/visibility/history.sh
       - name: Compare external writes and readback on disposable Elasticsearch 8.5.0
         run: bash evals/visibility/node.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

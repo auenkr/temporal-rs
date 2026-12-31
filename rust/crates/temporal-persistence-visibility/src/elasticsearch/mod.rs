@@ -4,6 +4,9 @@ mod ack;
 mod http;
 mod keys;
 mod processor;
+mod store;
+
+pub use store::WriteStore;
 
 pub use processor::{BulkProcessor, BulkTransport, ProcessorConfig};
 
@@ -21,7 +24,7 @@ use temporal_searchattribute::{self as sa, NameTypeMap, sadefs as field};
 use crate::store::{Closed, Record};
 
 /// Both operations use external versioning. A delete has no document.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BulkRequest {
     pub index: String,
     pub id: String,

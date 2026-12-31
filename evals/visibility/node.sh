@@ -40,3 +40,14 @@ cp evals/visibility/node.go.inc "go/$pkg/node_eval_test.go"
 test "$(wc -l < results/node.jsonl)" -eq 40
 curl -fsS -X POST "$base/temporal_visibility_v1_eval_*/_refresh" | jq -e '._shards.failed == 0'
 curl -fsS "$base/temporal_visibility_v1_eval_*/_count" | jq -e '.count == 0 and ._shards.failed == 0'
+
+for language in go rust; do
+  curl -fsS -X PUT "$base/temporal_visibility_v1_eval_history_$language" | jq -e '.acknowledged'
+done
+(cd rust && RUST_MIN_STACK=16777216 cargo test --locked -p temporal-history --lib \
+  shard::tests::queues::elasticsearch_history::elasticsearch_history_path -- --exact --nocapture)
+test -s results/close.pb
+cp evals/visibility/history.go.inc "go/$pkg/history_eval_test.go"
+(cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
+  -run '^TestESVisibilitySuite$/^TestHistoryNode$' "./$pkg" | tee ../results/history-go.log)
+grep -F 'History close matched version' results/history-go.log
