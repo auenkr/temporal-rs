@@ -294,19 +294,28 @@ async fn mysql_continue_as_new_rollback() {
     };
     let db = connect(DbKind::Main, &cfg).await.unwrap();
     let store = SqlExecutionStore::new(db.clone());
-    for (shard_id, guarded) in [(11, false), (12, true)] {
+    // Preserve each outcome on its own shard for the live Go comparison.
+    for (shard_id, guarded, takeover, retry) in [
+        (11, false, false, false),
+        (12, true, false, true),
+        (13, false, true, false),
+        (14, true, true, false),
+        (15, true, true, true),
+        (16, false, true, true),
+        (17, true, false, false),
+    ] {
         db.exec("INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, ?, 'Proto3')", vec![shard_id.into(), vec![0u8].into()]).await.unwrap();
-        check_continue(&store, shard_id, guarded).await;
+        check_continue(&store, shard_id, guarded, takeover, retry).await;
     }
 }
 
-async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool) {
-    let id = || Uuid::new_v4().to_string();
+async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool, takeover: bool, retry: bool) {
+    let id = |value| Uuid::from_u128(value).to_string();
     let key = WorkflowKeyRequest {
         shard_id,
-        namespace_id: id(),
+        namespace_id: id(1),
         workflow_id: "continue".into(),
-        run_id: id(),
+        run_id: id(2),
         archetype_id: workflow_archetype_id(),
     };
     let state = |run_id: &str, state| {
@@ -351,16 +360,16 @@ async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool)
             node: HistoryNode {
                 node_id,
                 transaction_id: 7,
-                events: DataBlob::proto3([1]),
+                events: DataBlob::proto3([node_id as u8]),
                 ..Default::default()
             },
             ..Default::default()
         };
-        batch.branch_info.tree_id = id();
-        batch.branch_info.branch_id = id();
+        batch.branch_info.tree_id = id(10 + node_id as u128);
+        batch.branch_info.branch_id = id(20 + node_id as u128);
         batch
     };
-    let successor = id();
+    let successor = id(3);
     let mut request = UpdateWorkflowExecutionRequest {
         shard_id,
         range_id: 10,
@@ -373,7 +382,7 @@ async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool)
             run_id: key.run_id.clone(),
             execution_state: state(&key.run_id, workflow_state::COMPLETED),
             execution_info: DataBlob::proto3([2]),
-            db_record_version: 3,
+            db_record_version: if takeover { 2 } else { 3 },
             next_event_id: 7,
             ..Default::default()
         },
@@ -390,20 +399,41 @@ async fn check_continue(store: &SqlExecutionStore, shard_id: i32, guarded: bool)
         counts
     };
     let before = store.get_workflow_execution(&key).await.unwrap();
-    let error = if guarded {
-        store.update_workflow_execution_guarded(&request, &|| Ok(())).await
-    } else {
-        store.update_workflow_execution(&request).await
+    if takeover {
+        store
+            .db
+            .exec(
+                "UPDATE shards SET range_id=11 WHERE shard_id=?",
+                vec![shard_id.into()],
+            )
+            .await
+            .unwrap();
     }
-    .unwrap_err();
-    assert!(matches!(error, PersistenceError::WorkflowConditionFailed { .. }), "{error:?}");
+    let write = async |request: &UpdateWorkflowExecutionRequest| {
+        if guarded {
+            store.update_workflow_execution_guarded(request, &|| Ok(())).await
+        } else {
+            store.update_workflow_execution(request).await
+        }
+    };
+    let error = write(&request).await.unwrap_err();
+    assert!(
+        matches!(
+            (takeover, &error),
+            (true, PersistenceError::ShardOwnershipLost { .. })
+                | (false, PersistenceError::WorkflowConditionFailed { .. })
+        ),
+        "{error:?}"
+    );
     assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, key.run_id);
     assert_eq!(store.get_workflow_execution(&key).await.unwrap(), before);
-    // Go appends both histories before checking the predecessor version.
     assert_eq!(counts().await, if guarded { [1, 0, 0] } else { [1, 2, 1] });
-    if guarded {
+    if retry {
         request.update_workflow_mutation.db_record_version = 2;
-        store.update_workflow_execution_guarded(&request, &|| Ok(())).await.unwrap();
+        if takeover {
+            request.range_id = 11;
+        }
+        write(&request).await.unwrap();
         assert_eq!(counts().await, [2, 2, 1]);
         assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, successor);
         assert_eq!(store.get_workflow_execution(&key).await.unwrap().db_record_version, 2);

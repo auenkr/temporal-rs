@@ -1,0 +1,138 @@
+package mysqlcontinue
+
+import (
+	"database/sql"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	enums "go.temporal.io/server/api/enums/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
+	p "go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/serialization"
+	storeSQL "go.temporal.io/server/common/persistence/sql"
+	"go.temporal.io/server/common/persistence/sql/sqlplugin"
+	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/mysql"
+	"go.temporal.io/server/common/resolver"
+)
+
+func TestMySQLContinue(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("mysql", "root:temporal@tcp(127.0.0.1:33306)/reset_fences")
+	require.NoError(t, err)
+	defer db.Close()
+	logger := log.NewNoopLogger()
+	conn, err := storeSQL.NewSQLDB(sqlplugin.DbKindMain, &config.SQL{
+		PluginName: sqlplugin.PluginNameMySQL, DatabaseName: "reset_fences",
+		ConnectProtocol: "tcp", ConnectAddr: "127.0.0.1:33306",
+		User: "root", Password: "temporal", MaxConns: 4, MaxIdleConns: 2,
+	}, resolver.NewNoopResolver(), logger, metrics.NoopMetricsHandler)
+	require.NoError(t, err)
+	defer conn.Close()
+	serializer := serialization.NewSerializer()
+	store, err := storeSQL.NewSQLExecutionStore(conn, logger, serializer)
+	require.NoError(t, err)
+
+	id := func(n int64) string { return fmt.Sprintf("00000000-0000-0000-0000-%012x", n) }
+	blob := func(b byte) *commonpb.DataBlob {
+		return &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{b}}
+	}
+	snapshot := func(run int64, state enums.WorkflowExecutionState) p.InternalWorkflowSnapshot {
+		s := &pb.WorkflowExecutionState{RunId: id(run), State: state}
+		data, err := serializer.WorkflowExecutionStateToBlob(s)
+		require.NoError(t, err)
+		return p.InternalWorkflowSnapshot{
+			NamespaceID: id(1), WorkflowID: "continue", RunID: id(run),
+			ExecutionState: s, ExecutionStateBlob: data, ExecutionInfoBlob: blob(1),
+			DBRecordVersion: 1, NextEventID: 6,
+		}
+	}
+	for _, shard := range []int32{21, 23} {
+		_, err := db.ExecContext(ctx, "INSERT INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, 10, X'00', 'Proto3')", shard)
+		require.NoError(t, err)
+		_, err = store.CreateWorkflowExecution(ctx, &p.InternalCreateWorkflowExecutionRequest{
+			ShardID: shard, RangeID: 10, Mode: p.CreateWorkflowModeBrandNew, ArchetypeID: chasm.WorkflowArchetypeID,
+			NewWorkflowSnapshot: snapshot(2, enums.WORKFLOW_EXECUTION_STATE_RUNNING),
+		})
+		require.NoError(t, err)
+		node := func(n int64) []*p.InternalAppendHistoryNodesRequest {
+			return []*p.InternalAppendHistoryNodesRequest{{
+				ShardID: shard, IsNewBranch: n == 1, TreeInfo: blob(3),
+				BranchInfo: &pb.HistoryBranch{TreeId: id(10 + n), BranchId: id(20 + n)},
+				Node: p.InternalHistoryNode{NodeID: n, TransactionID: 7, Events: blob(byte(n))},
+			}}
+		}
+		old := snapshot(2, enums.WORKFLOW_EXECUTION_STATE_COMPLETED)
+		next := snapshot(3, enums.WORKFLOW_EXECUTION_STATE_RUNNING)
+		req := &p.InternalUpdateWorkflowExecutionRequest{
+			ShardID: shard, RangeID: 10, Mode: p.UpdateWorkflowModeUpdateCurrent, ArchetypeID: chasm.WorkflowArchetypeID,
+			UpdateWorkflowMutation: p.InternalWorkflowMutation{
+				NamespaceID: id(1), WorkflowID: "continue", RunID: id(2),
+				ExecutionState: old.ExecutionState, ExecutionStateBlob: old.ExecutionStateBlob,
+				ExecutionInfoBlob: blob(2), NextEventID: 7, DBRecordVersion: 3,
+			},
+			UpdateWorkflowNewEvents: node(6), NewWorkflowSnapshot: &next, NewWorkflowNewEvents: node(1),
+		}
+		if shard == 21 {
+			require.ErrorAs(t, store.UpdateWorkflowExecution(ctx, req), new(*p.WorkflowConditionFailedError))
+			compare(t, db, shard, 11, false)
+			compare(t, db, shard, 17, true)
+			req.UpdateWorkflowMutation.DBRecordVersion = 2
+			require.NoError(t, store.UpdateWorkflowExecution(ctx, req))
+			compare(t, db, shard, 12, false)
+		} else {
+			_, err = db.ExecContext(ctx, "UPDATE shards SET range_id=11 WHERE shard_id=?", shard)
+			require.NoError(t, err)
+			req.UpdateWorkflowMutation.DBRecordVersion = 2
+			require.ErrorAs(t, store.UpdateWorkflowExecution(ctx, req), new(*p.ShardOwnershipLostError))
+			compare(t, db, shard, 13, false)
+			compare(t, db, shard, 14, true)
+			req.RangeID = 11
+			require.NoError(t, store.UpdateWorkflowExecution(ctx, req))
+			compare(t, db, shard, 15, false)
+			compare(t, db, shard, 16, false)
+		}
+	}
+}
+
+// Compare every persisted column except the fixture's shard key. Scan into
+// []byte so SQL NULL remains distinct from an empty string or blob.
+func compare(t *testing.T, db *sql.DB, goShard, rustShard int32, guardedFailure bool) {
+	t.Helper()
+	for _, table := range []string{"executions", "current_executions", "history_node", "history_tree"} {
+		read := func(shard int32) [][][]byte {
+			rows, err := db.QueryContext(t.Context(), "SELECT * FROM "+table+" WHERE shard_id=? ORDER BY 2,3,4", shard)
+			require.NoError(t, err)
+			defer rows.Close()
+			cols, err := rows.Columns()
+			require.NoError(t, err)
+			require.Equal(t, "shard_id", cols[0])
+			var result [][][]byte
+			for rows.Next() {
+				values := make([][]byte, len(cols))
+				ptrs := make([]any, len(cols))
+				for i := range values {
+					ptrs[i] = &values[i]
+				}
+				require.NoError(t, rows.Scan(ptrs...))
+				result = append(result, values[1:])
+			}
+			require.NoError(t, rows.Err())
+			return result
+		}
+		want, got := read(goShard), read(rustShard)
+		if guardedFailure && (table == "history_node" || table == "history_tree") {
+			require.NotEmpty(t, want)
+			require.Empty(t, got)
+		} else {
+			require.Equal(t, want, got, "%s Go shard %d Rust shard %d", table, goShard, rustShard)
+		}
+		t.Logf("%s Go shard %d rows=%d Rust shard %d rows=%d", table, goShard, len(want), rustShard, len(got))
+	}
+}

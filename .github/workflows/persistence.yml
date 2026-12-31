@@ -316,6 +316,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: inputs.reset_fences == 'mysql_continue'
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
       - if: inputs.reset_fences == 'mysql_continue'
         env:
           RESET_FENCE_STORE: mysql8
