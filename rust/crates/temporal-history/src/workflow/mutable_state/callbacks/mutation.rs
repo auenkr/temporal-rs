@@ -492,6 +492,21 @@ impl MutableState {
         Ok(())
     }
 
+    #[cfg(feature = "eval-scheduler-chain")]
+    pub(crate) fn prepare_scheduler_cancel(&mut self) -> Result<()> {
+        let callbacks = self.checked_callbacks()?;
+        if callbacks.len() != 1 || self.chasm_nodes.len() != 3 {
+            return Err(unsupported());
+        }
+        let callback = callbacks.values().next().ok_or_else(unsupported)?;
+        if !callback.request_id.starts_with("sched-auto-")
+            || destination(callback)? != temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
+        {
+            return Err(unsupported());
+        }
+        self.prepare_callback_workflow_task()
+    }
+
     pub(crate) fn prepare_callback_workflow_task(&mut self) -> Result<()> {
         if !self.chasm_nodes.keys().any(|p| p.starts_with("Callbacks#")) {
             return Ok(());
