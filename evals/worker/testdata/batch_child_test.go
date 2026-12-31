@@ -380,24 +380,39 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		pids := servers.PIDs()
 		want := fmt.Sprintf("temporal-system@rust-worker-%d@%s", pids["worker"], ns)
 		for _, id := range ids {
-			events, err := history(ctx, childMember{ID: id})
+			d, err := c.DescribeWorkflowExecution(ctx, id, "")
 			must(err)
-			completed := 0
-			for _, e := range events {
-				if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil {
-					if a.Identity != want {
-						t.Fatalf("unexpected registration owner %v", a)
+			first := d.WorkflowExecutionInfo.FirstRunId
+			if first == "" {
+				t.Fatal("missing first deployment run")
+			}
+			// Matching can admit the pin before the parent's first task completes.
+			for deadline := time.Now().Add(35*time.Second); ; {
+				events, err := history(ctx, childMember{ID: id, Run: first})
+				must(err)
+				completed := 0
+				for _, e := range events {
+					if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+						if a.Identity != want {
+							t.Fatalf("unexpected registration owner %v", a)
+						}
+						completed++
 					}
-					completed++
+					if e.GetWorkflowTaskFailedEventAttributes() != nil {
+						t.Errorf("registration failed %v", e)
+						break
+					}
 				}
-				if e.GetWorkflowTaskFailedEventAttributes() != nil {
-					t.Fatalf("registration failed %v", e)
+				if completed > 0 {
+					t.Logf("registered id=%s first=%s owner=%s completions=%d", id, first, want, completed)
+					break
 				}
+				if time.Now().After(deadline) {
+					t.Errorf("no registration tasks for %s first=%s events=%v", id, first, events)
+					break
+				}
+				time.Sleep(500*time.Millisecond)
 			}
-			if completed == 0 {
-				t.Fatalf("no registration tasks for %s", id)
-			}
-			t.Logf("registered id=%s owner=%s completions=%d", id, want, completed)
 		}
 	}
 	status := enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED
