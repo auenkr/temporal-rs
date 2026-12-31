@@ -20,6 +20,7 @@ import (
 // Keep the same blocked task across stream reconnects. The relay drops event
 // 3 from the stream and returns a successful empty terminal page once.
 type rawTerminal struct {
+	reverse  *rawProcess
 	process  *rawProcess
 	report   func(rawReport)
 	dropped  atomic.Bool
@@ -122,6 +123,18 @@ func (p *rawTerminal) restart(ctx context.Context, peer *restoreCluster) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+		if r := p.reverse; r != nil {
+			initial := r.ack.Load()
+			if err := awaitRestore(ctx, "fresh reverse acknowledgement", func(context.Context) error {
+				if r.ack.Load() <= 0 {
+					return fmt.Errorf("no reverse acknowledgement on relay pid=%d", r.cmd.Process.Pid)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			fmt.Printf("reverse readiness owner=%d pid=%d atRetry=%d fresh=%d\n", i, r.cmd.Process.Pid, initial, r.ack.Load())
+		}
 		epoch, cursor, err := pollCheckpoint(ctx)
 		if err != nil || cursor <= 0 || cursor < previous || cursor > p.blocked.Load() || p.unsafe.Load() {
 			return fmt.Errorf("owner %d persisted=%d previous=%d blocked=%d unsafe=%t: %v", i, cursor, previous, p.blocked.Load(), p.unsafe.Load(), err)
@@ -216,6 +229,11 @@ func (p *rawTerminal) restartSource(ctx context.Context, retry rawRetry, from, t
 	}
 	if p.process != nil {
 		if err := p.process.stop(); err != nil {
+			return 0, err
+		}
+	}
+	if p.reverse != nil {
+		if err := p.reverse.stop(); err != nil {
 			return 0, err
 		}
 	}

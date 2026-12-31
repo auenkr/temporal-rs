@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,7 +30,7 @@ type rawReport struct {
 }
 
 func runRawRelay(args []string) error {
-	if len(args) != 1 || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RAW_RELAY_RESTART") != "true" {
+	if len(args) != 2 || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RAW_RELAY_RESTART") != "true" {
 		return fmt.Errorf("raw relay requires isolated Actions fixture")
 	}
 	address, err := net.ResolveTCPAddr("tcp4", args[0])
@@ -40,7 +41,11 @@ func runRawRelay(args []string) error {
 	if err != nil {
 		return err
 	}
-	conn, err := grpc.NewClient("127.0.0.1:7233", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	upstream := "127.0.0.1:7233"
+	if args[1] == "reverse" {
+		upstream = "127.0.0.1:8233"
+	}
+	conn, err := grpc.NewClient(upstream, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
 	}
@@ -56,8 +61,11 @@ func runRawRelay(args []string) error {
 	}
 	p := &rawTerminal{pending: make(chan rawRetry), report: report}
 	relay := &gapRelay{source: conn, terminal: p}
-	server := grpc.NewServer(grpc.UnknownServiceHandler(relay.forward))
 	releaseEvent := make(chan struct{})
+	if args[1] == "reverse" {
+		relay = &gapRelay{source: conn, release: releaseEvent, reverseReport: report}
+	}
+	server := grpc.NewServer(grpc.UnknownServiceHandler(relay.forward))
 	go func() {
 		var release [1]byte
 		if _, err := io.ReadFull(os.Stdin, release[:]); err != nil || release[0] != 1 {
@@ -65,6 +73,10 @@ func runRawRelay(args []string) error {
 		}
 		close(releaseEvent)
 	}()
+	if args[1] == "reverse" {
+		report(rawReport{Kind: "ready", Address: listener.Addr().String()})
+		return server.Serve(listener)
+	}
 	go func() {
 		for retry := range p.pending {
 			request, err := proto.Marshal(retry.request)
@@ -92,6 +104,9 @@ func runRawRelay(args []string) error {
 // The controller observes all generations, including acknowledgements sent
 // before the replacement has rediscovered the blocked task.
 type rawProcess struct {
+	reverse bool
+	ack     atomic.Int64
+	task    atomic.Int64
 	cmd     *exec.Cmd
 	input   io.WriteCloser
 	drained chan struct{}
@@ -99,7 +114,15 @@ type rawProcess struct {
 }
 
 func (p *rawTerminal) startRelay(ctx context.Context) error {
-	r := p.process
+	if p.reverse != nil {
+		if err := p.reverse.start(ctx, p); err != nil {
+			return err
+		}
+	}
+	return p.process.start(ctx, p)
+}
+
+func (r *rawProcess) start(ctx context.Context, p *rawTerminal) error {
 	if r.cmd != nil {
 		return fmt.Errorf("relay still running")
 	}
@@ -108,7 +131,13 @@ func (p *rawTerminal) startRelay(ctx context.Context) error {
 		return err
 	}
 	defer write.Close()
-	cmd := exec.CommandContext(ctx, os.Args[0], "raw-relay", r.address)
+	direction := "forward"
+	if r.reverse {
+		direction = "reverse"
+	}
+	r.ack.Store(0)
+	r.task.Store(0)
+	cmd := exec.CommandContext(ctx, os.Args[0], "raw-relay", r.address, direction)
 	cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = os.Stdout, os.Stderr, []*os.File{write}
 	r.input, err = cmd.StdinPipe()
 	if err != nil {
@@ -129,7 +158,7 @@ func (p *rawTerminal) startRelay(ctx context.Context) error {
 		return fmt.Errorf("relay failed to bind %s: %v", r.address, err)
 	}
 	r.address = ready.Address
-	fmt.Printf("fresh raw relay pid=%d address=%s\n", cmd.Process.Pid, r.address)
+	fmt.Printf("fresh raw relay direction=%s pid=%d address=%s\n", direction, cmd.Process.Pid, r.address)
 	go func() {
 		defer close(r.drained)
 		defer read.Close()
@@ -143,6 +172,10 @@ func (p *rawTerminal) startRelay(ctx context.Context) error {
 				return
 			}
 			switch event.Kind {
+			case "reverse-ack":
+				r.ack.Store(event.ID)
+			case "reverse-task":
+				r.task.CompareAndSwap(0, event.ID)
 			case "ack":
 				p.observe(event.ID)
 			case "blocked":
@@ -198,4 +231,34 @@ func (r *rawProcess) stop() error {
 	r.cmd = nil
 	fmt.Printf("raw exited relay pid=%d SIGKILL\n", cmd.Process.Pid)
 	return nil
+}
+
+// A forward repair can finish before the failback termination has travelled
+// in reverse. Record the first observation separately from eventual readiness.
+func (r *rawProcess) verifyReverse(ctx context.Context, standby *restoreCluster) error {
+	if len(standby.reverse.checks) != 1 {
+		return fmt.Errorf("expected one reverse history comparison")
+	}
+	fmt.Printf("reverse at failback pid=%d task=%d ack=%d\n", r.cmd.Process.Pid, r.task.Load(), r.ack.Load())
+	client := adminservice.NewAdminServiceClient(standby.conn)
+	if err := awaitRestore(ctx, "reverse termination acknowledged and persisted", func(call context.Context) error {
+		id, ack := r.task.Load(), r.ack.Load()
+		if id <= 0 || ack <= id {
+			return fmt.Errorf("waiting for reverse termination task=%d ack=%d", id, ack)
+		}
+		shard, err := client.GetShard(call, &adminservice.GetShardRequest{ShardId: 1})
+		if err != nil {
+			return err
+		}
+		scopes := shard.GetShardInfo().GetQueueStates()[3].GetReaderStates()[1<<32|1].GetScopes()
+		if len(scopes) != 1 || scopes[0].GetRange().GetInclusiveMin().GetTaskId() <= id {
+			return fmt.Errorf("reverse reader has not covered %d", id)
+		}
+		standby.reverse.firstID.Store(id)
+		fmt.Printf("reverse covered pid=%d task=%d ack=%d persisted=%d\n", r.cmd.Process.Pid, id, ack, scopes[0].GetRange().GetInclusiveMin().GetTaskId())
+		return nil
+	}); err != nil {
+		return err
+	}
+	return standby.reverse.checks[0]()
 }

@@ -509,6 +509,10 @@ func globalRestore() (err error) {
 			}
 			p.process = &rawProcess{address: "127.0.0.1:0"}
 			defer p.process.stop()
+			if os.Getenv("RAW_BOTH_RELAYS") == "true" {
+				p.reverse = &rawProcess{address: "127.0.0.1:0", reverse: true}
+				defer p.reverse.stop()
+			}
 			if err := p.startRelay(ctx); err != nil {
 				return err
 			}
@@ -589,12 +593,16 @@ func globalRestore() (err error) {
 			standby.reverse.committed = make(chan struct{}, 1)
 			standby.reverse.blockAck.Store(true)
 		}
-		address, stop, err := standby.reverse.listen()
-		if err != nil {
-			return err
+		if standby.terminal != nil && standby.terminal.reverse != nil {
+			standby.address = standby.terminal.reverse.address
+		} else {
+			address, stop, err := standby.reverse.listen()
+			if err != nil {
+				return err
+			}
+			defer stop()
+			standby.address = address
 		}
-		defer stop()
-		standby.address = address
 		defer func() {
 			for _, check := range standby.reverse.checks {
 				if e := check(); e != nil {
@@ -825,6 +833,11 @@ func globalRestore() (err error) {
 		}
 		if err := compareFailover(ctx, active, standby, nil, true, "retry"); err != nil {
 			return err
+		}
+		if p := relay.terminal; p != nil && p.reverse != nil {
+			if err := p.reverse.verifyReverse(ctx, standby); err != nil {
+				return err
+			}
 		}
 		if p := relay.terminal; p != nil && p.process != nil {
 			if !p.dropped.Load() || !p.released.Load() || p.attempts.Load() < 6 {
@@ -1159,6 +1172,11 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 					}
 				}
 				fmt.Println("reverse release after retry failback v11")
+				if standby.terminal != nil && standby.terminal.reverse != nil {
+					if _, err := standby.terminal.reverse.input.Write([]byte{1}); err != nil {
+						return err
+					}
+				}
 				close(standby.reverse.release)
 				if os.Getenv("GAP_ORDER") == "restart" {
 					r := standby.reverse

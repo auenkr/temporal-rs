@@ -39,6 +39,7 @@ type middleOutage struct {
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	reverseReport     func(rawReport)
 	terminal          *rawTerminal
 	stall             *readerStall
 	cleanup           *cleanupGate
@@ -454,6 +455,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if up.Send(req) != nil {
 				return
 			}
+			if r.reverseReport != nil && firstShard {
+				state := req.GetSyncReplicationState()
+				r.reverseReport(rawReport{Kind: "reverse-ack", ID: max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())})
+			}
 		}
 	}()
 	var pending []*replicationspb.ReplicationTask
@@ -651,7 +656,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if !strings.HasPrefix(a.GetWorkflowId(), "gap-") {
 					continue
 				}
-				r.firstID.CompareAndSwap(0, task.SourceTaskId)
+				if r.firstID.CompareAndSwap(0, task.SourceTaskId) && r.reverseReport != nil && firstShard {
+					r.reverseReport(rawReport{Kind: "reverse-task", ID: task.SourceTaskId})
+				}
 				if os.Getenv("GAP_ORDER") != "catchup" {
 					select {
 					case <-r.release:
