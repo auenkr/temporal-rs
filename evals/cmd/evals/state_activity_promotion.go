@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	command "go.temporal.io/api/command/v1"
@@ -18,6 +19,12 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+type heartbeatLag struct {
+	run     atomic.Pointer[common.WorkflowExecution]
+	held    chan time.Time
+	release chan struct{}
+}
 
 func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, clients []hs.HistoryServiceClient, relay *gapRelay, name, ns string,
 	read func(context.Context, hs.HistoryServiceClient, *common.WorkflowExecution) (*pb.WorkflowMutableState, error)) error {
@@ -44,6 +51,9 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		}
 	}
 	out := &adminRound{ctx: ctx, workflow: req.WorkflowId, checkpoint: true, ready: make(chan struct{}), done: make(chan error, 1)}
+	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "activity-delayed" {
+		out.lag = &heartbeatLag{held: make(chan time.Time, 1), release: make(chan struct{})}
+	}
 	if err := open(relay.adminRounds, out); err != nil {
 		return err
 	}
@@ -52,6 +62,9 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		return err
 	}
 	run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: start.RunId}
+	if out.lag != nil {
+		out.lag.run.Store(run)
+	}
 	back := &adminRound{ctx: ctx, workflow: req.WorkflowId, forward: run.RunId, version: 2, timerClose: 11, ready: make(chan struct{}), done: make(chan error, 1)}
 	back.tip.Store(5)
 	if err := open(standby.adminRounds, back); err != nil {
@@ -92,15 +105,25 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 	if err := beat(source, first.TaskToken, 1); err != nil {
 		return err
 	}
-	// Stop the real forward reader at a covering ACK. The next heartbeat
-	// persists only on the old owner while the replacement uses checkpoint 1.
-	select {
-	case <-out.done:
-	case <-time.After(12 * time.Second):
-		return fmt.Errorf("missing heartbeat ACK task=%d ack=%d", out.last.Load(), out.ack.Load())
-	}
-	if out.last.Load() <= 0 || out.ack.Load() <= out.last.Load() {
-		return fmt.Errorf("unacknowledged checkpoint")
+	// Either disconnect after checkpoint 1 or hold checkpoint 2 on the live stream.
+	if out.lag != nil {
+		if err := awaitRestoreFor(ctx, 12*time.Second, "checkpoint 1 acknowledged", func(context.Context) error {
+			if out.startID.Load() <= 0 || out.startAck.Load() <= out.startID.Load() {
+				return fmt.Errorf("missing checkpoint 1 ACK task=%d ack=%d", out.startID.Load(), out.startAck.Load())
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	} else {
+		select {
+		case <-out.done:
+		case <-time.After(12 * time.Second):
+			return fmt.Errorf("missing heartbeat ACK task=%d ack=%d", out.last.Load(), out.ack.Load())
+		}
+		if out.last.Load() <= 0 || out.ack.Load() <= out.last.Load() {
+			return fmt.Errorf("unacknowledged checkpoint")
+		}
 	}
 	if err := recordWorkerEffect(dir, run.RunId, "original"); err != nil {
 		return err
@@ -125,6 +148,19 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 		return err
 	}
 	due := replica.LastHeartbeatUpdateTime.AsTime().Add(attrs.HeartbeatTimeout.AsDuration())
+	if lag := out.lag; lag != nil {
+		select {
+		case held := <-lag.held:
+			if !held.Equal(prior.LastHeartbeatUpdateTime.AsTime()) || !held.After(replica.LastHeartbeatUpdateTime.AsTime()) || out.last.Load() < out.startAck.Load() {
+				return fmt.Errorf("unexpected delayed heartbeat timestamp=%v task=%d ack=%d", held, out.last.Load(), out.startAck.Load())
+			}
+			fmt.Printf("held checkpoint 2 task=%d timestamp=%v\n", out.last.Load(), held)
+		case err := <-out.done:
+			return fmt.Errorf("early heartbeat stream end: %v", err)
+		case <-time.After(8 * time.Second):
+			return fmt.Errorf("checkpoint 2 not observed")
+		}
+	}
 	if err := promoteValidity(ctx, active, standby, clients, name, ns, req.WorkflowId); err != nil {
 		return err
 	}
@@ -165,8 +201,30 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 	if err := beat(target, second.TaskToken, 3); err != nil {
 		return err
 	}
-	if _, err := check(target, 2, 3); err != nil {
+	progress, err := check(target, 2, 3)
+	if err != nil {
 		return err
+	}
+	if lag := out.lag; lag != nil {
+		if out.ack.Load() != 0 || !progress.LastHeartbeatUpdateTime.AsTime().After(prior.LastHeartbeatUpdateTime.AsTime()) {
+			return fmt.Errorf("replacement progress did not precede delayed ACK")
+		}
+		close(lag.release)
+		select {
+		case err := <-out.done:
+			if out.ack.Load() <= out.last.Load() {
+				return fmt.Errorf("delayed heartbeat unacknowledged: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			return fmt.Errorf("missing delayed heartbeat ACK")
+		}
+		if err := reject(target, codes.NotFound); err != nil {
+			return err
+		}
+		if got, err := check(target, 2, 3); err != nil || !proto.Equal(got, progress) {
+			return fmt.Errorf("delayed heartbeat changed replacement: %v %v", got, err)
+		}
+		fmt.Printf("checkpoint 2 acknowledged at %d, replacement checkpoint 3 unchanged\n", out.ack.Load())
 	}
 	if err := complete(target, second.TaskToken, 3); err != nil {
 		return err

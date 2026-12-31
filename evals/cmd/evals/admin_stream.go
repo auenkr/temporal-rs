@@ -36,6 +36,7 @@ type adminRound struct {
 	version     int64
 	timerClose  int64
 	checkpoint  bool
+	lag         *heartbeatLag
 	tip         atomic.Int64
 	stopAtStart bool
 	startEvent  *history.HistoryEvent
@@ -176,7 +177,30 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 		}
 		for _, task := range resp.GetMessages().GetReplicationTasks() {
 			if beat := task.GetSyncActivityTaskAttributes(); r.checkpoint && beat.GetWorkflowId() == r.workflow && beat.GetDetails() != nil {
-				r.last.Store(task.SourceTaskId)
+				if r.lag == nil {
+					r.last.Store(task.SourceTaskId)
+				} else {
+					run := r.lag.run.Load()
+					if run == nil || beat.RunId != run.RunId || beat.Version != 1 || beat.Attempt != 1 || beat.ScheduledEventId != 5 || beat.StartedEventId == 0 || beat.LastHeartbeatTime == nil {
+						return fmt.Errorf("unexpected heartbeat task: %v", beat)
+					}
+					switch {
+					case proto.Equal(beat.Details, activityBeat(run, 1)):
+						r.startID.CompareAndSwap(0, task.SourceTaskId)
+					case proto.Equal(beat.Details, activityBeat(run, 2)):
+						if r.last.Load() == 0 {
+							r.last.Store(task.SourceTaskId)
+							r.lag.held <- beat.LastHeartbeatTime.AsTime()
+							select {
+							case <-r.lag.release:
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						}
+					default:
+						return fmt.Errorf("unexpected checkpoint: %v", beat.Details)
+					}
+				}
 			}
 			a := task.GetHistoryTaskAttributes()
 			if a.GetWorkflowId() != r.workflow {
