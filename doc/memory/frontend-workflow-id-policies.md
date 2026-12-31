@@ -236,3 +236,35 @@ port 9233 created the only run, three callers joined it, all four updates
 were accepted and completed with isolated outcomes, and four running plus
 four closed replays matched. This controlled result does not change the
 two Go wins in unrestricted run 53003976252.
+
+## Update-with-Start validation and partial failure
+
+Set `EVALS_MIXED_HELD_UPDATE=true` and `EVALS_UPDATE_VALIDATION=true`
+in the PostgreSQL terminal business-ID matrix. Each History implementation
+runs two cases with different initial Frontends. Keep the start request
+ID, update ID and FAIL conflict policy fixed across each case.
+
+* An empty update name fails during Frontend conversion. Require outer
+  InvalidArgument with MultiOperationExecutionFailure, an Aborted start
+  with MultiOperationExecutionAborted detail, and InvalidArgument on the
+  update. Retry through the opposite listener and compare the entire gRPC
+  status. Query executions and current_executions after each attempt using
+  the fresh random workflow ID to detect any partial start.
+* Fix only the name. The SDK worker now validates the negative payload
+  after the workflow starts. Go's workflow/update/status.go represents
+  rejection as a COMPLETED stage with a failed outcome. The registry
+  removes rejected updates. Check initial and opposite-listener rejection,
+  the running workflow, and absence of accepted or completed update events.
+* Correct the argument to 7 under the same IDs. Then restore the original
+  negative argument for running and closed replay. Check a workflow result
+  of 7, only one linked acceptance and completion, and one completed SQL
+  run with the original start request ID.
+
+[Focused run 53007173249](https://github.com/auenkr/temporal-rs/actions/runs/53007173249)
+used verification commit `b9a320bd5` targeting `733ccd241`. Pinned Go
+History 164127678901 and Rust History 164127678610 passed both Frontend
+directions. Malformed requests left zero rows. Both worker rejections
+left one running workflow eligible for a corrected same-ID update, which
+completed once and replayed successfully in both states. No production
+change was indicated. This checks sequential validation and correction,
+without injecting transaction or transport failures.
