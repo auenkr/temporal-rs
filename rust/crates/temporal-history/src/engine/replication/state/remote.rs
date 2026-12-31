@@ -369,7 +369,8 @@ impl RootBatch {
                 if request.event_type() == EventType::WorkflowExecutionSignaled
                     || (status == WorkflowExecutionStatus::Canceled
                         && last == 6
-                        && request.event_id == 3) =>
+                        && request.event_id == 3
+                        && request.event_type() == EventType::WorkflowExecutionCancelRequested) =>
             {
                 Self::task_input(request, status)?;
                 let scheduled = match self {
@@ -2387,6 +2388,21 @@ mod tests {
         assert!(check("", None, status).is_err());
         assert!(check("input", Some(WorkflowExecution::default()), status).is_err());
         assert!(check("input", None, WorkflowExecutionStatus::Canceled).is_err());
+    }
+
+    #[test]
+    fn canceled_signal_sender_starts_task_before_initiation() {
+        let start = event(
+            3,
+            WorkflowTaskStartedEventAttributes {
+                scheduled_event_id: 2,
+                ..Default::default()
+            },
+        );
+        let phase = RootBatch::TaskStart
+            .validate(&[start], WorkflowExecutionStatus::Canceled, 6, "")
+            .unwrap();
+        assert_eq!(phase, RootBatch::TaskCompletion);
     }
 
     #[test]
