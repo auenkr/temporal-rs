@@ -1,5 +1,7 @@
 name: Seed replication consumer replay
 on:
+  push:
+    branches: [t3/appointy-worker-migration-providers]
   workflow_dispatch:
 permissions:
   contents: read
@@ -47,7 +49,7 @@ jobs:
           test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           git rev-parse HEAD > "$RESULTS/revision"
           git -C ../go rev-parse HEAD > "$RESULTS/pin"
-          gofmt -w ../evals/worker/testdata/seed_{processor,matching}_test.go
+          gofmt -w ../evals/worker/testdata/seed_{admin,processor,matching}_test.go
           rustfmt --edition 2024 crates/temporal-worker/src/replicator/tests.rs
           git diff -- crates ../evals > "$RESULTS/format.patch"
       - name: Capture pinned Go Worker requests and build peers
@@ -55,8 +57,10 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           cd go
+          cp ../evals/worker/testdata/seed_admin_test.go service/frontend/
+          go test -count=1 -v -run '^TestSeedAdminTranscript$' ./service/frontend
           cp ../evals/worker/testdata/seed_processor_test.go service/worker/replicator/
-          go test -count=1 -v -run '^TestSeedProcessorReplay$' ./service/worker/replicator
+          go test -count=1 -v -run '^TestSeed(Processor|Batch)Replay$' ./service/worker/replicator
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           cd ../evals
@@ -65,9 +69,14 @@ jobs:
       - name: Capture Rust Worker requests and build Matching
         working-directory: rust
         run: |
-          cargo test --locked -p temporal-worker --lib -- --ignored replicator::tests::seed_processor_replay
+          cargo test --locked -p temporal-worker --lib -- --ignored replicator::tests::seed_
           for id in {6..10} {21..26}; do
             cmp "$RESULTS/go-$id.pb" "$RESULTS/rust-$id.pb"
+          done
+          for mode in mid boundary; do
+            for index in {0..8}; do
+              cmp "$RESULTS/go-$mode-$index.pb" "$RESULTS/rust-$mode-$index.pb"
+            done
           done
           cargo build --locked -p temporal-server
       - name: Replay captured requests into disposable Matching owners
@@ -81,7 +90,7 @@ jobs:
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/replay.test -test.v -test.run '^TestSeedMatchingReplay$' 2>&1 | tee "$RESULTS/live.log"
-            test "$(wc -l < "$RESULTS/trace")" = 11
+            test "$(wc -l < "$RESULTS/trace")" = 47
             cat "$RESULTS/trace"
           done
           diff -u "$root/go/trace" "$root/rust/trace"

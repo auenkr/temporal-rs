@@ -99,6 +99,8 @@ impl AdminService for Source {
 
 #[derive(Default)]
 struct Matching {
+    stop_at_e: AtomicBool,
+    reached_e: tokio::sync::Notify,
     fails: AtomicBool,
     requests: Mutex<Vec<ApplyTaskQueueUserDataReplicationEventRequest>>,
 }
@@ -109,6 +111,10 @@ impl MatchingService for Matching {
         &self,
         request: Request<ApplyTaskQueueUserDataReplicationEventRequest>,
     ) -> Result<Response<ApplyTaskQueueUserDataReplicationEventResponse>, Status> {
+        if self.stop_at_e.load(Ordering::SeqCst) && request.get_ref().task_queue == "migration-seed-e" {
+            self.reached_e.notify_one();
+            return std::future::pending().await;
+        }
         self.requests.lock().unwrap().push(request.into_inner());
         if self.fails.load(Ordering::SeqCst) {
             return Err(Status::unavailable("no matching host"));
@@ -487,6 +493,67 @@ async fn seed_processor_replay() {
                 request.encode_to_vec(),
             )
             .unwrap();
+        }
+    }
+}
+
+struct SeedTranscript {
+    mode: &'static str,
+    step: std::sync::atomic::AtomicUsize,
+    dir: std::path::PathBuf,
+}
+
+#[async_trait]
+impl AdminService for SeedTranscript {
+    async fn get_namespace_replication_messages(&self, request: Request<GetNamespaceReplicationMessagesRequest>) -> Result<Response<GetNamespaceReplicationMessagesResponse>,Status> {
+        use prost::Message;
+        let step=self.step.fetch_add(1,Ordering::SeqCst);
+        let read=|suffix:&str| std::fs::read(self.dir.join(format!("{}-{step}-{suffix}.pb",self.mode))).unwrap();
+        let want=GetNamespaceReplicationMessagesRequest::decode(read("request").as_slice()).unwrap();
+        assert_eq!(request.into_inner(),want);
+        Ok(Response::new(GetNamespaceReplicationMessagesResponse::decode(read("response").as_slice()).unwrap()))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go Admin transcript from seed replay Actions"]
+async fn seed_batch_replay() {
+    use prost::Message;
+    let dir=std::path::PathBuf::from(std::env::var_os("RESULTS").unwrap());
+    for mode in ["mid","boundary"] {
+        let (standby,deps)=standby(mode,"local").await;
+        standby.source.push_namespace(ID,"one");
+        let mut setup=standby.processor(deps);
+        setup.poll().await;
+        let admin=Arc::new(SeedTranscript{mode,step:Default::default(),dir:dir.clone()});
+        let fresh=||Processor::new(setup.dependencies.clone(),"active".into(),admin.clone());
+        let mut first=fresh();
+        if mode=="mid" {
+            standby.matching.stop_at_e.store(true,Ordering::SeqCst);
+            tokio::select! {
+                ()=first.poll()=>panic!("batch returned before interruption"),
+                ()=standby.matching.reached_e.notified()=>{}
+            }
+            standby.matching.stop_at_e.store(false,Ordering::SeqCst);
+            assert_eq!(first.cursor,-1);
+        } else {
+            first.poll().await;
+            assert_eq!(first.cursor,9);
+        }
+        drop(first);
+        assert_eq!(admin.step.load(Ordering::SeqCst),1);
+        assert_eq!(standby.matching.requests.lock().unwrap().len(),4);
+        let mut restart=fresh();
+        restart.poll().await;
+        assert_eq!(restart.cursor,10);
+        assert_eq!(standby.matching.requests.lock().unwrap().len(),9);
+        restart.poll().await;
+        fresh().poll().await;
+        assert_eq!(admin.step.load(Ordering::SeqCst),4);
+        let requests=standby.matching.requests.lock().unwrap();
+        assert_eq!(requests.len(),9);
+        for (index,request) in requests.iter().enumerate(){
+            std::fs::write(dir.join(format!("rust-{mode}-{index}.pb")),request.encode_to_vec()).unwrap();
         }
     }
 }

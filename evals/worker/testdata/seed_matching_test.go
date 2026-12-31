@@ -60,7 +60,8 @@ func TestSeedMatchingReplay(t *testing.T) {
 	for _, run := range []struct {
 		order string
 		first int
-	}{{"abcde", 6}, {"abcdde", 21}} {
+        mode,starter string
+	}{{"abcde", 6,"",""}, {"abcdde", 21,"",""},{"abcdabcde",0,"mid","go"},{"abcdabcde",0,"mid","rust"},{"abcdabcde",0,"boundary","go"},{"abcdabcde",0,"boundary","rust"}} {
 		ns := "evals-migration-" + uuid.NewString()
 		_, err = cli.WorkflowService().RegisterNamespace(ctx, &ws.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
 		require.NoError(t, err)
@@ -74,7 +75,13 @@ func TestSeedMatchingReplay(t *testing.T) {
 		}, 45*time.Second, 200*time.Millisecond)
 		versions := map[string]int64{}
 		for step, ch := range run.order {
-			raw, err := os.ReadFile(filepath.Join(filepath.Dir(dir), fmt.Sprintf("%s-%d.pb", kind, run.first+step)))
+			file:=fmt.Sprintf("%s-%d.pb", kind, run.first+step)
+            if run.mode!=""{
+                owner:=run.starter
+                if step>=4{owner=map[string]string{"go":"rust","rust":"go"}[owner]}
+                file=fmt.Sprintf("%s-%s-%d.pb",owner,run.mode,step)
+            }
+            raw,err:=os.ReadFile(filepath.Join(filepath.Dir(dir),file))
 			require.NoError(t, err)
 			req := new(m.ApplyTaskQueueUserDataReplicationEventRequest)
 			require.NoError(t, proto.Unmarshal(raw, req))
@@ -95,7 +102,7 @@ func TestSeedMatchingReplay(t *testing.T) {
 			require.NoError(t, db.QueryRow(ctx, "SELECT version,data FROM task_queue_user_data WHERE namespace_id=$1 AND task_queue_name=$2", key[:], q).Scan(&version, &data))
 			stored := new(p.TaskQueueUserData)
 			require.NoError(t, proto.Unmarshal(data, stored))
-			_, err = fmt.Fprintf(trace, "%s %d %s sql=%d cache=%d clock=%d/%d/%d\n", run.order, step, q, version, got.GetUserData().GetVersion(), stored.GetClock().GetWallClock(), stored.GetClock().GetVersion(), stored.GetClock().GetClusterId())
+			_, err = fmt.Fprintf(trace, "%s %d %s sql=%d cache=%d clock=%d/%d/%d\n", run.mode+"-"+run.starter+"-"+run.order, step, q, version, got.GetUserData().GetVersion(), stored.GetClock().GetWallClock(), stored.GetClock().GetVersion(), stored.GetClock().GetClusterId())
 			require.NoError(t, err)
 			require.Equal(t, versions[q], version)
 			require.Equal(t, version, got.GetUserData().GetVersion())
