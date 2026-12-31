@@ -319,7 +319,9 @@ impl RootBatch {
             }
             (Self::TaskStart | Self::InputReceived(_), [request])
                 if request.event_type() == EventType::WorkflowExecutionSignaled
-                    || (last == 6 && request.event_id == 3) =>
+                    || (status == WorkflowExecutionStatus::Canceled
+                        && last == 6
+                        && request.event_id == 3) =>
             {
                 Self::task_input(request, status)?;
                 let scheduled = match self {
@@ -2087,6 +2089,64 @@ mod tests {
         assert!(check(timeout, "", "next").is_err());
         assert!(check(no_policy, "next", "").is_err());
         assert!(check(no_policy, "", "next").is_err());
+    }
+
+    #[test]
+    fn outgoing_signal_requires_a_distinct_target_and_matching_completion() {
+        let start = event(
+            3,
+            WorkflowTaskStartedEventAttributes {
+                scheduled_event_id: 2,
+                ..Default::default()
+            },
+        );
+        let phase = RootBatch::TaskStart
+            .validate(&[start], WorkflowExecutionStatus::Completed, 6, "")
+            .unwrap();
+        let info = WorkflowExecutionInfo {
+            workflow_id: "sender".into(),
+            namespace_id: "ns".into(),
+            ..Default::default()
+        };
+        let check = |target: &str, namespace: &str, completion| {
+            let batch = [
+                event(
+                    4,
+                    WorkflowTaskCompletedEventAttributes {
+                        scheduled_event_id: 2,
+                        started_event_id: 3,
+                        ..Default::default()
+                    },
+                ),
+                event(
+                    5,
+                    SignalExternalWorkflowExecutionInitiatedEventAttributes {
+                        workflow_task_completed_event_id: completion,
+                        namespace_id: "ns".into(),
+                        namespace: namespace.into(),
+                        signal_name: "input".into(),
+                        workflow_execution: Some(WorkflowExecution {
+                            workflow_id: target.into(),
+                            run_id: "b1817301-6884-4ed5-95a8-e267c9b60218".into(),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                event(
+                    6,
+                    WorkflowExecutionCompletedEventAttributes {
+                        workflow_task_completed_event_id: 4,
+                        ..Default::default()
+                    },
+                ),
+            ];
+            phase.outgoing_close(&batch, &info, "local")
+        };
+        let valid = check("target", "local", 4).unwrap();
+        assert_eq!(valid, RootBatch::OutgoingClosed);
+        assert!(check("sender", "local", 4).is_err());
+        assert!(check("target", "other", 4).is_err());
+        assert!(check("target", "local", 3).is_err());
     }
 
     #[test]
