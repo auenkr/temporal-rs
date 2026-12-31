@@ -114,7 +114,32 @@ failure retained armed rows. Rust rejected cross-run row substitutions.
 No audit observed standby user timer, activity timer or activity transfer
 inserts.
 
-Linked support requires one pending timer. Combined policies require a
-finite limit above one (tested with two) and no non-retryable type list.
+## Unlimited cron retries and non-retryable type lists
+
+Dispatch `history-state-backfill.yml` with `cancellation=timer-extended`.
+Pinned Go checks retryability before exhaustion. A zero maximum with a
+policy means unlimited retries, not a missing policy. The unlimited failure
+and timeout fixtures explicitly cancel attempts two through four under a
+one-minute execution deadline. Success or a listed failure after a retry
+instead resumes cron at attempt one. No fixture waits for exhaustion of
+an unlimited policy.
+
+With a finite two-attempt policy, `CronFailure` and
+`TemporalTimeout:StartToClose` skip retry and retain a cron successor.
+The matching application failure also wins on the last allowed attempt.
+The controls `cronfailure`, `TemporalTimeout:Heartbeat` and
+`TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE` permit retry and exhaustion.
+Compare the complete ordered type list, backoff, intervals and attempt
+against each run's start event, not just the original policy.
+
+[Focused run 52903643016](https://github.com/auenkr/temporal-rs/actions/runs/52903643016)
+at `04f57ae7e` passed 26 Rust tests and eight cases across all four peer
+pairs. Duplicate and stale deliveries preserved ownership, history and
+run-specific timer rows. Rust rejected cross-run substitutions. All 32
+standby audits saw zero user timer, activity timer or activity transfer
+inserts.
+
+Linked support requires one pending timer. Combined policies permit zero
+or limits above one; negative limits and limit one remain guarded here.
 Children, running workflows, mixed pending operations and linked fire/cancel
 sequences remain outside this path.
