@@ -110,7 +110,9 @@ impl ExecutionRow<'_> {
         let (check, expected) = match self.db_record_version {
             0 => ("next_event_id = ?", condition),
             i64::MIN => match tx.dialect() {
-                super::db::Dialect::Postgres => ("db_record_version = CAST(? AS BIGINT) - 1", i64::MIN),
+                super::db::Dialect::Postgres => {
+                    ("db_record_version = CAST(? AS BIGINT) - 1", i64::MIN)
+                }
                 _ => ("db_record_version = ? - 1", i64::MIN),
             },
             version => ("db_record_version = ?", version - 1),

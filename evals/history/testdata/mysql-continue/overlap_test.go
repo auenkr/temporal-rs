@@ -17,16 +17,16 @@ import (
 // new-branch history transaction normally before pausing this transaction.
 type gatedDB struct {
 	sqlplugin.DB
-	gate    int32
-	loseAck bool
+	gate        int32
+	loseAck     bool
 	abortCommit bool
 }
 
 type gatedTx struct {
 	sqlplugin.Tx
-	shard   int32
-	gate    int32
-	loseAck bool
+	shard       int32
+	gate        int32
+	loseAck     bool
 	abortCommit bool
 }
 

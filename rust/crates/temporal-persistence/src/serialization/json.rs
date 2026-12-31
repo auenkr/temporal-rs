@@ -25,10 +25,11 @@ fn descriptor<T: Name>() -> Result<MessageDescriptor> {
 /// Fails for unknown fields unless they are to be discarded.
 pub fn decode<T: Message + Default + Name>(data: &[u8], discard_unknown: bool) -> Result<T> {
     let result = decode_strict(data, discard_unknown);
-    if result.is_err() && T::full_name() == crate::wire::WorkflowExecutionState::full_name() {
-        if let Some(normalized) = workflow_aliases::normalize(data) {
-            return decode_strict(&normalized, discard_unknown);
-        }
+    if result.is_err()
+        && T::full_name() == crate::wire::WorkflowExecutionState::full_name()
+        && let Some(normalized) = workflow_aliases::normalize(data)
+    {
+        return decode_strict(&normalized, discard_unknown);
     }
     result
 }

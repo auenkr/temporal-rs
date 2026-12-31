@@ -51,9 +51,8 @@ impl WorkflowApi {
             .map_err(|_| Error::invalid_argument("Invalid NextPageToken."))?;
         let continuation = !req.next_page_token.is_empty();
         // An exhausted long poll refreshes mutable state separately in Go.
-        let refresh = req.wait_new_event
-            && token.is_workflow_running
-            && token.persistence_token.is_empty();
+        let refresh =
+            req.wait_new_event && token.is_workflow_running && token.persistence_token.is_empty();
         let validate_branch = continuation
             && !refresh
             && keys::ENABLE_PAGINATION_TOKEN_BRANCH_VALIDATION

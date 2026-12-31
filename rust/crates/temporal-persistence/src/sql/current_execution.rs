@@ -325,7 +325,9 @@ impl CurrentKey {
     /// Deletes the record if it still points to the run.
     pub async fn delete(&self, db: &Db, run_id: Vec<u8>) -> Result<()> {
         // DeleteCurrentWorkflowExecution propagates the plugin validation error directly.
-        let table = self.table().map_err(|e| PersistenceError::Internal(e.to_string()))?;
+        let table = self
+            .table()
+            .map_err(|e| PersistenceError::Internal(e.to_string()))?;
         let sql = format!(
             "DELETE FROM {} WHERE {} AND run_id = ?",
             table.name, table.filter

@@ -352,7 +352,11 @@ fn continue_fixture(
     shard_id: i32,
     range_id: i64,
     index: i32,
-) -> (WorkflowKeyRequest, CreateWorkflowExecutionRequest, UpdateWorkflowExecutionRequest) {
+) -> (
+    WorkflowKeyRequest,
+    CreateWorkflowExecutionRequest,
+    UpdateWorkflowExecutionRequest,
+) {
     let id = |value| Uuid::from_u128(100 * index as u128 + value).to_string();
     let key = WorkflowKeyRequest {
         shard_id,
@@ -441,7 +445,12 @@ async fn check_continue(
     retry: bool,
 ) {
     let (key, mut request) = seed_continue(store, shard_id, 10, 0).await;
-    let successor = request.new_workflow_snapshot.as_ref().unwrap().run_id.clone();
+    let successor = request
+        .new_workflow_snapshot
+        .as_ref()
+        .unwrap()
+        .run_id
+        .clone();
     if !takeover {
         request.update_workflow_mutation.db_record_version = 3;
     }
@@ -449,7 +458,14 @@ async fn check_continue(
         let mut counts = vec![];
         for table in ["executions", "history_node", "history_tree"] {
             let sql = format!("SELECT shard_id FROM {table} WHERE shard_id=?");
-            counts.push(store.db.query(&sql, vec![shard_id.into()]).await.unwrap().len());
+            counts.push(
+                store
+                    .db
+                    .query(&sql, vec![shard_id.into()])
+                    .await
+                    .unwrap()
+                    .len(),
+            );
         }
         counts
     };
@@ -466,7 +482,9 @@ async fn check_continue(
     }
     let write = async |request: &UpdateWorkflowExecutionRequest| {
         if guarded {
-            store.update_workflow_execution_guarded(request, &|| Ok(())).await
+            store
+                .update_workflow_execution_guarded(request, &|| Ok(()))
+                .await
         } else {
             store.update_workflow_execution(request).await
         }
@@ -475,17 +493,26 @@ async fn check_continue(
         let dir = std::path::PathBuf::from(std::env::var_os("CONTINUE_GATE").unwrap());
         let gate = dir.join(shard_id.to_string());
         request.update_workflow_mutation.db_record_version = 2;
-        COMMIT_GATE.scope(gate.clone(), write(&request)).await.unwrap();
+        COMMIT_GATE
+            .scope(gate.clone(), write(&request))
+            .await
+            .unwrap();
         wait_for_gate(&gate.with_extension("taken")).await;
         assert_eq!(counts().await, [2, 2, 1]);
-        assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, successor);
+        assert_eq!(
+            store.get_current_execution(&key).await.unwrap().run_id,
+            successor
+        );
         // Only the new owner may advance the successor.
         let next = request.new_workflow_snapshot.take().unwrap();
         request.update_workflow_new_events.clear();
         request.new_workflow_new_events.clear();
         request.update_workflow_mutation.run_id = next.run_id;
         request.update_workflow_mutation.execution_state = next.execution_state;
-        assert!(matches!(write(&request).await, Err(PersistenceError::ShardOwnershipLost { .. })));
+        assert!(matches!(
+            write(&request).await,
+            Err(PersistenceError::ShardOwnershipLost { .. })
+        ));
         request.range_id = 11;
         write(&request).await.unwrap();
         std::fs::write(gate.with_extension("done"), []).unwrap();
@@ -500,7 +527,10 @@ async fn check_continue(
         ),
         "{error:?}"
     );
-    assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, key.run_id);
+    assert_eq!(
+        store.get_current_execution(&key).await.unwrap().run_id,
+        key.run_id
+    );
     assert_eq!(store.get_workflow_execution(&key).await.unwrap(), before);
     assert_eq!(counts().await, if guarded { [1, 0, 0] } else { [1, 2, 1] });
     if retry {
@@ -510,8 +540,18 @@ async fn check_continue(
         }
         write(&request).await.unwrap();
         assert_eq!(counts().await, [2, 2, 1]);
-        assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, successor);
-        assert_eq!(store.get_workflow_execution(&key).await.unwrap().db_record_version, 2);
+        assert_eq!(
+            store.get_current_execution(&key).await.unwrap().run_id,
+            successor
+        );
+        assert_eq!(
+            store
+                .get_workflow_execution(&key)
+                .await
+                .unwrap()
+                .db_record_version,
+            2
+        );
     }
 }
 
@@ -551,13 +591,18 @@ async fn load_writer(
     let signal = |phase: &str| std::fs::write(gate.with_extension(phase), []).unwrap();
     let write = async |req: &UpdateWorkflowExecutionRequest| {
         if shard == 52 {
-            store.update_workflow_execution_guarded(req, &|| Ok(())).await
+            store
+                .update_workflow_execution_guarded(req, &|| Ok(()))
+                .await
         } else {
             store.update_workflow_execution(req).await
         }
     };
     if lane < 2 {
-        COMMIT_GATE.scope(gate.clone(), write(&request)).await.unwrap();
+        COMMIT_GATE
+            .scope(gate.clone(), write(&request))
+            .await
+            .unwrap();
     } else {
         signal("ready");
         wait_for_gate(&gate.with_extension("taken")).await;
@@ -565,7 +610,10 @@ async fn load_writer(
             write(&request).await,
             Err(PersistenceError::ShardOwnershipLost { .. })
         ));
-        assert_eq!(store.get_current_execution(&key).await.unwrap().run_id, key.run_id);
+        assert_eq!(
+            store.get_current_execution(&key).await.unwrap().run_id,
+            key.run_id
+        );
         signal("stale");
         wait_for_gate(&gate.with_extension("retry")).await;
         request.range_id += 1;
@@ -596,7 +644,9 @@ async fn lost_continue_response(store: &SqlExecutionStore, shard: i32) {
         if shard % 2 == 0 {
             store.update_workflow_execution(&request).await
         } else {
-            store.update_workflow_execution_guarded(&request, &|| Ok(())).await
+            store
+                .update_workflow_execution_guarded(&request, &|| Ok(()))
+                .await
         }
     };
     if retry {
@@ -606,15 +656,24 @@ async fn lost_continue_response(store: &SqlExecutionStore, shard: i32) {
         };
         if shard >= 70 {
             assert_eq!(conflict.run_id, Uuid::from_u128(4).to_string());
-            assert_eq!(conflict.first_execution_run_id, Uuid::from_u128(2).to_string());
+            assert_eq!(
+                conflict.first_execution_run_id,
+                Uuid::from_u128(2).to_string()
+            );
             assert_eq!(conflict.last_write_version, 19);
             assert_eq!(conflict.request_ids.len(), 2);
             let start = &conflict.request_ids["latest-start"];
-            assert_eq!(start.event_type, crate::wire::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED);
+            assert_eq!(
+                start.event_type,
+                crate::wire::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
+            );
             assert_eq!(start.event_id, 1);
             assert_eq!(conflict.request_ids["attached"].event_id, 5);
         } else {
-            assert_eq!(conflict.run_id, request.new_workflow_snapshot.unwrap().run_id);
+            assert_eq!(
+                conflict.run_id,
+                request.new_workflow_snapshot.unwrap().run_id
+            );
         }
         assert_eq!(conflict.state, workflow_state::RUNNING);
     } else {
@@ -653,7 +712,11 @@ async fn creation_conflicts(store: &SqlExecutionStore, shard: i32) {
         let error = store.create_workflow_execution(&request).await.unwrap_err();
         results.push(conflict_details(error));
     }
-    std::fs::write(gate.with_extension("json"), serde_json::to_vec(&results).unwrap()).unwrap();
+    std::fs::write(
+        gate.with_extension("json"),
+        serde_json::to_vec(&results).unwrap(),
+    )
+    .unwrap();
     std::fs::write(gate.with_extension("done"), []).unwrap();
 }
 
@@ -661,7 +724,10 @@ async fn creation_conflicts(store: &SqlExecutionStore, shard: i32) {
 #[ignore = "requires disposable PostgreSQL with the pinned Go schema"]
 async fn postgres_creation_conflicts() {
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
-    assert_eq!(std::env::var("RESET_FENCE_STORE").as_deref(), Ok("postgres12"));
+    assert_eq!(
+        std::env::var("RESET_FENCE_STORE").as_deref(),
+        Ok("postgres12")
+    );
     let cfg = Sql {
         plugin_name: "postgres12".into(),
         database_name: "reset_fences".into(),
@@ -687,11 +753,8 @@ fn conflict_details(error: PersistenceError) -> serde_json::Value {
         .request_ids
         .iter()
         .map(|(key, info)| {
-            let value = serde_json::json!([
-                info.event_type,
-                info.event_id,
-                info.buffered_event_position
-            ]);
+            let value =
+                serde_json::json!([info.event_type, info.event_id, info.buffered_event_position]);
             (key.clone(), value)
         })
         .collect();
@@ -760,7 +823,10 @@ async fn stale_writes(store: &SqlExecutionStore, dir: std::path::PathBuf) {
                 assert_eq!(decoded.state, workflow_state::RUNNING);
                 assert_eq!(decoded.status, temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::ContinuedAsNew as i32);
                 assert_eq!(decoded.create_request_id, "Running");
-                assert_eq!(decoded.request_ids["WorkflowExecutionSignaled"].event_id, 17);
+                assert_eq!(
+                    decoded.request_ids["WorkflowExecutionSignaled"].event_id,
+                    17
+                );
             }
         }
         let (_, _, mut update) = continue_fixture(shard, 10, 0);
@@ -780,18 +846,26 @@ async fn stale_writes(store: &SqlExecutionStore, dir: std::path::PathBuf) {
         let mut results = Vec::new();
         let outcome = |error| {
             if shard == 98 {
-                assert!(matches!(error, PersistenceError::Unavailable(_)), "{error:?}");
+                assert!(
+                    matches!(error, PersistenceError::Unavailable(_)),
+                    "{error:?}"
+                );
                 serde_json::json!("Unavailable")
             } else {
                 conflict_details(error)
             }
         };
-        for mode in [UpdateWorkflowMode::UpdateCurrent, UpdateWorkflowMode::BypassCurrent] {
+        for mode in [
+            UpdateWorkflowMode::UpdateCurrent,
+            UpdateWorkflowMode::BypassCurrent,
+        ] {
             update.mode = mode;
             if mode == UpdateWorkflowMode::BypassCurrent {
                 update.update_workflow_mutation = current.clone();
             }
-            results.push(outcome(store.update_workflow_execution(&update).await.unwrap_err()));
+            results.push(outcome(
+                store.update_workflow_execution(&update).await.unwrap_err(),
+            ));
         }
         // Without an explicit mutation the reset run must be current. With
         // one, its run ID takes precedence even when reset matches the pointer.
@@ -813,10 +887,17 @@ async fn stale_writes(store: &SqlExecutionStore, dir: std::path::PathBuf) {
                 current_workflow_mutation: mutation,
                 current_workflow_new_events: vec![],
             };
-            let error = store.conflict_resolve_workflow_execution(&request).await.unwrap_err();
+            let error = store
+                .conflict_resolve_workflow_execution(&request)
+                .await
+                .unwrap_err();
             results.push(outcome(error));
         }
-        std::fs::write(gate.with_extension("json"), serde_json::to_vec(&results).unwrap()).unwrap();
+        std::fs::write(
+            gate.with_extension("json"),
+            serde_json::to_vec(&results).unwrap(),
+        )
+        .unwrap();
         std::fs::write(gate.with_extension("done"), []).unwrap();
     }
 }
@@ -902,19 +983,28 @@ async fn sql_conflict_rollback() {
             let gate = dir.join((shard + step as i32).to_string());
             wait_for_gate(&gate.with_extension("start")).await;
             request.update_workflow_mutation.db_record_version = if shard >= 140 {
-                let stored = store.get_workflow_execution(&key).await.unwrap().db_record_version;
+                let stored = store
+                    .get_workflow_execution(&key)
+                    .await
+                    .unwrap()
+                    .db_record_version;
                 assert_eq!(stored, i64::MAX);
                 stored.wrapping_add(1)
             } else {
                 version
             };
             let result = if shard == 130 || shard == 160 {
-                store.update_workflow_execution_guarded(&request, &|| Ok(())).await
+                store
+                    .update_workflow_execution_guarded(&request, &|| Ok(()))
+                    .await
             } else {
                 store.update_workflow_execution(&request).await
             };
             if shard >= 140 || step == 0 {
-                assert!(matches!(result, Err(PersistenceError::Unavailable(_))), "{result:?}");
+                assert!(
+                    matches!(result, Err(PersistenceError::Unavailable(_))),
+                    "{result:?}"
+                );
             } else {
                 result.unwrap();
             }
@@ -931,7 +1021,9 @@ async fn sql_conflict_rollback() {
             request.new_workflow_new_events.clear();
         }
         let mutation = &mut request.update_workflow_mutation;
-        mutation.upsert_signal_requested_ids.insert("recovered".into());
+        mutation
+            .upsert_signal_requested_ids
+            .insert("recovered".into());
         mutation.tasks = task(42);
         let update = store.update_workflow_execution(&request);
         if retry {
@@ -954,7 +1046,9 @@ async fn sql_conflict_rollback() {
         request.new_workflow_new_events.clear();
         let mutation = &mut request.update_workflow_mutation;
         mutation.execution_state = create.new_workflow_snapshot.execution_state;
-        mutation.upsert_signal_requested_ids.insert("recovered".into());
+        mutation
+            .upsert_signal_requested_ids
+            .insert("recovered".into());
         mutation.tasks = task(42);
         let update = store.update_workflow_execution(&request);
         if retry {
@@ -963,7 +1057,8 @@ async fn sql_conflict_rollback() {
                 msg,
                 next_event_id,
                 db_record_version,
-            } = error else {
+            } = error
+            else {
                 panic!("unexpected lost reply replay: {error:?}");
             };
             let actual = serde_json::json!([msg, next_event_id, db_record_version]);
@@ -992,7 +1087,10 @@ async fn sql_conflict_rollback() {
         match step {
             0 => {
                 key.archetype_id = UNSPECIFIED_ARCHETYPE_ID;
-                let error = store.delete_current_workflow_execution(&key).await.unwrap_err();
+                let error = store
+                    .delete_current_workflow_execution(&key)
+                    .await
+                    .unwrap_err();
                 assert_eq!(error.go_type_name(), "serviceerror.Internal");
                 assert_eq!(error.to_string(), "ArchetypeID not specified");
             }

@@ -700,7 +700,10 @@ impl Tx<'_> {
                 #[cfg(test)]
                 if op == "UpdateWorkflowExecution" {
                     super::reset_signal_tests::before_continue_commit().await;
-                    if super::reset_signal_tests::ABORT_UPDATE_COMMIT.try_with(|_| ()).is_ok() {
+                    if super::reset_signal_tests::ABORT_UPDATE_COMMIT
+                        .try_with(|_| ())
+                        .is_ok()
+                    {
                         self.rollback().await.unwrap();
                         return Err(convert_sql_error(
                             op,
