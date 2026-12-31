@@ -15,7 +15,8 @@ use temporal_proto::temporal::api::history::v1::{
     TimerFiredEventAttributes, TimerStartedEventAttributes,
     WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionCanceledEventAttributes,
     WorkflowExecutionSignaledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
-    WorkflowExecutionTimedOutEventAttributes, WorkflowTaskCompletedEventAttributes,
+    WorkflowExecutionTimedOutEventAttributes, WorkflowExecutionUpdateAcceptedEventAttributes,
+    WorkflowExecutionUpdateCompletedEventAttributes, WorkflowTaskCompletedEventAttributes,
     WorkflowTaskFailedEventAttributes, WorkflowTaskScheduledEventAttributes,
     WorkflowTaskStartedEventAttributes,
 };
@@ -122,6 +123,46 @@ impl RootBatch {
             return Err(Error::unavailable("unexpected snapshot task chain"));
         }
         Ok(())
+    }
+
+    fn completed_update(batch: &[Stored<HistoryEvent>]) -> Result<Self> {
+        let invalid = || Error::invalid_argument("invalid snapshot update chain");
+        let [done, accepted, completed, close] = batch else {
+            return Err(invalid());
+        };
+        if done.event_id != 4
+            || done.event_type() != EventType::WorkflowTaskCompleted
+            || accepted.event_type() != EventType::WorkflowExecutionUpdateAccepted
+            || completed.event_type() != EventType::WorkflowExecutionUpdateCompleted
+            || close.event_type() != EventType::WorkflowExecutionCompleted
+        {
+            return Err(invalid());
+        }
+        Self::TaskCompletion.check_completion(done)?;
+        let acceptance = WorkflowExecutionUpdateAcceptedEventAttributes::of(accepted)?;
+        let request = acceptance.accepted_request.as_ref().ok_or_else(invalid)?;
+        let meta = request.meta.as_ref().ok_or_else(invalid)?;
+        let input = request.input.as_ref().ok_or_else(invalid)?;
+        let result = WorkflowExecutionUpdateCompletedEventAttributes::of(completed)?;
+        let outcome = result.outcome.as_ref().ok_or_else(invalid)?;
+        let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
+        if meta.update_id.is_empty()
+            || meta.update_id != acceptance.protocol_instance_id
+            || acceptance.accepted_request_message_id.is_empty()
+            || acceptance.accepted_request_sequencing_event_id != 2
+            || input.name.is_empty()
+            || !request.completion_callbacks.is_empty()
+            || !request.request_id.is_empty()
+            || request.propagated_nexus_serialization_context.is_some()
+            || result.accepted_event_id != accepted.event_id
+            || result.meta != request.meta
+            || outcome.value.is_none()
+            || end.workflow_task_completed_event_id != done.event_id
+            || !end.new_execution_run_id.is_empty()
+        {
+            return Err(invalid());
+        }
+        Ok(Self::Closed)
     }
 
     fn outgoing_signal(
@@ -1416,7 +1457,39 @@ impl WorkflowApi {
             && (cron_cancel || retry_cancel || (!info.has_retry_policy && info.attempt == 1))
             && matches!(last.event_id, 5 | 6 | 9)
             && info.cancel_requested == (last.event_id != 5);
+        let update = !info.update_infos.is_empty() || info.update_count != 0;
+        if update {
+            if fork
+                || chain
+                || scheduled
+                || child
+                || pending_work
+                || outgoing.is_some()
+                || info.has_retry_policy
+                || info.attempt != 1
+                || info.cancel_requested
+                || info.signal_count != 0
+                || info.activity_count != 0
+                || info.user_timer_count != 0
+                || info.child_execution_count != 0
+                || !snapshot.signal_requested_ids.is_empty()
+                || status != WorkflowExecutionStatus::Completed
+                || last.event_id != 7
+            {
+                return Err(Error::NotPorted("unsupported update snapshot"));
+            }
+            if info.update_count != 1
+                || info.update_infos.len() != 1
+                || info.root_workflow_id != info.workflow_id
+                || info.root_run_id != execution.run_id
+                || !info.parent_run_id.is_empty()
+                || !info.parent_namespace_id.is_empty()
+            {
+                return Err(Error::invalid_argument("invalid snapshot update evidence"));
+            }
+        }
         match execution.status() {
+            _ if update => {}
             _ if signaled || outgoing.is_some() || pending_work => {}
             WorkflowExecutionStatus::Terminated if !successor && last.event_id == 3 => {}
             WorkflowExecutionStatus::Terminated
@@ -1492,7 +1565,6 @@ impl WorkflowApi {
             || info.base_execution_info.is_some()
             || info.time_skipping_info.is_some()
             || !info.sub_state_machines_by_type.is_empty()
-            || !info.update_infos.is_empty()
             || !snapshot.buffered_events.is_empty()
             || !snapshot.request_cancel_infos.is_empty()
             || snapshot.chasm_nodes.keys().any(|path| !path.is_empty())
@@ -1573,7 +1645,9 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if phase == RootBatch::ChildStarted {
+                phase = if update && phase == RootBatch::TaskCompletion {
+                    RootBatch::completed_update(&batch)?
+                } else if phase == RootBatch::ChildStarted {
                     let invalid = || Error::invalid_argument("invalid child start batch");
                     let [started, schedule] = batch.as_slice() else {
                         return Err(invalid());
@@ -2031,7 +2105,7 @@ impl WorkflowApi {
         if (plain_signal || work_chain) && successor && !workflow_initiated {
             return Err(Error::invalid_argument("invalid workflow run ancestry"));
         }
-        let plain_work = pending_work && !work_retry && !work_cron;
+        let plain_work = update || (pending_work && !work_retry && !work_cron);
         if (termination || plain_cancel || continued_child || plain_signal || plain_work)
             && (start.attempt != 1
                 || execution.first_execution_run_id != info.first_execution_run_id
@@ -2434,6 +2508,9 @@ impl WorkflowApi {
                 if actual != snapshot.child_execution_infos.get(&5) {
                     return Err(Error::invalid_argument("snapshot child mismatch"));
                 }
+            }
+            if update && rebuilt.execution_info().update_infos != info.update_infos {
+                return Err(Error::invalid_argument("snapshot update mismatch"));
             }
             rebuilt.apply_rebuilt_snapshot(snapshot)?;
             lease.install(rebuilt)?;

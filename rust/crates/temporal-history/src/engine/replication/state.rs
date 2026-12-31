@@ -118,6 +118,13 @@ impl WorkflowApi {
                 )
                 .into());
             }
+            let stored = state.execution_info();
+            if state.execution_state().state() == State::Completed
+                && (info.update_count != stored.update_count
+                    || info.update_infos != stored.update_infos)
+            {
+                return Err(Error::invalid_argument("update replay mismatch"));
+            }
             let children = state.pending().children().items();
             if state.execution_state().state() == State::Completed
                 && (!children.is_empty() || !snapshot.child_execution_infos.is_empty())

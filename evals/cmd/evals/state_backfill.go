@@ -16,7 +16,9 @@ import (
 	enums "go.temporal.io/api/enums/v1"
 	failure "go.temporal.io/api/failure/v1"
 	history "go.temporal.io/api/history/v1"
+	protocol "go.temporal.io/api/protocol/v1"
 	replication "go.temporal.io/api/replication/v1"
+	update "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/serviceerror"
 	wf "go.temporal.io/api/workflowservice/v1"
 	serverenums "go.temporal.io/server/api/enums/v1"
@@ -31,6 +33,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -193,6 +196,125 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
+	if tail == "update-success" || tail == "update-failure" {
+		req := smokeStartRequest(name)
+		req.WorkflowId = shardOnePrefixed(ns, "update-snapshot-")
+		started, err := active.workflow.StartWorkflowExecution(local, req)
+		if err != nil {
+			return err
+		}
+		run := &common.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+		id := uuid.NewString()
+		input := &update.Request{Meta: &update.Meta{UpdateId: id, Identity: req.Identity}, Input: &update.Input{Name: "snapshot", Args: successorInput()}}
+		_, err = source.UpdateWorkflowExecution(ctx, &hs.UpdateWorkflowExecutionRequest{
+			NamespaceId: ns, Request: &wf.UpdateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Request: input,
+				WaitPolicy: &update.WaitPolicy{LifecycleStage: enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED}},
+		})
+		if err != nil {
+			return fmt.Errorf("admit snapshot update: %w", err)
+		}
+		task, err := active.workflow.PollWorkflowTaskQueue(local, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+		if err != nil || !proto.Equal(task.GetWorkflowExecution(), run) || task.GetStartedEventId() != 3 || len(task.GetMessages()) != 1 {
+			return fmt.Errorf("snapshot update task: %v %v", task, err)
+		}
+		msg := task.Messages[0]
+		var delivered update.Request
+		if msg.ProtocolInstanceId != id || msg.Body.UnmarshalTo(&delivered) != nil || !proto.Equal(&delivered, input) {
+			return fmt.Errorf("unexpected update request: %v", msg)
+		}
+		outcome := &update.Outcome{Value: &update.Outcome_Success{Success: successorInput()}}
+		if tail == "update-failure" {
+			reason := &failure.Failure{Message: run.RunId, FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "UpdateFailure", Details: successorInput()}}}
+			outcome.Value = &update.Outcome_Failure{Failure: reason}
+		}
+		reply := &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, Identity: req.Identity, TaskToken: task.TaskToken}
+		for index, body := range []proto.Message{
+			&update.Acceptance{AcceptedRequestMessageId: msg.Id, AcceptedRequestSequencingEventId: msg.GetEventId(), AcceptedRequest: input},
+			&update.Response{Meta: input.Meta, Outcome: outcome},
+		} {
+			data, err := anypb.New(body)
+			if err != nil {
+				return err
+			}
+			key := fmt.Sprintf("reply-%d", index)
+			reply.Messages = append(reply.Messages, &protocol.Message{Id: key, ProtocolInstanceId: id, Body: data})
+			reply.Commands = append(reply.Commands, &command.Command{CommandType: enums.COMMAND_TYPE_PROTOCOL_MESSAGE,
+				Attributes: &command.Command_ProtocolMessageCommandAttributes{ProtocolMessageCommandAttributes: &command.ProtocolMessageCommandAttributes{MessageId: key}}})
+		}
+		reply.Commands = append(reply.Commands, &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+			Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}})
+		if _, err := active.workflow.RespondWorkflowTaskCompleted(local, reply); err != nil {
+			return fmt.Errorf("complete snapshot update: %w", err)
+		}
+		events, err := fullLocalHistory(local, active.workflow, name, run)
+		if err != nil || len(events.GetEvents()) != 7 || events.Events[6].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 {
+			return fmt.Errorf("unexpected update history: %v %v", events, err)
+		}
+		accepted := events.Events[4].GetWorkflowExecutionUpdateAcceptedEventAttributes()
+		completed := events.Events[5].GetWorkflowExecutionUpdateCompletedEventAttributes()
+		if accepted.GetProtocolInstanceId() != id || !proto.Equal(accepted.AcceptedRequest, input) || accepted.AcceptedRequestSequencingEventId != 2 ||
+			completed.GetAcceptedEventId() != 5 || !proto.Equal(completed.Meta, input.Meta) || !proto.Equal(completed.Outcome, outcome) {
+			return fmt.Errorf("update links: %v %v", accepted, completed)
+		}
+		state, err := read(ctx, source, run)
+		info := state.GetExecutionInfo()
+		ptr := info.GetUpdateInfos()[id].GetCompletion()
+		if err != nil || info.GetUpdateCount() != 1 || len(info.UpdateInfos) != 1 || ptr.GetEventId() != 6 || ptr.GetEventBatchId() != 4 {
+			return fmt.Errorf("invalid update pointer: %v %v", ptr, err)
+		}
+		peers := os.Getenv("RESTORE_RUST_PEERS")
+		rust := peers == "receiver" || peers == "sender-rust"
+		if rust {
+			for label, mutate := range map[string]func(*pb.WorkflowExecutionInfo){
+				"missing":  func(bad *pb.WorkflowExecutionInfo) { delete(bad.UpdateInfos, id) },
+				"count":    func(bad *pb.WorkflowExecutionInfo) { bad.UpdateCount++ },
+				"event":    func(bad *pb.WorkflowExecutionInfo) { bad.UpdateInfos[id].GetCompletion().EventId-- },
+				"batch":    func(bad *pb.WorkflowExecutionInfo) { bad.UpdateInfos[id].GetCompletion().EventBatchId++ },
+				"identity": func(bad *pb.WorkflowExecutionInfo) {
+					bad.UpdateInfos[uuid.NewString()] = bad.UpdateInfos[id]
+					delete(bad.UpdateInfos, id)
+				},
+			} {
+				bad := proto.Clone(state).(*pb.WorkflowMutableState)
+				mutate(bad.ExecutionInfo)
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected update %s rejection: %v", label, err)
+				}
+				if rows, err := snapshotStorage(ctx, ns, run); err != nil || rows != "" {
+					return fmt.Errorf("update %s published rows %q: %v", label, rows, err)
+				}
+			}
+		}
+		before := relay.stateReads.Load()
+		ref := &update.UpdateRef{WorkflowExecution: run, UpdateId: id}
+		for replay := range 2 {
+			if replay == 1 && rust {
+				bad := proto.Clone(state).(*pb.WorkflowMutableState)
+				bad.ExecutionInfo.UpdateInfos[id].GetCompletion().EventId++
+				if err := send(bad); status.Code(err) != codes.InvalidArgument {
+					return fmt.Errorf("expected changed update replay rejection: %v", err)
+				}
+			}
+			if err := send(state); err != nil {
+				return err
+			}
+			if err := verify(run, events, 1); err != nil {
+				return err
+			}
+			stored, err := read(ctx, target, run)
+			got := stored.GetExecutionInfo()
+			if err != nil || got.GetUpdateCount() != 1 || len(got.UpdateInfos) != 1 || !proto.Equal(got.UpdateInfos[id], info.UpdateInfos[id]) || relay.stateReads.Load() != before+1 {
+				return fmt.Errorf("update replay mismatch: %v %v", got.GetUpdateInfos(), err)
+			}
+			poll, err := target.PollWorkflowExecutionUpdate(ctx, &hs.PollWorkflowExecutionUpdateRequest{NamespaceId: ns, Request: &wf.PollWorkflowExecutionUpdateRequest{Namespace: name, UpdateRef: ref}})
+			result := poll.GetResponse()
+			if err != nil || result.GetStage() != enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED || !proto.Equal(result.UpdateRef, ref) || !proto.Equal(result.Outcome, outcome) {
+				return fmt.Errorf("standby update outcome: %v %v", result, err)
+			}
+		}
+		fmt.Printf("verified %s outcome and completion pointer across duplicate delivery\n", tail)
+		return nil
+	}
 	timerTimeout := tail == "timer-timeout"
 	timerCron := strings.HasPrefix(tail, "timer-cron-")
 	timerChain := tail == "timer-chain" || tail == "timer-retry" || timerTimeout || timerCron
