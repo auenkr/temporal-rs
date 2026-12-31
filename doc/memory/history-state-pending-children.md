@@ -22,6 +22,23 @@ targeted transfer total. Neither cluster had a child execution. Rust rejected
 altered request IDs, targets, batch IDs, counts and invented started run IDs
 before publication, and a changed request ID on replay.
 
-Already-started children, abandon policy, multiple children, cross-namespace
+## ABANDON before a child starts
+
+Dispatch `history-state-backfill.yml` with `cancellation=child-abandon`.
+Pinned Go explicitly skips case 3 in
+`service/history/transfer_queue_active_task_executor.go:938`: the parent
+is closed, the child has not started, and the policy is ABANDON. A closed
+parent cannot record a start event, so retries cannot safely distinguish
+a completed child from reuse of its workflow ID. ABANDON can preserve an
+already-started child; it does not authorize a new start in this case.
+
+[Focused run 52910902708](https://github.com/auenkr/temporal-rs/actions/runs/52910902708)
+at `f749bd517` passed 26 Rust tests and all four Go/Rust pairings. Two
+deliveries produced one standby transfer total and zero child executions
+on either cluster. Rust rejected substituting TERMINATE both before the
+parent was published and on duplicate replay. Parent ownership, history
+and the full child row remained unchanged.
+
+Already-started children, multiple children, cross-namespace
 targets, nested or linked parents, cron, workflow retries and mixed pending
 operations remain outside this recovery path.
