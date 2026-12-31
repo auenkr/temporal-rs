@@ -630,6 +630,36 @@ impl ExecutionStore for SqlExecutionStore {
         ))
     }
 
+    async fn create_workflow_execution_guarded(
+        &self,
+        request: &CreateWorkflowExecutionRequest,
+        check_owner: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        check_owner()?;
+        let batches = &request.new_workflow_new_events;
+        if !matches!(self.db.dialect(), super::db::Dialect::Postgres)
+            || !batches.iter().any(|batch| batch.is_new_branch)
+        {
+            return self.create_workflow_execution(request).await;
+        }
+        // Keep the first node, tree metadata, current pointer and execution
+        // under the same range lock until PostgreSQL finishes COMMIT.
+        const OP: &str = "CreateWorkflowExecution";
+        let mut tx = self.db.begin(OP).await?;
+        let result = async {
+            read_lock_shard(&mut tx, request.shard_id, request.range_id).await?;
+            for batch in batches {
+                check_owner()?;
+                super::history::append_in_tx(&mut tx, batch).await?;
+            }
+            check_owner()?;
+            create_tx(&mut tx, request).await?;
+            check_owner()
+        }
+        .await;
+        tx.finish(OP, result).await
+    }
+
     async fn update_workflow_execution(
         &self,
         request: &UpdateWorkflowExecutionRequest,
@@ -655,7 +685,6 @@ impl ExecutionStore for SqlExecutionStore {
             && request.new_workflow_snapshot.is_none()
             && request.new_workflow_new_events.is_empty()
             && !batches.is_empty()
-            && batches.iter().all(|batch| !batch.is_new_branch)
         {
             const OP: &str = "UpdateWorkflowExecution";
             let mut tx = self.db.begin(OP).await?;
@@ -663,7 +692,7 @@ impl ExecutionStore for SqlExecutionStore {
                 read_lock_shard(&mut tx, request.shard_id, request.range_id).await?;
                 for batch in batches {
                     check_owner()?;
-                    super::history::append_existing_in_tx(&mut tx, batch).await?;
+                    super::history::append_in_tx(&mut tx, batch).await?;
                 }
                 check_owner()?;
                 update_tx(&mut tx, request).await?;

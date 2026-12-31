@@ -137,7 +137,7 @@ FROM shards WHERE shard_id=1`)
 			if !strings.HasPrefix(evidence, fmt.Sprintf("%d|1|", oldRange)) || strings.HasSuffix(evidence, "|0") {
 				return fmt.Errorf("missing shard lock during deferred commit: %s", evidence)
 			}
-		} else if os.Getenv("SNAPSHOT_TOKEN_CASE") == "history-commit" && !strings.HasSuffix(evidence, "|0|0") {
+		} else if !strings.HasSuffix(evidence, "|0|0") {
 			return fmt.Errorf("Go insert did not drain on eviction: %s", evidence)
 		}
 		select {
@@ -264,7 +264,11 @@ FROM ident`, run.RunId, run.WorkflowId)
 		}
 		after, err := standbyHeartbeatSQL(ctx, query)
 		fmt.Printf("branch replay task=%d ack=%d rows=%s\n", replay.last.Load(), replay.ack.Load(), after)
-		if err != nil || after != "1|1|1|1|0" || (rows != "0|0|0|0|0" && rows != "1|1|1|1|0") {
+		before := "0|0|0|0|0"
+		if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+			before = "1|1|1|1|0"
+		}
+		if err != nil || after != "1|1|1|1|0" || rows != before {
 			return fmt.Errorf("partial or duplicate branch before=%s after=%s: %v", rows, after, err)
 		}
 		want, err := fullLocalHistory(ctx, active.workflow, name, run)

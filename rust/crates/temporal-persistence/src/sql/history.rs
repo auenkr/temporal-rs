@@ -204,11 +204,33 @@ pub(super) async fn append_existing_tx(
     Ok(())
 }
 
-pub(super) async fn append_existing_in_tx(
+fn tree_values(
+    request: &AppendHistoryNodesRequest,
+    tree_id: Vec<u8>,
+    branch_id: Vec<u8>,
+) -> Result<Vec<Value>> {
+    let Some(tree_info) = &request.tree_info else {
+        return Err(PersistenceError::InvalidPersistenceRequest(
+            "AppendHistoryNodes: a new branch needs its tree info".into(),
+        ));
+    };
+    Ok(args![
+        request.shard_id,
+        tree_id,
+        branch_id,
+        &tree_info.data,
+        tree_info.encoding_type.as_str()
+    ])
+}
+
+pub(super) async fn append_in_tx(
     tx: &mut Tx<'_>,
     batch: &AppendHistoryNodesRequest,
 ) -> Result<()> {
-    let (_, _, args) = node_values(batch)?;
+    let (tree, branch, args) = node_values(batch)?;
+    if batch.is_new_branch {
+        return insert_new_branch(tx, args, tree_values(batch, tree, branch)?).await;
+    }
     let sql = upsert_node_sql(tx.dialect());
     existing_node_result(tx.exec(&sql, args).await)
 }
@@ -247,18 +269,7 @@ impl SqlExecutionStore {
             return existing_node_result(self.db.exec(&sql, node_args).await);
         }
 
-        let Some(tree_info) = &request.tree_info else {
-            return Err(PersistenceError::InvalidPersistenceRequest(
-                "AppendHistoryNodes: a new branch needs its tree info".into(),
-            ));
-        };
-        let tree_args = args![
-            request.shard_id,
-            tree_id,
-            branch_id,
-            &tree_info.data,
-            tree_info.encoding_type.as_str()
-        ];
+        let tree_args = tree_values(request, tree_id, branch_id)?;
         let mut tx = self.db.begin(OP).await?;
         let result = insert_new_branch(&mut tx, node_args, tree_args).await;
         let checked = result.and_then(|_| check_owner.map_or(Ok(()), |check| check()));

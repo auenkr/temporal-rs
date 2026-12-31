@@ -543,6 +543,14 @@ impl ExecutionManager {
         &self,
         request: &mut CreateWorkflowExecutionRequest<T>,
     ) -> Result<MutableStateStatistics> {
+        self.create_workflow_execution_guarded(request, None).await
+    }
+
+    pub async fn create_workflow_execution_guarded<T: ToHistoryTask>(
+        &self,
+        request: &mut CreateWorkflowExecutionRequest<T>,
+        check_owner: Option<&(dyn Fn() -> Result<()> + Sync)>,
+    ) -> Result<MutableStateStatistics> {
         const OPERATION: &str = "CreateWorkflowExecution";
         let snapshot = &mut request.new_workflow_snapshot;
         let batches = self.serialize_batches(
@@ -583,7 +591,14 @@ impl ExecutionManager {
                     )
                     .await?;
                 }
-                self.store.create_workflow_execution(&store_request).await
+                match check_owner {
+                    Some(check) => {
+                        self.store
+                            .create_workflow_execution_guarded(&store_request, check)
+                            .await
+                    }
+                    None => self.store.create_workflow_execution(&store_request).await,
+                }
             })
             .await?;
         add_history_size(
