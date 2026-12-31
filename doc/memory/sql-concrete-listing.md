@@ -213,3 +213,27 @@ All 12 six-row captures had SHA-256
 No Rust change was indicated. Scheduling uses real Temporal history on
 private queues. The synthetic target IDs exist only in visibility, so this
 fixture cannot verify target history lookup or replication delivery.
+
+## Real target histories after interrupted listing
+
+Commit `3e88dd1b6` supersedes the synthetic UUID fixture above. Both `_ties`
+selectors now retain every server-issued run ID and root run ID. They start
+workflow suffixes in order `5 1 4 2 0 3`, wait for six terminations, then tie
+only visibility timestamps. History keeps the original event times. The
+private listing worker reads the append-only capture after page-two retry
+and completion. For each unique pair it calls SDK GetWorkflowHistory through
+the active Frontend with the explicit run ID. The start event must match the
+workflow ID, original run ID and MigrationSeed type. The final event must be
+a termination with reason `migration fixture`.
+
+| Backend | Focused run | Target lookups | SHA-256 of each of six captures |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53055480935](https://github.com/auenkr/temporal-rs/actions/runs/53055480935) | 18 passed | `1528c7f405836d1e00ab72498aade5acdd1b6f2b692bf087e919649134427e63` |
+| PostgreSQL 17.5 | [53056213585](https://github.com/auenkr/temporal-rs/actions/runs/53056213585) | 18 passed | `3f43ac6ea7344a680f139aced09b4fc318a8c02976898a62ff30c012a4af06b3` |
+
+Go to Go, Go to Rust and Rust to Go each resolved all six three-event
+histories once per retry case. Both stores returned `5 1 | 4 | 2 0 3 | empty`
+without duplicates. Compare captures within one seeded database because
+independent runs allocate different IDs. Pinned Go supplied History in all
+cases. No Rust discrepancy surfaced. This checks read-only target resolution
+and excludes replication delivery and timestamp equality with History.
