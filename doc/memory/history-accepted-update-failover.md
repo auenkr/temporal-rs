@@ -67,3 +67,38 @@ Go committed start 7 at v2, then failed that task at v11 with
 FailoverCloseCommand and scheduled task 9. The v2 close did not win.
 Rust rejected the active direct request. The grouped stream result does
 not establish parity for separate deliveries or automatic sender batching.
+
+## Separately delivered failback tasks
+
+Use `update-separate` for both controls or `update-stream` for just the
+real Admin stream. In [the baseline](https://github.com/auenkr/temporal-rs/actions/runs/52958434153)
+all four direct cases passed their implementation-specific assertions.
+Both Rust return owners stalled before the first stream ACK, while both Go
+return owners acknowledged each task.
+
+Direct ReplicateEventsV2 has no source cluster field. Rust derives its
+source from the active namespace on passive receivers. On the active owner
+this would identify the local cluster, so the RPC still returns Unavailable
+for both batches on both replay passes. The v1 task start, failure and
+reschedule remain intact. Go accepts both direct passes and replaces event
+7 with the v2 start, then records failure and reschedule at v11. A caller
+using direct redrive on the active owner cannot rely on Go behavior in Rust.
+
+The stream identifies a peer. Rust now permits the verified intervening
+start fork for a single accepted update immediately preceding the shared
+schedule. After the start commits independently, loading the next transaction
+fails it with FailoverCloseCommand at v11. Retain the v2 close as a sibling
+only after checking the shared prefix, task identifiers, update pointer and
+failover suffix. Direct RPC ownership restrictions are unchanged.
+
+[Stream verification](https://github.com/auenkr/temporal-rs/actions/runs/52959940413)
+at ba71b5c1c passed all four pairings and 27 focused Rust tests. The relay
+requires an ACK covering start 7 before releasing the unmodified closing
+task and another ACK covering that task. Both direct and stream fixtures
+check acceptance 5 survives, then explicitly complete rescheduled task 9
+with the same outcome and reject duplicate completion. Current-run polls
+agree and each cluster stores one result. The returned owner records it
+at 12 in batch 11 and the former owner at 9 in batch 8. This verifies
+application-level agreement after worker completion. Forward replication
+remains held, so cross-cluster history convergence and stream reconnect
+replay of the sibling are outside this check.
