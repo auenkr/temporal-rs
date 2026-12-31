@@ -57,10 +57,12 @@ func HistoryRawV2(original string) Scenario {
 				branch int
 				start  int64
 				nodes  []int64
+				stale  bool
 			}{
-				{&request{}, 0, 0, []int64{1, 3, 4}},
-				{&request{EndEventId: 6, EndEventVersion: 10}, 1, 0, []int64{1, 3, 4}},
-				{&request{StartEventId: 4, StartEventVersion: 10}, 0, 3, []int64{4}},
+				{&request{}, 0, 0, []int64{1, 3, 4}, false},
+				{&request{EndEventId: 6, EndEventVersion: 10}, 1, 0, []int64{1, 3, 4}, false},
+				{&request{EndEventId: 6, EndEventVersion: 10}, 1, 0, []int64{1, 3, 4}, true},
+				{&request{StartEventId: 4, StartEventVersion: 10}, 0, 3, []int64{4}, false},
 			}
 			for phase, side := range pair {
 				if phase == 1 {
@@ -116,6 +118,12 @@ func HistoryRawV2(original string) Scenario {
 							if len(response.HistoryBatches) != 1 {
 								return fmt.Errorf("empty V2 first page")
 							}
+							if probe.stale {
+								req.NextPageToken, err = staleRawBranch(response.NextPageToken, probe.branch)
+								if err != nil {
+									return err
+								}
+							}
 							break
 						}
 					}
@@ -146,7 +154,7 @@ func HistoryRawV2(original string) Scenario {
 					}
 				}
 			}
-			fmt.Printf("direct V2 %s -> %s verified current, fork fallback, exclusive LCA, empty range, persisted bytes and four errors\n", pair[0], pair[1])
+			fmt.Printf("direct V2 %s -> %s verified current, explicit fork refresh, fork fallback, exclusive LCA, empty range, persisted bytes and four errors\n", pair[0], pair[1])
 		}
 		execution := &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
 		other, err := env.start(ctx, completeWorkflow, "other execution")
@@ -265,28 +273,8 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 		if test.version == "V2" {
 			// Keep the saved tree/branch IDs, range and storage cursor. Simulate
 			// outdated metadata for the branch that is no longer current.
-			var cursor tokenspb.RawHistoryContinuation
-			if err := proto.Unmarshal(test.saved, &cursor); err != nil {
-				return err
-			}
 			index := before.CurrentVersionHistoryIndex
-			selected := cursor.VersionHistories.Histories[index]
-			var branch persistencepb.HistoryBranch
-			if err := proto.Unmarshal(selected.BranchToken, &branch); err != nil {
-				return err
-			}
-			if index == 1 {
-				branch.Ancestors = nil // Event 3 requires the restored ancestor.
-			} else {
-				// The root has no ancestors. Add an unknown metadata field.
-				branch.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
-			}
-			metadata, err := proto.Marshal(&branch)
-			if err != nil || bytes.Equal(metadata, selected.BranchToken) {
-				return fmt.Errorf("expected changed branch metadata: %v", err)
-			}
-			selected.BranchToken = metadata
-			stale, err := proto.Marshal(&cursor)
+			stale, err := staleRawBranch(test.saved, int(index))
 			if err != nil {
 				return err
 			}
@@ -455,4 +443,28 @@ func checkRawDiagnostic(ctx context.Context, host historyservice.HistoryServiceC
 	}
 	fmt.Printf("%s verified escaped three-branch diagnostic with repeated versions and all byte values\n", version)
 	return nil
+}
+
+func staleRawBranch(saved []byte, index int) ([]byte, error) {
+	var cursor tokenspb.RawHistoryContinuation
+	if err := proto.Unmarshal(saved, &cursor); err != nil {
+		return nil, err
+	}
+	selected := cursor.VersionHistories.Histories[index]
+	var branch persistencepb.HistoryBranch
+	if err := proto.Unmarshal(selected.BranchToken, &branch); err != nil {
+		return nil, err
+	}
+	if index == 1 {
+		branch.Ancestors = nil // Event 3 requires the restored ancestor.
+	} else {
+		// The root has no ancestors. Add an unknown metadata field.
+		branch.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
+	}
+	metadata, err := proto.Marshal(&branch)
+	if err != nil || bytes.Equal(metadata, selected.BranchToken) {
+		return nil, fmt.Errorf("expected changed branch metadata: %v", err)
+	}
+	selected.BranchToken = metadata
+	return proto.Marshal(&cursor)
 }
