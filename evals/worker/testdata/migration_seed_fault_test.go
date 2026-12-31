@@ -16,13 +16,13 @@ import (
 // Never forward the selected completion. The child is killed while waiting.
 func seedFault(t *testing.T, parent context.Context, lostAck bool) (string, <-chan string, func()) {
 	t.Helper()
- return seedSQLFault(t,parent,lostAck,"evals-seed-fourth-insert")
+	return seedSQLFault(t, parent, lostAck, "evals-seed-fourth-insert")
 }
 
 // The trigger marker selects one transaction on a disposable SQL connection.
-func seedSQLFault(t *testing.T,parent context.Context,lostAck bool,marker string)(string,<-chan string,func()){
- t.Helper()
- ctx, cancel := context.WithCancel(parent)
+func seedSQLFault(t *testing.T, parent context.Context, lostAck bool, marker string) (string, <-chan string, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(parent)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	stop := func() {
@@ -46,9 +46,9 @@ func seedSQLFault(t *testing.T,parent context.Context,lostAck bool,marker string
 				defer db.Close()
 				closeOnCancel := context.AfterFunc(ctx, func() { db.Close(); worker.Close() })
 				defer closeOnCancel()
-				disconnected:=make(chan struct{})
-                go func() {
-                    defer close(disconnected)
+				disconnected := make(chan struct{})
+				go func() {
+					defer close(disconnected)
 					_, _ = io.Copy(db, worker)
 					db.Close()
 				}()
@@ -76,7 +76,10 @@ func seedSQLFault(t *testing.T,parent context.Context,lostAck bool,marker string
 							case hit <- tag:
 							case <-ctx.Done():
 							}
-                            select{case <-ctx.Done():case <-disconnected:}
+							select {
+							case <-ctx.Done():
+							case <-disconnected:
+							}
 							return
 						}
 					}

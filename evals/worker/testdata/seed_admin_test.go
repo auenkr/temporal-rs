@@ -89,7 +89,7 @@ func TestSeedAdminPostgres(t *testing.T) {
 		return
 	case "committed", "open", "before", "redelivered", "after", "final":
 		want := int64(10)
-		if os.Getenv("FETCH")=="committed" || os.Getenv("FETCH") == "open" || os.Getenv("FETCH") == "before" || os.Getenv("FETCH") == "redelivered" {
+		if os.Getenv("FETCH") == "committed" || os.Getenv("FETCH") == "open" || os.Getenv("FETCH") == "before" || os.Getenv("FETCH") == "redelivered" {
 			want = 5
 		}
 		require.Equal(t, want, ack())
