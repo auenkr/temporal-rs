@@ -39,6 +39,7 @@ type middleOutage struct {
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	stall             *readerStall
 	cleanup           *cleanupGate
 	buffered          *bufferedReplay
 	namespaceTarget   string
@@ -455,6 +456,19 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				r.cleanup.cold.streamEnded(stream, err)
 			}
 			return err
+		}
+		if r.stall != nil && firstShard && r.stall.paused.Load() {
+			if tasks := resp.GetMessages().GetReplicationTasks(); len(tasks) > 0 {
+				select {
+				case r.stall.held <- tasks[0].SourceTaskId:
+				default:
+				}
+				select {
+				case <-r.stall.release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 		}
 		if generation > 0 {
 			for _, task := range resp.GetMessages().GetReplicationTasks() {

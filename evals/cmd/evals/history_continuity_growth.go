@@ -29,6 +29,14 @@ FROM k`, id[:]))
 	if err != nil || len(fields) != 4 || fields[0] != "0" || fields[1] != "0" || fields[2] == "" || !strings.HasPrefix(fields[3], "1:") {
 		return fmt.Errorf("expected unpublished prefix rows=%q: %v", rows, err)
 	}
+	if f.stall != nil {
+		f.stall.paused.Store(true)
+		if err := f.writeSignals(ctx, active, 1, 2); err != nil {
+			return err
+		}
+		*staged = rows
+		return nil
+	}
 	_, err = active.workflow.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{
 		Namespace: f.name, WorkflowExecution: req.Execution, SignalName: "during-backfill", RequestId: uuid.NewString(),
 	})
@@ -39,6 +47,9 @@ FROM k`, id[:]))
 }
 
 func (f *continuityFixture) awaitGrowth(ctx context.Context, active, standby *restoreCluster, source, target admin.AdminServiceClient, pair *historyPair, staged string, abandoned *string) error {
+	if f.stall != nil {
+		return f.finishStall(ctx, active, standby, source, target, pair)
+	}
 	run := f.runs[0]
 	current, err := fullLocalHistory(ctx, active.workflow, f.name, run)
 	if err != nil || len(current.GetEvents()) != 3 || current.Events[2].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "during-backfill" {

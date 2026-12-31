@@ -451,6 +451,19 @@ func globalRestore() (err error) {
 		return standaloneScheduleToStart(ctx, active)
 	}
 	var relay *gapRelay
+	if os.Getenv("READER_STALL") == "true" {
+		if continuity.ns == "" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_PLUGIN") != "postgres12" {
+			return fmt.Errorf("expected disposable reader fixture")
+		}
+		continuity.stall = &readerStall{release: make(chan struct{}), held: make(chan int64, 1)}
+		relay = &gapRelay{source: active.conn, stall: continuity.stall}
+		address, stop, err := relay.listen()
+		if err != nil {
+			return err
+		}
+		defer stop()
+		standby.relayAddress = address
+	}
 	duplicate := os.Getenv("BUFFERED_DUPLICATE") == "true"
 	if duplicate && (os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_SCENARIO") != "buffered_owner" || os.Getenv("SQL_PLUGIN") != "postgres12") {
 		return fmt.Errorf("buffered duplicate requires isolated Actions PostgreSQL")
@@ -609,7 +622,7 @@ func globalRestore() (err error) {
 	}
 	for _, pair := range pairs {
 		address := pair[1].address
-		if multi && pair[0] == standby && pair[1] == active {
+		if (multi || continuity.stall != nil) && pair[0] == standby && pair[1] == active {
 			address = standby.relayAddress
 		}
 		if pair[1] == standby && outboundAddress != "" {

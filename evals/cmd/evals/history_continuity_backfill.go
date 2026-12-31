@@ -105,7 +105,16 @@ FROM k`, id[:], pair.SourceNext, run.WorkflowId))
 				return fmt.Errorf("run=%d: %w", i, err)
 			}
 			two := i == 1 || (growth && i == 0)
-			if !strings.HasPrefix(nodes[0], "1:") || (!two && len(nodes) != 1) || (two && (len(nodes) != 2 || !strings.HasPrefix(nodes[1], "3:"))) {
+			if f.stall != nil && i == 0 {
+				if len(nodes) != 6 {
+					return fmt.Errorf("unexpected signal nodes %v", nodes)
+				}
+				for j, id := range []int{1, 3, 4, 5, 6, 7} {
+					if !strings.HasPrefix(nodes[j], fmt.Sprintf("%d:", id)) {
+						return fmt.Errorf("unexpected signal node %s", nodes[j])
+					}
+				}
+			} else if !strings.HasPrefix(nodes[0], "1:") || (!two && len(nodes) != 1) || (two && (len(nodes) != 2 || !strings.HasPrefix(nodes[1], "3:"))) {
 				return fmt.Errorf("unexpected history nodes run=%d: %q", i, nodes)
 			}
 			if pass == 2 && rows != versions[i] {

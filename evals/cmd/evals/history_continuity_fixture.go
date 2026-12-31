@@ -22,6 +22,7 @@ import (
 )
 
 type continuityFixture struct {
+	stall    *readerStall
 	name, ns string
 	runs     []*common.WorkflowExecution
 }
