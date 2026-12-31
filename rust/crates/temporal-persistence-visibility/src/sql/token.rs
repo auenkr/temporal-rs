@@ -1,3 +1,4 @@
+use chrono::Datelike;
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{IgnoredAny, MapAccess, Visitor},
@@ -139,8 +140,8 @@ impl PageToken {
             .map_err(PersistenceError::Other)
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("a page token has no values that JSON cannot represent")
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).map_err(|e| PersistenceError::Other(e.to_string()))
     }
 }
 
@@ -193,6 +194,13 @@ fn serialize_option<S: serde::Serializer>(
     time: &Option<Time>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
+    // A four-digit input year can leave RFC3339's range when converted to
+    // UTC. Go checks this only when it must emit another continuation.
+    if time.is_some_and(|t| !(0..=9999).contains(&t.year())) {
+        return Err(serde::ser::Error::custom(
+            "json: error calling MarshalJSON for type *time.Time: Time.MarshalJSON: year outside of range [0,9999]",
+        ));
+    }
     time.map(time::to_rfc3339_nano).serialize(serializer)
 }
 
@@ -238,7 +246,7 @@ mod tests {
             assert_eq!(token.close_time, PageToken::max_close_time().into());
             assert_eq!(token.run_id, "test-run-id");
             assert_eq!(token.query_time.is_some(), query_time != "null");
-            assert_eq!(token.to_bytes(), json.as_bytes());
+            assert_eq!(token.to_bytes().unwrap(), json.as_bytes());
         }
     }
 }
