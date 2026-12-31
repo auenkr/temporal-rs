@@ -75,6 +75,34 @@ pub fn record(
     root: Handle<Scheduler>,
     outcomes: Vec<Outcome>,
 ) -> Result<bool, ServiceError> {
+    #[cfg(feature = "eval-scheduler-chain")]
+    if ctx.data(root)?.schedule_id.starts_with("chain-reverse-retry-") {
+        let [outcome] = outcomes.as_slice() else {
+            return Err(ServiceError::failed_precondition("expected one tracked retry"));
+        };
+        if outbound::request(&ctx.as_context(), root, true)? != outcome.request {
+            return Err(ServiceError::unavailable("tracked scheduler request changed"));
+        }
+        let inv = ctx
+            .component(root, INVOKER)?
+            .ok_or_else(|| ServiceError::internal("missing invoker"))?;
+        let [start] = ctx.data_mut(inv)?.buffered_starts.as_mut_slice() else {
+            return Err(ServiceError::failed_precondition("expected a single start"));
+        };
+        if start.attempt != outcome.attempt || start.completed.is_some() {
+            return Ok(false);
+        }
+        match outcome.result {
+            Err(Some(at)) => {
+                start.attempt += 1;
+                start.backoff_time = Some(at);
+                add_tasks(ctx, inv)?;
+            }
+            Err(None) => ctx.data_mut(inv)?.buffered_starts.clear(),
+            Ok(_) => return Err(ServiceError::internal("unexpected tracked success")),
+        }
+        return Ok(true);
+    }
     let starts = active::pending(&ctx.as_context(), root)?;
     let mut failed = HashMap::new();
     let mut succeeded = Vec::new();
@@ -198,6 +226,14 @@ impl PureTaskHandler for Process {
             let root = ctx
                 .parent::<Scheduler, _>(h)?
                 .ok_or_else(|| ServiceError::internal("invoker without scheduler"))?;
+            #[cfg(feature = "eval-scheduler-chain")]
+            if ctx.data(root)?.schedule_id.starts_with("chain-reverse-retry-") {
+                let now = to_proto_timestamp(ctx.now());
+                ctx.data_mut(h)?.last_processed_time = Some(now);
+                // Require the same paused one-shot request and a due backoff.
+                outbound::request(&ctx.as_context(), root, true)?;
+                return add_tasks(ctx, h);
+            }
             active::pending(&ctx.as_context(), root)?;
         } else if !i.cancel_workflows.is_empty() || !i.terminate_workflows.is_empty() {
             return Err(ServiceError::failed_precondition("pending invoker work"));
