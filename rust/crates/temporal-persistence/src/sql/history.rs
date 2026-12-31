@@ -223,10 +223,7 @@ fn tree_values(
     ])
 }
 
-pub(super) async fn append_in_tx(
-    tx: &mut Tx<'_>,
-    batch: &AppendHistoryNodesRequest,
-) -> Result<()> {
+pub(super) async fn append_in_tx(tx: &mut Tx<'_>, batch: &AppendHistoryNodesRequest) -> Result<()> {
     let (tree, branch, args) = node_values(batch)?;
     if batch.is_new_branch {
         return insert_new_branch(tx, args, tree_values(batch, tree, branch)?).await;
