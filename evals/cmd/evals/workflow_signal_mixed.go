@@ -90,6 +90,12 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	if err := verify(); err != nil {
 		return err
 	}
+	if held && os.Getenv("EVALS_RESET_CONFIG_SWAP") == "true" {
+		return resetConfigSwap(ctx, c, ns, history, pids, func(next string) error {
+			history = next
+			return verify()
+		})
+	}
 	var replace func(context.Context) error
 	if held && os.Getenv("EVALS_SWAP_ACCEPTED_HISTORY") == "true" {
 		replace = func(ctx context.Context) error {
