@@ -123,3 +123,35 @@ both parent and child. No service discrepancy surfaced. The swap occurs
 between groups, so this does not cover changing History during the RPC.
 Select child_progress in worker-query-ledger.yml to reproduce. The temporary
 branch trigger was removed and the manual input remains off by default.
+
+## Sequential replacement during the first heartbeat
+
+From ac5323a9b, the child_progress probe also holds Go Frontend and Matching
+fixed while crashing History before the update or after persistence but
+before the response. Each boundary runs Go to Go, Go to Rust, then Rust
+to Go in separate namespaces. The reporter uses longer timeouts only in
+these arms so the same attempt can survive membership convergence.
+
+The caller must still be waiting at the crash. The harness reaps the source,
+waits for the bounded call to fail, then starts the replacement after ring
+removal. This prevents a retry from populating missing progress. It checks
+source and replacement executables, PID changes, the same parent run and
+reporter attempt one. It reads running counts on both hosts, then stops
+through the replacement and checks terminal counts, both terminations and
+target histories. The existing stop-first label means a pre-update crash in
+these arms. Stop occurs after recovery. No live RPC connection is migrated.
+
+[Focused Actions job](https://github.com/auenkr/temporal-rs/actions/runs/53044850838/job/164252883758)
+passed at 840e23d83. All 18 existing controls and six replacement arms
+passed. Each replacement logged a transport failure for the held call.
+
+| Go to Go, Go to Rust and Rust to Go | Running before crash | Running after restart | Failed after stop | First / second requests |
+| --- | --- | --- | --- | --- |
+| Before update | 0/0 | 0/0 | 0/0 | 1 / 0 |
+| After commit before reply | 1/2 | 1/2 | 1/2 | 1 / 0 |
+
+Every replacement retained both target entries with zero reported errors.
+Both parent and child terminated and no second cancellation occurred.
+A transport error alone cannot distinguish these persistence outcomes.
+No production changes were needed. This covers sequential replacement on
+shared disposable PostgreSQL with the stock Worker stopped.
