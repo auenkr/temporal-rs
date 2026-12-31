@@ -123,7 +123,13 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		defer w.Stop()
 		return wantResult(ctx, env.Client.GetWorkflow(ctx, workflow, runID), "completed:"+id)
 	}
-	if chain {
+	if strings.HasPrefix(id, "chain-reverse-retry-") {
+		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
+		start, err = checkTransferRetry(ctx, env, original, run, seed)
+		if err != nil {
+			return err
+		}
+	} else if chain {
 		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
 		if due {
 			seed.State.GeneratorState.LastProcessedTime = timestamppb.New(fire.Add(-time.Second))

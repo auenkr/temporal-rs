@@ -246,6 +246,11 @@ func schedulerScenario(original, name string) Scenario {
 			}
 			return nil
 		}
+		if name == "scheduler_transfer_retry" {
+			interval = 5 * time.Second
+			id := "chain-reverse-retry-" + real
+			return checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), cluster.Go)
+		}
 		if name == "scheduler_predispatch" {
 			interval = 5 * time.Second
 			id := "chain-reverse-pre-" + real

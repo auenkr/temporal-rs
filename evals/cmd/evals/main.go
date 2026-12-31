@@ -759,6 +759,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_early" {
 		selected = []scenarios.Scenario{scenarios.SchedulerEarly(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_transfer_retry" {
+		selected = []scenarios.Scenario{scenarios.SchedulerTransferRetry(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_predispatch" {
 		selected = []scenarios.Scenario{scenarios.SchedulerPredispatch(impl["history"])}
 	}
