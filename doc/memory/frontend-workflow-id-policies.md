@@ -268,3 +268,32 @@ left one running workflow eligible for a corrected same-ID update, which
 completed once and replayed successfully in both states. No production
 change was indicated. This checks sequential validation and correction,
 without injecting transaction or transport failures.
+
+## Lost Update-with-Start reply after confirmed acceptance
+
+Set `EVALS_MIXED_HELD_UPDATE=true` and `EVALS_LOST_UPDATE_ACCEPTANCE=true`
+in the disposable PostgreSQL matrix. The first RPC alone uses a temporary
+loopback gRPC proxy. The proxy forwards once to the selected Frontend
+and withholds the ACCEPTED response. An observer checks the upstream peer,
+Started flag, update reference and stage. Before disconnecting the caller,
+the opposite listener must read one matching accepted event and no completion
+while the worker is blocked on release.
+
+Stop only the proxy and require Unavailable, no response and one proxied
+call. Automatic client retries are disabled. Send the original request
+directly through the opposite listener without adding the observed run ID.
+Require Started=false, the same run and status, equal update responses
+and unchanged accepted history. The existing held-update probe then checks
+four completion waiters, one handler execution, one linked persisted outcome,
+one completed SQL run and equal closed replays through both listeners.
+
+This fault is downstream of a successful Frontend response. It leaves
+Frontend, History, worker and database processes running. It does not test
+a server crash or an interrupted database commit.
+
+[Focused run 53008340988](https://github.com/auenkr/temporal-rs/actions/runs/53008340988)
+used verification commit `ca51c4a88` targeting `75a16cd7c`. Pinned Go
+History 164131599944 and Rust History 164131600327 both passed Go-to-Rust
+and Rust-to-Go recovery. All four cases observed acceptance event 5 before
+loss, one successful attachment after Unavailable, one durable run, one
+completion and two matching closed replays. No production change was needed.
