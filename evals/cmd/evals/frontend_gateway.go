@@ -203,6 +203,9 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 	if err := errors.Join(queryErrors...); err != nil {
 		return err
 	}
+	if os.Getenv("GATEWAY_QUERY_PEER") == "true" {
+		return gatewayHistorySwap(ctx, services, impl, false)
+	}
 	// A missing namespace gives a stable handler response after successful binding.
 	const matching = "/namespaces/temporal-system-absent/schedules/probe/matching-times?"
 	const instant = "2024-02-29T01:02:03Z"

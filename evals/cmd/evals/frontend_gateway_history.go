@@ -259,6 +259,12 @@ func gatewayHistorySwap(ctx context.Context, services *cluster.Cluster, original
 		return err
 	}
 	r := gatewayHistoryRun{id: id, run: run.GetRunID()}
+	if os.Getenv("GATEWAY_QUERY_PEER") == "true" {
+		if err := stalledGatewayQuery(ctx, sdk, options, original, nil); err != nil {
+			return err
+		}
+		return gatewayQueryPeer(ctx, services, r, original)
+	}
 	if open {
 		if err := r.pollAcrossSwap(ctx, sdk, options, original, successor, swap); err != nil {
 			return err

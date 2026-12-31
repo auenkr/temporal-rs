@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -130,8 +131,11 @@ func stalledGatewayQuery(ctx context.Context, peer client.Client, options client
 		mode string
 		ms   int
 	}{
-		{"sticky", 250}, {"sticky", 750}, {"expired", 250}, {"normal", 750},
+		{"cancel-sticky", 0}, {"sticky", 250}, {"sticky", 750}, {"expired", 250}, {"normal", 750}, {"cancel-normal", 0},
 	} {
+		if test.ms == 0 && os.Getenv("GATEWAY_QUERY_PEER") != "true" {
+			continue
+		}
 		var binding stickyBinding
 		if services != nil {
 			if test.mode != "expired" {
@@ -159,6 +163,15 @@ func stalledGatewayQuery(ctx context.Context, peer client.Client, options client
 		header := fmt.Sprintf("%dm", test.ms)
 		gate := queryBarrier{make(chan time.Time, 1), make(chan struct{}), test.mode + "-" + header}
 		gates <- gate
+		if test.ms == 0 {
+			if err := cancelWorkerQuery(ctx, peer, id, run.GetRunID(), gate, late, frontend); err != nil {
+				return err
+			}
+			if err := ready(); err != nil {
+				return err
+			}
+			continue
+		}
 		start := time.Now()
 		code, body, err := queryThroughGateway(ctx, id, run.GetRunID(), header)
 		elapsed := time.Since(start)
