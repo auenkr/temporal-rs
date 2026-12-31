@@ -1,7 +1,5 @@
 name: Concurrent Worker heartbeat reconnect experiment
 on:
-  push:
-    branches: [wip/dec31-heartbeat-random-a5a16236f]
   workflow_dispatch:
 permissions:
   contents: read
