@@ -157,3 +157,21 @@ orders. Predecessors never took current ownership; the terminal run retained
 it through duplicate and stale replay. Each history was fetched once, the
 standby inserted no signal transfer, and the active destination's two-event
 history remained unchanged. No standby destination was created.
+
+## Finite workflow retries with pending outgoing signals
+
+`cancellation=signal-retry` uses retryable application failures followed
+by successful completion. Each attempt initiates a signal at 5 and closes
+at 6. A failed predecessor must have retry state InProgress and a matching
+successor ID. Check the retry policy, attempt, positive successor backoff,
+and continued application failure; when the adjacent run is present, check
+the failure and policy across the link. The pending UUID belongs only to
+the originating attempt. This path does not cover unlimited policies,
+terminal retry exhaustion, timeouts, child runs or cron.
+
+[Focused run 52879749144](https://github.com/auenkr/temporal-rs/actions/runs/52879749144)
+at `ad50988b7` passed 25 Rust tests and all four Go/Rust combinations.
+Each pair verified 22 distinct committed IDs in both two-attempt orders
+and all six three-attempt orders. Duplicate and stale deliveries left the
+successful run current, histories intact and the destination unchanged.
+No standby signal transfer or destination was created.
