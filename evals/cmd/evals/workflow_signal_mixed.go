@@ -90,7 +90,9 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 	if held {
 		scenario = "Update-with-Start"
 		creators := []string{cluster.Go, cluster.Rust}
-		if os.Getenv("EVALS_RACE_UPDATE_CREATE") == "true" {
+		if os.Getenv("EVALS_DISTINCT_UPDATE_CREATE") == "true" {
+			creators = []string{"distinct"}
+		} else if os.Getenv("EVALS_RACE_UPDATE_CREATE") == "true" {
 			creators = []string{"race"}
 		}
 		for _, creator := range creators {

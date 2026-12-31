@@ -17,9 +17,37 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func raceUpdateCreation(ctx context.Context, clients []wf.WorkflowServiceClient, addresses []string, req *wf.ExecuteMultiOperationRequest, startWorker func() error) (*wf.ExecuteMultiOperationResponse, error) {
+	burst, err := updateCreationBurst(ctx, clients, addresses, [4]*wf.ExecuteMultiOperationRequest{req, req, req, req}, startWorker)
+	if err != nil {
+		return nil, err
+	}
+	winner := burst.replies[burst.creator]
+	var duplicate *wf.ExecuteMultiOperationResponse
+	for i, resp := range burst.replies {
+		if i == burst.creator {
+			continue
+		}
+		if duplicate != nil && !proto.Equal(duplicate, resp) {
+			return nil, fmt.Errorf("inconsistent attached replies: %v %v", duplicate, resp)
+		}
+		duplicate = resp
+	}
+	if !proto.Equal(winner.Responses[1], duplicate.Responses[1]) {
+		return nil, fmt.Errorf("creator and attached update differ: %v %v", winner, duplicate)
+	}
+	return winner, nil
+}
+
+type creationBurst struct {
+	creator int
+	replies [4]*wf.ExecuteMultiOperationResponse
+}
+
 // The unique queue has no poller until both listeners observe the initial
 // history. No caller can receive an accepted update before startWorker.
-func raceUpdateCreation(ctx context.Context, clients []wf.WorkflowServiceClient, addresses []string, req *wf.ExecuteMultiOperationRequest, startWorker func() error) (*wf.ExecuteMultiOperationResponse, error) {
+func updateCreationBurst(ctx context.Context, clients []wf.WorkflowServiceClient, addresses []string, requests [4]*wf.ExecuteMultiOperationRequest, startWorker func() error) (*creationBurst, error) {
+	req := requests[0]
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	for _, api := range clients {
@@ -43,7 +71,7 @@ func raceUpdateCreation(ctx context.Context, clients []wf.WorkflowServiceClient,
 		timings[i].origin = origin
 		go func() {
 			call := context.WithValue(ctx, startTimingKey{}, &timings[i])
-			request := proto.CloneOf(req)
+			request := proto.CloneOf(requests[i])
 			index := i % 2
 			var remote peer.Peer
 			if !rustFirst || i != leader {
@@ -121,8 +149,7 @@ func raceUpdateCreation(ctx context.Context, clients []wf.WorkflowServiceClient,
 	if err := startWorker(); err != nil {
 		return nil, err
 	}
-	var winner, duplicate *wf.ExecuteMultiOperationResponse
-	var creator string
+	burst := &creationBurst{creator: -1}
 	for range calls {
 		r := <-results
 		if r.err != nil || len(r.resp.GetResponses()) != 2 {
@@ -140,22 +167,25 @@ func raceUpdateCreation(ctx context.Context, clients []wf.WorkflowServiceClient,
 			if rustFirst && r.index != leader {
 				return nil, fmt.Errorf("caller %d created instead of the gated Rust leader", r.index)
 			}
-			if winner != nil || s.GetFirstExecutionRunId() != exec.RunId {
-				return nil, fmt.Errorf("unexpected creator: %v %v", winner, r.resp)
+			if burst.creator != -1 || s.GetFirstExecutionRunId() != exec.RunId {
+				return nil, fmt.Errorf("unexpected creator: %d %v", burst.creator, r.resp)
 			}
-			winner = r.resp
-			creator = addresses[r.index%2]
-		} else {
-			if s.GetFirstExecutionRunId() != "" || (duplicate != nil && !proto.Equal(duplicate, r.resp)) {
-				return nil, fmt.Errorf("inconsistent attached replies: %v %v", duplicate, r.resp)
-			}
-			duplicate = r.resp
+			burst.creator = r.index
+		} else if s.GetFirstExecutionRunId() != "" {
+			return nil, fmt.Errorf("unexpected attached first execution ID: %v", s)
+		}
+		burst.replies[r.index] = r.resp
+	}
+	if burst.creator == -1 {
+		return nil, fmt.Errorf("no creator: %v", burst.replies)
+	}
+	link := burst.replies[burst.creator].Responses[0].GetStartWorkflow().GetLink()
+	for _, resp := range burst.replies {
+		if !proto.Equal(link, resp.Responses[0].GetStartWorkflow().GetLink()) {
+			return nil, fmt.Errorf("inconsistent start links: %v", resp)
 		}
 	}
-	if winner == nil || duplicate == nil || !proto.Equal(winner.Responses[1], duplicate.Responses[1]) ||
-		!proto.Equal(winner.Responses[0].GetStartWorkflow().GetLink(), duplicate.Responses[0].GetStartWorkflow().GetLink()) {
-		return nil, fmt.Errorf("creator and attached update differ: %v %v", winner, duplicate)
-	}
+	creator := addresses[burst.creator%2]
 	fmt.Printf("Initial Update-with-Start go=2 rust=2 overlap=4 pre_accept_events=2 started=1 attached=3 creator=%s run=%s rust_first=%t\n", creator, exec.RunId, rustFirst)
-	return winner, nil
+	return burst, nil
 }

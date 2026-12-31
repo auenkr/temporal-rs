@@ -52,6 +52,9 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	defer c.Close()
 	w := worker.New(c, id, worker.Options{DisableRegistrationAliasing: true})
 	w.RegisterWorkflowWithOptions(heldCounter, workflow.RegisterOptions{Name: "HeldCounter"})
+	if impl == "distinct" {
+		w.RegisterWorkflowWithOptions(distinctCounter, workflow.RegisterOptions{Name: "DistinctCounter"})
+	}
 	started := false
 	startWorker := func() error {
 		err := w.Start()
@@ -95,6 +98,9 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 		}
 		defer conn.Close()
 		clients = append(clients, wf.NewWorkflowServiceClient(conn))
+	}
+	if mixed && impl == "distinct" {
+		return distinctUpdateCreation(ctx, c, clients, addresses, req, startWorker)
 	}
 	creator := 0
 	if mixed && impl == cluster.Rust {
