@@ -121,6 +121,7 @@ impl MutableState {
                         activity.last_heartbeat_details = row.last_heartbeat_details.clone();
                         activity.last_heartbeat_update_time = row.last_heartbeat_update_time;
                         activity.retry_last_failure = row.retry_last_failure.clone();
+                        activity.last_attempt_complete_time = row.last_attempt_complete_time;
                         activity.retry_last_worker_identity =
                             row.retry_last_worker_identity.clone();
                         activity.timer_task_status = row.timer_task_status;

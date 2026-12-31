@@ -128,7 +128,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW:
 			wantStatus = enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
 		case enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
-			if len(want.Events) != 2 && len(want.Events) != 3 && len(want.Events) != 5 {
+			activityClose := len(want.Events) == 6 && want.Events[4].GetActivityTaskScheduledEventAttributes() != nil
+			if !activityClose && len(want.Events) != 2 && len(want.Events) != 3 && len(want.Events) != 5 {
 				return fmt.Errorf("unexpected termination length %d", len(want.Events))
 			}
 		default:
@@ -177,9 +178,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 			pending.ScheduledEventBatchId != 4 || pending.ActivityId != run.RunId || pending.RetryMaximumAttempts != 3 ||
 			(attempt == 0 && (pending.Attempt != 1 || pending.StartedEventId != 0 || pending.TimerTaskStatus != 0)) ||
 			(attempt > 0 && (pending.Attempt != attempt || pending.StartedEventId != server.TransientEventID || pending.StartedTime == nil || pending.LastHeartbeatUpdateTime == nil || !proto.Equal(pending.LastHeartbeatDetails, activityBeat(run, attempt)) ||
-				(attempt == 1 && pending.RetryLastFailure != nil) || (attempt == 2 && pending.RetryLastFailure.GetApplicationFailureInfo().GetType() != "Transient"))) {
+				pending.RetryLastWorkerIdentity != pending.StartedIdentity || (attempt == 1 && (pending.RetryLastFailure != nil || pending.LastAttemptCompleteTime != nil)) ||
+				(attempt == 2 && (pending.LastAttemptCompleteTime == nil || pending.RetryLastFailure.GetApplicationFailureInfo().GetType() != "Transient" || pending.RetryLastFailure.Message != run.RunId)))) {
 			return fmt.Errorf("unexpected source activity: %v %v", pending, err)
 		}
+		fmt.Printf("source pending activity: %v\n", pending)
 		db := &workerCluster{restoreCluster: standby}
 		if _, err := db.sql(ctx, `CREATE TABLE activity_work(kind text, data bytea);
 CREATE FUNCTION observe_activity_work() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -197,6 +200,9 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 				"attempt": func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].Attempt = 4 },
 				"extra":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[7] = bad.ActivityInfos[5] },
 				"queue":   func(bad *pb.WorkflowMutableState) { bad.ActivityInfos[5].TaskQueue += "-wrong" },
+				"beat": func(bad *pb.WorkflowMutableState) {
+					bad.ActivityInfos[5].LastHeartbeatUpdateTime = bad.ActivityInfos[5].FirstScheduledTime
+				},
 			} {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
 				mutate(bad)

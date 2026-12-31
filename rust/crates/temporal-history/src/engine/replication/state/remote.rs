@@ -1140,6 +1140,8 @@ impl WorkflowApi {
                 let heartbeat = pending.last_heartbeat_update_time.ok_or_else(invalid)?;
                 let close = info.close_time.ok_or_else(invalid)?;
                 let failure = pending.retry_last_failure.as_ref();
+                let previous = pending.last_attempt_complete_time;
+                let completed = previous.unwrap_or(first);
                 if pending.started_event_id != crate::constants::TRANSIENT_EVENT_ID
                     || pending.start_version != last.version
                     || !pending.has_retry_policy
@@ -1148,18 +1150,19 @@ impl WorkflowApi {
                     || !uuid::Uuid::parse_str(&pending.request_id).is_ok_and(|id| !id.is_nil())
                     || pending.last_heartbeat_details.is_none()
                     || pending.timer_task_status & !7 != 0
-                    || ![first, scheduled, started, heartbeat, close]
+                    || pending.retry_last_worker_identity.is_empty()
+                    || ![first, completed, scheduled, started, heartbeat, close]
                         .is_sorted_by_key(|time| (time.seconds, time.nanos))
                     || (pending.attempt == 1
                         && (scheduled != first
                             || failure.is_some()
-                            || !pending.retry_last_worker_identity.is_empty()
+                            || previous.is_some()
                             || pending.stamp != 0))
                     || (pending.attempt > 1
                         && (scheduled == first
                             || !application_failure(failure)
                             || !is_retryable(failure, &pending.retry_non_retryable_error_types)
-                            || pending.retry_last_worker_identity.is_empty()
+                            || previous.is_none()
                             || pending.stamp != 0 && pending.stamp != pending.attempt - 1))
                 {
                     return Err(invalid());
