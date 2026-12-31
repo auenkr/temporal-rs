@@ -175,5 +175,28 @@ all checked row versions unchanged. The offline continuity check passed
 after both imports. No service or diagnostic changes were needed.
 
 This covers receiver loss between acknowledged requests while the client
-retains the token. Lost responses, token loss, interruption within a write
+retains the token. Lost responses, interruption within a write
 and switching receiver implementations mid-import remain unverified.
+
+## Lost staging token and fresh source export
+
+[Actions 53011161209](https://github.com/auenkr/temporal-rs/actions/runs/53011161209)
+at `164aabbc1` passed all four Go/Rust source and receiver combinations
+with `reader_token_loss=true`. After the first acknowledged batch and
+receiver restart, the fixture discards the token, exports the unchanged
+source again with GetWorkflowExecutionRawHistoryV2 and starts a fresh
+ImportWorkflowExecution without a token. It uses the new token for any
+remaining batch and the empty commit.
+
+Both implementations left the original staged branch and node 1 intact.
+Fresh staging created a second branch with its own node 1. At that point
+the local history read still failed and execution and current rows were
+absent. After commit, the open and terminated histories each matched the
+source exactly. The replacement branches contained nodes 1 and 1,3
+respectively. Repeating the complete import changed no checked row versions
+or branch IDs. The offline diagnostic stayed read-only and passed both times.
+
+Retaining the token avoids the extra physical branch. The abandoned rows
+remained through the final check. This test establishes neither eventual
+cleanup nor safe manual deletion. It covers a single lost staging token
+with a stable source and no concurrent writer or ambiguous commit.
