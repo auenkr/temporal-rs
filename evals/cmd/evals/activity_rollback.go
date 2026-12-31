@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -17,12 +18,17 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func (c *restoreCluster) stopThroughRetry(ctx context.Context, timing *retryTiming) (func() error, error) {
+func (c *restoreCluster) standaloneHistory() (int, *exec.Cmd) {
 	for index, peer := range c.peers {
-		args := peer.Args
-		if len(args) != 7 || args[5] != "--service" || args[6] != "history" {
-			continue
+		if peer != nil && len(peer.Args) == 7 && peer.Args[5] == "--service" && peer.Args[6] == "history" {
+			return index, peer
 		}
+	}
+	return -1, nil
+}
+
+func (c *restoreCluster) stopThroughRetry(ctx context.Context, timing *retryTiming) (func() error, error) {
+	if index, peer := c.standaloneHistory(); peer != nil {
 		if err := stopRestoreServer(peer); err != nil {
 			return nil, fmt.Errorf("stop temporary History: %w", err)
 		}
@@ -128,12 +134,10 @@ func (f *continuityFixture) checkTerminalAttempt(ctx context.Context, owner *res
 	return nil
 }
 
-func (f *continuityFixture) cancelPendingRetry(ctx context.Context, owner, passive *restoreCluster, due time.Time) error {
+func (f *continuityFixture) requestActivityCancel(call context.Context, owner *restoreCluster) error {
 	a := f.inflight
-	call, cancel := context.WithDeadline(ctx, due)
-	defer cancel()
 	if _, err := owner.workflow.SignalWorkflowExecution(call, &wf.SignalWorkflowExecutionRequest{
-		Namespace: f.name, WorkflowExecution: a.execution, SignalName: "cancel-backoff", RequestId: uuid.NewString(),
+		Namespace: f.name, WorkflowExecution: a.execution, SignalName: "cancel-activity", RequestId: uuid.NewString(),
 	}); err != nil {
 		return err
 	}
@@ -147,6 +151,16 @@ func (f *continuityFixture) cancelPendingRetry(ctx context.Context, owner, passi
 	if _, err := owner.workflow.RespondWorkflowTaskCompleted(call, &wf.RespondWorkflowTaskCompletedRequest{
 		Namespace: f.name, TaskToken: task.TaskToken, Identity: a.poll.Identity, Commands: []*command.Command{request},
 	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (f *continuityFixture) cancelPendingRetry(ctx context.Context, owner, passive *restoreCluster, due time.Time) error {
+	a := f.inflight
+	call, cancel := context.WithDeadline(ctx, due)
+	defer cancel()
+	if err := f.requestActivityCancel(call, owner); err != nil {
 		return err
 	}
 	h, err := fullLocalHistory(call, owner.workflow, f.name, a.execution)
@@ -174,6 +188,71 @@ func (f *continuityFixture) checkCanceledHistory(ctx context.Context, cell *rest
 	if err != nil || !proto.Equal(h, f.canceledHistory) {
 		return fmt.Errorf("%s cancellation history changed: %v %v", cell.name, h, err)
 	}
+	return nil
+}
+
+func (f *continuityFixture) finishRunningCancel(ctx context.Context, passive, owner *restoreCluster) error {
+	a := f.inflight
+	beat, err := owner.workflow.RecordActivityTaskHeartbeat(ctx, &wf.RecordActivityTaskHeartbeatRequest{
+		Namespace: f.name, TaskToken: a.first.TaskToken, Identity: a.poll.Identity, Details: a.beat,
+	})
+	if err != nil || !beat.GetCancelRequested() {
+		return fmt.Errorf("first promoted heartbeat missing cancellation: %v %v", beat, err)
+	}
+	fmt.Println("first promoted heartbeat saw cancellation")
+	details := payloads.EncodeString("worker-canceled-" + a.execution.RunId)
+	if _, err := owner.workflow.RespondActivityTaskCanceled(ctx, &wf.RespondActivityTaskCanceledRequest{
+		Namespace: f.name, TaskToken: a.first.TaskToken, Identity: a.poll.Identity, Details: details,
+	}); err != nil {
+		return err
+	}
+	h, err := fullLocalHistory(ctx, owner.workflow, f.name, a.execution)
+	if err != nil || len(h.GetEvents()) != 13 {
+		return fmt.Errorf("running cancellation history: %v %v", h, err)
+	}
+	req := h.Events[9].GetActivityTaskCancelRequestedEventAttributes()
+	start := h.Events[10].GetActivityTaskStartedEventAttributes()
+	terminal := h.Events[11].GetActivityTaskCanceledEventAttributes()
+	if h.Events[9].Version != 1 || req.GetScheduledEventId() != 5 || req.GetWorkflowTaskCompletedEventId() != 9 || start.GetAttempt() != 1 || start.GetScheduledEventId() != 5 ||
+		h.Events[11].Version != 2 || terminal.GetScheduledEventId() != 5 || terminal.GetStartedEventId() != 11 || terminal.GetLatestCancelRequestedEventId() != 10 ||
+		terminal.GetIdentity() != a.poll.Identity || !proto.Equal(terminal.GetDetails(), details) || h.Events[12].GetWorkflowTaskScheduledEventAttributes() == nil {
+		return fmt.Errorf("invalid running cancellation: %v %v %v", req, start, terminal)
+	}
+	f.canceledHistory = h
+	if err := f.checkTerminalAttempt(ctx, owner); err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "worker cancellation replicated", func(call context.Context) error {
+		return f.checkCanceledHistory(call, passive)
+	}); err != nil {
+		return err
+	}
+	index, prior := owner.standaloneHistory()
+	if prior == nil {
+		return fmt.Errorf("expected isolated History owner")
+	}
+	if err := stopRestoreServer(prior); err != nil {
+		return err
+	}
+	owner.peers[index] = nil
+	next, err := owner.launch(ctx, prior.Path, "canceled-restart", "history")
+	if err != nil {
+		return err
+	}
+	owner.peers[index] = next
+	fmt.Printf("canceled History restarted pid=%d->%d\n", prior.Process.Pid, next.Process.Pid)
+	if err := awaitRestore(ctx, "worker cancellation recovered", func(call context.Context) error {
+		return f.checkCanceledHistory(call, owner)
+	}); err != nil {
+		return err
+	}
+	if err := f.checkTerminalAttempt(ctx, owner); err != nil {
+		return err
+	}
+	if err := f.checkCanceledHistory(ctx, owner); err != nil {
+		return err
+	}
+	fmt.Println("running cancellation verified after restart")
 	return nil
 }
 

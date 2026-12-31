@@ -113,6 +113,30 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 			return err
 		}
 		defer os.RemoveAll(fixture.dir)
+		if os.Getenv("RUNNING_CANCEL") == "true" {
+			if os.Getenv("ROLLBACK_CANCEL") == "true" || os.Getenv("ROLLBACK_OVERDUE") == "true" {
+				return fmt.Errorf("running cancellation requires a separate handoff")
+			}
+			if err := fixture.requestActivityCancel(ctx, active); err != nil {
+				return err
+			}
+			if err := awaitRestore(ctx, "running cancellation request replicated", func(call context.Context) error {
+				for index := range cells {
+					state, err := read(call, index, fixture.inflight.execution)
+					info := state.GetActivityInfos()[5]
+					if err != nil || state.GetNextEventId() != 11 || !info.GetCancelRequested() || info.CancelRequestId != 10 || info.StartedEventId == 0 || info.Attempt != 1 || !proto.Equal(info.LastHeartbeatDetails, fixture.inflight.beat) {
+						return fmt.Errorf("cell %d pending cancellation: %v %v", index, info, err)
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := move(name, ns, 1, 2); err != nil {
+				return err
+			}
+			return fixture.finishRunningCancel(ctx, active, standby)
+		}
 		if err := move(name, ns, 1, 2); err != nil {
 			return err
 		}
