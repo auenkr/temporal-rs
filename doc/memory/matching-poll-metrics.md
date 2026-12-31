@@ -54,6 +54,32 @@ and Go pin. Two more snapshots per server follow the original phases.
   namespace-scoped `forwarded` series with `operation=AddWorkflowTask` and
   `service_role=matching`, as in service/matching/handler.go.
 
-No scoped runtime discrepancy was found. Both partitions share one Matching
-process. Cross-host forwarding, cancellation, unexpected failures, durations,
-bucket boundaries and OpenTelemetry export remain outside this check.
+Both partitions share one Matching process in this scenario.
+
+## Separate Matching owners
+
+[Focused Actions run 53030117979](https://github.com/auenkr/temporal-rs/actions/runs/53030117979)
+passed at `f2f14471e936ea4238b41267206be93f174ac97e` with the same Go pin.
+Select `matching_hosts` with `matching_poll_metrics=true`, one iteration,
+auto services and other modes off. The evals artifact has eight files named
+`poll-metrics-<root implementation>-<child implementation>-<role>.json`.
+Go/Rust, Rust/Go and Rust/Rust each matched Go/Go independently by role.
+
+After Frontend and History saw both processes, both Matching resolvers had
+to agree on a queue with root 0 on 7235 and child 1 on 7335 for both task
+types. Explicit child polls received the expected workflow and activity
+from root writes. Each scrape filters the measured namespace and checks
+the queue name before normalizing it across runs.
+
+- Both hosts recorded one request and one sample in each handler latency
+  histogram per poll method. Neither reported a poll error or timeout.
+- Only the child (9098) recorded `poll_latency`, once per type with
+  `partition=1`, `forwarded=true` and `poll_result=dispatch`.
+- Only the root (9097) recorded `poll_success`, `local_to_remote_matches`
+  and `forwarded_per_tl` once per type on partition 0. Its namespace-scoped
+  `forwarded` counter reached two under `operation=AddWorkflowTask`.
+
+No scoped runtime discrepancy was found. This covers successful forwarding
+between separate processes on one runner. Cross-host timeouts, cancellation,
+unexpected failures, durations, bucket boundaries and OpenTelemetry export
+remain outside this check.
