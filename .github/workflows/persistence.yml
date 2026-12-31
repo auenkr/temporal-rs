@@ -162,10 +162,13 @@ jobs:
       CHASM_RACE: ${{ inputs.race_business_ids }}
       CHASM_ASYNC_WRITER: ${{ (inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')) && matrix.writer || '' }}
       CHASM_COMPLETED: ${{ inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership') }}
-      CHASM_TERMINAL: ${{ inputs.terminal_business_ids }}
+      CHASM_TERMINAL: "true"
+      EVALS_SIGNED_DURATION: "true"
+      EVALS_WORKFLOW_DURATION: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ce1c4b8002e9712a9915606213e7d05aae15b291
           submodules: true
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -199,6 +202,10 @@ jobs:
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
+          for side in go rust; do
+            grep "Signed visibility frontend=$side " "$RUNNER_TEMP/business-ids.log"
+            grep "Signed workflow frontend=$side " "$RUNNER_TEMP/business-ids.log"
+          done
           if [[ "$CHASM_STARTUP" == true ]]; then
             test "$(grep -Fc 'Frontend startup verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
             exit 0
@@ -234,6 +241,18 @@ jobs:
           elif [[ "$CHASM_TERMINAL" == true ]]; then
             grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
           fi
+      - name: Check signed list projections
+        if: always() && inputs.terminal_business_ids && matrix.history == 'go'
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo test --locked -p temporal-frontend --lib signed_visibility_duration | tee "$RUNNER_TEMP/signed-test"
+          grep "signed_visibility_duration ... ok" "$RUNNER_TEMP/signed-test"
+          cargo fmt --all --check
+          cd ../evals
+          gofmt -d cmd/evals/visibility_{business_ids,signed_duration}.go cmd/evals/workflow_signed_duration.go
+          test -z "$(gofmt -l cmd/evals/visibility_{business_ids,signed_duration}.go cmd/evals/workflow_signed_duration.go)"
+          go vet ./cmd/evals
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
