@@ -38,4 +38,4 @@ jobs:
           workspaces: rust
           save-if: false
       - run: cargo clippy -p temporal-matching --all-targets --locked -- -D warnings
-      - run: cargo test -p temporal-matching --locked dispatch::
+      - run: 'cargo test -p temporal-matching --locked dispatch::'
