@@ -79,9 +79,9 @@ func (p *reverseLoss) snapshot(ctx context.Context, old *restoreCluster) (string
 		return "", err
 	}
 	db := &workerCluster{restoreCluster: old}
-	next, nodes := 8, 6
+	next, nodes := 8, []string{"1", "3", "4", "5", "6", "7"}
 	if p.activity {
-		next, nodes = 9, 3
+		next, nodes = 9, []string{"1", "3", "4", "6"}
 	}
 	rows, err := db.sql(ctx, fmt.Sprintf(`WITH k AS (SELECT decode('%x','hex') AS id)
 SELECT (SELECT xmin FROM executions WHERE run_id=id AND next_event_id=%d),
@@ -90,8 +90,13 @@ SELECT (SELECT xmin FROM executions WHERE run_id=id AND next_event_id=%d),
  (SELECT string_agg(node_id::text || ':' || xmin::text,',' ORDER BY node_id) FROM history_node WHERE tree_id=id)
 FROM k`, id[:], next))
 	fields := strings.Split(rows, "|")
-	if err != nil || len(fields) != 4 || fields[0] == "" || fields[1] == "" || fields[2] == "" || len(strings.Split(fields[3], ",")) != nodes {
+	if err != nil || len(fields) != 4 || fields[0] == "" || fields[1] == "" || fields[2] == "" || len(strings.Split(fields[3], ",")) != len(nodes) {
 		return "", fmt.Errorf("invalid reverse receiver rows %q: %v", rows, err)
+	}
+	for i, node := range strings.Split(fields[3], ",") {
+		if !strings.HasPrefix(node, nodes[i]+":") {
+			return "", fmt.Errorf("unexpected reverse node %q at %d", node, i)
+		}
 	}
 	return rows, nil
 }

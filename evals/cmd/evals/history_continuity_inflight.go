@@ -70,6 +70,10 @@ func (f *continuityFixture) completeHandoff(ctx context.Context, old, owner *res
 	if err != nil || second.GetAttempt() != 2 || second.ActivityId != "a" || !proto.Equal(second.WorkflowExecution, a.execution) || !proto.Equal(second.HeartbeatDetails, a.beat) {
 		return fmt.Errorf("promoted activity retry attempt=%d: %v", second.GetAttempt(), err)
 	}
+	if second.CurrentAttemptScheduledTime == nil || second.StartedTime == nil {
+		return fmt.Errorf("missing promoted retry timing")
+	}
+	fmt.Printf("inflight retry start offset=%s\n", second.StartedTime.AsTime().Sub(second.CurrentAttemptScheduledTime.AsTime()))
 	complete := func(token []byte) error {
 		_, err := owner.workflow.RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{
 			Namespace: f.name, TaskToken: token, Identity: a.poll.Identity, Result: a.beat,
