@@ -701,3 +701,31 @@ Each case had zero initial rows and no initial wait. After retry each
 had one durable completion and two outcome wait entries balanced by one
 cancellation and one normal return. The driver echoes the same markers
 with grep. No production difference was observed or runtime fix needed.
+
+## Concurrent retries after History replacement
+
+Enable `EVALS_PAIRED_RETRY=true` with the pre-admission fixture. After
+the failed call, the opposite Frontend retries first. Once History
+records its pending outcome wait, the original Frontend sends the same
+request with identical workflow, start request and update IDs. Require
+two simultaneous pending waits before cancelling the first retry.
+Require Canceled at that listener and one History cancellation within
+five seconds. Keep the worker stopped until the history and admission
+are checked. At acceptance the other call must still be waiting.
+
+Use the surviving RPC itself for the completion result after release.
+Compare it with replay through the cancelled listener after closure.
+Require one linked acceptance/completion pair, workflow result 1, one
+completed SQL execution and exactly two observed waits with one cancel
+and one normal return. This controls attachment order after replacement.
+It does not cover a crash while both waits are active, a free creation
+race, or cleanup of tasks outside the instrumented History outcome wait.
+
+[Focused Actions 53037343498](https://github.com/auenkr/temporal-rs/actions/runs/53037343498)
+passed candidate `45a2f0081` with driver `ce7425db8` on
+`wip/dec31-check-paired-wait`. Jobs 164228151599 (Go → Rust → Go)
+and 164228151310 (Rust → Go → Rust) each covered both initiating
+Frontends. All four cases reported two concurrent waits, one cancellation,
+one completion and zero pending waits. Count each marker once because
+the driver also prints grep matches. No runtime divergence was observed
+against Go `6f1263af4`. Production code is unchanged.

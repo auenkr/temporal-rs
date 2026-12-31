@@ -84,6 +84,9 @@ give the evidence needed to close a gap. Priorities below are rollout recommenda
 - [x] **History loss before admission.** [Four exact-ID retries](frontend-workflow-id-policies.md#history-failure-before-update-admission)
   started with zero execution rows and no pending wait. Each produced one
   durable completion with all observed wait entries accounted for.
+- [x] **Concurrent identical retries.** [Four handoffs](frontend-workflow-id-policies.md#concurrent-retries-after-history-replacement)
+  confirmed cancelling one wait left the other active through acceptance.
+  Each had one durable completion and zero pending outcome waits.
 - [x] **Ordinary update cancellation.** [History wait probes](frontend-workflow-id-policies.md#ordinary-update-wait-cleanup)
   observed all eight pending waits exit before handler release across the
   four Frontend and History pairings. Original and subsequent updates completed.
