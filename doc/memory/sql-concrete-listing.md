@@ -105,3 +105,32 @@ This verifies process restart from a captured activity result. The fixture
 does not exercise Temporal's activity scheduling or retry policy, workflow
 history recovery, or replication delivery. Namespace replication providers
 and service defaults remain unchanged.
+
+## Temporal history replay and scheduled listing activities
+
+[Actions 53051236983](https://github.com/auenkr/temporal-rs/actions/runs/53051236983)
+passed at d5f444e9e on disposable PostgreSQL 17.5. The same Persistence
+`reset_fences=migration_frontend` selector now also runs a small SDK workflow
+with the pinned Go ListWorkflows activity and an append-only CaptureTargets
+activity. Each direction has its own UUID-scoped namespace/queue combination.
+No probe polls a shared queue or registers a replication delivery activity.
+
+The first SDK process waits until history records both first-page activities
+and a completed workflow task blocked on a signal. It then stops. After the
+Frontend swap a new SDK process with sticky caching disabled signals the
+same workflow run. Only the run ID is read from disk to address that run.
+The workflow obtains the page cursor from history. The expected identities
+passed to the test are assertions only. Capture files are never a cursor
+source for this test. The earlier direct-call fixture remains separate.
+
+Go to Rust Frontend kept run 01a2ce50-9e22-78bb-bba1-d39775813597 across
+worker PIDs 6933 and 7038. Rust to Go kept 01a2ce50-b441-7b29-a037-5e97aee8e6fb
+across 7046 and 7145. Each history matched every scheduled cursor against
+the preceding list completion, with pages of 2, 1, 3 and 0 rows. All seven
+activity starts were first attempts. Three capture completions produced
+exactly the six ordered workflow/run pairs once each. Both histories ended
+in WorkflowExecutionCompleted with no failed or timed-out workflow tasks.
+The migration-frontend-probe artifact includes pre/post histories, run IDs,
+JSONL effects and process logs. No Rust discrepancy or blocker surfaced.
+This exercises Go SDK worker replacement across Frontends, not replacement
+of the migration provider or the full force-replication workflow.
