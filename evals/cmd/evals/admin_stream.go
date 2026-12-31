@@ -30,6 +30,8 @@ type adminRound struct {
 	split    bool
 	startID  atomic.Int64
 	startAck atomic.Int64
+	dropAck  bool
+	replayID int64
 }
 
 func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc.ClientConn) error {
@@ -46,11 +48,21 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 		first := true
 		for {
 			req := new(admin.StreamWorkflowReplicationMessagesRequest)
-			if down.RecvMsg(req) != nil || up.Send(req) != nil {
+			if down.RecvMsg(req) != nil {
 				cancel()
 				return
 			}
 			ack := req.GetSyncReplicationState().GetInclusiveLowWatermark()
+			if id := r.last.Load(); r.dropAck && id > 0 && ack > id {
+				fmt.Printf("dropping reverse ACK %d for task %d\n", ack, id)
+				r.ack.Store(ack)
+				cancel()
+				return
+			}
+			if up.Send(req) != nil {
+				cancel()
+				return
+			}
 			if id := r.startID.Load(); id > 0 && ack > id {
 				r.startAck.CompareAndSwap(0, ack)
 			}
@@ -118,7 +130,12 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 						if (!r.split && held == nil) || !proto.Equal(&events, &history.History{Events: winning.Events[7:]}) {
 							return fmt.Errorf("unexpected reverse task: %v", events)
 						}
-						if r.split {
+						if r.replayID != 0 {
+							if task.SourceTaskId != r.replayID || len(blobs) != 1 {
+								return fmt.Errorf("unexpected reconnect task %d", task.SourceTaskId)
+							}
+							fmt.Printf("replayed displaced completion %d\n", task.SourceTaskId)
+						} else if r.split {
 							if r.startID.Load() == 0 || task.SourceTaskId <= r.startID.Load() {
 								return fmt.Errorf("missing separate start")
 							}

@@ -203,7 +203,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	distributed := tail == "update-distributed-three" || tail == "update-distributed-four"
 	splitCompletions := tail == "update-completions-three" || tail == "update-completions-four"
 	splitBatch := splitCompletions || distributed || tail == "update-batch-split-three" || tail == "update-batch-split-four"
-	separate := tail == "update-direct" || tail == "update-stream"
+	reconnect := tail == "update-reconnect"
+	separate := tail == "update-direct" || tail == "update-stream" || reconnect
 	failover := separate || tail == "update-failover" || tail == "update-failback" || tail == "update-lagged"
 	splitUpdate := failover || splitBatch || tail == "update-split-success" || tail == "update-split-failure" || tail == "update-split-interrupted"
 	threeUpdateRuns := strings.HasPrefix(tail, "update-three-runs-")
@@ -419,8 +420,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				}
 			}
 			var round *adminRound
-			if tail == "update-lagged" || tail == "update-stream" {
-				round = &adminRound{ctx: ctx, workflow: run.WorkflowId, winning: make(chan *history.History, 1), ready: make(chan struct{}), done: make(chan error, 1), split: tail == "update-stream"}
+			if tail == "update-lagged" || tail == "update-stream" || reconnect {
+				round = &adminRound{ctx: ctx, workflow: run.WorkflowId, winning: make(chan *history.History, 1), ready: make(chan struct{}), done: make(chan error, 1), split: separate, dropAck: reconnect}
 				select {
 				case standby.adminRounds <- round:
 				case <-ctx.Done():
@@ -624,6 +625,31 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					}
 					fmt.Println("verified delayed reverse delivery after v11 promotion")
 				}
+				if reconnect {
+					before, err := read(ctx, source, run)
+					if err != nil {
+						return err
+					}
+					replay := &adminRound{ctx: ctx, workflow: run.WorkflowId, winning: make(chan *history.History, 1), ready: make(chan struct{}), done: make(chan error, 1), split: true, replayID: round.last.Load()}
+					replay.winning <- final
+					select {
+					case standby.adminRounds <- replay:
+					case <-time.After(40 * time.Second):
+						return fmt.Errorf("missing reverse reconnect")
+					}
+					if err := awaitRestoreFor(local, 40*time.Second, "reconnect replay acknowledged", func(call context.Context) error {
+						if replay.last.Load() != replay.replayID || replay.ack.Load() <= replay.replayID {
+							return fmt.Errorf("expected replay %d got %d ack %d", replay.replayID, replay.last.Load(), replay.ack.Load())
+						}
+						return checkSplit(call)
+					}); err != nil {
+						return err
+					}
+					after, err := read(ctx, source, run)
+					if err != nil || !proto.Equal(before.GetExecutionInfo().GetVersionHistories(), after.GetExecutionInfo().GetVersionHistories()) {
+						return fmt.Errorf("replay changed branches: %v", err)
+					}
+				}
 				if separate {
 					startReq.ScheduledEventId, startReq.RequestId = 9, uuid.NewString()
 					task, err := source.RecordWorkflowTaskStarted(local, startReq)
@@ -641,12 +667,42 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 						return fmt.Errorf("returned duplicate: %v", err)
 					}
 				}
+				if reconnect {
+					winner, err := fullLocalHistory(local, active.workflow, name, run)
+					if err != nil || len(winner.GetEvents()) != 13 || !proto.Equal(&history.History{Events: winner.Events[:7]}, &history.History{Events: final.Events[:7]}) || winner.Events[11].GetWorkflowExecutionUpdateCompletedEventAttributes().GetAcceptedEventId() != 5 || winner.Events[12].GetWorkflowExecutionCompletedEventAttributes() == nil {
+						return fmt.Errorf("invalid returned history: %v %v", winner, err)
+					}
+					for i, event := range winner.Events {
+						if event.EventId != int64(i+1) || (i >= 7 && event.Version != 11) {
+							return fmt.Errorf("unexpected returned event %v", event)
+						}
+					}
+					for pass := 0; pass < 2; pass++ {
+						for _, batch := range [][]*history.HistoryEvent{winner.Events[7:9], winner.Events[9:10], winner.Events[10:]} {
+							data, err := proto.Marshal(&history.History{Events: batch})
+							if err != nil {
+								return err
+							}
+							_, err = target.ReplicateEventsV2(ctx, &hs.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: run,
+								VersionHistoryItems: []*versions.VersionHistoryItem{{EventId: 6, Version: 1}, {EventId: 7, Version: 2}, {EventId: batch[len(batch)-1].EventId, Version: 11}},
+								Events:              &common.DataBlob{EncodingType: enums.ENCODING_TYPE_PROTO3, Data: data}})
+							if err != nil {
+								return fmt.Errorf("forward pass %d event %d: %w", pass, batch[0].EventId, err)
+							}
+						}
+						got, err := fullLocalHistory(local, standby.workflow, name, run)
+						if err != nil || !proto.Equal(got, winner) {
+							return fmt.Errorf("forward pass %d history: %v %v", pass, got, err)
+						}
+					}
+					fmt.Println("verified full 13-event convergence and forward replay")
+				}
 				for _, client := range clients {
 					state, err := read(ctx, client, run)
 					info := state.GetExecutionInfo()
 					ptr := info.GetUpdateInfos()[id].GetCompletion()
 					want := int64(9)
-					if separate && client == source {
+					if reconnect || (separate && client == source) {
 						want = 12
 					}
 					if err != nil || state.GetNextEventId() != want+2 || info.GetUpdateCount() != 1 || len(info.GetUpdateInfos()) != 1 || ptr.GetEventId() != want || ptr.GetEventBatchId() != want-1 {
