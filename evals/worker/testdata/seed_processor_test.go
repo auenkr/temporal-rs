@@ -62,7 +62,7 @@ func TestSeedBatchReplay(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	addr := "127.0.0.1:17439"
 	if os.Getenv("SOURCE_ADMIN") == "rust" {
-		addr = "127.0.0.1:7233"
+		addr = "127.0.0.1:17233"
 	}
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		err := invoke(ctx, method, req, reply, cc, opts...)
@@ -86,8 +86,11 @@ func TestSeedBatchReplay(t *testing.T) {
 	reg := namespace.NewMockRegistry(ctrl)
 	ns := namespace.NewGlobalNamespaceForTest(&p.NamespaceInfo{Id: id, Name: "one"}, nil, &p.NamespaceReplicationConfig{Clusters: []string{"active", "standby"}}, 0)
 	reg.EXPECT().GetNamespaceByID(namespace.ID(id)).Return(ns, nil).AnyTimes()
-	m := matchingservicemock.NewMockMatchingServiceClient(ctrl)
-	processor := newReplicationMessageProcessor("standby", "active", log.NewNoopLogger(), nil, dynamicconfig.GetBoolPropertyFn(false), dynamicconfig.GetBoolPropertyFn(false), nil, peer, metrics.NoopMetricsHandler, nil, nil, host, ring, nil, m, reg)
+	live,err:=grpc.NewClient("127.0.0.1:17435",grpc.WithTransportCredentials(insecure.NewCredentials()),grpc.WithUnaryInterceptor(func(ctx context.Context,method string,req,reply any,cc *grpc.ClientConn,invoke grpc.UnaryInvoker,opts ...grpc.CallOption)error{
+ err:=invoke(ctx,method,req,reply,cc,opts...);if err==nil{applied++};return err
+ }));require.NoError(t,err);defer live.Close()
+ m:=matchingservice.NewMatchingServiceClient(live)
+ processor := newReplicationMessageProcessor("standby", "active", log.NewNoopLogger(), nil, dynamicconfig.GetBoolPropertyFn(false), dynamicconfig.GetBoolPropertyFn(false), nil, peer, metrics.NoopMetricsHandler, nil, nil, host, ring, nil, m, reg)
 	stop := func(cursor int64, count, fetches int) {
 		require.Equal(t, cursor, processor.lastProcessedMessageID)
 		require.Equal(t, cursor, processor.lastRetrievedMessageID)
@@ -97,25 +100,10 @@ func TestSeedBatchReplay(t *testing.T) {
 		time.Sleep(time.Minute)
 		t.Fatal("runner did not stop processor")
 	}
-	m.EXPECT().ApplyTaskQueueUserDataReplicationEvent(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(func(_ context.Context, r *matchingservice.ApplyTaskQueueUserDataReplicationEventRequest, _ ...grpc.CallOption) (*matchingservice.ApplyTaskQueueUserDataReplicationEventResponse, error) {
-		if phase == "first" && mode == "mid" && r.TaskQueue == "migration-seed-e" {
-			stop(-1, 4, 1)
-		}
-		index := applied
-		if phase == "restart" {
-			index += 4
-		}
-		b, err := proto.Marshal(r)
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("go-%s-%d.pb", mode, index)), b, 0600))
-		applied++
-		return &matchingservice.ApplyTaskQueueUserDataReplicationEventResponse{}, nil
-	})
 	processor.handleReplicationTasks()
 	switch phase {
 	case "first":
-		require.Equal(t, "boundary", mode)
-		stop(9, 4, 1)
+		t.Fatal("first processor passed D without interruption")
 	case "restart":
 		require.Equal(t, 5, applied)
 		probe := exec.Command(os.Getenv("ADMIN_TEST"), "-test.v", "-test.run=^TestSeedAdminPostgres$")

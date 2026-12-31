@@ -32,11 +32,12 @@ import (
 func TestSeedAdminPostgres(t *testing.T) {
 	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
 	mode, starter := os.Getenv("MODE"), os.Getenv("STARTER")
-	require.Contains(t, []string{"mid", "boundary"}, mode)
+	require.Contains(t, []string{"pre", "post"}, mode)
 	require.Contains(t, []string{"go", "rust"}, starter)
 	source := os.Getenv("SOURCE_ADMIN")
 	require.Contains(t, []string{"go", "rust"}, source)
-	db := "temporal_seed_" + mode + "_" + starter + "_" + source
+	target:=os.Getenv("GLOBAL_KIND");require.Contains(t,[]string{"go","rust"},target)
+ db := "temporal_seed_" + mode + "_" + starter + "_" + source+"_"+target
 	cfg := config.SQL{PluginName: postgresql.PluginName, DatabaseName: db, User: "temporal", Password: "temporal", ConnectAddr: "127.0.0.1:5432", ConnectProtocol: "tcp", MaxConns: 4, MaxIdleConns: 1}
 	logger := log.NewNoopLogger()
 	serializer := serialization.NewSerializer()
@@ -67,17 +68,15 @@ func TestSeedAdminPostgres(t *testing.T) {
 		for range 6 {
 			publish(6)
 		} // IDs 0..5 must be skipped by the stored cursor.
-		for id := 6; id <= 9; id++ {
+		for id := 6; id <= 10; id++ {
 			publish(id)
 		}
-		if mode == "mid" {
-			publish(10)
-		}
+		
 		require.NoError(t, q.UpdateAckLevel(ctx, 5, "standby"))
 		require.EqualValues(t, 5, ack())
 		return
 	case "health":
-		conn, err := grpc.NewClient("127.0.0.1:7233", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err := grpc.NewClient("127.0.0.1:17233", grpc.WithTransportCredentials(insecure.NewCredentials()))
 		require.NoError(t, err)
 		defer conn.Close()
 		require.Eventually(t, func() bool {
@@ -94,9 +93,7 @@ func TestSeedAdminPostgres(t *testing.T) {
 		}
 		require.Equal(t, want, ack())
 		t.Logf("%s %s durable ack=%d", db, os.Getenv("FETCH"), want)
-		if os.Getenv("FETCH") == "before" && mode == "boundary" {
-			publish(10)
-		}
+		
 		return
 	case "serve":
 	default:
@@ -156,9 +153,7 @@ func TestSeedAdminPostgres(t *testing.T) {
 		require.Equal(t, []int64{5, 5, 5, 10}[step], call.before)
 		require.Equal(t, []int64{5, 5, 10, 10}[step], call.after)
 		last := int64(10)
-		if mode == "boundary" && step == 0 {
-			last = 9
-		}
+		
 		require.Equal(t, last, resp.Messages.LastRetrievedMessageId)
 		count := 0
 		if step < 2 {

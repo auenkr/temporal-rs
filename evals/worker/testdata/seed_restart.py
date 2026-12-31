@@ -55,14 +55,15 @@ def exercise(env, first, second):
 
 
 def rust_frontend(env, first, second):
-    suffix = f"seed_{env['MODE']}_{first}_rust"
+    suffix = f"seed_{env['MODE']}_{first}_rust_{env['GLOBAL_KIND']}"
     server_env = dict(
         PATH=env["PATH"], HOME=env["HOME"], DB="postgres12", POSTGRES_SEEDS="127.0.0.1",
         DB_PORT="5432", POSTGRES_USER="temporal", POSTGRES_PWD="temporal",
         DBNAME=f"temporal_{suffix}", VISIBILITY_DBNAME=f"temporal_visibility_{suffix}",
         NUM_HISTORY_SHARDS="4", BIND_ON_IP="127.0.0.1", TEMPORAL_BROADCAST_ADDRESS="127.0.0.1",
         DYNAMIC_CONFIG_FILE_PATH=str(Path(__file__).resolve().parents[2] / "config/dynamicconfig.yaml"),
-        LOG_LEVEL="info",
+        LOG_LEVEL="info", FRONTEND_GRPC_PORT="17233", FRONTEND_HTTP_PORT="17243",
+        FRONTEND_MEMBERSHIP_PORT="16933",
     )
     with (results / f"{suffix}.log").open("w") as log, subprocess.Popen(
         [env["RUST_SERVER"], "--allow-no-auth", "start", "--service", "frontend"],
@@ -106,9 +107,8 @@ def go_admin(env, first, second):
 
 
 serve = {"go": go_admin, "rust": rust_frontend}[os.environ["SOURCE_ADMIN"]]
-for mode in ("mid", "boundary"):
-    for first, second in (("go", "rust"), ("rust", "go")):
-        env = dict(os.environ, MODE=mode, STARTER=first)
-        source(env, "setup")
-        serve(env, first, second)
-        source(env, "final")
+first = os.environ["STARTER"]
+second = {"go": "rust", "rust": "go"}[first]
+source(os.environ, "setup")
+serve(os.environ, first, second)
+source(os.environ, "final")

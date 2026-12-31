@@ -99,8 +99,6 @@ impl AdminService for Source {
 
 #[derive(Default)]
 struct Matching {
-    stop_at_e: AtomicBool,
-    reached_e: tokio::sync::Notify,
     fails: AtomicBool,
     requests: Mutex<Vec<ApplyTaskQueueUserDataReplicationEventRequest>>,
 }
@@ -111,12 +109,6 @@ impl MatchingService for Matching {
         &self,
         request: Request<ApplyTaskQueueUserDataReplicationEventRequest>,
     ) -> Result<Response<ApplyTaskQueueUserDataReplicationEventResponse>, Status> {
-        if self.stop_at_e.load(Ordering::SeqCst)
-            && request.get_ref().task_queue == "migration-seed-e"
-        {
-            self.reached_e.notify_one();
-            return std::future::pending().await;
-        }
         self.requests.lock().unwrap().push(request.into_inner());
         if self.fails.load(Ordering::SeqCst) {
             return Err(Status::unavailable("no matching host"));
@@ -538,28 +530,39 @@ impl AdminService for SeedAdmin {
     }
 }
 
+struct SeedMatching(tonic::transport::Channel,std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl MatchingService for SeedMatching {
+ async fn apply_task_queue_user_data_replication_event(&self,request:Request<ApplyTaskQueueUserDataReplicationEventRequest>)->Result<Response<ApplyTaskQueueUserDataReplicationEventResponse>,Status>{
+ use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_client::MatchingServiceClient;
+ let response=MatchingServiceClient::new(self.0.clone()).apply_task_queue_user_data_replication_event(request).await?;
+ self.1.fetch_add(1,Ordering::SeqCst);Ok(response)
+ }
+}
+
 #[tokio::test]
 #[ignore = "requires the PostgreSQL seed replay Actions process harness"]
 async fn seed_batch_replay() {
-    use prost::Message;
     use std::{env, fs};
     assert_eq!(env::var("GITHUB_ACTIONS").unwrap(), "true");
-    let dir = std::path::PathBuf::from(env::var_os("RESULTS").unwrap());
     let mode = env::var("MODE").unwrap();
     let phase = env::var("PHASE").unwrap();
     let (start, end, count, cursor) = match phase.as_str() {
-        "first" => (0, 1, 4, if mode == "mid" { -1 } else { 9 }),
+        "first" => (0, 1, 0, -1),
         "restart" => (1, 3, 5, 10),
         "final" => (3, 4, 0, 10),
         _ => panic!("unknown phase"),
     };
-    let (standby, deps) = standby(&mode, "local").await;
+    let (standby,mut deps)=standby(&mode,"local").await;
+ let live=Arc::new(SeedMatching(tonic::transport::Endpoint::from_static("http://127.0.0.1:17435").connect().await.unwrap(),Default::default()));
+ deps.matching=live.clone();
     standby.source.push_namespace(ID, "one");
     let mut setup = standby.processor(deps);
     setup.poll().await;
     let addr = match env::var("SOURCE_ADMIN").unwrap().as_str() {
         "go" => "http://127.0.0.1:17439",
-        "rust" => "http://127.0.0.1:7233",
+        "rust" => "http://127.0.0.1:17233",
         _ => panic!("unexpected source"),
     };
     let channel = tonic::transport::Endpoint::from_static(addr)
@@ -571,16 +574,10 @@ async fn seed_batch_replay() {
         step: start.into(),
     });
     let mut processor = Processor::new(setup.dependencies.clone(), "active".into(), admin.clone());
-    if phase == "first" && mode == "mid" {
-        standby.matching.stop_at_e.store(true, Ordering::SeqCst);
-        tokio::select! {
-            ()=processor.poll()=>panic!("batch returned before interruption"),
-            ()=standby.matching.reached_e.notified()=>{}
-        }
-    } else {
-        processor.poll().await;
+    processor.poll().await;
+    assert_ne!(phase,"first","first processor passed D without interruption");
         if phase == "restart" {
-            assert_eq!(standby.matching.requests.lock().unwrap().len(), 5);
+            assert_eq!(live.1.load(Ordering::SeqCst),5);
             let status = std::process::Command::new(env::var_os("ADMIN_TEST").unwrap())
                 .args(["-test.v", "-test.run=^TestSeedAdminPostgres$"])
                 .env("FETCH", "redelivered")
@@ -589,19 +586,9 @@ async fn seed_batch_replay() {
             assert!(status.success());
             processor.poll().await;
         }
-    }
     assert_eq!(processor.cursor, cursor);
     assert_eq!(admin.step.load(Ordering::SeqCst), end);
-    let requests = standby.matching.requests.lock().unwrap();
-    assert_eq!(requests.len(), count);
-    for (i, request) in requests.iter().enumerate() {
-        let index = if phase == "restart" { i + 4 } else { i };
-        fs::write(
-            dir.join(format!("rust-{mode}-{index}.pb")),
-            request.encode_to_vec(),
-        )
-        .unwrap();
-    }
+    assert_eq!(live.1.load(Ordering::SeqCst),count);
     fs::write(env::var_os("READY").unwrap(), "ready").unwrap();
     if phase != "final" {
         std::thread::sleep(std::time::Duration::from_secs(60));
