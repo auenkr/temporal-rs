@@ -70,8 +70,9 @@ class Storage(BaseHTTPRequestHandler):
                 writes = attempts.setdefault(run, [])
                 writes.append(index)
                 (root / (run + '.parts')).write_text(','.join(writes))
-                if index == '1' and writes.count(index) == 1:
-                    self.send_error(400, 'injected second history part failure')
+                fail_at = '4' if run.endswith('-edges') else '1'
+                if index == fail_at and writes.count(index) == 1:
+                    self.send_error(400, 'injected history part failure')
                     return
                 if key in objects:
                     self.send_error(409, 'duplicate history PUT')

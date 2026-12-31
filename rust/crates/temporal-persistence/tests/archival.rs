@@ -105,7 +105,9 @@ async fn archive_sqlite_pages() {
         }
     }
     assert_eq!(read_history_page(&output, &read).unwrap().batches, batches);
-    check_history_parts(&manager, &directory).await;
+    for name in ["parts", "edges"] {
+        check_history_parts(&manager, &directory, name).await;
+    }
 }
 
 #[tokio::test]
@@ -213,7 +215,7 @@ async fn mixed_s3_pages() {
     assert!(last.next_page_token.is_empty());
 }
 
-async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path) {
+async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path, name: &str) {
     use std::fs;
     use temporal_proto::temporal::server::api::archiver::v1::HistoryBlob;
 
@@ -233,7 +235,7 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path)
         ..Default::default()
     })
     .unwrap();
-    let data = fs::read(root.join("parts.json")).unwrap();
+    let data = fs::read(root.join(format!("{name}.json"))).unwrap();
     let blob: HistoryBlob = temporal_common::archival::decode_archive(&data).unwrap();
     let branch = new_history_branch(Uuid::new_v4().to_string(), None, Vec::new());
     for (index, batch) in blob.body.iter().enumerate() {
@@ -249,15 +251,17 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path)
         manager.append_history_nodes(&append).await.unwrap();
     }
     let uri = "s3://bucket/archive";
-    let token = fs::read(root.join("parts.go")).unwrap();
-    for run_id in ["go-parts", "rust-parts"] {
+    let token = fs::read(root.join(format!("{name}.go"))).unwrap();
+    for writer in ["go", "rust"] {
+        let run = format!("{writer}-{name}");
+        let run_id = run.as_str();
         let request = ArchiveRequest {
             namespace: "fixture",
             namespace_id: "ns",
             workflow_id: "parts/雪",
             run_id,
             close_failover_version: 10,
-            next_event_id: 6,
+            next_event_id: blob.body.len() as i64 + 1,
         };
         let result = provider
             .archive(uri, manager, &request, 1, branch.clone(), 1)
@@ -270,10 +274,10 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path)
             next_page_token: None,
             page_size: 1,
         };
-        if run_id == "go-parts" {
+        if writer == "go" {
             result.unwrap();
             read.next_page_token = Some(&token);
-            read.page_size = 3;
+            read.page_size = blob.body.len() as i64 - 2;
             let tail = provider.read(uri.into(), read).await.unwrap();
             assert!(tail.batches == blob.body[2..]);
             assert!(tail.next_page_token.is_none());
@@ -283,7 +287,7 @@ async fn check_history_parts(manager: &ExecutionManager, root: &std::path::Path)
             assert!(first.batches == blob.body[..2]);
             let cursor = first.next_page_token.unwrap();
             assert_eq!(cursor, token);
-            fs::write(root.join("parts.rust"), cursor).unwrap();
+            fs::write(root.join(format!("{name}.rust")), cursor).unwrap();
         }
     }
 }

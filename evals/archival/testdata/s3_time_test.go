@@ -296,18 +296,41 @@ func checkHistoryParts(t *testing.T, client S3API, uri archiver.URI, dir string)
 		}
 		batches = append(batches, &historypb.History{Events: []*historypb.HistoryEvent{event}})
 	}
+	checkHistoryLayout(t, client, uri, dir, "parts", batches, []int{2, 2, 1}, "0,1,1,2")
+	var edges []*historypb.History
+	estimator := archiver.NewJSONSizeEstimator()
+	for i, delta := range []int{-1, 0, 0, 1, targetHistoryBlobSize, 0} {
+		event := &historypb.HistoryEvent{EventId: int64(i + 1), Version: 10}
+		batch := &historypb.History{Events: []*historypb.HistoryEvent{event}}
+		if i != 1 && i != 5 {
+			marker := &historypb.MarkerRecordedEventAttributes{MarkerName: "x"}
+			event.Attributes = &historypb.HistoryEvent_MarkerRecordedEventAttributes{MarkerRecordedEventAttributes: marker}
+			base, err := estimator.EstimateSize(batch)
+			require.NoError(t, err)
+			marker.MarkerName = strings.Repeat("x", targetHistoryBlobSize+delta-base+1)
+			size, err := estimator.EstimateSize(batch)
+			require.NoError(t, err)
+			require.Equal(t, targetHistoryBlobSize+delta, size)
+		}
+		edges = append(edges, batch)
+	}
+	checkHistoryLayout(t, client, uri, dir, "edges", edges, []int{2, 1, 1, 1, 1}, "0,1,2,3,4,4")
+}
+
+func checkHistoryLayout(t *testing.T, client S3API, uri archiver.URI, dir, name string, batches []*historypb.History, layout []int, attemptsWant string) {
+	t.Helper()
 	manager := persistence.NewMockExecutionManager(gomock.NewController(t))
 	manager.EXPECT().ReadHistoryBranchByBatch(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, req *persistence.ReadHistoryBranchRequest) (*persistence.ReadHistoryBranchByBatchResponse, error) {
-			if req.MinEventID > 5 {
+			if req.MinEventID > int64(len(batches)) {
 				return nil, serviceerror.NewNotFound("end")
 			}
 			return &persistence.ReadHistoryBranchByBatchResponse{History: batches[req.MinEventID-1:]}, nil
 		}).AnyTimes()
 	store := &historyArchiver{executionManager: manager, s3cli: client, logger: log.NewNoopLogger(), metricsHandler: metrics.NoopMetricsHandler}
 	req := &archiver.ArchiveHistoryRequest{
-		NamespaceID: "ns", Namespace: "fixture", WorkflowID: "parts/雪", RunID: "go-parts",
-		BranchToken: []byte("branch"), CloseFailoverVersion: 10, NextEventID: 6,
+		NamespaceID: "ns", Namespace: "fixture", WorkflowID: "parts/雪", RunID: "go-" + name,
+		BranchToken: []byte("branch"), CloseFailoverVersion: 10, NextEventID: int64(len(batches) + 1),
 	}
 	read := &archiver.GetHistoryRequest{
 		NamespaceID: req.NamespaceID, WorkflowID: req.WorkflowID, RunID: req.RunID,
@@ -316,28 +339,29 @@ func checkHistoryParts(t *testing.T, client S3API, uri archiver.URI, dir string)
 	if os.Getenv("READ_RUST") == "" {
 		data, err := Encode(&archiverpb.HistoryBlob{Body: batches})
 		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "parts.json"), data, 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name+".json"), data, 0600))
 		require.Error(t, store.Archive(t.Context(), uri, req))
 		page, err := store.Get(t.Context(), uri, read)
 		require.NoError(t, err)
 		require.Len(t, page.HistoryBatches, 2)
 		require.NotEmpty(t, page.NextPageToken)
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "parts.go"), page.NextPageToken, 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name+".go"), page.NextPageToken, 0600))
 		return
 	}
-	for _, run := range []string{"go-parts", "rust-parts"} {
+	for _, run := range []string{"go-" + name, "rust-" + name} {
 		req.RunID, read.RunID = run, run
-		if run == "rust-parts" {
+		if run == "rust-"+name {
 			require.NoError(t, store.Archive(t.Context(), uri, req))
 		}
 		require.NoError(t, store.Archive(t.Context(), uri, req))
 		attempts, err := os.ReadFile(filepath.Join(dir, run+".parts"))
 		require.NoError(t, err)
-		require.Equal(t, "0,1,1,2", string(attempts))
+		require.Equal(t, attemptsWant, string(attempts), run)
 		iterator := archiver.NewHistoryIterator(req, manager, targetHistoryBlobSize)
-		for i := 0; i < 3; i++ {
+		for i, count := range layout {
 			want, err := iterator.Next(t.Context())
 			require.NoError(t, err)
+			require.Len(t, want.Body, count)
 			key := constructHistoryKey(uri.Path(), req.NamespaceID, req.WorkflowID, run, 10, i)
 			data, err := Download(t.Context(), client, uri, key)
 			require.NoError(t, err)
@@ -346,13 +370,13 @@ func checkHistoryParts(t *testing.T, client S3API, uri archiver.URI, dir string)
 			require.True(t, proto.Equal(want, got), key)
 		}
 		require.False(t, iterator.HasNext())
-		read.NextPageToken, err = os.ReadFile(filepath.Join(dir, "parts.rust"))
+		read.NextPageToken, err = os.ReadFile(filepath.Join(dir, name+".rust"))
 		require.NoError(t, err)
-		read.PageSize = 3
+		read.PageSize = len(batches) - 2
 		page, err := store.Get(t.Context(), uri, read)
 		require.NoError(t, err)
 		require.Empty(t, page.NextPageToken)
-		require.Len(t, page.HistoryBatches, 3)
+		require.Len(t, page.HistoryBatches, len(batches)-2)
 		for i, batch := range page.HistoryBatches {
 			require.True(t, proto.Equal(batch, batches[i+2]))
 		}
