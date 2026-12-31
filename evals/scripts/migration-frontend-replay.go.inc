@@ -318,6 +318,11 @@ func TestMigrationHistoryReplay(t *testing.T) {
 					data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(&historypb.History{Events: events})
 					require.NoError(t, err)
 					path := filepath.Join(dir, "go-control-"+target.RunID+".pb")
+					if os.Getenv("MIGRATION_REVERSE") == "true" {
+						original, err := os.ReadFile(filepath.Join(dir, "rust-writer-"+target.RunID+".pb"))
+						require.NoError(t, err)
+						require.Equal(t, original, data, "Rust writer history changed for %s", target.RunID)
+					}
 					if in.Direction == "retry-go-go" {
 						require.NoError(t, os.WriteFile(path, data, 0600))
 					} else {
