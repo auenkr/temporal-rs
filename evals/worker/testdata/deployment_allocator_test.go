@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+ "path/filepath"
+ "strings"
 	"testing"
 	"time"
 
@@ -18,8 +20,22 @@ const resizeTarget = "demo/fixture"
 
 var resizeConflict = errors.New("resize identity reused for another size")
 
+func resizeFailover()bool{return os.Getenv("RESIZE_PG_ROOT")!=""}
+func revisionName()string{if resizeFailover(){return "resize-failover"};return "resize-revision"}
+func resizeCluster(t *testing.T,action string){
+ t.Helper()
+ ctx,cancel:=context.WithTimeout(context.Background(),45*time.Second);defer cancel()
+ out,err:=exec.CommandContext(ctx,"bash",os.Getenv("RESIZE_PG_SCRIPT"),action).CombinedOutput()
+ t.Logf("resize postgres %s: %s",action,out)
+ if err!=nil{logs,_:=filepath.Glob(filepath.Join(os.Getenv("RESIZE_PG_ROOT"),"postgres-*.log"));for _,path:=range logs{data,_:=os.ReadFile(path);t.Logf("%s: %s",path,data)}}
+ require.NoError(t,err)
+}
 func resizeDB(ctx context.Context) (*pgx.Conn, error) {
-	return pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:5432/"+os.Getenv("DBNAME")+"?sslmode=disable")
+	if root:=os.Getenv("RESIZE_PG_ROOT");root!=""{
+ node,err:=os.ReadFile(filepath.Join(root,"current"));if err!=nil{return nil,err}
+ return pgx.Connect(ctx,"host="+filepath.Join(root,"s"+strings.TrimSpace(string(node)))+" port=5432 user=postgres dbname=postgres sslmode=disable")
+ }
+ return pgx.Connect(ctx, "postgres://temporal:temporal@127.0.0.1:5432/"+os.Getenv("DBNAME")+"?sslmode=disable")
 }
 
 type resizeAllocation struct {
@@ -77,7 +93,7 @@ func resizeTransaction(ctx context.Context, target, key, size string, delivery [
 			return out, errors.New("changed revision on delivery")
 		}
 		switch {
-		case delivery[3] == "miss-"+size && delivery[5] == "1":
+		case !resizeFailover() && delivery[3] == "miss-"+size && delivery[5] == "1":
 			out.Result = "dropped"
 		case out.Revision != out.Current:
 			out.Result = "rejected"
@@ -89,6 +105,7 @@ func resizeTransaction(ctx context.Context, target, key, size string, delivery [
 			}
 			out.After = size
 			out.Result = "commit"
+ if resizeFailover() && delivery[3]=="miss-"+size && delivery[5]=="1"{out.Result="lost-reply"}
 		}
 	}
 	return out, tx.Commit(ctx)
@@ -122,6 +139,7 @@ func restartAllocator(t *testing.T, key, size, expected string) {
 			var exit *exec.ExitError
 			require.ErrorAs(t, err, &exit, "%s", output)
 			require.Equal(t, 42, exit.ExitCode(), "%s", output)
+ if resizeFailover(){resizeCluster(t,"promote")}
 		} else {
 			require.NoError(t, err, "%s", output)
 		}

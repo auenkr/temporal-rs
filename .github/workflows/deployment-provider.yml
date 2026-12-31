@@ -265,6 +265,7 @@ jobs:
         run: |
           set -eo pipefail
           root="$RESULTS"
+          export RESIZE_PG_SCRIPT="$GITHUB_WORKSPACE/evals/worker/testdata/resize_failover.sh"
           run_case() {
             local impl="$1" frontend="$2"
             export WORKER_IMPL="$impl" FRONTEND_IMPL="$frontend" RESULTS="$root/$impl-$frontend"
