@@ -128,3 +128,76 @@ with the contiguous 13-event winning history. Both databases point to one
 completion at 12 in batch 11 for acceptance 5. Current-run polls agree,
 stale v1 and demoted v2 completions fail, and the v11 duplicate is rejected.
 Automatic forward stream scheduling was not exercised.
+
+## Automatic forward scheduling during reverse reconnect
+
+Select `update-forward`. The initial v1 prefix still uses the controlled
+fixture through event 6. After failback the forward Admin stream is open
+before releasing the delayed reverse tasks. No v11 catch-up RPC is used.
+The observer requires contiguous v11 events 8–13 for the same run and an
+ACK beyond the closing task. The reverse relay drops the first closing ACK
+and requires the same task ID and original v2 events on a new stream.
+
+[Baseline](https://github.com/auenkr/temporal-rs/actions/runs/52963006775)
+showed both Rust passive peers stopped replaying the unacknowledged v2
+completion after receiving the v11 failure and reschedule. The current
+branch no longer contains that outcome. In 66f23883c the Rust sender can
+read the retained sibling when the shared start, exact queued range,
+pending reschedule and single accepted update match. The previous direct
+active-namespace restriction is unchanged.
+
+[Verification](https://github.com/auenkr/temporal-rs/actions/runs/52964288671)
+passed four Go/Rust pairings and 27 focused Rust tests. Both Rust passive
+peers saw forward event 8 before reverse replay and event 13 afterward.
+All pairs rejected stale completions, matched the full 13-event history
+and stored one completion at 12 in batch 11 with the same polled result.
+This covers reconnect while the replacement task is scheduled. Replay
+after that task has started or closed remains outside this case.
+
+## Reverse replay after replacement start and close
+
+Select `update-late` for both timings. The reverse relay drops the ACK for
+the displaced v2 completion and admits the replacement stream only after
+both databases and the forward observer reach event 10 (v11 task started)
+or 13 (workflow closed). The replacement result contains `returned-v11`
+so replaying the original outcome cannot satisfy the final polls.
+
+In [the baseline](https://github.com/auenkr/temporal-rs/actions/runs/52965457987)
+Go passed both timings. Rust senders ended the stream without replaying the
+task. Rust receivers saw the replay from Go but did not acknowledge it.
+ec86e98e1 extends the retained-branch sender check to the linked started
+task and the exact winning completion pointer. Receivers require a unique
+stored sibling and verify the replayed events against it before ACK.
+This path performs no workflow mutation and keeps the active RPC guard.
+
+[Actions verification](https://github.com/auenkr/temporal-rs/actions/runs/52966759934)
+passed both timings in all four pairings. The task ID survived reconnect,
+version histories were unchanged, stale completion was rejected again
+and automatic forward delivery converged on all 13 events. Each database
+held one completion at 12 in batch 11 and current-run polls returned the
+v11 result. These checks cover one accepted update and a single replacement
+task, with no receiver process restart.
+
+## Restart the reverse History receiver before late replay
+
+Select `update-cold`. After withholding the v2 completion ACK, wait for
+both databases and the forward ACK through v11 event 10 or 13. Stop the
+returned owner's isolated History process with SIGTERM and relaunch the
+same executable against its existing database. Matching and Worker stay up.
+Require the same next event ID, version histories and update pointer before
+allowing the replacement reverse stream. At event 10 reopen the forward
+stream and finish the task using the pre-restart start response.
+
+In [the first run](https://github.com/auenkr/temporal-rs/actions/runs/52968059957)
+Go replayed the acknowledged forward start on reconnect. The observer
+now permits a single repeat only at tip 10 with the same run, task ID
+and protobuf event. It forwards the duplicate to the real peer and still
+requires contiguous delivery through 13.
+
+[Verification](https://github.com/auenkr/temporal-rs/actions/runs/52969025261)
+at 86edd155d passed eight cases and 27 focused Rust tests. All eight logs
+show distinct receiver PIDs, and Go exercised the repeated start again.
+Reverse replay preserved branch history, stale completion failed, and
+both peers converged automatically on 13 events with one returned-v11
+result at event 12 in batch 11. No service changes were needed. This
+tests a graceful History restart, not a hard crash or sender restart.

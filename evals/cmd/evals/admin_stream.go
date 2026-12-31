@@ -20,18 +20,22 @@ import (
 // One real standby reader per round. Never synthesize an acknowledgement or
 // let a new stream reuse evidence from the previous Frontend process.
 type adminRound struct {
-	ctx      context.Context
-	workflow string
-	ready    chan struct{}
-	done     chan error
-	last     atomic.Int64
-	ack      atomic.Int64
-	winning  chan *history.History
-	split    bool
-	startID  atomic.Int64
-	startAck atomic.Int64
-	dropAck  bool
-	replayID int64
+	ctx         context.Context
+	workflow    string
+	ready       chan struct{}
+	done        chan error
+	last        atomic.Int64
+	ack         atomic.Int64
+	winning     chan *history.History
+	split       bool
+	startID     atomic.Int64
+	startAck    atomic.Int64
+	dropAck     bool
+	replayID    int64
+	forward     string
+	tip         atomic.Int64
+	stopAtStart bool
+	startEvent  *history.HistoryEvent
 }
 
 func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc.ClientConn) error {
@@ -183,6 +187,25 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 				}
 				for _, event := range events.Events {
 					fmt.Printf("Admin stream task=%d event=%d type=%v\n", task.SourceTaskId, event.EventId, event.EventType)
+					if r.forward != "" && event.Version == 11 {
+						if !r.stopAtStart && r.startEvent != nil && r.tip.Load() == 10 && event.EventId == 10 &&
+							a.GetRunId() == r.forward && task.SourceTaskId == r.replayID && proto.Equal(event, r.startEvent) {
+							fmt.Printf("verified repeated forward start task=%d\n", task.SourceTaskId)
+							r.startEvent = nil
+							continue
+						}
+						if a.GetRunId() != r.forward || event.EventId != r.tip.Load()+1 {
+							return fmt.Errorf("unexpected forward event %d after %d", event.EventId, r.tip.Load())
+						}
+						r.tip.Store(event.EventId)
+						if r.stopAtStart && event.EventId == 10 && event.EventType == enums.EVENT_TYPE_WORKFLOW_TASK_STARTED {
+							r.startEvent = event
+							r.last.Store(task.SourceTaskId)
+						}
+						if event.EventId == 13 && event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED {
+							r.last.Store(task.SourceTaskId)
+						}
+					}
 					if event.EventId == 3 && event.EventType == enums.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
 						r.last.Store(task.SourceTaskId)
 					}

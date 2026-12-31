@@ -314,7 +314,7 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if os.Getenv("DELAYED_HISTORY_FAILOVER") == "true" || os.Getenv("EVALS_SCENARIO") == "standalone_retry" || os.Getenv("EVALS_SCENARIO") == "standalone_timeout_retry" || os.Getenv("EVALS_SCENARIO") == "standalone_schedule_to_start" || os.Getenv("NATIVE_SOURCE_SWAP") != "" {
 		isolateHistory = true
 	}
-	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && os.Getenv("SNAPSHOT_TOKEN_CASE") == "restart" {
+	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && (os.Getenv("SNAPSHOT_TOKEN_CASE") == "restart" || coldUpdateReplay()) {
 		isolateHistory = true
 	}
 	if offset != 0 && (unequalCleanup() || os.Getenv("BUFFERED_DUPLICATE") == "true" || os.Getenv("NATIVE_CRASH") != "" || os.Getenv("DISPLACED_SOURCE_RESTART") == "true" || os.Getenv("VALIDITY_SWAP") == "true" || os.Getenv("LEGACY_DLQ_XDC") == "true" || os.Getenv("EVALS_SCENARIO") == "state_backfill" || os.Getenv("FAILBACK_COLD_RENEWALS") == "true") {
@@ -509,7 +509,7 @@ func globalRestore() (err error) {
 		return nil
 	}
 	var resetReplay *gapRelay
-	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && (os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-failback" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-lagged" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-direct" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-stream" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-reconnect") {
+	if os.Getenv("EVALS_SCENARIO") == "state_backfill" && (os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-failback" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-lagged" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-direct" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-stream" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-reconnect" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-forward" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-late-start" || os.Getenv("SNAPSHOT_TOKEN_CASE") == "update-late-close" || coldUpdateReplay()) {
 		reverse := &gapRelay{source: standby.conn, adminRounds: make(chan *adminRound)}
 		standby.adminRounds = reverse.adminRounds
 		address, stop, err := reverse.listen()

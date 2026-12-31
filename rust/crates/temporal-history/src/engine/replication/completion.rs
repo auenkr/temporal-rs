@@ -71,7 +71,64 @@ pub(super) fn split_close(
     let [batch] = batches else {
         return false;
     };
-    let [done, update, close] = batch.as_slice() else {
+    !state.is_paused() && retained_update(state.execution_info(), remote, batch, None)
+}
+
+// An acknowledged sibling is immutable. After replacement progress, require
+// the exact stored branch and prove every replayed event before ACK.
+pub(super) fn replayed_update<'a>(
+    state: &'a MutableState,
+    local: &VersionHistory,
+    remote: &VersionHistory,
+    batches: &[Vec<Stored<HistoryEvent>>],
+) -> Option<&'a VersionHistory> {
+    let [batch] = batches else {
+        return None;
+    };
+    let [prefix, start, winner] = local.items.as_slice() else {
+        return None;
+    };
+    let info = state.execution_info();
+    let histories = &info.version_histories.as_ref()?.histories;
+    let closed = state.execution_state().state() == State::Completed;
+    if histories.len() != 3
+        || info.base_execution_info.is_some()
+        || !info.reset_run_id.is_empty()
+        || !info.new_execution_run_id.is_empty()
+        || state.is_paused()
+        || prefix.event_id.checked_add(1) != Some(start.event_id)
+        || winner.version != state.namespace().failover_version()
+        || winner.event_id.checked_add(1) != Some(state.next_event_id())
+        || remote.items.first()? != prefix
+        || remote.items.last()?.version != start.version
+        || batch.first()?.event_id != start.event_id.checked_add(1)?
+        || !retained_update(info, remote, batch, closed.then_some(winner.event_id))
+    {
+        return None;
+    }
+    if !closed
+        && (!state.is_running()
+            || !state.has_started_workflow_task()
+            || info.workflow_task_scheduled_event_id != start.event_id.checked_add(2)?
+            || info.workflow_task_started_event_id != start.event_id.checked_add(3)?
+            || winner.event_id != info.workflow_task_started_event_id)
+    {
+        return None;
+    }
+    let mut siblings = histories
+        .iter()
+        .filter(|h| h.branch_token != local.branch_token && h.items == remote.items);
+    let sibling = siblings.next()?;
+    siblings.next().is_none().then_some(sibling)
+}
+
+pub(crate) fn retained_update(
+    info: &temporal_proto::temporal::server::api::persistence::v1::WorkflowExecutionInfo,
+    remote: &VersionHistory,
+    batch: &[Stored<HistoryEvent>],
+    closed_tip: Option<i64>,
+) -> bool {
+    let [done, update, close] = batch else {
         return false;
     };
     let Some(attrs) = WorkflowExecutionUpdateCompletedEventAttributes::get(update) else {
@@ -80,20 +137,26 @@ pub(super) fn split_close(
     let Some(meta) = &attrs.meta else {
         return false;
     };
-    let info = state.execution_info();
+    if done.event_id <= 3 {
+        return false;
+    }
     let scheduled = done.event_id - 2;
     let pointer = info.update_infos.get(&meta.update_id);
-    scheduled > 1
-        && !state.is_paused()
-        && info.update_count == 1
+    let linked = match (pointer.and_then(|u| u.value.as_ref()), closed_tip) {
+        (Some(Value::Acceptance(a)), None) => a.event_id == attrs.accepted_event_id,
+        (Some(Value::Completion(c)), Some(tip)) => {
+            done.event_id.checked_add(5) == Some(tip)
+                && c.event_id == tip - 1
+                && c.event_batch_id == tip - 2
+        }
+        _ => false,
+    };
+    info.update_count == 1
         && info.update_infos.len() == 1
         && !meta.update_id.is_empty()
         && attrs.accepted_event_id == scheduled - 1
         && attrs.outcome.as_ref().is_some_and(|o| o.value.is_some())
-        && matches!(
-            pointer.and_then(|u| u.value.as_ref()),
-            Some(Value::Acceptance(a)) if a.event_id == attrs.accepted_event_id
-        )
+        && linked
         && remote.items.len() == 2
         && remote.items[0].event_id == scheduled
         && remote.items[0].version < done.version
