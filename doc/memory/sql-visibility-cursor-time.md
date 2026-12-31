@@ -106,3 +106,22 @@ Within each pair the run IDs ascend. Starting with Go and then with Rust,
 the test alternates readers after each page for sizes 1 and 3. All four
 walks matched the ten unique rows of the unpaginated Go reference. Size 1
 ended with an empty page and size 3 with one row. No SQL change was needed.
+
+### NULL close times tied with real close times
+
+A running row and a completed row can share both time keys. SQL coalesces
+NULL to 9999-12-31T23:59:59Z for sorting and continuation, and that exact
+instant is also a valid stored close time. The cursor alone cannot identify
+open rows. Preserve NULL in returned metadata and evaluate CloseTime IS NULL
+and IS NOT NULL on the stored column. At equal starts the ascending run ID
+can interleave running and completed rows.
+
+Dispatch Persistence with only visibility_close_tie enabled.
+[Focused run 52937834601](https://github.com/auenkr/temporal-rs/actions/runs/52937834601)
+passed TestRustVisibilityCloseTie on PostgreSQL with both lib/pq and pgx,
+MySQL and SQLite at 4f2c6c232. Five tied rows alternate open and closed
+states. A sixth row with the lowest run ID but an ordinary close time comes
+last. Each configuration passed 18 traversals across three filters, sizes
+1, 2 and 4, and both cursor handoff directions. The eval checks explicit
+row order, close-time presence, cursor keys and terminal pages. No production
+SQL or schema change was needed.
