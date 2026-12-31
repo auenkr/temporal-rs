@@ -165,7 +165,7 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 		return snapshotTokens(ctx, local, active, standby, source, target, relay, name, ns, mode)
 	}
 	tail := strings.TrimPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "started-")
-	if tail == "signal-outgoing" {
+	if tail == "signal-outgoing" || tail == "signal-mixed" {
 		destination, err := start()
 		if err != nil {
 			return err
@@ -188,8 +188,12 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 		before := relay.stateReads.Load()
 		peers := os.Getenv("RESTORE_RUST_PEERS")
 		rustReceiver := peers == "receiver" || peers == "sender-rust"
+		pending := int64(5)
+		if tail == "signal-mixed" {
+			pending = 10
+		}
 		if rustReceiver {
-			for label, mutate := range map[string]func(*pb.WorkflowMutableState){
+			mutations := map[string]func(*pb.WorkflowMutableState){
 				"missing": func(bad *pb.WorkflowMutableState) { delete(bad.SignalInfos, 5) },
 				"empty":   func(bad *pb.WorkflowMutableState) { bad.SignalInfos[5].RequestId = "" },
 				"nil":     func(bad *pb.WorkflowMutableState) { bad.SignalInfos[5].RequestId = uuid.Nil.String() },
@@ -198,7 +202,17 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 				"version": func(bad *pb.WorkflowMutableState) { bad.SignalInfos[5].Version++ },
 				"extra":   func(bad *pb.WorkflowMutableState) { bad.SignalInfos[6] = bad.SignalInfos[5] },
 				"count":   func(bad *pb.WorkflowMutableState) { bad.ExecutionInfo.SignalExternalCount++ },
-			} {
+			}
+			if tail == "signal-mixed" {
+				mutations = map[string]func(*pb.WorkflowMutableState){
+					"missing":   func(bad *pb.WorkflowMutableState) { delete(bad.SignalInfos, 11) },
+					"duplicate": func(bad *pb.WorkflowMutableState) { bad.SignalInfos[11].RequestId = bad.SignalInfos[10].RequestId },
+					"acked":     func(bad *pb.WorkflowMutableState) { bad.SignalInfos[5] = bad.SignalInfos[10] },
+					"batch":     func(bad *pb.WorkflowMutableState) { bad.SignalInfos[10].InitiatedEventBatchId = 4 },
+					"count":     func(bad *pb.WorkflowMutableState) { bad.ExecutionInfo.SignalExternalCount-- },
+				}
+			}
+			for label, mutate := range mutations {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
 				mutate(bad)
 				if err := send(bad); status.Code(err) != codes.InvalidArgument || relay.stateReads.Load() != before {
@@ -212,7 +226,7 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 		for replay := range 2 {
 			if replay == 1 && rustReceiver {
 				bad := proto.Clone(state).(*pb.WorkflowMutableState)
-				bad.SignalInfos[5].RequestId = uuid.NewString()
+				bad.SignalInfos[pending].RequestId = uuid.NewString()
 				if err := send(bad); status.Code(err) != codes.InvalidArgument {
 					return fmt.Errorf("expected changed outgoing UUID rejection: %v", err)
 				}
@@ -224,8 +238,13 @@ CREATE TRIGGER observe_outgoing_task AFTER INSERT ON transfer_tasks FOR EACH ROW
 				return err
 			}
 			stored, err := read(ctx, target, sender)
-			if err != nil || len(stored.GetSignalInfos()) != 1 || !proto.Equal(stored.SignalInfos[5], state.SignalInfos[5]) || relay.stateReads.Load() != before+1 {
+			if err != nil || len(stored.GetSignalInfos()) != len(state.SignalInfos) || stored.GetExecutionInfo().GetSignalExternalCount() != state.ExecutionInfo.SignalExternalCount || relay.stateReads.Load() != before+1 {
 				return fmt.Errorf("outgoing signal changed on replay: %v %v", stored.GetSignalInfos(), err)
+			}
+			for id, signal := range state.SignalInfos {
+				if !proto.Equal(stored.SignalInfos[id], signal) {
+					return fmt.Errorf("outgoing signal %d changed on replay", id)
+				}
 			}
 		}
 		rows, err := db.sql(ctx, `SELECT encode(data,'hex') FROM outgoing_tasks`)
@@ -1827,6 +1846,9 @@ BEGIN INSERT INTO signal_inserts VALUES (NEW.run_id, NEW.initiated_id, NEW.data)
 CREATE TRIGGER observe_signal AFTER INSERT ON signal_info_maps FOR EACH ROW EXECUTE FUNCTION observe_signal();`); err != nil {
 		return nil, nil, nil, err
 	}
+	if os.Getenv("SNAPSHOT_TOKEN_CASE") == "signal-mixed" {
+		return mixedOutgoingProbe(ctx, active, source, name, ns, target, db)
+	}
 	closed, err := issueSnapshotSignal(ctx, active, name, ns, target, true)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1880,9 +1902,80 @@ CREATE TRIGGER observe_signal AFTER INSERT ON signal_info_maps FOR EACH ROW EXEC
 	return nil, nil, nil, fmt.Errorf("missing closed sender")
 }
 
+func mixedOutgoingProbe(ctx context.Context, active *restoreCluster, source hs.HistoryServiceClient, name, ns string, target *common.WorkflowExecution, db *workerCluster) (*common.WorkflowExecution, *pb.WorkflowMutableState, *history.History, error) {
+	sender, err := snapshotWorkflowSignal(ctx, active, source, name, ns, target, 1, 0)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	events, err := fullLocalHistory(ctx, active.workflow, name, sender)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	queue := events.Events[0].GetWorkflowExecutionStartedEventAttributes().TaskQueue
+	task, err := active.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: queue, Identity: "mixed-outgoing"})
+	if err != nil || !proto.Equal(task.GetWorkflowExecution(), sender) {
+		return nil, nil, nil, fmt.Errorf("mixed sender second poll: %v", err)
+	}
+	var commands []*command.Command
+	for _, label := range []string{"pending-first", "pending-second"} {
+		attrs := &command.SignalExternalWorkflowExecutionCommandAttributes{Namespace: name, Execution: target, SignalName: label}
+		commands = append(commands, &command.Command{CommandType: enums.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION,
+			Attributes: &command.Command_SignalExternalWorkflowExecutionCommandAttributes{SignalExternalWorkflowExecutionCommandAttributes: attrs}})
+	}
+	commands = append(commands, &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+		Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}})
+	if _, err := active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{
+		Namespace: name, TaskToken: task.TaskToken, Identity: "mixed-outgoing", Commands: commands,
+	}); err != nil {
+		return nil, nil, nil, err
+	}
+	events, err = fullLocalHistory(ctx, active.workflow, name, sender)
+	if err != nil || len(events.GetEvents()) != 12 || events.Events[11].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 9 {
+		return nil, nil, nil, fmt.Errorf("mixed sender close: %v %v", events, err)
+	}
+	resp, err := source.DescribeMutableState(ctx, &hs.DescribeMutableStateRequest{NamespaceId: ns, Execution: sender})
+	state := resp.GetDatabaseMutableState()
+	if err != nil || state.GetExecutionInfo().GetSignalExternalCount() != 3 || len(state.SignalInfos) != 2 || state.SignalInfos[5] != nil {
+		return nil, nil, nil, fmt.Errorf("mixed sender state: %v %v", state.GetSignalInfos(), err)
+	}
+	delivered, err := fullLocalHistory(ctx, active.workflow, name, target)
+	if err != nil || len(delivered.GetEvents()) != 3 {
+		return nil, nil, nil, fmt.Errorf("mixed destination history: %v %v", delivered, err)
+	}
+	signal := delivered.Events[2].GetWorkflowExecutionSignaledEventAttributes()
+	runID := uuid.MustParse(sender.RunId)
+	seen := map[uuid.UUID]bool{}
+	for _, id := range []int64{5, 10, 11} {
+		row, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM signal_inserts WHERE run_id=decode('%x','hex') AND initiated_id=%d`, runID[:], id))
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		data, err := hex.DecodeString(row)
+		var initial pb.SignalInfo
+		if err != nil || proto.Unmarshal(data, &initial) != nil || initial.InitiatedEventId != id {
+			return nil, nil, nil, fmt.Errorf("missing original signal %d", id)
+		}
+		requestID, err := uuid.Parse(initial.RequestId)
+		init := events.Events[id-1].GetSignalExternalWorkflowExecutionInitiatedEventAttributes()
+		if err != nil || requestID == uuid.Nil || seen[requestID] || !proto.Equal(init.GetWorkflowExecution(), target) || init.GetWorkflowTaskCompletedEventId() != initial.InitiatedEventBatchId {
+			return nil, nil, nil, fmt.Errorf("invalid original signal %d", id)
+		}
+		seen[requestID] = true
+		if id == 5 {
+			if !matchesWorkflowSignal(signal, sender) || signal.RequestId != initial.RequestId || initial.InitiatedEventBatchId != 4 {
+				return nil, nil, nil, fmt.Errorf("acknowledged UUID mismatch")
+			}
+		} else if initial.InitiatedEventBatchId != 9 || !proto.Equal(state.SignalInfos[id], &initial) {
+			return nil, nil, nil, fmt.Errorf("pending UUID mismatch at %d", id)
+		}
+	}
+	fmt.Println("verified ack 6 removed signal 5 and close 12 retained distinct original IDs for 10 and 11")
+	return sender, state, events, nil
+}
+
 func issueSnapshotSignal(ctx context.Context, active *restoreCluster, name, ns string, target *common.WorkflowExecution, closeSender bool) (*common.WorkflowExecution, error) {
 	req := smokeStartRequest(name)
-	if closeSender {
+	if closeSender || os.Getenv("SNAPSHOT_TOKEN_CASE") == "signal-mixed" {
 		req.WorkflowId = shardOnePrefixed(ns, "outgoing-")
 	}
 	started, err := active.workflow.StartWorkflowExecution(ctx, req)

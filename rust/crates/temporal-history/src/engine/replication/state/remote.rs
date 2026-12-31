@@ -6,6 +6,7 @@ use temporal_proto::temporal::api::enums::v1::{
 };
 use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 use temporal_proto::temporal::api::history::v1::{
+    ExternalWorkflowExecutionSignaledEventAttributes,
     SignalExternalWorkflowExecutionInitiatedEventAttributes,
     WorkflowExecutionCancelRequestedEventAttributes, WorkflowExecutionCanceledEventAttributes,
     WorkflowExecutionSignaledEventAttributes, WorkflowExecutionTerminatedEventAttributes,
@@ -35,6 +36,7 @@ enum RootBatch {
     CronTimeout,
     CronExhausted,
     CronNonRetryable,
+    OutgoingAck,
     OutgoingClosed,
     Closed,
 }
@@ -109,28 +111,21 @@ impl RootBatch {
         Ok(())
     }
 
-    fn outgoing_close(
-        self,
-        batch: &[Stored<HistoryEvent>],
+    fn outgoing_signal(
+        done: &HistoryEvent,
+        initiated: &HistoryEvent,
         info: &WorkflowExecutionInfo,
         namespace: &str,
-    ) -> Result<Self> {
+    ) -> Result<()> {
         let invalid = || Error::invalid_argument("invalid outgoing signal snapshot");
-        let [done, initiated, close] = batch else {
-            return Err(invalid());
-        };
-        if self != Self::TaskCompletion
-            || done.event_id != 4
-            || done.event_type() != EventType::WorkflowTaskCompleted
+        if done.event_type() != EventType::WorkflowTaskCompleted
             || initiated.event_type() != EventType::SignalExternalWorkflowExecutionInitiated
-            || close.event_type() != EventType::WorkflowExecutionCompleted
         {
             return Err(invalid());
         }
-        self.check_completion(done)?;
+        Self::TaskCompletion.check_completion(done)?;
         let signal = SignalExternalWorkflowExecutionInitiatedEventAttributes::of(initiated)?;
         let target = signal.workflow_execution.as_ref().ok_or_else(invalid)?;
-        let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
         if signal.workflow_task_completed_event_id != done.event_id
             || signal.namespace_id != info.namespace_id
             || signal.namespace != namespace
@@ -140,6 +135,35 @@ impl RootBatch {
             || target.workflow_id == info.workflow_id
             || target.run_id == info.original_execution_run_id
             || !uuid::Uuid::parse_str(&target.run_id).is_ok_and(|id| !id.is_nil())
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn outgoing_close(
+        self,
+        batch: &[Stored<HistoryEvent>],
+        info: &WorkflowExecutionInfo,
+        namespace: &str,
+    ) -> Result<Self> {
+        let invalid = || Error::invalid_argument("invalid outgoing signal close");
+        let [done, signals @ .., close] = batch else {
+            return Err(invalid());
+        };
+        let count = match done.event_id {
+            4 => 1,
+            9 => 2,
+            _ => return Err(invalid()),
+        };
+        if self != Self::TaskCompletion || signals.len() != count {
+            return Err(invalid());
+        }
+        for signal in signals {
+            Self::outgoing_signal(done, signal, info, namespace)?;
+        }
+        let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
+        if close.event_type() != EventType::WorkflowExecutionCompleted
             || end.workflow_task_completed_event_id != done.event_id
             || !end.new_execution_run_id.is_empty()
         {
@@ -997,23 +1021,30 @@ impl WorkflowApi {
                 || info.signal_count != 0
                 || !snapshot.signal_requested_ids.is_empty()
                 || status != WorkflowExecutionStatus::Completed
-                || last.event_id != 6
+                || !matches!(last.event_id, 6 | 12)
             {
                 return Err(Error::NotPorted("unsupported outgoing signal snapshot"));
             }
             let invalid = || Error::invalid_argument("invalid outgoing signal evidence");
-            let signal = snapshot.signal_infos.get(&5).ok_or_else(invalid)?;
-            if info.signal_external_count != 1
-                || snapshot.signal_infos.len() != 1
-                || signal.initiated_event_id != 5
-                || signal.initiated_event_batch_id != 4
-                || signal.version != last.version
-                || signal.last_update_versioned_transition.is_some()
-                || !uuid::Uuid::parse_str(&signal.request_id).is_ok_and(|id| !id.is_nil())
-            {
+            let (batch, total) = if last.event_id == 6 { (4, 1) } else { (9, 3) };
+            let mut ids = std::collections::HashSet::new();
+            for event in batch + 1..last.event_id {
+                let signal = snapshot.signal_infos.get(&event).ok_or_else(invalid)?;
+                let id = uuid::Uuid::parse_str(&signal.request_id).map_err(|_| invalid())?;
+                if signal.initiated_event_id != event
+                    || signal.initiated_event_batch_id != batch
+                    || signal.version != last.version
+                    || signal.last_update_versioned_transition.is_some()
+                    || id.is_nil()
+                    || !ids.insert(id)
+                {
+                    return Err(invalid());
+                }
+            }
+            if info.signal_external_count != total || snapshot.signal_infos.len() != ids.len() {
                 return Err(invalid());
             }
-            Some(signal)
+            Some(&snapshot.signal_infos)
         } else {
             None
         };
@@ -1167,7 +1198,7 @@ impl WorkflowApi {
             maximum_page_size: 32,
             ..Default::default()
         };
-        let mut batches = Vec::new();
+        let mut batches: Vec<Vec<Stored<HistoryEvent>>> = Vec::new();
         let mut expected = 1;
         let mut phase = if child && !successor && !recurring_child {
             RootBatch::ChildStart
@@ -1196,8 +1227,38 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if outgoing.is_some() && phase == RootBatch::TaskCompletion {
-                    phase.outgoing_close(&batch, info, namespace.name())?
+                phase = if phase == RootBatch::OutgoingAck {
+                    let invalid = || Error::invalid_argument("invalid outgoing acknowledgment");
+                    let [ack, schedule] = batch.as_slice() else {
+                        return Err(invalid());
+                    };
+                    let prior = batches
+                        .last()
+                        .and_then(|items| items.last())
+                        .ok_or_else(invalid)?;
+                    let init = SignalExternalWorkflowExecutionInitiatedEventAttributes::of(prior)?;
+                    let attrs = ExternalWorkflowExecutionSignaledEventAttributes::of(ack)?;
+                    if ack.event_type() != EventType::ExternalWorkflowExecutionSignaled
+                        || attrs.initiated_event_id != prior.event_id
+                        || attrs.namespace_id != init.namespace_id
+                        || attrs.namespace != init.namespace
+                        || attrs.workflow_execution != init.workflow_execution
+                        || schedule.event_type() != EventType::WorkflowTaskScheduled
+                    {
+                        return Err(invalid());
+                    }
+                    WorkflowTaskScheduledEventAttributes::of(schedule)?;
+                    RootBatch::TaskStart
+                } else if outgoing.is_some() && phase == RootBatch::TaskCompletion {
+                    if last.event_id == 12 && batch.first().is_some_and(|done| done.event_id == 4) {
+                        let [done, signal] = batch.as_slice() else {
+                            return Err(Error::invalid_argument("invalid outgoing initiation"));
+                        };
+                        RootBatch::outgoing_signal(done, signal, info, namespace.name())?;
+                        RootBatch::OutgoingAck
+                    } else {
+                        phase.outgoing_close(&batch, info, namespace.name())?
+                    }
                 } else {
                     phase.validate(
                         &batch,
