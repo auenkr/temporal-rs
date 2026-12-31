@@ -204,6 +204,25 @@ pub(super) async fn append_existing_tx(
     Ok(())
 }
 
+pub(super) async fn append_existing_in_tx(
+    tx: &mut Tx<'_>,
+    batch: &AppendHistoryNodesRequest,
+) -> Result<()> {
+    let (_, _, args) = node_values(batch)?;
+    let sql = upsert_node_sql(tx.dialect());
+    existing_node_result(tx.exec(&sql, args).await)
+}
+
+fn existing_node_result(write: std::result::Result<i64, DbError>) -> Result<()> {
+    match write {
+        Ok(_) => Ok(()),
+        Err(e @ DbError::Dup(_)) => Err(PersistenceError::ConditionFailed(format!(
+            "AppendHistoryNodes: row already exist: {e}"
+        ))),
+        Err(e) => Err(append_error(e)),
+    }
+}
+
 impl SqlExecutionStore {
     pub(super) async fn append_nodes(&self, request: &AppendHistoryNodesRequest) -> Result<()> {
         self.append_nodes_checked(request, None).await
@@ -220,19 +239,12 @@ impl SqlExecutionStore {
             // Autocommit cannot retract a statement that was already running
             // when CloseShard invalidated the owner.
             let sql = upsert_node_sql(self.db.dialect());
-            let result = |write| match write {
-                Ok(_) => Ok(()),
-                Err(e @ DbError::Dup(_)) => Err(PersistenceError::ConditionFailed(format!(
-                    "AppendHistoryNodes: row already exist: {e}"
-                ))),
-                Err(e) => Err(append_error(e)),
-            };
             if let Some(check) = check_owner {
                 let mut tx = self.db.begin(OP).await?;
-                let written = result(tx.exec(&sql, node_args).await);
+                let written = existing_node_result(tx.exec(&sql, node_args).await);
                 return tx.finish(OP, written.and_then(|_| check())).await;
             }
-            return result(self.db.exec(&sql, node_args).await);
+            return existing_node_result(self.db.exec(&sql, node_args).await);
         }
 
         let Some(tree_info) = &request.tree_info else {

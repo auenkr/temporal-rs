@@ -231,8 +231,12 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 					return err
 				}
 				fmt.Printf("commit gate range|sleepers|blocked shard queries=%s\n", evidence)
-				if strings.Contains(evidence, "|1|") && !strings.HasPrefix(evidence, fmt.Sprintf("%d|", oldRange)) {
-					return fmt.Errorf("range advanced during deferred commit: %s", evidence)
+				if os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+					if !strings.HasPrefix(evidence, fmt.Sprintf("%d|1|", oldRange)) || strings.HasSuffix(evidence, "|0") {
+						return fmt.Errorf("missing shard lock during deferred commit: %s", evidence)
+					}
+				} else if !strings.HasSuffix(evidence, "|0|0") {
+					return fmt.Errorf("Go insert did not drain on eviction: %s", evidence)
 				}
 				select {
 				case err := <-finished:
@@ -251,7 +255,11 @@ func activityLagPromotion(ctx context.Context, active, standby *restoreCluster, 
 				return err
 			}
 			nodes, err := standbyHeartbeatSQL(ctx, fmt.Sprintf("SELECT count(*) FROM history_node WHERE node_id=4 AND tree_id=decode(replace('%s','-',''),'hex')", run.RunId))
-			if err != nil || (nodes != "0" && !(commit && nodes == "1")) || out.ack.Load() != 0 {
+			wantNodes := "0"
+			if commit && os.Getenv("RESTORE_RUST_PEERS") == "receiver" {
+				wantNodes = "1"
+			}
+			if err != nil || nodes != wantNodes || out.ack.Load() != 0 {
 				return fmt.Errorf("retired shard nodes=%s ack=%d: %v", nodes, out.ack.Load(), err)
 			}
 			if err := awaitRestoreFor(ctx, 25*time.Second, "standby shard takeover", func(call context.Context) error {

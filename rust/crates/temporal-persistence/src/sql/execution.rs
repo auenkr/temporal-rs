@@ -647,6 +647,31 @@ impl ExecutionStore for SqlExecutionStore {
         check_owner: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         check_owner()?;
+        // PostgreSQL may still be executing COMMIT when CloseShard returns.
+        // Hold the shared range lock through publication of both the history
+        // and its mutable-state pointer so a successor sees a coherent prefix.
+        let batches = &request.update_workflow_new_events;
+        if matches!(self.db.dialect(), super::db::Dialect::Postgres)
+            && request.new_workflow_snapshot.is_none()
+            && request.new_workflow_new_events.is_empty()
+            && !batches.is_empty()
+            && batches.iter().all(|batch| !batch.is_new_branch)
+        {
+            const OP: &str = "UpdateWorkflowExecution";
+            let mut tx = self.db.begin(OP).await?;
+            let result = async {
+                read_lock_shard(&mut tx, request.shard_id, request.range_id).await?;
+                for batch in batches {
+                    check_owner()?;
+                    super::history::append_existing_in_tx(&mut tx, batch).await?;
+                }
+                check_owner()?;
+                update_tx(&mut tx, request).await?;
+                check_owner()
+            }
+            .await;
+            return tx.finish(OP, result).await;
+        }
         for batch in request
             .update_workflow_new_events
             .iter()
