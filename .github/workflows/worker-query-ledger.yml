@@ -2,6 +2,10 @@ name: Query ledger via Temporal service APIs
 on:
   workflow_dispatch:
     inputs:
+      rust_pin:
+        description: Compare pinned batch admission and management on paired live Frontends
+        type: boolean
+        default: false
       pinned_parent:
         description: Pin only eval-job at admission and keep stock pollers on the same queue
         type: boolean
@@ -66,7 +70,7 @@ jobs:
       - uses: ./.github/actions/go-server-tools
         if: ${{ !inputs.redeliver }}
       - name: Build disposable pinned batch admission
-        if: inputs.pinned_parent
+        if: inputs.pinned_parent || inputs.rust_pin
         working-directory: go
         run: |
           set -euo pipefail
@@ -100,7 +104,18 @@ jobs:
           save-if: false
       - uses: ./.github/actions/rust-release
         with:
-          variant: ${{ (inputs.parent_replay || inputs.pinned_parent) && 'worker-batch' || 'production' }}
+          variant: ${{ (inputs.parent_replay || inputs.pinned_parent || inputs.rust_pin) && 'worker-batch' || 'production' }}
+      - name: Build a separate Rust Frontend with the eval admission pin
+        if: inputs.rust_pin
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          file=crates/temporal-frontend/src/workflow_handler/batch.rs
+          test "$(grep -c 'let start_request = batch_start(' "$file")" = 1
+          sed -i '/let start_request = batch_start(/r evals/batch_pin.rs' "$file"
+          cargo build --release --locked -p temporal-server --features worker-batch
+          install -m755 target/release/temporal-server "$RUNNER_TEMP/rust-pinned-server"
+          echo "RUST_PIN_SERVER=$RUNNER_TEMP/rust-pinned-server" >> "$GITHUB_ENV"
       - name: Build the isolated Rust source Worker
         if: inputs.rust_source
         working-directory: rust
@@ -116,7 +131,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          if [[ "${{ inputs.pinned_parent }}" == true ]]; then
+          if [[ "${{ inputs.pinned_parent || inputs.rust_pin }}" == true ]]; then
             cp worker/testdata/{history_receipt,batch_child}_test.go cmd/evals/
             gofmt -w cmd/evals/batch_child_test.go
             CGO_ENABLED=0 go test -mod=mod -c -o ../bin/pin.test ./cmd/evals
@@ -125,6 +140,11 @@ jobs:
               grep -F "pinned=$side excluded=true drained=2 rollback=2" "$RUNNER_TEMP/pin.log"
             done
             grep -F 'pinned stop=terminated requests=1' "$RUNNER_TEMP/pin.log"
+            if [[ "${{ inputs.rust_pin }}" == true ]]; then
+              for arm in go-control go-pinstop go-pin rust-pin; do
+                grep -F "paired admission arm=$arm" "$RUNNER_TEMP/pin.log"
+              done
+            fi
             exit 0
           fi
           if [[ "${{ inputs.parent_replay }}" == true ]]; then

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -23,9 +24,12 @@ import (
 	batchspb "go.temporal.io/server/api/batch/v1"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/service/worker/batcher"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 const childQueue = "eval-batch-child-v1"
+const pinAddress = "127.0.0.1:9233"
 
 type childMember struct{ ID, Run string }
 
@@ -102,6 +106,28 @@ func TestBatchChild(t *testing.T) {
 		bins[cluster.Go] = pin
 		must(servers.StartService(ctx, "frontend"))
 		bins[cluster.Go] = os.Getenv("GO_SERVER")
+		if binary := os.Getenv("RUST_PIN_SERVER"); binary != "" {
+			cmd := exec.CommandContext(ctx, binary, "--allow-no-auth", "start", "--service", "frontend")
+			cmd.Env = append(env[:len(env):len(env)], "FRONTEND_GRPC_PORT=9233", "FRONTEND_MEMBERSHIP_PORT=9933", "FRONTEND_HTTP_PORT=9243")
+			cmd.Stderr = os.Stderr
+			must(cmd.Start())
+			defer func() {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}()
+			must(servers.ExpectSecondFrontend(ctx, pinAddress))
+			for pid, want := range map[int]string{cmd.Process.Pid: binary, servers.PIDs()["frontend"]: pin} {
+				actual, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+				must(err)
+				if actual != want {
+					t.Fatalf("wrong frontend %s expected %s", actual, want)
+				}
+				t.Logf("live frontend pid=%d binary=%s", pid, actual)
+			}
+			t.Run("go-control", func(t *testing.T) {
+				testChildArm(t, ctx, servers, cluster.Go, "control")
+			})
+		}
 		t.Run("pinned-stop", func(t *testing.T) {
 			testChildArm(t, ctx, servers, cluster.Go, "pinstop")
 		})
@@ -156,7 +182,17 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 	defer setup.Close()
 	c := setup.Client
 	api := c.WorkflowService()
-	pinned := mode == "pin" || mode == "pinstop"
+	pinned := mode == "pin" || mode == "pinstop" || mode == "control"
+	var peer workflowservice.WorkflowServiceClient
+	if os.Getenv("RUST_PIN_SERVER") != "" {
+		conn, err := grpc.NewClient("passthrough:///"+pinAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+		must(err)
+		defer conn.Close()
+		peer = workflowservice.NewWorkflowServiceClient(conn)
+		if mode != "control" {
+			api, peer = peer, api
+		}
+	}
 	launch := func(identity string) worker.Worker {
 		opts := worker.Options{Identity: identity}
 		if pinned {
@@ -249,6 +285,9 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			t.Fatalf("missing admission pin %v", v)
 		}
 		t.Logf("admitted %v on %s", v, d.ExecutionConfig.TaskQueue.Name)
+		if peer != nil {
+			t.Logf("paired admission arm=%s-%s", side, mode)
+		}
 	}
 	wait := func(label string, ok func() bool) {
 		end := time.Now().Add(35 * time.Second)
@@ -290,6 +329,20 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			t.Fatalf("unexpected batch %v", d)
 		}
 		t.Logf("describe state=%s complete=%d total=%d", state, d.CompleteOperationCount, d.TotalOperationCount)
+		if peer != nil {
+			other, err := peer.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace: ns, JobId: req.JobId})
+			must(err)
+			if other.State != d.State || other.JobId != req.JobId || d.JobId != req.JobId || other.OperationType != d.OperationType || other.CompleteOperationCount != d.CompleteOperationCount || other.TotalOperationCount != d.TotalOperationCount || other.FailureOperationCount != d.FailureOperationCount || len(other.Executions) != 2 {
+				t.Fatalf("paired describe mismatch %v vs %v", d, other)
+			}
+			for i, x := range req.TargetExecutions {
+				for _, got := range []*commonpb.Execution{d.Executions[i], other.Executions[i]} {
+					if got.BusinessId != x.BusinessId || got.RunId != x.RunId {
+						t.Fatalf("execution mismatch %v vs %v", x, got)
+					}
+				}
+			}
+		}
 	}
 	describe(enumspb.BATCH_OPERATION_STATE_RUNNING)
 	status := enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED
@@ -405,7 +458,7 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			t.Fatalf("target=%s requests=%d", x.BusinessId, n)
 		}
 	}
-	if mode == "pinstop" {
+	if mode == "pinstop" || mode == "control" {
 		t.Log("pinned stop=terminated requests=1")
 		return
 	}
