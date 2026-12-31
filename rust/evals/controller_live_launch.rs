@@ -108,14 +108,21 @@ fn register_resize(registry: &mut Registry) {
         let size = req["updated_size"]
             .as_i64()
             .ok_or_else(|| invalid("missing size"))?;
-        let guard = ctx.info.workflow_type == "EvalReceiptDriver";
-        let id=&ctx.info.activity_id;
-        let scoped=match ctx.info.workflow_execution.workflow_id.as_str(){
-        "eval-resize"=>matches!(size,7|2) && (*id==size.to_string() || (guard && (*id==format!("later-{size}") || *id==format!("miss-{size}")))),
-        "eval-resize-newer"=>guard && size==4 && id=="write",
-        _=>false,
+        let writer = ctx.info.workflow_type == "EvalResizeWriter";
+        let guard = writer || ctx.info.workflow_type == "EvalReceiptDriver";
+        let id = &ctx.info.activity_id;
+        let scoped = match ctx.info.workflow_execution.workflow_id.as_str() {
+            "eval-resize" => {
+                !writer && matches!(size, 7 | 2)
+                    && (*id == size.to_string()
+                        || (guard
+                            && (*id == format!("later-{size}") || *id == format!("miss-{size}"))))
+            }
+            "eval-resize-newer" => writer && size == 4 && id == "write",
+            _ => false,
         };
-        if !scoped || ctx.info.task_queue != cleanup::QUEUE
+        if !scoped
+            || ctx.info.task_queue != cleanup::QUEUE
             || (!guard && ctx.info.workflow_type != "EvalResizeDriver")
             || req["deployment_name"] != "demo"
             || cfg["provider_type"] != "eval-set"
