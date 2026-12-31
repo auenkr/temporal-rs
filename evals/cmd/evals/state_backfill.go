@@ -203,7 +203,8 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 	distributed := tail == "update-distributed-three" || tail == "update-distributed-four"
 	splitCompletions := tail == "update-completions-three" || tail == "update-completions-four"
 	splitBatch := splitCompletions || distributed || tail == "update-batch-split-three" || tail == "update-batch-split-four"
-	automatic := tail == "update-forward"
+	late := tail == "update-late-start" || tail == "update-late-close"
+	automatic := tail == "update-forward" || late
 	reconnect := tail == "update-reconnect" || automatic
 	separate := tail == "update-direct" || tail == "update-stream" || reconnect
 	failover := separate || tail == "update-failover" || tail == "update-failback" || tail == "update-lagged"
@@ -643,7 +644,20 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					}
 					fmt.Println("verified delayed reverse delivery after v11 promotion")
 				}
-				if reconnect {
+				replayAt := func(tip int64) error {
+					if late {
+						if err := awaitRestoreFor(local, 30*time.Second, fmt.Sprintf("both peers stored v11 through %d", tip), func(call context.Context) error {
+							for _, client := range clients {
+								state, err := read(call, client, run)
+								if err != nil || state.GetNextEventId() != tip+1 || forward.tip.Load() != tip {
+									return fmt.Errorf("waiting for %d, next=%d stream=%d: %v", tip, state.GetNextEventId(), forward.tip.Load(), err)
+								}
+							}
+							return nil
+						}); err != nil {
+							return err
+						}
+					}
 					before, err := read(ctx, source, run)
 					if err != nil {
 						return err
@@ -656,8 +670,16 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 						return fmt.Errorf("missing reverse reconnect")
 					}
 					if err := awaitRestoreFor(local, 40*time.Second, "reconnect replay acknowledged", func(call context.Context) error {
+						select {
+						case err := <-replay.done:
+							fmt.Printf("replacement stream ended: %v\n", err)
+						default:
+						}
 						if replay.last.Load() != replay.replayID || replay.ack.Load() <= replay.replayID {
 							return fmt.Errorf("expected replay %d got %d ack %d", replay.replayID, replay.last.Load(), replay.ack.Load())
+						}
+						if late {
+							return nil
 						}
 						return checkSplit(call)
 					}); err != nil {
@@ -667,12 +689,35 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					if err != nil || !proto.Equal(before.GetExecutionInfo().GetVersionHistories(), after.GetExecutionInfo().GetVersionHistories()) {
 						return fmt.Errorf("replay changed branches: %v", err)
 					}
+					if late {
+						if _, err := source.RespondWorkflowTaskCompleted(local, stale); status.Code(err) != codes.NotFound {
+							return fmt.Errorf("stale token after replay: %v", err)
+						}
+					}
+					return nil
+				}
+				if reconnect && !late {
+					if err := replayAt(9); err != nil {
+						return err
+					}
 				}
 				if separate {
 					startReq.ScheduledEventId, startReq.RequestId = 9, uuid.NewString()
 					task, err := source.RecordWorkflowTaskStarted(local, startReq)
 					if err != nil || task.GetStartedEventId() != 10 || task.Version != 11 || len(task.Messages) != 0 {
 						return fmt.Errorf("returned task: %v %v", task, err)
+					}
+					if tail == "update-late-start" {
+						if err := replayAt(10); err != nil {
+							return err
+						}
+					}
+					if late {
+						outcome = &update.Outcome{Value: &update.Outcome_Success{Success: &common.Payloads{Payloads: []*common.Payload{{Data: []byte("returned-v11")}}}}}
+						reply.Messages[0].Body, err = anypb.New(&update.Response{Meta: input.Meta, Outcome: outcome})
+						if err != nil {
+							return err
+						}
 					}
 					reply.TaskToken, err = tasktoken.NewSerializer().Serialize(tasktoken.NewWorkflowTaskToken(ns, run.WorkflowId, run.RunId, task.ScheduledEventId, task.StartedEventId, task.StartedTime, task.Attempt, task.Clock, task.Version))
 					if err != nil {
@@ -683,6 +728,11 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					}
 					if _, err := source.RespondWorkflowTaskCompleted(local, complete); status.Code(err) != codes.NotFound {
 						return fmt.Errorf("returned duplicate: %v", err)
+					}
+					if tail == "update-late-close" {
+						if err := replayAt(13); err != nil {
+							return err
+						}
 					}
 				}
 				if reconnect {
