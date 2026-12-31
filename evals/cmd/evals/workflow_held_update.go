@@ -39,12 +39,12 @@ func heldCounter(ctx workflow.Context) (int, error) {
 }
 
 func heldUpdateRetries(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string) error {
-	return runHeldUpdate(ctx, api, ns, impl, false, nil)
+	return runHeldUpdate(ctx, api, ns, impl, false, nil, nil)
 }
 
-func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, mixed bool, replace func(context.Context) error) error {
+func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl string, mixed bool, replace func(context.Context) error, loss *admissionLoss) error {
 	timeout := 90 * time.Second
-	if replace != nil {
+	if replace != nil || (loss != nil && loss.history) {
 		timeout = 150 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -122,6 +122,12 @@ func runHeldUpdate(ctx context.Context, api wf.WorkflowServiceClient, ns, impl s
 	creator := 0
 	if mixed && impl == cluster.Rust {
 		creator = 1
+	}
+	if mixed && os.Getenv("EVALS_UPDATE_WAITS") == "true" {
+		return ordinaryUpdateWaits(ctx, c, clients[creator], clients[1-creator], start, update, impl, startWorker)
+	}
+	if mixed && os.Getenv("EVALS_CANCEL_UPDATE_START") == "true" {
+		return cancelUpdateStart(ctx, c, clients[creator], clients[1-creator], req, impl, startWorker, loss)
 	}
 	if limit {
 		if err := startWorker(); err != nil {

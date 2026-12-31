@@ -476,3 +476,256 @@ errors, empty SQL tables for the rejected ID and corrected-ID replay.
 The live case targets an empty metadata value in an update header. The
 pending-request unit test uses an argument payload. Cancellation timing
 was not part of this validation fix.
+
+## Update-with-Start cancellation and missing update polling
+
+[Cancellation run 53018888582](https://github.com/auenkr/temporal-rs/actions/runs/53018888582)
+passed candidate `c24e27370` through driver `c487ada65`. The
+[fixture](../../evals/cmd/evals/workflow_update_cancel.go) uses Go and Rust
+public listeners sharing one History implementation per job. Set
+`EVALS_MIXED_HELD_UPDATE=true` and `EVALS_CANCEL_UPDATE_START=true` in
+the focused disposable namespace fixture. Each listener takes a turn
+issuing the request. The other observes the update and submits retries.
+
+Cancel the waiting RPC at an observed ADMITTED stage before the worker
+starts or after ACCEPTED with the handler blocked. Check the initial
+history, no completion, client Canceled, unchanged poll state and a
+malformed retry with ordered Aborted and InvalidArgument errors. Require
+unchanged history before the corrected retry. Attach to the same run and
+update, release the handler, and compare completed responses before and
+after Workflow closure. Verify one acceptance, one matching completion,
+one handler invocation and the completed PostgreSQL execution rows.
+This tests caller cancellation on an existing run. It does not establish
+that a server abandons its internal wait promptly or recover an in-memory
+admission across process loss.
+
+The first fixture checked only NotFound for an unknown update. In
+[pinned Go PollWorkflowExecutionUpdate](https://github.com/temporalio/temporal/blob/6f1263af4e13f70502187053004d4680d582e043/service/history/api/pollupdate/api.go#L60)
+the missing registry entry returns `update %q not found`. Both Frontends
+forward this History error. [Rust History](../../rust/crates/temporal-history/src/engine/updates.rs)
+returned the fixed string `Update not found`. Candidate `a3399621d` uses
+the existing Go-compatible string quoting helper only on that lookup
+failure. The extended fixture compares complete gRPC status protos against
+the pinned service error for plain, escaped and Unicode IDs on a closed
+workflow. The pre-fix difference was identified in source.
+
+[Focused Actions 53029904350](https://github.com/auenkr/temporal-rs/actions/runs/53029904350)
+tested `a3399621d` through driver `a8dcb3b68`. Go History job 164203490559
+and Rust History job 164203491032 passed. Each job required four
+cancellation markers and four groups of six exact missing-update errors.
+All eight cancellation scenarios and 48 status comparisons passed.
+The verification branch selected only the two live jobs. Formatting
+and the locked Rust build passed along with Go vet and the harness build.
+
+## Ordinary update wait cleanup
+
+[Focused Actions 53031253273](https://github.com/auenkr/temporal-rs/actions/runs/53031253273)
+passed candidate `6b3d4c833` through driver `e0057c812` on
+`wip/dec31-check-update-waits`. Jobs 164207972143 and 164207972448 used
+pinned Go and Rust History respectively. Each ran both public Frontends.
+The shared harness prints a mixed Update-with-Start listener proof, but
+[the selected case](../../evals/cmd/evals/workflow_update_wait.go) starts
+the workflow separately and calls ordinary UpdateWorkflowExecution.
+The driver repeats success lines with grep. Count each pairing once.
+
+The [Actions-only probe](../../evals/scripts/update-wait-probe.py)
+instruments the pending outcome branch of WaitLifecycleStage in disposable
+builds before compilation. The driver sets both EVALS_MIXED_HELD_UPDATE
+and EVALS_UPDATE_WAITS. Go records context.Canceled from the outcome
+future. Rust records drop of the pending wait before normal return.
+Rust's Promise holds a local watch receiver for the duration of that
+future. The fixture rejects a normal return or an extra entry. Polls
+with unspecified wait stage check state on the other listener without
+creating an additional outcome wait.
+
+Each pairing cancels while ADMITTED before starting the worker, then
+again while ACCEPTED before signaling release. For each cancellation
+require client Canceled, matching History exit within five seconds,
+zero outstanding observed waits and an unchanged poll response. All eight
+waits met those conditions. The original update completed with 1, a new
+ID on the same workflow completed with 2 and the workflow returned 2
+in every pairing. No production divergence was observed.
+
+The counts apply only to the selected update's pending outcome waits.
+This does not measure all server tasks, concurrent fan-out, process loss,
+or cleanup of ExecuteMultiOperation itself. No production code changed.
+
+## Multi-operation wait cleanup
+
+From `d2f5c4ae5`, the [cancellation fixture](../../evals/cmd/evals/workflow_update_cancel.go)
+uses the same [History outcome probe](../../evals/scripts/update-wait-probe.py)
+as ordinary updates. The disposable verification driver enables
+`EVALS_MIXED_HELD_UPDATE`, `EVALS_CANCEL_UPDATE_START` and
+`EVALS_MULTI_WAITS`. Each public listener initiates ExecuteMultiOperation
+with a COMPLETED wait on a new workflow. The opposite listener checks
+ADMITTED before worker startup or ACCEPTED with the handler blocked.
+Each barrier uses its own workflow and update ID.
+
+Require one pending History outcome wait before canceling the client.
+Within five seconds of the Canceled response require one corresponding
+cancellation exit and no normal return. Check this before retry, worker
+startup or handler release. The Go probe observes cancellation of the
+outcome future and the Rust probe observes drop of the pending wait.
+Poll state and history must survive cancellation and the malformed retry.
+
+The corrected multi-operation retry attaches through the opposite listener.
+Release the original handler and require result 1. Send a distinct ordinary
+update to the same run through the first listener, release it and verify
+result 2 through the other. Require workflow result 2, closed replay of
+the original result, one matching acceptance and completion per ID and
+one completed run in PostgreSQL. This checks cleanup of the two tested
+wait stages per pairing. It does not measure concurrent waiter fan-out,
+all server tasks or loss of the process before an admission is durable.
+
+[Focused Actions 53032560974](https://github.com/auenkr/temporal-rs/actions/runs/53032560974)
+tested `43d03b8b6` through driver `86a195569` on
+`wip/dec31-check-multi-waits`. Pinned Go History job 164212330398
+and Rust History job 164212330061 passed both stages through both
+Frontend implementations. Each of eight cases recorded one canceled
+wait, zero remaining observed waits before retry and outcomes 1 and 2.
+The driver repeats markers with grep. These are eight distinct cases.
+No production difference was observed and no runtime code changed.
+
+## Frontend loss after admission and before acceptance
+
+From `c21d93e8d`, the [mixed listener fixture](../../evals/cmd/evals/workflow_signal_mixed.go)
+adds `EVALS_ADMITTED_FRONTEND_LOSS=true` to the multi-operation wait
+probe. Existing Actions, loopback PostgreSQL and disposable database
+guards apply. The worker is stopped. The other listener must observe the
+same run at ADMITTED, just two history events, no acceptance or completion
+and a pending History outcome waiter. Kill and reap the initiating
+Frontend without canceling the client context. Require Unavailable with
+no reply and a cancellation exit for the observed waiter within five
+seconds. Poll the surviving listener before restarting the lost process.
+
+Require both listeners to be healthy and agree on membership after
+restart. Check executable identity, a changed PID for the lost Frontend
+and stable History and surviving Frontend PIDs. The replacement polls the
+same update. The survivor submits a malformed retry and then, after worker
+startup, the corrected retry. Verify no history change on the invalid
+retry, Started=false on the corrected response and the original update
+reference. Release the handler, check result 1, then verify a distinct
+update returns 2. Require one acceptance and one linked completion for
+each ID, original result replay after close and a single durable run
+through the existing PostgreSQL checks.
+
+This isolates Frontend failure after an observed admission. History
+retains its in-memory registry. The test does not cover History loss,
+simultaneous loss of both listeners or a crash before admission.
+
+[Focused Actions 53033809144](https://github.com/auenkr/temporal-rs/actions/runs/53033809144)
+passed candidate `5987d09a5` via driver `c1e547ebd` on
+`wip/dec31-check-frontend-loss`. Go History job 164216457761 retained
+PID 19072 across Go Frontend 19073 → 19247 and Rust 19224 → 19283.
+Rust History job 164216458125 retained PID 18961 across Go Frontend
+18962 → 19128 and Rust 19112 → 19167. Each of the four losses returned
+Unavailable, left zero observed pending waits before restart and passed
+both outcomes, closed replay, history and execution-row checks. No
+production divergence was observed.
+
+## History loss after admission and before acceptance
+
+[Focused Actions 53034864041](https://github.com/auenkr/temporal-rs/actions/runs/53034864041)
+passed candidate `b50440056` through driver `5ac453074` on
+`wip/dec31-check-history-loss`. Go-first job 164219939981 replaced
+History 19428 → 19660 → 19820. Rust-first job 164219939580 used
+19926 → 20157 → 20294. Each job initiated through Go then Rust Frontend,
+switching History implementation on each loss. Both Frontends remained up.
+
+Use `EVALS_ADMITTED_HISTORY_LOSS=true` with the multi-operation wait
+probe and no other replacement mode. The [fixture](../../evals/cmd/evals/workflow_signal_mixed.go)
+requires disposable Actions PostgreSQL. Keep the worker stopped. Both
+listeners must see the same ADMITTED reference, two initial history
+events and no acceptance. Require one pending outcome wait, kill and
+reap History, verify the old PID is absent and wait for ring departure
+before starting its replacement. All interrupted calls returned Unavailable.
+The fixture also allows DeadlineExceeded at the 12-second request bound.
+Transport text varies by Frontend and is not compared.
+
+Both listeners returned NotFound for the volatile update after each
+replacement. The original workflow survived. [Retrying the same request](../../evals/cmd/evals/workflow_update_cancel.go)
+through the opposite listener restored the exact reference on the same
+run. Cancel that new wait before worker startup. The probe subtracts one
+entry for the reaped process because SIGKILL cannot emit a drop callback.
+The replacement must independently record one new entry and cancellation
+exit within five seconds, with no normal return. All four cases left zero
+observed replacement waits. This distinguishes process death from cleanup
+by a running server.
+
+The malformed retry left history unchanged. Corrected retries returned
+Started=false, original outcome 1 and matching replay after close. A
+distinct later update returned 2. Each ID had exactly one acceptance and
+one linked completion, with workflow result 2 and one completed PostgreSQL
+run. This covers loss before acceptance with no worker delivery. It does
+not establish exactly-once external side effects or failure before admission.
+No production code or guard changed.
+
+## History failure before update admission
+
+From `b14d61170`, the [Actions-only probe](../../evals/scripts/update-wait-probe.py)
+adds an opt-in hold immediately before Go UpdateRegistry.FindOrCreate
+and Rust Registry::find_or_create. Set `EVALS_BEFORE_ADMISSION=true`
+with the mixed held-update cancellation and waiter flags. The runner
+arms one generated update ID. Only the matching call writes the marker
+inside History and blocks with the workflow lease held. The
+[fixture](../../evals/cmd/evals/workflow_before_admission.go) waits for
+that ID before killing History, verifies process exit and disarms the
+hold. The original RPC has a 12-second bound. The replacement starts
+only after that call ends and the old member departs.
+
+The worker remains stopped. Both Frontends must report the workflow
+missing after the handoff. Require zero executions and current executions
+for the generated workflow ID and no outcome wait entry for the update.
+The opposite Frontend resends the same request with unchanged workflow,
+start request and update IDs. Only this retry should reach ADMITTED.
+Cancel its pending completion wait and require History to exit the wait
+within five seconds before starting the worker. Check unchanged state
+on malformed retry and attachment to the same run on corrected retry.
+
+This case intentionally omits the distinct second update used in the
+post-admission tests. Require workflow result 1, a single matching
+acceptance and linked completion, identical outcome on replay after
+closure and one completed PostgreSQL execution with the original start
+request ID. For this update ID every pending outcome wait entry must have
+a cancellation or normal return, including exactly one cancellation.
+This is evidence for the selected wait path and durable workflow history.
+It does not measure unrelated server tasks or external side effects.
+
+[Focused Actions 53036206479](https://github.com/auenkr/temporal-rs/actions/runs/53036206479)
+passed candidate `dfae2c256` using driver `a3cdc9c56` on
+`wip/dec31-check-before-admit`. Job 164224390564 replaced Go → Rust
+→ Go History. Job 164224390371 replaced Rust → Go → Rust History.
+Both initiated through Go and then Rust Frontend with retries through
+the opposite listener. All four interrupted calls returned Unavailable.
+Each case had zero initial rows and no initial wait. After retry each
+had one durable completion and two outcome wait entries balanced by one
+cancellation and one normal return. The driver echoes the same markers
+with grep. No production difference was observed or runtime fix needed.
+
+## Concurrent retries after History replacement
+
+Enable `EVALS_PAIRED_RETRY=true` with the pre-admission fixture. After
+the failed call, the opposite Frontend retries first. Once History
+records its pending outcome wait, the original Frontend sends the same
+request with identical workflow, start request and update IDs. Require
+two simultaneous pending waits before cancelling the first retry.
+Require Canceled at that listener and one History cancellation within
+five seconds. Keep the worker stopped until the history and admission
+are checked. At acceptance the other call must still be waiting.
+
+Use the surviving RPC itself for the completion result after release.
+Compare it with replay through the cancelled listener after closure.
+Require one linked acceptance/completion pair, workflow result 1, one
+completed SQL execution and exactly two observed waits with one cancel
+and one normal return. This controls attachment order after replacement.
+It does not cover a crash while both waits are active, a free creation
+race, or cleanup of tasks outside the instrumented History outcome wait.
+
+[Focused Actions 53037343498](https://github.com/auenkr/temporal-rs/actions/runs/53037343498)
+passed candidate `45a2f0081` with driver `ce7425db8` on
+`wip/dec31-check-paired-wait`. Jobs 164228151599 (Go → Rust → Go)
+and 164228151310 (Rust → Go → Rust) each covered both initiating
+Frontends. All four cases reported two concurrent waits, one cancellation,
+one completion and zero pending waits. Count each marker once because
+the driver also prints grep matches. No runtime divergence was observed
+against Go `6f1263af4`. Production code is unchanged.

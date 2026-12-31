@@ -124,8 +124,109 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 		} else if os.Getenv("EVALS_RACE_UPDATE_CREATE") == "true" {
 			creators = []string{"race"}
 		}
+		var loss *admissionLoss
+		if os.Getenv("EVALS_ADMITTED_FRONTEND_LOSS") == "true" {
+			if replace != nil || os.Getenv("EVALS_CANCEL_UPDATE_START") != "true" || os.Getenv("EVALS_MULTI_WAITS") != "true" {
+				return fmt.Errorf("frontend loss requires the isolated multi-wait probe and stable History")
+			}
+			loss = &admissionLoss{}
+			var old int
+			loss.crash = func(impl string) error {
+				if err := verify(); err != nil {
+					return err
+				}
+				if impl == cluster.Go {
+					old = pids["frontend"]
+					return c.CrashService("frontend")
+				}
+				if impl != cluster.Rust {
+					return fmt.Errorf("unexpected loss target %q", impl)
+				}
+				old = cmd.Process.Pid
+				if err := cmd.Process.Kill(); err != nil {
+					return err
+				}
+				if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != -1 {
+					return fmt.Errorf("expected killed Rust Frontend: %v", err)
+				}
+				cmd = nil
+				return nil
+			}
+			loss.restart = func(impl string) error {
+				var current int
+				if impl == cluster.Go {
+					if err := c.StartService(ctx, "frontend"); err != nil {
+						return err
+					}
+					current = c.PIDs()["frontend"]
+					pids["frontend"] = current
+				} else {
+					restarted, err := second.launch(ctx, os.Getenv("NAMESPACE_FRONTEND"), "rust-rejoined", "frontend")
+					if err != nil {
+						return err
+					}
+					cmd = restarted
+					current = cmd.Process.Pid
+					if err := c.WaitForFrontendPair(ctx); err != nil {
+						return err
+					}
+				}
+				if current == old {
+					return fmt.Errorf("frontend PID unchanged: %d", old)
+				}
+				if err := verify(); err != nil {
+					return err
+				}
+				fmt.Printf("Frontend loss target=%s pid=%d->%d stable_history=%d\n", impl, old, current, pids["history"])
+				return nil
+			}
+		}
+		if os.Getenv("EVALS_ADMITTED_HISTORY_LOSS") == "true" || os.Getenv("EVALS_BEFORE_ADMISSION") == "true" {
+			if replace != nil || loss != nil || os.Getenv("EVALS_CANCEL_UPDATE_START") != "true" || os.Getenv("EVALS_MULTI_WAITS") != "true" {
+				return fmt.Errorf("history loss requires isolated multi-wait probes and stable Frontends")
+			}
+			loss = &admissionLoss{history: true}
+			loss.crash = func(impl string) error {
+				if err := verify(); err != nil {
+					return err
+				}
+				if err := c.CrashService("history"); err != nil {
+					return err
+				}
+				if _, err := os.Stat(fmt.Sprintf("/proc/%d", pids["history"])); !os.IsNotExist(err) {
+					return fmt.Errorf("history PID %d still present: %v", pids["history"], err)
+				}
+				return nil
+			}
+			loss.restart = func(impl string) error {
+				previous, next := history, cluster.Rust
+				if previous == cluster.Rust {
+					next = cluster.Go
+				}
+				old := pids["history"]
+				if err := c.StartStoppedHistory(ctx, next); err != nil {
+					return err
+				}
+				after := c.PIDs()
+				for role, pid := range pids {
+					if after[role] == 0 || (role == "history") != (after[role] != pid) {
+						return fmt.Errorf("unexpected process change: %v -> %v", pids, after)
+					}
+				}
+				pids["history"], history = after["history"], next
+				if err := verify(); err != nil {
+					return err
+				}
+				stage := "Admitted"
+				if os.Getenv("EVALS_BEFORE_ADMISSION") == "true" {
+					stage = "Pre-admission"
+				}
+				fmt.Printf("%s History loss frontend=%s %s->%s reaped=%d new=%d\n", stage, impl, previous, next, old, after["history"])
+				return nil
+			}
+		}
 		for _, creator := range creators {
-			if err := runHeldUpdate(ctx, api, ns, creator, true, replace); err != nil {
+			if err := runHeldUpdate(ctx, api, ns, creator, true, replace, loss); err != nil {
 				return fmt.Errorf("mixed held update creator=%s: %w", creator, err)
 			}
 		}
