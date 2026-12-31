@@ -1069,6 +1069,14 @@ impl WorkflowApi {
         let retry_cancel = child_retry && successor && info.cancel_requested;
         let outgoing_retry = info.signal_external_count != 0 && info.has_retry_policy;
         let outgoing_timeout = info.signal_external_count != 0 && timed_out;
+        let mixed_signal = snapshot.activity_infos.len() == 1
+            && snapshot.timer_infos.len() == 1
+            && (info.signal_external_count != 0 || !snapshot.signal_infos.is_empty())
+            && last.event_id == 8
+            && status == WorkflowExecutionStatus::Completed
+            && !chain
+            && !scheduled
+            && !info.has_retry_policy;
         let outgoing = if info.signal_external_count != 0 || !snapshot.signal_infos.is_empty() {
             let continued = linked && status == WorkflowExecutionStatus::ContinuedAsNew;
             let completed = !linked && status == WorkflowExecutionStatus::Completed;
@@ -1099,19 +1107,19 @@ impl WorkflowApi {
                 || info.cancel_requested
                 || info.signal_count != 0
                 || !snapshot.signal_requested_ids.is_empty()
-                || !matches!(last.event_id, 6 | 12 | 17)
+                || (!mixed_signal && !matches!(last.event_id, 6 | 12 | 17))
             {
                 return Err(Error::NotPorted("unsupported outgoing signal snapshot"));
             }
             let invalid = || Error::invalid_argument("invalid outgoing signal evidence");
-            let (batch, total) = match last.event_id {
-                6 => (4, 1),
-                12 => (9, 3),
-                17 => (14, 4),
+            let (batch, total, end) = match last.event_id {
+                6 | 8 => (4, 1, 6),
+                12 => (9, 3, 12),
+                17 => (14, 4, 17),
                 _ => return Err(invalid()),
             };
             let mut ids = std::collections::HashSet::new();
-            for event in batch + 1..last.event_id {
+            for event in batch + 1..end {
                 let signal = snapshot.signal_infos.get(&event).ok_or_else(invalid)?;
                 let id = uuid::Uuid::parse_str(&signal.request_id).map_err(|_| invalid())?;
                 if signal.initiated_event_id != event
@@ -1136,7 +1144,8 @@ impl WorkflowApi {
             return Err(Error::NotPorted("unsupported linked mixed pending work"));
         }
         let schedule_count = snapshot.activity_infos.len() + snapshot.timer_infos.len();
-        let pending_close_id = schedule_count as i64 + 5;
+        let first_schedule = if mixed_signal { 6 } else { 5 };
+        let pending_close_id = schedule_count as i64 + first_schedule;
         let mixed_timers = timers
             && !activity
             && status == WorkflowExecutionStatus::Completed
@@ -1174,7 +1183,7 @@ impl WorkflowApi {
                 || info.cancel_requested
                 || info.signal_count != 0
                 || !snapshot.signal_requested_ids.is_empty()
-                || outgoing.is_some()
+                || (outgoing.is_some() && !mixed_signal)
                 || (!activity && info.activity_count != 0)
                 || (!linked_timer
                     && !terminated_work
@@ -1212,7 +1221,7 @@ impl WorkflowApi {
                 || info.cancel_requested
                 || (!work_retry && info.attempt != 1)
                 || info.signal_count != 0
-                || outgoing.is_some()
+                || (outgoing.is_some() && !mixed_signal)
                 || !snapshot.signal_requested_ids.is_empty()
                 || (!terminated_work
                     && !require_started
@@ -1231,7 +1240,7 @@ impl WorkflowApi {
             }
             let mut ids = std::collections::HashSet::new();
             for (&id, pending) in &snapshot.activity_infos {
-                if !(5..pending_close_id).contains(&id) {
+                if !(first_schedule..pending_close_id).contains(&id) {
                     return Err(invalid());
                 }
                 let queued = terminated_work
@@ -1594,6 +1603,13 @@ impl WorkflowApi {
                         return Err(invalid());
                     }
                     phase.check_completion(done)?;
+                    let rest = if mixed_signal {
+                        let (signal, schedules) = rest.split_first().ok_or_else(invalid)?;
+                        RootBatch::outgoing_signal(done, signal, info, namespace.name())?;
+                        schedules
+                    } else {
+                        rest
+                    };
                     let count = schedule_count + if mixed_timers { 2 } else { 0 };
                     let (schedules, tail) = rest.split_at_checked(count).ok_or_else(invalid)?;
                     let mut timer_ids = std::collections::HashSet::new();

@@ -505,7 +505,8 @@ CREATE TRIGGER observe_activity_timer AFTER INSERT ON timer_tasks FOR EACH ROW E
 	}
 	outgoingRetry := tail == "signal-retry" || outgoingUnlimited
 	outgoingChain := tail == "signal-continued" || outgoingRetry || outgoingTimeout || outgoingCron
-	standalone := tail == "signal-outgoing" || tail == "signal-mixed" || tail == "signal-failed"
+	signalWork := tail == "signal-work-activity" || tail == "signal-work-timer"
+	standalone := signalWork || tail == "signal-outgoing" || tail == "signal-mixed" || tail == "signal-failed"
 	var destination *common.WorkflowExecution
 	var initialDestination *history.History
 	activeDB := &workerCluster{restoreCluster: active}
@@ -579,6 +580,28 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 		peers := os.Getenv("RESTORE_RUST_PEERS")
 		rustReceiver := peers == "receiver" || peers == "sender-rust"
 		pending := state.NextEventId - 1 - int64(len(state.SignalInfos))
+		activityID, timerID := int64(6), int64(7)
+		if signalWork {
+			pending = 5
+			if tail == "signal-work-timer" {
+				activityID, timerID = timerID, activityID
+			}
+			activity := state.ActivityInfos[activityID]
+			timer := state.TimerInfos[sender.RunId]
+			started := events.Events[timerID-1]
+			attrs := started.GetTimerStartedEventAttributes()
+			schedule := events.Events[activityID-1].GetActivityTaskScheduledEventAttributes()
+			if state.ExecutionInfo.ActivityCount != 1 || len(state.ActivityInfos) != 1 || schedule.GetActivityId() != sender.RunId || schedule.WorkflowTaskCompletedEventId != 4 ||
+				activity.GetActivityId() != sender.RunId || activity.ScheduledEventId != activityID || activity.ScheduledEventBatchId != 4 || activity.Attempt != 1 || activity.StartedEventId != 0 || activity.TimerTaskStatus != 0 ||
+				state.ExecutionInfo.UserTimerCount != 1 || len(state.TimerInfos) != 1 || attrs.GetTimerId() != sender.RunId || attrs.WorkflowTaskCompletedEventId != 4 ||
+				timer.GetTimerId() != sender.RunId || timer.StartedEventId != timerID || timer.TaskStatus != 0 || !timer.ExpiryTime.AsTime().Equal(started.EventTime.AsTime().Add(attrs.StartToFireTimeout.AsDuration())) {
+				return fmt.Errorf("unexpected sender work: %v %v", activity, timer)
+			}
+			observedRuns[sender.RunId] = true
+			if err := observeWork(); err != nil {
+				return err
+			}
+		}
 		if rustReceiver {
 			mutations := map[string]func(*pb.WorkflowMutableState){
 				"missing": func(bad *pb.WorkflowMutableState) { delete(bad.SignalInfos, 5) },
@@ -589,6 +612,13 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 				"version": func(bad *pb.WorkflowMutableState) { bad.SignalInfos[5].Version++ },
 				"extra":   func(bad *pb.WorkflowMutableState) { bad.SignalInfos[6] = bad.SignalInfos[5] },
 				"count":   func(bad *pb.WorkflowMutableState) { bad.ExecutionInfo.SignalExternalCount++ },
+			}
+			if signalWork {
+				mutations["activity overlap"] = func(bad *pb.WorkflowMutableState) {
+					bad.ActivityInfos[5] = bad.ActivityInfos[activityID]
+					bad.ActivityInfos[5].ScheduledEventId = 5
+					delete(bad.ActivityInfos, activityID)
+				}
 			}
 			if len(state.SignalInfos) == 2 {
 				mutations = map[string]func(*pb.WorkflowMutableState){
@@ -622,6 +652,18 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 				if err := send(bad); status.Code(err) != codes.InvalidArgument {
 					return fmt.Errorf("expected changed outgoing UUID rejection: %v", err)
 				}
+				if signalWork {
+					bad := proto.Clone(state).(*pb.WorkflowMutableState)
+					bad.TimerInfos[sender.RunId].StartedEventId = 5
+					if err := send(bad); status.Code(err) != codes.InvalidArgument {
+						return fmt.Errorf("expected timer replay rejection: %v", err)
+					}
+					bad = proto.Clone(state).(*pb.WorkflowMutableState)
+					bad.ActivityInfos[activityID].ActivityId = uuid.NewString()
+					if err := send(bad); status.Code(err) != codes.InvalidArgument {
+						return fmt.Errorf("expected activity replay rejection: %v", err)
+					}
+				}
 				if len(state.SignalInfos) == 2 {
 					bad.SignalInfos[pending].RequestId = state.SignalInfos[pending+1].RequestId
 					bad.SignalInfos[pending+1].RequestId = state.SignalInfos[pending].RequestId
@@ -639,6 +681,10 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 			stored, err := read(ctx, target, sender)
 			if err != nil || len(stored.GetSignalInfos()) != len(state.SignalInfos) || stored.GetExecutionInfo().GetSignalExternalCount() != state.ExecutionInfo.SignalExternalCount || relay.stateReads.Load() != before+1 {
 				return fmt.Errorf("outgoing signal changed on replay: %v %v", stored.GetSignalInfos(), err)
+			}
+			if signalWork && (stored.ExecutionInfo.ActivityCount != 1 || stored.ExecutionInfo.UserTimerCount != 1 || len(stored.ActivityInfos) != 1 || len(stored.TimerInfos) != 1 ||
+				!proto.Equal(stored.ActivityInfos[activityID], state.ActivityInfos[activityID]) || !proto.Equal(stored.TimerInfos[sender.RunId], state.TimerInfos[sender.RunId])) {
+				return fmt.Errorf("mixed sender work changed on replay")
 			}
 			for id, signal := range state.SignalInfos {
 				if !proto.Equal(stored.SignalInfos[id], signal) {
@@ -660,6 +706,9 @@ WHEN (position(convert_to('%s','UTF8') in NEW.data)>0) EXECUTE FUNCTION hold_sig
 			return fmt.Errorf("sender replay changed destination history: %v %v", delivered, err)
 		}
 		fmt.Println("verified original outgoing UUID on both deliveries; no standby signal transfer or additional delivery")
+		if signalWork {
+			return checkWork()
+		}
 		return nil
 	}
 	if tail == "buffered" {
@@ -2727,10 +2776,14 @@ func outgoingSignalProbe(ctx context.Context, active *restoreCluster, source hs.
 			fmt.Println("sender ack 6 removed SignalInfo 5; delivered UUID matches committed initiation")
 			continue
 		}
-		if len(events.Events) != 6 || events.Events[5].GetWorkflowExecutionCompletedEventAttributes() == nil || len(state.SignalInfos) != 1 || !proto.Equal(state.SignalInfos[5], &initial) || initial.RequestId == signal.RequestId {
+		closeID := 6
+		if strings.HasPrefix(os.Getenv("SNAPSHOT_TOKEN_CASE"), "signal-work-") {
+			closeID = 8
+		}
+		if len(events.Events) != closeID || events.Events[closeID-1].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId() != 4 || len(state.SignalInfos) != 1 || !proto.Equal(state.SignalInfos[5], &initial) || initial.RequestId == signal.RequestId {
 			return nil, nil, nil, fmt.Errorf("closed sender history or pending map: %v %v", events, state.SignalInfos)
 		}
-		fmt.Println("sender close 6 retained SignalInfo 5 without a second delivery")
+		fmt.Printf("sender close %d retained SignalInfo 5 without a second delivery\n", closeID)
 		return run, state, events, nil
 	}
 	return nil, nil, nil, fmt.Errorf("missing closed sender")
@@ -2860,6 +2913,20 @@ func issueSnapshotSignal(ctx context.Context, active *restoreCluster, name, ns s
 	commands := []*command.Command{{CommandType: enums.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION,
 		Attributes: &command.Command_SignalExternalWorkflowExecutionCommandAttributes{SignalExternalWorkflowExecutionCommandAttributes: attrs}}}
 	if closeSender {
+		if mode := os.Getenv("SNAPSHOT_TOKEN_CASE"); strings.HasPrefix(mode, "signal-work-") {
+			activity := &command.ScheduleActivityTaskCommandAttributes{
+				ActivityId: sender.RunId, ActivityType: &common.ActivityType{Name: "pending"}, TaskQueue: req.TaskQueue,
+				StartToCloseTimeout: durationpb.New(10 * time.Second), ScheduleToCloseTimeout: durationpb.New(time.Minute),
+				RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(time.Second), BackoffCoefficient: 2, MaximumAttempts: 3},
+			}
+			timer := &command.StartTimerCommandAttributes{TimerId: sender.RunId, StartToFireTimeout: durationpb.New(time.Minute)}
+			commands = append(commands,
+				&command.Command{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &command.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: activity}},
+				&command.Command{CommandType: enums.COMMAND_TYPE_START_TIMER, Attributes: &command.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: timer}})
+			if mode == "signal-work-timer" {
+				commands[1], commands[2] = commands[2], commands[1]
+			}
+		}
 		commands = append(commands, &command.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
 			Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &command.CompleteWorkflowExecutionCommandAttributes{}}})
 	}
