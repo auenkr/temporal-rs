@@ -1,7 +1,5 @@
 name: Live cancellation ledger across History handover
 on:
-  push:
-    branches: [wip/dec30-live-ledger-e86748ed9]
   workflow_dispatch:
 permissions:
   contents: read
