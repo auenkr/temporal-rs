@@ -18,20 +18,32 @@ async fn joined_write_errors() {
                 m.secondary.fail_with(es.clone());
                 let ready = tokio::sync::Notify::new();
                 let request = DeleteWorkflowExecutionRequest::default();
-                let err = m.dual.write(|store| {
-                    let first = (store.read_store_name("ns") == "primary") == primary_first;
-                    let ready = &ready;
-                    let request = &request;
-                    Box::pin(async move {
-                        if !first { ready.notified().await; }
-                        let result = store.delete_workflow_execution(request).await;
-                        if first { ready.notify_one(); }
-                        result
+                let err = m
+                    .dual
+                    .write(|store| {
+                        let first = (store.read_store_name("ns") == "primary") == primary_first;
+                        let ready = &ready;
+                        let request = &request;
+                        Box::pin(async move {
+                            if !first {
+                                ready.notified().await;
+                            }
+                            let result = store.delete_workflow_execution(request).await;
+                            if first {
+                                ready.notify_one();
+                            }
+                            result
+                        })
                     })
-                }).await.unwrap_err();
-                assert_eq!(err, PersistenceError::Joined {
-                    primary: Box::new(sql), secondary: Box::new(es),
-                });
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err,
+                    PersistenceError::Joined {
+                        primary: Box::new(sql),
+                        secondary: Box::new(es),
+                    }
+                );
                 assert_eq!((m.primary.calls(), m.secondary.calls()), (1, 1));
                 println!("dual-case {primary_first} {:?}", err.to_string());
             }
