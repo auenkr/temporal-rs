@@ -104,9 +104,9 @@ on:
         type: boolean
         default: false
       reset_fences:
-        description: Run reset fences, MySQL continuation, PostgreSQL creation, or SQL stale writes and rollback
+        description: Select a focused SQL persistence or live migration Frontend comparison
         type: choice
-        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback]
+        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback, migration_frontend]
         default: "false"
   workflow_call:
     inputs:
@@ -123,7 +123,7 @@ concurrency:
 
 jobs:
   live-business-ids:
-    if: inputs.concurrent_cancel_ids == 'startup' || inputs.live_business_ids || inputs.rust_history_business_ids || inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')
+    if: inputs.reset_fences == 'migration_frontend' || inputs.concurrent_cancel_ids == 'startup' || inputs.live_business_ids || inputs.rust_history_business_ids || inputs.terminal_business_ids || inputs.completed_business_ids || inputs.async_business_ids || inputs.race_business_ids || inputs.early_business_ids || inputs.concurrent_start_ids || (inputs.concurrent_cancel_ids == 'true' || inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership')
     strategy:
       fail-fast: false
       matrix:
@@ -153,6 +153,7 @@ jobs:
       NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/temporal-server
       RESULTS: ${{ github.workspace }}/results
       CHASM_BUSINESS_IDS: 'true'
+      MIGRATION_FRONTEND: ${{ inputs.reset_fences == 'migration_frontend' }}
       CHASM_RUST_HISTORY: ${{ matrix.history == 'rust' }}
       CHASM_CONCURRENT_CANCEL: ${{ inputs.concurrent_cancel_ids == 'true' }}
       CHASM_ORDERED_CANCEL: ${{ inputs.concurrent_cancel_ids == 'ordered' || inputs.concurrent_cancel_ids == 'membership' }}
@@ -187,6 +188,7 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - working-directory: evals
         run: |
+          if [[ "${MIGRATION_FRONTEND:-false}" == true ]]; then gofmt -w cmd/evals/migration_frontend.go; fi
           go build -o ../bin/evals ./cmd/evals
           scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
       - working-directory: rust
@@ -200,6 +202,11 @@ jobs:
         run: |
           set -o pipefail
           ../bin/evals namespace-smoke | tee "$RUNNER_TEMP/business-ids.log"
+          if [[ "$MIGRATION_FRONTEND" == true ]]; then
+            cp "$RUNNER_TEMP/business-ids.log" "$RESULTS/migration-frontend.log"
+            test "$(grep -Fc 'Migration gRPC verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
+            exit 0
+          fi
           if [[ "$CHASM_STARTUP" == true ]]; then
             test "$(grep -Fc 'Frontend startup verified' "$RUNNER_TEMP/business-ids.log")" -eq 6
             exit 0
@@ -235,6 +242,13 @@ jobs:
           elif [[ "$CHASM_TERMINAL" == true ]]; then
             grep -F 'Terminal projections match through both frontends' "$RUNNER_TEMP/business-ids.log"
           fi
+      - if: always() && inputs.reset_fences == 'migration_frontend'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: migration-frontend-probe
+          path: |
+            evals/cmd/evals/migration_frontend.go
+            results/migration-frontend.log
       - if: always() && inputs.concurrent_cancel_ids == 'membership'
         run: python3 evals/scripts/frontend-membership.py report
       - if: failure()
@@ -338,7 +352,7 @@ jobs:
 
   affected:
     if: >-
-      ${{ !inputs.selected && inputs.reset_fences != 'true' && inputs.reset_fences != 'mysql_continue' && inputs.reset_fences != 'postgres_creation' && inputs.reset_fences != 'sql_stale' && inputs.reset_fences != 'sql_rollback' && !inputs.postgres_queue_ack && !inputs.other_queue_ack &&
+      ${{ !inputs.selected && inputs.reset_fences != 'true' && inputs.reset_fences != 'mysql_continue' && inputs.reset_fences != 'postgres_creation' && inputs.reset_fences != 'sql_stale' && inputs.reset_fences != 'sql_rollback' && inputs.reset_fences != 'migration_frontend' && !inputs.postgres_queue_ack && !inputs.other_queue_ack &&
           !inputs.queue_ack_contention && !inputs.mysql_queue_ack_ordered && !inputs.queue_ack_rollback &&
           !inputs.visibility_cursor_year && !inputs.visibility_cursor_pgx && !inputs.visibility_close_tie &&
           !inputs.visibility_grouped_counts && !inputs.visibility_datetime_filter && !inputs.visibility_keyword_lists &&

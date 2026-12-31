@@ -60,6 +60,9 @@ func namespaceSmoke() (err error) {
 	if os.Getenv("EVALS_SWS_MIXED") == "true" || os.Getenv("EVALS_MIXED_HELD_UPDATE") == "true" {
 		return mixedWorkflowFrontends(ctx, c, env)
 	}
+	if os.Getenv("MIGRATION_FRONTEND") == "true" {
+		return migrationFrontend(ctx, c)
+	}
 	if os.Getenv("CHASM_STARTUP") == "true" {
 		return c.VerifyFrontendStartup(ctx)
 	}
