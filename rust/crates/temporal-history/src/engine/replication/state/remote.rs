@@ -42,8 +42,8 @@ enum RootBatch {
     OutgoingTimeout,
     OutgoingClosed,
     ActivityTermination,
-    ActivityCancelStart,
-    ActivityCancelCompletion,
+    ActivityTaskStart,
+    ActivityTaskCompletion,
     ActivityClosed,
     Closed,
 }
@@ -1120,9 +1120,14 @@ impl WorkflowApi {
         let terminated_activity = activity && status == WorkflowExecutionStatus::Terminated;
         let cancel_activity =
             activity && status == WorkflowExecutionStatus::Completed && last.event_id == 10;
+        let activity_chain = activity
+            && last.event_id == 9
+            && ((linked && status == WorkflowExecutionStatus::ContinuedAsNew)
+                || (successor && !linked && status == WorkflowExecutionStatus::Completed));
+        let second_task = cancel_activity || activity_chain;
         if activity {
             if fork
-                || chain
+                || (chain && !activity_chain)
                 || child
                 || scheduled
                 || info.has_retry_policy
@@ -1131,32 +1136,30 @@ impl WorkflowApi {
                 || info.signal_count != 0
                 || outgoing.is_some()
                 || !snapshot.signal_requested_ids.is_empty()
-                || (!terminated_activity && status != WorkflowExecutionStatus::Completed)
-                || (!terminated_activity && !cancel_activity && last.event_id != 6)
+                || (!terminated_activity
+                    && !second_task
+                    && (status != WorkflowExecutionStatus::Completed || last.event_id != 6))
             {
                 return Err(Error::NotPorted("unsupported pending activity snapshot"));
             }
             let invalid = || Error::invalid_argument("invalid pending activity evidence");
             let count = snapshot.activity_infos.len() as i64;
-            let expected_count = if cancel_activity {
-                1
-            } else {
-                last.event_id - 5
-            };
-            if info.activity_count != count || count != expected_count {
+            if info.activity_count != count
+                || (second_task && count != 1)
+                || (!second_task && last.event_id != count + 5)
+            {
                 return Err(invalid());
             }
             let mut ids = std::collections::HashSet::new();
             for id in 5..5 + count {
                 let pending = snapshot.activity_infos.get(&id).ok_or_else(invalid)?;
                 let queued = count > 1 && pending.attempt == 1 && pending.started_event_id == 0;
-                if cancel_activity
-                    && (pending.started_event_id != crate::constants::TRANSIENT_EVENT_ID
-                        || pending.cancel_request_id != 9)
+                if (second_task && pending.started_event_id != crate::constants::TRANSIENT_EVENT_ID)
+                    || (cancel_activity && pending.cancel_request_id != 9)
                 {
                     return Err(invalid());
                 }
-                if (terminated_activity || cancel_activity) && !queued {
+                if (terminated_activity || second_task) && !queued {
                     let first = pending.first_scheduled_time.ok_or_else(invalid)?;
                     let scheduled = pending.scheduled_time.ok_or_else(invalid)?;
                     let heartbeat = pending.last_heartbeat_update_time.ok_or_else(invalid)?;
@@ -1412,13 +1415,24 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                phase = if phase == RootBatch::ActivityCancelStart {
+                phase = if phase == RootBatch::ActivityTaskStart {
                     let next = RootBatch::TaskStart.validate(&batch, status, last.event_id, "")?;
                     if next != RootBatch::TaskCompletion {
-                        return Err(Error::invalid_argument("expected cancellation task start"));
+                        return Err(Error::invalid_argument("expected second task start"));
                     }
-                    RootBatch::ActivityCancelCompletion
-                } else if phase == RootBatch::ActivityCancelCompletion {
+                    RootBatch::ActivityTaskCompletion
+                } else if phase == RootBatch::ActivityTaskCompletion && activity_chain {
+                    let next = RootBatch::TaskCompletion.validate(
+                        &batch,
+                        status,
+                        last.event_id,
+                        &info.new_execution_run_id,
+                    )?;
+                    if next != RootBatch::Closed {
+                        return Err(Error::invalid_argument("expected activity chain close"));
+                    }
+                    RootBatch::ActivityClosed
+                } else if phase == RootBatch::ActivityTaskCompletion {
                     let invalid = || Error::invalid_argument("invalid activity cancellation");
                     let [done, cancel, close] = batch.as_slice() else {
                         return Err(invalid());
@@ -1470,12 +1484,12 @@ impl WorkflowApi {
                     }
                     match tail {
                         [] if terminated_activity => RootBatch::ActivityTermination,
-                        [next] if cancel_activity => {
+                        [next] if second_task => {
                             if next.event_type() != EventType::WorkflowTaskScheduled {
                                 return Err(invalid());
                             }
                             WorkflowTaskScheduledEventAttributes::of(next)?;
-                            RootBatch::ActivityCancelStart
+                            RootBatch::ActivityTaskStart
                         }
                         [close] if !terminated_activity => {
                             let end = WorkflowExecutionCompletedEventAttributes::of(close)?;
@@ -1735,8 +1749,8 @@ impl WorkflowApi {
             return Err(Error::invalid_argument("invalid outgoing retry ancestry"));
         }
         let plain_signal = signaled || (outgoing.is_some() && !outgoing_retry && !outgoing_cron);
-        if plain_signal && successor && !workflow_initiated {
-            return Err(Error::invalid_argument("invalid signal run ancestry"));
+        if (plain_signal || activity_chain) && successor && !workflow_initiated {
+            return Err(Error::invalid_argument("invalid workflow run ancestry"));
         }
         if (termination || plain_cancel || continued_child || plain_signal || activity)
             && (start.attempt != 1
