@@ -1,5 +1,8 @@
 name: Query ledger via Temporal service APIs
 on:
+  push:
+    branches: [t3/appointy-batch-progress-reporting]
+    paths: [evals/worker/testdata/batch_child_test.go]
   workflow_dispatch:
     inputs:
       child_progress:
@@ -52,14 +55,14 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-          if [[ "${{ inputs.child_progress }}" == true ]]; then
+          if [[ "${{ github.event_name == 'push' || inputs.child_progress }}" == true ]]; then
             test "$(git -C ../go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
             cp worker/testdata/batch_child_test.go cmd/evals/
             gofmt -d cmd/evals/batch_child_test.go
             CGO_ENABLED=0 go test -mod=mod -c -o ../bin/child.test ./cmd/evals
             ../bin/child.test -test.v -test.timeout=12m -test.run='^TestBatchChild$' | tee "$RUNNER_TEMP/child.log"
             for side in go rust; do
-              for mode in complete stop unpolled; do
+              for mode in complete stop unpolled early early-unpolled; do
                 grep -E "frontend=$side mode=$mode .* stranded=0" "$RUNNER_TEMP/child.log"
               done
             done

@@ -114,7 +114,7 @@ func TestBatchChild(t *testing.T) {
 		if got != want {
 			t.Fatalf("wrong frontend %s", got)
 		}
-		for _, mode := range []string{"complete", "stop", "unpolled"} {
+		for _, mode := range []string{"complete", "stop", "unpolled", "early", "early-unpolled"} {
 			t.Run(side+"-"+mode, func(t *testing.T) {
 				testChildArm(t, ctx, servers, side, mode)
 			})
@@ -131,6 +131,8 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			t.Fatal(err)
 		}
 	}
+	early := mode == "early" || mode == "early-unpolled"
+	unpolled := mode == "unpolled" || mode == "early-unpolled"
 	ns := "eval-child-" + side + "-" + mode
 	setup, err := scenarios.SetupNamespace(ctx, servers, ns)
 	must(err)
@@ -183,7 +185,22 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		return count, nil
 	}
 	// Keep one pending activity on the parent for non-completed Describe.
+	held := make(chan struct{}, 1)
+	release := make(chan struct{})
 	report := func(ctx context.Context, members []childMember, run string) error {
+		if early {
+			// Hold every attempt before its first heartbeat through terminal Describe.
+			select {
+			case held <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		for {
 			count, err := verifyChildWins(ctx, members, run)
 			if err != nil {
@@ -203,7 +220,8 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 	parent.RegisterActivityWithOptions(report, activity.RegisterOptions{Name: "reportProgress"})
 	must(parent.Start())
 	defer parent.Stop()
-	if mode != "unpolled" {
+	defer close(release)
+	if !unpolled {
 		child := worker.New(c, childQueue, worker.Options{Identity: "isolated-child"})
 		child.RegisterWorkflowWithOptions(isolatedCancellation, workflow.RegisterOptions{Name: "eval-cancel-v1"})
 		child.RegisterActivityWithOptions(verifyChildWins, activity.RegisterOptions{Name: "verifyChildWins"})
@@ -240,7 +258,7 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		return childRun != ""
 	})
 	childKey := childMember{"eval-child", childRun}
-	if mode != "unpolled" {
+	if !unpolled {
 		wait("first cancellation acknowledged", func() bool {
 			h, err := history(ctx, childKey)
 			must(err)
@@ -253,23 +271,42 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		})
 	}
 	partial := int64(1)
-	if mode == "unpolled" {
+	if unpolled {
 		partial = 0
 	}
-	wait("persisted progress", func() bool {
+	total := int64(2)
+	checkEmpty := func() {
+		t.Helper()
 		d, err := c.DescribeWorkflowExecution(ctx, req.JobId, "")
 		must(err)
-		if len(d.PendingActivities) != 1 || d.PendingActivities[0].HeartbeatDetails == nil {
-			return false
+		if len(d.PendingActivities) != 1 || d.PendingActivities[0].HeartbeatDetails != nil || d.PendingActivities[0].Attempt != 1 {
+			t.Fatalf("expected one first-attempt reporter without heartbeat: %v", d.PendingActivities)
 		}
-		var progress batcher.HeartBeatDetails
-		must(converter.GetDefaultDataConverter().FromPayloads(d.PendingActivities[0].HeartbeatDetails, &progress))
-		return int64(progress.SuccessCount) == partial && progress.TotalEstimate == 2 && progress.ErrorCount == 0
-	})
+	}
+	if early {
+		select {
+		case <-held:
+		case <-ctx.Done():
+			t.Fatal("reporter did not reach heartbeat barrier")
+		}
+		checkEmpty()
+		partial, total = 0, 0
+	} else {
+		wait("persisted progress", func() bool {
+			d, err := c.DescribeWorkflowExecution(ctx, req.JobId, "")
+			must(err)
+			if len(d.PendingActivities) != 1 || d.PendingActivities[0].HeartbeatDetails == nil {
+				return false
+			}
+			var progress batcher.HeartBeatDetails
+			must(converter.GetDefaultDataConverter().FromPayloads(d.PendingActivities[0].HeartbeatDetails, &progress))
+			return int64(progress.SuccessCount) == partial && progress.TotalEstimate == 2 && progress.ErrorCount == 0
+		})
+	}
 	describe := func(state enumspb.BatchOperationState, want int64) {
 		d, err := api.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace: ns, JobId: req.JobId})
 		must(err)
-		if d.State != state || len(d.Executions) != 2 || d.FailureOperationCount != 0 || d.OperationType != enumspb.BATCH_OPERATION_TYPE_CANCEL_WORKFLOW || d.CompleteOperationCount != want || d.TotalOperationCount != 2 {
+		if d.State != state || len(d.Executions) != 2 || d.FailureOperationCount != 0 || d.OperationType != enumspb.BATCH_OPERATION_TYPE_CANCEL_WORKFLOW || d.CompleteOperationCount != want || d.TotalOperationCount != total {
 			t.Fatalf("unexpected batch %v", d)
 		}
 		t.Logf("describe state=%s complete=%d total=%d", state, d.CompleteOperationCount, d.TotalOperationCount)
@@ -286,7 +323,7 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 	} else {
 		_, err := api.StopBatchOperation(ctx, &workflowservice.StopBatchOperationRequest{Namespace: ns, JobId: req.JobId, Reason: "stop child probe", Identity: "eval-stop"})
 		must(err)
-		if mode == "unpolled" {
+		if unpolled {
 			expected = 0
 		}
 	}
@@ -297,7 +334,12 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			return d.WorkflowExecutionInfo.Status == status
 		})
 	}
-	describe(state, int64(expected))
+	if early {
+		checkEmpty()
+		describe(state, 0)
+	} else {
+		describe(state, int64(expected))
+	}
 	h, err := history(ctx, childKey)
 	must(err)
 	start := h[0].GetWorkflowExecutionStartedEventAttributes()
