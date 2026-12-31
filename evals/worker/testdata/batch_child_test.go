@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,6 +82,11 @@ func TestBatchChild(t *testing.T) {
 	}
 	env, err := serverEnvironment()
 	must(err)
+	replay := os.Getenv("PARENT_REPLAY") == "true"
+	if replay {
+		worker.SetStickyWorkflowCacheSize(0)
+		env = append(env, "TEMPORAL_WORKER_BATCH_NAMESPACE=eval-child-rust-replay")
+	}
 	bins := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	impl := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Go}
 	servers, err := cluster.Start(ctx, cluster.Config{Binaries: bins, Impl: impl, Env: env, LogDir: t.TempDir()})
@@ -88,6 +94,13 @@ func TestBatchChild(t *testing.T) {
 	defer servers.Kill()
 	must(servers.StopService("worker"))
 	for _, side := range []string{cluster.Go, cluster.Rust} {
+		if replay {
+			impl["worker"] = side
+			t.Run("takeover-"+side, func(t *testing.T) {
+				testChildArm(t, ctx, servers, side, "replay")
+			})
+			continue
+		}
 		if side == cluster.Rust {
 			must(servers.SwapQuotaFrontend(ctx, side))
 		}
@@ -107,7 +120,7 @@ func TestBatchChild(t *testing.T) {
 }
 
 func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, side, mode string) {
-	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	must := func(err error) {
 		t.Helper()
@@ -121,10 +134,18 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 	defer setup.Close()
 	c := setup.Client
 	api := c.WorkflowService()
-	parent := worker.New(c, primitives.PerNSWorkerTaskQueue, worker.Options{Identity: "eval-coordinator"})
-	parent.RegisterWorkflowWithOptions(childCoordinator, workflow.RegisterOptions{Name: batcher.BatchWFTypeProtobufName})
-	must(parent.Start())
-	defer parent.Stop()
+	launch := func(identity string) worker.Worker {
+		w := worker.New(c, primitives.PerNSWorkerTaskQueue, worker.Options{Identity: identity})
+		w.RegisterWorkflowWithOptions(childCoordinator, workflow.RegisterOptions{Name: batcher.BatchWFTypeProtobufName})
+		must(w.Start())
+		return w
+	}
+	parent := launch("eval-coordinator")
+	defer func() {
+		if parent != nil {
+			parent.Stop()
+		}
+	}()
 	targets := worker.New(c, "eval-target", worker.Options{})
 	targets.RegisterWorkflow(receiptWait)
 	must(targets.Start())
@@ -229,8 +250,52 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 	status := enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED
 	state := enumspb.BATCH_OPERATION_STATE_FAILED
 	expected := 1
-	if mode == "complete" {
+	startStock := func() {
+		must(servers.StartService(ctx, "worker"))
+		actual, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", servers.PIDs()["worker"]))
+		must(err)
+		want, err := filepath.EvalSymlinks(os.Getenv(strings.ToUpper(side) + "_SERVER"))
+		must(err)
+		if actual != want {
+			t.Fatalf("wrong worker %s", actual)
+		}
+		t.Logf("stock=%s binary=%s", side, actual)
+	}
+	if mode == "complete" || mode == "replay" {
+		if mode == "replay" {
+			parent.Stop()
+			parent = nil
+		}
 		must(c.SignalWorkflow(ctx, childKey.ID, childRun, "continue", true))
+		if mode == "replay" {
+			must(c.GetWorkflow(ctx, childKey.ID, childRun).Get(ctx, nil))
+			startStock()
+			defer func() {
+				if servers.PIDs()["worker"] != 0 {
+					if err := servers.StopService("worker"); err != nil {
+						t.Error(err)
+					}
+				}
+			}()
+			wait("stock replay failure", func() bool {
+				h, err := history(ctx, childMember{ID: req.JobId})
+				must(err)
+				for _, e := range h {
+					if a := e.GetWorkflowTaskFailedEventAttributes(); a != nil {
+						msg := a.GetFailure().GetMessage()
+						t.Logf("stock=%s cause=%s identity=%s error=%s", side, a.Cause, a.Identity, msg)
+						if !strings.Contains(msg, "TMPRL1100") && a.Cause != enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR {
+							t.Fatalf("unexpected replay failure %v", a)
+						}
+						return true
+					}
+				}
+				return false
+			})
+			describe(enumspb.BATCH_OPERATION_STATE_RUNNING)
+			must(servers.StopService("worker"))
+			parent = launch("eval-drain")
+		}
 		status = enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
 		state = enumspb.BATCH_OPERATION_STATE_COMPLETED
 		expected = 2
@@ -270,6 +335,58 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		if (i < expected && n != 1) || (i >= expected && n != 0) {
 			t.Fatalf("target=%s requests=%d", x.BusinessId, n)
 		}
+	}
+	if mode == "replay" {
+		parent.Stop()
+		parent = nil
+		h, err := history(ctx, childMember{ID: req.JobId})
+		must(err)
+		children := 0
+		for _, e := range h {
+			if e.GetChildWorkflowExecutionStartedEventAttributes() != nil {
+				children++
+			}
+			if e.GetActivityTaskScheduledEventAttributes() != nil {
+				t.Fatal("legacy activity on child parent")
+			}
+		}
+		if children != 1 {
+			t.Fatalf("started %d children", children)
+		}
+		startStock()
+		req.JobId = "rollback-job"
+		req.TargetExecutions = nil
+		for _, id := range []string{"rollback-first", "rollback-second"} {
+			r, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: "eval-target"}, receiptWait)
+			must(err)
+			req.TargetExecutions = append(req.TargetExecutions, &commonpb.Execution{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: id, RunId: r.GetRunID()})
+		}
+		wait("visibility drain", func() bool {
+			r, err := c.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: ns, Query: batcher.OpenBatchOperationQuery})
+			must(err)
+			return r.Count == 0
+		})
+		_, err = api.StartBatchOperation(ctx, req)
+		must(err)
+		var result batcher.HeartBeatDetails
+		must(c.GetWorkflow(ctx, req.JobId, "").Get(ctx, &result))
+		describe(enumspb.BATCH_OPERATION_STATE_COMPLETED)
+		h, err = history(ctx, childMember{ID: req.JobId})
+		must(err)
+		legacy := 0
+		for _, e := range h {
+			if a := e.GetActivityTaskScheduledEventAttributes(); a != nil && a.ActivityType.Name == "BatchActivityWithProtobuf" {
+				legacy++
+			}
+			if e.GetStartChildWorkflowExecutionInitiatedEventAttributes() != nil {
+				t.Fatal("rollback started a child")
+			}
+		}
+		if legacy != 1 || result.SuccessCount != 2 || result.ErrorCount != 0 {
+			t.Fatalf("rollback activities=%d result=%+v", legacy, result)
+		}
+		t.Logf("takeover=%s rejected=true drained=2 rollback=2", side)
+		return
 	}
 	t.Logf("frontend=%s mode=%s child=%s requests=%d stranded=0", side, mode, childRun, expected)
 }

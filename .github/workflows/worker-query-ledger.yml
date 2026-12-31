@@ -2,6 +2,10 @@ name: Query ledger via Temporal service APIs
 on:
   workflow_dispatch:
     inputs:
+      parent_replay:
+        description: Force unchanged Go and Rust Workers to replay a child-based batch parent
+        type: boolean
+        default: false
       child_batch:
         description: Check shared batch management and isolated child cancellation through both Frontends
         type: boolean
@@ -73,6 +77,8 @@ jobs:
           workspaces: rust
           save-if: false
       - uses: ./.github/actions/rust-release
+        with:
+          variant: ${{ inputs.parent_replay && 'worker-batch' || 'production' }}
       - name: Build the isolated Rust source Worker
         if: inputs.rust_source
         working-directory: rust
@@ -88,6 +94,16 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          if [[ "${{ inputs.parent_replay }}" == true ]]; then
+            cp worker/testdata/{history_receipt,batch_child}_test.go cmd/evals/
+            gofmt -w cmd/evals/batch_child_test.go
+            CGO_ENABLED=0 go test -mod=mod -c -o ../bin/parent.test ./cmd/evals
+            PARENT_REPLAY=true ../bin/parent.test -test.v -test.timeout=12m -test.run='^TestBatchChild$' | tee "$RUNNER_TEMP/parent.log"
+            for side in go rust; do
+              grep -F "takeover=$side rejected=true drained=2 rollback=2" "$RUNNER_TEMP/parent.log"
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.child_batch }}" == true ]]; then
             cp worker/testdata/{history_receipt,batch_child}_test.go cmd/evals/
             gofmt -w cmd/evals/batch_child_test.go
