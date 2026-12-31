@@ -2,6 +2,10 @@ name: Query ledger via Temporal service APIs
 on:
   workflow_dispatch:
     inputs:
+      child_batch:
+        description: Check shared batch management and isolated child cancellation through both Frontends
+        type: boolean
+        default: false
       rust_source:
         description: Replace Go and Rust source Workers in both directions
         type: boolean
@@ -84,6 +88,18 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          if [[ "${{ inputs.child_batch }}" == true ]]; then
+            cp worker/testdata/{history_receipt,batch_child}_test.go cmd/evals/
+            gofmt -w cmd/evals/batch_child_test.go
+            CGO_ENABLED=0 go test -mod=mod -c -o ../bin/child.test ./cmd/evals
+            ../bin/child.test -test.v -test.timeout=12m -test.run='^TestBatchChild$' | tee "$RUNNER_TEMP/child.log"
+            for side in go rust; do
+              for mode in complete stop unpolled; do
+                grep -E "frontend=$side mode=$mode .* stranded=0" "$RUNNER_TEMP/child.log"
+              done
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.query_source || inputs.rust_source }}" == true ]]; then
             if [[ "${{ inputs.rust_source }}" == true ]]; then test -x "$RUST_SOURCE"; fi
             cp worker/testdata/{history_receipt,query_source}_test.go cmd/evals/
