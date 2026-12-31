@@ -204,17 +204,24 @@ func gatewayHistorySwap(ctx context.Context, services *cluster.Cluster, original
 	if history != cluster.Go && history != cluster.Rust {
 		return errors.New("unexpected History implementation")
 	}
+	matching := cluster.Go
+	if os.Getenv("GATEWAY_QUERY_PEER") == "true" {
+		matching = getenv("MATCHING_IMPL", cluster.Go)
+		if matching != cluster.Go && matching != cluster.Rust {
+			return errors.New("unexpected Matching implementation")
+		}
+	}
 	checkPeers := func(pids map[string]int) error {
 		if _, err := verifiedExecutable(pids["history"], history); err != nil {
 			return err
 		}
-		_, err := verifiedExecutable(pids["matching"], cluster.Go)
+		_, err := verifiedExecutable(pids["matching"], matching)
 		return err
 	}
 	if err := checkPeers(before); err != nil {
 		return err
 	}
-	fmt.Printf("gateway-history fixed-history=%s pid=%d matching=go pid=%d open=%t\n", history, before["history"], before["matching"], open)
+	fmt.Printf("gateway-history fixed-history=%s pid=%d matching=%s pid=%d open=%t\n", history, before["history"], matching, before["matching"], open)
 	config, err := filepath.Abs("config/frontend-gateway.yaml")
 	if err != nil {
 		return err
@@ -262,6 +269,10 @@ func gatewayHistorySwap(ctx context.Context, services *cluster.Cluster, original
 	if os.Getenv("GATEWAY_QUERY_PEER") == "true" {
 		if err := stalledGatewayQuery(ctx, sdk, options, original, nil); err != nil {
 			return err
+		}
+		// The synthetic peer replaces History. Run it only in the baseline.
+		if history != cluster.Go || matching != cluster.Go {
+			return checkPeers(services.PIDs())
 		}
 		return gatewayQueryPeer(ctx, services, r, original)
 	}
