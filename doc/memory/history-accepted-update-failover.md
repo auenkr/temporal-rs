@@ -177,3 +177,27 @@ and automatic forward delivery converged on all 13 events. Each database
 held one completion at 12 in batch 11 and current-run polls returned the
 v11 result. These checks cover one accepted update and a single replacement
 task, with no receiver process restart.
+
+## Restart the reverse History receiver before late replay
+
+Select `update-cold`. After withholding the v2 completion ACK, wait for
+both databases and the forward ACK through v11 event 10 or 13. Stop the
+returned owner's isolated History process with SIGTERM and relaunch the
+same executable against its existing database. Matching and Worker stay up.
+Require the same next event ID, version histories and update pointer before
+allowing the replacement reverse stream. At event 10 reopen the forward
+stream and finish the task using the pre-restart start response.
+
+In [the first run](https://github.com/auenkr/temporal-rs/actions/runs/52968059957)
+Go replayed the acknowledged forward start on reconnect. The observer
+now permits a single repeat only at tip 10 with the same run, task ID
+and protobuf event. It forwards the duplicate to the real peer and still
+requires contiguous delivery through 13.
+
+[Verification](https://github.com/auenkr/temporal-rs/actions/runs/52969025261)
+at 86edd155d passed eight cases and 27 focused Rust tests. All eight logs
+show distinct receiver PIDs, and Go exercised the repeated start again.
+Reverse replay preserved branch history, stale completion failed, and
+both peers converged automatically on 13 events with one returned-v11
+result at event 12 in batch 11. No service changes were needed. This
+tests a graceful History restart, not a hard crash or sender restart.
