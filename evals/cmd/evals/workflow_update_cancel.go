@@ -15,14 +15,20 @@ import (
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
-// Cancel only the waiting RPC. Use separate workflow IDs for each barrier.
+type frontendLoss struct {
+	crash   func(string) error
+	restart func(string) error
+}
+
+// With process loss enabled, stop after the pre-acceptance barrier.
 // The worker starts after the first cancellation and stays up for the second.
-func cancelUpdateStart(ctx context.Context, c client.Client, first, second wf.WorkflowServiceClient, template *wf.ExecuteMultiOperationRequest, impl string, startWorker func() error) error {
+func cancelUpdateStart(ctx context.Context, c client.Client, first, second wf.WorkflowServiceClient, template *wf.ExecuteMultiOperationRequest, impl string, startWorker func() error, loss *frontendLoss) error {
 	for _, accepted := range []bool{false, true} {
 		req := proto.CloneOf(template)
 		start := req.Operations[0].GetStartWorkflow()
@@ -31,8 +37,12 @@ func cancelUpdateStart(ctx context.Context, c client.Client, first, second wf.Wo
 		update.WorkflowExecution.WorkflowId = start.WorkflowId
 		update.Request.Meta.UpdateId = uuid.NewString()
 		update.WaitPolicy.LifecycleStage = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED
-		if err := cancelUpdateAt(ctx, c, first, second, req, accepted, startWorker); err != nil {
+		if err := cancelUpdateAt(ctx, c, first, second, req, accepted, startWorker, impl, loss); err != nil {
 			return fmt.Errorf("cancel frontend=%s accepted=%t: %w", impl, accepted, err)
+		}
+		if loss != nil {
+			fmt.Printf("Admitted loss frontend=%s unavailable=1 pending=0 outcomes=1,2 replay=true\n", impl)
+			return nil
 		}
 		if os.Getenv("EVALS_MULTI_WAITS") == "true" {
 			fmt.Printf("Multi wait frontend=%s accepted=%t canceled=1 pending=0 outcomes=1,2\n", impl, accepted)
@@ -43,8 +53,12 @@ func cancelUpdateStart(ctx context.Context, c client.Client, first, second wf.Wo
 	return nil
 }
 
-func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.WorkflowServiceClient, req *wf.ExecuteMultiOperationRequest, accepted bool, startWorker func() error) error {
-	ctx, stop := context.WithTimeout(ctx, 35*time.Second)
+func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.WorkflowServiceClient, req *wf.ExecuteMultiOperationRequest, accepted bool, startWorker func() error, impl string, loss *frontendLoss) error {
+	timeout := 35 * time.Second
+	if loss != nil {
+		timeout = 85 * time.Second
+	}
+	ctx, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	start := req.Operations[0].GetStartWorkflow()
 	update := req.Operations[1].GetUpdateWorkflow()
@@ -118,17 +132,34 @@ func cancelUpdateAt(ctx context.Context, c client.Client, first, second wf.Workf
 			return err
 		}
 	}
-	cancel()
+	wantCode := codes.Canceled
+	if loss != nil {
+		if err := loss.crash(impl); err != nil {
+			return err
+		}
+		wantCode = codes.Unavailable
+	} else {
+		cancel()
+	}
 	lost := <-done
-	if lost.resp != nil || status.Code(lost.err) != codes.Canceled {
-		return fmt.Errorf("expected canceled RPC: %v %v", lost.resp, lost.err)
+	if lost.resp != nil || status.Code(lost.err) != wantCode {
+		return fmt.Errorf("expected %s RPC: %v %v", wantCode, lost.resp, lost.err)
 	}
 	if probe {
 		if err := observeUpdateWait(ctx, id, 1, true); err != nil {
 			return err
 		}
 	}
-	again, err := first.PollWorkflowExecutionUpdate(ctx, poll)
+	if loss != nil {
+		survived, err := second.PollWorkflowExecutionUpdate(ctx, poll)
+		if err != nil || !proto.Equal(observed, survived) {
+			return fmt.Errorf("survivor lost admission: %v %v", survived, err)
+		}
+		if err := loss.restart(impl); err != nil {
+			return err
+		}
+	}
+	again, err := first.PollWorkflowExecutionUpdate(ctx, poll, grpc.WaitForReady(true))
 	if err != nil || !proto.Equal(observed, again) {
 		return fmt.Errorf("cancellation changed update: %v %v", again, err)
 	}

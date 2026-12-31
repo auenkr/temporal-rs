@@ -124,8 +124,65 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 		} else if os.Getenv("EVALS_RACE_UPDATE_CREATE") == "true" {
 			creators = []string{"race"}
 		}
+		var loss *frontendLoss
+		if os.Getenv("EVALS_ADMITTED_FRONTEND_LOSS") == "true" {
+			if replace != nil || os.Getenv("EVALS_CANCEL_UPDATE_START") != "true" || os.Getenv("EVALS_MULTI_WAITS") != "true" {
+				return fmt.Errorf("frontend loss requires the isolated multi-wait probe and stable History")
+			}
+			loss = &frontendLoss{}
+			var old int
+			loss.crash = func(impl string) error {
+				if err := verify(); err != nil {
+					return err
+				}
+				if impl == cluster.Go {
+					old = pids["frontend"]
+					return c.CrashService("frontend")
+				}
+				if impl != cluster.Rust {
+					return fmt.Errorf("unexpected loss target %q", impl)
+				}
+				old = cmd.Process.Pid
+				if err := cmd.Process.Kill(); err != nil {
+					return err
+				}
+				if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != -1 {
+					return fmt.Errorf("expected killed Rust Frontend: %v", err)
+				}
+				cmd = nil
+				return nil
+			}
+			loss.restart = func(impl string) error {
+				var current int
+				if impl == cluster.Go {
+					if err := c.StartService(ctx, "frontend"); err != nil {
+						return err
+					}
+					current = c.PIDs()["frontend"]
+					pids["frontend"] = current
+				} else {
+					restarted, err := second.launch(ctx, os.Getenv("NAMESPACE_FRONTEND"), "rust-rejoined", "frontend")
+					if err != nil {
+						return err
+					}
+					cmd = restarted
+					current = cmd.Process.Pid
+					if err := c.WaitForFrontendPair(ctx); err != nil {
+						return err
+					}
+				}
+				if current == old {
+					return fmt.Errorf("frontend PID unchanged: %d", old)
+				}
+				if err := verify(); err != nil {
+					return err
+				}
+				fmt.Printf("Frontend loss target=%s pid=%d->%d stable_history=%d\n", impl, old, current, pids["history"])
+				return nil
+			}
+		}
 		for _, creator := range creators {
-			if err := runHeldUpdate(ctx, api, ns, creator, true, replace); err != nil {
+			if err := runHeldUpdate(ctx, api, ns, creator, true, replace, loss); err != nil {
 				return fmt.Errorf("mixed held update creator=%s: %w", creator, err)
 			}
 		}

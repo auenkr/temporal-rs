@@ -73,3 +73,11 @@ func (c *Cluster) probeFrontendPair(ctx context.Context, historyUp bool) error {
 	fmt.Printf("both frontends healthy and agree on membership %v\n", want)
 	return nil
 }
+
+// WaitForFrontendPair checks the registered pair after replacing its external member.
+func (c *Cluster) WaitForFrontendPair(ctx context.Context) error {
+	if c.secondFrontend == "" {
+		return fmt.Errorf("no second frontend registered")
+	}
+	return c.waitFor(ctx, c.probe)
+}
