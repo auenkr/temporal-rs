@@ -847,6 +847,7 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 	}
 	check(drained)
 	directRuns := map[string]string{}
+	var lostID string
 	if direct {
 		// Wait for both drained snapshots to be carried into fresh Go runs
 		// before changing the revision getter or replacing the Worker.
@@ -917,7 +918,9 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 		for id, cursor := range directRuns {
 			require.Equal(t, cursor, run(id))
 		}
-		if public {
+		if public && os.Getenv("DEPLOYMENT_DELETE_LOSS") == "1" {
+			lostID = retryLegacyDelete(t, ctx, c, servers, services, ns, nsID, parent, directRuns[parent], old, directRuns[old])
+		} else if public {
 			require.NoError(t, deletePublicVersion(t, ctx, c, ns, "provider", "provider.current"))
 		} else {
 			update(wd.DeleteVersion, &d.DeleteVersionArgs{Identity: operator, Version: "provider.current"}, nil)
@@ -941,6 +944,14 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 			}
 			length := closed()
 			snapshot := state()
+			if lostID != "" {
+				for _, key := range []string{"provider.next", "provider.build"} {
+					err := deletePublicVersion(t, ctx, c, ns, "provider", key)
+					var denied *serviceerror.FailedPrecondition
+					require.ErrorAs(t, err, &denied)
+					require.ErrorContains(t, err, "current or ramping")
+				}
+			}
 			require.NoError(t, deletePublicVersion(t, ctx, c, ns, "provider", "provider.current"))
 			require.Equal(t, length, closed())
 			require.True(t, proto.Equal(snapshot, state()))
@@ -975,6 +986,25 @@ func checkLegacyDrain(t *testing.T, ctx context.Context, c client.Client, server
 		for cursor := start[id]; cursor != stop; {
 			hist, rev, next := readLegacyHistory(t, ctx, c, id, cursor, false, true)
 			isDirect := direct && cursor == directRuns[id]
+			if isDirect && id == parent && lostID != "" {
+				var accepted int64
+				var completed int
+				for _, ev := range hist.Events {
+					if a := ev.GetWorkflowExecutionUpdateAcceptedEventAttributes(); a != nil {
+						require.Zero(t, accepted)
+						require.Equal(t, lostID, a.GetAcceptedRequest().GetMeta().GetUpdateId())
+						accepted = ev.EventId
+					}
+					if a := ev.GetWorkflowExecutionUpdateCompletedEventAttributes(); a != nil {
+						require.NotZero(t, accepted)
+						require.Equal(t, accepted, a.AcceptedEventId)
+						require.Equal(t, lostID, a.GetMeta().GetUpdateId())
+						require.NotNil(t, a.GetOutcome().GetSuccess())
+						completed++
+					}
+				}
+				require.Equal(t, 1, completed)
+			}
 			var activities []string
 			var deletion int64
 			for _, ev := range hist.Events {

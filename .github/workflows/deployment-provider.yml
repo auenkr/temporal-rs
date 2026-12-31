@@ -5,7 +5,7 @@ on:
       legacy_switch:
         description: Compare Go and Rust revision-one ramp replacement and current reassignment
         type: choice
-        options: [none, both, ramp, current, current-equal, drainage, drained-delete, public-drained-delete]
+        options: [none, both, ramp, current, current-equal, drainage, drained-delete, public-drained-delete, public-delete-loss]
         default: none
       legacy_routing:
         description: Resume an existing revision-one ramp and verify the revision-two transition
@@ -54,8 +54,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        schedule: ${{ fromJSON((inputs.legacy_switch == 'public-drained-delete' || inputs.legacy_switch == 'drainage' || inputs.legacy_switch == 'drained-delete') && '["serial"]' || (inputs.equal_acks || inputs.legacy_switch == 'current-equal') && '["serial","collision"]' || '["normal"]') }}
-        role: ${{ fromJSON(inputs.legacy_switch == 'public-drained-delete' && '["drain-public-go","drain-public-rust"]' || inputs.legacy_switch == 'drained-delete' && '["drain-direct"]' || inputs.legacy_switch == 'drainage' && '["drain-deny","drain-refresh"]' || inputs.legacy_switch == 'both' && '["ramp","current"]' || (inputs.legacy_switch == 'current' || inputs.legacy_switch == 'current-equal') && '["current"]' || inputs.legacy_switch == 'ramp' && '["ramp"]' || '["none"]') }}
+        schedule: ${{ fromJSON(((inputs.legacy_switch == 'public-drained-delete' || inputs.legacy_switch == 'public-delete-loss') || inputs.legacy_switch == 'drainage' || inputs.legacy_switch == 'drained-delete') && '["serial"]' || (inputs.equal_acks || inputs.legacy_switch == 'current-equal') && '["serial","collision"]' || '["normal"]') }}
+        role: ${{ fromJSON((inputs.legacy_switch == 'public-drained-delete' || inputs.legacy_switch == 'public-delete-loss') && '["drain-public-go","drain-public-rust"]' || inputs.legacy_switch == 'drained-delete' && '["drain-direct"]' || inputs.legacy_switch == 'drainage' && '["drain-deny","drain-refresh"]' || inputs.legacy_switch == 'both' && '["ramp","current"]' || (inputs.legacy_switch == 'current' || inputs.legacy_switch == 'current-equal') && '["current"]' || inputs.legacy_switch == 'ramp' && '["ramp"]' || '["none"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -81,6 +81,7 @@ jobs:
       DEPLOYMENT_ACK_SCHEDULE: ${{ matrix.schedule }}
       DEPLOYMENT_LEGACY: ${{ (inputs.legacy || inputs.legacy_routing || matrix.role != 'none') && '1' || '0' }}
       DEPLOYMENT_LEGACY_ROUTING: ${{ (inputs.legacy_routing || matrix.role != 'none') && '1' || '0' }}
+      DEPLOYMENT_DELETE_LOSS: ${{ inputs.legacy_switch == 'public-delete-loss' && '1' || '0' }}
       DEPLOYMENT_LEGACY_SWITCH: ${{ matrix.role }}
       DEPLOYMENT_VERSIONED_CURRENT: ${{ (inputs.versioned_current || inputs.equal_acks) && '1' || '0' }}
       DEPLOYMENT_DEMOTION: ${{ (inputs.demotion || inputs.replace_ramp || inputs.versioned_current || inputs.equal_acks) && '1' || '0' }}
@@ -89,7 +90,7 @@ jobs:
       DEPLOYMENT_CONTROLLER_RESTART: ${{ inputs.interrupt && '0' || '1' }}
       DEPLOYMENT_DELETE: '1'
       DEPLOYMENT_INTERRUPT: ${{ inputs.interrupt && '1' || '0' }}
-      DEPLOYMENT_PUBLIC_DELETE: ${{ (inputs.legacy_switch == 'public-drained-delete' || inputs.interrupt || inputs.public_delete) && '1' || '0' }}
+      DEPLOYMENT_PUBLIC_DELETE: ${{ ((inputs.legacy_switch == 'public-drained-delete' || inputs.legacy_switch == 'public-delete-loss') || inputs.interrupt || inputs.public_delete) && '1' || '0' }}
       EVALS_SCENARIO: deployment_provider
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
@@ -165,6 +166,9 @@ jobs:
                 if [[ "$DEPLOYMENT_LEGACY_SWITCH" == drain-* ]]; then
                   if [[ "$DEPLOYMENT_LEGACY_SWITCH" == drain-public-* ]]; then
                     grep -F "verified legacy public deletion owner=$impl frontend=$frontend revision=1 protected=next,build retry=unchanged" "$RESULTS/provider.log"
+                    if [[ "$DEPLOYMENT_DELETE_LOSS" == 1 ]]; then
+                      grep -F "verified lost deletion initial=$frontend" "$RESULTS/provider.log"
+                    fi
                   elif [[ "$DEPLOYMENT_LEGACY_SWITCH" == drain-direct ]]; then
                     grep -F "verified direct legacy deletion owner=$impl revision=1 protected=next,build" "$RESULTS/provider.log"
                   else
