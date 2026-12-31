@@ -28,7 +28,7 @@ fn data(task: &Task) -> Result<Option<DataBlob>, ServiceError> {
     Ok(task.data.clone().map(DataBlob::try_from).transpose()?)
 }
 
-fn category(task: &Task) -> SideEffectCategory {
+pub fn category(task: &Task) -> SideEffectCategory {
     if task.type_id == visibility::task_id() {
         SideEffectCategory::Visibility
     } else if !task.destination.is_empty() {

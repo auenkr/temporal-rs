@@ -16,6 +16,107 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     CreateSentinelRequest, InvokerState, SchedulerState,
 };
 
+#[cfg(feature = "eval-scheduler-chain")]
+use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest;
+
+#[cfg(feature = "eval-scheduler-chain")]
+fn ready_at(invoker: &InvokerState, request_id: &str) -> bool {
+    let mut candidates = invoker
+        .buffered_starts
+        .iter()
+        .filter(|b| b.request_id == request_id);
+    let Some(start) = candidates.next() else {
+        return false;
+    };
+    candidates.next().is_none()
+        && start.attempt > 0
+        && start.run_id.is_empty()
+        && start.backoff_time.is_none_or(|at| {
+            invoker
+                .last_processed_time
+                .is_some_and(|mark| (at.seconds, at.nanos) <= (mark.seconds, mark.nanos))
+        })
+}
+
+#[cfg(feature = "eval-scheduler-chain")]
+pub(crate) struct ResolvedTransfer {
+    owner: WorkflowKey,
+    transfer: crate::tasks::Chasm,
+    request: StartWorkflowExecutionRequest,
+}
+
+#[cfg(feature = "eval-scheduler-chain")]
+impl ResolvedTransfer {
+    pub(crate) fn check_controls(
+        &self,
+        owner: &WorkflowKey,
+        c: &crate::tasks::Chasm,
+        tracked: &StartWorkflowExecutionRequest,
+        mut invoker: InvokerState,
+    ) -> bool {
+        let Some(start) = invoker
+            .buffered_starts
+            .iter_mut()
+            .find(|b| b.request_id == tracked.request_id)
+        else {
+            return false;
+        };
+        let mut future = invoker.last_processed_time.unwrap_or_default();
+        future.seconds = future.seconds.saturating_add(1);
+        start.backoff_time = Some(future);
+        if ready_at(&invoker, &tracked.request_id) {
+            return false;
+        }
+        // Negative controls change one field at a time, retaining
+        // the real callback token. No probe is sent to Frontend.
+        let mut recreated = owner.clone();
+        recreated.run_id = uuid::Uuid::new_v4().to_string();
+        let mut stale = c.clone();
+        if let Some(version) = &mut stale.info.task_versioned_transition {
+            version.transition_count = version.transition_count.saturating_sub(1);
+        }
+        let mut altered = tracked.clone();
+        altered.workflow_id.push_str("-other");
+        if !self.matches(owner, c, tracked)
+            || self.matches(&recreated, c, tracked)
+            || self.matches(owner, &stale, tracked)
+            || self.matches(owner, c, &altered)
+        {
+            return false;
+        }
+        altered.workflow_id.clone_from(&tracked.workflow_id);
+        altered.input = if tracked.input.is_some() {
+            None
+        } else {
+            Some(Default::default())
+        };
+        !self.matches(owner, c, &altered)
+    }
+
+    pub(crate) fn matches(
+        &self,
+        owner: &WorkflowKey,
+        queued: &crate::tasks::Chasm,
+        request: &StartWorkflowExecutionRequest,
+    ) -> bool {
+        let expected = &self.transfer.info;
+        let actual = &queued.info;
+        // The component may have changed since enqueue. The initial
+        // transition and logical task identity must still match.
+        self.owner == *owner
+            && queued.category == Category::TRANSFER
+            && queued.destination.is_empty()
+            && expected.archetype_id == actual.archetype_id
+            && expected.path == actual.path
+            && expected.type_id == actual.type_id
+            && expected.component_initial_versioned_transition
+                == actual.component_initial_versioned_transition
+            && expected.task_versioned_transition == actual.task_versioned_transition
+            && expected.task_versioned_transition_offset == actual.task_versioned_transition_offset
+            && self.request == *request
+    }
+}
+
 fn registry() -> Result<Arc<Registry>> {
     let mut registry = Registry::default();
     registry
@@ -473,6 +574,68 @@ impl MutableState {
                 scheduler::active::requests(ctx, root).map(SchedulerDispatch::Starts)
             },
         )?)
+    }
+
+    /// Reconstruct the sole tracked transfer from the loaded run, without
+    /// consulting a physical queue task or a caller-supplied callback.
+    #[cfg(feature = "eval-scheduler-chain")]
+    pub(crate) fn resolve_scheduler_transfer(
+        &mut self,
+        metrics: &Handler,
+    ) -> Result<Option<ResolvedTransfer>> {
+        use temporal_chasm::backend::SideEffectCategory;
+        use temporal_proto::temporal::server::api::persistence::v1::ChasmTaskInfo;
+
+        if !self.is_running() || self.root_archetype() != scheduler::archetype() {
+            return Ok(None);
+        }
+        let Some(node) = self.chasm_nodes.get("Invoker") else {
+            return Ok(None);
+        };
+        let Some(Attributes::ComponentAttributes(attrs)) = &node.metadata.attributes else {
+            return Ok(None);
+        };
+        let execute = temporal_chasm::type_id::generate_type_id("scheduler.execute");
+        let mut tasks = attrs.side_effect_tasks.iter().filter(|task| {
+            task.type_id == execute
+                && temporal_chasm::live::side_effect_category(task) == SideEffectCategory::Transfer
+        });
+        let Some(task) = tasks.next() else {
+            return Ok(None);
+        };
+        if tasks.next().is_some() || task.versioned_transition.is_none() {
+            return Ok(None);
+        }
+        let transfer = crate::tasks::Chasm {
+            category: Category::TRANSFER,
+            destination: String::new(),
+            outbound_task_group: String::new(),
+            info: ChasmTaskInfo {
+                archetype_id: scheduler::archetype(),
+                path: vec!["Invoker".into()],
+                type_id: execute,
+                data: task.data.clone(),
+                component_initial_versioned_transition: node.metadata.initial_versioned_transition,
+                component_last_update_versioned_transition: node
+                    .metadata
+                    .last_update_versioned_transition,
+                task_versioned_transition: task.versioned_transition,
+                task_versioned_transition_offset: task.versioned_transition_offset,
+            },
+        };
+        let mut starts = self.scheduler_requests(&transfer, metrics)?;
+        if starts.len() != 1 || starts[0].completion_callbacks.len() != 1 {
+            return Ok(None);
+        }
+        let invoker = self.scheduler_invoker_state()?;
+        if !ready_at(&invoker, &starts[0].request_id) {
+            return Ok(None);
+        }
+        Ok(Some(ResolvedTransfer {
+            owner: self.workflow_key(),
+            transfer,
+            request: starts.remove(0),
+        }))
     }
 
     /// The next attempt of a buffered start.
