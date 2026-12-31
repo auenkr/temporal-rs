@@ -776,7 +776,9 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 			handler = cleanupLifecycle
 		}
 		cw.RegisterWorkflowWithOptions(handler, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
-		if validate { registerValidation(cw, ns, phase == "after") }
+		if validate {
+			registerValidation(cw, ns, phase == "after")
+		}
 		require.NoError(t, cw.Start())
 	}
 	if !live || owner == cluster.Go {
@@ -874,7 +876,9 @@ func checkControllerCleanup(t *testing.T, ctx context.Context, c client.Client, 
 		if live {
 			verifyCleanupController(t, ctx, c, cr, name, ns, owner, initial["worker"], pid)
 		}
-		if validate { checkValidation(t, ctx, c, name == "after", owner, ns, pid) }
+		if validate {
+			checkValidation(t, ctx, c, name == "after", owner, ns, pid)
+		}
 		var starts, completions, deletes int
 		for workflowID, runID := range map[string]string{id: run, controllerID: cr.GetRunID()} {
 			it := c.GetWorkflowHistory(ctx, workflowID, runID, false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)

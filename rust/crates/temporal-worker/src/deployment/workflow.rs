@@ -4,8 +4,8 @@
 mod activities;
 pub(crate) use activities::register_routing;
 pub(crate) mod cleanup;
-pub(crate) mod validation;
 mod controller;
+pub(crate) mod validation;
 pub use controller::{
     register_test_controller, register_test_controller_actions, register_test_controller_bounds,
     register_test_controller_resize, register_test_controller_timers,

@@ -59,15 +59,23 @@ pub(crate) fn register(
         }
     });
     registry.activity(ACTIVITY, move |ctx, input| {
-        let allowed = ctx.info.namespace == namespace && ctx.info.task_queue == cleanup::QUEUE
-            && ctx.info.workflow_type == TYPE && ctx.info.workflow_execution.workflow_id.starts_with("eval-validate-");
+        let allowed = ctx.info.namespace == namespace
+            && ctx.info.task_queue == cleanup::QUEUE
+            && ctx.info.workflow_type == TYPE
+            && ctx
+                .info
+                .workflow_execution
+                .workflow_id
+                .starts_with("eval-validate-");
         let providers = providers();
         async move {
             let request: Value = value::from_json(value::first(input.as_ref())).map_err(invalid)?;
             if !allowed || request["namespace_name"] != ctx.info.namespace {
                 return Err(invalid("unexpected validation activity scope"));
             }
-            let groups = request["spec"]["scaling_group_specs"].as_object().ok_or_else(|| invalid("Invalid activity request"))?;
+            let groups = request["spec"]["scaling_group_specs"]
+                .as_object()
+                .ok_or_else(|| invalid("Invalid activity request"))?;
             for (key, group) in groups {
                 validate_provider(key, group, &providers)?;
             }
@@ -77,7 +85,8 @@ pub(crate) fn register(
 }
 
 fn spec(args: &Value) -> Result<Value, Error> {
-    let updates = args["upsert_scaling_groups"].as_object()
+    let updates = args["upsert_scaling_groups"]
+        .as_object()
         .ok_or_else(|| invalid("upsert scaling groups must be provided"))?;
     if updates.is_empty() {
         return Err(invalid("spec must have at least one entry"));
@@ -85,8 +94,13 @@ fn spec(args: &Value) -> Result<Value, Error> {
     let mut groups = serde_json::Map::new();
     for key in updates.keys().collect::<BTreeSet<_>>() {
         let change = &updates[key];
-        if change["update_mask"].as_array().is_some_and(|m| !m.is_empty()) {
-            return Err(invalid(format!("Scaling group '{key}' has an update mask but nothing to compare with")));
+        if change["update_mask"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty())
+        {
+            return Err(invalid(format!(
+                "Scaling group '{key}' has an update mask but nothing to compare with"
+            )));
         }
         groups.insert(key.clone(), change["spec"].clone());
     }
@@ -99,51 +113,97 @@ fn spec(args: &Value) -> Result<Value, Error> {
         let mut regions = BTreeSet::new();
         for region in group["region_ids"].as_array().into_iter().flatten() {
             if !regions.insert(region.as_str().unwrap_or_default()) {
-                return Err(invalid(format!("entry {key}: region id {region} is listed more than once")));
+                return Err(invalid(format!(
+                    "entry {key}: region id {region} is listed more than once"
+                )));
             }
         }
         // This isolated worker has no region. Region routing is rejected by the activity.
         if regions.is_empty() {
-            let types = group["task_types"].as_array().map(Vec::as_slice).unwrap_or_default();
-            if types.is_empty() && let Some(other) = catch_all.replace(key) {
-                return Err(invalid(format!("entry {key}: conflicts with scaling group {other}, which already serves all task queue types")));
+            let types = group["task_types"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if types.is_empty()
+                && let Some(other) = catch_all.replace(key)
+            {
+                return Err(invalid(format!(
+                    "entry {key}: conflicts with scaling group {other}, which already serves all task queue types"
+                )));
             }
             for task in types {
                 let name = match task.as_i64() {
                     Some(1) => "Workflow",
                     Some(2) => "Activity",
                     Some(3) => "Nexus",
-                    _ => return Err(invalid(format!("entry {key}: task type undefined not allowed in compute spec"))),
+                    _ => {
+                        return Err(invalid(format!(
+                            "entry {key}: task type undefined not allowed in compute spec"
+                        )));
+                    }
                 };
                 if !seen.insert(name) {
-                    return Err(invalid(format!("entry {key}: task type {name} appears in more than one entry")));
+                    return Err(invalid(format!(
+                        "entry {key}: task type {name} appears in more than one entry"
+                    )));
                 }
             }
         }
-        let provider = group["compute"]["provider_type"].as_str().unwrap_or_default();
-        if !matches!(provider, "aws-lambda" | "aws-agentcore" | "aws-ecs" | "subprocess" | "k8s" | "gcp-cloud-run" | "test-invoke" | "test-worker-set") {
-            return Err(invalid(format!("entry {key}: invalid compute provider type '{provider}'")));
+        let provider = group["compute"]["provider_type"]
+            .as_str()
+            .unwrap_or_default();
+        if !matches!(
+            provider,
+            "aws-lambda"
+                | "aws-agentcore"
+                | "aws-ecs"
+                | "subprocess"
+                | "k8s"
+                | "gcp-cloud-run"
+                | "test-invoke"
+                | "test-worker-set"
+        ) {
+            return Err(invalid(format!(
+                "entry {key}: invalid compute provider type '{provider}'"
+            )));
         }
         if !group["scaling"].is_null() {
-            let algo = group["scaling"]["scaling_algorithm"].as_str().unwrap_or_default();
+            let algo = group["scaling"]["scaling_algorithm"]
+                .as_str()
+                .unwrap_or_default();
             if !matches!(algo, "no-sync" | "rate-based") {
-                return Err(invalid(format!("entry {key}: invalid scaling algorithm type '{algo}'")));
+                return Err(invalid(format!(
+                    "entry {key}: invalid scaling algorithm type '{algo}'"
+                )));
             }
         }
     }
-    if let Some(key) = catch_all && seen.len() == 3 {
-        return Err(invalid(format!("entry {key}: catch-all serves no task types; other groups list workflow, activity and nexus wherever it applies")));
+    if let Some(key) = catch_all
+        && seen.len() == 3
+    {
+        return Err(invalid(format!(
+            "entry {key}: catch-all serves no task types; other groups list workflow, activity and nexus wherever it applies"
+        )));
     }
     Ok(Value::Object(groups))
 }
 
 fn validate_provider(key: &str, group: &Value, providers: &[String]) -> Result<(), Error> {
-    if group["region_ids"].as_array().is_some_and(|r| !r.is_empty()) {
-        return Err(invalid(format!("{key}: region_ids is not supported because this server has no region configured")));
+    if group["region_ids"]
+        .as_array()
+        .is_some_and(|r| !r.is_empty())
+    {
+        return Err(invalid(format!(
+            "{key}: region_ids is not supported because this server has no region configured"
+        )));
     }
-    let provider = group["compute"]["provider_type"].as_str().unwrap_or_default();
+    let provider = group["compute"]["provider_type"]
+        .as_str()
+        .unwrap_or_default();
     if provider != "test-invoke" || !providers.iter().any(|p| p == provider) {
-        return Err(invalid(format!("{key}: Could not instantiate compute provider with type '{provider}'")));
+        return Err(invalid(format!(
+            "{key}: Could not instantiate compute provider with type '{provider}'"
+        )));
     }
     let config = &group["compute"]["config"];
     if !config.is_null() {
@@ -151,15 +211,22 @@ fn validate_provider(key: &str, group: &Value, providers: &[String]) -> Result<(
         if config["metadata"]["encoding"] != STANDARD.encode("json/plain") {
             return Err(bad());
         }
-        let bytes = STANDARD.decode(config["data"].as_str().ok_or_else(bad)?).map_err(|_| bad())?;
-        let cfg: serde_json::Map<String, Value> = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        let bytes = STANDARD
+            .decode(config["data"].as_str().ok_or_else(bad)?)
+            .map_err(|_| bad())?;
+        let cfg: serde_json::Map<String, Value> =
+            serde_json::from_slice(&bytes).map_err(|_| bad())?;
         if cfg.get("illegal_field").is_some_and(Value::is_string) {
             return Err(invalid(format!("{key}: illegal_field found in config")));
         }
     }
     if !group["scaling"].is_null() {
-        let algorithm = group["scaling"]["scaling_algorithm"].as_str().unwrap_or_default();
-        return Err(invalid(format!("{key}: Could not instantiate scaling algorithm with type '{algorithm}'")));
+        let algorithm = group["scaling"]["scaling_algorithm"]
+            .as_str()
+            .unwrap_or_default();
+        return Err(invalid(format!(
+            "{key}: Could not instantiate scaling algorithm with type '{algorithm}'"
+        )));
     }
     Ok(())
 }

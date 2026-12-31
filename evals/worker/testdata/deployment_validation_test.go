@@ -48,7 +48,7 @@ func checkValidation(t *testing.T, ctx context.Context, c client.Client, enabled
 	t.Helper()
 	cases := []struct {
 		name, message string
-		activity bool
+		activity      bool
 	}{
 		{"disabled", "worker controller is disabled in namespace", false},
 		{"missing", "upsert scaling groups must be provided", false},
@@ -64,40 +64,59 @@ func checkValidation(t *testing.T, ctx context.Context, c client.Client, enabled
 		{"valid", "", true},
 	}
 	for _, tc := range cases {
-		if (tc.name == "disabled") == enabled { continue }
+		if (tc.name == "disabled") == enabled {
+			continue
+		}
 		cfg := map[string]any{}
-		if tc.name == "invalid-config" { cfg["illegal_field"] = "present" }
+		if tc.name == "invalid-config" {
+			cfg["illegal_field"] = "present"
+		}
 		payload, err := sdk.PreferProtoDataConverter.ToPayload(cfg)
 		require.NoError(t, err)
 		change := wci.ScalingGroupSpecUpdate{Spec: wci.ScalingGroupSpec{
 			TaskTypes: []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW},
-			Compute: wci.ComputeProviderSpec{ProviderType: wci.ComputeProviderTypeTestInvoke, Config: payload},
+			Compute:   wci.ComputeProviderSpec{ProviderType: wci.ComputeProviderTypeTestInvoke, Config: payload},
 		}}
 		switch tc.name {
-		case "mask": change.UpdateMask = []string{"provider.details"}
-		case "undefined": change.Spec.TaskTypes[0] = e.TASK_QUEUE_TYPE_UNSPECIFIED
-		case "duplicate": change.Spec.TaskTypes = append(change.Spec.TaskTypes, e.TASK_QUEUE_TYPE_WORKFLOW)
-		case "bad-provider": change.Spec.Compute.ProviderType = "unknown"
-		case "bad-algorithm": change.Spec.Scaling = &wci.ScalingAlgorithmSpec{ScalingAlgorithm: "unknown"}
-		case "region": change.Spec.RegionIds = []string{"local"}
-		case "unavailable": change.Spec.Compute.ProviderType = wci.ComputeProviderTypeTestWorkerSet
+		case "mask":
+			change.UpdateMask = []string{"provider.details"}
+		case "undefined":
+			change.Spec.TaskTypes[0] = e.TASK_QUEUE_TYPE_UNSPECIFIED
+		case "duplicate":
+			change.Spec.TaskTypes = append(change.Spec.TaskTypes, e.TASK_QUEUE_TYPE_WORKFLOW)
+		case "bad-provider":
+			change.Spec.Compute.ProviderType = "unknown"
+		case "bad-algorithm":
+			change.Spec.Scaling = &wci.ScalingAlgorithmSpec{ScalingAlgorithm: "unknown"}
+		case "region":
+			change.Spec.RegionIds = []string{"local"}
+		case "unavailable":
+			change.Spec.Compute.ProviderType = wci.ComputeProviderTypeTestWorkerSet
 		}
-		args := &wci.ValidateWorkerControllerInstanceSpecWorkflowArgs{UpsertScalingGroups: map[string]wci.ScalingGroupSpecUpdate{"primary":change}}
-		if tc.name == "missing" { args.UpsertScalingGroups = nil }
-		if tc.name == "empty" { delete(args.UpsertScalingGroups, "primary") }
-		run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-validate-"+tc.name, TaskQueue: "eval-cleanup-controller", WorkflowExecutionTimeout: time.Minute}, wci.WorkerControllerInstanceValidateWorkflowType, args)
+		args := &wci.ValidateWorkerControllerInstanceSpecWorkflowArgs{UpsertScalingGroups: map[string]wci.ScalingGroupSpecUpdate{"primary": change}}
+		if tc.name == "missing" {
+			args.UpsertScalingGroups = nil
+		}
+		if tc.name == "empty" {
+			delete(args.UpsertScalingGroups, "primary")
+		}
+		run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-validate-" + tc.name, TaskQueue: "eval-cleanup-controller", WorkflowExecutionTimeout: time.Minute}, wci.WorkerControllerInstanceValidateWorkflowType, args)
 		require.NoError(t, err)
 		err = run.Get(ctx, nil)
 		kind := "success"
 		if tc.message != "" {
 			kind = "InvalidArgument"
-			if !enabled { kind = "FailedPrecondition" }
+			if !enabled {
+				kind = "FailedPrecondition"
+			}
 			var app *temporal.ApplicationError
 			require.ErrorAs(t, err, &app, tc.name)
 			require.Equal(t, kind, app.Type(), tc.name)
 			require.Equal(t, tc.message, app.Message(), tc.name)
 			require.Equal(t, !enabled, app.NonRetryable(), tc.name)
-		} else { require.NoError(t, err) }
+		} else {
+			require.NoError(t, err)
+		}
 		hist := &h.History{}
 		it := c.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, e.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		var scheduled, started int
@@ -120,11 +139,17 @@ func checkValidation(t *testing.T, ctx context.Context, c client.Client, enabled
 			if a := ev.GetActivityTaskStartedEventAttributes(); a != nil {
 				started++
 				require.Equal(t, int32(1), a.Attempt)
-				if owner == "rust" { require.Equal(t, fmt.Sprintf("temporal-system@rust-worker-%d@%s-controller", pid, ns), a.Identity) }
+				if owner == "rust" {
+					require.Equal(t, fmt.Sprintf("temporal-system@rust-worker-%d@%s-controller", pid, ns), a.Identity)
+				}
 			}
 		}
 		require.Equal(t, scheduled, started)
-		if tc.activity { require.Equal(t, 1, scheduled) } else { require.Zero(t, scheduled) }
+		if tc.activity {
+			require.Equal(t, 1, scheduled)
+		} else {
+			require.Zero(t, scheduled)
+		}
 		data, err := proto.Marshal(hist)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("RESULTS"), run.GetID()+".pb"), data, 0600))

@@ -9,7 +9,11 @@ pub struct CleanupController {
 }
 
 impl CleanupController {
-    pub fn new(namespace: String, frontend: Frontend, config: Arc<Collection>) -> Result<Self, String> {
+    pub fn new(
+        namespace: String,
+        frontend: Frontend,
+        config: Arc<Collection>,
+    ) -> Result<Self, String> {
         if !namespace
             .strip_prefix("evals-deployment-")
             .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
@@ -65,7 +69,8 @@ impl NamespaceRuntime for CleanupController {
         let scope = namespace.clone();
         let target = namespace.clone();
         crate::deployment::workflow::validation::register(
-            &mut registry, self.namespace.clone(),
+            &mut registry,
+            self.namespace.clone(),
             move || version.value(scope.name()),
             move || enabled.value(target.name()),
             move || providers.value(namespace.name()),
