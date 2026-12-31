@@ -3,6 +3,7 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
+from urllib.parse import urlsplit
 
 root = Path(os.environ['ARCHIVE_DIR'])
 objects = {}
@@ -11,21 +12,22 @@ lock = Lock()
 
 class Store(BaseHTTPRequestHandler):
     def handle_object(self):
-        run, _, index = self.path.rsplit('/', 3)[1:]
+        key = urlsplit(self.path).path
+        run, _, index = key.rsplit('/', 3)[1:]
         body = b''
         status = 200
         with lock:
             with (root / run).open('a') as log:
                 log.write(self.command + index + ' ')
             if self.command == 'PUT':
-                if self.path in objects:
+                if key in objects:
                     self.send_error(409)
                     return
-                objects[self.path] = self.rfile.read(int(self.headers['Content-Length']))
-            elif self.path not in objects:
+                objects[key] = self.rfile.read(int(self.headers['Content-Length']))
+            elif key not in objects:
                 status = 404
             else:
-                body = objects[self.path]
+                body = objects[key]
         if self.command == 'PUT' and index == '1':
             (root / (run + '.held')).touch()
             self.connection.settimeout(30)
