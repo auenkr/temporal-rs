@@ -73,3 +73,48 @@ rounding). Elapsed time rose from 9m47s to 11m17s. The MySQL suite
 alone ran for 492 s versus 420 s previously. The 90 s wall-time
 difference includes that variation and the new producer dependency.
 These observations do not establish a wall-time improvement.
+
+## Separating startup from suite variability
+
+MySQL finished last in both runs. Durations in seconds from the
+Actions job and step timestamps, including queueing in the first row:
+
+| Critical path | [Original](https://github.com/auenkr/temporal-rs/actions/runs/52938731158/job/163899359865) | [Shared](https://github.com/auenkr/temporal-rs/actions/runs/52946584100/job/163926619966) | Change |
+| --- | ---: | ---: | ---: |
+| Run creation to MySQL suite start | 160 | 181 | +21 |
+| MySQL suite step | 420 | 492 | +72 |
+| Suite end to workflow completion | 7 | 4 | −3 |
+| Total | 587 | 677 | +90 |
+
+The shared run spent 124 s from producer creation through completion,
+including 2 s queued. This replaced 111 s of toolchain, Rust cache
+restore and compilation on the original MySQL path. The consumer spent
+2 s on transfer and verification. This accounts for 15 s of the 21 s
+startup increase. The remainder includes selector and checkout timing.
+The Go log durations for TestRustManagerSuites, TestRustStores and
+TestRustManagers increased by 28.37, 22.46 and 6.70 s respectively.
+Together these explain 57.53 s inside the suite. Timing alone does
+not identify why those tests varied.
+
+Commit c54a0f4a4 keeps the producer dependency. Starting all three
+consumers before the producer finishes would charge idle runner time.
+Instead each network database starts after checkout alongside Go setup
+and artifact transfer or the in-job build. The existing Compose command
+still waits for health. It publishes its exit code by atomic rename.
+The suite requires a zero result and fails if no status arrives in
+ten minutes. The readiness step prints the Compose log. SQLite has
+neither step. The shared run's serial startup took 15 s for MySQL and
+13 s for PostgreSQL. These are the potential savings at those timings,
+with only the slowest path contributing to elapsed time.
+
+[Focused run 52948981583](https://github.com/auenkr/temporal-rs/actions/runs/52948981583)
+passed TestRustQueueAckContention once per database with no skips.
+All three verified the shared executable, skipped compilation and
+published nonempty log artifacts. The producer and transfers totaled
+128 runner seconds. MySQL began startup at 10:36:45 UTC and reached
+the readiness gate at 10:36:56. The suite began at 10:37:12. Of the
+27 s from launch through readiness, 11 s overlapped setup and 16 s
+remained at the gate. PostgreSQL had 17 s of setup and 1 s at the gate.
+SQLite skipped both Compose steps. These timings demonstrate overlap,
+not a measured reduction across full suites. The focused run did not
+repeat full Persistence or the single-store control.
