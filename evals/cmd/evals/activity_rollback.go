@@ -65,7 +65,7 @@ func (f *continuityFixture) verifyExpiredRetry(ctx context.Context, old, owner *
 	activity := f.inflight
 	until := time.Now().Add(8 * time.Second)
 	for time.Now().Before(until) {
-		call, cancel := context.WithDeadline(ctx, until)
+		call, cancel := context.WithDeadline(ctx, until.Add(2*time.Second))
 		task, err := owner.workflow.PollActivityTaskQueue(call, activity.poll)
 		cancel()
 		if len(task.GetTaskToken()) != 0 || task.GetWorkflowExecution() != nil || (err != nil && status.Code(err) != codes.DeadlineExceeded) {
