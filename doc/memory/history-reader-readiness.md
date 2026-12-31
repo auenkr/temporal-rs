@@ -811,3 +811,27 @@ finished checks 9.015 seconds past due. Rust → Go → Rust returned with
 token returned NotFound on both sides of rollback. Polling the returning
 owner through at least eight seconds past due yielded no late task. Only
 the initial call and keyed claim remained, with zero activity completions.
+
+### Running activity cancellation across promotion and restart
+
+Use `probe=rollback`, `running_cancel=true` and `rollback_matching=rust`
+in `history-activity-failover-start.yml`, leaving outage and backoff
+cancellation options off. This case uses the shared ownership fixture for
+one promotion, followed by a same-implementation restart of the new owner.
+[Actions 53050834472](https://github.com/auenkr/temporal-rs/actions/runs/53050834472)
+passed Go → Rust and Rust → Go sequentially at `b8f74e60a`. Rust Matching
+stayed running on both clusters.
+
+Both databases showed attempt 1 started, the original heartbeat and
+cancel request 10 before promotion. After all four shards confirmed
+ownership, the first heartbeat with the original token returned
+CancelRequested. The worker acknowledged cancellation with run-specific
+details. Pinned Go materializes the transient start when recording the
+terminal event. Both implementations produced start 11 for scheduled
+event 5, cancellation 12 linked to request 10 and start 11 with the worker
+identity and exact details, then workflow task scheduled 13.
+
+The complete history replicated before shutdown and matched after restart.
+Stale completion returned NotFound before and after restarting History.
+Only the original worker call and keyed claim remained. This case restarts
+after the worker acknowledgment, not while cancellation is pending.
