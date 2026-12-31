@@ -16,6 +16,7 @@ import (
 	computepb "go.temporal.io/api/compute/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	e "go.temporal.io/api/enums/v1"
+	query "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
 	tq "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -29,12 +30,14 @@ import (
 	d "go.temporal.io/server/api/deployment/v1"
 	history "go.temporal.io/server/api/historyservice/v1"
 	matching "go.temporal.io/server/api/matchingservice/v1"
+	internal "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/sdk"
 	wd "go.temporal.io/server/service/worker/workerdeployment"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func providerTask(ctx workflow.Context) (string, error) {
@@ -108,7 +111,7 @@ func checkProviderRead(t *testing.T, ctx context.Context, c client.Client, ns, n
 		require.ErrorContains(t, err, "Version provider.unknown not found in deployment")
 	} else if checkQueues {
 		require.NoError(t, err)
-		require.Equal(t, phase == "queues-backlog", missing)
+		require.Equal(t, phase == "queues-backlog" || phase == "queues-rate-only" || phase == "queues-backlog-only" || phase == "queues-restored", missing)
 	} else if phase == "missing" {
 		require.ErrorContains(t, err, "Worker Deployment Version not found")
 	} else {
@@ -349,12 +352,12 @@ func TestDeploymentProvider(t *testing.T) {
 	}
 	defer addCandidate("provider-a").Stop()
 	checkProviderRead(t, ctx, selected, target, nsID, "queues-unknown", initial["worker"])
-	stats := func(backlog bool) {
+	stats := func(current string, backlog int64, rate bool) {
 		kind := e.TASK_QUEUE_TYPE_WORKFLOW
 		q := &tq.TaskQueue{Name: held, Kind: e.TASK_QUEUE_KIND_NORMAL}
 		require.Eventually(t, func() bool {
 			legacy, err := queues.DescribeTaskQueue(ctx, &matching.DescribeTaskQueueRequest{NamespaceId: nsID, DescRequest: &workflowservice.DescribeTaskQueueRequest{TaskQueue: q, TaskQueueType: kind}})
-			if err != nil || legacy.GetDescResponse().GetVersioningInfo().GetCurrentVersion() != key {
+			if err != nil || legacy.GetDescResponse().GetVersioningInfo().GetCurrentVersion() != current {
 				return false
 			}
 			r, err := queues.DescribeTaskQueue(ctx, &matching.DescribeTaskQueueRequest{NamespaceId: nsID, DescRequest: &workflowservice.DescribeTaskQueueRequest{
@@ -362,23 +365,56 @@ func TestDeploymentProvider(t *testing.T) {
 				Versions: &tq.TaskQueueVersionSelection{BuildIds: []string{"provider:build"}}, ReportStats: true,
 			}})
 			s := r.GetDescResponse().GetVersionsInfo()["provider:build"].GetTypesInfo()[int32(kind)].GetStats()
-			if err != nil || s == nil || s.ApproximateBacklogCount < 0 || (s.ApproximateBacklogCount > 0) != backlog || (!backlog && s.TasksAddRate != 0) {
+			if err != nil || s == nil || s.ApproximateBacklogCount != backlog || s.TasksAddRate < 0 || (s.TasksAddRate > 0) != rate {
 				return false
 			}
-			t.Logf("Matching current=%s queue=%s backlog=%d rate=%f", key, held, s.ApproximateBacklogCount, s.TasksAddRate)
+			t.Logf("Matching current=%s queue=%s backlog=%d rate=%f", current, held, s.ApproximateBacklogCount, s.TasksAddRate)
 			return true
-		}, 45*time.Second, 500*time.Millisecond)
+		}, 60*time.Second, 500*time.Millisecond)
 	}
-	stats(false)
-	checkProviderRead(t, ctx, selected, target, nsID, "queues-idle", initial["worker"])
+	checkSignal := func(phase, current string, backlog int64, rate bool) {
+		stats(current, backlog, rate)
+		checkProviderRead(t, ctx, selected, target, nsID, phase, initial["worker"])
+		stats(current, backlog, rate)
+	}
+	checkSignal("queues-idle", key, 0, false)
+	// A query increments Matching's add rate without persisting a workflow task.
+	call, cancel := context.WithTimeout(ctx, 3*time.Second)
+	_, err = queues.QueryWorkflow(call, &matching.QueryWorkflowRequest{
+		NamespaceId: nsID, TaskQueue: &tq.TaskQueue{Name: held, Kind: e.TASK_QUEUE_KIND_NORMAL},
+		QueryRequest: &workflowservice.QueryWorkflowRequest{
+			Namespace: target, Execution: &common.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()},
+			Query: &query.WorkflowQuery{QueryType: "rate-probe"},
+		},
+		VersionDirective: &internal.TaskVersionDirective{Behavior: e.VERSIONING_BEHAVIOR_PINNED, DeploymentVersion: &d.WorkerDeploymentVersion{DeploymentName: name, BuildId: build}},
+	})
+	cancel()
+	require.Error(t, err, "no current poller should answer")
+	checkSignal("queues-rate-only", key, 0, true)
 	pending, err := selected.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "held-current", TaskQueue: held}, providerTask)
 	must(err)
-	stats(true)
-	checkProviderRead(t, ctx, selected, target, nsID, "queues-backlog", initial["worker"])
+	checkSignal("queues-backlog", key, 1, true)
+	checkSignal("queues-backlog-only", key, 1, false)
+	// Change only the other deployment's routing record in disposable Matching.
+	// Its newer current wins until cleared. Preserve the original revision.
+	changeOwner := func(revision int64, version *deploymentpb.WorkerDeploymentVersion) {
+		request := &matching.SyncDeploymentUserDataRequest{
+			NamespaceId: nsID, TaskQueue: held, DeploymentName: "other", TaskQueueTypes: []e.TaskQueueType{e.TASK_QUEUE_TYPE_WORKFLOW},
+			UpdateRoutingConfig: &deploymentpb.RoutingConfig{RevisionNumber: revision, CurrentDeploymentVersion: version, CurrentVersionChangedTime: timestamppb.Now()},
+		}
+		if version != nil {
+			request.UpsertVersionsData = map[string]*d.WorkerDeploymentVersionData{"new": {RevisionNumber: revision, Status: e.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT}}
+		}
+		r, err := queues.SyncDeploymentUserData(ctx, request)
+		must(err)
+		require.True(t, r.RoutingConfigChanged)
+	}
+	changeOwner(2, &deploymentpb.WorkerDeploymentVersion{DeploymentName: "other", BuildId: "new"})
+	checkSignal("queues-reassigned", "other.new", 1, false)
+	changeOwner(3, nil)
+	checkSignal("queues-restored", key, 1, false)
 	defer addCandidate(held).Stop()
-	stats(true)
-	checkProviderRead(t, ctx, selected, target, nsID, "queues-present", initial["worker"])
-	stats(true)
+	checkSignal("queues-present", key, 1, false)
 	currentPollers[held] = poll(held, build)
 	var resumed string
 	must(pending.Get(ctx, &resumed))

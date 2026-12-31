@@ -107,7 +107,7 @@ jobs:
               test "$(grep -c 'verified public repeat' "$RESULTS/provider.log")" = "$spares"
             fi
             test "$(grep -c 'verified description phase=' "$RESULTS/provider.log")" = 3
-            test "$(grep -c 'verified membership phase=' "$RESULTS/provider.log")" = 4
+            test "$(grep -c 'verified membership phase=' "$RESULTS/provider.log")" = 8
             grep -oE 'verified (membership|description|provider|deletion|controller|public|interruption) .*' "$RESULTS/provider.log" > "$RESULTS/outcome"
             diff -u "$root/go-go/outcome" "$RESULTS/outcome"
           }
