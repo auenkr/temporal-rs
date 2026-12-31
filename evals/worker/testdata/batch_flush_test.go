@@ -170,6 +170,39 @@ func (f *batchFixture) workerLogged(t *testing.T, text string) bool {
 
 const fetchFailed = "failed to fetch next page"
 
+func logBatchLossTrace(t *testing.T, dir string) {
+	logs, err := filepath.Glob(filepath.Join(dir, "*.log"))
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	for _, path := range logs {
+		if !strings.Contains(filepath.Base(path), "-worker-") && !strings.Contains(filepath.Base(path), "-frontend-") {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		for line := range strings.Lines(string(data)) {
+			if _, trace, ok := strings.Cut(line, "batch-loss ms="); ok {
+				t.Logf("batch-loss ms=%s file=%s", strings.TrimSpace(trace), filepath.Base(path))
+			}
+		}
+	}
+	for _, marker := range []string{"first", "held", "forwarded", "abandoned"} {
+		data, err := os.ReadFile(filepath.Join(dir, marker))
+		if err == nil {
+			t.Logf("batch-loss marker=%s bytes=%d data=%s", marker, len(data), data)
+		} else if os.IsNotExist(err) {
+			t.Logf("batch-loss marker=%s absent", marker)
+		} else {
+			t.Error(err)
+		}
+	}
+}
+
 // loseFrontend crashes the Frontend during a page fetch. It comes back at once, or after the fetch
 // failed. The Worker can crash in between. Returns how long the Worker tried, if it gave up.
 func (f *batchFixture) loseFrontend(t *testing.T, untilFailure, crashWorker bool) time.Duration {
@@ -179,6 +212,7 @@ func (f *batchFixture) loseFrontend(t *testing.T, untilFailure, crashWorker bool
 		t.Fatal(err)
 	}
 	crashed := time.Now()
+	trace := os.Getenv("BATCH_LOSS_TRACE") == "1"
 	var tried time.Duration
 	if untilFailure {
 		f.wait(t, "failed page fetch", func() bool { return f.workerLogged(t, fetchFailed) })
@@ -189,8 +223,12 @@ func (f *batchFixture) loseFrontend(t *testing.T, untilFailure, crashWorker bool
 			t.Fatal(err)
 		}
 	}
+	restart := time.Now()
 	if err := f.c.StartService(f.ctx, "frontend"); err != nil {
 		t.Fatal(err)
+	}
+	if trace {
+		t.Logf("batch-loss crash_ms=%d fetch_failure_seen_ms=%d restart_ms=%d health_membership_ready_ms=%d", crashed.UnixMilli(), crashed.Add(tried).UnixMilli(), restart.UnixMilli(), time.Now().UnixMilli())
 	}
 	t.Logf("frontend away for %s, the page fetch failed after %s", time.Since(crashed).Round(time.Millisecond), tried.Round(time.Millisecond))
 	// The client of this test connects again.
@@ -200,6 +238,9 @@ func (f *batchFixture) loseFrontend(t *testing.T, untilFailure, crashWorker bool
 		})
 		return err == nil
 	})
+	if trace {
+		t.Logf("batch-loss test_client_describe_ok_ms=%d", time.Now().UnixMilli())
+	}
 	return tried
 }
 
@@ -216,6 +257,10 @@ func startBatchFixture(t *testing.T, mode, impl string, rps float32, env ...stri
 	serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace, "BATCH_FLUSH_DIR="+dir, "BATCH_FLUSH_MODE="+mode,
 		"TEMPORAL_WORKER_FRONTEND_URL=http://"+cluster.FrontendAddress, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
 	serverEnv = append(serverEnv, env...)
+	if mode == "loss" && os.Getenv("BATCH_LOSS_TRACE") == "1" {
+		serverEnv = append(serverEnv, "BATCH_LOSS_TRACE=1")
+		t.Cleanup(func() { logBatchLossTrace(t, dir) })
+	}
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	services := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": impl}
 	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: services, Env: serverEnv, LogDir: dir})
@@ -416,6 +461,9 @@ func failBatchAttempt(t *testing.T, mode, impl, replacement string) {
 			t.Fatal("no checkpoint after the failed attempt")
 		}
 		savedData = payloads[0].Data
+		if os.Getenv("BATCH_LOSS_TRACE") == "1" {
+			t.Logf("batch-loss attempt_two_scheduled_seen_ms=%d saved=%s", time.Now().UnixMilli(), savedData)
+		}
 		if err := converter.GetDefaultDataConverter().FromPayloads(pending.HeartbeatDetails, &saved); err != nil {
 			t.Fatal(err)
 		}
