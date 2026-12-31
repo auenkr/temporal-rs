@@ -162,7 +162,9 @@ impl<'a> Bucket<'a> {
             let stored: Option<HistoryBlob> = if saved.is_some() {
                 match self.download(&key).await {
                     Ok(data) => Some(decode_archive(&data)?),
-                    Err(e) if matches!(e.kind(), temporal_common::error::ErrorKind::NotFound(_)) => {
+                    Err(e)
+                        if matches!(e.kind(), temporal_common::error::ErrorKind::NotFound(_)) =>
+                    {
                         saved = None;
                         None
                     }

@@ -125,9 +125,17 @@ impl HistoryProvider {
         branch_token: Vec<u8>,
         page_size: i32,
     ) -> Result<(), ServiceError> {
-        self.archive_with_progress(uri, manager, request, shard_id, branch_token, page_size, None)
-            .await
-            .map(|_| ())
+        self.archive_with_progress(
+            uri,
+            manager,
+            request,
+            shard_id,
+            branch_token,
+            page_size,
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Returns the number of source batches read, including prefix validation.
