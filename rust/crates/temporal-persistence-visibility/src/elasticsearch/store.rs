@@ -1,4 +1,4 @@
-//! Explicitly constructed write store for History visibility tasks.
+//! Explicitly constructed visibility store with optional workflow listing.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -8,15 +8,16 @@ use temporal_persistence::{PersistenceError, Result};
 use temporal_persistence_visibility_manager::DeleteWorkflowExecutionRequest;
 use temporal_searchattribute::{Provider, TypeMap, Value, VisibilityStore};
 
-use super::{BulkProcessor, BulkRequest, valid_attribute};
+use super::{BulkProcessor, BulkRequest, WorkflowList, valid_attribute};
 use crate::store::{Closed, Count, ExecutionInfo, Page, Query, Record, Store};
 
-/// A write-only target for a visibility manager. This does not enable the
+/// A write target with optional workflow listing. This does not enable the
 /// Elasticsearch factory or route reads to another database.
 pub struct WriteStore {
     index: String,
     types: Arc<dyn Provider>,
     processor: BulkProcessor,
+    list: Option<WorkflowList>,
     ack_timeout: Duration,
 }
 
@@ -32,8 +33,14 @@ impl WriteStore {
             index,
             types,
             processor,
+            list: None,
             ack_timeout,
         }
+    }
+
+    pub fn with_workflow_list(mut self, reader: WorkflowList) -> Self {
+        self.list = Some(reader);
+        self
     }
 
     async fn write(&self, record: &Record, closed: Option<Closed>) -> Result<()> {
@@ -78,8 +85,8 @@ impl VisibilityStore for WriteStore {
     }
 }
 
-fn write_only() -> PersistenceError {
-    PersistenceError::Unimplemented("Elasticsearch visibility target supports writes only".into())
+fn unsupported() -> PersistenceError {
+    PersistenceError::Unimplemented("unsupported Elasticsearch visibility operation".into())
 }
 
 #[async_trait]
@@ -104,20 +111,20 @@ impl Store for WriteStore {
         self.submit(BulkRequest::delete(&self.index, request)).await
     }
 
-    async fn list(&self, _: &Query, _: i32, _: &[u8]) -> Result<Page> {
-        Err(write_only())
+    async fn list(&self, query: &Query, size: i32, token: &[u8]) -> Result<Page> {
+        self.list.as_ref().ok_or_else(unsupported)?.list(&self.index,query,size,token).await
     }
 
     async fn count(&self, _: &Query) -> Result<Count> {
-        Err(write_only())
+        Err(unsupported())
     }
 
     async fn get(&self, _: &str, _: &str, _: &str) -> Result<ExecutionInfo> {
-        Err(write_only())
+        Err(unsupported())
     }
 
     async fn add_search_attributes(&self, _: &TypeMap) -> Result<()> {
-        Err(write_only())
+        Err(unsupported())
     }
 
     async fn close(&self) {

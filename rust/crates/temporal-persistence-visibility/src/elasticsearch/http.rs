@@ -42,6 +42,7 @@ impl BulkRequest {
 
 /// A single configured Elasticsearch endpoint. The supplied HTTP client owns
 /// connection pooling, TLS and timeouts. Use a client with redirects disabled.
+#[derive(Clone)]
 pub struct HttpBulkTransport {
     client: Client,
     endpoint: Url,
@@ -136,5 +137,35 @@ impl BulkTransport for HttpBulkTransport {
             tokio::time::sleep(delay).await;
             attempt += 1;
         }
+    }
+}
+
+impl HttpBulkTransport {
+    pub(super) async fn search(&self, index: &str, body: &serde_json::Value) -> temporal_persistence::Result<Vec<u8>> {
+        use temporal_persistence::PersistenceError as E;
+        use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
+        let mut url = self.endpoint.clone();
+        url.path_segments_mut().map_err(|_| E::InvalidArgument("invalid Elasticsearch endpoint".into()))?
+            .pop().push(index).push("_search");
+        url.set_query(Some("allow_partial_search_results=false"));
+        let mut request = self.client.post(url)
+            .header(header::CONTENT_TYPE,"application/json")
+            .body(go::json::to_vec(body).map_err(|e| E::Internal(e.to_string()))?);
+        if let Some((user, password)) = &self.auth {
+            request = request.basic_auth(user,Some(password));
+        }
+        let failed = |e: reqwest::Error| E::Unavailable(format!("Elasticsearch search failed: {}",e.without_url()));
+        let response = request.send().await.map_err(failed)?;
+        let status = response.status();
+        let bytes = response.bytes().await.map_err(failed)?;
+        if !status.is_success() {
+            let msg = format!("Elasticsearch search failed: {status}");
+            return Err(match status.as_u16() {
+                400 => E::InvalidArgument(msg),
+                429 => E::ResourceExhausted { cause: ResourceExhaustedCause::SystemOverloaded, scope: ResourceExhaustedScope::System, msg },
+                _ => E::Unavailable(msg),
+            });
+        }
+        Ok(bytes.to_vec())
     }
 }

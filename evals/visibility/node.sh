@@ -51,3 +51,11 @@ cp evals/visibility/history.go.inc "go/$pkg/history_eval_test.go"
 (cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
   -run '^TestESVisibilitySuite$/^TestHistoryNode$' "./$pkg" | tee ../results/history-go.log)
 grep -F 'History close matched version' results/history-go.log
+
+export RUST_LIST_EVAL="$PWD/rust/target/debug/examples/elasticsearch_list"
+curl -fsS -X PUT "$base/temporal_visibility_v1_eval_list" -H 'Content-Type: application/json' \
+  --data-binary '{"mappings":{"properties":{"CustomKeywordField":{"type":"keyword"},"CustomIntField":{"type":"long"},"CustomTextField":{"type":"text"}}}}' | jq -e '.acknowledged'
+cp evals/visibility/list.go.inc "go/$pkg/list_eval_test.go"
+(cd go && go test -timeout 120s -tags disable_grpc_modules,test_dep -vet=off -count=1 -v \
+  -run '^TestESVisibilitySuite$/^TestListNode$' "./$pkg" | tee ../results/list-go.log)
+grep -F 'PASS: TestESVisibilitySuite/TestListNode' results/list-go.log

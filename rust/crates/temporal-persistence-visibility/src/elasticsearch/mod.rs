@@ -1,8 +1,11 @@
-//! Elasticsearch visibility writes and bulk processor lifecycle.
+//! Opt-in Elasticsearch visibility writes and workflow listing.
 
 mod ack;
 mod http;
 mod keys;
+mod list;
+mod query;
+pub use list::WorkflowList;
 mod processor;
 mod store;
 
