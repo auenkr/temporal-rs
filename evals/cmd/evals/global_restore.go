@@ -662,7 +662,7 @@ func globalRestore() (err error) {
 		return err
 	}
 	if os.Getenv("READER_READINESS") == "true" {
-		if err := fixtureReaders(ctx, "caught-up"); err != nil {
+		if err := fixtureReaders(ctx, "caught-up", active, standby); err != nil {
 			return err
 		}
 		if os.Getenv("READER_CONTINUITY") == "true" {

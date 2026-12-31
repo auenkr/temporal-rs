@@ -18,6 +18,7 @@ import (
 )
 
 func (f *continuityFixture) beginHandoff(ctx context.Context, active, standby *restoreCluster) error {
+	fmt.Println("begin activity handoff")
 	req := smokeStartRequest(f.name)
 	req.WorkflowId = shardOnePrefixed(f.ns, "inflight-")
 	a, err := startFailoverActivity(ctx, active, f.name, req)
