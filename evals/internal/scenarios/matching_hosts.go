@@ -30,7 +30,7 @@ import (
 
 func MatchingHosts(peer *cluster.Cluster, scenario string) Scenario {
 	return Scenario{Name: scenario, Once: true, Run: func(ctx context.Context, e *Env) error {
-		if scenario == "matching_cancel_fanout" {
+		if scenario == "matching_cancel_fanout" || os.Getenv("MATCHING_SCALE_DOWN") == "true" {
 			return e.matchingHosts(ctx, peer, false, "")
 		}
 		if scenario == "matching_eviction" {
@@ -232,6 +232,9 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 	before, err := awaitMatchingRows(ctx, id, name, runs, seen)
 	if err != nil {
 		return err
+	}
+	if os.Getenv("MATCHING_SCALE_DOWN") == "true" {
+		return e.scaleDown(ctx, id, name, hosts, owners, runs, before)
 	}
 	split := owners
 	peerClient := hosts[second]

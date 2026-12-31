@@ -1,0 +1,16 @@
+matching.numTaskqueueWritePartitions:
+  - value: 4
+matching.numTaskqueueReadPartitions:
+  - value: 4
+matching.partitionScaleManager:
+  - value:
+      enabled: true
+      backgroundInterval: 8s
+      drainBufferTime: 1s
+      shrinkRatio: 1.0
+      shrinkDelta: 4
+      batchSize: 10000
+matching.partitionScaler:
+  - value:
+      enabled: true
+      fixed: 1
