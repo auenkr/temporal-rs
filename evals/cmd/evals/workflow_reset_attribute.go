@@ -35,6 +35,18 @@ func (e resetEvidence) candidate() string {
 	return e.matches[0]
 }
 
+// A complete page does not prove that asynchronous indexing has caught up.
+func (e resetEvidence) assessment() string {
+	switch len(e.matches) {
+	case 0:
+		return "unresolved"
+	case 1:
+		return "observed-only"
+	default:
+		return "ambiguous"
+	}
+}
+
 func resetPublicEvidence(ctx context.Context, reader resetEvidenceReader, req *wf.ResetWorkflowExecutionRequest) (resetEvidence, error) {
 	var evidence resetEvidence
 	base := req.WorkflowExecution
@@ -47,8 +59,7 @@ func resetPublicEvidence(ctx context.Context, reader resetEvidenceReader, req *w
 		return evidence, ctx.Err()
 	case <-time.After(400 * time.Millisecond):
 	}
-	// The isolated fixture has three runs and short histories. Fail closed
-	// on a partial result instead of treating it as a unique observation.
+	// Never treat an incomplete page as evidence of uniqueness.
 	list, err := reader.ListWorkflowExecutions(ctx, &wf.ListWorkflowExecutionsRequest{
 		Namespace: req.Namespace, Query: "WorkflowId = '" + base.WorkflowId + "'", PageSize: 10,
 	})
