@@ -258,3 +258,28 @@ uses the guarded Rust scanner example and a separate SQL inventory with
 synthetic nodes. It verifies the scanner decision and preserves the server
 database boundary. It does not enable production registration or establish
 eventual reclamation via the separate retention mechanism.
+
+## Reclamation after workflow retention
+
+[Actions 53015209580](https://github.com/auenkr/temporal-rs/actions/runs/53015209580)
+at `b1e13b725` extended `scanner.yml` staging_only with a second scan.
+The disposable Go cluster registered a separate local namespace with
+30-second retention using the existing retention fixture settings. The
+scanner workflows stayed in their original long-lived namespace.
+
+The first scan preserved both branches for each existing run. Following
+normal termination, DescribeWorkflowExecution returned typed NotFound
+after 31.30 seconds in the Go activity job and 30.33 seconds in the Rust
+activity job. Both expired branch IDs were still represented in the
+isolated inventory before rescan. Both scanners then reclaimed the
+published and abandoned siblings for the expired run. Exactly 105 expected
+IDs survived in each table, down from 107. The running workflow kept both
+branches, running status and identical history. Each second pass reported
+four successes, two intentional invalid-record errors and 101 age skips.
+
+This demonstrates cleanup on the next eligible scan after mutable state
+disappears. Go History performed actual retention. The scanners operated
+on separate disposable inventories with synthetic nodes and already-aged
+branch metadata. There was no manual deletion, clock change or modification
+of persisted workflow timestamps. The result does not measure production
+scan latency, Rust History retention timers or cleanup of younger branches.
