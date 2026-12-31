@@ -26,7 +26,7 @@ type adminRound struct {
 	done     chan error
 	last     atomic.Int64
 	ack      atomic.Int64
-	winning  *history.History
+	winning  chan *history.History
 }
 
 func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc.ClientConn) error {
@@ -63,6 +63,7 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 		}
 	}()
 	var held *common.DataBlob
+	var winning *history.History
 	for {
 		resp, err := up.Recv()
 		if err == io.EOF && r.ack.Load() > r.last.Load() && r.last.Load() > 0 {
@@ -80,6 +81,14 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetHistoryTaskAttributes()
 				if a.GetWorkflowId() == r.workflow {
+					if winning == nil {
+						fmt.Printf("holding reverse task %d\n", task.SourceTaskId)
+						select {
+						case winning = <-r.winning:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
 					blobs := a.EventsBatches
 					if a.Events != nil {
 						blobs = []*common.DataBlob{a.Events}
@@ -89,11 +98,11 @@ func (r *adminRound) bridge(down grpc.ServerStream, md metadata.MD, source *grpc
 						if err := proto.Unmarshal(blob.Data, &events); err != nil {
 							return err
 						}
-						if held == nil && proto.Equal(&events, &history.History{Events: r.winning.Events[6:7]}) {
+						if held == nil && proto.Equal(&events, &history.History{Events: winning.Events[6:7]}) {
 							held = blob
 							continue
 						}
-						if held == nil || !proto.Equal(&events, &history.History{Events: r.winning.Events[7:]}) {
+						if held == nil || !proto.Equal(&events, &history.History{Events: winning.Events[7:]}) {
 							return fmt.Errorf("unexpected reverse task: %v", events)
 						}
 						a.Events, a.EventsBatches = nil, []*common.DataBlob{held, blob}

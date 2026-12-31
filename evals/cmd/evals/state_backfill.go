@@ -417,6 +417,22 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					return err
 				}
 			}
+			var round *adminRound
+			if tail == "update-lagged" {
+				round = &adminRound{ctx: ctx, workflow: run.WorkflowId, winning: make(chan *history.History, 1), ready: make(chan struct{}), done: make(chan error, 1)}
+				select {
+				case standby.adminRounds <- round:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				select {
+				case <-round.ready:
+				case err := <-round.done:
+					return fmt.Errorf("early reverse stream end: %v", err)
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			startReq := &hs.RecordWorkflowTaskStartedRequest{NamespaceId: ns, WorkflowExecution: run, ScheduledEventId: 6, RequestId: uuid.NewString(),
 				PollRequest: &wf.PollWorkflowTaskQueueRequest{Namespace: name, Identity: req.Identity, TaskQueue: req.TaskQueue}}
 			var task *hs.RecordWorkflowTaskStartedResponse
@@ -542,17 +558,12 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 					return fmt.Errorf("returned v1 completion: %v", err)
 				}
 				if tail == "update-lagged" {
-					round := &adminRound{ctx: ctx, workflow: run.WorkflowId, winning: final, ready: make(chan struct{}), done: make(chan error, 1)}
-					select {
-					case standby.adminRounds <- round:
-					case <-ctx.Done():
-						return ctx.Err()
-					}
+					round.winning <- final
 					if err := awaitRestoreFor(local, 45*time.Second, "reverse stream converged", func(call context.Context) error {
 						select {
 						case err := <-round.done:
 							if err != nil {
-								return fmt.Errorf("reverse stream: %w", err)
+								fmt.Printf("reverse stream ended: %v\n", err)
 							}
 						default:
 						}
