@@ -482,7 +482,11 @@ async fn seed_processor_replay() {
         let requests = standby.matching.requests.lock().unwrap();
         assert_eq!(requests.len(), ids.clone().count());
         for (id, request) in ids.zip(requests.iter()) {
-            fs::write(results.join(format!("rust-{id}.pb")), request.encode_to_vec()).unwrap();
+            fs::write(
+                results.join(format!("rust-{id}.pb")),
+                request.encode_to_vec(),
+            )
+            .unwrap();
         }
     }
 }
