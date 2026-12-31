@@ -23,6 +23,8 @@ import (
 	batchspb "go.temporal.io/server/api/batch/v1"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/service/worker/batcher"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 )
 
 const childQueue = "eval-batch-child-v1"
@@ -50,7 +52,7 @@ func childCoordinator(ctx workflow.Context, input *batchspb.BatchOperationInput)
 	if err := child.GetChildWorkflowExecution().Get(ctx, &execution); err != nil {
 		return result, err
 	}
-	reportOptions := workflow.ActivityOptions{StartToCloseTimeout: time.Minute, HeartbeatTimeout: 2 * time.Second}
+	reportOptions := workflow.ActivityOptions{StartToCloseTimeout: time.Minute, HeartbeatTimeout: 15 * time.Second}
 	progress := workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, reportOptions), "reportProgress", members, execution.RunID)
 	err := child.Get(ctx, &result.SuccessCount)
 	if err != nil {
@@ -114,7 +116,7 @@ func TestBatchChild(t *testing.T) {
 		if got != want {
 			t.Fatalf("wrong frontend %s", got)
 		}
-		for _, mode := range []string{"complete", "stop", "unpolled", "early", "early-unpolled"} {
+		for _, mode := range []string{"complete", "stop", "unpolled", "early", "early-unpolled", "stop-first", "heartbeat-first"} {
 			t.Run(side+"-"+mode, func(t *testing.T) {
 				testChildArm(t, ctx, servers, side, mode)
 			})
@@ -131,6 +133,7 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			t.Fatal(err)
 		}
 	}
+	inflight := mode == "stop-first" || mode == "heartbeat-first"
 	early := mode == "early" || mode == "early-unpolled"
 	unpolled := mode == "unpolled" || mode == "early-unpolled"
 	ns := "eval-child-" + side + "-" + mode
@@ -185,6 +188,7 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		return count, nil
 	}
 	// Keep one pending activity on the parent for non-completed Describe.
+	rpcDone := make(chan error, 1)
 	held := make(chan struct{}, 1)
 	release := make(chan struct{})
 	report := func(ctx context.Context, members []childMember, run string) error {
@@ -209,7 +213,26 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			if count == len(members) {
 				return nil
 			}
-			activity.RecordHeartbeat(ctx, batcher.HeartBeatDetails{TotalEstimate: int64(len(members)), SuccessCount: count})
+			progress := batcher.HeartBeatDetails{TotalEstimate: int64(len(members)), SuccessCount: count}
+			if inflight {
+				// Only send the first RPC once the first target history proves its origin.
+				if count == 1 {
+					payloads, err := converter.GetDefaultDataConverter().ToPayloads(progress)
+					if err != nil {
+						return err
+					}
+					resp, err := api.RecordActivityTaskHeartbeat(ctx, &workflowservice.RecordActivityTaskHeartbeatRequest{
+						Namespace: ns, TaskToken: activity.GetInfo(ctx).TaskToken, Identity: "eval-" + mode, Details: payloads,
+					})
+					if err == nil && (resp == nil || resp.CancelRequested || resp.ActivityPaused || resp.ActivityReset) {
+						err = fmt.Errorf("unexpected heartbeat response %v", resp)
+					}
+					rpcDone <- err
+					return activity.ErrResultPending
+				}
+			} else {
+				activity.RecordHeartbeat(ctx, progress)
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -270,6 +293,21 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			return false
 		})
 	}
+	var barrier string
+	if inflight {
+		d, err := c.DescribeWorkflowExecution(ctx, req.JobId, "")
+		must(err)
+		barrier = filepath.Join(os.Getenv("RUNNER_TEMP"), "child-hb-"+d.WorkflowExecutionInfo.Execution.RunId)
+		wait("History heartbeat barrier", func() bool {
+			select {
+			case err := <-rpcDone:
+				t.Fatalf("heartbeat returned before stop: %v", err)
+			default:
+			}
+			_, err := os.Stat(barrier + ".held")
+			return err == nil
+		})
+	}
 	partial := int64(1)
 	if unpolled {
 		partial = 0
@@ -289,6 +327,9 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 		case <-ctx.Done():
 			t.Fatal("reporter did not reach heartbeat barrier")
 		}
+		checkEmpty()
+		partial, total = 0, 0
+	} else if mode == "stop-first" {
 		checkEmpty()
 		partial, total = 0, 0
 	} else {
@@ -334,7 +375,30 @@ func testChildArm(t *testing.T, ctx context.Context, servers *cluster.Cluster, s
 			return d.WorkflowExecutionInfo.Status == status
 		})
 	}
-	if early {
+	if inflight {
+		// The parent and child are closed, but History has not replied yet.
+		select {
+		case err := <-rpcDone:
+			t.Fatalf("heartbeat returned before release: %v", err)
+		default:
+		}
+		describe(state, partial)
+		must(os.WriteFile(barrier+".release", nil, 0600))
+		select {
+		case err := <-rpcDone:
+			want := codes.OK
+			if mode == "stop-first" {
+				want = codes.NotFound
+			}
+			if grpcstatus.Code(err) != want {
+				t.Fatalf("heartbeat expected %v, got %v", want, err)
+			}
+			t.Logf("frontend=%s mode=%s heartbeat=%v", side, mode, want)
+		case <-ctx.Done():
+			t.Fatal("heartbeat did not return")
+		}
+	}
+	if early || mode == "stop-first" {
 		checkEmpty()
 		describe(state, 0)
 	} else {
