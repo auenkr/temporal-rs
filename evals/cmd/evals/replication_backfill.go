@@ -476,7 +476,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 			if reverseShard != 0 {
 				state := req.GetSyncReplicationState()
-				r.reverseReport(rawReport{Kind: "reverse-ack", Stream: stream, Shard: reverseShard, ID: max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())})
+				ack := state.GetInclusiveLowWatermark()
+				if os.Getenv("RAW_TIERED") == "true" {
+					high, low := state.GetHighPriorityState(), state.GetLowPriorityState()
+					if high == nil || low == nil || ack != min(high.GetInclusiveLowWatermark(), low.GetInclusiveLowWatermark()) {
+						return
+					}
+				}
+				r.reverseReport(rawReport{Kind: "reverse-ack", Stream: stream, Shard: reverseShard, ID: ack})
 			}
 		}
 	}()

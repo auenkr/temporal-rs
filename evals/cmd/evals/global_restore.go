@@ -857,7 +857,7 @@ func globalRestore() (err error) {
 					return fmt.Errorf("raw terminal attempts=%d unsafe=%v blocked=%d ack=%d", p.attempts.Load(), p.unsafe.Load(), p.blocked.Load(), p.covered.Load())
 				}
 				if p.pending != nil {
-					_, cursor, err := pollCheckpoint(call)
+					_, cursor, err := rawCheckpoint(call)
 					if err != nil || cursor <= p.blocked.Load() {
 						return fmt.Errorf("waiting for recovered reader cursor=%d: %v", cursor, err)
 					}

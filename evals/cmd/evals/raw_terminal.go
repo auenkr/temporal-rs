@@ -147,7 +147,7 @@ func (p *rawTerminal) restart(ctx context.Context, peer *restoreCluster) error {
 				r.prior = r.live.Load()
 			}
 		}
-		epoch, cursor, err := pollCheckpoint(ctx)
+		epoch, cursor, err := rawCheckpoint(ctx)
 		if err != nil || cursor <= 0 || cursor < previous || cursor > p.blocked.Load() || p.unsafe.Load() {
 			return fmt.Errorf("owner %d persisted=%d previous=%d blocked=%d unsafe=%t: %v", i, cursor, previous, p.blocked.Load(), p.unsafe.Load(), err)
 		}
@@ -249,7 +249,7 @@ func (p *rawTerminal) restartSource(ctx context.Context, retry rawRetry, from, t
 			return 0, err
 		}
 	}
-	offlineEpoch, offline, err := pollCheckpoint(ctx)
+	offlineEpoch, offline, err := rawCheckpoint(ctx)
 	if err != nil || offlineEpoch != epoch || offline < cursor || offline > p.blocked.Load() || p.unsafe.Load() {
 		return 0, fmt.Errorf("source offline epoch=%d cursor=%d blocked=%d: %v", offlineEpoch, offline, p.blocked.Load(), err)
 	}
@@ -275,10 +275,22 @@ func (p *rawTerminal) restartSource(ctx context.Context, retry rawRetry, from, t
 	if !proto.Equal(page, retry.page) {
 		return 0, fmt.Errorf("replacement source changed raw event 3 page: %v vs %v", page, retry.page)
 	}
-	newEpoch, next, err := pollCheckpoint(ctx)
+	newEpoch, next, err := rawCheckpoint(ctx)
 	if err != nil || newEpoch <= epoch || next < offline || next > p.blocked.Load() || p.unsafe.Load() {
 		return 0, fmt.Errorf("replacement epoch=%d cursor=%d offline=%d blocked=%d: %v", newEpoch, next, offline, p.blocked.Load(), err)
 	}
 	fmt.Printf("raw source %s->%s pid=%d->%d epoch=%d->%d cursor=%d offline=%d reopened=%d blocked=%d\n", from, to, oldPID, newPID, epoch, newEpoch, cursor, offline, next, p.blocked.Load())
 	return next, nil
+}
+
+func rawCheckpoint(ctx context.Context) (int64, int64, error) {
+	if os.Getenv("RAW_TIERED") != "true" {
+		return pollCheckpoint(ctx)
+	}
+	epoch, scopes, err := replicationReaderScopes(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	ids, err := tieredPositions(scopes)
+	return epoch, ids[0], err
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"sync/atomic"
 
 	pb "go.temporal.io/server/api/persistence/v1"
@@ -43,13 +44,55 @@ func (r *rawProcess) sample(ctx context.Context, standby *restoreCluster, stream
 	if err != nil || proto.Unmarshal(data, &shard) != nil {
 		return s, fmt.Errorf("invalid standby shard 1")
 	}
-	scopes := shard.QueueStates[3].GetReaderStates()[1<<32|1].GetScopes()
-	if len(scopes) != 1 {
-		return s, fmt.Errorf("expected one reverse reader scope, got %d", len(scopes))
+	s.persisted, err = reverseNext(shard.QueueStates[3].GetReaderStates()[1<<32|1])
+	if err != nil {
+		return s, err
 	}
-	s.persisted = scopes[0].GetRange().GetInclusiveMin().GetTaskId()
 	s.fresh = stream != nil && r.live.Load() == stream
 	return s, nil
+}
+
+// A single scope is valid only in a single-stack fixture. A truncated
+// tiered reader must never silently downgrade to single-stack coverage.
+func reverseNext(reader *pb.QueueReaderState) (int64, error) {
+	want := 1
+	if os.Getenv("RAW_TIERED") == "true" {
+		want = 3
+	}
+	if len(reader.GetScopes()) != want {
+		return 0, fmt.Errorf("expected %d reverse scopes, got %d", want, len(reader.GetScopes()))
+	}
+	return durableNext(reader)
+}
+
+// Mutate only private copies of a covering SQL observation, keeping the
+// live wire acknowledgement fixed so it cannot hide a lagging reader.
+func checkScopeCopies(reader *pb.QueueReaderState, sample reverseSample, target int64) error {
+	for _, index := range []int{1, 2} {
+		copyReader := proto.Clone(reader).(*pb.QueueReaderState)
+		copyReader.Scopes[index].Range.InclusiveMin.TaskId = target
+		if _, err := reverseNext(copyReader); err == nil {
+			return fmt.Errorf("accepted inconsistent overall position with lane %d behind", index)
+		}
+		copyReader.Scopes[0].Range.InclusiveMin.TaskId = target
+		next, err := reverseNext(copyReader)
+		sample.persisted = next
+		if err != nil || next != target || sample.ready(target) {
+			return fmt.Errorf("invalid lag control lane=%d next=%d: %v", index, next, err)
+		}
+		copyReader.Scopes[index].Range.InclusiveMin.TaskId = target + 1
+		copyReader.Scopes[0].Range.InclusiveMin.TaskId = target + 1
+		sample.persisted, err = reverseNext(copyReader)
+		if err != nil || !sample.ready(target) {
+			return fmt.Errorf("lane %d failed to recover: %v", index, err)
+		}
+	}
+	for _, scopes := range [][]*pb.QueueSliceScope{nil, reader.Scopes[:1], reader.Scopes[:2], {reader.Scopes[0], nil, reader.Scopes[2]}, {reader.Scopes[0], reader.Scopes[1], reader.Scopes[2], reader.Scopes[2]}} {
+		if _, err := reverseNext(&pb.QueueReaderState{Scopes: scopes}); err == nil {
+			return fmt.Errorf("accepted incomplete or ambiguous tiered scopes")
+		}
+	}
+	return nil
 }
 
 func (r *rawProcess) heldTarget(ctx context.Context, standby *restoreCluster, run string) error {

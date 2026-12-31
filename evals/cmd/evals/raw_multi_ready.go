@@ -83,16 +83,31 @@ func (r *rawProcess) sampleAll(ctx context.Context, standby *restoreCluster) ([4
 		}
 	}
 	for i, pair := range rawPairs(true) {
-		scopes := shards[pair.source-1].QueueStates[3].GetReaderStates()[1<<32|int64(pair.target)].GetScopes()
-		if len(scopes) != 1 {
-			return samples, false, fmt.Errorf("pair %v has %d reverse reader scopes", pair, len(scopes))
+		reader := shards[pair.source-1].QueueStates[3].GetReaderStates()[1<<32|int64(pair.target)]
+		samples[i].persisted, err = reverseNext(reader)
+		if err != nil {
+			return samples, false, fmt.Errorf("pair %v: %w", pair, err)
 		}
-		samples[i].persisted = scopes[0].GetRange().GetInclusiveMin().GetTaskId()
 	}
 	for i, stream := range streams {
 		samples[i].fresh = stream != nil && r.lane(i+1).live.Load() == stream
 	}
-	return samples, r.allReady(samples), nil
+	ready := r.allReady(samples)
+	if os.Getenv("RAW_TIERED") == "true" {
+		reader := shards[0].QueueStates[3].GetReaderStates()[1<<32|1]
+		ids, err := tieredPositions(reader.Scopes)
+		if err != nil {
+			return samples, false, err
+		}
+		fmt.Printf("live reverse tiered pid=%d overall/high/low=%v target=%d ready=%t\n", r.cmd.Process.Pid, ids, r.targets[0], ready)
+		if ready {
+			if err := checkScopeCopies(reader, samples[0], r.targets[0]); err != nil {
+				return samples, false, err
+			}
+			fmt.Println("synthetic tiered controls passed: high lag, low lag, missing, ambiguous, catch-up")
+		}
+	}
+	return samples, ready, nil
 }
 
 func (r *rawProcess) waitAll(ctx context.Context, standby *restoreCluster, held bool) error {
