@@ -82,3 +82,16 @@ fetch or publication (missing row, empty or nil UUID, wrong batch, event,
 version, extra row or incorrect count) and rejected a changed UUID on
 replay. Event 3 is a task start here, unlike the six-event cancellation
 layout; do not classify the event from history length alone.
+
+## Rust-originated outgoing signals
+
+`cancellation=signal-outgoing-rust` runs `signal-outgoing` only with
+`sender` (Rust→Go) and `sender-rust` (Rust→Rust). [Focused run 52873372440](https://github.com/auenkr/temporal-rs/actions/runs/52873372440)
+at `ac092f71a` passed both pairs and 25 Rust tests. The acknowledged
+control delivered the committed UUID and removed its pending row. The
+closed sender retained a distinct non-nil UUID. Both receivers preserved
+the original SignalInfo across two deliveries with one history fetch.
+Neither queued a standby signal transfer or created the destination;
+the full active destination history remained identical with one signal.
+Rust also rejected eight malformed snapshots and a substituted replay
+UUID. No production change or broader recovery support was needed.
