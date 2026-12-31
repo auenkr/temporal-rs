@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::sync::{Mutex, PoisonError};
 
 use temporal_common::metrics::defs;
@@ -56,17 +57,29 @@ impl Running {
         std::mem::replace(&mut *current, state)
     }
 
-    pub(super) async fn start(&self) -> Result<(), String> {
+    pub(super) async fn start(
+        &self,
+        stop: impl Future<Output = ()>,
+    ) -> Result<ControlFlow<()>, String> {
         async {
             let name = self.name();
             tracing::info!("{name} starting");
             defs::RESTART_COUNT.with(&self.shared.metrics).record(1);
-            self.shared.start().await?;
+            // Registry reads can block. Once service-specific hooks begin,
+            // let them finish before trying to drain their background work.
+            tokio::select! {
+                biased;
+                _ = stop => {
+                    tracing::info!("Stopping during shared service startup");
+                    return Ok(ControlFlow::Break(()));
+                }
+                result = self.shared.start() => result?,
+            }
             self.service.start().await?;
             self.serve()?;
             self.join();
             tracing::info!("{name} started");
-            Ok(())
+            Ok(ControlFlow::Continue(()))
         }
         .instrument(self.span())
         .await
@@ -122,9 +135,17 @@ impl Running {
     pub(super) async fn close_unstarted(&self) {
         drop(self.replace(State::Stopped));
         self.shared.stop().await;
+        tracing::info!(service = self.name().as_str(), "Closed unstarted service");
     }
 
     pub(super) async fn stop(&self) {
+        let serving = matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            State::Serving(_)
+        );
+        if !serving {
+            return self.close_unstarted().await;
+        }
         async {
             let name = self.name();
             tracing::info!("{name} stopping");

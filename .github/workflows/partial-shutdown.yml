@@ -71,6 +71,11 @@ jobs:
             grep -F "restart ready impl=$arm" "$RESULTS/test.log"
           done
           test "$failed" = 0
+          pending="$root/rust/pending.log"
+          grep -F 'Stopping during shared service startup' "$pending"
+          grep -F 'Closed unstarted service' "$pending" | grep -F history
+          grep -F 'matching stopped' "$pending"
+          if grep -E 'history (started|stopping|stopped)' "$pending"; then exit 1; fi
 
       - name: Check formatting
         if: always()

@@ -197,8 +197,7 @@ pub async fn run_until(
         }
         result = server.prepare_start() => result.map_err(start_error)?,
     }
-    server.start().await.map_err(start_error)?;
-    stop.await;
+    server.run(stop).await.map_err(start_error)?;
     tracing::info!("Received interrupt signal, stopping the server.");
     server.stop().await;
     Ok(())
@@ -294,21 +293,23 @@ impl Server {
             .map_err(|e| format!("unable to initialize system namespace: {e}"))
     }
 
-    async fn start(&self) -> Result<(), String> {
+    async fn run(&self, mut stop: impl Future<Output = ()> + Unpin) -> Result<(), String> {
         let join = self.config.global.membership.max_join_duration.to_std();
         let deadline = tokio::time::Instant::now() + START_TIMEOUT.max(2 * join);
         let mut errors = Vec::new();
         for service in &self.services {
-            let started = tokio::time::timeout_at(deadline, service.start()).await;
-            if let Err(error) = started.unwrap_or_else(|_| Err("context deadline exceeded".into()))
-            {
-                errors.push(format!(
+            let started = tokio::time::timeout_at(deadline, service.start(&mut stop)).await;
+            match started.unwrap_or_else(|_| Err("context deadline exceeded".into())) {
+                Ok(flow) if flow.is_break() => return Ok(()),
+                Ok(_) => {}
+                Err(error) => errors.push(format!(
                     "failed to start service {}: {error}",
                     service.name()
-                ));
+                )),
             }
         }
         if errors.is_empty() {
+            stop.await;
             Ok(())
         } else {
             Err(errors.join("; "))
