@@ -80,7 +80,30 @@ jobs:
           dir=$(go mod download -json go.temporal.io/auto-scaled-workers | jq -er .Dir)
           mkdir ../contract
           cp -r "$dir"/wci/{workercomponent,workflow} ../contract/
+      - name: Compare isolated AWS lifecycle requests
+        working-directory: go
+        env:
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          set -eo pipefail
+          go list -m go.temporal.io/auto-scaled-workers | tee ../contract/module.txt | grep -F 782664acf475
+          mkdir fixtureprovider
+          cp ../contract/workflow/compute_provider/{aws,aws_ecs,aws_lambda,registry,errors}.go fixtureprovider/
+          sed -i '/"github.com\/aws\/aws-sdk-go-v2\/config"/d;s/config.LoadDefaultConfig(ctx, config.WithRegion(region))/fixtureConfig(ctx, region)/' fixtureprovider/aws.go
+          grep -F 'fixtureConfig(ctx, region)' fixtureprovider/aws.go
+          gofmt -w ../evals/worker/testdata/controller_aws_test.go
+          cp ../evals/worker/testdata/controller_aws_test.go fixtureprovider/
+          cd ..
+          rustfmt +stable --edition 2024 rust/evals/controller_aws.rs
+          git diff -- rust/evals/controller_aws.rs evals/worker/testdata/controller_aws_test.go > contract/format.patch
+          rustc +stable --edition 2024 rust/evals/controller_aws.rs -o "$RUNNER_TEMP/controller-aws"
+          "$RUNNER_TEMP/controller-aws" > contract/rust.txt
+          cd go
+          go test -count=1 -v ./fixtureprovider | tee ../contract/provider.log
+          grep '^case=' ../contract/provider.log > ../contract/go.txt
+          diff -u ../contract/{go,rust}.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
         with:
           name: controller-contract
           path: contract
