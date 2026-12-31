@@ -312,6 +312,19 @@ func stateBackfill(ctx context.Context, active, standby *restoreCluster, name st
 				return fmt.Errorf("standby update outcome: %v %v", result, err)
 			}
 		}
+		missing := &update.UpdateRef{WorkflowExecution: run, UpdateId: uuid.NewString()}
+		if _, err := target.PollWorkflowExecutionUpdate(ctx, &hs.PollWorkflowExecutionUpdateRequest{NamespaceId: ns, Request: &wf.PollWorkflowExecutionUpdateRequest{Namespace: name, UpdateRef: missing}}); status.Code(err) != codes.NotFound {
+			return fmt.Errorf("expected unknown update rejection: %v", err)
+		}
+		if rust {
+			_, err := target.UpdateWorkflowExecution(ctx, &hs.UpdateWorkflowExecutionRequest{
+				NamespaceId: ns, Request: &wf.UpdateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Request: input,
+					WaitPolicy: &update.WaitPolicy{LifecycleStage: enums.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED}},
+			})
+			if status.Code(err) != codes.FailedPrecondition {
+				return fmt.Errorf("expected standby update write rejection: %v", err)
+			}
+		}
 		fmt.Printf("verified %s outcome and completion pointer across duplicate delivery\n", tail)
 		return nil
 	}

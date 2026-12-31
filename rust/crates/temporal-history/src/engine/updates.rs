@@ -411,7 +411,7 @@ impl WorkflowApi {
             .wait_policy
             .map_or(Stage::Unspecified, |p| p.lifecycle_stage());
         let shard = self.shard()?;
-        let mut lease = self.request_lease(&shard, key).await?;
+        let mut lease = self.located(&shard, key, None).await?;
         let events = loader(shard.as_ref());
         let (state, registry) = self.update_registry(&mut lease, shard.as_ref(), &events);
         let timeout = keys::HISTORY_LONG_POLL_EXPIRATION_INTERVAL
