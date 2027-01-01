@@ -1,0 +1,82 @@
+name: Combined services integration preflight
+on:
+  push:
+    branches: [wip/preflight-11c78763b]
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d9c4051b30584fa6436f11a8e3df76d2841b1fb1
+          persist-credentials: false
+          submodules: true
+      - run: rustup toolchain install --no-self-update
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - run: |
+          gofmt -w ../evals
+          test -z "$(gofmt -l ../evals)"
+          cargo fmt --all
+          cargo fmt --all --check
+          git diff --binary :/ > "$RUNNER_TEMP/format.patch"
+          git add -u :/
+          git write-tree
+          cat "$RUNNER_TEMP/format.patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: format
+          path: ${{ runner.temp }}/format.patch
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+          save-if: false
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check independent Worker feature combinations
+        run: |
+          cargo clippy --locked -p temporal-worker --all-targets -- -D warnings
+          cargo clippy --locked -p temporal-worker --all-targets --features batch-journal -- -D warnings
+          cargo clippy --locked -p temporal-worker --all-targets --features ecs-loopback-eval -- -D warnings
+          cargo clippy --locked -p temporal-worker --all-targets --features batch-journal,ecs-loopback-eval -- -D warnings
+      - working-directory: evals
+        if: ${{ !cancelled() }}
+        run: |
+          go vet ./...
+          go test ./...
+          git diff --exit-code HEAD -- :/
+  vendor:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d9c4051b30584fa6436f11a8e3df76d2841b1fb1
+          persist-credentials: false
+      - name: Verify registry archive, licenses and reviewed pool-only delta
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://static.crates.io/crates/sqlx-core/sqlx-core-0.8.6.crate -o "$RUNNER_TEMP/core.crate"
+          echo "ee6798b1838b6a0f69c007c133b8df5866302197e404e8b6ee8ed3e3a5e68dc6  $RUNNER_TEMP/core.crate" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/core.crate" -C "$RUNNER_TEMP"
+          upstream="$RUNNER_TEMP/sqlx-core-0.8.6"
+          for license in LICENSE-MIT LICENSE-APACHE; do
+            test -s "$upstream/$license"
+            cmp "$upstream/$license" "vendor/sqlx-core/$license"
+          done
+          test "$(git hash-object vendor/sqlx-core/src/pool/inner.rs)" = ba029f6456358d47cd90850913c6b56bfa10025c
+          test "$(git hash-object vendor/sqlx-core/src/pool/mod.rs)" = 1f4dfc3d6b6c50d46367f10a378a0017b679264e
+          for file in src/pool/inner.rs src/pool/mod.rs; do
+            diff -u "$upstream/$file" "vendor/sqlx-core/$file" || test $? = 1
+            cp "vendor/sqlx-core/$file" "$upstream/$file"
+          done
+          diff -qr --exclude=TEMPORAL.md "$upstream" vendor/sqlx-core
+          git grep -nE 'begin_new_branch|acquire_fail_on_refused' -- crates
+          test "$(git grep -h 'acquire_fail_on_refused(' -- crates | wc -l)" = 2
+          test "$(git grep -h '\.begin_new_branch(' -- crates | wc -l)" = 2
