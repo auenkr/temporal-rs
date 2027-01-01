@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -70,6 +71,11 @@ def owner(db, config, n, language):
             yield until
 
 
+def listening(port):
+    with socket.socket() as client:
+        return client.connect_ex(('127.0.0.1', port)) == 0
+
+
 @contextmanager
 def companions(db, config, n, language):
     """Matching and Frontend, which stay while History is replaced."""
@@ -77,9 +83,10 @@ def companions(db, config, n, language):
     path.write_text(config.read_text().replace('7936', '7937').replace('127.0.0.1:8000', '127.0.0.1:8001'))
     with (base.results / f'{db}-companions-{n}-{language}.log').open('w') as log:
         with base.services(path, log, 'matching', 'frontend', rust=language == 'rust') as proc:
-            # Of two servers that create the first metadata row at once, in Go too, one exits.
+            # Of two servers that create or update the metadata row at once, in Go too, one exits.
+            # These two listen once they are done with it.
             deadline = time.monotonic() + 45
-            while not metadata_row(db):
+            while not (metadata_row(db) and listening(7233) and listening(7235)):
                 assert time.monotonic() < deadline and proc.poll() is None, log.name
                 time.sleep(.2)
             yield
