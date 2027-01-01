@@ -25,7 +25,8 @@ pub trait BulkTransport: Send + Sync + 'static {
 pub enum BulkFailure {
     /// The store may not have seen the bulk. It is sent again with the next one.
     Undelivered,
-    /// The store will never take this bulk. Go sends it again too, and so blocks its worker.
+    /// The store will never take this bulk. Go sends it again too, and so blocks its worker. Here it
+    /// is split, so that valid writes do not share the fate of a bad or an excessive one.
     Refused,
 }
 
@@ -242,18 +243,13 @@ async fn worker(
             None => {}
         }
         if !batch.is_empty() {
-            let response = transport.submit(&batch).await;
-            pending
-                .lock()
-                .await
-                .complete(&batch, response.as_ref().ok());
             // As in Go, an undelivered write still reaches the store that was selected for it,
             // even if its task has finished in another writing mode by then.
-            if !matches!(response, Err(BulkFailure::Undelivered)) {
-                batch.clear();
-                bytes = 0;
-            }
+            batch = deliver(transport.as_ref(), &pending, batch).await;
             kept = batch.len();
+            bytes = config
+                .bytes
+                .map_or(0, |_| batch.iter().map(|r| r.ndjson().len()).sum());
         }
         if let Some(tx) = barrier {
             let _ = tx.send(());
@@ -262,6 +258,34 @@ async fn worker(
             break;
         }
     }
+}
+
+/// Sends a bulk, in halves as long as the store refuses it, and returns the undelivered writes.
+async fn deliver(
+    transport: &dyn BulkTransport,
+    pending: &Mutex<PendingWrites>,
+    batch: Vec<BulkRequest>,
+) -> Vec<BulkRequest> {
+    let mut kept = Vec::new();
+    let mut parts = vec![batch];
+    while let Some(mut part) = parts.pop() {
+        // Once the store is away, do not try the other parts.
+        let response = if kept.is_empty() {
+            transport.submit(&part).await
+        } else {
+            Err(BulkFailure::Undelivered)
+        };
+        if matches!(response, Err(BulkFailure::Refused)) && part.len() > 1 {
+            let rest = part.split_off(part.len() / 2);
+            parts.extend([rest, part]);
+            continue;
+        }
+        pending.lock().await.complete(&part, response.as_ref().ok());
+        if matches!(response, Err(BulkFailure::Undelivered)) {
+            kept.append(&mut part);
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -346,6 +370,83 @@ mod tests {
     async fn refused_writes_do_not_block_the_worker() {
         let calls = calls_after(&[BulkFailure::Refused], IDS, None).await;
         assert_eq!(calls, IDS);
+    }
+
+    /// Refuses every bulk with the third document, and is away from a given call on.
+    struct Picky {
+        away: usize,
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl BulkTransport for Picky {
+        async fn submit(&self, batch: &[BulkRequest]) -> Result<BulkResponse, BulkFailure> {
+            let ids: Vec<_> = batch.iter().map(|r| r.id.as_str()).collect();
+            let mut calls = self.calls.lock().await;
+            calls.push(ids.join(","));
+            if calls.len() > self.away {
+                return Err(BulkFailure::Undelivered);
+            }
+            if ids.contains(&"c") {
+                return Err(BulkFailure::Refused);
+            }
+            let items: Vec<_> = ids
+                .iter()
+                .map(|id| json!({"delete": {"_id": id, "status": 200}}))
+                .collect();
+            Ok(serde_json::from_value(json!({"items": items})).unwrap())
+        }
+    }
+
+    /// The calls, the writes that are still kept, and the acknowledged ones.
+    async fn split(away: usize) -> (Vec<String>, Vec<String>, Vec<&'static str>) {
+        let picky = Picky {
+            away,
+            calls: Mutex::default(),
+        };
+        let pending = Mutex::new(PendingWrites::default());
+        let mut batch = Vec::new();
+        let mut waiters = Vec::new();
+        for id in ["a", "b", "c", "d"] {
+            let (request, waiter) = pending.lock().await.register(BulkRequest {
+                index: "index".into(),
+                id: id.into(),
+                version: 1,
+                acknowledgement_key: id.into(),
+                document: None,
+            });
+            batch.extend(request);
+            waiters.push((id, waiter));
+        }
+        let kept = deliver(&picky, &pending, batch).await;
+        let mut done = Vec::new();
+        for (id, waiter) in waiters {
+            if waiter.wait(Duration::from_secs(1).into()).await.is_ok() {
+                done.push(id);
+            }
+        }
+        let kept = kept.into_iter().map(|r| r.id).collect();
+        (picky.calls.into_inner(), kept, done)
+    }
+
+    #[tokio::test]
+    async fn only_the_refused_write_is_dropped() {
+        let (calls, kept, done) = split(usize::MAX).await;
+        assert_eq!(calls, ["a,b,c,d", "a,b", "c,d", "c", "d"]);
+        assert!(kept.is_empty());
+        assert_eq!(done, ["a", "b", "d"]);
+    }
+
+    #[tokio::test]
+    async fn an_outage_keeps_the_rest_of_a_split_bulk() {
+        let (calls, kept, done) = split(2).await;
+        assert_eq!(calls, ["a,b,c,d", "a,b", "c,d"]);
+        assert_eq!(kept, ["c", "d"]);
+        assert_eq!(done, ["a", "b"]);
+        let (calls, kept, done) = split(1).await;
+        assert_eq!(calls, ["a,b,c,d", "a,b"]);
+        assert_eq!(kept, ["a", "b", "c", "d"]);
+        assert!(done.is_empty());
     }
 
     #[tokio::test]

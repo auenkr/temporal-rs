@@ -192,6 +192,8 @@ impl BulkTransport for HttpBulkTransport {
             let failure = match self.call(&body).await {
                 // Even errors:true is a completed bulk. History retries failed items.
                 Ok(response) => return Ok(response),
+                // The same bytes would be refused again. The processor splits them.
+                Err(BulkFailure::Refused) => return Err(BulkFailure::Refused),
                 Err(failure) => failure,
             };
             let delay = backoff(200, 10_000, attempt).ok_or(failure)?;
