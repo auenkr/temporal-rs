@@ -44,3 +44,36 @@ nonempty-header scheduling, CHASM workflow rollout, and unresolved older
 cancel IDs without matching buffered evidence remain guarded. No CHASM or
 replication runtime changes. This does not prove every terminal failure,
 deadline, callback transport, or a handoff while a retry timer is pending.
+
+## Cross-namespace worker follow-up
+
+[Actions 53155596230](https://github.com/auenkr/temporal-rs/actions/runs/53155596230)
+passed at 4586d706bd55c3f757721dbc19757c7c943ad753 against the same Go pin.
+Use history-direct-reapply with nexus_rejections=delivery-cross. This
+supersedes the same-namespace restriction above for worker targets only.
+Go's endpoint registry resolves names cluster-wide. Rust History now accepts
+a nonempty worker namespace ID and queue, retains the endpoint ID on the
+scheduled event, and resolves the current spec again at delivery. Matching
+uses the target namespace. The existing registration, active-cluster and
+DispatchByEndpoint authorization checks still apply. External targets remain
+guarded even if a worker endpoint is replaced under the same ID.
+
+The isolated worker namespace was registered separately from the source.
+Six source-side negative polls on the same queue names returned no tasks;
+the workflow was not visible in the worker namespace. Real worker polls
+and responses used only the target namespace. Async callback references
+retained the source namespace ID, workflow, run and scheduled request ID.
+The [first fixture](https://github.com/auenkr/temporal-rs/actions/runs/53154331732)
+used a two-second deadline and Go Frontend refused the poll before dispatch.
+The passing control uses a 20s deadline and cancels after two seconds,
+rejecting early returns, unexpected statuses or any delivered work.
+
+Same-namespace and cross-namespace each passed synchronous success on both
+owners and four sequential replacements (both directions with ordinary
+and buffered completion). The retry and duplicate checks above still apply:
+13 events after cancellation retry and ACK, 12 in the buffered race. Both
+owners rejected a missing endpoint with InvalidArgument and a durable bad
+schedule failure followed by a new workflow task. All four earlier rejection
+histories survived takeover. The fixture uses Go Frontend and Matching with
+loopback traffic and permissive auth. It does not test denied authorization,
+namespace deletion mid-operation, retargeting or Rust peer implementations.
