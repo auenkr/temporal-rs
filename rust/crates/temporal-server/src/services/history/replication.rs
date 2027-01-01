@@ -290,10 +290,15 @@ impl Receiver {
                         return Err(Error::invalid_argument("snapshot belongs to another shard"));
                     }
                     let ns = shard.services().namespaces.by_id(&raw.namespace_id).await?;
+                    // A forced closed snapshot can trail the namespace failback.
+                    // The engine checks the missing-run shape before importing it.
+                    let delayed = ns.active_cluster_name() == local_name
+                        && ns.immediately_follows_version(raw.version)
+                        && self.clusters.cluster_name_for_failover_version(true, raw.version) == remote;
                     if !ns.is_global()
                         || !ns.is_on_cluster(local_name)
                         || !ns.is_on_cluster(remote)
-                        || ns.active_cluster_name() != remote
+                        || (ns.active_cluster_name() != remote && !delayed)
                     {
                         return Err(Error::NotPorted("unsupported snapshot namespace ownership"));
                     }
