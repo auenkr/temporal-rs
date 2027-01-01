@@ -78,3 +78,15 @@ races. The test accepts either winner. A Go-first lock race was not observed.
 The opaque payloads cover SQL store behavior only. Namespace consumer
 ordering across wrap, manager validation, separate Nexus delete requests
 and commit transport failures were outside this comparison.
+
+### Go-first contention
+
+[Persistence 53147295451](https://github.com/auenkr/temporal-rs/actions/runs/53147295451)
+passed on 2581db6cee9cf6b67fd4ffca7800239dfd818e60. Hold the serialization
+row, start Go, wait for exactly one blocked SQL session, start Rust and
+wait for two before releasing. The isolated database has no other workload
+during these gates. All three stores on both engines logged rustWon=false.
+The eval requires Go success and Rust Unavailable, verifies the Go bytes
+and one version increment, rejects both stale retries, then checks fresh
+Rust and Go writes. This closes the missing winner order from 53146575269
+without assuming elapsed time or measuring fairness.
