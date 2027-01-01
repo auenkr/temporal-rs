@@ -88,7 +88,9 @@ func (w *HistoryTimeWrites) Rebuild(ctx context.Context, e *Env) error {
 				}
 				if task.TaskType == enums.TASK_TYPE_TIMESKIPPING_TIMER {
 					forward++
-					if !proto.Equal(task.GetVersionedTransition(), b.FastForwardInfoLastUpdateVersionedTransition) || !proto.Equal(task.GetVisibilityTime(), b.FastForwardInfo.TargetTime) {
+					// The shard key generator adds one persistence tick before truncating.
+					due := b.FastForwardInfo.TargetTime.AsTime().Add(time.Millisecond).Truncate(time.Millisecond)
+					if !proto.Equal(task.GetVersionedTransition(), b.FastForwardInfoLastUpdateVersionedTransition) || !task.GetVisibilityTime().AsTime().Equal(due) {
 						return fmt.Errorf("forward timer disagrees with clock %v %v", &task, b)
 					}
 				}
