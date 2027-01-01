@@ -244,6 +244,30 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Failed, canceled and timed-out history receipts
+
+Focused `scheduler_claim_outcomes` [run 53070911187](https://github.com/auenkr/temporal-rs/actions/runs/53070911187)
+on `c98ed5335` passed all three pinned Go and mixed History comparisons.
+Each 65-event history contained exactly one terminal event. Failure and
+cancellation used 60 signals and four pages; natural three-minute run timeout
+used 62 signals and five pages. The lease transfers were 37725 → 38365,
+36744 → 37403 and 35244 → 35975 respectively.
+
+The reader requires matching persisted status and terminal attributes. It
+forwards the original application failure, wraps the original cancellation
+details in the Go canceled failure, and uses Go's internal timeout failure
+for terminal timeout. A successor run is not evidence of a terminal result.
+The eval compares the whole failure proto, absent success, status, close time,
+single target and final Go Describe across Rust → Go → limited Rust → Rust → Go.
+
+An early success without a close event failed before mutation. A fresh Rust
+process with a one-page budget rejected conflicting success specifically for
+page exhaustion, leaving the original failure intact. Normal readers then
+accepted exact duplicate delivery and rejected stale evidence. The limit
+probe exercises the real reader with a reduced budget, not a 65-page history.
+This remains opt-in, single-branch instrumentation; production registration
+is disabled and its defaults are unchanged.
+
 ## Paginated completion evidence at 64 and 65 events
 
 Focused [run 53067163428](https://github.com/auenkr/temporal-rs/actions/runs/53067163428)

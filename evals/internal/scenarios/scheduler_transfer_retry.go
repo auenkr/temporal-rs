@@ -426,7 +426,11 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 				if err != nil || (events != 64 && events != 65) {
 					return fmt.Errorf("invalid receipt history length %d", events)
 				}
-				for signal := 0; signal < events-5; signal++ {
+				base := 5
+				if os.Getenv("SCHEDULER_RECEIPT_OUTCOME") == "timeout" {
+					base = 3
+				}
+				for signal := 0; signal < events-base; signal++ {
 					if err := env.Client.SignalWorkflow(ctx, previous.WorkflowId, target, "receipt-boundary", signal); err != nil {
 						return fmt.Errorf("receipt signal %d: %w", signal, err)
 					}
