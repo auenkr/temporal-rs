@@ -297,7 +297,11 @@ impl NamespaceManager {
                             () = signal.notified() => continue,
                             result = limiter.wait_n(1, None) => {
                                 match result {
-                                    Ok(()) => reserved = true,
+                                    Ok(()) => {
+                                        reserved = true;
+                                        // Placement may have changed while waiting for capacity.
+                                        continue;
+                                    }
                                     Err(error) => failed = Some(error.to_string()),
                                 }
                             }
@@ -307,6 +311,9 @@ impl NamespaceManager {
                         if let Some((_, token, worker)) = active.take() {
                             token.cancel();
                             let _ = worker.await;
+                            // Draining can outlive ownership, the namespace or shutdown.
+                            // Recompute before starting a successor with this reservation.
+                            continue;
                         }
                         let token = stop.child_token();
                         let runtime = self.runtime.clone();

@@ -256,3 +256,96 @@ async fn namespace_worker_follows_ownership_and_drains_on_shutdown() {
     .await
     .unwrap();
 }
+
+struct DrainingRuntime {
+    events: mpsc::UnboundedSender<&'static str>,
+    component: Mutex<&'static str>,
+    drained: Notify,
+}
+
+#[async_trait]
+impl NamespaceRuntime for DrainingRuntime {
+    fn components(&self, _: &Namespace) -> Vec<&'static str> {
+        vec![*self.component.lock().unwrap()]
+    }
+
+    async fn run(
+        &self,
+        _: Arc<Namespace>,
+        components: Vec<&'static str>,
+        _: WorkerPlan,
+        stop: CancellationToken,
+    ) -> Result<(), RuntimeError> {
+        self.events.send(components[0]).unwrap();
+        stop.cancelled().await;
+        if components == ["first"] {
+            self.events.send("draining").unwrap();
+            self.drained.notified().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn recheck_ownership_after_draining_before_replacement() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let registry = Registry::new(
+            Arc::new(Namespaces),
+            "active",
+            Property::fixed(go::Duration::HOUR),
+            Property::fixed(false),
+            &Handler::noop(),
+        );
+        registry.start().await.unwrap();
+        let config = Collection::noop();
+        config.start();
+        let ring = Arc::new(Ring::default());
+        let local = HostInfo::new("local", Default::default());
+        *ring.owner.lock().unwrap() = Some(local.clone());
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let runtime = Arc::new(DrainingRuntime {
+            events: tx,
+            component: Mutex::new("first"),
+            drained: Notify::new(),
+        });
+        let manager = NamespaceManager {
+            registry: registry.clone(),
+            resolver: ring.clone(),
+            host: local.clone(),
+            hostname: "node".into(),
+            cluster: "active".into(),
+            config: config.clone(),
+            runtime: runtime.clone(),
+        };
+        let limiter = DynamicRateLimiter::outgoing(|| 100.0);
+        let signal = Arc::new(Notify::new());
+        let stop = CancellationToken::new();
+        let check = async {
+            assert_eq!(events.recv().await, Some("first"));
+            *runtime.component.lock().unwrap() = "stale";
+            signal.notify_one();
+            assert_eq!(events.recv().await, Some("draining"));
+            // Consume the lookup that selected the now stale plan.
+            ring.lookup.notified().await;
+            *ring.owner.lock().unwrap() = Some(HostInfo::new("other", Default::default()));
+            runtime.drained.notify_one();
+            tokio::select! {
+                () = ring.lookup.notified() => {}
+                event = events.recv() => panic!("started before rechecking ownership: {event:?}"),
+            }
+            *runtime.component.lock().unwrap() = "fresh";
+            *ring.owner.lock().unwrap() = Some(local);
+            signal.notify_one();
+            assert_eq!(events.recv().await, Some("fresh"));
+            stop.cancel();
+        };
+        tokio::join!(
+            manager.manage("id", &signal, &stop, Placement::Ring(&limiter)),
+            check
+        );
+        registry.stop();
+        config.stop();
+    })
+    .await
+    .unwrap();
+}
