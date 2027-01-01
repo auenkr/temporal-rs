@@ -215,9 +215,9 @@ impl Receiver {
         // Go's sender monitors incoming status even when no batch arrives.
         // Only repeat the last successfully sent, fully committed lane state.
         let mut committed: Option<StreamWorkflowReplicationMessagesRequest> = None;
-        // A transient delayed LOW failure must pin the ACK, but an unrelated
-        // closed workflow can still commit. Bound the lookahead and reconnect
-        // for normal redelivery from the last committed cursor.
+        // Pin the ACK on a transient delayed LOW failure. Reconnecting after
+        // the first independent import would repeatedly revisit the same
+        // unacknowledged prefix. Share one deadline across all later batches.
         let mut blocked: Option<(String, String, Error)> = None;
         let mut deadline = tokio::time::Instant::now();
         loop {
@@ -259,10 +259,15 @@ impl Receiver {
                 .map(|t| t.source_task_id)
                 .min();
             for task in batch.replication_tasks {
-                if let Some((_, _, error)) = &blocked
-                    && !matches!(&task.attributes, Some(SyncWorkflowStateTaskAttributes(_)))
-                {
-                    return Err(error.clone());
+                if let Some((_, _, error)) = &blocked {
+                    // Check within a coalesced batch too. Let an in-flight
+                    // write finish, but never start another after the deadline.
+                    if tokio::time::Instant::now() >= deadline
+                        || !shard.is_valid()
+                        || !matches!(&task.attributes, Some(SyncWorkflowStateTaskAttributes(_)))
+                    {
+                        return Err(error.clone());
+                    }
                 }
                 if source_count != self.shards {
                     let (namespace, workflow) = match &task.attributes {
@@ -324,7 +329,11 @@ impl Receiver {
                         return Err(Error::NotPorted("unsupported snapshot namespace ownership"));
                     }
                     if let Some((namespace, workflow, error)) = &blocked {
-                        if !delayed || raw.namespace_id != *namespace {
+                        if !delayed
+                            || raw.namespace_id != *namespace
+                            || tokio::time::Instant::now() >= deadline
+                            || !shard.is_valid()
+                        {
                             return Err(error.clone());
                         }
                         if raw.workflow_id == *workflow {
@@ -356,9 +365,6 @@ impl Receiver {
                         task_id = task.source_task_id,
                         "applied LOW workflow snapshot"
                     );
-                    if let Some((_, _, error)) = blocked.take() {
-                        return Err(error);
-                    }
                     continue;
                 }
                 if let Some(VerifyVersionedTransitionTaskAttributes(verify)) = task.attributes {
