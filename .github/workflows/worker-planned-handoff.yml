@@ -1,5 +1,8 @@
 name: Planned stock Go and journal Rust Worker handoffs
 on:
+  push:
+    branches: [t3/appointy-batch-progress-reporting]
+    paths: [.github/workflows/worker-planned-handoff.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -9,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         scenario: [go-source, rust-source]
-        change: [stable, finish, reuse, replace]
+        change: [lag-stable, lag-new, lag-replace]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -114,7 +117,7 @@ jobs:
           failed=0
           (cd evals && ../bin/canary-cluster "$arm") || failed=1
           psql -XAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U temporal -d "canary_$arm" -f "$journal/journal_export.sql" > results/journal.txt
-          if [[ "$failed" == 0 && "$MEMBERSHIP_CHANGE" == stable ]]; then
+          if [[ "$failed" == 0 && ( "$MEMBERSHIP_CHANGE" == stable || "$MEMBERSHIP_CHANGE" == lag-stable ) ]]; then
             psql "$TEMPORAL_WORKER_BATCH_JOURNAL_URL" -X -v ON_ERROR_STOP=1 -c 'BEGIN; LOCK TABLE batch_journal.intent IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(7); ROLLBACK' &
             locker=$!
             sleep 1
