@@ -64,7 +64,8 @@ jobs:
           set -euo pipefail
           source="$PWD/s3direct/testdata/restart_test.go"
           target="$PWD/cmd/evals/s3_direct_test.go"
-          printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          inventory="$PWD/s3direct/testdata/inventory_test.go"
+          printf '{"Replace":{"%s":"%s","%s":"%s"}}' "$target" "$source" "$PWD/cmd/evals/s3_inventory_test.go" "$inventory" > "$RUNNER_TEMP/overlay.json"
           go test -c -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/direct" ./cmd/evals
           failed=0
           export DYNAMIC_CONFIG="$RUNNER_TEMP/retention.yaml"
@@ -74,18 +75,14 @@ jobs:
                       go_go_transient rust_rust_transient \
                       go_go_verify go_rust_verify rust_go_verify rust_rust_verify \
                       go_go_conflict go_rust_conflict rust_go_conflict rust_rust_conflict \
-                      rust_go_handoff rust_rust_handoff; do
+                      rust_go_handoff rust_rust_handoff rust_go_preflight rust_go_inventory; do
             cp archival/restart.yaml "$DYNAMIC_CONFIG"
             printf '\nsystem.namespaceMinRetentionGlobal:\n  - value: 1s\n' >> "$DYNAMIC_CONFIG"
-            writers=${pair%_global}
-            writers=${writers%_failback}
-            writers=${writers%_final}
-            writers=${writers%_outage}
-            writers=${writers%_transient}
-            writers=${writers%_verify}
-            writers=${writers%_conflict}
-            writers=${writers%_handoff}
-            if [[ "$pair" == *_failback || "$pair" == *_final || "$pair" == *_outage || "$pair" == *_transient || "$pair" == *_verify || "$pair" == *_conflict || "$pair" == *_handoff ]]; then
+            writers=${pair%_*}
+            case "${pair##*_}" in
+              go|rust) writers=$pair ;;
+            esac
+            if [[ "$pair" != *_global && "$writers" != "$pair" ]]; then
               bash scripts/setup-postgres.sh global_standby visibility_standby > "$RUNNER_TEMP/standby-schema.log"
               printf '\nsystem.clusterMetadataRefreshInterval:\n  - value: 1s\nsystem.namespaceCacheRefreshInterval:\n  - value: 1s\nhistory.ReplicationStreamSendEmptyTaskDuration:\n  - value: 5s\n' >> "$DYNAMIC_CONFIG"
             fi
@@ -96,7 +93,7 @@ jobs:
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RUNNER_TEMP/schema-$pair.log"
             "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$' | tee "$RUNNER_TEMP/$pair.log" || failed=1
             grep -F -- '--- PASS: TestS3DirectRestart' "$RUNNER_TEMP/$pair.log" || failed=1
-            if [[ "$pair" == *_failback || "$pair" == *_final || "$pair" == *_outage || "$pair" == *_transient || "$pair" == *_verify || "$pair" == *_conflict || "$pair" == *_handoff ]]; then
+            if [[ "$pair" != *_global && "$writers" != "$pair" ]]; then
               # The standby launcher expects fixed names. Preserve each stopped
               # cluster's databases and create a fresh pair for the next run.
               for db in global_standby visibility_standby; do
@@ -105,8 +102,8 @@ jobs:
               done
             fi
           done
-          gofmt -d "$source"
-          test -z "$(gofmt -l "$source")"
+          gofmt -d "$source" "$inventory"
+          test -z "$(gofmt -l "$source" "$inventory")"
           exit "$failed"
       - if: failure()
         run: tail -n 30 logs/*/*history*.log | cut -c1-500 || true
