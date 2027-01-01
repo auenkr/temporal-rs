@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
@@ -28,6 +29,11 @@ func describeQueueModes(ctx context.Context, ns string, goAPI wf.WorkflowService
 		if owner == cluster.Rust {
 			if err := c.SwapMatching(ctx, owner); err != nil {
 				return err
+			}
+			for _, api := range []wf.WorkflowServiceClient{goAPI, rustAPI} {
+				if err := waitForQueuePeer(ctx, ns, api); err != nil {
+					return err
+				}
 			}
 		}
 		if err := compareQueueModes(ctx, ns, goAPI, rustAPI, owner, oracle); err != nil {
@@ -82,4 +88,23 @@ func compareQueueModes(ctx context.Context, ns string, goAPI, rustAPI wf.Workflo
 		fmt.Printf("Describe queue matching=%s partition=%t mode=%d type=%d code=%s\n", owner, tc.name == partition, tc.mode, tc.kind, status.Code(goErr))
 	}
 	return nil
+}
+
+// Frontends may still have a failed connection to the previous Matching process.
+// Probe a separate queue so none of the measured requests need retries.
+func waitForQueuePeer(ctx context.Context, ns string, api wf.WorkflowServiceClient) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	req := &wf.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &tq.TaskQueue{Name: "probe-" + uuid.NewString()}}
+	for {
+		_, err := api.DescribeTaskQueue(ctx, req)
+		if status.Code(err) != codes.Unavailable {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("Matching replacement unavailable: %w", err)
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
