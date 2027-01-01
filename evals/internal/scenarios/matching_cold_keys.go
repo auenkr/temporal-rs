@@ -39,6 +39,7 @@ func (b *reconnectBatch) checkStreamWrite(step, backlog int) error {
 	if f.eviction.late != nil && step <= lateWave {
 		base -= 2
 	}
+	base += b.liveCount()
 	if len(b.runs) != base+added || backlog != base-refillAfter+added-step*batchPollers {
 		return fmt.Errorf("hot wave %d submitted=%d backlog=%d", step, len(b.runs), backlog)
 	}
@@ -129,8 +130,9 @@ func (p *coldPositions) record(b *reconnectBatch, id string, remaining int) {
 				p.delayMS[i] = time.Since(late.inserted[i]).Milliseconds()
 				fmt.Printf("late receipt probe=%d delay_receipts=%d delay_ms=%d\n", i, p.pos[i]-p.inserted, p.delayMS[i])
 			}
-			p.left[i] = hotExtra + 2 + (n - probeEnd) - p.hot
-			fmt.Printf("cold receipt probe=%d key=%s pass=%d position=%d hot_remaining=%d replenished=%d\n", i, b.fair.keys[id], b.fair.levels[id].pass, p.pos[i], p.left[i], n-probeEnd)
+			added := n - probeEnd - b.liveCount()
+			p.left[i] = hotExtra + 2 + added - p.hot
+			fmt.Printf("cold receipt probe=%d key=%s pass=%d position=%d hot_remaining=%d replenished=%d\n", i, b.fair.keys[id], b.fair.levels[id].pass, p.pos[i], p.left[i], added)
 		}
 	}
 }

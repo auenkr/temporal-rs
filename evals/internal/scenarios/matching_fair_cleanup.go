@@ -41,6 +41,9 @@ type fairCleanup struct {
 }
 
 func (f *fairCleanup) weight(key string) float32 {
+	if key == liveKey {
+		return 0.125
+	}
 	if f.eviction != nil && f.eviction.overload && key == "fresh" {
 		// Use the other probe weight in each trial.
 		if f.eviction.victim == "tie-036" {
@@ -75,6 +78,22 @@ func (b *reconnectBatch) startFair(ctx context.Context, id string) error {
 	} else if b.fair.restore && len(b.runs) >= batchTasks+3 {
 		key = "delta" // new key with the same weight as amber
 	}
+	run, err := b.submitFair(ctx, id, key)
+	if err != nil {
+		return err
+	}
+	b.fair.keys[id] = key
+	b.runs = append(b.runs, run)
+	if b.streaming() && len(b.runs) > b.initialCount()+b.refillCount() {
+		return nil
+	}
+	if b.fair.eviction != nil && (len(b.runs) >= counterLimit || b.streaming() && (len(b.runs) == 1 || len(b.runs) == counterLimit-1)) {
+		return b.waitForEvictionWrite(ctx, id)
+	}
+	return nil
+}
+
+func (b *reconnectBatch) submitFair(ctx context.Context, id, key string) (client.WorkflowRun, error) {
 	res, err := b.env.Client.WorkflowService().StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{
 		Namespace: b.env.Namespace, WorkflowId: id, RequestId: uuid.NewString(),
 		WorkflowType: &common.WorkflowType{Name: "completeWorkflow"}, TaskQueue: &tq.TaskQueue{Name: b.queue},
@@ -82,19 +101,9 @@ func (b *reconnectBatch) startFair(ctx context.Context, id string) error {
 		Priority: &common.Priority{FairnessKey: key, FairnessWeight: b.fair.weight(key)},
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	b.fair.keys[id] = key
-	b.runs = append(b.runs, b.env.Client.GetWorkflow(ctx, id, res.RunId))
-	if b.streaming() && len(b.runs) > b.initialCount()+b.refillCount() {
-		// Completed rows may already be deleted. The next snapshot waits for
-		// this specific pending workflow and checks its stored bytes.
-		return nil
-	}
-	if b.fair.eviction != nil && (len(b.runs) >= counterLimit || b.streaming() && (len(b.runs) == 1 || len(b.runs) == counterLimit-1)) {
-		return b.waitForEvictionWrite(ctx, id)
-	}
-	return nil
+	return b.env.Client.GetWorkflow(ctx, id, res.RunId), nil
 }
 
 func (f *fairCleanup) checkAck(phase string, info *persistence.TaskQueueInfo) error {

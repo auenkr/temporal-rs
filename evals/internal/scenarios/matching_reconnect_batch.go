@@ -230,7 +230,7 @@ func (b *reconnectBatch) drain(ctx context.Context, child matching.MatchingServi
 		if b.streaming() {
 			want += streamWaves * b.hotPerWave()
 			if b.fair.eviction.late != nil {
-				want += 2
+				want += 2 + b.liveCount()
 			}
 		}
 	}
@@ -238,7 +238,7 @@ func (b *reconnectBatch) drain(ctx context.Context, child matching.MatchingServi
 		return fmt.Errorf("unexpected batch size %d", len(b.runs))
 	}
 	if b.fair != nil && b.fair.eviction != nil && b.fair.eviction.cold {
-		if err := positions.compare(pair, want-probeEnd); err != nil {
+		if err := positions.compare(pair, want-probeEnd-b.liveCount()); err != nil {
 			return err
 		}
 	}
