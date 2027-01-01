@@ -29,19 +29,36 @@ async fn supervise_cutover() {
             };
             worker.kill().unwrap();
             worker.wait().unwrap();
-            if std::env::var_os("EXIT_AFTER_WAIT").is_some(){std::process::exit(85);}
-
+            if std::env::var_os("EXIT_AFTER_WAIT").is_some() {
+                std::process::exit(85);
+            }
         }
-        if command=="release" || command=="recover" {
+        if command == "release" || command == "recover" {
             // Recovery is a separate operator command after the driver has joined
             // the old supervisor and confirmed child absence for this epoch.
-            let recovery=command=="recover";
-            let (who,generation)=if recovery{
-                (std::env::var("RECOVER_OWNER").unwrap(),std::env::var("RECOVER_EPOCH").unwrap().parse::<i64>().unwrap())
-            }else{(owner.clone(),epoch)};
-            match tokio::time::timeout(Duration::from_secs(3),release_epoch(&mut db,&who,generation,recovery)).await {
-                Ok(Ok(status))=>report(status),
-                _=>{report("unavailable");return;}
+            let recovery = command == "recover";
+            let (who, generation) = if recovery {
+                (
+                    std::env::var("RECOVER_OWNER").unwrap(),
+                    std::env::var("RECOVER_EPOCH")
+                        .unwrap()
+                        .parse::<i64>()
+                        .unwrap(),
+                )
+            } else {
+                (owner.clone(), epoch)
+            };
+            match tokio::time::timeout(
+                Duration::from_secs(3),
+                release_epoch(&mut db, &who, generation, recovery),
+            )
+            .await
+            {
+                Ok(Ok(status)) => report(status),
+                _ => {
+                    report("unavailable");
+                    return;
+                }
             }
             continue;
         }
@@ -139,8 +156,14 @@ async fn supervise_cutover() {
 
 // Receipt and relinquishment commit together. A receipt is historical evidence
 // only. It never grants the caller ownership or permits another launch.
-async fn release_epoch(db:&mut PgConnection,owner:&str,epoch:i64,recovery:bool)->Result<&'static str,sqlx::Error>{
-    let result=sqlx::query(r#"
+async fn release_epoch(
+    db: &mut PgConnection,
+    owner: &str,
+    epoch: i64,
+    recovery: bool,
+) -> Result<&'static str, sqlx::Error> {
+    let result = sqlx::query(
+        r#"
         WITH released AS (
             UPDATE eval_admission SET owner=NULL, backend=NULL
              WHERE singleton AND owner=$1 AND epoch=$2 AND NOT child_pending
@@ -150,8 +173,26 @@ async fn release_epoch(db:&mut PgConnection,owner:&str,epoch:i64,recovery:bool)-
              RETURNING epoch
         )
         INSERT INTO eval_releases(epoch,owner) SELECT epoch,$1 FROM released
-    "#).bind(owner).bind(epoch).bind(recovery).execute(&mut *db).await?;
-    if result.rows_affected()==1{return Ok("ok");}
-    if recovery && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM eval_releases WHERE owner=$1 AND epoch=$2)").bind(owner).bind(epoch).fetch_one(&mut *db).await?{return Ok("already-released");}
+    "#,
+    )
+    .bind(owner)
+    .bind(epoch)
+    .bind(recovery)
+    .execute(&mut *db)
+    .await?;
+    if result.rows_affected() == 1 {
+        return Ok("ok");
+    }
+    if recovery
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM eval_releases WHERE owner=$1 AND epoch=$2)",
+        )
+        .bind(owner)
+        .bind(epoch)
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Ok("already-released");
+    }
     Ok("denied")
 }
