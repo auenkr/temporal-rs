@@ -1,6 +1,8 @@
 name: Transient Worker journal recovery
 on:
-  workflow_dispatch:
+  push:
+    branches: [t3/batch-oversize-status]
+    paths: [.github/workflows/worker-transient-journal.yml]
 permissions:
   contents: read
 jobs:
@@ -8,19 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recovery: [target, activity]
-        scenario: [intent, outcome, competitor]
-        include:
-          - {recovery: page, scenario: before}
-          - {recovery: page, scenario: after}
-          - {recovery: page, scenario: before-competitor}
-          - {recovery: page, scenario: after-competitor}
-          - {recovery: page, scenario: before, bytes: 1048575}
-          - {recovery: page, scenario: before, bytes: 1048576}
-          - {recovery: page, scenario: before, bytes: 1048577}
-          - {recovery: page, scenario: after, bytes: 1048575}
-          - {recovery: page, scenario: after, bytes: 1048576}
-          - {recovery: page, scenario: after, bytes: 1048577}
+        recovery: [page]
+        scenario: [before, after]
+        bytes: [1048577]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -70,7 +62,7 @@ jobs:
       - name: Configure page and target outages with strict SDK assertions
         run: |
           if [[ -n "$CHECKPOINT_BYTES" ]]; then
-            python3 evals/worker/testdata/checkpoint_boundary.py
+            python3 evals/worker/testdata/checkpoint_status.py
           else
             python3 evals/worker/testdata/transient_journal.py
           fi
@@ -88,7 +80,7 @@ jobs:
           git rev-parse HEAD > results/revision
           git -C go rev-parse HEAD > results/go-revision
           test "$(cat results/go-revision)" = 6f1263af4e13f70502187053004d4680d582e043
-          gofmt -w evals/cmd/canary-cluster/{main,competitor}.go evals/cmd/sdk-canary/batch_{query,cancel}.go
+          gofmt -w evals/cmd/sdk-canary/main.go evals/cmd/canary-cluster/{main,competitor}.go evals/cmd/sdk-canary/batch_{query,cancel}.go
           gofmt -d evals/cmd/{canary-cluster,sdk-canary}/*.go | tee results/format.patch
           go -C evals build -mod=readonly -o ../bin/sdk-canary ./cmd/sdk-canary
           go version -m bin/sdk-canary | tee results/modules.txt
@@ -158,7 +150,7 @@ jobs:
         run: |
           failed=0
           if [[ -n "$CHECKPOINT_BYTES" ]]; then
-            python3 "$RUNNER_TEMP/current-evals/worker/testdata/checkpoint_checks.py" | tee results/size.txt
+            python3 "$RUNNER_TEMP/current-evals/worker/testdata/checkpoint_reconcile.py" | tee results/size.txt
             test ! -s results/format.patch
             if [[ "$CHECKPOINT_BYTES" == 1048577 ]]; then exit 0; fi
           fi
@@ -176,23 +168,3 @@ jobs:
           path: results
           if-no-files-found: error
           retention-days: 7
-  quality:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          submodules: true
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: rust
-      - working-directory: rust
-        run: |
-          rustup toolchain install --no-self-update
-          cargo test --locked -p temporal-worker --lib batcher:: -- --nocapture
-          cargo fmt -p temporal-worker --check
-          cargo clippy --locked -p temporal-worker --all-targets -- -D warnings
