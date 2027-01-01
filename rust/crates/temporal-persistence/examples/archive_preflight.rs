@@ -29,7 +29,6 @@ struct Export {
     runs: Vec<Evidence>,
 }
 
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Evidence {
@@ -59,16 +58,36 @@ fn trusted(input: &Export) -> Result<Inventory> {
         if task.namespace_id != input.namespace_id
             || task.task_type() != TaskType::ArchivalArchiveExecution
             || task.workflow_id.is_empty()
-            || !task.workflow_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !task
+                .workflow_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             || task.run_id != Uuid::parse_str(&task.run_id)?.to_string()
             || task.version != last.version
             || last.event_type() != EventType::WorkflowExecutionTerminated
-            || history.events.iter().enumerate().any(|(i, e)| e.event_id != i as i64 + 1)
+            || history
+                .events
+                .iter()
+                .enumerate()
+                .any(|(i, e)| e.event_id != i as i64 + 1)
         {
             return Err("invalid live evidence".into());
         }
-        let prefix = format!("archive/{}/history/{}/{}/{}/", task.namespace_id, task.workflow_id, task.run_id, task.version);
-        if runs.insert(prefix, Run { shard: row.shard, task, history }).is_some() {
+        let prefix = format!(
+            "archive/{}/history/{}/{}/{}/",
+            task.namespace_id, task.workflow_id, task.run_id, task.version
+        );
+        if runs
+            .insert(
+                prefix,
+                Run {
+                    shard: row.shard,
+                    task,
+                    history,
+                },
+            )
+            .is_some()
+        {
             return Err("duplicate evidence".into());
         }
     }
@@ -80,7 +99,8 @@ fn trusted(input: &Export) -> Result<Inventory> {
 async fn check_sql(db: &mut PgConnection, namespace: Uuid, runs: &Inventory) -> Result<()> {
     let mut tx = db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx).await?;
+        .execute(&mut *tx)
+        .await?;
     let mut seen = BTreeSet::new();
     let rows = sqlx::query_as::<_, (i32, i64, String, Vec<u8>)>(
         "SELECT shard_id,task_id,data_encoding,data FROM history_scheduled_tasks WHERE category_id=5",
@@ -93,7 +113,10 @@ async fn check_sql(db: &mut PgConnection, namespace: Uuid, runs: &Inventory) -> 
         if Uuid::parse_str(&task.namespace_id)? != namespace {
             continue;
         }
-        let key = format!("archive/{}/history/{}/{}/{}/", task.namespace_id, task.workflow_id, task.run_id, task.version);
+        let key = format!(
+            "archive/{}/history/{}/{}/{}/",
+            task.namespace_id, task.workflow_id, task.run_id, task.version
+        );
         let run = runs.get(&key).ok_or("pending task missing from export")?;
         if run.task != task || run.shard != shard || task.task_id != id || !seen.insert(key) {
             return Err("changed or duplicate task".into());
@@ -120,9 +143,14 @@ async fn check_store(client: &Client, input: &Export, runs: &Inventory) -> Resul
     let mut listed = BTreeSet::new();
     let max: usize = runs.values().map(|run| run.history.events.len()).sum();
     loop {
-        let page = client.list_objects_v2().bucket("fixture")
+        let page = client
+            .list_objects_v2()
+            .bucket("fixture")
             .prefix(format!("archive/{}/history/", input.namespace_id))
-            .max_keys(1).set_continuation_token(token).send().await?;
+            .max_keys(1)
+            .set_continuation_token(token)
+            .send()
+            .await?;
         if page.contents().len() != 1 || !page.common_prefixes().is_empty() {
             return Err("incomplete listing".into());
         }
@@ -148,7 +176,12 @@ async fn check_store(client: &Client, input: &Export, runs: &Inventory) -> Resul
             if !listed.remove(&key) {
                 return Err("missing run or part".into());
             }
-            let response = client.get_object().bucket("fixture").key(key).send().await?;
+            let response = client
+                .get_object()
+                .bucket("fixture")
+                .key(key)
+                .send()
+                .await?;
             let bytes = response.body.collect().await?.into_bytes();
             let part: HistoryBlob = decode_archive(&bytes)?;
             let mut end = start;
@@ -192,7 +225,10 @@ async fn check_store(client: &Client, input: &Export, runs: &Inventory) -> Resul
 }
 
 async fn check() -> Result<()> {
-    let port: u16 = env::args().nth(1).ok_or("usage: archive_preflight <loopback-port> < export.json")?.parse()?;
+    let port: u16 = env::args()
+        .nth(1)
+        .ok_or("usage: archive_preflight <loopback-port> < export.json")?
+        .parse()?;
     let database = env::var("DBNAME")?;
     if !database.starts_with("archive_restart_") || port == 0 {
         return Err("requires isolated fixture".into());
@@ -200,16 +236,25 @@ async fn check() -> Result<()> {
     let input: Export = serde_json::from_reader(io::stdin().lock())?;
     let namespace = Uuid::parse_str(&input.namespace_id)?;
     let runs = trusted(&input)?;
-    let options = PgConnectOptions::new().host("127.0.0.1").port(5432)
-        .username("temporal").password(&env::var("SQL_PASSWORD")?)
-        .database(&database).ssl_mode(PgSslMode::Disable);
+    let options = PgConnectOptions::new()
+        .host("127.0.0.1")
+        .port(5432)
+        .username("temporal")
+        .password(&env::var("SQL_PASSWORD")?)
+        .database(&database)
+        .ssl_mode(PgSslMode::Disable);
     let mut db = PgConnection::connect_with(&options).await?;
     check_sql(&mut db, namespace, &runs).await?;
-    let config = Config::builder().behavior_version_latest()
+    let config = Config::builder()
+        .behavior_version_latest()
         .endpoint_url(format!("http://127.0.0.1:{port}"))
-        .region(Region::new("us-east-1")).force_path_style(true)
-        .credentials_provider(Credentials::new("fixture", "fixture", None, None, "fixture"))
-        .retry_config(RetryConfig::disabled()).build();
+        .region(Region::new("us-east-1"))
+        .force_path_style(true)
+        .credentials_provider(Credentials::new(
+            "fixture", "fixture", None, None, "fixture",
+        ))
+        .retry_config(RetryConfig::disabled())
+        .build();
     let count = check_store(&Client::from_conf(config), &input, &runs).await?;
     check_sql(&mut db, namespace, &runs).await?;
     println!("verified {} runs, {count} parts", runs.len());
