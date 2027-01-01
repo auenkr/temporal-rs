@@ -1,7 +1,5 @@
 name: History retention against disposable Admin
 on:
-  push:
-    branches: [t3/appointy-scanner-tree]
   workflow_dispatch:
     inputs:
       cron:
@@ -79,10 +77,79 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
-      - name: Compare isolated scanner owners and checkpoints
-        run: SCANNER_TREE=1 SCANNER_CLEANUP=1 bash evals/scripts/scanner-owner.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: scanner-owner
-          path: ${{ runner.temp }}/retention
+      - name: Build the isolated retention client
+        shell: bash
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          if [[ "$RETENTION_POLLER" == 1 ]]; then
+            cargo test --locked -p temporal-server --features worker-batch --lib history_inventory_tests
+          fi
+          if [[ "$RETENTION_HISTORY" == rust || "$RETENTION_FRONTEND" == rust ]]; then
+            cargo build --locked -p temporal-server
+          fi
+          target=history_retention_live
+          package=(-p temporal-worker)
+          if [[ "$RETENTION_SERVER" == 1 ]]; then
+            target=retention_startup
+            package=(-p temporal-server --features worker-batch)
+          fi
+          cargo test --locked "${package[@]}" --test "$target" --no-run --message-format=json > "$RUNNER_TEMP/build.json" || {
+            jq -r 'select(.reason=="compiler-message") | .message.rendered' "$RUNNER_TEMP/build.json"
+            exit 1
+          }
+          exe=$(jq -ser --arg target "$target" '[.[] | select(.target.name==$target and .executable!=null) | .executable] | last' "$RUNNER_TEMP/build.json")
+          test -x "$exe"
+          echo "RETENTION_TEST=$exe" >> "$GITHUB_ENV"
+      - name: Provision pinned Go services on disposable PostgreSQL
+        working-directory: go
+        run: |
+          test "$(git rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          if [[ "$RETENTION_POLLER" == 1 ]]; then
+            db=temporal_history_inventory_eval
+            "$SQL_TOOL" --db "$db" create
+            "$SQL_TOOL" --db "$db" setup-schema -v 0.0
+            "$SQL_TOOL" --db "$db" update-schema -d "$PWD/schema/postgresql/v12/temporal/versioned"
+          fi
+      - name: Verify retention through a scoped poller or direct client
+        working-directory: evals
+        shell: bash
+        run: |
+          fixture="$PWD/worker/testdata/history_retention_live_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/cmd/evals/retention_live_test.go" "$fixture" > "$RUNNER_TEMP/overlay.json"
+          go test -mod=mod -overlay="$RUNNER_TEMP/overlay.json" -count=1 -timeout=5m -v -run '^TestHistoryRetentionLive$' ./cmd/evals | tee "$RUNNER_TEMP/live.log"
+          grep -F -- '--- PASS: TestHistoryRetentionLive' "$RUNNER_TEMP/live.log"
+          if [[ "$RETENTION_SERVER" == 1 ]]; then
+            passes=2
+            if [[ "$RETENTION_CRON" == 1 ]]; then
+              passes=3
+              test "$(grep -c 'scheduled retention pass=' "$RUNNER_TEMP/live.log")" = 3
+            fi
+            test "$(grep -c 'verified scoped pass=' "$RUNNER_TEMP/live.log")" = "$passes"
+            test "$(grep -c 'verified persisted seed namespace=' "$RUNNER_TEMP/live.log")" = 2
+            test "$(grep -c 'outside inventory=1/1' "$RUNNER_TEMP/live.log")" = "$passes"
+            test "$(grep -c 'verified injected Worker shutdown' "$RUNNER_TEMP/live.log")" = 1
+            test "$(grep -c "history $RETENTION_HISTORY pid=" "$RUNNER_TEMP/live.log")" = "$((passes+1))"
+            test "$(grep -c "frontend $RETENTION_FRONTEND pid=" "$RUNNER_TEMP/live.log")" = "$((passes+1))"
+          elif [[ "$RETENTION_POLLER" == 1 ]]; then
+            test "$(grep -c 'verified scoped pass=' "$RUNNER_TEMP/live.log")" = 3
+            if [[ "$RETENTION_PERSISTED" == 1 ]]; then
+              test "$(grep -c 'verified persisted age run=' "$RUNNER_TEMP/live.log")" = 2
+              test "$(grep -c 'young inventory=1/1' "$RUNNER_TEMP/live.log")" = 3
+            fi
+            test "$(grep -c "history $RETENTION_HISTORY pid=" "$RUNNER_TEMP/live.log")" = 4
+            test "$(grep -c "frontend $RETENTION_FRONTEND pid=" "$RUNNER_TEMP/live.log")" = 4
+          else
+            test "$(grep -c 'verified Admin response' "$RUNNER_TEMP/live.log")" = 2
+            test "$(grep -c "history $RETENTION_HISTORY pid=" "$RUNNER_TEMP/live.log")" = 3
+            test "$(grep -c "frontend $RETENTION_FRONTEND pid=" "$RUNNER_TEMP/live.log")" = 3
+          fi
+          gofmt -d "$fixture"
+          cd ../rust
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-worker/src/{global.rs,scanner/history.rs}
+          rustfmt --edition 2024 --check crates/temporal-worker/tests/history_retention_live.rs
+          rustfmt --edition 2024 --check crates/temporal-server/tests/retention_startup.rs
+          rustfmt --edition 2024 --check --config skip_children=true crates/temporal-server/src/services/worker.rs crates/temporal-worker/src/scanner/history/retention.rs
