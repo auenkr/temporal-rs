@@ -88,6 +88,7 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		}
 	}
 	var lease, ack int64
+	gapRows := int64(2)
 	durable := func(stage string, gap bool) error {
 		var data []byte
 		var rows, current int64
@@ -102,7 +103,7 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		if swapHistory != nil && lease != 0 && current != lease {
 			return fmt.Errorf("fixed Matching lease changed from %d to %d", lease, current)
 		}
-		if info.TaskType != kind || len(info.Subqueues) == 0 || info.Subqueues[0].AckLevel != info.AckLevel || info.AckLevel < ack || current < lease || stage == "reloaded" && current <= lease || gap && (info.AckLevel >= ids[0] || rows != 2) {
+		if info.TaskType != kind || len(info.Subqueues) == 0 || info.Subqueues[0].AckLevel != info.AckLevel || info.AckLevel < ack || current < lease || stage == "reloaded" && current <= lease || gap && (info.AckLevel >= ids[0] || rows != gapRows) {
 			return fmt.Errorf("unexpected child checkpoint at %s", stage)
 		}
 		if stage == "flushed" && (current != lease || info.AckLevel < ids[1] || info.ApproximateBacklogCount != 0 || info.Subqueues[0].ApproximateBacklogCount != 0) {
@@ -230,8 +231,56 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 				break
 			}
 		}
-		hints, err := awaitMultipart(ctx, ns, impl, q.Name, apis, kind, 2, identities, false)
-		if err != nil || hints != [2]int64{0, 2} {
+		if stage == "history" {
+			// A replacement may redispatch uncheckpointed transfer tasks.
+			// Count physical copies separately from user-visible delivery.
+			if err := awaitRestoreFor(ctx, 30*time.Second, "Gap transfer copies verified", func(call context.Context) error {
+				rows, err := db.Query(call, `SELECT task_id,data FROM tasks WHERE substring(task_queue_id FROM 17)=$1::bytea ORDER BY task_id`, append([]byte(child), byte(kind)))
+				if err != nil {
+					return err
+				}
+				defer rows.Close()
+				var copies [2]int64
+				for rows.Next() {
+					var id int64
+					var data []byte
+					if err := rows.Scan(&id, &data); err != nil {
+						return err
+					}
+					var task pb.AllocatedTaskInfo
+					if err := proto.Unmarshal(data, &task); err != nil {
+						return err
+					}
+					i := 0
+					if task.GetData().GetRunId() == runs[1].RunId {
+						i = 1
+					}
+					if task.TaskId != id || task.GetData().GetRunId() != runs[i].RunId || task.GetData().GetWorkflowId() != runs[i].WorkflowId || task.GetData().GetScheduledEventId() != 5 || copies[i] == 0 && ids[i] != id {
+						return fmt.Errorf("unexpected transfer %v", task.GetData())
+					}
+					copies[i]++
+				}
+				if err := rows.Err(); err != nil {
+					return err
+				}
+				gapRows = copies[0] + copies[1]
+				if copies[0] == 0 || copies[1] == 0 || copies[0] > 2 || copies[1] > 2 {
+					return fmt.Errorf("unexpected transfer counts %v", copies)
+				}
+				for _, api := range apis {
+					s, err := readQueueSnapshot(call, api, ns, q.Name, kind)
+					if err != nil || !s.matches(gapRows, identities) {
+						return fmt.Errorf("copies %v snapshot %+v: %v", copies, s, err)
+					}
+				}
+				fmt.Printf("Gap physical copies %v\n", copies)
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		hints, err := awaitMultipart(ctx, ns, impl, q.Name, apis, kind, gapRows, identities, false)
+		if err != nil || hints != [2]int64{0, gapRows} {
 			return fmt.Errorf("%s gap hints=%v: %v", stage, hints, err)
 		}
 		if err := durable(stage, true); err != nil {
