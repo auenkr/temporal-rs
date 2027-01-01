@@ -278,3 +278,39 @@ admission requirement alone refused the handoff. After release the new ID
 appeared as an eighth open run. All four cases retained exactly four
 cancellations, zero replacements and both exclusions. No new run was
 canceled. These observations provide no atomic snapshot guarantee.
+
+## Go-source lag-replace checkpoint follow-up
+
+The [original miss](https://github.com/auenkr/temporal-rs/actions/runs/53075812815/job/164353811680)
+recorded page two with four saved and four visible in `partial.json`. After
+reap the running batch still reported four successes but five cancellations
+were visible. The outer SDK poll retried the irreversible step until its
+next count check timed out, obscuring the original disagreement. The evidence
+cannot distinguish an already submitted RPC from a fifth submission before
+process exit.
+
+Only the disposable `gggg` / `lag-replace` SDK request now asks for 0.085
+operations per second instead of 1.34. With one processor the nominal gap
+between operations grows from 0.75 to 11.76 seconds, leaving time for the
+periodic heartbeat, indexing and process stop. The fourth operation costs
+roughly 33 extra seconds to reach. The SDK cancels the outer observation
+poll when it requests the kill. Nested waits and service calls retain their
+original context. A failed stop or fence check now ends that trial with its
+original error. No membership mutation is retried by the outer loop.
+
+[Focused run 53078414613](https://github.com/auenkr/temporal-rs/actions/runs/53078414613)
+at `4759350f98cc492446f3b7127553b49bcf32bdde` passed **5/5 independent jobs
+on attempt one**. The temporary matrix repeated the planned handoff workflow
+with `go-source`, `lag-replace`, `batch-journal` and `ecs-loopback-eval`
+for both the Rust server and supervisor example. Go remained pinned at
+`6f1263af4e13f70502187053004d4680d582e043`. Every trial verified attempt one,
+page two, 4 saved, 4 visible, 0 errors, 11 selected, 7 remaining, 2 exclusions,
+confirmed source reap and zero replacement Workers. Three visibility writers
+blocked in each trial. The guard refused the closed original run despite stale
+visibility. After release the index showed 12 rows within 43–64 ms.
+
+This is a paced refusal test. Stock Go has no atomic pause at page completion.
+Scheduling stalls, delayed visibility or in-flight requests can still miss the
+window. Keep the exact checks and external fence. For integration take the
+final net diff above `15377347e`, excluding the temporary repeat workflow.
+The retained manual workflow and runtime defaults are unchanged.
