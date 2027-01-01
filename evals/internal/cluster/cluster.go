@@ -80,6 +80,8 @@ type Cluster struct {
 	DropSchedulerReply     bool
 	LoseStartResponse      bool
 	SchedulerGrantDir      string
+	SchedulerGrantPostgres bool
+	SchedulerClaimPhase    string
 	BlockSchedulerDispatch bool
 	SchedulerQueueProbe    string
 	UnavailableCompletion  string
@@ -199,6 +201,8 @@ func (c *Cluster) launch(service string) error {
 		cmd.Env = append(append([]string{}, cmd.Env...), "MATCHING_RECEIPTS="+dir)
 	}
 	if service == "matching" && (os.Getenv("EVALS_SCENARIO") == "matching_nexus_hosts" ||
+		(os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("MATCHING_POLL_METRICS") == "true" &&
+			(os.Getenv("EVALS_SCENARIO") == "matching_polls" || os.Getenv("EVALS_SCENARIO") == "matching_hosts" || os.Getenv("EVALS_SCENARIO") == "matching_eviction")) ||
 		os.Getenv("EVALS_SCENARIO") == "matching_describe" ||
 		(os.Getenv("EVALS_SCENARIO") == "matching_cancel_fanout" && os.Getenv("MATCHING_CANCEL_FORWARD") == "true")) {
 		address := "127.0.0.1:9097"
@@ -220,8 +224,17 @@ func (c *Cluster) launch(service string) error {
 	if service == "history" && c.BlockSchedulerDispatch {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
 	}
-	if service == "history" && impl == Rust && c.SchedulerGrantDir != "" {
+	if service == "history" && impl == Rust && c.SchedulerGrantPostgres {
+		if c.SchedulerGrantDir != "" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_rust_history" {
+			return fmt.Errorf("PostgreSQL claim requires a clean Actions candidate")
+		}
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_CLAIM_POSTGRES=1", "EVALS_CLAIM_PHASE="+c.SchedulerClaimPhase)
+		if os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1" {
+			cmd.Env = append(cmd.Env, "EVALS_CLAIM_COMMITTED=1")
+		}
+	} else if service == "history" && impl == Rust && c.SchedulerGrantDir != "" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_GRANT_DIR="+c.SchedulerGrantDir)
+		cmd.Env = append(cmd.Env, "EVALS_CLAIM_PHASE="+c.SchedulerClaimPhase)
 	}
 	if service == "history" && c.SchedulerQueueProbe != "" && os.Getenv("EVALS_SCENARIO") == "scheduler_predispatch" {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_SCHEDULER_QUEUE="+c.SchedulerQueueProbe)
@@ -637,6 +650,24 @@ func (c *Cluster) SchedulerReplyDropped(request, workflow, run string) bool {
 	return err == nil && strings.Contains(string(data), "scheduler dropped reply "+request+" "+workflow+" "+run+"\n")
 }
 
+func (c *Cluster) RecoveredAttemptTime(request string, attempt int64) (time.Time, error) {
+	data, err := os.ReadFile(c.processes["history"].logPath)
+	if err != nil {
+		return time.Time{}, err
+	}
+	prefix := fmt.Sprintf("scheduler recovery attempt %s %d ", request, attempt)
+	for _, line := range strings.Split(string(data), "\n") {
+		if stamp, ok := strings.CutPrefix(line, prefix); ok {
+			var micros int64
+			if _, err := fmt.Sscan(stamp, &micros); err != nil {
+				return time.Time{}, err
+			}
+			return time.UnixMicro(micros).UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("missing recovered attempt %d for %s", attempt, request)
+}
+
 func (c *Cluster) RetryTransfer(root, request, run string, losses int) (int64, error) {
 	data, err := os.ReadFile(c.processes["history"].logPath)
 	if err != nil {
@@ -754,6 +785,10 @@ func (c *Cluster) StartMatchingReplacement(ctx context.Context, impl string, pre
 	if err := c.StartService(ctx, "matching"); err != nil {
 		return err
 	}
+	return c.verifyMatchingReplacement(impl, previous)
+}
+
+func (c *Cluster) verifyMatchingReplacement(impl string, previous int) error {
 	pid := c.PIDs()["matching"]
 	actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
 	if err != nil {
@@ -903,4 +938,19 @@ func (c *Cluster) MatchingFIFO(queue string) ([]string, error) {
 		}
 	}
 	return events, err
+}
+
+// SwapResetHistory scopes the rollback setting to the new History process.
+func (c *Cluster) SwapResetHistory(ctx context.Context, impl, name string) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("EVALS_RESET_CONFIG_SWAP") != "true" {
+		return fmt.Errorf("reset config replacement requires the isolated Actions fixture")
+	}
+	path, err := filepath.Abs(name)
+	if err != nil {
+		return err
+	}
+	previous := c.cfg.Env
+	defer func() { c.cfg.Env = previous }()
+	c.cfg.Env = append(append([]string{}, previous...), "DYNAMIC_CONFIG_FILE_PATH="+path)
+	return c.SwapHistory(ctx, impl)
 }

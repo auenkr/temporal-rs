@@ -413,3 +413,590 @@ five ordered signals in seven events, preserved both controls and passed
 duplicate import and offline continuity checks. The diagnostic remains
 read-only. This covers standby process replacement between acknowledged
 staging and commit, excluding namespace failover and concurrent owners.
+
+## Namespace failover before suffix commit
+
+[Actions 53026022625](https://github.com/auenkr/temporal-rs/actions/runs/53026022625)
+at `84855bab6` passed all four Go/Rust History pairings with
+`reader_failover=true`. The disposable fixture changed the namespace owner
+from active (version 1) to standby (version 2) after staging the suffix
+and before commit. Both clusters reported the same namespace ID and new
+owner. With XDC forwarding disabled, the former owner returned the expected
+NamespaceNotActive detail for a write to the real execution. Rust targets
+also rejected a conflicting physical branch. The original two events
+remained visible until commit.
+
+The new owner committed through event 4 while stream delivery was held.
+After release the forward reader passed task 1048614 and both histories
+matched through event 6. The new owner's fifth signal produced event 7
+at version 2 and replicated back to the former owner. Each signal request
+was issued twice with the same ID. Both clusters had exactly the five
+ordered signals. Repeat Admin import preserved checked row versions and
+both offline continuity checks passed.
+
+This exercises one planned ownership change with a bounded stalled stream.
+The conflicting-branch check is Rust-only. Reverse delivery was verified
+by local history equality, without measuring a reverse reader checkpoint.
+No service, forwarding guard or offline diagnostic change was needed.
+
+## Durable reverse progress across cold restart
+
+[Actions 53027381381](https://github.com/auenkr/temporal-rs/actions/runs/53027381381)
+at `1a9d38b82` passed all four History combinations with
+`reader_reverse=true`. Read the promoted cluster's persisted shard 1,
+queue 3, reader `1<<32|1` and validate the durable minimum across scopes.
+Event 7 had task 1048593 and the first persisted next was 1048594.
+
+With the former owner's History process stopped, two more version-2
+signals created tasks 1048596 and 1048599 for events 8 and 9. Restarting
+the sender alone preserved progress without passing the first pending
+task. After receiver restart all four jobs reached next 2097152. The
+check requires passing the last task, independent of the size of the
+task ID jump. Exact history comparisons and unchanged prefix node xmin
+independently ruled out skipped events and duplicate persisted history.
+
+Both clusters ended with nine events and seven ordered signals despite
+each signal request being issued twice. The former owner still rejected
+local writes. Repeat import preserved the checked records and the offline
+diagnostic remained read-only. This covers same-binary History restarts
+with persistent PostgreSQL. It does not count transport retransmissions
+or test simultaneous database loss.
+
+## Lost reverse acknowledgment after namespace promotion
+
+[Actions 53028686935](https://github.com/auenkr/temporal-rs/actions/runs/53028686935)
+at `fff04be76` passed all four Go/Rust History pairings with
+`reader_ack_loss=true`. The disposable reverse relay withheld ACK 1048594
+for task 1048593 on stream 1. Before closing that stream, the fixture
+confirmed that the sender's persisted reader had not passed the task and
+that the former owner had already committed through event 7.
+
+Stream 2 delivered the same task ID, priority and protobuf History task
+attributes. The replacement ACK and persisted next both reached 1048594.
+Execution, current pointer, tree and six node row versions on the receiver
+were identical across retransmission. The later cold restart with two
+pending tasks still reached 2097152, with exactly seven ordered signals in
+nine events. The former owner rejected local writes and duplicate Admin
+import preserved the checked records.
+
+This verifies one lost covering ACK followed by reconnect and a separate
+restart. It does not measure repeated loss or external worker effects.
+The offline diagnostic and service implementations were unchanged.
+
+## Two lost reverse ACKs and observable Worker effects
+
+[Actions 53029951630](https://github.com/auenkr/temporal-rs/actions/runs/53029951630)
+at `2c763ac1e` passed all four Go/Rust History pairings with
+`reader_effect=true`. The relay dropped ACK 1048594 on streams 1 and 2.
+The same task ID, priority and History attributes appeared on three streams.
+Stream 3 restored durable progress without rewriting receiver rows.
+Both later pending tasks survived restart. The former owner rejected
+local writes and both histories matched through all seven signals.
+
+After recovery and Admin replay, an isolated Go SDK Worker consumed the
+seven signals on the promoted cluster. Each local activity appended to a
+synced file and atomically claimed a file keyed by run ID and operation.
+The control appended once and produced one claim. A second activity failed
+deliberately after writing on attempt 1, then succeeded on attempt 2.
+It appended twice while the claim retained the first value. Both clusters
+recorded two local activity markers and one workflow completion. SDK replay
+left the exact three-line log and both original claims intact.
+
+The retry caused the additional append. Transport retransmission alone
+produced no duplicate published events. The Worker started after recovery,
+so this does not cover in-flight activity handoff or remote side effects.
+The fixture uses disposable runner storage. No service changes were needed.
+
+## In-flight activity across promotion and repeated completion ACK loss
+
+[Actions 53033433657](https://github.com/auenkr/temporal-rs/actions/runs/53033433657)
+at `c6ea71c65` passed all four History pairings with `reader_inflight=true`.
+An additional shard-1 workflow used real activity polling and completion
+RPCs. Both databases held the started attempt and heartbeat before namespace
+promotion. The poller recorded an effect and reported failure through the
+new owner using the original token. Attempt 2 retained the heartbeat.
+Attempt 1 completion returned NotFound while attempt 2 was running. Both
+tokens returned NotFound after completion retransmission.
+
+The relay dropped two ACKs covering the actual completion task. Three
+deliveries left the receiver's row versions unchanged. Both histories
+retained eight events with one version-2 completion for schedule 5,
+attempt 2 and the expected result, followed by one workflow task schedule.
+The fixture checked again after restart. The two attempts appended twice
+but the run/activity key kept only attempt 1's claim. The separate SDK
+Worker control and replay passed too. Effects are synced runner files.
+
+**Timing remains different.** Both promoted Go owners started the retry
+about 34.995 seconds before its scheduled time. Both promoted Rust owners
+started about 7 ms after it. See history-activity-inactive.md for earlier
+observations of stale transfer dispatch with default stamps. This fixture
+does not establish the cause or require equal retry timing.
+
+The first probe assumed three nodes. Both implementations persisted nodes
+1, 3, 4 and 6. The second probe encountered an empty poll on promotion.
+The final fixture requires the exact four boundaries and permits up to
+three polls within 90 seconds, validating the first actual delivery.
+
+## Why the promoted owner can start attempt 2 early
+
+[Actions 53034914592](https://github.com/auenkr/temporal-rs/actions/runs/53034914592)
+at `632d2b580` isolated dispatch with `reader_timing=true`. All four
+disposable jobs used Go on the original owner and Go Matching on both
+sides. Only promoted History and system.enableActivityRetryStampIncrement
+varied. Matching was left unpolled until an eligible task was persisted.
+
+| Promoted History | Retry stamp | Matching before failure | Eligible creation vs due | Start vs due |
+|---|---:|---|---:|---:|
+| Go | 0 | stamp 0 | −36.898 s | −34.868 s |
+| Rust | 0 | none | +23 ms | +357 ms |
+| Go | 1 | stamp 0 | +3 ms | +438 ms |
+| Rust | 1 | none | +271 ms | +872 ms |
+
+The runner bracketed PostgreSQL clock samples and the failure RPC. In
+every job the stored schedule minus 35 seconds fell inside the RPC window.
+Exactly one attempt-2 retry timer matched the activity and stamp, with
+visibility 74–541 microseconds after the schedule. Poll responses carried
+the same schedule. The roughly 35-second difference came from dispatch.
+
+With default stamps Go Matching already had the same queue entry about
+1.90 seconds before failure, while attempt 1 was started. Once failure
+cleared the started state, the entry still matched scheduled event 5
+and stamp 0. It could start attempt 2 before the timer fired. The Go
+increment control also had that old entry, but attempt 2 required stamp
+1 and started only after a new entry appeared. Task IDs are partition
+local. Compare creation time and stamp as well as the ID.
+
+Pinned Go transfer_queue_active_task_executor.go processActivityTask
+checks stamp, pause, session binding and version without requiring an
+empty started ID. Its pushActivity passes scheduled event and stamp to
+Matching. recordactivitytaskstarted checks started state and stamp when
+the poll is served. Rust engine/activity.rs prepare_activity_transfer
+also requires an empty started ID before dispatch. Both Rust trials
+showed no prior matching entry. This explains the observed path without
+establishing which transfer queue pass ran. Earlier races documented in
+history-activity-inactive.md can still produce early starts on either side.
+
+Keep the Rust started-state guard and timer checks. Do not manufacture
+an early retry to match one scheduling race. Mixed deployments cannot
+assume default backoff prevents every early start around promotion.
+Incrementing stamps on the failure-handling owner invalidated the old
+task in this control. No production setting or service code changed.
+All four jobs preserved stale completion rejection, single committed
+completion and the keyed effect across repeated reverse ACK loss.
+
+## Mixed History promotion with a queued transfer
+
+Use history-tiered-ack.yml with reader_queued_swap=true. The default
+runs both directions sequentially. Select initial_sender=rust or go for
+one direction. These disposable namespace promotions keep Go Matching
+and Frontend fixed. Before failure the probe requires a durable stamp-0
+Matching entry for the started activity. It reuses an existing transfer
+or adds one through standby Matching to reproduce the race. In this mode
+created_offset describes the stale entry. Polling begins immediately
+after checking persistence, without waiting for the new transfer.
+
+| History promotion | Stale creation vs due | Timer vs due | Attempt 2 start vs due | Delivery vs due |
+| --- | ---: | ---: | ---: | ---: |
+| [Go → Rust](https://github.com/auenkr/temporal-rs/actions/runs/53036329970/job/164224787609) | −35.044 s | +104 µs | +5.583 ms | +13.156 ms |
+| [Rust → Go](https://github.com/auenkr/temporal-rs/actions/runs/53038256347) | −37.159 s | +686 µs | +3.278 ms | +9.172 ms |
+
+Both persisted the failure RPC time plus 35 seconds and one retry timer
+for event 5, attempt 2, stamp 1. Database clocks fell within the runner
+sample window. The initial Rust → Go job also met timing but hit a refused
+History connection in the later ownership probe. After reverse restart,
+wait for a successful former-owner history read before requiring the
+typed NamespaceNotActive rejection. A durable checkpoint alone cannot
+prove Frontend has reconnected.
+
+For this handoff, enable system.enableActivityRetryStampIncrement on
+both potential owners before failure. Confirm replicated started state
+and heartbeat, fence the former owner, and check the new stamp and timer
+before relying on backoff. Retain worker idempotency keyed by run and
+activity across attempts. Both workers recorded a call, while the keyed
+effect occurred once. Stale tokens were rejected and both histories
+retained one completion after repeated reverse ACK loss and restart.
+This covers sequential promotion with Go Matching only. It does not
+establish concurrent ownership safety or exactly-once external effects.
+Service defaults and Rust timing checks remain unchanged.
+
+## Offline retry stamp prerequisite
+
+Before handing off retryable activities, use the existing reader snapshot
+plus separate, current file-based dynamic configuration exports from the
+source and destination History owners, in that order.
+
+```sh
+evals reader-readiness --retry-stamps source.yaml destination.yaml < snapshot.json
+```
+
+Check the exit status. The reader JSON array on stdout is unchanged.
+Stderr identifies each owner and system.enableActivityRetryStampIncrement.
+The combined check exits zero only for caught-up readers and two enabled
+settings. Reader lag still blocks even if both owners enable increments.
+Without the flag the command still checks readers alone.
+
+Use one global YAML boolean in each export, for example
+
+```yaml
+system.enableActivityRetryStampIncrement:
+  - value: true
+```
+
+An absent key in a valid mapping uses the unsafe false default. Explicit
+false is also unsafe. An unreadable file, empty export, invalid YAML,
+multiple documents, duplicate settings, competing entries, constrained
+values and quoted booleans give unknown status and block the handoff.
+Supply fresh exports and resolve ambiguity before proceeding. Empty
+constraints and lowercase keys are supported. The check reads files
+only and does not apply settings or verify that a process loaded them.
+Confirm both owners have the intended effective configuration before
+failure. Continue to require heartbeat continuity, ownership fencing,
+deadline checks and idempotent worker effects.
+
+For focused verification use history-readiness.yml with offline_stamps=true.
+The shared absent, disabled, enabled and lowercase global fixtures exercise
+pinned Go and Rust dynamic configuration collections without starting any
+services. Reader tests also cover missing files, mixed settings, ambiguous
+exports, unchanged stdout and lag.
+
+[Actions 53039533558](https://github.com/auenkr/temporal-rs/actions/runs/53039533558) passed both Go tests and the Rust fixture test at e26384689. Both live jobs were skipped.
+
+## Reader check before sequential activity handoff
+
+At eb188ee03, [Actions 53040448258](https://github.com/auenkr/temporal-rs/actions/runs/53040448258)
+passed all three sequential jobs. Use history-tiered-ack.yml with
+reader_queued_swap=true and initial_sender=both for the negative control
+and both mixed directions. Selecting one sender skips the control.
+
+The fixture passes the caught-up snapshot to the same --retry-stamps
+command before continuity verification and activity setup. It uses each
+cluster's last DYNAMIC_CONFIG_FILE_PATH assignment so a standby override
+takes precedence. This check runs once outside the reader wait. The
+Go control enabled only the source and omitted the destination key.
+It exited with the expected unsafe default-false diagnostic before
+beginHandoff or namespace promotion. No unsafe swap was attempted.
+
+Both mixed jobs accepted separate enabled exports. That establishes file
+contents only. Independent runtime evidence came from the promoted owner
+handling failure with a durable stamp-0 Matching task already present.
+
+| Handoff | Retry timer minus due | Attempt 2 start minus due | Delivery minus due |
+| --- | ---: | ---: | ---: |
+| Go → Rust | +913 µs | +7.398 ms | +17.214 ms |
+| Rust → Go | +479 µs | +2.924 ms | +9.942 ms |
+
+Each promoted implementation persisted stamp 1 and one retry timer for
+the 35-second deadline. Both rejected stale tokens and retained one
+committed completion and one keyed effect across two worker calls.
+This observes the failure-handling owner in each direction. It cannot
+attest to later config reloads or replace continuity and fencing checks.
+The fixture cutoff of 1 only tests reader presence and progress. Supply
+independent cutover boundaries when using the offline command.
+
+## Rollback while attempt 2 is pending
+
+Use history-activity-failover-start.yml with probe=rollback. This selects
+only the two sequential mixed History jobs with Go Matching and incrementing
+stamps on both owners. [Actions 53043484509](https://github.com/auenkr/temporal-rs/actions/runs/53043484509)
+passed at acf08f3c4. The earlier build stopped at vet before any handoff.
+
+The original owner started and heartbeated attempt 1. After namespace
+promotion to version 2, the temporary owner failed that token with a
+stamp-0 task in its Matching queue. Both databases had to agree on the
+pending attempt, heartbeat payload, failure, stamp 1 and 35-second retry
+deadline before and after rollback. Each move required namespace agreement
+and rejection by the displaced owner on all four shards before proceeding.
+
+| History sequence | Time left at version 11 | Start after due | Delivery after due |
+| --- | ---: | ---: | ---: |
+| Go → Rust → Go | 32.863 s | 2.670 ms | 6.264 ms |
+| Rust → Go → Rust | 33.899 s | 6.515 ms | 13.386 ms |
+
+The original owner returned the heartbeat on attempt 2, rejected the old
+completion while running and rejected both tokens after completion. Both
+histories agreed on one version-11 completion. Two worker calls produced
+one claim keyed by run and activity. The stale queue timestamp belongs to
+the temporary owner's Matching service. It does not establish that the
+returning owner had a stale task in its own queue. This probe uses fixed
+fixture settings and does not exercise concurrent owners or live reload.
+
+### Fixed Rust Matching during rollback
+
+Select `probe=rollback` and `rollback_matching=rust` in the same workflow.
+The default remains Go. [Actions 53044694467](https://github.com/auenkr/temporal-rs/actions/runs/53044694467)
+at `64318913f` ran only the following two cases sequentially. Both clusters
+launched Rust Matching once per case without a restart or crash injection.
+
+| History sequence | Peer mode | Time left at version 11 | Start after due | Delivery after due |
+| --- | --- | ---: | ---: | ---: |
+| Go → Rust → Go | matching_both | 32.859 s | 4.503 ms | 12.878 ms |
+| Rust → Go → Rust | both_matching | 32.913 s | 8.462 ms | 14.938 ms |
+
+Both preserved the 35-second deadline and heartbeat across rollback.
+The stamp-1 retry timer was within 1 ms of the persisted deadline. Both
+rejected the superseded completion while attempt 2 ran and rejected both
+tokens after completion. Each pair of histories agreed on one completion,
+and two worker calls retained one keyed claim. These observations cover
+incrementing stamps and the temporary owner's stale queue only.
+
+### Retry deadline during a History outage
+
+Run `history-activity-failover-start.yml` with `probe=rollback`,
+`rollback_matching=rust` and `rollback_overdue=true`. The outage is opt-in.
+[Actions 53045793030](https://github.com/auenkr/temporal-rs/actions/runs/53045793030)
+passed both directions sequentially at `15848dd60` with stable Rust Matching.
+
+The namespace still named the temporary owner at version 2. Its isolated
+History process had exited more than 34 seconds before the deadline.
+Two seconds after expiry its database still held the unstarted stamp-1
+retry with the original deadline. The original History owner still rejected
+a same-shard write. Only then did the fixture request rollback. Both clusters
+observed version 11 before the former owner restarted as passive.
+
+| History sequence | Final ownership check after due | Delivery after due |
+| --- | ---: | ---: |
+| Go → Rust → Go | 6.065 s | 6.074 s |
+| Rust → Go → Rust | 5.106 s | 5.119 s |
+
+Polling began after all four shard checks and a second comparison of pending
+state. These offsets include the intentional wait and ownership checks, so
+they cannot establish timer dispatch latency. Both deliveries carried the
+original heartbeat. Both runs rejected stale completions, converged on one
+version-11 completion and retained one keyed effect across two worker calls.
+
+### Retry and schedule-to-close both expire during rollback
+
+Use `probe=rollback`, `rollback_matching=rust`, `rollback_expired=true`
+in `history-activity-failover-start.yml`. This implies the overdue outage.
+The first attempt fails before the 55-second schedule-to-close budget
+expires, leaving room for a 35-second retry. Compute the outer deadline
+from persisted FirstScheduledTime, not the rescheduled attempt timestamp.
+Keep temporary History stopped through both deadlines and wait two more
+seconds before requesting version 11. Matching stays up on both clusters.
+
+[Actions 53048153780](https://github.com/auenkr/temporal-rs/actions/runs/53048153780)
+passed at `5e3ffa75d`. Returning Go History recorded the terminal timeout
+3.058 seconds after the outer deadline and returning Rust History did so
+2.390 seconds after it. Both histories converged on seven events including
+event 6 ScheduleToClose with retry state Timeout, scheduled ID 5, no started
+ID, the last heartbeat and the original failure cause. Event 7 scheduled
+the workflow task. Both rejected the stale completion with NotFound.
+
+The returning owner delivered no activity token over an eight-second poll
+window. Only the initial worker call and keyed claim existed. The first
+run exposed a fixture issue when an empty poll left too little time for
+another Frontend RPC. Use the existing two-second RPC margin beyond the
+observation window. No service change was needed.
+
+### Cancellation committed during backoff before rollback
+
+Use `probe=rollback`, `rollback_cancel=true` and `rollback_matching=rust`
+in `history-activity-failover-start.yml`. Leave both outage options off.
+[Actions 53049496654](https://github.com/auenkr/temporal-rs/actions/runs/53049496654)
+passed both mixed directions at `bfb001ddc` with stable Rust Matching and
+incrementing retry stamps. The version-2 owner failed the first attempt,
+waited for the pending retry to replicate, then handled a workflow command
+to cancel scheduled event 5. The workflow stayed open.
+
+Pinned Go's handleCommandRequestCancelActivity cancels immediately when
+the started ID is empty. Both implementations recorded cancel request 10
+linked to workflow task completion 9, cancellation 11 with started ID 0,
+request ID 10, worker identity and `ACTIVITY_ID_NOT_STARTED` details, then
+workflow task scheduled 12. The complete history replicated before rollback
+and remained identical on both clusters after the original retry deadline.
+
+Go → Rust → Go returned ownership with 30.802 seconds remaining and
+finished checks 9.015 seconds past due. Rust → Go → Rust returned with
+32.853 seconds remaining and finished 9.047 seconds past due. The original
+token returned NotFound on both sides of rollback. Polling the returning
+owner through at least eight seconds past due yielded no late task. Only
+the initial call and keyed claim remained, with zero activity completions.
+
+### Running activity cancellation across promotion and restart
+
+Use `probe=rollback`, `running_cancel=true` and `rollback_matching=rust`
+in `history-activity-failover-start.yml`, leaving outage and backoff
+cancellation options off. This case uses the shared ownership fixture for
+one promotion, followed by a same-implementation restart of the new owner.
+[Actions 53050834472](https://github.com/auenkr/temporal-rs/actions/runs/53050834472)
+passed Go → Rust and Rust → Go sequentially at `b8f74e60a`. Rust Matching
+stayed running on both clusters.
+
+Both databases showed attempt 1 started, the original heartbeat and
+cancel request 10 before promotion. After all four shards confirmed
+ownership, the first heartbeat with the original token returned
+CancelRequested. The worker acknowledged cancellation with run-specific
+details. Pinned Go materializes the transient start when recording the
+terminal event. Both implementations produced start 11 for scheduled
+event 5, cancellation 12 linked to request 10 and start 11 with the worker
+identity and exact details, then workflow task scheduled 13.
+
+The complete history replicated before shutdown and matched after restart.
+Stale completion returned NotFound before and after restarting History.
+Only the original worker call and keyed claim remained. This case restarts
+after the worker acknowledgment, not while cancellation is pending.
+
+### Restart between cancellation heartbeat and worker acknowledgment
+
+Use `probe=rollback`, `rollback_matching=rust` and `pending_cancel_restart=true`
+in `history-activity-failover-start.yml`. This selects one restart of the
+promoted History process after the first heartbeat reports cancellation.
+Both directions kept Matching running and retained the original task token.
+
+In [Actions 53051720416](https://github.com/auenkr/temporal-rs/actions/runs/53051720416)
+both restarted owners returned CancelRequested on the repeat heartbeat.
+Both accepted the immediate worker acknowledgment and recorded the correct
+13 events locally, but both passive histories still ended at request 10
+after 90 seconds. This affected pinned Go and Rust alike.
+
+[Actions 53052882410](https://github.com/auenkr/temporal-rs/actions/runs/53052882410)
+passed at `85e77a2c5` after adding a fresh reverse replication acknowledgment
+check on all four shards between the repeat heartbeat and terminal write.
+Both pre-restart shard-1 cursor probes reported unsupported scope layout,
+so neither established a durable cursor. The exact cause of the earlier
+replication miss remains unproven. Local heartbeat readiness alone did
+not guarantee replication readiness in these runs.
+
+The ten pending events were identical across restart and repeat heartbeat.
+Both clusters then agreed on one cancellation linked to request 10 and
+start 11, including the worker identity and run-specific payload. The stale
+completion returned NotFound without changing history or the keyed claim.
+Immediate acknowledgment without the replication wait remains uncovered
+by the passing case. No service or configuration defaults changed.
+
+## Terminal cancellation before reverse stream recovery
+
+Focused Actions run [53054467701](https://github.com/auenkr/temporal-rs/actions/runs/53054467701)
+at `b91d618ca` (`probe=rollback`, `rollback_matching=rust`,
+`cancellation_stream=compare`) failed all three immediate controls and
+passed all three ready jobs. History was pinned Go → Go, Go → Rust and
+Rust → Go, sequentially, with Rust Matching held stable. The opt-in relay
+disconnects reverse shard 1 before promoted History restart. All six
+pre-restart shard records lacked the replication queue, not merely a
+recognizable reader scope. The repeat heartbeat still saw cancellation.
+
+Immediate holds reconnect until the terminal write is durable. The version-2
+task for events [11,14) was 2097159, 2097159 and 2097158 respectively.
+Both the first recovered stream and a forced reconnect acknowledged 2097160
+without forwarding that task. After a further 45-second bounded wait the
+persisted cursor was also 2097160 and passive history still ended at 10 in
+each case. This is a skipped task, not just delayed application. It is
+consistent with pinned Go `stream_sender.go` `catchupBeginWatermark`
+starting at the end without a reader; it is not a Rust-only divergence.
+
+Ready releases the stream and waits for fresh reverse ACKs on all four
+shards after restart **before** the worker acknowledges cancellation.
+Each job forwarded task 2097159 once, reached 13 passive events and
+retained that count across forced reconnect, with exact history and stale
+completion checks intact. A persisted queue was still absent at the two
+ready checkpoints. This is evidence for a live pre-write barrier, not a
+durability guarantee or a repair for an already skipped task. Use `ready`
+or `immediate` to isolate one arm; `off` remains the default. No service
+change or fixed readiness delay was introduced.
+
+## Immediate cancellation with persisted reader initialization
+
+[53056168371](https://github.com/auenkr/temporal-rs/actions/runs/53056168371)
+at `88aab9484` used `probe=rollback`, `rollback_matching=rust` and
+`cancellation_stream=prevention`. Both arms kept reverse shard 1 disconnected
+through the worker acknowledgment and durable terminal write. No caller
+wait for replication. The relay logs raw sender frames and receiver ACKs
+before forwarding them unchanged, bypassing all fault transformations.
+
+All three stock controls failed strict completeness. With no persisted
+replication queue at restart, the **first service frame** advertised exclusive
+2097160 with zero tasks, before the receiver returned 2097160. Task 2097159
+already existed. The relay controlled timing but did not advance the cursor.
+Go `StreamSenderImpl.catchupBeginWatermark` returns the current end without
+reader state; Rust `handler/replication.rs` initializes missing positions to
+`[end(shard.as_ref()); 3]`. Reconnect did not repair the omission.
+
+`cancellation_stream=durable` alone sets `history.shardFirstUpdateInterval`
+and `history.shardUpdateMinInterval` to `0s` in the eval config, leaving
+batch size unchanged. Go → Go, Go → Rust and Rust → Go persisted cursors
+1048576, 1048591 and 1048593 respectively, unchanged across restart before
+release. All passed: the frame crossing 2097159 carried the task, and after
+forced reconnect each recorded one delivery, 13 passive events and durable
+2097160. The paired workflow stays red because stock failures are not masked.
+This prevents the missing-reader case when a prior ACK exists; it cannot
+bootstrap a never-connected reader or repair skipped history. More frequent
+shard writes are an opt-in test tradeoff, not a production default.
+
+## First-use reverse subscription and pre-ACK crash
+
+[53057771850](https://github.com/auenkr/temporal-rs/actions/runs/53057771850)
+at `902aa7933` passed Go → Go, Go → Rust and Rust → Go with stable Rust
+Matching (`probe=rollback`, `rollback_matching=rust`, `cancellation_stream=bootstrap`).
+This is an **eval admission protocol**, scoped to the isolated reverse shard 1
+subscription, not a runtime fix or an automatic recovery procedure.
+
+* The workflow creates a subscription marker only on its new standby test
+  database and enables the two zero shard update intervals. An uninitialized
+  marker plus no shard executions or replication tasks permits first use
+  while the fixture withholds workflow admission. Empty tables alone are
+  not evidence of a new subscription. Never create this marker to repair
+  an existing cluster.
+* `evals/cmd/evals/activity_reverse_bootstrap.go` and `replication_backfill.go`
+  intercept the first reverse ACK, SIGKILL and reap isolated standby History,
+  verify the reader is absent and recheck the empty fixture before relaunch.
+  The real service persists the reader through normal ACK handling. The
+  fixture validates the cursor and seals the marker before admitting work.
+* After promotion and another History restart, cancellation is acknowledged
+  immediately with the stream held. The fixture masks the established reader
+  **at the admission read**, not by deleting service data. The relay rejects
+  reconnect before opening upstream, with passive history still at 10. Only
+  restoring access to the real checkpoint permits retry. No synthetic ACK,
+  rewind, task injection or manual history delivery is used.
+* After a further reconnect, each job saw exactly one reverse history task,
+  13 passive events and durable next 3145736. Task IDs were 3145735, 3145735
+  and 3145734 respectively. The stock controls remain separate.
+
+No Rust runtime code changed. `rust/crates/temporal-history/src/handler/replication.rs`
+still uses the current end when `reader_position` is absent, like pinned Go.
+The fixture cannot protect callers bypassing the relay or recover a genuinely
+lost checkpoint; without independent proof of a safe cursor, keep admission
+closed. The marker is not a general multi-writer fencing mechanism.
+
+## Opt-in Rust required reader (supersedes fixture-only prevention)
+
+Rust History now recognizes `TEMPORAL_HISTORY_REQUIRED_READER` for one
+same-numbered source/target shard and one remote initial failover version.
+Unset retains stock behavior. `new:1:1` means remote cluster ID 1, shard 1,
+**only for a newly provisioned shard**. `shard/context.rs` supplies cursor 1
+in the atomic create-if-absent payload, before taking a range or starting
+the engine. It never adds a missing reader to an existing row. Subsequent
+launches use `existing:1:1` (no seed). Never use `new` to recover a lost
+shard row. Invalid or absent required state blocks acquisition. The pinned
+reader survives metadata trimming and bounds replication cleanup. This
+mode targets canonical single-lane, equal-shard streams, not tiered or
+unequal-shard migration. Configure the matching peer explicitly.
+
+`handler/replication.rs` checks the durable owner, range and canonical
+cursor on each required stream open, including warm reconnect. An older
+persisted cursor can coexist with a newer live ACK under normal throttling;
+missing or ahead-of-memory evidence is not permission to start at the end.
+This adds a shard read on protected opens, not continuous monitoring of
+out-of-band writes. A crash after delivery but before ACK persistence can
+still cause replay; this is not a general exactly-once guarantee.
+
+* [53058992515](https://github.com/auenkr/temporal-rs/actions/runs/53058992515)
+  (`842334f4c`, `probe=rollback`, `cancellation_stream=runtime`) passed all
+  three sequential History pairs with Rust Matching stable. No fixture
+  subscription table or admission check. The relay withheld the first
+  reverse ACK; after SIGKILL the Rust sender already had cursor 1. Removing
+  the reader in the actual shard blob prevented cold acquisition; the eval
+  reaped the rejected process and restored the exact original row by CAS.
+* [53060062268](https://github.com/auenkr/temporal-rs/actions/runs/53060062268)
+  (`21c374fd5`, `runtime-rust`) also removed the durable reader on warm
+  reconnect with task 3145735 pending after immediate worker cancellation.
+  Rust refused the stream; no delivery or ACK past the task, passive count
+  10. After CAS restoration the task crossed once, ACK 3145736, passive
+  count 13 across another reconnect. Durable next was still 1 at both ACK
+  samples; the final assertion waited for durable advancement past the task.
+
+Only Go → Rust exercised the protected reverse sender, with normal shard
+update intervals. Go → Go and Rust → Go are pinned Go sender controls using
+zero shard update intervals and ordinary initial ACK readiness; they lack
+the pre-ACK seed and missing-reader fence. Stock Go failures above remain
+reproducible separately. SQL fault injection and restoration are disposable
+eval operations only, not runtime repair or production activation.

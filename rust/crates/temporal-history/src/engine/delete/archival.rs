@@ -1,5 +1,8 @@
 use temporal_common::archival::ArchiveRequest;
-use temporal_dynamicconfig::keys::DISABLE_FETCH_RELOCATABLE_ATTRIBUTES_FROM_VISIBILITY;
+use temporal_dynamicconfig::keys::{
+    DISABLE_FETCH_RELOCATABLE_ATTRIBUTES_FROM_VISIBILITY,
+    ENABLE_VISIBILITY_ARCHIVAL_RECORD_DEDUPLICATION,
+};
 use temporal_persistence::archival::{HistoryProvider, VisibilityProvider};
 use temporal_persistence::manager::ExecutionManager;
 use temporal_persistence_visibility_manager::{GetWorkflowExecutionRequest, VisibilityManager};
@@ -30,8 +33,10 @@ impl WorkflowApi {
 
 #[derive(Clone, PartialEq)]
 pub(super) struct ArchivePlan {
+    namespace: String,
     history_uri: Option<String>,
     visibility: Option<(String, VisibilityRecord)>,
+    deduplicate: bool,
     branch: Vec<u8>,
     version: i64,
     next_event_id: i64,
@@ -124,8 +129,12 @@ impl ArchivePlan {
             return Err(Error::unavailable("archive targets changed"));
         }
         Ok(Self {
+            namespace: namespace.name().into(),
             history_uri,
             visibility,
+            deduplicate: ENABLE_VISIBILITY_ARCHIVAL_RECORD_DEDUPLICATION
+                .get(&api.dynamic)
+                .value(namespace.name()),
             branch: state.current_branch_token()?.to_vec(),
             version: state.close_version()?,
             next_event_id: state.next_event_id(),
@@ -144,6 +153,7 @@ impl ArchivePlan {
         if let Some(uri) = &self.history_uri {
             let provider = provider.ok_or(Error::NotPorted("history archival provider"))?;
             let request = ArchiveRequest {
+                namespace: &self.namespace,
                 namespace_id: &key.namespace_id,
                 workflow_id: &key.workflow_id,
                 run_id: &key.run_id,
@@ -158,7 +168,7 @@ impl ArchivePlan {
         if let Some((uri, record)) = &self.visibility {
             visibility_provider
                 .ok_or(Error::NotPorted("visibility archival"))?
-                .archive(uri, record.clone())
+                .archive_with_deduplication(uri, record.clone(), self.deduplicate)
                 .await
                 .map_err(|error| Error::unavailable(format!("visibility archival: {error}")))?;
         }

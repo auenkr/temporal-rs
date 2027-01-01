@@ -495,7 +495,10 @@ impl WorkflowApi {
             )
             .await;
         lease.release()?;
-        let update = update.ok_or_else(|| Error::not_found("Update not found"))?;
+        let update = update.ok_or_else(|| {
+            let id = temporal_common::go::strconv::quote(&reference.update_id);
+            Error::not_found(format!("update {id} not found"))
+        })?;
         let status = update.wait_lifecycle_stage(stage, timeout, None).await?;
         Ok(api::PollWorkflowExecutionUpdateResponse {
             response: Some(public::PollWorkflowExecutionUpdateResponse {

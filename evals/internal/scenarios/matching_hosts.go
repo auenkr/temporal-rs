@@ -31,14 +31,14 @@ import (
 func MatchingHosts(peer *cluster.Cluster, scenario string) Scenario {
 	return Scenario{Name: scenario, Once: true, Run: func(ctx context.Context, e *Env) error {
 		if scenario == "matching_cancel_fanout" || os.Getenv("MATCHING_SCALE_DOWN") == "true" {
-			return e.matchingHosts(ctx, peer, false, "")
+			return e.matchingHosts(ctx, peer, false, "", "")
 		}
 		if scenario == "matching_eviction" {
-			return e.matchingHosts(ctx, peer, true, "")
+			return e.matchingHosts(ctx, peer, true, "", "")
 		}
 		for cycle := 1; cycle <= 2; cycle++ {
 			fmt.Println("Matching membership cycle", cycle, "peer", peer.PIDs())
-			if err := e.matchingHosts(ctx, peer, false, ""); err != nil {
+			if err := e.matchingHosts(ctx, peer, false, "", ""); err != nil {
 				return fmt.Errorf("cycle %d: %w", cycle, err)
 			}
 		}
@@ -85,12 +85,26 @@ func (e *Env) matchingScheduleControl(ctx context.Context) error {
 func MatchingRawHosts(peer *cluster.Cluster) Scenario {
 	return Scenario{Name: "matching_raw_hosts", Once: true, Run: func(ctx context.Context, e *Env) error {
 		return pairedKeywordNamespaces(ctx, e, func(other *Env, alias string) error {
-			return other.matchingHosts(ctx, peer, false, alias)
+			return other.matchingHosts(ctx, peer, false, alias, "")
 		})
 	}}
 }
 
-func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful bool, rawAlias string) error {
+func MatchingPollHosts(peer *cluster.Cluster, pair string) Scenario {
+	return Scenario{Name: os.Getenv("EVALS_SCENARIO"), Once: true, Run: func(ctx context.Context, e *Env) error {
+		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" {
+			return errors.New("poll metrics require isolated Actions storage")
+		}
+		measured, err := setupNamespace(ctx, e.Cluster, "metrics-"+uuid.NewString(), false)
+		if err != nil {
+			return err
+		}
+		defer measured.Close()
+		return measured.matchingHosts(ctx, peer, false, "", pair)
+	}}
+}
+
+func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful bool, rawAlias, pollPair string) error {
 	const primary, second = "127.0.0.1:7235", "127.0.0.1:7335"
 	ns, err := e.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: e.Namespace})
 	if err != nil {
@@ -138,14 +152,14 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 	}
 	// List hashes the supplied root name verbatim. Ask both resolvers for
 	// the actual default RoutingKey, then independently check local loads.
-	route := func(name string, part int, kind enums.TaskQueueType) (string, error) {
+	routeFor := func(namespace, id, name string, part int, kind enums.TaskQueueType) (string, error) {
 		if part != 0 {
 			name = fmt.Sprintf("/_sys/%s/%d", name, part)
 		}
 		key := fmt.Sprintf("%s:%s:%d", id, name, kind)
 		var owner string
 		for addr, svc := range hosts {
-			r, err := svc.ListTaskQueuePartitions(ctx, &matching.ListTaskQueuePartitionsRequest{Namespace: e.Namespace, NamespaceId: id, TaskQueue: &tq.TaskQueue{Name: key}})
+			r, err := svc.ListTaskQueuePartitions(ctx, &matching.ListTaskQueuePartitionsRequest{Namespace: namespace, NamespaceId: id, TaskQueue: &tq.TaskQueue{Name: key}})
 			if err != nil {
 				return "", fmt.Errorf("%s: %w", addr, err)
 			}
@@ -154,7 +168,7 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 				fmt.Println("resolver view", time.Now().UTC(), addr, key, parts[0].OwnerHostName)
 			}
 			writes := 4
-			if os.Getenv("MATCHING_CANCEL_ARRIVAL") == "true" || rawAlias != "" {
+			if os.Getenv("MATCHING_CANCEL_ARRIVAL") == "true" || rawAlias != "" || pollPair != "" {
 				writes = 1
 			}
 			if len(parts) != writes || parts[0].Key != key || hosts[parts[0].OwnerHostName] == nil || owner != "" && owner != parts[0].OwnerHostName {
@@ -164,11 +178,185 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster, graceful
 		}
 		return owner, nil
 	}
+	route := func(name string, part int, kind enums.TaskQueueType) (string, error) {
+		return routeFor(e.Namespace, id, name, part, kind)
+	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_cancel_fanout" {
 		return e.cancelFanout(ctx, id, peer.PIDs()["matching"], hosts[primary], hosts[second], route)
 	}
 	if rawAlias != "" {
 		return dispatchRawTasks(ctx, e, id, rawAlias, "Keyword01", hosts[primary], hosts[second], route)
+	}
+	if pollPair != "" {
+		rootAddr, childAddr := primary, second
+		survivor := "root"
+		if drainingPollRoot() {
+			rootAddr, childAddr = second, primary
+			survivor = "child"
+		}
+		var name string
+		checkOwners := func() error {
+			for _, kind := range polledTypes {
+				for part, want := range []string{rootAddr, childAddr} {
+					got, err := route(name, part, kind)
+					if err != nil {
+						return err
+					}
+					if got != want {
+						return fmt.Errorf("%s partition %d owner %s, want %s", kind, part, got, want)
+					}
+				}
+			}
+			return nil
+		}
+		if err := eventually(ctx, 45*time.Second, func() error {
+			name = "pollmetrics" + strings.ReplaceAll(uuid.NewString(), "-", "")
+			return checkOwners()
+		}); err != nil {
+			return err
+		}
+		client, err := newPollClient(e.Namespace, name)
+		if err != nil {
+			return err
+		}
+		defer client.conn.Close()
+		for phase := range 4 {
+			if phase%2 == 0 {
+				for _, kind := range polledTypes {
+					root := pollProbe{hosts[rootAddr], e.Namespace, id, client.queue(), kind}
+					child := pollProbe{hosts[childAddr], e.Namespace, id, client.queue(), kind}
+					child.queue.Name = "/_sys/" + name + "/1"
+					if err := endForwardedPoll(ctx, root, child, phase+1, phase == 2); err != nil {
+						return fmt.Errorf("%s phase %d %s: %w", pollPair, phase, kind, err)
+					}
+				}
+			} else if err := client.forwardedRound(ctx, hosts[childAddr], id); err != nil {
+				return fmt.Errorf("%s replacement phase %d: %w", pollPair, phase, err)
+			}
+			for _, role := range []string{"root", "child"} {
+				if err := client.comparePollMetrics(ctx, pollPair, "go-go", role, phase); err != nil {
+					return fmt.Errorf("%s %s phase %d: %w", pollPair, role, phase, err)
+				}
+			}
+		}
+		var early, direct *reconnectProbe
+		var batch *reconnectBatch
+		if drainingPollRoot() {
+			early, err = e.prepareReconnect(ctx, routeFor, rootAddr, childAddr)
+			if err != nil {
+				return err
+			}
+			defer early.env.Close()
+			if err := early.preload(ctx, hosts[rootAddr], hosts[childAddr]); err != nil {
+				return fmt.Errorf("early queue preload: %w", err)
+			}
+			if os.Getenv("MATCHING_RECONNECT_BACKLOG") == "true" {
+				batch, err = early.queueBatch(ctx)
+				if err != nil {
+					return err
+				}
+			}
+			if os.Getenv("MATCHING_RECONNECT_DIRECT") == "true" {
+				direct, err = e.prepareReconnect(ctx, routeFor, rootAddr, childAddr)
+				if err != nil {
+					return err
+				}
+				defer direct.env.Close()
+				if err := direct.preload(ctx, hosts[rootAddr], hosts[childAddr]); err != nil {
+					return fmt.Errorf("direct queue preload: %w", err)
+				}
+			}
+		}
+		// The primary's counters span the entire handover.
+		previous := peer.PIDs()["matching"]
+		var drainStart time.Time
+		workers, err := client.drainPollPeer(ctx, peer, hosts[rootAddr], hosts[childAddr], id, &drainStart)
+		if err != nil {
+			return fmt.Errorf("%s graceful drain: %w", pollPair, err)
+		}
+		if err := membership(1); err != nil {
+			return err
+		}
+		if err := e.Cluster.WaitHistoryMatching(ctx, 1); err != nil {
+			return err
+		}
+		if err := client.comparePollMetrics(ctx, pollPair, "go-go", survivor, 4); err != nil {
+			return fmt.Errorf("%s after drain: %w", pollPair, err)
+		}
+		for _, worker := range workers {
+			probe := worker.root
+			if drainingPollRoot() {
+				probe = worker.child
+			}
+			if err := probe.shutdown(ctx, worker.identity, 0); err != nil {
+				return fmt.Errorf("surviving %s retained %s poll: %w", survivor, probe.kind, err)
+			}
+		}
+		next := cluster.Go
+		if pollPair == "rust-go" {
+			next = cluster.Rust
+		}
+		rejoin := func(pid int) error {
+			if err := peer.ReplaceMatchingPeer(next, pid); err != nil {
+				return err
+			}
+			if err := membership(2); err != nil {
+				return err
+			}
+			if err := e.Cluster.WaitHistoryMatching(ctx, 2); err != nil {
+				return err
+			}
+			return eventually(ctx, 45*time.Second, checkOwners)
+		}
+		if err := rejoin(previous); err != nil {
+			return err
+		}
+		if batch != nil {
+			if err := batch.drain(ctx, hosts[childAddr], pollPair); err != nil {
+				return err
+			}
+			if err := eventually(ctx, 30*time.Second, func() error { return client.checkRootConnection(ctx) }); err != nil {
+				return err
+			}
+		} else if drainingPollRoot() {
+			if err := early.compareRoutes(ctx, direct, client, hosts[rootAddr], hosts[childAddr], pollPair, drainStart); err != nil {
+				return err
+			}
+		}
+		for _, worker := range workers {
+			probe := worker.child
+			if drainingPollRoot() {
+				probe = worker.root
+			}
+			if err := probe.shutdown(ctx, worker.identity, 0); err != nil {
+				return fmt.Errorf("replacement retained %s poll: %w", probe.kind, err)
+			}
+		}
+		if err := client.forwardedRound(ctx, hosts[childAddr], id); err != nil {
+			return fmt.Errorf("%s after rejoin: %w", pollPair, err)
+		}
+		for _, role := range []string{"root", "child"} {
+			if err := client.comparePollMetrics(ctx, pollPair, "go-go", role, 5); err != nil {
+				return fmt.Errorf("%s %s after rejoin: %w", pollPair, role, err)
+			}
+		}
+		if batch != nil {
+			pid := peer.PIDs()["matching"]
+			if err := peer.StopService("matching"); err != nil {
+				return err
+			}
+			if err := membership(1); err != nil {
+				return err
+			}
+			if err := e.Cluster.WaitHistoryMatching(ctx, 1); err != nil {
+				return err
+			}
+			if err := rejoin(pid); err != nil {
+				return err
+			}
+			return batch.verifyRestart(ctx, hosts[rootAddr], pollPair)
+		}
+		return nil
 	}
 	var name string
 	var owners [4]string
@@ -529,6 +717,10 @@ func awaitMatchingRows(ctx context.Context, ns, name string, runs []client.Workf
 
 // Read the exact persisted tasks, independent of the owner's checkpointed estimate.
 func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRun, seen map[string]string) (string, error) {
+	return matchingRowsForLayout(ctx, ns, name, runs, seen, false)
+}
+
+func matchingRowsForLayout(ctx context.Context, ns, name string, runs []client.WorkflowRun, seen map[string]string, rootOnly bool) (string, error) {
 	rows, err := chainSQL(ctx, name, `SELECT encode(task_queue_id,'hex'),task_id,encode(data,'hex'),store FROM (
  SELECT task_queue_id,task_id,data,'priority' AS store FROM tasks UNION ALL
  SELECT task_queue_id,task_id,data,'fair' FROM tasks_v2
@@ -588,7 +780,11 @@ func matchingRows(ctx context.Context, ns, name string, runs []client.WorkflowRu
 		fmt.Println("incomplete SQL snapshot", counts, "missing", len(pending))
 		return "", fmt.Errorf("%w: missing %d tasks: %v", errPendingDispatch, len(pending), counts)
 	}
-	if len(pending) != 0 || counts[0] == 0 || counts[1] == 0 {
+	if rootOnly {
+		if len(pending) != 0 || counts[0] != len(runs) {
+			return "", fmt.Errorf("expected %d root tasks, got %v", len(runs), counts)
+		}
+	} else if len(pending) != 0 || counts[0] == 0 || counts[1] == 0 {
 		return "", fmt.Errorf("missing %d tasks or no split delivery: %v", len(pending), counts)
 	}
 	fmt.Println("exact stored task identities by partition", counts)

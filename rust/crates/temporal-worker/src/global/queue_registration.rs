@@ -88,6 +88,12 @@ pub(super) fn validate(
                 }
             }
         }
+        if binding.seed.is_some() {
+            sharded.activities.insert(super::migration::SEED);
+        }
+        if binding.target.is_some() {
+            sharded.activities.insert("ShardedDescribeTargetCluster");
+        }
         if binding.metadata.is_some() {
             classic.activities.insert("GetMetadata");
             sharded.activities.insert("ShardedGetMetadata");

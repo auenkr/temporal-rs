@@ -35,8 +35,16 @@ pub struct HistoryPage {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
 struct Token {
+    #[serde(alias = "closeFailoverVersion")]
     close_failover_version: i64,
+    #[serde(alias = "nextBatchIdx", deserialize_with = "batch_index")]
     next_batch_idx: usize,
+}
+
+// Go's encoding/json leaves a zero-initialized integer unchanged on null.
+fn batch_index<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let index = Option::<usize>::deserialize(deserializer)?;
+    Ok(index.unwrap_or_default())
 }
 
 fn internal(error: impl ToString) -> ServiceError {
@@ -65,6 +73,7 @@ pub fn decode_history(value: Value) -> Result<History, ServiceError> {
 }
 
 pub struct ArchiveRequest<'a> {
+    pub namespace: &'a str,
     pub namespace_id: &'a str,
     pub workflow_id: &'a str,
     pub run_id: &'a str,
@@ -111,6 +120,15 @@ static VISIBILITY: LazyLock<MessageDescriptor> = LazyLock::new(|| {
     POOL.get_message_by_name(&VisibilityRecord::full_name())
         .expect("visibility descriptor")
 });
+
+pub fn encode_archive<T: Message + Name>(record: &T) -> Result<Vec<u8>, ServiceError> {
+    let descriptor = POOL
+        .get_message_by_name(&T::full_name())
+        .ok_or_else(|| internal("missing archive descriptor"))?;
+    let bytes = record.encode_to_vec();
+    let message = DynamicMessage::decode(descriptor, bytes.as_slice()).map_err(internal)?;
+    serde_json::to_vec(&message).map_err(internal)
+}
 
 pub fn write_visibility(
     directory: &Path,
@@ -228,9 +246,9 @@ fn valid_namespace(namespace: &str) -> bool {
 
 #[derive(Serialize, Deserialize)]
 struct VisibilityToken {
-    #[serde(rename = "LastCloseTime")]
+    #[serde(rename = "LastCloseTime", alias = "lastCloseTime")]
     close: String,
-    #[serde(rename = "LastRunID")]
+    #[serde(rename = "LastRunID", alias = "lastRunID", alias = "lastRunId")]
     run_id: String,
 }
 

@@ -60,3 +60,16 @@ func (c *Cluster) RejoinMatchingPeer() error {
 	}
 	return c.launch("matching")
 }
+
+// ReplaceMatchingPeer retains the departed peer's addresses. The primary
+// cluster readiness probe assumes a single Matching process on port 7235.
+func (c *Cluster) ReplaceMatchingPeer(impl string, previous int) error {
+	if len(c.processes) != 0 || len(c.cfg.Impl) != 1 || c.cfg.Impl["matching"] == "" || (impl != Go && impl != Rust) {
+		return fmt.Errorf("invalid Matching peer replacement %q", impl)
+	}
+	c.cfg.Impl["matching"] = impl
+	if err := c.RejoinMatchingPeer(); err != nil {
+		return err
+	}
+	return c.verifyMatchingReplacement(impl, previous)
+}

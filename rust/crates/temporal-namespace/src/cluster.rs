@@ -145,6 +145,8 @@ struct Callbacks {
 }
 
 struct Clusters {
+    // Opt-in view for migration. Keep the raw cache and callbacks unchanged.
+    startup_counts: Option<BTreeMap<String, i32>>,
     by_name: BTreeMap<String, ClusterInformation>,
     name_by_initial_version: BTreeMap<i64, String>,
 }
@@ -171,6 +173,7 @@ impl Clusters {
             }
         }
         Ok(Self {
+            startup_counts: None,
             by_name,
             name_by_initial_version,
         })
@@ -265,10 +268,26 @@ impl Metadata {
         }))
     }
 
+    /// Request startup shard counts before starting the cache. Go's startup loader
+    /// backfills a persisted zero, whereas later refreshes use the raw value.
+    pub fn track_startup_shard_counts(&self) {
+        self.write().startup_counts.get_or_insert_default();
+    }
+
+    pub fn shard_count_with_startup_default(&self, name: &str, local: i32) -> Option<i32> {
+        let clusters = self.read();
+        let info = clusters.by_name.get(name)?;
+        match clusters.startup_counts.as_ref().and_then(|m| m.get(name)) {
+            Some(0) => Some(local),
+            Some(count) => Some(*count),
+            None => Some(info.shard_count),
+        }
+    }
+
     /// Loads the clusters from the database and keeps them up to date until [`Self::stop`]. The server
     /// must not run if this fails, because replication and failover would go to the wrong clusters.
     pub async fn start(self: &Arc<Self>) -> Result<(), RefreshError> {
-        self.refresh().await?;
+        self.refresh_from_store(true).await?;
         let refresher = tokio::spawn(Self::refresh_loop(
             Arc::downgrade(self),
             self.refresh_interval.get().to_std(),
@@ -449,7 +468,21 @@ impl Metadata {
     }
 
     async fn refresh(&self) -> Result<(), RefreshError> {
+        self.refresh_from_store(false).await
+    }
+
+    async fn refresh_from_store(&self, startup: bool) -> Result<(), RefreshError> {
         let mut stored = self.load().await?;
+        let initial = if startup && self.read().startup_counts.is_some() {
+            Some(
+                stored
+                    .iter()
+                    .map(|(name, info)| (name.clone(), info.shard_count))
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let mut clusters = self.all_cluster_info();
         let mut changes = ClusterChanges::new();
         for (name, old) in &clusters {
@@ -467,6 +500,9 @@ impl Metadata {
             changes.insert(name, ClusterChange { old: None, new });
         }
         if changes.is_empty() {
+            if initial.is_some() {
+                self.write().startup_counts = initial;
+            }
             return Ok(());
         }
 
@@ -477,9 +513,19 @@ impl Metadata {
             };
         }
         // An invalid row must not replace the clusters that are in use.
-        let clusters = Clusters::new(clusters, self.failover_version_increment)
+        let mut clusters = Clusters::new(clusters, self.failover_version_increment)
             .map_err(|error| format!("rejecting cluster metadata refresh: {error}"))?;
-        *self.write() = clusters;
+        {
+            let mut current = self.write();
+            clusters.startup_counts = initial.or_else(|| {
+                let mut counts = current.startup_counts.take()?;
+                for name in changes.keys() {
+                    counts.remove(name);
+                }
+                Some(counts)
+            });
+            *current = clusters;
+        }
 
         let callbacks: Vec<_> = lock(&self.callbacks).by_id.values().cloned().collect();
         for callback in callbacks {

@@ -1,0 +1,292 @@
+# SQL ListConcreteExecutions during migration
+
+Pinned Go 6f1263af4e13 common/persistence/sql/execution.go returns nil and
+serviceerror.Unimplemented for every ListConcreteExecutions request. The
+execution manager propagates that error before deserializing any states.
+Rust's SQL store and manager already agree. Neither SQL implementation
+produces a first page or a continuation token for another writer to resume.
+Do not interpret this error as an empty page or a completed shard scan.
+
+[Actions 53047205926](https://github.com/auenkr/temporal-rs/actions/runs/53047205926)
+passed at f14f34818 using Persistence reset_fences=sql_rollback. PostgreSQL
+17.5 and MySQL 8.4 each compared both stores and both managers on an empty
+shard (230) and a shard with two surviving runs (220). Requests included
+the scanner page size 100, size 1 with and without opaque binary input,
+zero with JSON input and a negative size. The supplied bytes are probes,
+not server-issued cursors. All 20 cases returned the exact message
+`ListConcreteExecutions is not implemented` and left execution rows intact.
+
+Keep the SQL scanner limitation in mind when interpreting migration checks.
+The inventory-based checks in system-worker-executions-dry-run.md exercise
+known execution keys. They cannot establish completeness of enumeration.
+
+## Migration uses SQL visibility
+
+The concrete listing limitation applies to the executions scanner. In pinned
+Go `service/worker/scanner/executions/task.go` returns pagination errors to
+the iterator and defers the task on failure. A successful empty page ends
+it. In Rust the execution manager propagates the store error before decoding
+states. The scanner example and the server's execution scan test explicitly
+require `Err(PersistenceError::Unimplemented(_))`. The inventory dry run reads
+known keys. None of these turns an unsupported SQL scan into an empty page.
+
+Classic force replication (`listExecutionsForReplication`) and sharded
+replication (`listWorkflowPageWithToken`) instead schedule ListWorkflows and
+ShardedListWorkflows. Go `service/worker/migration/activities.go` calls
+Frontend ListWorkflowExecutions. The handler resolves the namespace and
+forwards query, page size and opaque token to the visibility manager. Its
+SQL store calls listExecutionsInternal. Rust migration/classic.rs and
+migration/sharded.rs own pagination. The opt-in global/migration/list.rs
+binding calls Frontend once per page and propagates errors before converting
+the response. Rust Frontend's workflow_handler/visibility.rs delegates to
+visibility as well. See dec29-worker-list.md for the separate worker replay
+and live activity checks. The SQL comparison below is at the manager layer.
+
+Use Persistence `visibility_close_tie=true` for TestRustVisibilityCloseTie.
+The two managers read the same mixed-writer rows. Each page compares ordered
+messages and tokens, alternating which implementation supplies the cursor
+and testing both starting directions. Independent first-page query clocks
+are checked within a minute and normalized only for comparison. Later tokens
+must match byte for byte. A page size sequence of 1, 3, 2, 1000 consumes six
+matching runs and then a successful empty page. Sizes 2, 1, 1000 finish on
+a partial page. A missing workflow type returns no rows and no token on the
+first request. These are successful visibility results, distinct from the
+concrete store error above.
+
+[Actions 53047987894](https://github.com/auenkr/temporal-rs/actions/runs/53047987894)
+passed at 406e76031. The focused selector logged 80 variable-size cases
+across PostgreSQL default and pgx, MySQL and SQLite (five queries, two size
+sequences and two starting directions per configuration). Fixed sizes 1, 2
+and 4 also passed. No production change was needed.
+
+## Live migration-shaped Frontend handoff
+
+[Actions 53049133862](https://github.com/auenkr/temporal-rs/actions/runs/53049133862)
+passed at 207dc8ccf. Dispatch Persistence with only
+`reset_fences=migration_frontend`. The live job uses disposable PostgreSQL
+17.5 and the pinned Go services. Only Frontend changes, from Go PID 13367
+to Rust PID 13549 to Go PID 13601 in this run. The probe checks executable
+identity and unchanged peer PIDs, and opens a fresh gRPC connection each time.
+The migration-frontend-probe artifact includes the formatted source built on
+the runner and the result log.
+
+Seven starts through Go Frontend supply the expected identities. Three
+matching runs are terminated, three remain open and a seventh has a different
+workflow type. Wait for visibility counts before querying. Send
+ListWorkflowExecutions with the namespace, workflow type query, preemptable
+caller metadata, redirection disabled and unmodified response cursors.
+Go to Go, Go to Rust, Rust to Rust and Rust to Go all returned 2, 1, 3 and
+0 rows for sizes 2, 1, 3 and 1000. Each traversal matched all six expected
+workflow/run pairs exactly once, in the same order and with matching start
+and close times at microsecond precision. Each process also returned no rows
+and no cursor for a missing type. The test exercises the Frontend RPC and SQL
+visibility directly. It does not run replication activities or migrate data.
+
+## Pinned ListWorkflows activity restart across Frontend replacement
+
+[Actions 53050305171](https://github.com/auenkr/temporal-rs/actions/runs/53050305171)
+passed at c4af60a33 with `reset_fences=migration_frontend` on PostgreSQL 17.5.
+The job builds an isolated Go test binary in the pinned migration package.
+Each invocation calls the actual `activities.ListWorkflows` with a loopback
+Frontend client. No shared task queue poller or downstream replication client
+is attached to the probe. The migration-frontend-probe artifact contains the
+captured activity payloads under results/migration-capture and a PID log.
+
+For each direction the first process saved two targets and a cursor before
+Frontend replacement. Two fresh processes independently read that checkpoint
+and obtained byte-identical one-target payloads including the cursor. The
+second result alone fed the three-target page and subsequent empty page.
+All ten process IDs were distinct. Both traversals matched the six seeded
+workflow/run pairs in order, omitted the excluded type, used workflow
+archetype zero and matched the last present start and close times per page.
+Terminal payloads had an empty execution list, null cursor and zero times.
+
+This verifies process restart from a captured activity result. The fixture
+does not exercise Temporal's activity scheduling or retry policy, workflow
+history recovery, or replication delivery. Namespace replication providers
+and service defaults remain unchanged.
+
+## Temporal history replay and scheduled listing activities
+
+[Actions 53051236983](https://github.com/auenkr/temporal-rs/actions/runs/53051236983)
+passed at d5f444e9e on disposable PostgreSQL 17.5. The same Persistence
+`reset_fences=migration_frontend` selector now also runs a small SDK workflow
+with the pinned Go ListWorkflows activity and an append-only CaptureTargets
+activity. Each direction has its own UUID-scoped namespace/queue combination.
+No probe polls a shared queue or registers a replication delivery activity.
+
+The first SDK process waits until history records both first-page activities
+and a completed workflow task blocked on a signal. It then stops. After the
+Frontend swap a new SDK process with sticky caching disabled signals the
+same workflow run. Only the run ID is read from disk to address that run.
+The workflow obtains the page cursor from history. The expected identities
+passed to the test are assertions only. Capture files are never a cursor
+source for this test. The earlier direct-call fixture remains separate.
+
+Go to Rust Frontend kept run 01a2ce50-9e22-78bb-bba1-d39775813597 across
+worker PIDs 6933 and 7038. Rust to Go kept 01a2ce50-b441-7b29-a037-5e97aee8e6fb
+across 7046 and 7145. Each history matched every scheduled cursor against
+the preceding list completion, with pages of 2, 1, 3 and 0 rows. All seven
+activity starts were first attempts. Three capture completions produced
+exactly the six ordered workflow/run pairs once each. Both histories ended
+in WorkflowExecutionCompleted with no failed or timed-out workflow tasks.
+The migration-frontend-probe artifact includes pre/post histories, run IDs,
+JSONL effects and process logs. No Rust discrepancy or blocker surfaced.
+This exercises Go SDK worker replacement across Frontends, not replacement
+of the migration provider or the full force-replication workflow.
+
+## Page two received but never reported
+
+[Actions 53052037615](https://github.com/auenkr/temporal-rs/actions/runs/53052037615)
+passed at d8b13cec2 with `reset_fences=migration_frontend` on disposable
+PostgreSQL 17.5. After history records page one and its two captured targets,
+the first worker signals the workflow to schedule page two. Inside the private
+activity wrapper the pinned Go ListWorkflows call returns successfully, the
+probe saves the observation, and the process exits with code 73 before the
+SDK can report completion. Only this page allows two attempts. The new worker
+waits for Temporal to retry without sending another signal or scheduling a
+second request. Observation files are assertions only, never retry inputs.
+
+| Frontends | Workflow run | Worker PIDs |
+| --- | --- | --- |
+| Go to Go | 01a2ce57-d9e5-7e0c-a597-e87286e6ec0e | 7775 to 7783 |
+| Go to Rust | 01a2ce58-019a-7c88-80c9-fa56200b5603 | 7907 to 8015 |
+| Rust to Go | 01a2ce58-2b06-7bef-a1e7-d283d631eebb | 8103 to 8204 |
+
+In each run activity 21 retained its ID and page-one cursor. History showed
+attempt 2 with a prior start-to-close timeout. Both observations matched the
+single recorded page-two result, including its continuation. Four completed
+listings and three append-only captures ended in WorkflowExecutionCompleted.
+The three six-line JSONL files in migration-frontend-probe were byte-identical
+(SHA-256 69f872252840ff22eace6fe2d896255ea655532dd51f196888388cfd10b5a24e).
+This covers loss before a read result is reported, not a crash during a
+downstream write. No replication client, shared polling or Rust fix was needed.
+
+## Scheduled replay and retry on MySQL 8.4
+
+[Focused Actions run 53053113810](https://github.com/auenkr/temporal-rs/actions/runs/53053113810)
+passed at `68ca69e88` with `reset_fences=migration_mysql`. The job used
+pinned Go `6f1263af4` for schema setup, History, Matching and the migration
+activity. Only Frontend changed on the same disposable MySQL databases.
+The recorded-page test now also has a Go-to-Go control. Actions compares
+both mixed captures byte for byte with each corresponding control.
+
+| Frontends | Recorded page replay run | Unreported page retry run |
+| --- | --- | --- |
+| Go to Go | 01a2ce5f-5c3d-737e-b57d-956ab6902d28 | 01a2ce5f-5ebd-7758-8000-e83206fcb395 |
+| Go to Rust | 01a2ce5f-8406-7757-952e-df4def234957 | 01a2ce5f-85bc-78e0-aa5b-22e9bd0564f1 |
+| Rust to Go | 01a2ce5f-ac21-7b57-a337-0487120c7da0 | 01a2ce5f-ade2-7ce4-8ba8-ca7c0c17920d |
+
+All three retries kept activity ID 21 and the page-one cursor across the
+start-to-close timeout. Attempt two returned the same page and continuation.
+All six histories completed with four list results, an empty final cursor,
+three captures and no failed or timed-out workflow tasks. Each JSONL held
+the same six targets in order without duplicates (SHA-256
+`6fe0c5d0b9f594beb710bdf1ccfba21dd4ed246d2c24de7347dde25efd0ce927`).
+No Rust divergence surfaced. This exercises SQL visibility through
+ListWorkflowExecutions on stable seed data. SQL ListConcreteExecutions
+remains unimplemented. Private queues and file captures exclude replication
+delivery, downstream write recovery and moving cursors between backends.
+
+## Tied SQL timestamps across page boundaries
+
+At `238b6d576`, [MySQL 8.4](https://github.com/auenkr/temporal-rs/actions/runs/53053942398)
+and [PostgreSQL 17.5](https://github.com/auenkr/temporal-rs/actions/runs/53054696180)
+passed `migration_mysql_ties` and `migration_postgres_ties` respectively.
+Dispatch these sequentially because Persistence cancels concurrent runs on
+one branch. The ordinary migration selectors retain their open/closed mix.
+
+After all six seeds terminate, the tied fixture changes only their disposable
+visibility projections, scoped by namespace, workflow and original run ID.
+All start at 03:04:05.123456 UTC and close at 03:04:06.111110 UTC on
+2025-01-02. Synthetic UUIDs share the first 34 characters. In seed order
+their suffixes are `ff 09 b0 0a a9 10`. Pinned Go and both Frontend swaps
+returned `09 0a | 10 | a9 b0 ff | empty`, matching the independently checked
+ascending run-ID tie break and exact workflow/run pairs. This exercises
+`run_id > cursor` when both timestamp comparisons are equal.
+
+On each store Go to Go, Go to Rust and Rust to Go completed recorded replay
+and interrupted page-two retry. All six retries kept activity 21 and the
+same page-one cursor across attempts 1 and 2 after a start-to-close timeout.
+All 12 six-row captures had SHA-256
+`96c79444c04f93fbe2b981b6c144afe644f9e733670f28f1d2437b69d7de01b6`.
+No Rust change was indicated. Scheduling uses real Temporal history on
+private queues. The synthetic target IDs exist only in visibility, so this
+fixture cannot verify target history lookup or replication delivery.
+
+## Real target histories after interrupted listing
+
+Commit `3e88dd1b6` supersedes the synthetic UUID fixture above. Both `_ties`
+selectors now retain every server-issued run ID and root run ID. They start
+workflow suffixes in order `5 1 4 2 0 3`, wait for six terminations, then tie
+only visibility timestamps. History keeps the original event times. The
+private listing worker reads the append-only capture after page-two retry
+and completion. For each unique pair it calls SDK GetWorkflowHistory through
+the active Frontend with the explicit run ID. The start event must match the
+workflow ID, original run ID and MigrationSeed type. The final event must be
+a termination with reason `migration fixture`.
+
+| Backend | Focused run | Target lookups | SHA-256 of each of six captures |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53055480935](https://github.com/auenkr/temporal-rs/actions/runs/53055480935) | 18 passed | `1528c7f405836d1e00ab72498aade5acdd1b6f2b692bf087e919649134427e63` |
+| PostgreSQL 17.5 | [53056213585](https://github.com/auenkr/temporal-rs/actions/runs/53056213585) | 18 passed | `3f43ac6ea7344a680f139aced09b4fc318a8c02976898a62ff30c012a4af06b3` |
+
+Go to Go, Go to Rust and Rust to Go each resolved all six three-event
+histories once per retry case. Both stores returned `5 1 | 4 | 2 0 3 | empty`
+without duplicates. Compare captures within one seeded database because
+independent runs allocate different IDs. Pinned Go supplied History in all
+cases. No Rust discrepancy surfaced. This checks read-only target resolution
+and excludes replication delivery and timestamp equality with History.
+
+## Sequential History and Frontend handoffs
+
+At `e5be8d83c`, `migration_mysql_history_ties` and
+`migration_postgres_history_ties` extend the real-target fixture. Run them
+sequentially on one branch. The original `_ties` selectors retain Go History.
+
+| Backend | Focused Actions run | History PIDs Go → Rust → Go | Target reads |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53057048586](https://github.com/auenkr/temporal-rs/actions/runs/53057048586) | 6411 → 6664 → 6873 | 18 |
+| PostgreSQL 17.5 | [53057586015](https://github.com/auenkr/temporal-rs/actions/runs/53057586015) | 6813 → 7152 → 7441 | 18 |
+
+After page two returns without reporting completion, swap History first on
+the way to Rust and Frontend first on the way back. This keeps Go Frontend
+available for the History membership barrier. SwapHistory waits for process
+exit and ring removal before reusing the address, then verifies the binary.
+Only the requested PID may change at each step. Both directions retained
+activity 21 and its cursor through start-to-close timeout and attempt two.
+
+Per backend the pinned Go control saved six deterministic History protobufs
+in `migration-frontend-probe`. After Go → Rust, Rust History served all six
+through Rust Frontend. After Rust → Go, replacement Go History served them
+through Go Frontend. All 24 post-handoff reads matched their respective
+control byte for byte, including start identities and terminal events. The
+six ordered capture files per backend were identical with no duplicates.
+No Rust discrepancy surfaced. The targets were originally closed by Go.
+Only visibility timestamps were tied. These private-queue checks exercise
+listing recovery and target reads without replication delivery.
+
+## Rust-written targets recovered by Go and Rust
+
+At `bffeb99cd`, dispatch `migration_mysql_reverse_history_ties` and
+`migration_postgres_reverse_history_ties` sequentially. The Go Frontend first
+creates and terminates one excluded control with pinned Go History, then
+routes all six selected starts and terminations to Rust History. Both writers
+must preserve the requested caller identity, binary start input and terminal
+details (including NUL and 0xff), workflow ID, original run ID, type and
+reason. Each history contains start, workflow task scheduled and termination.
+The probe saves deterministic `rust-writer-*.pb` snapshots before releasing
+Rust ownership. Only visibility timestamps are tied after Go takes over.
+
+| Backend | Actions | History PIDs from Rust writer through Go → Rust → Go | Workflow suffixes by page |
+| --- | --- | --- | --- |
+| MySQL 8.4 | [53058370216](https://github.com/auenkr/temporal-rs/actions/runs/53058370216) | 6397 → 6455 → 6660 → 6850 | 0 5 / 4 / 1 2 3 / empty |
+| PostgreSQL 17.5 | [53058875315](https://github.com/auenkr/temporal-rs/actions/runs/53058875315) | 6615 → 6688 → 6977 → 7270 | 1 2 / 5 / 3 0 4 / empty |
+
+All 36 post-retry reads matched the corresponding original Rust snapshot.
+Both mixed transitions also matched the pinned Go recovery snapshots in full.
+Each store produced six identical ordered JSONL captures with no duplicate
+or excluded target. Fresh run IDs determine ordering within each store.
+No Rust discrepancy surfaced. The target writer used Go Frontend. The
+listing retries switched both services sequentially on private queues and
+captured files only, without replication delivery.

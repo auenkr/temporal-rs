@@ -315,6 +315,10 @@ func startFailoverActivity(ctx context.Context, active *restoreCluster, name str
 		return nil, fmt.Errorf("workflow poll queue=%s expected=%v got=%v token_bytes=%d started=%d err=%v", r.TaskQueue.Name, ex, w.GetWorkflowExecution(), len(w.GetTaskToken()), w.GetStartedEventId(), err)
 	}
 	a := &cmd.ScheduleActivityTaskCommandAttributes{ActivityId: "a", ActivityType: &common.ActivityType{Name: "failover"}, TaskQueue: r.TaskQueue, StartToCloseTimeout: durationpb.New(4 * time.Minute), RetryPolicy: &common.RetryPolicy{InitialInterval: durationpb.New(35 * time.Second), MaximumAttempts: 2}}
+	if os.Getenv("ROLLBACK_EXPIRED") == "true" {
+		a.ScheduleToCloseTimeout = durationpb.New(55 * time.Second)
+		a.StartToCloseTimeout = durationpb.New(45 * time.Second)
+	}
 	_, err = active.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: w.TaskToken, Commands: []*cmd.Command{{CommandType: enums.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &cmd.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: a}}}})
 	if err != nil {
 		return nil, err

@@ -1,0 +1,65 @@
+name: S3 archive activity heartbeat replacement
+on:
+  push:
+    paths:
+      - .github/workflows/s3-archive-heartbeat.yml
+      - evals/s3heartbeat/**
+      - rust/crates/temporal-worker/src/archival.rs
+      - rust/crates/temporal-worker/examples/archive_heartbeat.rs
+permissions:
+  contents: read
+jobs:
+  swap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build isolated activity workers and driver
+        run: |
+          set -euo pipefail
+          dir="$PWD/evals/s3heartbeat/testdata"
+          pkg="$PWD/go/common/archiver/s3store"
+          cat > "$RUNNER_TEMP/overlay.json" <<JSON
+          {"Replace":{
+            "$pkg/rust_time_test.go":"$PWD/evals/archival/testdata/s3_time_test.go",
+            "$pkg/heartbeat_probe_test.go":"$dir/worker_test.go",
+            "$PWD/go/temporaltest/archive_swap_test.go":"$dir/swap_test.go"
+          }}
+          JSON
+          (cd go && go test -c -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/go-probe" ./common/archiver/s3store)
+          (cd go && go test -c -overlay "$RUNNER_TEMP/overlay.json" -o "$RUNNER_TEMP/driver" ./temporaltest)
+          cd rust
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-worker --example archive_heartbeat
+      - name: Kill after part 1 commit and recover through Temporal
+        run: |
+          set -euo pipefail
+          export ARCHIVE_DIR=$(mktemp -d)
+          export GO_PROBE="$RUNNER_TEMP/go-probe" RUST_PROBE="$PWD/rust/target/debug/examples/archive_heartbeat"
+          export AWS_EC2_METADATA_DISABLED=true AWS_ACCESS_KEY_ID=fixture AWS_SECRET_ACCESS_KEY=fixture
+          python3 evals/s3heartbeat/storage.py &
+          server=$!
+          trap 'kill "$server" || true; rm -rf "$ARCHIVE_DIR"' EXIT
+          for i in {1..50}; do test -s "$ARCHIVE_DIR/endpoint" && break; sleep 0.1; done
+          export S3_FIXTURE=$(cat "$ARCHIVE_DIR/endpoint")
+          "$GO_PROBE" -test.run '^TestHeartbeatWorker$'
+          "$RUNNER_TEMP/driver" -test.v -test.run '^TestArchiveHeartbeatSwap$' -test.timeout 4m
+      - name: Check fixture formatting
+        run: |
+          gofmt -d evals/s3heartbeat/testdata/*.go
+          test -z "$(gofmt -l evals/s3heartbeat/testdata/*.go)"
+          cd rust
+          rustfmt --edition 2024 --check crates/temporal-worker/{src/archival,examples/archive_heartbeat}.rs

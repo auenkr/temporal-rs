@@ -75,7 +75,10 @@ impl CurrentRow {
 
     fn execution_state(&self) -> Result<WorkflowExecutionState> {
         if !self.data.is_empty() && !self.data_encoding.is_empty() {
-            return wire::decode(&DataBlob::from_row(self.data.clone(), &self.data_encoding));
+            return super::execution::decode_state(&DataBlob::from_row(
+                self.data.clone(),
+                &self.data_encoding,
+            ));
         }
         // Old rows have no serialized state.
         Ok(WorkflowExecutionState {
@@ -97,11 +100,25 @@ impl CurrentRow {
     }
 
     /// The error that tells the caller which run is current.
-    pub fn conflict(&self, msg: String) -> PersistenceError {
-        let state = match self.execution_state() {
+    pub fn conflict(&self, dialect: Dialect, msg: String) -> PersistenceError {
+        let mut state = match self.execution_state() {
             Ok(state) => state,
             Err(e) => return e,
         };
+        // Go WorkflowExecutionStateFromBlob fills a missing start request from
+        // the blob itself. Never replace an explicit entry or rewrite the row.
+        if matches!(dialect, Dialect::MySql | Dialect::Postgres)
+            && !state.create_request_id.is_empty()
+        {
+            state
+                .request_ids
+                .entry(state.create_request_id.clone())
+                .or_insert_with(|| RequestIdInfo {
+                    event_type: wire::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+                    event_id: 1,
+                    ..Default::default()
+                });
+        }
         PersistenceError::CurrentWorkflowConditionFailed(Box::new(CurrentWorkflowConditionFailed {
             msg,
             request_ids: state.request_ids,
@@ -306,21 +323,25 @@ impl CurrentKey {
     }
 
     /// Deletes the record if it still points to the run.
-    pub async fn delete(&self, db: &Db, run_id: Vec<u8>) -> Result<(), DbError> {
-        let table = self.table()?;
+    pub async fn delete(&self, db: &Db, run_id: Vec<u8>) -> Result<()> {
+        // DeleteCurrentWorkflowExecution propagates the plugin validation error directly.
+        let table = self
+            .table()
+            .map_err(|e| PersistenceError::Internal(e.to_string()))?;
         let sql = format!(
             "DELETE FROM {} WHERE {} AND run_id = ?",
             table.name, table.filter
         );
         let mut args = self.args();
         args.push(run_id.into());
-        db.exec(&sql, args).await.map(|_| ())
+        db.exec(&sql, args).await?;
+        Ok(())
     }
 
     /// Go's `assertNotCurrentExecution`. A missing record is fine.
     pub async fn assert_not_current(&self, tx: &mut Tx<'_>, run_id: &[u8]) -> Result<()> {
         match self.lock(tx).await {
-            Ok(row) => assert_run_id_mismatch(run_id, Some(&row)),
+            Ok(row) => assert_run_id_mismatch(tx.dialect(), run_id, Some(&row)),
             Err(DbError::NoRows) => Ok(()),
             Err(e) => Err(load_error(e)),
         }
@@ -341,7 +362,7 @@ impl CurrentKey {
                 current.run_id(),
                 uuid_bytes::to_string(previous_run_id)
             );
-            return Err(current.conflict(msg));
+            return Err(current.conflict(tx.dialect(), msg));
         }
         // Most updates do not change the record. The lock above is held either way.
         if current == *row {
@@ -358,13 +379,20 @@ fn load_error(e: DbError) -> PersistenceError {
 }
 
 /// Go's `assertRunIDMismatch`: a zombie run must not be the current one.
-pub(super) fn assert_run_id_mismatch(run_id: &[u8], current: Option<&CurrentRow>) -> Result<()> {
+pub(super) fn assert_run_id_mismatch(
+    dialect: Dialect,
+    run_id: &[u8],
+    current: Option<&CurrentRow>,
+) -> Result<()> {
     match current {
-        Some(row) if row.run_id == run_id => Err(row.conflict(format!(
-            "assertRunIDMismatch failed. request run ID: {}, current run ID: {}",
-            uuid_bytes::to_string(run_id),
-            row.run_id()
-        ))),
+        Some(row) if row.run_id == run_id => Err(row.conflict(
+            dialect,
+            format!(
+                "assertRunIDMismatch failed. request run ID: {}, current run ID: {}",
+                uuid_bytes::to_string(run_id),
+                row.run_id()
+            ),
+        )),
         _ => Ok(()),
     }
 }

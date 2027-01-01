@@ -169,6 +169,11 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 		}
 		return nil
 	}
+	if peer.terminal != nil {
+		if err := peer.terminal.restart(ctx, peer); err != nil {
+			return nil, err
+		}
+	}
 	if err := awaitRestore(local, "linked predecessor and current successor on standby", check); err != nil {
 		return nil, err
 	}

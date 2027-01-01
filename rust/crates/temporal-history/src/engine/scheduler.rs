@@ -712,7 +712,40 @@ impl WorkflowApi {
                     return Err(Error::unavailable("scheduler transfer no longer bound"));
                 };
                 if key.workflow_id.starts_with(super::scheduler_grant::PREFIX) && number == 2 {
-                    self.issue_scheduler_grant(key, bound.clone())?;
+                    if super::scheduler_grant::recovering() {
+                        // The old claim alone must not permit creation. A stale
+                        // transfer must also fail to rearm it.
+                        let probe = tonic::Request::new(bound.clone());
+                        match frontend.start_workflow_execution(probe).await {
+                            Err(err)
+                                if err.code() == tonic::Code::InvalidArgument
+                                    && err.message() == "inactive scheduler claim" => {}
+                            Err(err) => return Err(Error::unavailable(err.to_string())),
+                            Ok(_) => return Err(Error::internal("inactive claim accepted")),
+                        }
+                        for (snapshot, transfer) in [
+                            (version, task.task_id.saturating_sub(1)),
+                            (
+                                super::scheduler_grant::stale_source_version().await?,
+                                task.task_id,
+                            ),
+                        ] {
+                            if self
+                                .issue_scheduler_grant(key, bound.clone(), snapshot, transfer, c)
+                                .await
+                                .is_ok()
+                            {
+                                return Err(Error::internal("stale scheduler transfer accepted"));
+                            }
+                        }
+                        scheduler_marker!(
+                            "scheduler recovery fenced {} {}",
+                            bound.request_id,
+                            task.task_id
+                        );
+                    }
+                    self.issue_scheduler_grant(key, bound.clone(), version, task.task_id, c)
+                        .await?;
                     let mut altered = bound.clone();
                     altered.input = None;
                     match frontend
@@ -726,18 +759,30 @@ impl WorkflowApi {
                             return Err(Error::internal("scheduler grant negative control failed"));
                         }
                     }
+                    if !super::scheduler_grant::recovering() {
+                        scheduler_marker!(
+                            "scheduler grant rejected altered input {}",
+                            bound.request_id
+                        );
+                    }
+                }
+                if std::env::var("EVALS_CLAIM_PHASE").as_deref() != Ok("hold") {
+                    if super::scheduler_grant::recovering() {
+                        scheduler_marker!(
+                            "scheduler recovery attempt {} {} {}",
+                            request.request_id,
+                            number,
+                            attempt.time.timestamp_micros()
+                        );
+                    }
                     scheduler_marker!(
-                        "scheduler grant rejected altered input {}",
-                        bound.request_id
+                        "scheduler source bound {} {} {} {}",
+                        key.run_id,
+                        request.request_id,
+                        number,
+                        version
                     );
                 }
-                scheduler_marker!(
-                    "scheduler source bound {} {} {} {}",
-                    key.run_id,
-                    request.request_id,
-                    number,
-                    version
-                );
                 let outcome =
                     Self::start_scheduled_workflow(shard, attempt, bound, frontend).await?;
                 match outcome.result {

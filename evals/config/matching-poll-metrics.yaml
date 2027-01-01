@@ -1,0 +1,8 @@
+# Handler counters cover every queue in a namespace. Keep the server's
+# scheduler/batcher pollers and partition forwarding out of the measurement.
+worker.perNamespaceWorkerCount:
+  - value: 0
+matching.numTaskqueueReadPartitions:
+  - value: 1
+matching.numTaskqueueWritePartitions:
+  - value: 1

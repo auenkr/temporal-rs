@@ -613,3 +613,15 @@ async fn only_clean_successful_leases_reuse_the_record() {
 }
 
 mod handoff;
+
+#[test]
+fn sql_record_version_boundary() {
+    for (version, expected) in [(0, 0), (i64::MAX - 1, i64::MAX), (i64::MAX, i64::MIN)] {
+        let (mut state, _) = written_run(local());
+        state.set_update_condition(3, version);
+        assert!(!begin(&mut state, local()));
+        start(&mut state);
+        let (mutation, _) = commit(&mut state);
+        assert_eq!(mutation.db_record_version, expected);
+    }
+}

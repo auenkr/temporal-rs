@@ -1,0 +1,3 @@
+# Disposable mixed History rollback fixture.
+history.enableResetWorkflowRequestIdDeduplication:
+  - value: false

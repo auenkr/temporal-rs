@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +21,8 @@ import (
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/common"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -79,12 +83,100 @@ func checkTransferRetryTimer(ctx context.Context, ns, id string, start *schedule
 	return nil
 }
 
+// The original History has exited with a synced claim. Let Go advance the
+// paused schedule without allowing the outstanding transfer to dispatch.
+func advanceClaimSource(ctx context.Context, env *Env, ns, id, root string, pending *schedulespb.BufferedStart, targets int) error {
+	version := func() (int64, error) {
+		row, err := executionRows(ctx, ns, id, root, `SELECT db_record_version FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid);`)
+		if err != nil {
+			return 0, err
+		}
+		return strconv.ParseInt(row, 10, 64)
+	}
+	task, err := readPendingSchedulerTask(ctx, ns, id, true)
+	if err != nil {
+		return err
+	}
+	env.Cluster.BlockSchedulerDispatch = true
+	defer func() { env.Cluster.BlockSchedulerDispatch = false }()
+	if err := env.Cluster.RecoverHistory(ctx, cluster.Go); err != nil {
+		return err
+	}
+	if err := eventually(ctx, 30*time.Second, func() error {
+		if !env.Cluster.SchedulerDispatchBlocked(pending.RequestId, pending.WorkflowId) {
+			return fmt.Errorf("waiting for Go to block transfer %d", task.GetTaskId())
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	before, err := version()
+	if err != nil {
+		return err
+	}
+	const note = "paused during claim recovery"
+	_, err = schedulerpb.NewSchedulerServiceClient(conn).PatchSchedule(ctx, &schedulerpb.PatchScheduleRequest{
+		NamespaceId: ns, FrontendRequest: &workflowservice.PatchScheduleRequest{
+			Namespace: env.Namespace, ScheduleId: id, RequestId: uuid.NewString(),
+			Patch: &schedulepb.SchedulePatch{Pause: note},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if err := env.Cluster.CrashService("history"); err != nil {
+		return err
+	}
+	after, err := version()
+	if err != nil || after <= before {
+		return fmt.Errorf("expected newer source version after %d, got %d: %v", before, after, err)
+	}
+	_, state, err := schedulerRoot(ctx, ns, id, true)
+	if err != nil || !state.GetSchedule().GetState().GetPaused() || state.GetSchedule().GetState().GetNotes() != note {
+		return fmt.Errorf("Go pause patch missing: %v", err)
+	}
+	live, err := readPendingSchedulerTask(ctx, ns, id, true)
+	if err != nil || !proto.Equal(task, live) || task.GetRunId() != root {
+		return fmt.Errorf("Go patch changed transfer %d: %v", task.GetTaskId(), err)
+	}
+	fmt.Printf("scheduler claim advanced source=%s transfer=%d versions=%d->%d\n", root, task.GetTaskId(), before, after)
+	return schedulerTargetCount(ctx, ns, id, targets)
+}
+
 // Lose the response inside the start client, before the Invoker classifies
 // the result. Each owner must reload the exact backoff set by its predecessor.
 func checkTransferRetry(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest) (*schedulespb.BufferedStart, error) {
 	ns, id := seed.NamespaceId, seed.State.SchedulerState.ScheduleId
 	grant := strings.HasPrefix(id, "chain-reverse-retry-grant-")
-	if grant && original == cluster.Rust {
+	crash := grant && original == cluster.Rust && os.Getenv("SCHEDULER_CLAIM_RECOVERY") == "1"
+	var reserved string
+	postgres := crash && os.Getenv("SCHEDULER_CLAIM_POSTGRES") == "1"
+	committed := postgres && os.Getenv("SCHEDULER_CLAIM_COMMITTED") == "1"
+	var issuer, recovery int
+	if postgres {
+		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("DBNAME") != "temporal_rust_history" ||
+			os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" {
+			return nil, fmt.Errorf("scheduler claims require the disposable Actions candidate database")
+		}
+		_, err := executionRows(ctx, ns, id, "", `CREATE TABLE eval_scheduler_grant (
+			slot integer PRIMARY KEY CHECK (slot=1), decision bytea NOT NULL, reserved text NOT NULL,
+			phase text NOT NULL CHECK (phase IN ('issued','claimed','rearmed','resumed')),
+			issuer bigint NOT NULL, holder bigint, winner integer,
+			epoch bigint NOT NULL DEFAULT 0, deadline timestamptz);`)
+		if err != nil {
+			return nil, err
+		}
+		env.Cluster.SchedulerGrantPostgres = true
+		defer func() {
+			env.Cluster.SchedulerGrantPostgres = false
+			env.Cluster.SchedulerClaimPhase = ""
+		}()
+	} else if grant && original == cluster.Rust {
 		dir, err := os.MkdirTemp("", "scheduler-grant-")
 		if err != nil {
 			return nil, err
@@ -92,6 +184,7 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 		env.Cluster.SchedulerGrantDir = dir
 		defer func() {
 			env.Cluster.SchedulerGrantDir = ""
+			env.Cluster.SchedulerClaimPhase = ""
 			os.RemoveAll(dir)
 		}()
 	}
@@ -102,6 +195,10 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 	for phase, owner := range []string{cluster.Go, original, original, cluster.Go} {
 		final := phase == 3
 		env.Cluster.LoseStartResponse = !final
+		env.Cluster.SchedulerClaimPhase = ""
+		if crash && phase == 1 {
+			env.Cluster.SchedulerClaimPhase = "hold"
+		}
 		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 			if phase == 0 {
 				if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
@@ -117,6 +214,77 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 				}
 				if err := checkTransferRetryTimer(ctx, ns, id, previous); err != nil {
 					return err
+				}
+				if crash && phase == 1 {
+					dir := env.Cluster.SchedulerGrantDir
+					issuer = env.Cluster.PIDs()["history"]
+					if err := eventually(ctx, 35*time.Second, func() error {
+						if postgres {
+							row, err := executionRows(ctx, ns, id, "", `SELECT reserved,issuer FROM eval_scheduler_grant WHERE phase='claimed' AND holder=issuer;`)
+							var pid int
+							if err != nil {
+								return err
+							}
+							if _, err := fmt.Sscan(row, &reserved, &pid); err != nil || pid != issuer {
+								return fmt.Errorf("waiting for PostgreSQL claim by %d: %s", issuer, row)
+							}
+							if committed {
+								if err := schedulerTargetCount(ctx, ns, id, 1); err != nil {
+									return err
+								}
+							}
+							return uuid.Validate(reserved)
+						}
+						data, err := os.ReadFile(filepath.Join(dir, "held"))
+						if err != nil {
+							return err
+						}
+						reserved = string(data)
+						return uuid.Validate(reserved)
+					}); err != nil {
+						return fmt.Errorf("waiting for synced claim: %w", err)
+					}
+					pid := env.Cluster.PIDs()["history"]
+					if err := env.Cluster.CrashService("history"); err != nil {
+						return err
+					}
+					count := 0
+					if committed {
+						count = 1
+						if err := eventually(ctx, 10*time.Second, func() error {
+							row, err := executionRows(ctx, ns, id, reserved, `SELECT count(*) FROM eval_scheduler_grant
+								WHERE reserved=:'rid' AND winner>0 AND holder=issuer AND phase='claimed'
+								AND epoch=1 AND deadline<=clock_timestamp();`)
+							if err != nil || row != "1" {
+								return fmt.Errorf("waiting for expired winning lease: %q %v", row, err)
+							}
+							return nil
+						}); err != nil {
+							return err
+						}
+						row, err := executionRows(ctx, ns, previous.WorkflowId, reserved, "SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid);")
+						if err != nil || row != "1" {
+							return fmt.Errorf("missing reserved execution %s: %q %v", reserved, row, err)
+						}
+						_, state, err := schedulerRoot(ctx, ns, id, true)
+						if err != nil || state.GetInfo().GetActionCount() != 0 {
+							return fmt.Errorf("expected unconfirmed source: %v %v", state, err)
+						}
+					}
+					if err := schedulerTargetCount(ctx, ns, id, count); err != nil {
+						return err
+					}
+					fmt.Printf("scheduler claim crashed pid=%d reserved=%s targets=%d\n", pid, reserved, count)
+					if os.Getenv("SCHEDULER_CLAIM_ADVANCE") == "1" {
+						if err := advanceClaimSource(ctx, env, ns, id, root, previous, count); err != nil {
+							return fmt.Errorf("advance claimed transfer: %w", err)
+						}
+					}
+					env.Cluster.SchedulerClaimPhase = "recover"
+					if err := env.Cluster.RecoverHistory(ctx, original); err != nil {
+						return err
+					}
+					recovery = env.Cluster.PIDs()["history"]
 				}
 			}
 			return eventually(ctx, 42*time.Second, func() error {
@@ -144,9 +312,18 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 					if phase == 0 {
 						limit = 18 * time.Second
 					}
-					delay := b.BackoffTime.AsTime().Sub(mark)
+					// A recovered transfer may already have waited through
+					// multiple owners since the Invoker advanced its watermark.
+					base := mark
+					if crash && phase == 1 {
+						base, err = env.Cluster.RecoveredAttemptTime(b.RequestId, previous.Attempt)
+						if err != nil || base.Before(mark) || base.After(time.Now()) {
+							return fmt.Errorf("invalid recovery time %v after %v: %v", base, mark, err)
+						}
+					}
+					delay := b.BackoffTime.AsTime().Sub(base)
 					if delay < limit*8/10 || delay > limit+2*time.Second {
-						return fmt.Errorf("retry delay %s outside jitter window from watermark %v", delay, mark)
+						return fmt.Errorf("retry delay %s outside jitter window from %v", delay, base)
 					}
 					if err := checkTransferRetryTimer(ctx, ns, id, b); err != nil {
 						return err
@@ -177,6 +354,9 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 				}
 				if grant && phase == 1 {
 					target = actual
+					if crash && actual != reserved {
+						return fmt.Errorf("reserved run %s changed to %s", reserved, actual)
+					}
 				}
 				if actual == "" || actual != target || key.RunId != root {
 					return fmt.Errorf("changed run: schedule=%s target=%s", key.RunId, actual)
@@ -246,6 +426,17 @@ func checkTransferRetry(ctx context.Context, env *Env, original string, run func
 		if err != nil {
 			return nil, fmt.Errorf("post-commit replay on %s: %w", owner, err)
 		}
+	}
+	if postgres {
+		query := `SELECT issuer,holder FROM eval_scheduler_grant WHERE reserved=:'rid' AND phase='resumed' AND issuer<>holder`
+		if committed {
+			query += ` AND epoch=2 AND winner>0`
+		}
+		row, err := executionRows(ctx, ns, id, target, query+";")
+		if err != nil || row != fmt.Sprintf("%d %d", issuer, recovery) {
+			return nil, fmt.Errorf("unexpected durable grant owners %q: %v", row, err)
+		}
+		fmt.Printf("scheduler PostgreSQL grant issuer=%d recovery=%d target=%s\n", issuer, recovery, target)
 	}
 	return previous, nil
 }

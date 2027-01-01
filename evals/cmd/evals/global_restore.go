@@ -35,6 +35,8 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+	terminal              *rawTerminal
+	cancelStream          *cancelStreamTrace
 	outbound              *outboundActivityTrace
 	activityRelay         *gapRelay
 	adminRounds           chan *adminRound
@@ -68,6 +70,13 @@ func (c *restoreCluster) launch(ctx context.Context, binary, label string, servi
 	}
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Env, cmd.Stdout, cmd.Stderr = c.env, log, log
+	if os.Getenv("CANCEL_STREAM") == "runtime" && c.name == "standby" && binary == os.Getenv("RUST_SERVER") && len(services) == 1 && services[0] == "history" {
+		mode := "existing"
+		if label == "history-rust" {
+			mode = "new"
+		}
+		cmd.Env = append(cmd.Env, "TEMPORAL_HISTORY_REQUIRED_READER="+mode+":1:1")
+	}
 	if c.name == "active" && strings.HasPrefix(os.Getenv("PICKUP_DELIVERY"), "delivery-unsent-") && len(services) == 1 && services[0] == "history" {
 		cmd.Env = append(cmd.Env, "TRANSFER_PHASE="+label)
 	}
@@ -193,6 +202,10 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	if err != nil {
 		return err
 	}
+	if os.Getenv("RAW_MULTI_READY") == "true" {
+		standby, active := reverseCounts()
+		c.env = append(c.env, fmt.Sprintf("NUM_HISTORY_SHARDS=%d", map[string]int{"active": active, "standby": standby}[c.name]))
+	}
 	if unequalCleanup() {
 		count := map[string]string{"active": "4", "standby": "8", "replica": "2"}[c.name]
 		c.env = append(c.env, "NUM_HISTORY_SHARDS="+count)
@@ -301,10 +314,10 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
 	isolateHistory := offset == 0 && (os.Getenv("DISPLACED_COLD") == "true" || os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "" || os.Getenv("FAILBACK_PREDELIVERY") == "true")
-	if offset == 0 && os.Getenv("FAILBACK_REVERSE_RECEIVER") != "" {
+	if offset == 0 && (os.Getenv("FAILBACK_REVERSE_RECEIVER") != "" || os.Getenv("RAW_SOURCE_RESTART") == "true") {
 		isolateHistory = true
 	}
-	if offset == 1000 && (os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" || os.Getenv("READER_RESUME") == "true" || os.Getenv("READER_OWNER") == "true") {
+	if os.Getenv("READER_REVERSE") == "true" || offset == 1000 && (os.Getenv("TIERED_EXISTING_SNAPSHOT") == "true" || os.Getenv("READER_RESUME") == "true" || os.Getenv("READER_OWNER") == "true" || os.Getenv("RAW_RESTART") == "true") {
 		isolateHistory = true
 	}
 	if offset == 0 && os.Getenv("PICKUP_DELIVERY") != "" {
@@ -329,8 +342,9 @@ func (c *restoreCluster) startWithPeers(ctx context.Context, offset int, mode st
 		c.peers = append(c.peers, worker)
 		goServices = nil
 	}
+	restartStandby := offset == 1000 && (os.Getenv("ROLLBACK_OVERDUE") == "true" || os.Getenv("RUNNING_CANCEL") == "true")
 	for _, service := range []string{"matching", "history"} {
-		if isolateHistory && service == "history" && mode == "go" {
+		if service == "history" && (isolateHistory && mode == "go" || restartStandby && (mode == "go" || mode == "matching")) {
 			peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "history-go", service)
 			if err != nil {
 				return err
@@ -473,6 +487,19 @@ func globalRestore() (err error) {
 			active.adminRounds = make(chan *adminRound)
 		}
 		relay = &gapRelay{source: active.conn, adminRounds: active.adminRounds}
+		if os.Getenv("RAW_TERMINAL") == "true" {
+			relay.terminal = &rawTerminal{}
+			if os.Getenv("RAW_RESTART") == "true" {
+				if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PLUGIN") != "postgres12" {
+					return fmt.Errorf("raw restart requires isolated Actions PostgreSQL")
+				}
+				standby.terminal = relay.terminal
+				standby.terminal.pending = make(chan rawRetry)
+				if os.Getenv("RAW_SOURCE_RESTART") == "true" {
+					standby.terminal.source = active
+				}
+			}
+		}
 		if duplicate {
 			relay.buffered = &bufferedReplay{}
 		}
@@ -487,11 +514,30 @@ func globalRestore() (err error) {
 				relay.updateQueue = &updateQueueProbe{ready: make(chan struct{})}
 			}
 		}
-		address, stop, e := relay.listen()
-		if e != nil {
-			return e
+		var address string
+		if os.Getenv("RAW_RELAY_RESTART") == "true" {
+			p := standby.terminal
+			if p == nil || p.source == nil || os.Getenv("RAW_JOINT_RESTART") != "true" {
+				return fmt.Errorf("relay replacement requires joint History downtime")
+			}
+			p.process = &rawProcess{address: "127.0.0.1:0"}
+			defer p.process.stop()
+			if os.Getenv("RAW_BOTH_RELAYS") == "true" {
+				p.reverse = &rawProcess{address: "127.0.0.1:0", reverse: true}
+				defer p.reverse.stop()
+			}
+			if err := p.startRelay(ctx); err != nil {
+				return err
+			}
+			address = p.process.address
+		} else {
+			var stop func()
+			address, stop, err = relay.listen()
+			if err != nil {
+				return err
+			}
+			defer stop()
 		}
-		defer stop()
 		standby.relayAddress = address
 		if os.Getenv("FAILBACK_INCREMENTAL") == "true" {
 			standby.activityRelay = relay
@@ -560,12 +606,16 @@ func globalRestore() (err error) {
 			standby.reverse.committed = make(chan struct{}, 1)
 			standby.reverse.blockAck.Store(true)
 		}
-		address, stop, err := standby.reverse.listen()
-		if err != nil {
-			return err
+		if standby.terminal != nil && standby.terminal.reverse != nil {
+			standby.address = standby.terminal.reverse.address
+		} else {
+			address, stop, err := standby.reverse.listen()
+			if err != nil {
+				return err
+			}
+			defer stop()
+			standby.address = address
 		}
-		defer stop()
-		standby.address = address
 		defer func() {
 			for _, check := range standby.reverse.checks {
 				if e := check(); e != nil {
@@ -597,6 +647,32 @@ func globalRestore() (err error) {
 		}
 	}
 	var outboundAddress string
+	if mode := os.Getenv("CANCEL_STREAM"); mode == "immediate" || mode == "ready" || mode == "durable" || mode == "bootstrap" || mode == "runtime" {
+		standby.cancelStream = &cancelStreamTrace{mode: mode, release: make(chan struct{})}
+		if mode == "bootstrap" || mode == "runtime" {
+			standby.cancelStream.bootstrap = &reverseBootstrap{first: make(chan struct{}), denied: make(chan struct{})}
+		}
+		observer := &gapRelay{source: standby.conn, cancelStream: standby.cancelStream}
+		address, stop, err := observer.listen()
+		if err != nil {
+			return err
+		}
+		defer stop()
+		outboundAddress = address
+	}
+	if os.Getenv("READER_ACK_LOSS") == "true" {
+		if continuity.stall == nil || len(continuity.runs) != 2 || os.Getenv("READER_REVERSE") != "true" {
+			return fmt.Errorf("expected disposable reverse reader fixture")
+		}
+		continuity.loss = &reverseLoss{run: continuity.runs[0].RunId, disconnect: make(chan struct{}), repeat: os.Getenv("READER_EFFECT") == "true"}
+		observer := &gapRelay{source: standby.conn, loss: continuity.loss}
+		address, stop, err := observer.listen()
+		if err != nil {
+			return err
+		}
+		defer stop()
+		outboundAddress = address
+	}
 	if os.Getenv("FAILBACK_OUTBOUND") == "true" {
 		standby.outbound = &outboundActivityTrace{}
 		observer := &gapRelay{source: standby.conn, outbound: standby.outbound}
@@ -648,8 +724,13 @@ func globalRestore() (err error) {
 	}); err != nil {
 		return err
 	}
+	if trace := standby.cancelStream; trace != nil && trace.bootstrap != nil {
+		if err := trace.bootstrap.initialize(ctx, standby); err != nil {
+			return err
+		}
+	}
 	if os.Getenv("READER_READINESS") == "true" {
-		if err := fixtureReaders(ctx, "caught-up"); err != nil {
+		if err := fixtureReaders(ctx, "caught-up", active, standby); err != nil {
 			return err
 		}
 		if os.Getenv("READER_CONTINUITY") == "true" {
@@ -797,10 +878,35 @@ func globalRestore() (err error) {
 		if err := compareFailover(ctx, active, standby, nil, true, "retry"); err != nil {
 			return err
 		}
-		if !relay.dropped.Load() || !relay.repaired.Load() {
+		if p := relay.terminal; p != nil && p.reverse != nil {
+			if err := p.reverse.verifyReverse(ctx, standby); err != nil {
+				return err
+			}
+		}
+		if p := relay.terminal; p != nil && p.process != nil {
+			if !p.dropped.Load() || !p.released.Load() || p.attempts.Load() < 6 {
+				return fmt.Errorf("missing independent relay retries: %d", p.attempts.Load())
+			}
+		} else if !relay.dropped.Load() || !relay.repaired.Load() {
 			return fmt.Errorf("stream repair not observed: dropped=%v fetched=%v", relay.dropped.Load(), relay.repaired.Load())
 		}
 		fmt.Println("verified missing stream event 3 recovered through raw history (2,4)")
+		if p := relay.terminal; p != nil {
+			return awaitRestore(ctx, "raw terminal recovery acknowledgement", func(call context.Context) error {
+				if p.unsafe.Load() || !p.released.Load() || p.attempts.Load() < 2 || p.covered.Load() <= p.blocked.Load() {
+					return fmt.Errorf("raw terminal attempts=%d unsafe=%v blocked=%d ack=%d", p.attempts.Load(), p.unsafe.Load(), p.blocked.Load(), p.covered.Load())
+				}
+				if p.pending != nil {
+					_, cursor, err := rawCheckpoint(call)
+					if err != nil || cursor <= p.blocked.Load() {
+						return fmt.Errorf("waiting for recovered reader cursor=%d: %v", cursor, err)
+					}
+					fmt.Printf("raw terminal recovered persisted=%d\n", cursor)
+				}
+				fmt.Printf("raw terminal verified blocked=%d recovered ack=%d attempts=%d\n", p.blocked.Load(), p.covered.Load(), p.attempts.Load())
+				return nil
+			})
+		}
 		if os.Getenv("GAP_ORDER") == "restart" && os.Getenv("RESTORE_RUST_PEERS") == "sender-rust" {
 			early := relay.early.Load()
 			if early == nil {
@@ -1110,6 +1216,16 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 					}
 				}
 				fmt.Println("reverse release after retry failback v11")
+				if standby.terminal != nil && standby.terminal.reverse != nil {
+					if os.Getenv("RAW_READINESS") == "true" {
+						if err := standby.terminal.reverse.heldTarget(ctx, standby, takeover.RunId); err != nil {
+							return err
+						}
+					}
+					if _, err := standby.terminal.reverse.input.Write([]byte{1}); err != nil {
+						return err
+					}
+				}
 				close(standby.reverse.release)
 				if os.Getenv("GAP_ORDER") == "restart" {
 					r := standby.reverse
@@ -1163,6 +1279,28 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				closed, err := fullLocalHistory(local, target.workflow, name, takeover)
 				if err != nil {
 					return err
+				}
+				if os.Getenv("RAW_MULTI_READY") == "true" && successor == "retry" {
+					if os.Getenv("RAW_HOLD_LOW") == "true" {
+						if err := awaitRestore(local, "HIGH termination before LOW snapshot", func(call context.Context) error {
+							got, err := fullLocalHistory(call, active.workflow, name, takeover)
+							if err != nil || !proto.Equal(got, closed) {
+								return fmt.Errorf("waiting for termination: %v", err)
+							}
+							return nil
+						}); err != nil {
+							return err
+						}
+						generated, err := adminservice.NewAdminServiceClient(standby.conn).GenerateLastHistoryReplicationTasks(ctx, &adminservice.GenerateLastHistoryReplicationTasksRequest{
+							Namespace: name, Execution: takeover, TargetClusters: []string{active.name},
+						})
+						if err != nil || generated.GetHistoryLength() != int64(len(closed.Events)) {
+							return fmt.Errorf("generate LOW snapshot: %v %v", generated, err)
+						}
+					}
+					if err := standby.terminal.reverse.seedHealthy(ctx, standby, active, name, takeover.RunId); err != nil {
+						return err
+					}
 				}
 				events := closed.GetEvents()
 				if standby.reverse != nil {
@@ -1471,8 +1609,10 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 // queue. Require a fresh acknowledgement from every shard before writing.
 // After the swap this also proves the reverse direction of the Rust bridge.
 func waitForReplicationAcks(ctx context.Context, remote string, since, writeEpoch time.Time) error {
+	standby, expected := reverseCounts()
 	address := "127.0.0.1:7234"
 	if remote == "active" {
+		expected = standby
 		address = "127.0.0.1:8234"
 	}
 	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -1487,8 +1627,8 @@ func waitForReplicationAcks(ctx context.Context, remote string, since, writeEpoc
 		if err != nil {
 			return err
 		}
-		if len(resp.Shards) != 4 {
-			return fmt.Errorf("expected four active shards, got %d", len(resp.Shards))
+		if len(resp.Shards) != expected {
+			return fmt.Errorf("expected %d local shards, got %d", expected, len(resp.Shards))
 		}
 		// Go TrackTasks ignores repeated watermarks. Idle shards retain their
 		// timestamp while the shard receiving a workflow advances.

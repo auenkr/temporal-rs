@@ -9,6 +9,7 @@ mod namespace_mutation;
 mod nexus;
 mod replication;
 pub use replication::ActivityProgress;
+pub(crate) use replication::checkpoint as replication_checkpoint;
 mod replication_poll;
 mod replication_sync;
 mod scheduler;

@@ -11,7 +11,7 @@ use temporal_persistence::tasks::{Category, Key};
 use temporal_persistence::types::RangeCompleteHistoryTasksRequest;
 use temporal_proto::temporal::server::api::persistence::v1 as pb;
 
-use super::{ShardImpl, replication_reader_id};
+use super::{ShardContext, ShardImpl, replication_reader_id};
 use crate::error::Result;
 
 // The first unread task is excluded. A missing reader cannot be treated as caught up.
@@ -96,6 +96,11 @@ impl ShardImpl {
             return Ok(completed);
         }
         let clusters = metadata.all_cluster_info();
+        let high = if let Some(reader) = self.required_reader() {
+            high.min(super::required_cursor(&durable, reader, i64::MAX - 1)?)
+        } else {
+            high
+        };
         let next = boundary(current, &clusters, self.id, &durable, high);
         let Some(next) = next.filter(|id| *id > completed) else {
             return Ok(completed);

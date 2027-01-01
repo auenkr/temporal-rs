@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	enums "go.temporal.io/server/api/enums/v1"
 	details "go.temporal.io/server/api/errordetails/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -39,6 +41,10 @@ type middleOutage struct {
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	cancelStream      *cancelStreamTrace
+	loss              *reverseLoss
+	reverseReport     func(rawReport)
+	terminal          *rawTerminal
 	stall             *readerStall
 	cleanup           *cleanupGate
 	buffered          *bufferedReplay
@@ -261,6 +267,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			return err
 		}
 		if strings.HasPrefix(req.GetExecution().GetWorkflowId(), "gap-") && req.StartEventId == 2 && req.EndEventId == 4 && len(page.HistoryBatches) == 1 {
+			if r.terminal != nil {
+				if err := r.terminal.resend(ctx, req, page); err != nil {
+					return err
+				}
+				if !r.terminal.released.Load() {
+					return down.SendMsg(page)
+				}
+			}
 			r.repaired.Store(true)
 		}
 		if strings.HasPrefix(req.GetExecution().GetWorkflowId(), "reset-gap-") && req.StartEventId == 0 && req.EndEventId == 4 && len(page.HistoryBatches) > 0 {
@@ -286,6 +300,35 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		return ctx.Err()
 	}
 	firstShard := strings.Join(md.Get("temporal-server-shard-id"), "") == "1"
+	trace := r.cancelStream
+	if !firstShard {
+		trace = nil
+	}
+	if trace != nil && trace.hold.Load() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-trace.release:
+		}
+	}
+	if trace != nil && trace.mode == "bootstrap" {
+		if err := trace.bootstrap.admit(ctx); err != nil {
+			return status.Error(codes.Unavailable, err.Error())
+		}
+	}
+	var reverseShard int
+	if r.reverseReport != nil || (r.terminal != nil && os.Getenv("RAW_MULTI_READY") == "true") {
+		source, err := strconv.Atoi(strings.Join(md.Get("temporal-server-shard-id"), ""))
+		target, parseErr := strconv.Atoi(strings.Join(md.Get("temporal-client-shard-id"), ""))
+		slot := max(source, target)
+		if err != nil || parseErr != nil || slot < 1 || slot > 4 || rawPairs(r.reverseReport != nil)[slot-1] != (rawPair{source, target}) {
+			return fmt.Errorf("unexpected replication mapping %d -> %d", source, target)
+		}
+		firstShard = slot == 1
+		if r.reverseReport != nil && (firstShard || os.Getenv("RAW_MULTI_READY") == "true") {
+			reverseShard = slot
+		}
+	}
 	if r.updateQueue != nil && firstShard {
 		select {
 		case <-ctx.Done():
@@ -318,7 +361,13 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		connection = r.outbound.next.Add(1)
 	}
 	var stream int32
-	if (r.disconnect != nil || r.buffered != nil || r.cleanup != nil) && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
+	if trace != nil {
+		stream = trace.open(cancel)
+	} else if reverseShard != 0 {
+		stream = r.streams.Add(1)
+		r.reverseReport(rawReport{Kind: "reverse-open", Stream: stream, Shard: reverseShard})
+		defer r.reverseReport(rawReport{Kind: "reverse-close", Stream: stream, Shard: reverseShard})
+	} else if (r.disconnect != nil || r.buffered != nil || r.cleanup != nil || r.loss != nil) && firstShard {
 		stream = r.streams.Add(1)
 		fmt.Printf("commit stream opened %d\n", stream)
 	}
@@ -328,6 +377,35 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
 			if down.RecvMsg(req) != nil {
 				return
+			}
+			if trace != nil {
+				state := req.GetSyncReplicationState()
+				fmt.Printf("cancel receiver stream=%d base=%d high=%d\n", stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				if bootstrap := trace.bootstrap; bootstrap != nil && !bootstrap.restarted.Load() {
+					bootstrap.firstOnce.Do(func() { close(bootstrap.first) })
+					<-ctx.Done()
+					return
+				}
+				if up.Send(req) != nil {
+					return
+				}
+				trace.acknowledge(stream, state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				continue
+			}
+			if r.loss != nil && firstShard {
+				state := req.GetSyncReplicationState()
+				ack := max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark())
+				if r.loss.drop(stream, ack) {
+					select {
+					case <-ctx.Done():
+					case <-r.loss.disconnect:
+					}
+					return
+				}
+			}
+			if r.terminal != nil && firstShard {
+				state := req.GetSyncReplicationState()
+				r.terminal.observe(max(state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark()))
 			}
 			if generation > 0 && req.GetSyncReplicationState().GetInclusiveLowWatermark() > r.updateQueue.id {
 				r.updateQueue.acked.Store(generation)
@@ -441,6 +519,17 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if up.Send(req) != nil {
 				return
 			}
+			if reverseShard != 0 {
+				state := req.GetSyncReplicationState()
+				ack := state.GetInclusiveLowWatermark()
+				if os.Getenv("RAW_TIERED") == "true" {
+					high, low := state.GetHighPriorityState(), state.GetLowPriorityState()
+					if high == nil || low == nil || ack != min(high.GetInclusiveLowWatermark(), low.GetInclusiveLowWatermark()) {
+						return
+					}
+				}
+				r.reverseReport(rawReport{Kind: "reverse-ack", Stream: stream, Shard: reverseShard, ID: ack, High: state.GetHighPriorityState().GetInclusiveLowWatermark(), Low: state.GetLowPriorityState().GetInclusiveLowWatermark()})
+			}
 		}
 	}()
 	var pending []*replicationspb.ReplicationTask
@@ -449,6 +538,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	var activityUpdates []*replicationspb.ReplicationTask
 	var delayed []*adminservice.StreamWorkflowReplicationMessagesResponse
 	var earlier *replicationspb.ReplicationTask
+	split := reverseShard == 1 && rawSplitPriority()
+	holdLow := split && os.Getenv("RAW_HOLD_LOW") == "true"
+	heldPriority, freePriority := enums.TASK_PRIORITY_HIGH, enums.TASK_PRIORITY_LOW
+	if holdLow {
+		heldPriority, freePriority = freePriority, heldPriority
+	}
+	var freeEnd, marker int64
+	var heldFrames []*adminservice.StreamWorkflowReplicationMessagesResponse
 	for {
 		resp, err := up.Recv()
 		if err != nil {
@@ -456,6 +553,27 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				r.cleanup.cold.streamEnded(stream, err)
 			}
 			return err
+		}
+		if trace != nil {
+			batch := resp.GetMessages()
+			fmt.Printf("cancel sender stream=%d exclusive=%d priority=%v tasks=%d\n", stream, batch.GetExclusiveHighWatermark(), batch.GetPriority(), len(batch.GetReplicationTasks()))
+			if err := down.SendMsg(resp); err != nil {
+				return err
+			}
+			for _, task := range batch.GetReplicationTasks() {
+				if run := task.GetHistoryTaskAttributes().GetRunId(); run != "" {
+					trace.deliver(stream, run, task.SourceTaskId)
+				}
+			}
+			continue
+		}
+		if r.loss != nil && firstShard {
+			for _, task := range resp.GetMessages().GetReplicationTasks() {
+				r.loss.observe(stream, task)
+			}
+		}
+		if split && resp.GetMessages().GetPriority() == freePriority {
+			freeEnd = resp.GetMessages().GetExclusiveHighWatermark()
 		}
 		if r.stall != nil && firstShard && r.stall.paused.Load() {
 			if tasks := resp.GetMessages().GetReplicationTasks(); len(tasks) > 0 {
@@ -635,10 +753,39 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") {
 					r.resetID.Store(task.SourceTaskId)
 				}
+				if reverseShard > 1 && strings.HasPrefix(a.GetWorkflowId(), "ready-shard-") {
+					r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: a.RunId})
+				}
+				if holdLow {
+					snapshot := task.GetSyncWorkflowStateTaskAttributes()
+					raw := task.GetRawTaskInfo()
+					if snapshot != nil && strings.HasPrefix(raw.GetWorkflowId(), "gap-") {
+						if batch.Priority != heldPriority || task.Priority != heldPriority || raw.Priority != heldPriority || !snapshot.GetIsForceReplication() || !raw.IsForceReplication || raw.TaskId != task.SourceTaskId || snapshot.GetWorkflowState().GetExecutionState().GetRunId() != raw.RunId || len(raw.TargetClusters) != 1 || raw.TargetClusters[0] != "active" {
+							return fmt.Errorf("invalid forced LOW snapshot %d", task.SourceTaskId)
+						}
+						if r.firstID.CompareAndSwap(0, task.SourceTaskId) {
+							fmt.Printf("live LOW snapshot held id=%d run=%s\n", task.SourceTaskId, raw.RunId)
+							r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: raw.RunId})
+						}
+					}
+					if strings.HasPrefix(a.GetWorkflowId(), "live-high-") && batch.Priority == freePriority && task.Priority == freePriority && task.SourceTaskId > r.firstID.Load() {
+						marker = task.SourceTaskId
+						fmt.Printf("live HIGH marker id=%d run=%s\n", marker, a.RunId)
+					}
+					continue
+				}
 				if !strings.HasPrefix(a.GetWorkflowId(), "gap-") {
 					continue
 				}
-				r.firstID.CompareAndSwap(0, task.SourceTaskId)
+				if r.firstID.CompareAndSwap(0, task.SourceTaskId) && r.reverseReport != nil && firstShard {
+					r.reverseReport(rawReport{Kind: "reverse-task", Shard: reverseShard, ID: task.SourceTaskId, Run: a.RunId})
+				}
+				if split {
+					if batch.Priority != enums.TASK_PRIORITY_HIGH {
+						return fmt.Errorf("termination priority %v, expected high", batch.Priority)
+					}
+					continue
+				}
 				if os.Getenv("GAP_ORDER") != "catchup" {
 					select {
 					case <-r.release:
@@ -905,12 +1052,49 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					h := new(historypb.History)
 					if proto.Unmarshal(blob.GetData(), h) == nil && len(h.Events) == 1 && h.Events[0].EventId == 3 {
 						r.dropped.Store(true)
+						if r.terminal != nil && r.terminal.report != nil {
+							r.terminal.report(rawReport{Kind: "drop"})
+						}
 						continue
+					}
+					if r.terminal != nil && firstShard && len(h.Events) > 0 && h.Events[0].EventId == 4 {
+						if r.terminal.blocked.CompareAndSwap(0, task.SourceTaskId) && r.terminal.report != nil {
+							r.terminal.report(rawReport{Kind: "blocked", ID: task.SourceTaskId})
+						}
 					}
 				}
 				keep = append(keep, task)
 			}
 			batch.ReplicationTasks = keep
+		}
+		// Keep each priority ordered. In LOW hold mode require a later HIGH
+		// history payload before waiting for the controller's release byte.
+		if split && r.firstID.Load() > 0 {
+			switch resp.GetMessages().GetPriority() {
+			case heldPriority:
+				heldFrames = append(heldFrames, resp)
+			case freePriority:
+				if err := down.SendMsg(resp); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("unknown tiered priority")
+			}
+			if freeEnd <= r.firstID.Load() || (holdLow && (marker == 0 || freeEnd <= marker)) {
+				continue
+			}
+			select {
+			case <-r.release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			for _, frame := range heldFrames {
+				if err := down.SendMsg(frame); err != nil {
+					return err
+				}
+			}
+			heldFrames, split = nil, false
+			continue
 		}
 		if err := down.SendMsg(resp); err != nil {
 			return err

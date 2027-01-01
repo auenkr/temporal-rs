@@ -5,8 +5,38 @@ on:
       probe:
         description: Start directly on History, or retried attempts through Matching
         type: choice
-        options: [matching, history]
+        options: [matching, history, rollback]
         default: matching
+      cancellation_stream:
+        description: Trace reverse cancellation replication with fixed Rust Matching in rollback mode
+        type: choice
+        options: ['off', compare, immediate, ready, durable, prevention, bootstrap, runtime, runtime-rust]
+        default: 'off'
+      pending_cancel_restart:
+        description: Restart promoted History between cancellation heartbeat and worker acknowledgment
+        type: boolean
+        default: false
+      running_cancel:
+        description: With the rollback probe, hand off a running activity after a cancellation request
+        type: boolean
+        default: false
+      rollback_cancel:
+        description: Commit workflow activity cancellation during retry backoff before rollback
+        type: boolean
+        default: false
+      rollback_expired:
+        description: Hold History offline past both retry and schedule-to-close deadlines
+        type: boolean
+        default: false
+      rollback_overdue:
+        description: Stop temporary History through the retry deadline before rollback
+        type: boolean
+        default: false
+      rollback_matching:
+        description: Matching implementation held fixed on both clusters during rollback
+        type: choice
+        options: [go, rust]
+        default: go
       modes:
         description: Rust services, out of go, sender, receiver, history, matching and both, or first_second to choose for each cluster
         default: '["go","matching_go","go_matching","matching_history","history_matching","both_go","go_both","both_history","history_both"]'
@@ -70,10 +100,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
+      max-parallel: ${{ inputs.probe == 'rollback' && 1 || 256 }}
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.modes) }}
-        stamp: ${{ fromJSON(inputs.stamps) }}
+        peers: >-
+          ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'runtime-rust' && '["matching_both"]'
+            || inputs.probe == 'rollback' && inputs.cancellation_stream != 'off' && '["matching_matching","matching_both","both_matching"]'
+            || inputs.probe == 'rollback' && inputs.rollback_matching == 'rust' && '["matching_both","both_matching"]'
+            || inputs.probe == 'rollback' && '["receiver","sender"]' || inputs.modes) }}
+        stamp: ${{ fromJSON(inputs.probe == 'rollback' && '["increment"]' || inputs.stamps) }}
+        recovery: >-
+          ${{ fromJSON(inputs.probe == 'rollback' && inputs.cancellation_stream == 'compare' && '["immediate","ready"]'
+            || inputs.probe == 'rollback' && inputs.cancellation_stream == 'prevention' && '["immediate","durable"]'
+            || inputs.probe == 'rollback' && format('[{0}]', toJSON(inputs.cancellation_stream)) || '["off"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -95,7 +134,18 @@ jobs:
       DYNAMIC_CONFIG: config/global-restore.yaml
       ACTIVITY_FAILOVER: 'true'
       ACTIVITY_INACTIVE_START: ${{ inputs.probe == 'history' }}
-      ACTIVITY_MATCHING_START: ${{ inputs.probe != 'history' }}
+      ACTIVITY_MATCHING_START: ${{ inputs.probe == 'matching' }}
+      ACTIVITY_FAILBACK: ${{ inputs.probe == 'rollback' }}
+      ACTIVITY_RETRY_ROLLBACK: ${{ inputs.probe == 'rollback' }}
+      CANCEL_STREAM: ${{ matrix.recovery == 'runtime-rust' && 'runtime' || matrix.recovery }}
+      RUNNING_CANCEL: ${{ inputs.probe == 'rollback' && (inputs.running_cancel || inputs.pending_cancel_restart || matrix.recovery != 'off') }}
+      PENDING_CANCEL_RESTART: ${{ inputs.probe == 'rollback' && (inputs.pending_cancel_restart || matrix.recovery != 'off') }}
+      ROLLBACK_CANCEL: ${{ inputs.probe == 'rollback' && inputs.rollback_cancel }}
+      ROLLBACK_OVERDUE: ${{ inputs.probe == 'rollback' && (inputs.rollback_overdue || inputs.rollback_expired) }}
+      ROLLBACK_EXPIRED: ${{ inputs.probe == 'rollback' && inputs.rollback_expired }}
+      READER_STAMP: ${{ matrix.stamp }}
+      READER_TIMING: ${{ inputs.probe == 'rollback' }}
+      READER_QUEUED_SWAP: ${{ inputs.probe == 'rollback' }}
       ACTIVITY_RETRY_STAMP: ${{ matrix.stamp }}
       MATCHING_PARTITIONS: ${{ inputs.partitions }}
       RESTORE_RUST_PEERS: ${{ matrix.peers }}
@@ -116,6 +166,9 @@ jobs:
           mkdir -p "$RESULTS"
           echo "Run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT revision $GITHUB_SHA $RESTORE_RUST_PEERS $ACTIVITY_RETRY_STAMP partitions=$MATCHING_PARTITIONS" > "$RESULTS/revision.txt"
           printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          if [[ "$CANCEL_STREAM" == durable || "$CANCEL_STREAM" == bootstrap || ( "$CANCEL_STREAM" == runtime && "$RESTORE_RUST_PEERS" != matching_both ) ]]; then
+            printf 'history.shardFirstUpdateInterval:\n  - value: 0s\nhistory.shardUpdateMinInterval:\n  - value: 0s\n' >> "$DYNAMIC_CONFIG"
+          fi
           if [[ "$ACTIVITY_MATCHING_START" == true ]]; then
             printf 'matching.numTaskqueueWritePartitions:\n  - value: %s\nmatching.numTaskqueueReadPartitions:\n  - value: %s\n' "$MATCHING_PARTITIONS" "$MATCHING_PARTITIONS" >> "$DYNAMIC_CONFIG"
           elif [[ "$MATCHING_PARTITIONS" != 1 ]]; then
@@ -134,8 +187,30 @@ jobs:
           for cluster in active standby; do
             scripts/setup-postgres.sh "global_$cluster" "visibility_$cluster" > "$RESULTS/setup-$cluster.log" 2>&1
           done
+          if [[ "$CANCEL_STREAM" == bootstrap ]]; then
+            psql -X -v ON_ERROR_STOP=1 -h "$SQL_HOST" -U "$SQL_USER" -d global_standby -c \
+              'CREATE TABLE eval_reverse_subscription (initialized boolean NOT NULL); INSERT INTO eval_reverse_subscription VALUES (false);'
+          fi
           outcome=passed
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/control.log" || outcome=failed
+          if [[ "$ACTIVITY_RETRY_ROLLBACK" == true ]]; then
+            if [[ "$RUNNING_CANCEL" == true ]]; then
+              grep -F 'running cancellation verified after restart' "$RESULTS/control.log"
+              if [[ "$PENDING_CANCEL_RESTART" == true ]]; then
+                grep -F 'repeat heartbeat saw cancellation before acknowledgment' "$RESULTS/control.log"
+              fi
+            elif [[ "$ROLLBACK_CANCEL" == true ]]; then
+              grep -F 'rollback cancellation verified' "$RESULTS/control.log"
+            elif [[ "$ROLLBACK_EXPIRED" == true ]]; then
+              grep -F 'rollback timeout verified' "$RESULTS/control.log"
+            else
+              grep -F 'retry timing verified stamp=1' "$RESULTS/control.log"
+              grep -F 'rollback completion replicated' "$RESULTS/control.log"
+            fi
+            if [[ "$ROLLBACK_OVERDUE" == true ]]; then
+              grep -F 'retry expired without serving owner' "$RESULTS/control.log"
+            fi
+          fi
           case "$RESTORE_RUST_PEERS" in
             sender) pair=history_go ;;
             receiver) pair=go_history ;;
@@ -154,7 +229,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: history-activity-failover-${{ matrix.peers }}-${{ matrix.stamp }}${{ inputs.partitions == '4' && '-p4' || '' }}
+          name: history-activity-failover-${{ matrix.peers }}-${{ matrix.stamp }}${{ inputs.partitions == '4' && '-p4' || '' }}${{ matrix.recovery != 'off' && format('-{0}', matrix.recovery) || '' }}
           path: |
             results/revision.txt
             results/dynamic-*.yaml

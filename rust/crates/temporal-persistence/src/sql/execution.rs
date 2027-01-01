@@ -42,7 +42,10 @@ fn unavailable(prefix: &str) -> impl FnOnce(PersistenceError) -> PersistenceErro
     move |e| PersistenceError::Unavailable(format!("{prefix}: {e}"))
 }
 
-fn decode_state(blob: &DataBlob) -> Result<WorkflowExecutionState> {
+pub(super) fn decode_state(blob: &DataBlob) -> Result<WorkflowExecutionState> {
+    if blob.encoding_type == crate::blob::EncodingType::Json {
+        return crate::serialization::json::decode(&blob.data, false);
+    }
     wire::decode(blob)
 }
 
@@ -102,10 +105,17 @@ impl ExecutionRow<'_> {
     /// Updates the row if nobody else did since it was read. A `db_record_version` of 0 comes
     /// from a caller that knows only the next event ID.
     async fn update(&self, tx: &mut Tx<'_>, condition: i64) -> Result<()> {
-        let (check, expected) = if self.db_record_version != 0 {
-            ("db_record_version", self.db_record_version - 1)
-        } else {
-            ("next_event_id", condition)
+        // Keep the predecessor calculation in SQL at the signed boundary, as
+        // Go does. Rust subtraction there panics in debug and wraps in release.
+        let (check, expected) = match self.db_record_version {
+            0 => ("next_event_id = ?", condition),
+            i64::MIN => match tx.dialect() {
+                super::db::Dialect::Postgres => {
+                    ("db_record_version = CAST(? AS BIGINT) - 1", i64::MIN)
+                }
+                _ => ("db_record_version = ? - 1", i64::MIN),
+            },
+            version => ("db_record_version = ?", version - 1),
         };
         let mut args = self.values();
         args.extend(self.key.args());
@@ -116,7 +126,7 @@ impl ExecutionRow<'_> {
                     "UPDATE executions SET next_event_id = ?, last_write_version = ?, data = ?, \
                      data_encoding = ?, state = ?, state_encoding = ?, db_record_version = ? \
                      WHERE shard_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ? \
-                     AND {check} = ?"
+                     AND {check}"
                 ),
                 args,
             )
@@ -173,7 +183,7 @@ impl ExecutionRow<'_> {
                  have been {condition}."
             )
         } else {
-            let expected = self.db_record_version - 1;
+            let expected = self.db_record_version.wrapping_sub(1);
             if version == expected {
                 return Ok(());
             }
@@ -398,15 +408,19 @@ async fn create_tx(tx: &mut Tx<'_>, request: &CreateWorkflowExecutionRequest) ->
     let current = key.lock_if_exists(tx).await?;
 
     let failed = "Workflow execution creation condition failed. workflow ID";
+    let dialect = tx.dialect();
     let check_run_id = |current: &CurrentRow| {
         let run_id = current.run_id();
         if run_id == request.previous_run_id {
             return Ok(());
         }
-        Err(current.conflict(format!(
-            "{failed}: {workflow_id}, current run ID: {run_id}, request run ID: {}",
-            request.previous_run_id
-        )))
+        Err(current.conflict(
+            dialect,
+            format!(
+                "{failed}: {workflow_id}, current run ID: {run_id}, request run ID: {}",
+                request.previous_run_id
+            ),
+        ))
     };
     match request.mode {
         CreateWorkflowMode::BrandNew => {
@@ -428,25 +442,35 @@ async fn create_tx(tx: &mut Tx<'_>, request: &CreateWorkflowExecutionRequest) ->
             };
             check_run_id(current)?;
             if current.last_write_version != request.previous_last_write_version {
-                return Err(current.conflict(format!(
-                    "{failed}: {workflow_id}, current last write version: {}, request last \
+                return Err(current.conflict(
+                    dialect,
+                    format!(
+                        "{failed}: {workflow_id}, current last write version: {}, request last \
                      write version: {}",
-                    current.last_write_version, request.previous_last_write_version
-                )));
+                        current.last_write_version, request.previous_last_write_version
+                    ),
+                ));
             }
             if current.state != workflow_state::COMPLETED {
-                return Err(current.conflict(format!(
-                    "{failed}: {workflow_id}, current state: {}, request state: {}",
-                    workflow_state::name(current.state),
-                    workflow_state::name(workflow_state::COMPLETED)
-                )));
+                return Err(current.conflict(
+                    dialect,
+                    format!(
+                        "{failed}: {workflow_id}, current state: {}, request state: {}",
+                        workflow_state::name(current.state),
+                        workflow_state::name(workflow_state::COMPLETED)
+                    ),
+                ));
             }
             key.update(tx, &row).await.map_err(unavailable(
                 "createOrUpdateCurrentExecution failed. Failed to reuse workflow ID. Error",
             ))?;
         }
         CreateWorkflowMode::BypassCurrent => {
-            assert_run_id_mismatch(&uuid_bytes::parse(&state.run_id)?, current.as_ref())?;
+            assert_run_id_mismatch(
+                dialect,
+                &uuid_bytes::parse(&state.run_id)?,
+                current.as_ref(),
+            )?;
         }
     }
     apply_snapshot_as_new(tx, request.shard_id, new).await
@@ -677,7 +701,7 @@ impl ExecutionStore for SqlExecutionStore {
         check_owner: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         check_owner()?;
-        // PostgreSQL may still be executing COMMIT when CloseShard returns.
+        // A guarded write can still be committing when CloseShard returns.
         // Hold the shared range lock through publication of both the history
         // and its mutable-state pointer so a successor sees a coherent prefix.
         // Continue-As-New publishes both histories and switches the current
@@ -686,7 +710,9 @@ impl ExecutionStore for SqlExecutionStore {
             .update_workflow_new_events
             .iter()
             .chain(&request.new_workflow_new_events);
-        if matches!(self.db.dialect(), super::db::Dialect::Postgres)
+        if (matches!(self.db.dialect(), super::db::Dialect::Postgres)
+            || (matches!(self.db.dialect(), super::db::Dialect::MySql)
+                && request.new_workflow_snapshot.is_some()))
             && (!request.update_workflow_new_events.is_empty()
                 || !request.new_workflow_new_events.is_empty())
         {
@@ -753,7 +779,7 @@ impl ExecutionStore for SqlExecutionStore {
     /// Leaves the record alone if a newer run took it over.
     async fn delete_current_workflow_execution(&self, request: &WorkflowKeyRequest) -> Result<()> {
         let run_id = uuid_bytes::parse(&request.run_id)?;
-        Ok(current_key(request)?.delete(&self.db, run_id).await?)
+        current_key(request)?.delete(&self.db, run_id).await
     }
 
     async fn get_current_execution(

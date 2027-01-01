@@ -57,6 +57,13 @@ pub struct WorkflowExecutionState {
     pub first_execution_run_id: String,
 }
 
+// Use the full persistence descriptor for JSON, then project onto the same
+// fields the SQL store reads from binary protobuf. Keep the original blob.
+impl prost::Name for WorkflowExecutionState {
+    const NAME: &'static str = "WorkflowExecutionState";
+    const PACKAGE: &'static str = "temporal.server.api.persistence.v1";
+}
+
 #[derive(Clone, PartialEq, Message)]
 pub struct RequestIdInfo {
     #[prost(int32, tag = "1")]

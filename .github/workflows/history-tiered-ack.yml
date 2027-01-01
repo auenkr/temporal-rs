@@ -14,6 +14,34 @@ on:
         description: Restart standby History during disposable Admin backfill
         type: boolean
         default: false
+      reader_queued_swap:
+        description: Exercise both mixed History promotions with queued stale tasks and retry stamp increments
+        type: boolean
+        default: false
+      reader_timing:
+        description: Measure retry deadlines and Matching dispatch with and without stamp increments
+        type: boolean
+        default: false
+      reader_inflight:
+        description: Hand off a running activity and drop two completion ACKs
+        type: boolean
+        default: false
+      reader_effect:
+        description: Lose two reverse ACKs and compare keyed and unkeyed Worker effects
+        type: boolean
+        default: false
+      reader_ack_loss:
+        description: Drop the reverse ACK and require exact retransmission after namespace failover
+        type: boolean
+        default: false
+      reader_reverse:
+        description: Restart both History processes with reverse replication pending after failover
+        type: boolean
+        default: false
+      reader_failover:
+        description: Change namespace ownership before committing the staged suffix
+        type: boolean
+        default: false
       reader_owner:
         description: Replace standby History before a staged suffix commit
         type: boolean
@@ -83,15 +111,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 55
     strategy:
+      max-parallel: ${{ inputs.reader_queued_swap && 1 || 256 }}
       fail-fast: false
       matrix:
+        stamp: ${{ fromJSON(inputs.reader_queued_swap && '["increment"]' || inputs.reader_timing && '["default","increment"]' || '["default"]') }}
         outcome: >-
           ${{ fromJSON(!inputs.existing_snapshot && '["terminated"]'
             || inputs.reuse_outcomes == 'completed_and_failed' && '["completed","failed"]'
             || inputs.reuse_outcomes == 'canceled_and_timed_out' && '["canceled","timed_out"]'
             || format('[{0}]', toJSON(inputs.reuse_outcomes))) }}
         standby_shards: ${{ fromJSON(inputs.mapped_closed_state && !inputs.existing_snapshot && '[2,8]' || '[4]') }}
-        peers: ${{ fromJSON(inputs.reader_scanner && '["go","receiver"]' || (inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) && '["go","receiver","sender","sender-rust"]' || (inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go","sender"]' || '["go","sender"]') }}
+        peers: ${{ fromJSON(inputs.reader_queued_swap && inputs.initial_sender == 'rust' && '["sender"]' || inputs.reader_queued_swap && inputs.initial_sender == 'go' && '["receiver"]' || inputs.reader_queued_swap && '["go","receiver","sender"]' || inputs.reader_timing && '["go","receiver"]' || inputs.reader_scanner && '["go","receiver"]' || (inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss) && '["go","receiver","sender","sender-rust"]' || (inputs.snapshot_backfill || inputs.existing_snapshot) && '["go","receiver"]' || inputs.initial_sender == 'rust' && '["sender"]' || inputs.initial_sender == 'go' && '["go","sender"]' || '["go","sender"]') }}
     services:
       postgres:
         image: postgres:17.5
@@ -114,11 +144,19 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       NATIVE_STREAM: 'true'
       TIERED_ACK: 'true'
-      READER_READINESS: ${{ inputs.reader_readiness || inputs.reader_continuity || (inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
-      READER_CONTINUITY: ${{ inputs.reader_continuity || (inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
-      READER_BACKFILL: ${{ (inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
-      READER_GROWTH: ${{ inputs.reader_owner || inputs.reader_stall || inputs.reader_growth }}
-      READER_STALL: ${{ inputs.reader_owner || inputs.reader_stall }}
+      READER_READINESS: ${{ inputs.reader_readiness || inputs.reader_continuity || (inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
+      READER_CONTINUITY: ${{ inputs.reader_continuity || (inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
+      READER_BACKFILL: ${{ (inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner) }}
+      READER_GROWTH: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth }}
+      READER_STALL: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall }}
+      READER_FAILOVER: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover }}
+      READER_REVERSE: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse }}
+      READER_ACK_LOSS: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss }}
+      READER_EFFECT: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect }}
+      READER_INFLIGHT: ${{ inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight }}
+      READER_TIMING: ${{ inputs.reader_queued_swap || inputs.reader_timing }}
+      READER_QUEUED_SWAP: ${{ inputs.reader_queued_swap }}
+      READER_STAMP: ${{ matrix.stamp }}
       READER_OWNER: ${{ inputs.reader_owner }}
       READER_RESUME: ${{ inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner }}
       READER_TOKEN_LOSS: ${{ inputs.reader_token_loss || inputs.reader_scanner }}
@@ -177,8 +215,37 @@ jobs:
             cp "$DYNAMIC_CONFIG" "$DYNAMIC_CONFIG_STANDBY"
             printf '\nworker.historyScannerEnabled:\n  - value: true\nworker.historyScannerVerifyRetention:\n  - value: false\nworker.historyScannerDataMinAge:\n  - value: 0s\n' >> "$DYNAMIC_CONFIG_STANDBY"
           fi
+          if [[ "$READER_QUEUED_SWAP" == true ]]; then
+            export DYNAMIC_CONFIG_STANDBY="$RESULTS/standby-dynamic.yaml"
+            cp "$DYNAMIC_CONFIG" "$DYNAMIC_CONFIG_STANDBY"
+            # Go-only control leaves the destination at its unsafe default.
+            if [[ "$RESTORE_RUST_PEERS" != go ]]; then
+              cat cmd/evals/testdata/stamps/enabled.yaml >> "$DYNAMIC_CONFIG_STANDBY"
+            fi
+          fi
+          if [[ "$READER_TIMING" == true && "$READER_STAMP" == increment ]]; then
+            printf '\nsystem.enableActivityRetryStampIncrement:\n  - value: true\n' >> "$DYNAMIC_CONFIG"
+          fi
           cp "$DYNAMIC_CONFIG" "$RESULTS/"
+          if [[ "$READER_QUEUED_SWAP" == true && "$RESTORE_RUST_PEERS" == go ]]; then
+            if ../bin/evals global-restore > "$RESULTS/tiered.log" 2>&1; then
+              echo "unsafe destination unexpectedly passed"
+              exit 1
+            fi
+            cat "$RESULTS/tiered.log"
+            grep -F 'source History system.enableActivityRetryStampIncrement: enabled' "$RESULTS/tiered.log"
+            grep -F 'destination History system.enableActivityRetryStampIncrement: unsafe (setting absent, default false)' "$RESULTS/tiered.log"
+            grep -F 'before activity handoff: retry handoff blocked' "$RESULTS/tiered.log"
+            if grep -E 'begin activity handoff|namespace failover during import|retry timing verified' "$RESULTS/tiered.log"; then
+              exit 1
+            fi
+            exit 0
+          fi
           ../bin/evals global-restore 2>&1 | tee "$RESULTS/tiered.log"
+          if [[ "$READER_QUEUED_SWAP" == true ]]; then
+            grep -F 'retry stamp exports accepted before activity handoff' "$RESULTS/tiered.log"
+            grep -F 'retry timing verified stamp=1' "$RESULTS/tiered.log"
+          fi
           if [[ "$READER_READINESS" == true ]]; then
             grep -F 'reader readiness missing-reader' "$RESULTS/tiered.log"
             grep -F 'reader readiness caught-up' "$RESULTS/tiered.log"
@@ -192,6 +259,24 @@ jobs:
                   fi
                   grep -F 'resumed unpublished history run=0' "$RESULTS/tiered.log"
                   grep -F 'resumed unpublished history run=1' "$RESULTS/tiered.log"
+                fi
+                if [[ "$READER_TIMING" == true ]]; then
+                  grep -F 'retry timing verified' "$RESULTS/tiered.log"
+                fi
+                if [[ "$READER_INFLIGHT" == true ]]; then
+                  grep -F 'inflight completion verified' "$RESULTS/tiered.log"
+                fi
+                if [[ "$READER_EFFECT" == true ]]; then
+                  grep -F 'reverse worker effects verified' "$RESULTS/tiered.log"
+                fi
+                if [[ "$READER_ACK_LOSS" == true ]]; then
+                  grep -F 'reverse retransmission verified' "$RESULTS/tiered.log"
+                fi
+                if [[ "$READER_REVERSE" == true ]]; then
+                  grep -F 'reverse checkpoint recovered' "$RESULTS/tiered.log"
+                fi
+                if [[ "$READER_FAILOVER" == true ]]; then
+                  grep -F 'namespace backfill owner verified' "$RESULTS/tiered.log"
                 fi
                 if [[ "$READER_OWNER" == true ]]; then
                   grep -F 'suffix takeover range=' "$RESULTS/tiered.log"
@@ -242,7 +327,7 @@ jobs:
           grep -F 'direct History replay' "$RESULTS/tiered.log"
           grep -F 'native ack epoch=' "$RESULTS/tiered.log"
       - name: Check replication receiver guards
-        if: always() && matrix.peers == 'receiver' && !(inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner)
+        if: always() && matrix.peers == 'receiver' && !(inputs.reader_queued_swap || inputs.reader_timing || inputs.reader_inflight || inputs.reader_effect || inputs.reader_ack_loss || inputs.reader_reverse || inputs.reader_failover || inputs.reader_owner || inputs.reader_stall || inputs.reader_growth || inputs.reader_backfill || inputs.reader_resume || inputs.reader_token_loss || inputs.reader_scanner)
         working-directory: rust
         run: cargo test --locked -p temporal-server --lib services::history::replication::tests
       - name: Check replication sender guards
@@ -263,5 +348,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: tiered-${{ matrix.peers }}-${{ matrix.standby_shards }}-${{ matrix.outcome }}
+          name: tiered-${{ matrix.peers }}-${{ matrix.standby_shards }}-${{ matrix.outcome }}${{ inputs.reader_timing && format('-{0}', matrix.stamp) || '' }}
           path: results

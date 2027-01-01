@@ -4,14 +4,21 @@ use aws_sdk_s3::{
     Client, Config,
     config::{Credentials, Region, timeout::TimeoutConfig},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
+use prost::Message;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use temporal_common::{
     archival::{HistoryPage, HistoryRequest, VisibilityPage, decode_archive, visibility_prefix},
     error::ServiceError,
 };
 use temporal_config::S3Archiver;
-use temporal_proto::temporal::server::api::archiver::v1::{HistoryBlob, VisibilityRecord};
+use temporal_proto::temporal::api::history::v1::History;
+use temporal_proto::temporal::server::api::archiver::v1::{
+    HistoryBlob, HistoryBlobHeader, VisibilityRecord,
+};
 
+const RECORD_HASH: &str = "temporal-visibility-record-sha256";
 const MISSING: &str = "requested workflow history does not exist";
 const BUCKET: &str = "requested bucket does not exist";
 const CORRUPT: &str = "next page token is corrupted";
@@ -68,6 +75,45 @@ struct Token {
     batch_idx: usize,
 }
 
+#[derive(Serialize, Deserialize)]
+struct UploadProgress {
+    #[serde(rename = "BatchIdx")]
+    index: usize,
+    #[serde(rename = "IteratorState")]
+    state: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct IteratorState {
+    #[serde(rename = "NextEventID")]
+    next: i64,
+    #[serde(rename = "FinishedIteration")]
+    finished: bool,
+}
+
+fn resume(bytes: Vec<u8>, end: i64) -> Option<(usize, i64)> {
+    let saved: UploadProgress = serde_json::from_slice(&bytes).ok()?;
+    let state: IteratorState = serde_json::from_slice(&STANDARD.decode(saved.state).ok()?).ok()?;
+    let next = match (state.finished, state.next) {
+        (true, 0) => end,
+        (false, id) if (2..end).contains(&id) => id,
+        _ => return None,
+    };
+    (saved.index > 0 && saved.index < next as usize).then_some((saved.index, next))
+}
+
+fn checkpoint(index: usize, next: i64, finished: bool) -> Option<Vec<u8>> {
+    let state = IteratorState {
+        next: if finished { 0 } else { next },
+        finished,
+    };
+    serde_json::to_vec(&UploadProgress {
+        index,
+        state: STANDARD.encode(serde_json::to_vec(&state).ok()?),
+    })
+    .ok()
+}
+
 pub(super) struct Bucket<'a> {
     client: &'a Client,
     name: String,
@@ -75,6 +121,200 @@ pub(super) struct Bucket<'a> {
 }
 
 impl<'a> Bucket<'a> {
+    pub(super) async fn archive_history(
+        &self,
+        request: &temporal_common::archival::ArchiveRequest<'_>,
+        batches: Vec<History>,
+        progress: Option<&dyn super::HistoryProgress>,
+    ) -> Result<(), ServiceError> {
+        use temporal_common::archival::encode_archive;
+
+        let ids = [
+            request.namespace,
+            request.namespace_id,
+            request.workflow_id,
+            request.run_id,
+        ];
+        if ids.contains(&"") {
+            return Err(ServiceError::invalid_argument("invalid archive request"));
+        }
+        let version = request.close_failover_version;
+        let last = batches.last().and_then(|batch| batch.events.last());
+        if !last.is_some_and(|event| {
+            event.version == version && event.event_id + 1 == request.next_event_id
+        }) {
+            return Err(ServiceError::invalid_argument("history was mutated"));
+        }
+        let prefix = format!(
+            "{}/{}/history/{}/{}/{version}",
+            self.path, request.namespace_id, request.workflow_id, request.run_id
+        );
+        let mut batches = batches.into_iter().peekable();
+        let mut saved = progress
+            .and_then(|manager| manager.load())
+            .and_then(|bytes| resume(bytes, request.next_event_id));
+        let mut index = 0;
+        while batches.peek().is_some() {
+            let key = format!("{}/{index}", prefix.trim_start_matches('/'));
+            index += 1;
+            // Go heartbeats carry no source fingerprint. Skip only the HEAD,
+            // never the full comparison against the source below.
+            let stored: Option<HistoryBlob> = if saved.is_some() {
+                match self.download(&key).await {
+                    Ok(data) => Some(decode_archive(&data)?),
+                    Err(e)
+                        if matches!(e.kind(), temporal_common::error::ErrorKind::NotFound(_)) =>
+                    {
+                        saved = None;
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let head = self.client.head_object().bucket(&self.name).key(&key);
+                match head.send().await {
+                    Ok(_) => Some(decode_archive(&self.download(&key).await?)?),
+                    Err(error) => {
+                        if !error.as_service_error().is_some_and(|e| e.is_not_found()) {
+                            return Err(ServiceError::unavailable("S3 history metadata failed"));
+                        }
+                        None
+                    }
+                }
+            };
+            let mut body = Vec::new();
+            if let Some(part) = &stored {
+                // A different encoder can cross the size target one batch earlier or later.
+                // Validate the actual stored boundary before advancing past this key.
+                body.extend(batches.by_ref().take(part.body.len()));
+            } else {
+                let mut size = 0;
+                for batch in batches.by_ref() {
+                    size += encode_archive(&batch)?.len();
+                    body.push(batch);
+                    if size >= 2 * 1024 * 1024 {
+                        break;
+                    }
+                }
+            }
+            let mut events = body.iter().flat_map(|batch| &batch.events);
+            let first = events
+                .next()
+                .ok_or_else(|| ServiceError::invalid_argument("empty history blob"))?;
+            let last = events.next_back().unwrap_or(first);
+            let header = HistoryBlobHeader {
+                namespace: request.namespace.into(),
+                namespace_id: request.namespace_id.into(),
+                workflow_id: request.workflow_id.into(),
+                run_id: request.run_id.into(),
+                is_last: batches.peek().is_none(),
+                first_failover_version: first.version,
+                last_failover_version: last.version,
+                first_event_id: first.event_id,
+                last_event_id: last.event_id,
+                event_count: last.event_id - first.event_id + 1,
+            };
+            let next = last.event_id + 1;
+            let finished = header.is_last;
+            let blob = HistoryBlob {
+                header: Some(header),
+                body,
+            };
+            if let Some(part) = stored {
+                if part != blob {
+                    return Err(ServiceError::internal("conflicting S3 history part"));
+                }
+            } else {
+                self.client
+                    .put_object()
+                    .bucket(&self.name)
+                    .key(key)
+                    .body(encode_archive(&blob)?.into())
+                    .send()
+                    .await
+                    .map_err(|_| ServiceError::unavailable("S3 history upload failed"))?;
+            }
+            if let Some((part, event)) = saved {
+                if index < part && next < event {
+                    continue;
+                }
+                saved = None;
+            }
+            if let Some(manager) = progress
+                && let Some(bytes) = checkpoint(index, next, finished)
+            {
+                manager.record(&bytes);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn archive_visibility(
+        &self,
+        record: &VisibilityRecord,
+        deduplicate: bool,
+    ) -> Result<(), ServiceError> {
+        let invalid = || ServiceError::invalid_argument("invalid visibility archive request");
+        if record.namespace_id.is_empty()
+            || record.namespace.is_empty()
+            || record.workflow_id.is_empty()
+            || record.workflow_type_name.is_empty()
+            || record.run_id.is_empty()
+        {
+            return Err(invalid());
+        }
+        let stamp = |value: Option<prost_types::Timestamp>| {
+            let value = value.ok_or_else(invalid)?;
+            if value.seconds == -62_135_596_800 && value.nanos == 0 {
+                return Err(invalid());
+            }
+            let time = temporal_common::timestamp::from_proto_timestamp(Some(&value));
+            Ok(time.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        };
+        let close = stamp(record.close_time)?;
+        let start = stamp(record.start_time)?;
+        let data = temporal_common::archival::encode_archive(record)?;
+        // Generated protobuf maps are ordered, matching Go deterministic marshaling.
+        let hash = deduplicate.then(|| format!("{:x}", Sha256::digest(record.encode_to_vec())));
+        for (primary, value) in [
+            ("workflowTypeName", &record.workflow_type_name),
+            ("workflowID", &record.workflow_id),
+        ] {
+            for (secondary, time) in [("closeTimeout", &close), ("startTimeout", &start)] {
+                let key = format!(
+                    "{}/{}/visibility/{primary}/{value}/{secondary}/{time}/{}",
+                    self.path, record.namespace_id, record.run_id
+                );
+                let key = key.trim_start_matches('/');
+                let mut upload = self.client.put_object().bucket(&self.name).key(key);
+                if let Some(hash) = &hash {
+                    let head = self.client.head_object().bucket(&self.name).key(key);
+                    match head.send().await {
+                        Ok(object) => {
+                            if object.metadata().and_then(|m| m.get(RECORD_HASH)) == Some(hash) {
+                                continue;
+                            }
+                        }
+                        Err(error) => {
+                            let missing =
+                                error.as_service_error().is_some_and(|e| e.is_not_found());
+                            if !missing {
+                                return Err(ServiceError::unavailable("S3 metadata lookup failed"));
+                            }
+                        }
+                    }
+                    upload = upload.metadata(RECORD_HASH, hash);
+                }
+                upload
+                    .body(data.clone().into())
+                    .send()
+                    .await
+                    .map_err(|_| ServiceError::unavailable("S3 visibility upload failed"))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn new(client: &'a Client, uri: &str) -> Result<Self, ServiceError> {
         let invalid = || ServiceError::unknown("no bucket specified");
         let url = url::Url::parse(uri).map_err(|_| invalid())?;

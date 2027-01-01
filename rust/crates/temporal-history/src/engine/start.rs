@@ -578,12 +578,17 @@ impl WorkflowApi {
                 Ok(current) => current,
                 Err(Error::Persistence(PersistenceError::NotFound(_))) if grant => {
                     shard.assert_ownership().await?;
-                    super::scheduler_grant::claim(&input)?;
-                    let run_id = Uuid::new_v4().to_string();
+                    let run_id = super::scheduler_grant::claim(&input).await?;
+                    shard.assert_ownership().await?;
                     let state = self.new_run(&shard, &namespace, &input, &run_id, None)?;
                     self.create_run(&shard, state, None).await?;
                     pointer.release()?;
                     eprintln!("scheduler grant created {request_id} {run_id}");
+                    if super::scheduler_grant::committed_fixture()
+                        && std::env::var("EVALS_CLAIM_PHASE").as_deref() == Ok("hold")
+                    {
+                        std::future::pending::<()>().await;
+                    }
                     let mut response = started(run_id);
                     response.clock = Some(shard.new_vector_clock()?);
                     return Ok(response);
@@ -606,10 +611,12 @@ impl WorkflowApi {
             }
             if grant {
                 super::scheduler_grant::verify_claim(
-                    &input.namespace_id,
+                    &input,
                     &workflow_id,
                     &request_id,
-                )?;
+                    &current.run_id,
+                )
+                .await?;
                 eprintln!("scheduler grant replay {request_id} {}", current.run_id);
             }
             shard.assert_ownership().await?;

@@ -1,0 +1,358 @@
+# Matching poll metrics on live servers
+
+[Focused Actions run 53025601498](https://github.com/auenkr/temporal-rs/actions/runs/53025601498)
+passed at `90af4676395d4725d7f82e3de7a5e866dde6b734` against Go
+`6f1263af4e13f70502187053004d4680d582e043`. Select `matching_polls` with
+`matching_poll_metrics=true`, one iteration, auto service choices and tracing
+off. Only Matching swaps to Rust. The evals artifact contains the four
+`poll-metrics-{go,rust}-{0,1}.json` snapshots.
+
+Use one partition and disable the server's per-namespace worker in this
+fixture. A fresh namespace without an eval SDK worker alone still showed
+[three requests for one completed poll](https://github.com/auenkr/temporal-rs/actions/runs/53023542674)
+on Go. The interceptor counts requests at entry and observes latency at
+return. Scheduler and batcher workers can hold other polls open in the same
+namespace. Handler metrics have no queue label to filter them out.
+
+For each of Workflow and Activity the direct empty poll returned OK with an
+empty protobuf. The subsequent Frontend poll delivered the expected workflow
+ID. Both servers exposed the following cumulative counts per type.
+
+| Series | After empty | After delivery |
+| --- | ---: | ---: |
+| service_requests | 1 | 2 |
+| service_latency and service_latency_nouserlatency, each | 1 | 2 |
+| poll_timeouts and poll_latency with poll_result=timeout, each | 1 | 1 |
+| poll_success and poll_latency with poll_result=dispatch, each | 0 | 1 |
+
+No service_errors series appeared. Successful handler series carried
+namespace, operation and service_name with no separate status code label.
+Queue latency used forwarded=false and partition 0. The eval filters the
+exact namespace before dropping its random name, compares all remaining
+nonempty labels and requires histogram buckets and sample counts.
+See pinned Go common/rpc/interceptor/telemetry.go and
+service/matching/pri_matcher.go for request and poll outcome semantics.
+
+## Invalid queues and forwarded dispatch
+
+[Extended run 53027889848](https://github.com/auenkr/temporal-rs/actions/runs/53027889848)
+passed at `bd22152adcb5f869ae65eb5afad624bfe7d958dd` with the same settings
+and Go pin. Two more snapshots per server follow the original phases.
+
+- Phase 2 sends a nonnumeric partition suffix to both poll methods. Both
+  return gRPC InvalidArgument. Each operation reaches three service requests
+  and three samples in each handler latency histogram, with one
+  `service_error_with_type{error_type=serviceerror_InvalidArgument}` and no
+  `service_errors`. Queue counters and histograms remain unchanged. See
+  common/tqid/task_queue_id.go and common/rpc/interceptor/request_error_handler.go.
+- Phase 3 explicitly polls child 1 while writes target root 0. Each operation
+  reaches five requests and five samples in each handler histogram. Each
+  child records one `poll_latency` with `forwarded=true` and
+  `poll_result=dispatch`. Each root records one `forwarded_per_tl`, one
+  `local_to_remote_matches` and a second `poll_success`. The root does not
+  duplicate the child poll latency. Both polls contribute to a single
+  namespace-scoped `forwarded` series with `operation=AddWorkflowTask` and
+  `service_role=matching`, as in service/matching/handler.go.
+
+Both partitions share one Matching process in this scenario.
+
+## Separate Matching owners
+
+[Focused Actions run 53030117979](https://github.com/auenkr/temporal-rs/actions/runs/53030117979)
+passed at `f2f14471e936ea4238b41267206be93f174ac97e` with the same Go pin.
+Select `matching_hosts` with `matching_poll_metrics=true`, one iteration,
+auto services and other modes off. The evals artifact has eight files named
+`poll-metrics-<root implementation>-<child implementation>-<role>.json`.
+Go/Rust, Rust/Go and Rust/Rust each matched Go/Go independently by role.
+
+After Frontend and History saw both processes, both Matching resolvers had
+to agree on a queue with root 0 on 7235 and child 1 on 7335 for both task
+types. Explicit child polls received the expected workflow and activity
+from root writes. Each scrape filters the measured namespace and checks
+the queue name before normalizing it across runs.
+
+- Both hosts recorded one request and one sample in each handler latency
+  histogram per poll method. Neither reported a poll error or timeout.
+- Only the child (9098) recorded `poll_latency`, once per type with
+  `partition=1`, `forwarded=true` and `poll_result=dispatch`.
+- Only the root (9097) recorded `poll_success`, `local_to_remote_matches`
+  and `forwarded_per_tl` once per type on partition 0. Its namespace-scoped
+  `forwarded` counter reached two under `operation=AddWorkflowTask`.
+
+## Forwarded timeout, cancellation and replacement delivery
+
+The [initial extended run](https://github.com/auenkr/temporal-rs/actions/runs/53032571687)
+passed Go/Go. Rust/Rust reached the correct three handler requests and three
+latency samples per method after child CancelOutstandingPoll, but its root
+still showed one poll timeout per type where Go showed two.
+
+Pinned Go service/matching/pri_matcher.go cancels the upstream call with
+the child poll context. The root sees its request context end and increments
+`poll_timeouts`. Rust can drop the RPC future before the matcher resumes.
+The waiter now reports an abandoned forwarded poll after withdrawal when
+there is no match and the queue is still running. Normal wait completion
+already handles explicit cancellation and skips this drop path.
+
+[Verification run 53035368546](https://github.com/auenkr/temporal-rs/actions/runs/53035368546)
+passed at `31f071e525170d0fbadf94e5d176e191a48e3a8e` using the same
+`matching_hosts` settings. The artifact now contains 32 snapshots, with
+phase 0 through 3 appended to each role filename. All four pairings check
+the following sequence independently for workflow and activity polls.
+
+1. Confirm a unique worker on both hosts and the root forwarding count.
+   Require an empty OK reply within the buffered five-second deadline.
+2. Deliver work to a replacement poll.
+3. Confirm a new outstanding poll on both hosts and the third forwarding
+   receipt. Cancel by ID on the child and require an empty OK within 3s.
+4. Deliver fresh work to a replacement poll. Both deliveries require matching
+   workflow IDs, a shared run ID within each round, nonempty tokens, attempt
+   one, workflow start event 3 and the scheduled activity ID.
+
+Each owner ended with four requests and four samples per handler histogram
+per type, including two poll timeouts. The child recorded two timeout
+samples with `forwarded=false` and two dispatch samples with `forwarded=true`.
+The root recorded exactly two successes and two local-to-remote matches per
+type. No service errors or additional dispatches appeared.
+
+These are separate processes on one runner with stable ownership during
+each round. The check does not cover process loss during a poll, unexpected
+failures, histogram boundaries, duration equality or OpenTelemetry export.
+
+## Graceful child drain and planned replacement
+
+[Focused run 53038004491](https://github.com/auenkr/temporal-rs/actions/runs/53038004491)
+passed at `7196de537b87d4497d440d57df3046d7caa70b49` with the same pinned
+Go and `matching_hosts` settings. The four starting pairs now produce 44
+snapshots. Filenames identify the original root and child even after rejoin.
+
+| Surviving root | Departing child | Replacement |
+| --- | --- | --- |
+| Go | Go | Go |
+| Go | Rust | Go |
+| Rust | Go | Rust |
+| Rust | Rust | Go |
+
+Phase 4 starts one empty workflow poll and one empty activity poll on child
+1. Both must still be pending after distinct worker registrations and a
+fifth forwarding receipt per type at root 0. SIGTERM must exit cleanly and
+both RPCs must return empty OK with at least five seconds left on their
+45-second deadline. Frontend and History must see one owner. Only the root
+is scraped after exit. Each type gained one timeout, reaching three, and
+remained at two successes. CancelOutstandingWorkerPolls found zero residual
+waiters for each identity before replacement.
+
+Phase 5 verifies a changed PID and the expected executable on the same
+ports. Frontend and History must see two hosts and both Matching resolvers
+must agree on the original queue's split for both task types. The new child
+also reported zero old waiters. Strict first-attempt workflow and activity
+receipts passed. Each root ended with six requests, six observations per
+handler histogram, three timeouts and three successes per type. The fresh
+child recorded one request and one forwarded dispatch per type.
+
+No runtime change was needed. This covers a planned child drain with a
+surviving root. It does not measure the departed child's final counters,
+root replacement, crashes or sticky polls.
+
+## Graceful root drain with a surviving child
+
+[Focused run 53043431651](https://github.com/auenkr/temporal-rs/actions/runs/53043431651)
+passed at `af6b9fbab5de2ef8b4586ed43d6113aeaf640543` against the same Go pin.
+Select `matching_eviction` with `matching_poll_metrics=true`, auto services,
+one iteration and other modes off. Default eviction remains unchanged.
+The 44 snapshots use the starting **child then root** implementations in
+their names because the primary now owns child 1. Go/Go restarts the Go
+root, Go/Rust and Rust/Rust replace Rust with Go, and Rust/Go replaces Go
+with Rust.
+
+The first four phases retain the timeout, cancellation and delivery checks.
+In phase 4 both pending polls reached the root before SIGTERM. Pinned Go
+pri_matcher.go requeues a child poll locally when the parent returns empty.
+Each child poll remained pending after clean root exit. Worker cancellation
+on child 1 counted exactly one waiter per identity and returned an empty OK
+poll. Repeated cancellation counted zero and poller history was clear.
+Each surviving child recorded three cumulative timeouts per type.
+
+The [initial Go control](https://github.com/auenkr/temporal-rs/actions/runs/53040950481)
+missed the five-second workflow delivery limit immediately after resolver
+agreement. The child logged connection refusals to 7335 after membership
+returned. Phase 5 now also waits up to 30 seconds for the fresh root to
+record a GetTaskQueueUserData request in the isolated namespace. This
+establishes child connectivity before submitting work. Immediate delivery
+at membership convergence remains unproven.
+
+After PID, executable, routing and connectivity checks the new root had
+zero old waiters. A single fresh poll per type delivered the expected work
+within the original five-second limit, with matching IDs, nonempty tokens
+and first attempts. The child ended with six handler samples per type and
+three forwarded dispatch samples. The new root recorded one handler sample,
+one forwarding receipt and one success per type. No production difference
+was confirmed. The check excludes crashes and sticky queues.
+
+## Early requests during planned root reconnection
+
+[Focused run 53045931916](https://github.com/auenkr/temporal-rs/actions/runs/53045931916)
+passed at `5ef48c68ec28f6d46ea65de04313398ed289ce70` with the same
+`matching_eviction` poll metrics settings and pinned Go. A second isolated
+namespace keeps the original control's exact counters and five-second
+workflow and activity receipt gates intact. Its queue also resolves to
+child 1 on the survivor and root 0 on the replacing peer.
+
+Submit once immediately after Frontend, History and both Matching resolvers
+converge. The first scrape after acceptance showed no control namespace
+GetTaskQueueUserData request at any new root. The child poll started before
+the first positive observation in all four cases. This marker measures
+observed traffic and cannot pinpoint transport readiness.
+
+| Child | Root change | Accepted | Poll began | Marker seen | Receipt from join | SIGTERM to receipt |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Go | Go to Go | 7 | 11 | 542 | 2155 | 2960 |
+| Go | Rust to Go | 8 | 11 | 1557 | 2132 | 4416 |
+| Rust | Go to Rust | 7 | 50 | 532 | 2384 | 2801 |
+| Rust | Rust to Go | 11 | 14 | 818 | 2408 | 3730 |
+
+All values are milliseconds from convergence except the last column, which
+starts just before signaling the retiring root. It includes shutdown,
+replacement, convergence and first delivery. It is an elapsed handover
+interval, not proof of continuous unavailability.
+
+Each workflow arrived on the first child poll within five seconds. All
+receipts matched workflow and run IDs, first attempt, start event 3 and a
+nonempty token. Closed history had exactly one task schedule, start, task
+completion and workflow completion. No duplicate start or loss was observed.
+Only empty OK replies permit another poll for the same run. That recovery
+path was not exercised. The separate post-connectivity control passed too.
+These are single samples. The earlier Go miss remains evidence that resolver
+agreement alone cannot guarantee a first receipt. No production change was
+justified. Crashes and sticky queues remain excluded.
+
+## Repeatability of early requests
+
+[Run 53048339451](https://github.com/auenkr/temporal-rs/actions/runs/53048339451)
+passed at `a181981b1ad03e169fa8b27f8c81a78292667f44`. Use the root drain
+settings above with `iterations=4`. This selects one bounded job with four
+fresh process and database trials per pairing, including the workflow's
+original Go baseline. Each trial compares its own Go snapshots. The 176
+snapshots include the unchanged post-connectivity workflow and activity
+checks. Trials 1 and 3 used untouched early queues. Trials 2 and 4 first
+required a forwarded registration and explicit empty cancellation on that
+queue before drain.
+
+| Child | Departing root | First poll misses | Join to receipt ms, trials 1–4 | SIGTERM to receipt ms, trials 1–4 |
+| --- | --- | ---: | --- | --- |
+| Go | Go | 2/4 | 2442, 4924, 2164, 4923 | 3092, 5375, 2796, 5886 |
+| Go | Rust | 2/4 | 33, 4925, 33, 4925 | 1132, 5741, 1095, 5383 |
+| Rust | Go | 1/4 | 2508, 4960, 2223, 2182 | 3132, 5944, 2893, 2460 |
+| Rust | Rust | 0/4 | 2580, 2390, 2298, 2509 | 3892, 2685, 2947, 3029 |
+
+All 16 workflows completed with one schedule, start and completion each.
+Five first polls returned empty OK after about 4.901 seconds, all on
+preloaded queues. A second poll received each original task in 7–10 ms.
+No submission was retried. Those five are first-poll misses even though
+every eventual receipt was within five seconds of convergence. Each poll
+kept its five-second bound. The uninterrupted post-connectivity control
+also passed its original first-receipt checks in all trials.
+
+The earlier Go failure used a preloaded queue and polled before submitting
+work. In its logs both members were visible at 21:40:31.312 UTC and a
+Matching client reported connection refusal at 21:40:31.429. In repeat
+Go/Go trial 2 both members were visible at 22:46:14.007, followed by a
+refused parent user-data fetch for the early queue at 22:46:14.553. All
+these timestamps are from December 31, 2026. Go pri_matcher.go forwardPolls
+and Rust matcher.rs forward_polls both disable forwarding for the current
+poll after an ordinary forwarding error and requeue it locally. That is
+consistent with an empty first poll and immediate second receipt. The
+logs do not prove the precise failure of each RPC. The user-data marker
+was absent at acceptance throughout, and some receipts preceded it, so
+it is not an exact transport readiness timestamp. The observed miss split
+is too small to establish a Rust-specific difference. No runtime change
+was justified. The SIGTERM interval includes planned shutdown and rejoin.
+
+### Paired preloaded root replacement, December 31, 2026
+
+[Focused run 53051884741](https://github.com/auenkr/temporal-rs/actions/runs/53051884741)
+passed at `40ddb477e309cd4f7554fedb1d00ea10a5af196c` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Select `matching_eviction`,
+`matching_poll_metrics=true`, `iterations=3` and auto roles. The artifact
+contains 132 poll metrics files. Each sequential graceful root replacement
+paired two separate namespaces and queues on the same owners. Both registered
+and cancelled a forwarded poll before drain. After resolver convergence the
+harness started two new workflows concurrently and polled one at the new
+root and one through the surviving child. This measures preloaded queues
+with newly submitted work, not persistence of tasks submitted before drain.
+
+| Surviving child | Departing → new root | Direct first receipts | Forwarded first receipts | Empty forwarded trials |
+| --- | --- | --- | --- | --- |
+| Go | Go → Go | 3/3 | 0/3 | 1, 2, 3 |
+| Rust | Go → Rust | 3/3 | 3/3 | none |
+| Go | Rust → Go | 3/3 | 2/3 | 1 |
+| Rust | Rust → Go | 3/3 | 3/3 | none |
+
+Times below are milliseconds from shared resolver convergence. Load is the
+first successful stats sample using `OnlyIfLoaded` every 25 ms. Backlog is
+the first positive approximate count. The marker is the first observed
+control user-data request at the replacement. Receipt is the poll response.
+
+| Miss | Direct receipt | Forwarded poll began | Root load | Backlog | Marker | Forwarded receipt |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Go-Go 1 | 2408 | 16 | 936 | 2122 | 1397 | 4923 |
+| Go-Go 2 | 40 | 17 | 1293 | 1293 | 1664 | 4925 |
+| Go-Go 3 | 2346 | 34 | 1144 | 2125 | 1498 | 4942 |
+| Go-Rust 1 | 2546 | 24 | 470 | 2585 | 777 | 4932 |
+
+All four queues showed backlog while the first forwarded poll was still
+open. Each returned empty OK after about 4.901 seconds. Only that response
+allowed a retry, which delivered the original run in 6–7 ms. All 24 workflows
+passed the unchanged five-second per-poll limit, identity, token, attempt 1,
+start event 3 and single schedule, start, task completion and workflow
+completion checks. A `-1` sample means unobserved. Fast dispatch can finish
+between samples. The traffic marker was absent at acceptance in every case
+and cannot establish readiness of an individual forwarding connection.
+
+The misses were confined to forwarding through a surviving Go child in this
+sample, including all three Go-only controls. Separate queues and sampled
+stats cannot identify the precise failed RPC. Three trials per pairing do
+not establish a general implementation difference. No Rust runtime change
+was justified. Abrupt failures and concurrent replacements remain outside
+this comparison.
+
+### Concurrent polls over a persisted root backlog, December 31, 2026
+
+[Focused run 53055643200](https://github.com/auenkr/temporal-rs/actions/runs/53055643200)
+passed on `e83b41948079bc0d8d3f7b1a9081d4c85f1097a0` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. Use `matching_eviction`,
+`matching_poll_metrics=true`, `iterations=2` and auto roles. Two trials per
+pair used fresh databases and processes. The 88 metrics snapshots include
+all existing phases and per-role comparisons. Checkpoint cadence was unchanged.
+
+After registering and cancelling a forwarded poll, submit 24 independent
+workflows to the same root before SIGTERM. Decode all matching PostgreSQL
+rows across `tasks` and `tasks_v2`, require the exact namespace, root key,
+task ID and workflow/run set, then compare the ordered rows byte for byte
+once owners converge. Four private child pollers run six waves of four
+receipts. A successful empty response alone permits another poll for a slot.
+Each RPC must return within five seconds. First polls began 30–33 ms after
+convergence, including the SQL comparison. Drain times include all workflow
+task completions and are measured from that same convergence point.
+
+| Surviving child | Departing → new root | First wave filled by trial | First RPC range (ms) | Batch drain by trial (ms) |
+| --- | --- | --- | --- | --- |
+| Go | Go → Go | 0/4, 0/4 | 4901–4912 | 5380, 5111 |
+| Rust | Go → Rust | 4/4, 4/4 | 9–28 | 246, 323 |
+| Go | Rust → Go | 4/4, 0/4 | 15–31, 4901–4911 | 211, 5097 |
+| Rust | Rust → Go | 4/4, 4/4 | 15–37 | 201, 215 |
+
+All 12 empty first responses clustered in three handovers through Go
+children, including both pinned Go controls. The second polls took 5–15 ms.
+There were no later empty waves. Concurrent polls share a connection path
+and handover, so these are three affected handovers out of eight. This
+sample does not identify an individual transport failure or establish a
+Rust regression. No production code changed.
+
+All 192 unique receipts matched the workflow and run, had a usable token,
+attempt 1 and started event 3. After the existing metrics checks each new
+root underwent a second graceful restart with the same implementation.
+Every direct root poll returned empty in 4901–4902 ms, each loaded root
+reported zero backlog and drained readers, and every history contained one
+schedule, start, task completion and workflow completion. This verifies
+logical drain across restart. Physical deletion of acknowledged rows,
+abrupt loss and simultaneous owner changes were outside this check.

@@ -32,16 +32,15 @@ func main() {
 	}
 	var err error
 	switch command, args := os.Args[1], os.Args[2:]; command {
+	case "raw-relay":
+		err = runRawRelay(args)
 	case "history-continuity":
 		if len(args) != 0 {
 			fatal(errors.New("history-continuity takes one JSON array on stdin"))
 		}
 		err = historyContinuity(os.Stdin, os.Stdout)
 	case "reader-readiness":
-		if len(args) != 0 {
-			fatal(errors.New("reader-readiness takes one JSON snapshot on stdin"))
-		}
-		err = readerReadiness(os.Stdin, os.Stdout)
+		err = readerReadinessCommand(args, os.Stdin, os.Stdout, os.Stderr)
 	case "timer-effect-worker":
 		err = runTimerEffectWorker(args)
 	case "global-restore":
@@ -635,6 +634,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 		fmt.Printf("Matching primary=%s pid=%d peer=%s pid=%d executable=%s\n", impl["matching"], c.PIDs()["matching"], peerImpl, pid, path)
 		selected = []scenarios.Scenario{scenarios.MatchingHosts(peer, scenario)}
+		if (scenario == "matching_hosts" || scenario == "matching_eviction") && os.Getenv("MATCHING_POLL_METRICS") == "true" {
+			selected = []scenarios.Scenario{scenarios.MatchingPollHosts(peer, impl["matching"]+"-"+peerImpl)}
+		}
 		if scenario == "matching_hosts" && os.Getenv("MATCHING_DISPATCH_RAW") != "" {
 			selected = []scenarios.Scenario{scenarios.MatchingRawHosts(peer)}
 		}
@@ -678,6 +680,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_polls" {
 		selected = []scenarios.Scenario{scenarios.MatchingPolls()}
+		if os.Getenv("MATCHING_POLL_METRICS") == "true" {
+			selected = []scenarios.Scenario{scenarios.MatchingPollMetrics(impl["matching"])}
+		}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_eager_budget" {
 		selected = []scenarios.Scenario{scenarios.MatchingEagerBudget()}
@@ -1261,7 +1266,23 @@ func serverEnvironment() ([]string, error) {
 		return nil, err
 	}
 	db, prefix := "postgres12", "POSTGRES"
-	if os.Getenv("CHILD_MYSQL") == "1" {
+	if os.Getenv("MIGRATION_MYSQL") == "true" {
+		if os.Getenv("MIGRATION_FRONTEND") != "true" || os.Getenv("GITHUB_ACTIONS") != "true" ||
+			os.Getenv("CHILD_MYSQL") == "1" || os.Getenv("REVERSE_MYSQL") == "1" ||
+			os.Getenv("DBNAME") != "temporal_business_ids" || os.Getenv("VISIBILITY_DBNAME") != "temporal_visibility_business_ids" ||
+			os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "33306" || os.Getenv("SQL_USER") != "root" {
+			return nil, errors.New("migration MySQL requires disposable Actions databases")
+		}
+		db, prefix = "mysql8", "MYSQL"
+	}
+	if os.Getenv("REVERSE_MYSQL") == "1" {
+		name := os.Getenv("DBNAME")
+		if os.Getenv("EVALS_SCENARIO") != "history_reverse" || (name != "temporal_baseline" && name != "temporal_rust_history") ||
+			os.Getenv("VISIBILITY_DBNAME") != strings.Replace(name, "temporal_", "temporal_visibility_", 1) || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "33306" || os.Getenv("GITHUB_ACTIONS") != "true" {
+			return nil, errors.New("reverse History MySQL requires disposable Actions databases")
+		}
+		db, prefix = "mysql8", "MYSQL"
+	} else if os.Getenv("CHILD_MYSQL") == "1" {
 		focus, name := os.Getenv("EVALS_SCENARIO"), os.Getenv("DBNAME")
 		if (focus != "build_child" && focus != "build_fair") || (name != "temporal_baseline" && name != "temporal_rust_matching" && name != "temporal_negative") ||
 			os.Getenv("VISIBILITY_DBNAME") != strings.Replace(name, "temporal_", "temporal_visibility_", 1) || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "33306" || os.Getenv("GITHUB_ACTIONS") != "true" {

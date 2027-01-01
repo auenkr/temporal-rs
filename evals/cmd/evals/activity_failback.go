@@ -48,6 +48,7 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 	}
 	rejected := func(err error, owner int) bool { return rejectedFor(name, err, owner) }
 	var during *promotionJoin
+	var restartPassive func() error
 	// M2's missing-execution signal observes ownership without consuming a token.
 	move := func(name, ns string, owner int, version int64) error {
 		target := cells[owner].name
@@ -76,6 +77,12 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 				return err
 			}
 		}
+		if restartPassive != nil {
+			if err := restartPassive(); err != nil {
+				return err
+			}
+			restartPassive = nil
+		}
 		if during != nil {
 			if err := during.stale(ctx, clients[1], ns, rejected); err != nil {
 				return err
@@ -99,6 +106,95 @@ func activityFailback(ctx context.Context, active, standby *restoreCluster, name
 			}
 		}
 		return nil
+	}
+	if os.Getenv("ACTIVITY_RETRY_ROLLBACK") == "true" {
+		fixture := &continuityFixture{name: name, ns: ns}
+		if err := fixture.beginHandoff(ctx, active, standby); err != nil {
+			return err
+		}
+		defer os.RemoveAll(fixture.dir)
+		if os.Getenv("RUNNING_CANCEL") == "true" {
+			if os.Getenv("ROLLBACK_CANCEL") == "true" || os.Getenv("ROLLBACK_OVERDUE") == "true" {
+				return fmt.Errorf("running cancellation requires a separate handoff")
+			}
+			if err := fixture.requestActivityCancel(ctx, active); err != nil {
+				return err
+			}
+			if err := awaitRestore(ctx, "running cancellation request replicated", func(call context.Context) error {
+				for index := range cells {
+					state, err := read(call, index, fixture.inflight.execution)
+					info := state.GetActivityInfos()[5]
+					if err != nil || state.GetNextEventId() != 11 || !info.GetCancelRequested() || info.CancelRequestId != 10 || info.StartedEventId == 0 || info.Attempt != 1 || !proto.Equal(info.LastHeartbeatDetails, fixture.inflight.beat) {
+						return fmt.Errorf("cell %d pending cancellation: %v %v", index, info, err)
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := move(name, ns, 1, 2); err != nil {
+				return err
+			}
+			return fixture.finishRunningCancel(ctx, active, standby)
+		}
+		if err := move(name, ns, 1, 2); err != nil {
+			return err
+		}
+		return fixture.finishRetry(ctx, active, standby, func(timing *retryTiming) error {
+			pending := func(call context.Context) error {
+				for index := range cells {
+					state, err := read(call, index, fixture.inflight.execution)
+					info := state.GetActivityInfos()[5]
+					if err != nil || state.GetNextEventId() != 6 || info.GetAttempt() != 2 || info.Stamp != 1 || info.StartedEventId != 0 ||
+						!info.ScheduledTime.AsTime().Equal(timing.due) || !proto.Equal(info.LastHeartbeatDetails, fixture.inflight.beat) || info.GetRetryLastFailure().GetMessage() != "retry after effect" {
+						return fmt.Errorf("cell %d pending retry mismatch: %v %v", index, info, err)
+					}
+				}
+				return nil
+			}
+			if err := awaitRestore(ctx, "pending retry replicated before rollback", pending); err != nil {
+				return err
+			}
+			if !time.Now().Before(timing.due) {
+				return fmt.Errorf("retry already due before rollback")
+			}
+			overdue := os.Getenv("ROLLBACK_OVERDUE") == "true"
+			if os.Getenv("ROLLBACK_CANCEL") == "true" {
+				if overdue {
+					return fmt.Errorf("cancellation requires rollback before retry expiry")
+				}
+				if err := fixture.cancelPendingRetry(ctx, standby, active, timing.due); err != nil {
+					return err
+				}
+				return move(name, ns, 0, 11)
+			}
+			if overdue {
+				var err error
+				restartPassive, err = standby.stopThroughRetry(ctx, timing)
+				if err != nil {
+					return err
+				}
+				probe := &common.WorkflowExecution{WorkflowId: shardOnePrefixed(ns, "rollback-probe-")}
+				if err := fixture.rejectFormerOwner(ctx, active, standby, probe); err != nil {
+					return err
+				}
+				fmt.Printf("retry expired without serving owner overdue=%s\n", time.Since(timing.due))
+			}
+			if err := move(name, ns, 0, 11); err != nil {
+				return err
+			}
+			if os.Getenv("ROLLBACK_EXPIRED") == "true" {
+				return nil
+			}
+			if err := pending(ctx); err != nil {
+				return err
+			}
+			if !overdue && !time.Now().Before(timing.due) {
+				return fmt.Errorf("rollback missed pending retry window")
+			}
+			fmt.Printf("rollback fenced version=11 remaining=%s\n", time.Until(timing.due))
+			return nil
+		})
 	}
 	// Go Matching unloads existing partitions asynchronously on namespace
 	// promotion. Observe a disposable root disappear before opening the real

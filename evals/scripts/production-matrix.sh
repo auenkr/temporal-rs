@@ -173,11 +173,26 @@ if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_limit || ${EVALS_SCENARIO:-} == 
   run_candidate rust_history history
   if [[ ${EVALS_SCENARIO:-} == scheduler_transfer_retry ]]; then
     if [[ ${SCHEDULER_FIRST_GRANT:-} == 1 ]]; then
+      if [[ ${SCHEDULER_CLAIM_COMMITTED:-} == 1 ]]; then
+        grep -rh '^scheduler lease ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-lease.txt" |
+          awk '$3 == "race" && $4 != $5 { race++; runs[$6]++ }
+               $3 == "fenced" && $4 != $5 { fenced++; runs[$6]++ }
+               END { exit (NR != 2 || race != 1 || fenced != 1 || length(runs) != 1) }'
+      fi
+      if [[ ${SCHEDULER_CLAIM_RECOVERY:-} == 1 ]]; then
+        if [[ ${SCHEDULER_CLAIM_ADVANCE:-} == 1 ]]; then
+          grep -rh '^scheduler recovery versions ' "$RESULTS/rust_history-logs" |
+            tee "$RESULTS/scheduler-claim-versions.txt" |
+            awk 'END { exit (NR != 1 || NF != 5 || $4 <= 0 || $5 <= $4) }'
+        fi
+        grep -rh '^scheduler recovery fenced ' "$RESULTS/rust_history-logs" |
+          awk 'END { exit (NR != 1) }'
+      fi
       grep -rh '^scheduler grant ' "$RESULTS/rust_history-logs" | tee "$RESULTS/scheduler-grant.txt" |
-        awk '$3 == "rejected" { rejected++; ids[$6]++ }
+        awk -v committed="${SCHEDULER_CLAIM_COMMITTED:-0}" '$3 == "rejected" { rejected++; ids[$6]++ }
              $3 == "created" { created++; ids[$4]++; runs[$5]++ }
              $3 == "replay" { replay++; ids[$4]++; runs[$5]++ }
-             END { exit (rejected != 1 || created != 1 || replay != 2 ||
+             END { exit (rejected != 1 || created != 1 || replay != 2 + committed ||
                          length(ids) != 1 || length(runs) != 1) }'
     fi
     # Both Rust owners must send from a fresh record and reject the same
@@ -251,6 +266,20 @@ if [[ ( ${EVALS_SCENARIO:-} == history_handoff || ${EVALS_SCENARIO:-} == history
   run_candidate dlq_go
   run_candidate dlq_rust history
   python3 scripts/history-baseline.py report
+  exit 0
+fi
+if [[ ${EVALS_SCENARIO:-} == matching_eviction && ${MATCHING_POLL_METRICS:-} == true && ${MATCHING_RECONNECT_TRIAL:-} == 1 ]]; then
+  [[ $GITHUB_ACTIONS == true && $SQL_HOST == 127.0.0.1 && ( ( $ITERATIONS == 2 && ${MATCHING_RECONNECT_BACKLOG:-} == true ) || $ITERATIONS == 4 || ( $ITERATIONS == 3 && ${MATCHING_RECONNECT_DIRECT:-} == true ) ) ]]
+  # The workflow already ran the first Go/Go control. Each additional trial
+  # starts fresh processes and storage, and compares against its own Go pair.
+  for ((trial=1; trial<=ITERATIONS; trial++)); do
+    export MATCHING_RECONNECT_TRIAL="$trial" MATCHING_PEER=go
+    if [[ $trial != 1 ]]; then run_candidate "go_go_$trial"; fi
+    run_candidate "rust_go_$trial" matching
+    export MATCHING_PEER=rust
+    run_candidate "go_rust_$trial"
+    run_candidate "rust_rust_$trial" matching
+  done
   exit 0
 fi
 if [[ ${EVALS_SCENARIO:-} == matching_hosts || ${EVALS_SCENARIO:-} == matching_eviction || ${EVALS_SCENARIO:-} == matching_nexus_hosts ]]; then

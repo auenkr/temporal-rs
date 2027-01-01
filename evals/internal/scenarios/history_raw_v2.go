@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/server/api/adminservice/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	persistencepb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -56,10 +57,12 @@ func HistoryRawV2(original string) Scenario {
 				branch int
 				start  int64
 				nodes  []int64
+				stale  bool
 			}{
-				{&request{}, 0, 0, []int64{1, 3, 4}},
-				{&request{EndEventId: 6, EndEventVersion: 10}, 1, 0, []int64{1, 3, 4}},
-				{&request{StartEventId: 4, StartEventVersion: 10}, 0, 3, []int64{4}},
+				{&request{}, 0, 0, []int64{1, 3, 4}, false},
+				{&request{EndEventId: 6, EndEventVersion: 10}, 1, 0, []int64{1, 3, 4}, false},
+				{&request{EndEventId: 6, EndEventVersion: 10}, 1, 0, []int64{1, 3, 4}, true},
+				{&request{StartEventId: 4, StartEventVersion: 10}, 0, 3, []int64{4}, false},
 			}
 			for phase, side := range pair {
 				if phase == 1 {
@@ -115,6 +118,12 @@ func HistoryRawV2(original string) Scenario {
 							if len(response.HistoryBatches) != 1 {
 								return fmt.Errorf("empty V2 first page")
 							}
+							if probe.stale {
+								req.NextPageToken, err = staleRawBranch(response.NextPageToken, probe.branch)
+								if err != nil {
+									return err
+								}
+							}
 							break
 						}
 					}
@@ -145,7 +154,7 @@ func HistoryRawV2(original string) Scenario {
 					}
 				}
 			}
-			fmt.Printf("direct V2 %s -> %s verified current, fork fallback, exclusive LCA, empty range, persisted bytes and four errors\n", pair[0], pair[1])
+			fmt.Printf("direct V2 %s -> %s verified current, explicit fork refresh, fork fallback, exclusive LCA, empty range, persisted bytes and four errors\n", pair[0], pair[1])
 		}
 		execution := &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
 		other, err := env.start(ctx, completeWorkflow, "other execution")
@@ -157,7 +166,7 @@ func HistoryRawV2(original string) Scenario {
 		}
 		alternate := &commonpb.WorkflowExecution{WorkflowId: other.GetID(), RunId: other.GetRunID()}
 		for _, target := range []string{original, cluster.Go} {
-			if err := rawHistorySwitch(ctx, env, ns, execution, alternate, fixture, target); err != nil {
+			if err := rawHistorySwitch(ctx, env, ns, execution, alternate, fixture, target, original); err != nil {
 				return err
 			}
 		}
@@ -172,11 +181,12 @@ type rawSwitchPage interface {
 	GetNextPageToken() []byte
 }
 
-func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alternate *commonpb.WorkflowExecution, fixture *cursorFork, target string) error {
+func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alternate *commonpb.WorkflowExecution, fixture *cursorFork, target, original string) error {
 	type probe struct {
 		version    string
 		start, end int64
 		saved      []byte
+		missing    bool
 	}
 	probes := []probe{{version: "V1", start: 1, end: 5}, {version: "V2", start: 0, end: 6}}
 	read := func(test probe, histories *historyspb.VersionHistories, saved []byte, next, stopBefore int64) ([]byte, error) {
@@ -221,7 +231,11 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 			}
 			token := response.GetNextPageToken()
 			if len(token) == 0 {
-				if stopBefore != 0 || next != 6 {
+				terminal := int64(6)
+				if test.missing {
+					terminal = 4
+				}
+				if stopBefore != 0 || next != terminal {
 					return nil, fmt.Errorf("switch unexpected terminal at %d", next)
 				}
 				return nil, nil
@@ -261,6 +275,19 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 		if err := rawTokenPrecedence(ctx, ns, execution, alternate, test.version, test.saved, before); err != nil {
 			return fmt.Errorf("%s validation on %s: %w", test.version, target, err)
 		}
+		if test.version == "V2" {
+			// Keep the saved tree/branch IDs, range and storage cursor. Simulate
+			// outdated metadata for the branch that is no longer current.
+			index := before.CurrentVersionHistoryIndex
+			stale, err := staleRawBranch(test.saved, int(index))
+			if err != nil {
+				return err
+			}
+			if _, err := read(test, before, stale, 3, 0); err != nil {
+				return fmt.Errorf("V2 metadata refresh on %s: %w", target, err)
+			}
+			fmt.Printf("V2 refresh on %s: saved branch %d restored, events 3..5 verified\n", target, index)
+		}
 		if _, err := read(test, before, test.saved, 3, 0); err != nil {
 			return fmt.Errorf("%s saved cursor on %s: %w", test.version, target, err)
 		}
@@ -272,6 +299,7 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 		snapshot *historyspb.VersionHistories
 	}
 	var readers []reader
+	var removed probe
 	for _, test := range probes {
 		readers = append(readers, reader{test, before})
 		fresh, err := read(test, after, nil, 1, 3)
@@ -279,6 +307,9 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 			return fmt.Errorf("%s concurrent first page: %w", test.version, err)
 		}
 		test.saved = fresh
+		if test.version == "V2" {
+			removed = test
+		}
 		readers = append(readers, reader{test, after})
 	}
 	advance := func(next, stopBefore int64, restore bool) error {
@@ -317,7 +348,103 @@ func rawHistorySwitch(ctx context.Context, env *Env, ns string, execution, alter
 		return err
 	}
 	fmt.Printf("concurrent raw on %s: V1/V2 branches %d and %d pinned across fork boundary and restore, four terminal streams\n", target, before.CurrentVersionHistoryIndex, after.CurrentVersionHistoryIndex)
-	return nil
+	// Remove only the sibling's mutable-state entry. Its nodes still exist,
+	// so Go can read them and Rust must enforce its live identity check.
+	index := before.CurrentVersionHistoryIndex
+	retained := &historyspb.VersionHistories{Histories: []*historyspb.VersionHistory{before.Histories[index]}}
+	if err := fixture.replace(retained); err != nil {
+		return err
+	}
+	check := func(target string, deleted int32) error {
+		if err := env.Cluster.SwapHistory(ctx, target); err != nil {
+			return err
+		}
+		conn, err := historyConn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		host := historyservice.NewHistoryServiceClient(conn)
+		reject := func(saved []byte, start int64, want string) error {
+			req := &adminservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Execution: execution, MaximumPageSize: 1, NextPageToken: saved, StartEventId: start, StartEventVersion: 10}
+			reply, err := host.GetWorkflowExecutionRawHistoryV2(ctx, &historyservice.GetWorkflowExecutionRawHistoryV2Request{NamespaceId: ns, Request: req})
+			if reply.GetResponse() != nil || status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != want {
+				return fmt.Errorf("%s after pruning want %q, got %v, %v", target, want, reply, err)
+			}
+			return nil
+		}
+		var cursor tokenspb.RawHistoryContinuation
+		if err := proto.Unmarshal(removed.saved, &cursor); err != nil {
+			return err
+		}
+		cursor.VersionHistories.Histories[after.CurrentVersionHistoryIndex].BranchToken = []byte{0x80}
+		cursor.PersistenceToken = []byte("{")
+		broken, err := proto.Marshal(&cursor)
+		if err != nil {
+			return err
+		}
+		if err := reject(broken, -1, "Invalid FirstEventId and NextEventId combination."); err != nil {
+			return err
+		}
+		if err := reject(broken, 4, "Invalid pagination token."); err != nil {
+			return err
+		}
+		if err := reject(broken, 0, "unable to parse branch token: error deserializing using Proto3 encoding: proto:\u00a0cannot parse invalid wire-format data"); err != nil {
+			return err
+		}
+		sibling := removed
+		sibling.missing = deleted == after.CurrentVersionHistoryIndex
+		if target == cluster.Rust {
+			if err := reject(removed.saved, 0, "Invalid pagination token."); err != nil {
+				return err
+			}
+		} else if _, err := read(sibling, after, sibling.saved, 3, 0); err != nil {
+			return fmt.Errorf("Go removed sibling: %w", err)
+		}
+		for _, test := range probes {
+			if test.version != "V2" {
+				continue
+			}
+			stale, err := staleRawBranch(test.saved, int(index))
+			if err != nil {
+				return err
+			}
+			test.missing = deleted == index
+			for _, saved := range [][]byte{test.saved, stale} {
+				if _, err := read(test, before, saved, 3, 0); err != nil {
+					return fmt.Errorf("%s retained branch %d: %w", target, index, err)
+				}
+			}
+		}
+		fmt.Printf("V2 pruning on %s: retained %d exact and stale, removed %d, deleted tail %d and error precedence checked\n", target, index, after.CurrentVersionHistoryIndex, deleted)
+		return nil
+	}
+	for _, deleted := range []int32{-1, after.CurrentVersionHistoryIndex, index} {
+		var restore func() error
+		if deleted >= 0 {
+			var err error
+			restore, err = fixture.dropTail(deleted)
+			if err != nil {
+				return err
+			}
+		}
+		err := check(cluster.Go, deleted)
+		if err == nil && original != cluster.Go {
+			err = check(original, deleted)
+		}
+		if restore != nil {
+			if restoreErr := restore(); restoreErr != nil {
+				return fmt.Errorf("%w (read error: %v)", restoreErr, err)
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("deleted tail %d: %w", deleted, err)
+		}
+	}
+	if err := fixture.replace(after); err != nil {
+		return err
+	}
+	return env.Cluster.SwapHistory(ctx, target)
 }
 
 var rawDiagnosticFields = regexp.MustCompile(`"([^"\\]|\\.)*"|  (histories|items|version):`)
@@ -421,4 +548,28 @@ func checkRawDiagnostic(ctx context.Context, host historyservice.HistoryServiceC
 	}
 	fmt.Printf("%s verified escaped three-branch diagnostic with repeated versions and all byte values\n", version)
 	return nil
+}
+
+func staleRawBranch(saved []byte, index int) ([]byte, error) {
+	var cursor tokenspb.RawHistoryContinuation
+	if err := proto.Unmarshal(saved, &cursor); err != nil {
+		return nil, err
+	}
+	selected := cursor.VersionHistories.Histories[index]
+	var branch persistencepb.HistoryBranch
+	if err := proto.Unmarshal(selected.BranchToken, &branch); err != nil {
+		return nil, err
+	}
+	if index == 1 {
+		branch.Ancestors = nil // Event 3 requires the restored ancestor.
+	} else {
+		// The root has no ancestors. Add an unknown metadata field.
+		branch.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
+	}
+	metadata, err := proto.Marshal(&branch)
+	if err != nil || bytes.Equal(metadata, selected.BranchToken) {
+		return nil, fmt.Errorf("expected changed branch metadata: %v", err)
+	}
+	selected.BranchToken = metadata
+	return proto.Marshal(&cursor)
 }

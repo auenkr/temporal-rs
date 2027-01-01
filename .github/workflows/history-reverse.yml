@@ -3,6 +3,11 @@ on:
   push:
     branches: [wip/history-reverse-paired, wip/m2-history-cursors]
   workflow_dispatch:
+    inputs:
+      mysql:
+        description: Run both History lanes on disposable MySQL 8.4
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -10,3 +15,4 @@ jobs:
     uses: ./.github/workflows/history-delete.yml
     with:
       scenario: history_reverse
+      reverse_mysql: ${{ inputs.mysql || false }}
