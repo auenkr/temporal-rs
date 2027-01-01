@@ -359,3 +359,59 @@ confirmed and one unknown. Recovery had four confirmed and zero unknown.
 Six remaining and one external stayed fixed. All fifteen histories matched
 within each job. No replacement run earned credit, no reader mutation or
 additional dispatch occurred, and no Rust parity fix was necessary.
+
+## Running target growth and bounded final reads
+
+The manual `growing_history` input defaults off and implies the lost-page
+and graceful swap controls. Run with `rust_history` off and on for both
+starting engines. Each direction gets an additional isolated `BatchTarget`
+with its own queue outside the failed job's selection. The existing closed
+original, reused ID, four dispatches and ambiguous controls remain intact.
+Only dedicated setup and growth processes start workflows, run application
+workers and request the external cancellation. The prefix, control and
+resume processes use the read-only SDK allowlist. The external fence still
+applies to the batch job.
+
+1. Capture the four settled events of the exact running run. Request all
+   events with page size one and no long poll. Save events one and two and
+   the input token for page two. Withhold the successful response containing
+   event three before SDK delivery.
+2. The fixture writer cancels this run, waits for closure, then starts a new
+   run with the same workflow ID. Replay the saved token on the original
+   services. Replace History and then Frontend as above and replay that same
+   token again. Both readers separately start new reads without tokens using
+   the explicit original and replacement run IDs.
+3. Compare each traversal against the exact event prefix of the fresh read.
+   Never concatenate the fresh read with events already counted. The missing
+   response, request digest, boundaries and fresh histories are recorded in
+   `growing-go` and `growing-rust`, named for the issuing Frontend.
+
+The [initial run](https://github.com/auenkr/temporal-rs/actions/runs/53092880889)
+at `6764001e4` rejected the initial four-event snapshot assumption in all
+four jobs. Pinned Go `6f1263af4e13f70502187053004d4680d582e043` refreshes
+mutable state at persistence exhaustion. `fetchGapEvents` in
+`go/service/history/api/getworkflowexecutionhistory/api.go` appends one full
+page of later events. Go returned `[2, 3, 4, 6]`. Rust drained the entire
+new range and returned `[2, 3, 4, 9]`. The boundary followed the History
+implementation serving the final page, including after a swap.
+
+Rust `append_latest_events` now limits that refresh to one full page when a
+non-long-poll continuation issued on a running workflow observes closure.
+The other paths still drain the new range. A token can be exhausted with
+only a cancellation request at event five and a scheduled workflow task at
+six. This evidence is **unknown** for terminal attribution. A fresh read of
+the original run is required to see the final cancellation at event nine.
+The fixture treats it as one external effect with zero batch credit. Never
+substitute the current run for the original when making this fresh read.
+
+[Verification run 53094034305](https://github.com/auenkr/temporal-rs/actions/runs/53094034305)
+passed all four jobs at `1fd9c502bd4475802d49b1cb38e854f9ca507204`.
+Both cuts and starting engines exercised eight handoffs. All eight source
+controls and eight destination replays ended at `[2, 3, 4, 6]`. All fresh
+original reads returned nine contiguous events with exactly one request.
+Both readers agreed on the replacement and left it uncredited. The fifteen
+closed-fixture histories per job also matched, with no reader writes or
+redispatch. The run built the locked service and checked History formatting.
+This tests a settled cancellation at page size one on PostgreSQL. It does
+not establish a fixed event count for other page sizes or cover growth
+racing the final read, still-running appends or long polling.
