@@ -18,6 +18,65 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+type freshMigration struct {
+	history   atomic.Pointer[replication.ReplicationTask]
+	hsm       atomic.Pointer[replication.ReplicationTask]
+	processed atomic.Int64
+	replays   atomic.Int32
+}
+
+func (fresh *freshMigration) observe(low *cancelLow, batch *replication.WorkflowReplicationMessages, task *replication.ReplicationTask) bool {
+	if batch.Priority != enums.TASK_PRIORITY_LOW || task.Priority != enums.TASK_PRIORITY_LOW || task.GetRawTaskInfo().GetPriority() != enums.TASK_PRIORITY_LOW {
+		return false
+	}
+	returned := low.returned.Load()
+	if returned && (os.Getenv("CANCEL_REMAINING") != "low" || low.hsmCount.Load() != 1) {
+		return false
+	}
+	if attrs := task.GetHistoryTaskAttributes(); attrs != nil {
+		if !returned {
+			return proto.Equal(attrs, low.firstHigh.Load()) && fresh.history.CompareAndSwap(nil, task)
+		}
+		prior := fresh.history.Load()
+		return prior != nil && task.SourceTaskId == prior.SourceTaskId && proto.Equal(attrs, prior.GetHistoryTaskAttributes()) && fresh.replays.CompareAndSwap(0, 1)
+	}
+	if !proto.Equal(task.GetSyncHsmAttributes(), low.firstHSM.Load()) || fresh.history.Load() == nil {
+		return false
+	}
+	if !returned {
+		return fresh.hsm.CompareAndSwap(nil, task)
+	}
+	prior := fresh.hsm.Load()
+	return prior != nil && task.SourceTaskId == prior.SourceTaskId && fresh.replays.CompareAndSwap(1, 2)
+}
+
+func (low *cancelLow) startMigration(ctx context.Context, fixture *continuityFixture, owner, passive *restoreCluster, held, advanced int, generation int64, middle *[3]int64) error {
+	fresh := &freshMigration{}
+	low.migration.Store(fresh)
+	var source cancelLow
+	if err := source.generateTasks(ctx, owner, passive, fixture, middle[advanced]); err != nil {
+		return err
+	}
+	return awaitRestoreFor(ctx, 45*time.Second, "fresh LOW migration processed before return", func(call context.Context) error {
+		current, ids, err := reverseLanes(call)
+		if err != nil || current != generation || ids[held] != middle[held] || ids[advanced] <= source.hsm.Load() ||
+			fresh.processed.Load() <= source.hsm.Load() || fresh.history.Load().GetSourceTaskId() != source.task.Load() ||
+			fresh.hsm.Load().GetSourceTaskId() != source.hsm.Load() || low.invalid.Load() {
+			return fmt.Errorf("fresh LOW history=%d HSM=%d receiver=%d positions=%v invalid=%t: %v", source.task.Load(), source.hsm.Load(), fresh.processed.Load(), ids, low.invalid.Load(), err)
+		}
+		after, err := fixture.callbackTree(call, passive)
+		if err != nil || !proto.Equal(after, low.passive) {
+			return fmt.Errorf("passive callback changed during fresh migration: %v", err)
+		}
+		if err := fixture.checkCanceledHistory(call, passive); err != nil {
+			return err
+		}
+		fmt.Printf("fresh LOW history=%d HSM=%d receiver=%d checkpoint %v -> %v\n", source.task.Load(), source.hsm.Load(), fresh.processed.Load(), *middle, ids)
+		*middle = ids
+		return nil
+	})
+}
+
 type freshSenderWork struct {
 	workflow string
 	task     atomic.Int64

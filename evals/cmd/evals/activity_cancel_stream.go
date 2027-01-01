@@ -133,6 +133,9 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		if fresh := t.low.fresh.Load(); fresh != nil {
 			cutoff, want = fresh.task.Load(), 3
 		}
+		if fresh := t.low.migration.Load(); fresh != nil {
+			cutoff, want = fresh.hsm.Load().SourceTaskId, 3
+		}
 	}
 	for round := 1; round <= 2; round++ {
 		err := awaitRestoreFor(ctx, 45*time.Second, "reverse cancellation checkpoint", func(call context.Context) error {
@@ -167,7 +170,20 @@ func (t *cancelStreamTrace) recoverTerminal(ctx context.Context, f *continuityFi
 		unique := len(t.deliveries)
 		migration := t.deliveries[t.low.task.Load()]
 		freshCount := t.deliveries[cutoff]
+		if fresh := t.low.migration.Load(); fresh != nil {
+			freshCount = t.deliveries[fresh.history.Load().SourceTaskId]
+		}
 		t.mu.Unlock()
+		if fresh := t.low.migration.Load(); fresh != nil {
+			var expected int32
+			if os.Getenv("CANCEL_REMAINING") == "low" {
+				expected = 2
+			}
+			if fresh.replays.Load() != expected || freshCount != 1+int(expected)/2 || unique != want {
+				return fmt.Errorf("fresh LOW replays=%d expected=%d history deliveries=%d", fresh.replays.Load(), expected, freshCount)
+			}
+			fmt.Printf("fresh LOW replays=%d history deliveries=%d\n", expected, freshCount)
+		}
 		if fresh := t.low.fresh.Load(); fresh != nil {
 			expected := 1
 			if os.Getenv("CANCEL_REMAINING") == "high" {

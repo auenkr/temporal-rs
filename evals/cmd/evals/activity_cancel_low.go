@@ -53,6 +53,7 @@ func (fixture *continuityFixture) callbackTree(ctx context.Context, cell *restor
 }
 
 type cancelLow struct {
+	migration atomic.Pointer[freshMigration]
 	fresh     atomic.Pointer[freshSenderWork]
 	returned  atomic.Bool
 	priorLow  atomic.Pointer[replication.ReplicationState]
@@ -84,7 +85,6 @@ func (low *cancelLow) generate(ctx context.Context, owner, passive *restoreClust
 	}); err != nil {
 		return err
 	}
-	run := fixture.inflight.execution
 	if swapLow() {
 		tree, err := fixture.callbackTree(ctx, owner)
 		if err != nil {
@@ -111,13 +111,18 @@ func (low *cancelLow) generate(ctx context.Context, owner, passive *restoreClust
 		low.tree.Store(tree)
 	}
 	low.started.Store(true)
+	return low.generateTasks(ctx, owner, passive, fixture, low.high.Load())
+}
+
+func (low *cancelLow) generateTasks(ctx context.Context, owner, passive *restoreCluster, fixture *continuityFixture, first int64) error {
+	run := fixture.inflight.execution
 	resp, err := admin.NewAdminServiceClient(owner.conn).GenerateLastHistoryReplicationTasks(ctx, &admin.GenerateLastHistoryReplicationTasksRequest{
 		Namespace: fixture.name, Execution: run, TargetClusters: []string{passive.name},
 	})
 	if err != nil || resp.GetHistoryLength() != 13 {
 		return fmt.Errorf("generate running migration: %v %v", resp, err)
 	}
-	rows, err := standbyHeartbeatSQL(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM replication_tasks WHERE shard_id=1 AND task_id >= %d AND position(convert_to('%s','UTF8') IN data)>0 ORDER BY task_id", low.high.Load(), run.RunId))
+	rows, err := standbyHeartbeatSQL(ctx, fmt.Sprintf("SELECT encode(data,'hex') FROM replication_tasks WHERE shard_id=1 AND task_id >= %d AND position(convert_to('%s','UTF8') IN data)>0 ORDER BY task_id", first, run.RunId))
 	if err != nil {
 		return err
 	}
@@ -193,6 +198,9 @@ func (low *cancelLow) holdHighAck(state *replication.SyncReplicationState) bool 
 func (low *cancelLow) holdAck(state *replication.SyncReplicationState, previous *replication.ReplicationState) bool {
 	boundary := low.blocked.Load()
 	next := state.GetLowPriorityState().GetInclusiveLowWatermark()
+	if fresh := low.migration.Load(); fresh != nil {
+		fresh.processed.Store(next)
+	}
 	if boundary == 0 || next <= boundary || !low.holding("low") {
 		return false
 	}
@@ -224,6 +232,12 @@ func (low *cancelLow) withhold(batch *replication.WorkflowReplicationMessages) b
 		return false
 	}
 	for index, task := range batch.GetReplicationTasks() {
+		if fresh := low.migration.Load(); fresh != nil && task.SourceTaskId > low.hsm.Load() {
+			if !fresh.observe(low, batch, task) {
+				low.invalid.Store(true)
+			}
+			continue
+		}
 		if fresh := low.fresh.Load(); fresh != nil && task.GetHistoryTaskAttributes().GetWorkflowId() == fresh.workflow {
 			if !fresh.observe(batch, task, low.returned.Load(), low.resumed.Load()) {
 				low.invalid.Store(true)
@@ -437,6 +451,11 @@ func (low *cancelLow) restart(ctx context.Context, owner, passive *restoreCluste
 		}
 		if os.Getenv("CANCEL_FRESH") == "true" {
 			if err := low.startFresh(ctx, fixture, owner, passive, held, advanced, generation, &middle); err != nil {
+				return err
+			}
+		}
+		if os.Getenv("CANCEL_FRESH_LOW") == "true" {
+			if err := low.startMigration(ctx, fixture, owner, passive, held, advanced, generation, &middle); err != nil {
 				return err
 			}
 		}
