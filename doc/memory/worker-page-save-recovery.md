@@ -199,3 +199,35 @@ over the full scenario and no additional dispatch during reconciliation.
 The unchanged FAILED 0/0 response could not resolve the missing run.
 Only the exact run's restored History together with its winning intent
 moved it from unknown to confirmed. No production change was needed.
+
+## Interrupted original-run History pagination
+
+The manual `paged_history` input defaults off. Enabling it includes the
+ambiguous evidence setup and both readers for the oversized cases. Each
+reader requests all event types for the exact original workflow and run ID
+with a maximum page size of one. A server can return an event batch or an
+empty final page, so use the continuation token to determine completeness.
+The reader saves the first page, injects UNAVAILABLE on the first continuation
+through its SDK interceptor, then retries the same request after restoring
+access. Each Frontend supplies its own opaque tokens. The fixture neither
+persists tokens in reports nor tests transferring one across Frontends.
+
+Keep a partial history unknown even if the prefix appears open or a winning
+intent is already available. The checker also excludes a partial prefix
+without an intent from remaining work. It requires cancellation after the
+first page, contiguous event IDs, token exhaustion, and exact equality with
+the original pre-reuse snapshot. The SDK read allowlist, unchanged journal
+ownership checks and Worker trace still apply. `partial.json` and `ends.json`
+under each reader directory record the interrupted prefix and cumulative
+event counts. The fault is injected on the client before forwarding the
+continuation. It does not simulate a service crash or a lost response.
+
+[Focused run 53086401743](https://github.com/auenkr/temporal-rs/actions/runs/53086401743)
+passed both cuts at `dfc475f50e5ab0114b2f3cc7c6964d8e49eb27c3`. All four
+reads returned cumulative counts `[2, 3, 4, 6, 7, 9, 9]`. Page two was
+interrupted after two events. Cancellation request event five appeared on
+page four. Page seven was empty and exhausted the token. In both rollback
+and lost-acknowledgement cases, both Frontends yielded three confirmed and
+one unknown before restoration, then four confirmed and zero unknown. Six
+remaining and one external stayed fixed. All fifteen histories agreed, with
+no reader mutation or additional Worker dispatch. No runtime fix was needed.
