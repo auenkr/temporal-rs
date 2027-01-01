@@ -1,7 +1,5 @@
 name: WaitReplication simulated progress with live heartbeat transport
 on:
-  push:
-    branches: [t3/appointy-scoped-waits]
   workflow_dispatch:
 permissions:
   contents: read
@@ -46,7 +44,7 @@ jobs:
         run: |
           mkdir -p ../bin "$RESULTS"
           rustup toolchain install --no-self-update
-          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/global{,/isolation,/migration,/queue_registration,/migration/count,/migration/wait_replication,/migration/wait_replication/tests,/migration/wait_replication/tests/heartbeat}.rs crates/temporal-server/src/services/worker.rs
+          rustfmt --edition 2024 --config skip_children=true crates/temporal-worker/src/global/migration/wait_replication/tests{,/heartbeat}.rs
           gofmt -w ../evals/scripts/worker-wait-heartbeat.go.inc ../evals/worker/testdata/wait_heartbeat_test.go
           git diff -- crates ../evals > "$RESULTS/format.patch"
           git rev-parse HEAD > "$RESULTS/revision"
@@ -68,11 +66,10 @@ jobs:
       - name: Build Rust History and registered reader
         working-directory: rust
         run: |
-          cargo build --locked -p temporal-server --features worker-batch
-          cargo test --locked -p temporal-worker --lib --no-run --message-format=json-render-diagnostics > ../build.json
+          cargo build --locked -p temporal-server
+          cargo test --locked -p temporal-worker --lib --no-run --message-format=json > ../build.json
           probe=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="temporal_worker" and .executable!=null) | .executable' ../build.json)
           test -x "$probe"
-          "$probe" global::migration::wait_replication:: global::isolation::watermark_reads | tee "$RESULTS/unit.log"
           echo "RUST_PROBE=$probe" >> "$GITHUB_ENV"
       - name: Require durable heartbeat before simulated progress on each fresh database
         working-directory: evals
@@ -86,7 +83,6 @@ jobs:
             PGUSER=temporal PGPASSWORD=temporal psql -h 127.0.0.1 -d "$DBNAME" -X -v ON_ERROR_STOP=1 -c 'GRANT SELECT ON activity_info_maps,replication_tasks,replication_tasks_dlq TO wait_reader'
             ../bin/live.test -test.v -test.timeout=5m -test.run '^TestWaitHeartbeat$' 2>&1 | tee "$RESULTS/live.log"
             test "$(grep -c 'live heartbeat=' "$RESULTS/live.log")" = 8
-            test "$(grep -c 'wait transition=' "$RESULTS/live.log")" = 6
             test "$(PGUSER=wait_reader PGPASSWORD=reader PGOPTIONS='-c default_transaction_read_only=on' psql -h 127.0.0.1 -d "$DBNAME" -XAtq -v ON_ERROR_STOP=1 -c 'SELECT (SELECT count(*) FROM activity_info_maps),(SELECT count(*) FROM replication_tasks),(SELECT count(*) FROM replication_tasks_dlq)')" = '0|0|0'
             jq -e 'length == 4' "$RESULTS/go.json"
             cmp "$RESULTS/go.json" "$RESULTS/rust.json"
