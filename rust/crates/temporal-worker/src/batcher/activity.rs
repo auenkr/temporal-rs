@@ -293,7 +293,9 @@ impl Batcher {
             Error::application(message, "wrapError", false).with_cause(cause)
         })?;
         if let Some(journal) = &selection.journal {
-            journal.save(&selection.query, number, cursor, &targets, &next_token).await?;
+            journal
+                .save(&selection.query, number, cursor, &targets, &next_token)
+                .await?;
         }
         Ok(Page::new(number, targets, next_token))
     }
@@ -471,7 +473,12 @@ impl Processor {
         };
         match timeout_at(deadline, call).await {
             // It is closed or deleted.
-            Ok(Err(failed)) if self.journal.is_none() && matches!(failed.error.kind(), ErrorKind::NotFound(_)) => Ok(()),
+            Ok(Err(failed))
+                if self.journal.is_none()
+                    && matches!(failed.error.kind(), ErrorKind::NotFound(_)) =>
+            {
+                Ok(())
+            }
             Ok(result) => result,
             Err(_) => Err(ServiceError::deadline_exceeded("context deadline exceeded").into()),
         }

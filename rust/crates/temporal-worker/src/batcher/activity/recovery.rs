@@ -3,7 +3,10 @@
 use super::*;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use temporal_proto::temporal::{
-    api::{common::v1::WorkflowExecution, workflowservice::v1::start_batch_operation_request::Operation},
+    api::{
+        common::v1::WorkflowExecution,
+        workflowservice::v1::start_batch_operation_request::Operation,
+    },
     server::api::historyservice::v1::DescribeMutableStateRequest,
 };
 
@@ -42,7 +45,10 @@ impl Journal {
         if input.admin_request.is_some()
             || req.visibility_query.is_empty()
             || !req.target_executions.is_empty()
-            || !matches!(req.operation.as_ref(), Some(Operation::CancellationOperation(_)))
+            || !matches!(
+                req.operation.as_ref(),
+                Some(Operation::CancellationOperation(_))
+            )
         {
             return Ok(None);
         }
@@ -53,7 +59,9 @@ impl Journal {
         if run.is_empty() || req.job_id.is_empty() || input.namespace_id.is_empty() {
             return Err(failure("missing batch journal identity"));
         }
-        let url = url.to_str().filter(|v| !v.trim().is_empty())
+        let url = url
+            .to_str()
+            .filter(|v| !v.trim().is_empty())
             .ok_or_else(|| failure("invalid batch journal URL"))?;
         let pool = PgPoolOptions::new()
             .max_connections(4)
@@ -96,14 +104,17 @@ impl Journal {
             }
             return Ok(None);
         };
-        let rows: Vec<(String, String)> = serde_json::from_str(&json)
-            .map_err(|_| failure("invalid batch journal members"))?;
+        let rows: Vec<(String, String)> =
+            serde_json::from_str(&json).map_err(|_| failure("invalid batch journal members"))?;
         let mut targets = Vec::with_capacity(rows.len());
         for (workflow_id, run_id) in rows {
             if workflow_id.is_empty() || run_id.is_empty() {
                 return Err(failure("incomplete journal target"));
             }
-            targets.push(Target::from(WorkflowExecution { workflow_id, run_id }));
+            targets.push(Target::from(WorkflowExecution {
+                workflow_id,
+                run_id,
+            }));
         }
         Ok(Some(Page::new(number, targets, next.into())))
     }
@@ -116,8 +127,14 @@ impl Journal {
         targets: &[Target],
         next: &Bytes,
     ) -> Result<(), Error> {
-        let members: Vec<_> = targets.iter().map(|t| (&t.execution.workflow_id, &t.execution.run_id)).collect();
-        if members.iter().any(|(id, run)| id.is_empty() || run.is_empty()) {
+        let members: Vec<_> = targets
+            .iter()
+            .map(|t| (&t.execution.workflow_id, &t.execution.run_id))
+            .collect();
+        if members
+            .iter()
+            .any(|(id, run)| id.is_empty() || run.is_empty())
+        {
             return Err(failure("incomplete visibility target"));
         }
         let json = serde_json::to_string(&members).map_err(|_| failure("invalid page"))?;
@@ -149,8 +166,14 @@ impl Journal {
             ..Default::default()
         });
         temporal_common::headers::propagate_current(request.metadata_mut());
-        let state = batcher.history.describe_mutable_state(request).await
-            .map_err(|_| conflict())?.into_inner().database_mutable_state.ok_or_else(conflict)?;
+        let state = batcher
+            .history
+            .describe_mutable_state(request)
+            .await
+            .map_err(|_| conflict())?
+            .into_inner()
+            .database_mutable_state
+            .ok_or_else(conflict)?;
         let info = state.execution_info.ok_or_else(conflict)?;
         let execution = state.execution_state.ok_or_else(conflict)?;
         if info.namespace_id != self.namespace_id
@@ -164,9 +187,17 @@ impl Journal {
     }
 
     async fn deny(&self, target: &str, id: &str, winner: &str, reason: &str) -> Result<(), Failed> {
-        sqlx::query("INSERT INTO batch_journal.denied VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
-            .bind(&self.run).bind(target).bind(id).bind(winner).bind(reason)
-            .execute(&self.pool).await.map_err(|_| conflict())?;
+        sqlx::query(
+            "INSERT INTO batch_journal.denied VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+        )
+        .bind(&self.run)
+        .bind(target)
+        .bind(id)
+        .bind(winner)
+        .bind(reason)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| conflict())?;
         Err(conflict())
     }
 
@@ -180,7 +211,12 @@ impl Journal {
         let key = target.execution.run_id.clone();
         let saved = sqlx::query_as::<_, (String, bool)>(
             "SELECT request,confirmed FROM batch_journal.intent WHERE job_run=$1 AND target=$2",
-        ).bind(&self.run).bind(&key).fetch_optional(&self.pool).await.map_err(|_| conflict())?;
+        )
+        .bind(&self.run)
+        .bind(&key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| conflict())?;
         let before = self.winner(batcher, target).await?;
         let replay = !before.is_empty();
         if replay && before != id {
@@ -200,20 +236,32 @@ impl Journal {
         }
         // A transport failure can follow a committed write. Only the persisted ID
         // can authorize credit, including when the public call returned success.
-        let dispatch = if replay { Ok(()) } else { caller.apply(target).await };
+        let dispatch = if replay {
+            Ok(())
+        } else {
+            caller.apply(target).await
+        };
         let actual = self.winner(batcher, target).await?;
         if actual.is_empty() {
             dispatch?;
             return Err(conflict());
         }
         if actual != id {
-            return self.deny(&key, &id, &actual, "post-dispatch conflict").await;
+            return self
+                .deny(&key, &id, &actual, "post-dispatch conflict")
+                .await;
         }
         let result = sqlx::query(
             "UPDATE batch_journal.intent SET confirmed=true,recovered=$3,winner=$4
              WHERE job_run=$1 AND target=$2 AND request=$4",
-        ).bind(&self.run).bind(&key).bind(replay).bind(&actual)
-            .execute(&self.pool).await.map_err(|_| conflict())?;
+        )
+        .bind(&self.run)
+        .bind(&key)
+        .bind(replay)
+        .bind(&actual)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| conflict())?;
         if result.rows_affected() != 1 {
             return Err(conflict());
         }

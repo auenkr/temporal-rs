@@ -4,9 +4,9 @@ from stock_query_restart import edit, Path
 import os
 
 mode = os.environ['JOURNAL_CASE']
-if mode not in ('clean', 'race', 'missing', 'offline', 'client-first', 'worker-first'):
+if mode not in ('clean', 'race', 'missing', 'disabled', 'offline', 'client-first', 'worker-first'):
     raise ValueError(mode)
-failures = int(mode not in ('clean', 'worker-first'))
+failures = int(mode not in ('clean', 'disabled', 'worker-first'))
 launcher = 'cmd/canary-cluster/main.go'
 (Path('producer/evals/cmd/canary-cluster/competitor.go')).write_bytes(
     Path(__file__).with_name('journal_competitor.go.inc').read_bytes())
