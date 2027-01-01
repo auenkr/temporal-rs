@@ -382,8 +382,13 @@ func (r *rawProcess) swapSender(ctx context.Context, standby *restoreCluster, ab
 		return err
 	}
 	from, to := r.sender, "go"
-	if os.Getenv("RAW_SWAP_TO_RUST") == "true" {
+	receiverRust := os.Getenv("RAW_SWAP_TO_RUST") == "true"
+	cross := os.Getenv("RAW_CROSS_SWAP") == "true"
+	if receiverRust != cross {
 		to = "rust"
+	}
+	if cross && (from == to || receiverRust == (os.Getenv("RAW_BOOTSTRAP_RUST_RECEIVER") == "true")) {
+		return fmt.Errorf("invalid opposite-direction sender %s->%s", from, to)
 	}
 	before, err := r.sample(ctx, standby, r.live.Load())
 	if err != nil || before.persisted <= 0 || before.persisted > target || r.maxLow.Load() > target {
