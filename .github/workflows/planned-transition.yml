@@ -1,7 +1,5 @@
 name: Planned Matching deployment transition
 on:
-  push:
-    branches: [t3/appointy-worker-early-retry]
   workflow_dispatch:
     inputs:
       scope:
@@ -12,9 +10,6 @@ permissions:
   contents: read
 jobs:
   compare:
-    defaults:
-      run:
-        shell: bash
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
@@ -26,7 +21,7 @@ jobs:
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U temporal" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
-      TRANSITION_SCOPE: ${{ inputs.scope || 'heartbeat-history-combined' }}
+      TRANSITION_SCOPE: ${{ inputs.scope || 'outage' }}
       SQL_HOST: 127.0.0.1
       SQL_PORT: '5432'
       SQL_USER: temporal
@@ -57,7 +52,6 @@ jobs:
           test "$(git -C go rev-parse HEAD)" = 6f1263af4e13f70502187053004d4680d582e043
           gofmt -w evals/worker/testdata/planned_transition_test.go
           git diff -- evals > "$RESULTS/format.patch"
-          python3 evals/scripts/activity-dispatch.py instrument
           cd go
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
