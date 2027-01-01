@@ -6,7 +6,9 @@ use crate::workflow::event_loader::EventLoader;
 use temporal_persistence::manager::execution::is_workflow_execution_not_found;
 use temporal_proto::temporal::api::enums::v1::{ParentClosePolicy, WorkflowIdConflictPolicy};
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
-use temporal_proto::temporal::api::workflow::v1::{VersioningOverride, versioning_override::Override};
+use temporal_proto::temporal::api::workflow::v1::{
+    VersioningOverride, versioning_override::Override,
+};
 use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest;
 use temporal_proto::temporal::server::api::persistence::v1::ChildExecutionInfo;
 use temporal_proto::temporal::server::api::workflow::v1::{ParentExecutionInfo, RootExecutionInfo};
