@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       shards:
-        description: Compare Cassandra shard ownership with pinned Go
+        description: Compare Cassandra shards, executions and queues with pinned Go
         type: boolean
         default: false
   push:
@@ -74,19 +74,29 @@ jobs:
           docker exec -i "$CASSANDRA" cqlsh -k matching_test < go/schema/cassandra/temporal/schema.cql
       - if: inputs.shards
         working-directory: rust
-        run: cargo build --locked -p temporal-matching-cassandra --example shard_handoff
+        run: cargo build --locked -p temporal-matching-cassandra --example shard_handoff --example execution_handoff --example queue_handoff
       - name: Cross-read shard ownership and race conditional creation
         if: inputs.shards
         working-directory: go
         env:
           RUST_HANDOFF: ${{ github.workspace }}/rust/target/debug/examples/shard_handoff
         run: go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/history/testdata/cassandra/shard_test.go
+      - if: inputs.shards
+        working-directory: go
+        env:
+          RUST_EXECUTION: ${{ github.workspace }}/rust/target/debug/examples/execution_handoff
+        run: go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/history/testdata/cassandra/execution_test.go
+      - if: inputs.shards
+        working-directory: go
+        env:
+          RUST_QUEUES: ${{ github.workspace }}/rust/target/debug/examples/queue_handoff
+        run: go test -tags disable_grpc_modules,test_dep -count=1 -v ../evals/history/testdata/cassandra/queue_test.go
       - if: ${{ !cancelled() && inputs.shards }}
         working-directory: rust
         run: |
-          cargo clippy --locked -p temporal-matching-cassandra --example shard_handoff -- -D warnings
+          cargo clippy --locked -p temporal-matching-cassandra --example shard_handoff --example execution_handoff --example queue_handoff -- -D warnings
           cargo fmt -p temporal-matching-cassandra --check
-          test -z "$(gofmt -l ../evals/history/testdata/cassandra/shard_test.go)"
+          test -z "$(gofmt -l ../evals/history/testdata/cassandra/shard_test.go ../evals/history/testdata/cassandra/execution_test.go ../evals/history/testdata/cassandra/queue_test.go)"
       - if: ${{ !cancelled() && inputs.shards }}
         working-directory: rust
         env:

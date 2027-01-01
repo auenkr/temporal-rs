@@ -370,11 +370,10 @@ fn chasm_from_blobs(
     nodes
         .into_iter()
         .map(|(path, node)| {
-            if node.cassandra_blob.is_some() {
-                return Err(PersistenceError::Unimplemented(
-                    "CHASM nodes of Cassandra are not supported yet".into(),
-                ));
-            }
+            let node = match &node.cassandra_blob {
+                Some(blob) => serialization::unpack_chasm_node(blob)?,
+                None => node,
+            };
             let node = ChasmNode {
                 metadata: Stored::from_blob(&node.metadata)?,
                 data: node.data,

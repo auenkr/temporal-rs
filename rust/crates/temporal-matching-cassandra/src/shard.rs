@@ -3,7 +3,7 @@ use super::*;
 use temporal_persistence::store::ShardStore;
 
 // Go reserves type zero and a fixed clustering key at 2000-01-01 UTC.
-const KEY: &str = "shard_id = ? AND type = 0 AND namespace_id = 10000000-1000-f000-f000-000000000000 \
+pub(super) const KEY: &str = "shard_id = ? AND type = 0 AND namespace_id = 10000000-1000-f000-f000-000000000000 \
     AND workflow_id = '20000000-1000-f000-f000-000000000000' \
     AND run_id = 30000000-1000-f000-f000-000000000000 AND visibility_ts = 946684800000 AND task_id = -11";
 const CREATE: &str = "INSERT INTO executions (shard_id, type, namespace_id, workflow_id, run_id, \
