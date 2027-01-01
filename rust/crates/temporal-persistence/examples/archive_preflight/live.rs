@@ -1,8 +1,8 @@
-//! Authoritative evidence for the isolated PostgreSQL fixture.
+//! Authoritative evidence for the isolated PostgreSQL and MySQL fixtures.
 use super::{Evidence, Export, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use prost::Message;
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, MySqlConnection, PgConnection};
 use std::collections::BTreeSet;
 use temporal_persistence::{DataBlob, serialization::deserialize_events};
 use temporal_proto::temporal::api::{enums::v1::WorkflowExecutionStatus, history::v1::History};
@@ -15,6 +15,33 @@ use temporal_proto::temporal::server::api::{
 };
 use uuid::Uuid;
 
+pub(super) enum Database {
+    Postgres(PgConnection),
+    Mysql(MySqlConnection),
+}
+
+enum Reader<'a> {
+    Postgres(&'a mut PgConnection),
+    Mysql(&'a mut MySqlConnection),
+}
+
+// The statements below use ordered, single-use placeholders. Only the
+// placeholder spelling differs. Keep every value bound by the native driver.
+macro_rules! read_one {
+    ($db:expr, $row:ty, $sql:literal, $($arg:expr),+ $(,)?) => {{
+        match &mut *$db {
+            Reader::Postgres(conn) => sqlx::query_as::<_, $row>($sql)
+                $(.bind($arg))+.fetch_optional(&mut **conn).await?,
+            Reader::Mysql(conn) => {
+                let query = $sql.replace("$1", "?").replace("$2", "?").replace("$3", "?")
+                    .replace("$4", "?").replace("$5", "?");
+                sqlx::query_as::<_, $row>(&query)
+                    $(.bind($arg))+.fetch_optional(&mut **conn).await?
+            }
+        }
+    }};
+}
+
 #[derive(PartialEq)]
 pub(super) struct Snapshot {
     pub(super) export: Export,
@@ -25,7 +52,7 @@ pub(super) struct Snapshot {
 // A token describes flattened [begin,end) node ranges. Check each source
 // against its own tree row before trusting the range delegated by the leaf.
 async fn reconstruct(
-    db: &mut PgConnection,
+    db: &mut Reader<'_>,
     shard: i32,
     branch: &HistoryBranch,
     next: i64,
@@ -49,15 +76,10 @@ async fn reconstruct(
         if end <= begin || !seen.insert(bid) {
             return Err("ambiguous ancestry".into());
         }
-        let bytes = sqlx::query_scalar::<_, Vec<u8>>(
+        let (bytes,) = read_one!(db, (Vec<u8>,),
             "SELECT data FROM history_tree WHERE shard_id=$1 AND tree_id=$2 AND branch_id=$3
              AND lower(data_encoding)='proto3'",
-        )
-        .bind(shard)
-        .bind(tree.as_bytes().as_slice())
-        .bind(bid.as_bytes().as_slice())
-        .fetch_optional(&mut *db)
-        .await?
+            shard, tree.as_bytes().as_slice(), bid.as_bytes().as_slice())
         .ok_or("missing branch metadata")?;
         let meta = HistoryTreeInfo::decode(bytes.as_slice())?;
         let stored = meta.branch_info.ok_or("missing branch info")?;
@@ -73,18 +95,11 @@ async fn reconstruct(
         lineage.push(bytes);
         let mut previous = begin - 1;
         loop {
-            let page = sqlx::query_as::<_, (i64, String, Vec<u8>, i64)>(
+            let page = read_one!(db, (i64, String, Vec<u8>, i64),
                 "SELECT node_id,data_encoding,data,count(*) OVER (PARTITION BY node_id)
                  FROM history_node WHERE shard_id=$1 AND tree_id=$2 AND branch_id=$3
                  AND node_id>$4 AND node_id<$5 ORDER BY node_id,txn_id LIMIT 1",
-            )
-            .bind(shard)
-            .bind(tree.as_bytes().as_slice())
-            .bind(bid.as_bytes().as_slice())
-            .bind(previous)
-            .bind(end)
-            .fetch_optional(&mut *db)
-            .await?;
+                shard, tree.as_bytes().as_slice(), bid.as_bytes().as_slice(), previous, end);
             let Some((node, encoding, data, copies)) = page else {
                 break;
             };
@@ -114,23 +129,37 @@ async fn reconstruct(
     Ok(history)
 }
 
-pub(super) async fn read(db: &mut PgConnection, name: &str, namespace: Uuid) -> Result<Snapshot> {
-    let mut tx = db.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
+pub(super) async fn read(db: &mut Database, name: &str, namespace: Uuid) -> Result<Snapshot> {
+    const POLICY: &str = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+    match db {
+        Database::Postgres(conn) => {
+            let mut tx = conn.begin().await?;
+            sqlx::query(POLICY).execute(&mut *tx).await?;
+            let result = scan(&mut Reader::Postgres(&mut tx), name, namespace).await;
+            tx.rollback().await?;
+            result
+        }
+        Database::Mysql(conn) => {
+            // MySQL sets characteristics for the next transaction before BEGIN.
+            sqlx::query(POLICY).execute(&mut *conn).await?;
+            let mut tx = conn.begin().await?;
+            let result = scan(&mut Reader::Mysql(&mut tx), name, namespace).await;
+            tx.rollback().await?;
+            result
+        }
+    }
+}
+
+async fn scan(db: &mut Reader<'_>, name: &str, namespace: Uuid) -> Result<Snapshot> {
     let mut rows = Vec::new();
     let mut versions = Vec::new();
     let mut lineage = Vec::new();
     let mut offset = 0_i64;
     loop {
-        let page = sqlx::query_as::<_, (i32, i64, String, Vec<u8>)>(
+        let page = read_one!(db, (i32, i64, String, Vec<u8>),
             "SELECT shard_id,task_id,data_encoding,data FROM history_scheduled_tasks
              WHERE category_id=5 ORDER BY shard_id,visibility_timestamp,task_id LIMIT 1 OFFSET $1",
-        )
-        .bind(offset)
-        .fetch_optional(&mut *tx)
-        .await?;
+            offset);
         let Some((shard, id, encoding, bytes)) = page else {
             break;
         };
@@ -146,20 +175,11 @@ pub(super) async fn read(db: &mut PgConnection, name: &str, namespace: Uuid) -> 
             return Err("task identity mismatch".into());
         }
         let run = Uuid::parse_str(&task.run_id)?;
-        let (next, record, version, info, state) = sqlx::query_as::<
-            _,
-            (i64, i64, i64, Vec<u8>, Vec<u8>),
-        >(
+        let (next, record, version, info, state) = read_one!(db, (i64, i64, i64, Vec<u8>, Vec<u8>),
             "SELECT next_event_id,db_record_version,last_write_version,data,state FROM executions
              WHERE shard_id=$1 AND namespace_id=$2 AND workflow_id=$3 AND run_id=$4
              AND lower(data_encoding)='proto3' AND lower(state_encoding)='proto3'",
-        )
-        .bind(shard)
-        .bind(namespace.as_bytes().as_slice())
-        .bind(&task.workflow_id)
-        .bind(run.as_bytes().as_slice())
-        .fetch_optional(&mut *tx)
-        .await?
+            shard, namespace.as_bytes().as_slice(), &task.workflow_id, run.as_bytes().as_slice())
         .ok_or("missing exact execution")?;
         let info = WorkflowExecutionInfo::decode(info.as_slice())?;
         let state = WorkflowExecutionState::decode(state.as_slice())?;
@@ -186,7 +206,7 @@ pub(super) async fn read(db: &mut PgConnection, name: &str, namespace: Uuid) -> 
         if branch.ancestors.is_empty() && branch.tree_id != task.run_id {
             return Err("unexpected root tree identity".into());
         }
-        let history = reconstruct(&mut tx, shard, &branch, next, &mut lineage).await?;
+        let history = reconstruct(db, shard, &branch, next, &mut lineage).await?;
         let mut start = 0;
         for item in &current.items {
             let end = usize::try_from(item.event_id)?;
@@ -207,7 +227,6 @@ pub(super) async fn read(db: &mut PgConnection, name: &str, namespace: Uuid) -> 
             history: STANDARD.encode(history.encode_to_vec()),
         });
     }
-    tx.rollback().await?;
     Ok(Snapshot {
         export: Export {
             namespace: name.to_owned(),
