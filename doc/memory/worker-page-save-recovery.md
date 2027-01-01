@@ -113,3 +113,45 @@ zero failures. These terminal counters do not undo earlier effects. History
 and journal checks found four singly canceled runs and nine open runs
 including both controls. Keep the external fence in place when reconciling
 partial effects. The manual matrix retains all earlier scenarios.
+
+## Reconciling a terminal oversized save
+
+`DescribeBatchOperation` alone cannot distinguish zero effects from partial
+work. Completed jobs read memo statistics. For this failed job there is no
+pending activity heartbeat to supply counts. The reason field describes
+the requested cancellation. Read the job run's activity failure in History
+for the checkpoint diagnostic and non-retryable flag.
+
+1. Keep the [external fence](worker-planned-handoff.md) in place. Preserve
+   the namespace, job run ID, original target run IDs, journal and histories.
+   Do not restart the job or rerun its open-workflow query to infer membership.
+2. Read selection rows in page order for that job run. Check both cursors
+   and ordered workflow/run pairs. A committed selection alone proves no
+   dispatch. The interrupted page can be present after a lost acknowledgement.
+3. Match each confirmed intent to its selected run, request ID and winning
+   ID. Cross-check the exact target run's cancellation event, source, reason
+   and terminal status. A cancellation alone cannot establish ownership.
+   Leave missing or conflicting evidence unresolved. Never redispatch as a
+   diagnostic step.
+4. Report confirmed effects separately from remaining known runs. This
+   fixture knows all original IDs from setup. In production, unsaved future
+   pages cannot be reconstructed from the journal. A current visibility
+   result cannot prove which runs belonged to an earlier query.
+
+The manual `compare_frontends` switch defaults off. When enabled, the two
+oversized cases run a second SDK process with only Describe and History
+reads after replacing Go Frontend with Rust. The checker compares decoded
+protobuf JSON for the full batch response and all fourteen histories, checks
+service PIDs, and joins the final journal snapshot with the Worker trace and
+target histories. `gggr/reconciliation.json` records the job run, confirmed
+run-to-request mapping, open targets and controls. Restrict these artifacts
+like the journal itself.
+
+[Focused run 53084167417](https://github.com/auenkr/temporal-rs/actions/runs/53084167417)
+passed both cuts at `eb3f4db4e8f40cad2f18abd16e8990f15bea0f7e`. Go and Rust
+returned identical FAILED responses (zero complete, total and failed) and
+all fourteen histories matched, including the non-retryable size diagnostic.
+Two saved pages after rollback and three after lost acknowledgement both
+reconciled to four confirmed effects, seven open targets and two untouched
+controls. No additional page listing or Worker dispatch occurred. No Rust
+parity change was warranted. The focused trigger was removed after the run.
