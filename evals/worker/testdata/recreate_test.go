@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,20 +18,14 @@ import (
 	batch "go.temporal.io/api/batch/v1"
 	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	op "go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/serviceerror"
 	ws "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
-	"go.temporal.io/server/common/config"
-	"go.temporal.io/server/common/log"
-	"go.temporal.io/server/common/metrics"
-	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/persistence/serialization"
-	"go.temporal.io/server/common/persistence/sql"
-	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/postgresql"
-	"go.temporal.io/server/common/resolver"
 	"go.temporal.io/server/service/worker/batcher"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -46,12 +43,28 @@ func TestWorkerNamespaceRecreation(t *testing.T) {
 	require.NoError(t, err)
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "refresh.yaml")
-	require.NoError(t, os.WriteFile(cfg, []byte("system.namespaceCacheRefreshInterval:\n  - value: 1s\nfrontend.enableNamespaceSoftDelete:\n  - value: true\n"), 0600))
+	pair := os.Getenv("RECLAIM_PAIR")
+	multi := strings.HasPrefix(pair, "pages-")
+	config := "system.namespaceCacheRefreshInterval:\n  - value: 1s\nfrontend.enableNamespaceSoftDelete:\n  - value: true\n"
+	if multi {
+		config += "frontend.deleteNamespaceDeletePageSize:\n  - value: 6\nfrontend.deleteNamespaceConcurrentDeleteExecutionsActivities:\n  - value: 1\n"
+	}
+	require.NoError(t, os.WriteFile(cfg, []byte(config), 0600))
 	env = append(env, "DYNAMIC_CONFIG_FILE_PATH="+cfg)
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	roles := map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Rust}
 	scope := []string{"TEMPORAL_WORKER_BATCH_NAMESPACE=" + name, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2"}
-	extra := map[string][]string{"worker": scope}
+	route := filepath.Join(dir, "route")
+	extra := map[string][]string{"worker": scope, "frontend": {"EVAL_RECLAIM_ROUTE=" + route}}
+	defer func() {
+		if t.Failed() {
+			files, _ := filepath.Glob(filepath.Join(dir, "*-worker-*.log"))
+			for _, file := range files {
+				data, _ := os.ReadFile(file)
+				t.Logf("%s %s", file, data[max(0, len(data)-3500):])
+			}
+		}
+	}()
 	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: roles, Env: env, ServiceEnv: extra, LogDir: dir})
 	require.NoError(t, err)
 	defer c.Kill()
@@ -110,6 +123,26 @@ func TestWorkerNamespaceRecreation(t *testing.T) {
 		return id
 	}
 	first := register()
+	sentinel := "evals-" + uuid.NewString()
+	_, err = svc.RegisterNamespace(ctx, &ws.RegisterNamespaceRequest{Namespace: sentinel, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+	require.NoError(t, err)
+	control, err := svc.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: sentinel})
+	require.NoError(t, err)
+	other, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: sentinel})
+	require.NoError(t, err)
+	defer other.Close()
+	safe, err := other.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "target-00", TaskQueue: "no-pollers"}, pinnedExecution)
+	require.NoError(t, err)
+	checkSentinel := func() {
+		current, err := svc.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: sentinel})
+		require.NoError(t, err)
+		require.Equal(t, control.NamespaceInfo.Id, current.NamespaceInfo.Id)
+		desc, err := other.DescribeWorkflowExecution(ctx, safe.GetID(), safe.GetRunID())
+		require.NoError(t, err)
+		require.Equal(t, enums.WORKFLOW_EXECUTION_STATUS_RUNNING, desc.WorkflowExecutionInfo.Status)
+		require.Equal(t, safe.GetRunID(), desc.WorkflowExecutionInfo.Execution.RunId)
+		t.Logf("sentinel retained id=%s run=%s", current.NamespaceInfo.Id, safe.GetRunID())
+	}
 	const job = "reused-job"
 	target := func(i int) client.WorkflowRun {
 		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: fmt.Sprintf("target-%02d", i), TaskQueue: "no-pollers"}, pinnedExecution)
@@ -133,10 +166,13 @@ func TestWorkerNamespaceRecreation(t *testing.T) {
 		return desc.WorkflowExecutionInfo.Execution.RunId
 	}
 	old := target(0)
+	runs := map[string]string{old.GetID(): old.GetRunID()}
 	for i := 1; i < 20; i++ {
-		target(i)
+		run := target(i)
+		runs[run.GetID()] = run.GetRunID()
 	}
 	oldJob := submit(20, "old")
+	runs[job] = oldJob
 	var saved batcher.HeartBeatDetails
 	require.Eventually(t, func() bool {
 		desc, err := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: name, Execution: &common.WorkflowExecution{WorkflowId: job, RunId: oldJob}})
@@ -152,33 +188,70 @@ func TestWorkerNamespaceRecreation(t *testing.T) {
 	require.NoError(t, err)
 	waitLog("Drained isolated Worker for " + name)
 
-	// The public hard-delete workflow requires a system Worker. With only the
-	// isolated Rust owner running, remove just the verified soft-deleted ID
-	// using the pinned store. Leave old executions and visibility in place.
-	serializer := serialization.NewSerializer()
-	logger := log.NewNoopLogger()
-	factory := sql.NewFactory(config.SQL{PluginName: "postgres12", DatabaseName: "temporal_worker_eval", ConnectProtocol: "tcp", ConnectAddr: "127.0.0.1:5432", User: "temporal", Password: "temporal", MaxConns: 3, MaxIdleConns: 1}, resolver.NewNoopResolver(), "active", logger, metrics.NoopMetricsHandler, serializer)
-	defer factory.Close()
-	store, err := factory.NewMetadataStore()
-	require.NoError(t, err)
-	manager := persistence.NewMetadataManagerImpl(store, serializer, logger, "active")
-	row, err := manager.GetNamespace(ctx, &persistence.GetNamespaceRequest{ID: first})
-	require.NoError(t, err)
-	require.Equal(t, name, row.Namespace.Info.Name)
-	require.Equal(t, enums.NAMESPACE_STATE_SOFT_DELETED, row.Namespace.Info.State)
-	require.NoError(t, manager.DeleteNamespace(ctx, &persistence.DeleteNamespaceRequest{ID: first}))
-	absent := func() {
-		require.Eventually(t, func() bool {
-			_, err := svc.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: name})
-			_, gone := err.(*serviceerror.NamespaceNotFound)
-			return gone
-		}, 30*time.Second, 200*time.Millisecond)
+	stop()
+	require.NoError(t, os.WriteFile(route, []byte(name), 0600))
+	binaries[cluster.Rust] = os.Getenv("RECLAIM_SERVER")
+	from, to := cluster.Rust, cluster.Rust
+	switch strings.TrimPrefix(pair, "pages-") {
+	case "go-go":
+		from, to = cluster.Go, cluster.Go
+	case "go-rust":
+		from = cluster.Go
+	case "rust-go":
+		to = cluster.Go
+	case "":
+	default:
+		t.Fatal("unknown handover")
 	}
-	absent()
+	launch := func(impl string, pause bool) string {
+		require.Zero(t, c.PIDs()["worker"])
+		roles["worker"] = impl
+		extra["worker"] = []string{"GITHUB_ACTIONS=true", "TEMPORAL_WORKER_RECLAIM_EVAL=" + name + "/" + first}
+		if impl == cluster.Go {
+			extra["worker"] = []string{"EVAL_RECLAIM_QUEUE=evals-reclaim-" + name}
+		}
+		if pause && multi {
+			extra["worker"] = append(extra["worker"], "EVAL_RECLAIM_PAUSE=before")
+		} else if pause {
+			extra["worker"] = append(extra["worker"], "EVAL_RECLAIM_PAUSE=1")
+		}
+		require.NoError(t, c.StartService(ctx, "worker"))
+		pid = workerProcess(t, c, binaries[impl])
+		return fmt.Sprintf("%s-reclaim-%d", impl, pid)
+	}
+	reclaimPublic(t, ctx, cli, name, first, 21, dir, launch(from, pair != ""), func() string {
+		if pair == "" {
+			stop()
+		} else {
+			require.NoError(t, c.CrashService("worker"))
+			_, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+			require.True(t, os.IsNotExist(err))
+			if multi {
+				remainingRuns(t, ctx, first, runs, 14)
+				auditRequests(t, dir, runs, 7)
+			} else {
+				remainingRuns(t, ctx, first, runs, 20)
+			}
+		}
+		checkSentinel()
+		return launch(to, false)
+	})
+	stop()
+	checkSentinel()
+	if pair != "" {
+		remainingRuns(t, ctx, first, runs, 0)
+		if multi {
+			auditRequests(t, dir, runs, 21)
+		}
+		return
+	}
+	require.NoError(t, os.Remove(route))
+	binaries[cluster.Rust] = os.Getenv("RUST_SERVER")
 	cli = dial()
 	svc = cli.WorkflowService()
 	second := register()
 	require.NotEqual(t, first, second)
+	start(cluster.Rust, first)
 	waitLog("Refused isolated Worker namespace ID " + second)
 	missing := func(id, run string) {
 		_, err := svc.DescribeWorkflowExecution(ctx, &ws.DescribeWorkflowExecutionRequest{Namespace: name, Execution: &common.WorkflowExecution{WorkflowId: id, RunId: run}})
@@ -248,11 +321,9 @@ func TestWorkerNamespaceRecreation(t *testing.T) {
 	verify(newJob, fresh, "fresh", fmt.Sprintf("temporal-system@rust-worker-%d@%s", pid, name))
 	stop()
 	start(cluster.Go, "")
-	deleted, err := cli.OperatorService().DeleteNamespace(ctx, &op.DeleteNamespaceRequest{Namespace: name, NamespaceDeleteDelay: durationpb.New(time.Hour)})
-	require.NoError(t, err)
-	require.NotEmpty(t, deleted.DeletedNamespace)
+	reclaimPublic(t, ctx, cli, name, second, 2, dir, "", nil)
 	stop()
-	absent()
+	checkSentinel()
 	cli = dial()
 	svc = cli.WorkflowService()
 	third := register()
@@ -273,4 +344,279 @@ func TestWorkerNamespaceRecreation(t *testing.T) {
 	verify(nextJob, next, "go", "temporal-system@"+host+"@"+name)
 	stop()
 	t.Log("recreation identities=3 stale=denied fresh=rust,go duplicate=0 skipped=0")
+}
+
+func workerLogs(t *testing.T, dir string) string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "*-worker-*.log"))
+	require.NoError(t, err)
+	var logs strings.Builder
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		require.NoError(t, err)
+		logs.Write(data)
+		logs.WriteByte('\n')
+	}
+	return logs.String()
+}
+
+func auditRequests(t *testing.T, dir string, runs map[string]string, count int) {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, line := range strings.Split(workerLogs(t, dir), "\n") {
+		if strings.HasPrefix(line, "reclaim-request ") {
+			fields := strings.Fields(line)
+			require.Len(t, fields, 3)
+			require.False(t, seen[fields[1]], line)
+			require.Equal(t, runs[fields[1]], fields[2])
+			seen[fields[1]] = true
+		}
+	}
+	require.Len(t, seen, count)
+	t.Logf("observed delete requests=%d duplicates=0", count)
+}
+
+// Independent read-only visibility observation while both Workers are down.
+func remainingRuns(t *testing.T, ctx context.Context, id string, runs map[string]string, count int) {
+	t.Helper()
+	require.Equal(t, "temporal_worker_eval_visibility", os.Getenv("VISIBILITY_DBNAME"))
+	require.Equal(t, uuid.MustParse(id).String(), id)
+	var rows []string
+	require.Eventually(t, func() bool {
+		cmd := exec.CommandContext(ctx, "psql", "-XAt", "-h", "127.0.0.1", "-p", "5432", "-U", "temporal", "-d", "temporal_worker_eval_visibility", "-c", "SELECT workflow_id,trim(run_id) FROM executions_visibility WHERE namespace_id='"+id+"' ORDER BY workflow_id")
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+		out, err := cmd.Output()
+		rows = strings.Fields(string(out))
+		return err == nil && len(rows) == count
+	}, 8*time.Second, 200*time.Millisecond)
+	seen := map[string]bool{}
+	for _, row := range rows {
+		key, run, ok := strings.Cut(row, "|")
+		require.True(t, ok)
+		require.False(t, seen[key])
+		require.Contains(t, runs, key)
+		require.Equal(t, runs[key], run)
+		seen[key] = true
+	}
+	t.Logf("fenced visibility remaining=%d exact=%v", count, rows)
+}
+
+// Follow the actual started children. Parent completion only proves the rename.
+func reclaimPublic(t *testing.T, ctx context.Context, cli client.Client, name, id string, expected int, logs, owner string, restart func() string) {
+	t.Helper()
+	require.Equal(t, "true", os.Getenv("GITHUB_ACTIONS"))
+	require.Equal(t, "temporal_worker_eval", os.Getenv("DBNAME"))
+	require.Equal(t, "evals-"+uuid.MustParse(name[len("evals-"):]).String(), name)
+	svc := cli.WorkflowService()
+	info, err := svc.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Namespace: name})
+	require.NoError(t, err)
+	require.Equal(t, id, info.NamespaceInfo.Id)
+	if info.NamespaceInfo.State != enums.NAMESPACE_STATE_SOFT_DELETED {
+		_, err := cli.OperatorService().SoftDeleteNamespace(ctx, &op.SoftDeleteNamespaceRequest{NamespaceId: id})
+		require.NoError(t, err)
+	}
+	info, err = svc.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Id: id})
+	require.NoError(t, err)
+	require.Equal(t, enums.NAMESPACE_STATE_SOFT_DELETED, info.NamespaceInfo.State)
+	delay := time.Duration(0)
+	pair := os.Getenv("RECLAIM_PAIR")
+	multi := strings.HasPrefix(pair, "pages-")
+	if restart != nil && pair == "" {
+		delay = 40 * time.Second
+	}
+	deleted, err := cli.OperatorService().DeleteNamespace(ctx, &op.DeleteNamespaceRequest{Namespace: name, NamespaceDeleteDelay: durationpb.New(delay)})
+	require.NoError(t, err)
+	tombstone := deleted.DeletedNamespace
+	require.NotEmpty(t, tombstone)
+	require.NotEqual(t, name, tombstone)
+	system, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: "temporal-system"})
+	require.NoError(t, err)
+	defer system.Close()
+	const parent = "temporal-sys-delete-namespace-workflow"
+	const reclaim = "temporal-sys-reclaim-namespace-resources-workflow"
+	const pages = "temporal-sys-delete-executions-workflow"
+	replacement := ""
+	pageRun := ""
+	if pair != "" {
+		require.Eventually(t, func() bool {
+			desc, err := system.DescribeWorkflowExecution(ctx, pages+"/"+tombstone, "")
+			if err != nil || len(desc.PendingActivities) != 1 {
+				return false
+			}
+			a := desc.PendingActivities[0]
+			var saved struct{ SuccessCount, ErrorCount int }
+			pageRun = desc.WorkflowExecutionInfo.Execution.RunId
+			if multi {
+				return a.Attempt == 1 && a.LastWorkerIdentity == owner && a.HeartbeatDetails == nil &&
+					strings.Contains(workerLogs(t, logs), "reclaim-before-heartbeat")
+			}
+			return a.Attempt == 1 && a.LastWorkerIdentity == owner && a.HeartbeatDetails != nil &&
+				converter.GetDefaultDataConverter().FromPayloads(a.HeartbeatDetails, &saved) == nil &&
+				saved.SuccessCount == 1 && saved.ErrorCount == 0
+		}, 45*time.Second, 100*time.Millisecond)
+		require.NotEmpty(t, pageRun)
+		if multi {
+			t.Logf("page=2 success before heartbeat attempt=1 owner=%s run=%s", owner, pageRun)
+		} else {
+			t.Logf("durable success=1 errors=0 attempt=1 owner=%s run=%s", owner, pageRun)
+		}
+		replacement = restart()
+	} else if restart != nil {
+		require.Eventually(t, func() bool {
+			iter := system.GetWorkflowHistory(ctx, reclaim+"/"+tombstone, "", false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			for iter.HasNext() {
+				e, err := iter.Next()
+				if err != nil {
+					return false
+				}
+				if e.GetTimerStartedEventAttributes().GetStartToFireTimeout().AsDuration() == delay {
+					return true
+				}
+			}
+			return false
+		}, 90*time.Second, time.Second)
+		var progress struct{ SuccessCount, ErrorCount int }
+		require.NoError(t, system.GetWorkflow(ctx, pages+"/"+tombstone, "").Get(ctx, &progress))
+		require.Equal(t, expected, progress.SuccessCount)
+		require.Zero(t, progress.ErrorCount)
+		row, err := svc.DescribeNamespace(ctx, &ws.DescribeNamespaceRequest{Id: id})
+		require.NoError(t, err)
+		require.Equal(t, tombstone, row.NamespaceInfo.Name)
+		replacement = restart()
+		require.NotEqual(t, owner, replacement)
+	}
+	var result struct {
+		NamespaceDeleted   bool
+		DeleteSuccessCount int
+		DeleteErrorCount   int
+	}
+	require.NoError(t, system.GetWorkflow(ctx, reclaim+"/"+tombstone, "").Get(ctx, &result))
+	require.True(t, result.NamespaceDeleted)
+	credited := expected
+	if multi {
+		// Pinned Go only carries persisted successes into the next attempt.
+		credited--
+	}
+	require.Equal(t, credited, result.DeleteSuccessCount)
+	require.Zero(t, result.DeleteErrorCount)
+	for _, req := range []*ws.DescribeNamespaceRequest{{Id: id}, {Namespace: name}, {Namespace: tombstone}} {
+		_, err := svc.DescribeNamespace(ctx, req)
+		require.ErrorAs(t, err, new(*serviceerror.NamespaceNotFound))
+	}
+	dir := filepath.Join(os.Getenv("RUNNER_TEMP"), fmt.Sprintf("reclaim-%d%s", expected, pair))
+	require.NoError(t, os.Mkdir(dir, 0700))
+	execution := &common.WorkflowExecution{WorkflowId: parent + "/" + name}
+	seen := map[string]int{}
+	remote := 0
+	cursors := map[string]bool{}
+	var credits []int
+	for index, kind := range []string{parent, reclaim, pages} {
+		iter := system.GetWorkflowHistory(ctx, execution.WorkflowId, execution.RunId, false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		h := &historypb.History{}
+		var child *common.WorkflowExecution
+		for iter.HasNext() {
+			event, err := iter.Next()
+			require.NoError(t, err)
+			h.Events = append(h.Events, event)
+			if multi && kind == pages {
+				if a := event.GetActivityTaskScheduledEventAttributes(); a != nil {
+					var input struct {
+						ListPageSize  int
+						NextPageToken []byte
+					}
+					require.NoError(t, converter.GetDefaultDataConverter().FromPayloads(a.Input, &input))
+					require.Equal(t, 6, input.ListPageSize)
+					var cursor struct{ RunID string }
+					if len(cursors) == 0 {
+						require.Empty(t, input.NextPageToken)
+					} else {
+						require.NoError(t, json.Unmarshal(input.NextPageToken, &cursor))
+						require.NotEmpty(t, cursor.RunID)
+					}
+					require.False(t, cursors[cursor.RunID])
+					cursors[cursor.RunID] = true
+				}
+				if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
+					var page struct{ SuccessCount, ErrorCount int }
+					require.NoError(t, converter.GetDefaultDataConverter().FromPayloads(a.Result, &page))
+					require.Zero(t, page.ErrorCount)
+					credits = append(credits, page.SuccessCount)
+				}
+			}
+			if restart != nil {
+				if w := event.GetWorkflowTaskStartedEventAttributes(); w != nil {
+					require.Contains(t, []string{owner, replacement}, w.Identity)
+					seen[w.Identity]++
+				}
+				if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
+					if multi {
+						wantOwner, attempt := replacement, 1
+						if kind == pages {
+							require.Equal(t, pageRun, execution.RunId)
+							switch len(cursors) {
+							case 1:
+								wantOwner = owner
+							case 2:
+								attempt = 2
+							}
+						}
+						require.Equal(t, wantOwner, a.Identity)
+						require.EqualValues(t, attempt, a.Attempt)
+					} else if pair == "" {
+						require.Equal(t, owner, a.Identity)
+					} else {
+						require.Equal(t, replacement, a.Identity)
+						if kind == pages {
+							require.Equal(t, pageRun, execution.RunId)
+							require.EqualValues(t, 2, a.Attempt)
+						} else {
+							require.EqualValues(t, 1, a.Attempt)
+						}
+					}
+					remote++
+				}
+			}
+			if started := event.GetChildWorkflowExecutionStartedEventAttributes(); started != nil {
+				require.Nil(t, child)
+				child = started.WorkflowExecution
+			}
+		}
+		require.NotEmpty(t, h.Events)
+		first := h.Events[0].GetWorkflowExecutionStartedEventAttributes()
+		require.Equal(t, kind, first.GetWorkflowType().GetName())
+		require.NotNil(t, h.Events[len(h.Events)-1].GetWorkflowExecutionCompletedEventAttributes())
+		if index == 0 {
+			execution.RunId = first.OriginalExecutionRunId
+		}
+		require.NotEmpty(t, execution.RunId)
+		for suffix, message := range map[string]proto.Message{"history": h, "execution": execution} {
+			data, err := proto.Marshal(message)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d-%s.pb", index, suffix)), data, 0600))
+		}
+		if index < 2 {
+			require.NotNil(t, child)
+			require.Equal(t, []string{reclaim, pages}[index]+"/"+tombstone, child.WorkflowId)
+			require.NotEmpty(t, child.RunId)
+			execution = child
+		}
+	}
+	if restart != nil {
+		require.Positive(t, seen[owner])
+		require.Positive(t, seen[replacement])
+		if multi {
+			require.Equal(t, 5, remote)
+			require.Len(t, cursors, 4)
+			require.Equal(t, []int{6, 6, 6, 2}, credits)
+			t.Logf("multipage %s retry=2 credits=%v reported=%d errors=0 run=%s owners=%v", pair, credits, credited, pageRun, seen)
+			return
+		}
+		require.Equal(t, 2, remote)
+		if pair == "" {
+			t.Logf("live Rust reclaim remote=2 owners=%v", seen)
+		} else {
+			t.Logf("midpage %s attempt=2 count=21 errors=0 run=%s owners=%v", pair, pageRun, seen)
+		}
+	}
+	t.Logf("public reclamation count=%d errors=0 namespace=%s tombstone=%s absent=true", expected, id, tombstone)
 }

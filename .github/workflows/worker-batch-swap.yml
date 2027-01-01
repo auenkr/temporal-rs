@@ -28,6 +28,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       STANDARD_WORKER_TEST: ${{ inputs.standard_worker && '1' || '0' }}
+      RECLAIM_SERVER: ${{ github.workspace }}/bin/temporal-reclaim
       SQL_HOST: 127.0.0.1
       SQL_PORT: "5432"
       SQL_USER: temporal
@@ -53,6 +54,10 @@ jobs:
           rustup toolchain install --no-self-update
           cargo build -p temporal-worker --locked --features sdk --example drainage
           if [[ "$STANDARD_WORKER_TEST" == 1 ]]; then
+            mkdir -p "$GITHUB_WORKSPACE/bin"
+            rustfmt --edition 2024 --check crates/temporal-server/src/services/worker/live_reclaim.rs
+            cargo build --locked -p temporal-server --features eval-live-reclaim
+            cp target/debug/temporal-server "$RECLAIM_SERVER"
             cargo check --locked -p temporal-server --features worker-batch
             rustfmt --edition 2024 --check --config skip_children=true crates/temporal-server/src/services/{worker.rs,worker/isolated.rs,worker/scanner_target.rs,mod.rs}
             cargo test --locked -p temporal-server --lib -- cli::tests:: services::worker::
@@ -83,7 +88,12 @@ jobs:
           test "$(grep -c 'batchSignalGate(ctx, request)' "$RUNNER_TEMP/frontend.go")" = 1
           printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s"}}' "$batcher" "$RUNNER_TEMP/batcher.go" "$frontend" "$RUNNER_TEMP/frontend.go" \
             "$PWD/service/frontend/eval_batch_gate.go" "$GITHUB_WORKSPACE/evals/worker/testdata/batch_gate.go" > "$RUNNER_TEMP/server.json"
-          go build -overlay "$RUNNER_TEMP/server.json" -o "$GO_SERVER" ./cmd/server
+          sed "s/TaskQueue: primitives.DefaultWorkerTaskQueue,/TaskQueue: reclaimQueue(request.GetNamespace(), primitives.DefaultWorkerTaskQueue),/" service/frontend/operator_handler.go > "$RUNNER_TEMP/operator.go"
+          jq --arg src "$PWD/service/frontend/operator_handler.go" --arg dst "$RUNNER_TEMP/operator.go" ' .Replace[$src] = $dst ' "$RUNNER_TEMP/server.json" > "$RUNNER_TEMP/live.json"
+          if [[ "$STANDARD_WORKER_TEST" == 1 ]]; then
+            bash "$GITHUB_WORKSPACE/evals/worker/testdata/reclaim-overlay.sh"
+          fi
+          go build -overlay "$RUNNER_TEMP/live.json" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
       - name: Swap only Worker on the persisted batch
@@ -112,6 +122,18 @@ jobs:
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 12m -run '^(TestWorkerNamespaceRecreation|TestBatchWorkerSwap|TestIsolatedWorkerScopes)$' ./cmd/evals | tee "$RUNNER_TEMP/swap.log"
           if [[ "$STANDARD_WORKER_TEST" == 1 ]]; then
+            grep -F "live Rust reclaim remote=2" "$RUNNER_TEMP/swap.log"
+            for direction in pages-go-go pages-go-rust pages-rust-go go-rust rust-go; do
+              RECLAIM_PAIR="$direction" go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 6m -run "^TestWorkerNamespaceRecreation$" ./cmd/evals | tee "$RUNNER_TEMP/$direction.log"
+              if [[ "$direction" == pages-* ]]; then
+                grep -F "multipage $direction retry=2 credits=[6 6 6 2] reported=20 errors=0" "$RUNNER_TEMP/$direction.log"
+                grep -F "observed delete requests=21 duplicates=0" "$RUNNER_TEMP/$direction.log"
+              else
+                grep -F "midpage $direction attempt=2 count=21 errors=0" "$RUNNER_TEMP/$direction.log"
+              fi
+            done
+            grep -F "public reclamation count=21 errors=0" "$RUNNER_TEMP/swap.log"
+            grep -F "public reclamation count=2 errors=0" "$RUNNER_TEMP/swap.log"
             grep -F "recreation identities=3 stale=denied fresh=rust,go duplicate=0 skipped=0" "$RUNNER_TEMP/swap.log"
             grep -F "disabled=1 resumed=1 outside=0" "$RUNNER_TEMP/swap.log"
             grep -F "isolated scopes targets=10 duplicate=0 skipped=0 drains=4" "$RUNNER_TEMP/swap.log"
@@ -121,3 +143,10 @@ jobs:
             grep -F "batch swap ${pair/-to-/->} token=matched attempt=2 pages=8 targets=15 duplicate=0 skipped=0" "$RUNNER_TEMP/swap.log"
             grep -F "first writer ${pair/-to-/->} blocked=1 outage=0 replacement=1 linked=true" "$RUNNER_TEMP/swap.log"
           done
+      - name: Replay all public deletion workflows without providers
+        if: env.STANDARD_WORKER_TEST == '1'
+        working-directory: rust
+        run: |
+          cargo test --locked -p temporal-worker --features delete-namespace-eval --test reclaim_public -- --ignored --nocapture
+          rustfmt --edition 2024 --check crates/temporal-worker/tests/reclaim_public.rs
+          rustfmt --edition 2024 --check crates/temporal-worker/src/delete_namespace/replay.rs
