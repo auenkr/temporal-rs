@@ -242,3 +242,39 @@ held deletion until exact stored content was verified. Each observed PUTs
 and resumed both cursor boundaries in both directions, 16 transfers total.
 The three original local namespace controls passed too. No production change
 was needed. This matrix alone does not move namespace ownership.
+
+## Real failover and failback before publication
+
+[Focused failback run 53060890476](https://github.com/auenkr/temporal-rs/actions/runs/53060890476)
+passed at 661485f86. [Combined run 53061579372](https://github.com/auenkr/temporal-rs/actions/runs/53061579372)
+passed at 63a549465 with exact namespace ID key lookup and namespace header
+checks in all eight cases. These include four single-cluster global cases,
+three local controls and one two-cluster Go to Rust History replacement.
+
+The second cluster runs loopback Go services on separate ports, membership
+and PostgreSQL databases. The eval registers each peer through Operator
+and waits for replicated namespace registration and fresh replication
+acknowledgements in both directions across all four shards. Registration
+alone proved insufficient. In run 53059947075 the source emitted its two
+signals before the source stream sender started and standby GetMutableState
+still returned NotFound after 100 seconds. Use `waitForReplicationAcks`
+before creating the workflow. Run the existing standby launcher from evals.
+
+The first cluster wrote events 1–4 at version 1. Before changing ownership
+through UpdateNamespace the test verified the peer's next event ID and
+last version-history item. Both clusters reported standby at version 2.
+Standby wrote events 5–6. After verifying replication back, the original
+cluster became active at version 11 and terminated the workflow at event 7.
+All writes were sequential. No archive object was pre-encoded or seeded.
+
+Go History committed parts 0 and 1 and was killed before receiving the
+second response. Rust History recovered the same durable SQL task, validated
+both objects and uploaded part 2. The three keys used close version 11.
+The three parts contained 4, 2 and 1 events at versions 1, 2 and 11, with
+matching first and last header versions. SQL retention was gated until the
+archive matched all live events. Both Frontends read all pages after deletion
+and accepted the other reader's exact cursors at indexes 1 and 2 with close
+version 11. PUT attempts were exactly 0, 1, 2. The combined failback case
+took 31.44 seconds. This tests Go replication and ownership moves before
+Rust takes over archival. It does not test Rust as a replication peer during
+the moves or Rust-first publication of the mixed-version history.
