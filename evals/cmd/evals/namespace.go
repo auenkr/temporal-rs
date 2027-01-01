@@ -31,6 +31,9 @@ import (
 
 func namespaceSmoke() (err error) {
 	timeout := 6 * time.Minute
+	if os.Getenv("EVALS_GAP_HISTORY") == "true" {
+		timeout = 18 * time.Minute
+	}
 	if os.Getenv("EVALS_ACTIVITY_GAP_EXPIRY") == "true" {
 		timeout = 12 * time.Minute
 	}
@@ -49,6 +52,9 @@ func namespaceSmoke() (err error) {
 	}
 	if os.Getenv("CHASM_BUSINESS_IDS") == "true" && os.Getenv("CHASM_RUST_HISTORY") == "true" {
 		impl["history"] = cluster.Rust
+	}
+	if os.Getenv("EVALS_GAP_HISTORY") == "true" && os.Getenv("EVALS_FIXED_MATCHING") == cluster.Rust {
+		impl["matching"] = cluster.Rust
 	}
 	logDir := filepath.Join(os.Getenv("RESULTS"), "namespace-logs")
 	if os.Getenv("OPENAPI_QUOTA") == "true" {

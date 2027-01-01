@@ -98,6 +98,95 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 		return err
 	}
 	if held && os.Getenv("EVALS_DESCRIBE_QUEUE") == "true" {
+		if os.Getenv("EVALS_GAP_HISTORY") == "true" {
+			matching := os.Getenv("EVALS_FIXED_MATCHING")
+			if matching != cluster.Go && matching != cluster.Rust {
+				return fmt.Errorf("invalid fixed Matching %q", matching)
+			}
+			binary := os.Getenv("GO_SERVER")
+			if matching == cluster.Rust {
+				binary = os.Getenv("NAMESPACE_FRONTEND")
+			}
+			expected, err := os.Stat(binary)
+			if err != nil {
+				return err
+			}
+			actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pids["matching"]))
+			if err != nil || !os.SameFile(actual, expected) {
+				return fmt.Errorf("unexpected Matching process %v: %v", pids, err)
+			}
+			rustConn, err := grpc.NewClient("passthrough:///"+signalRustAddress, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+			if err != nil {
+				return err
+			}
+			defer rustConn.Close()
+			peer := cluster.Rust
+			if history == cluster.Rust {
+				peer = cluster.Go
+			}
+			both := os.Getenv("EVALS_GAP_BOTH") == "true"
+			for step, next := range []string{history, peer, peer, history} {
+				previous := history
+				nextMatching := matching
+				if both && previous != next {
+					nextMatching = cluster.Rust
+					if matching == cluster.Rust {
+						nextMatching = cluster.Go
+					}
+				}
+				first, second := "history", "matching"
+				if both && (step == 1 || step == 2) {
+					first, second = second, first
+				}
+				replace := func(service string) error {
+					var err error
+					if service == "history" {
+						err = c.SwapHistory(ctx, next)
+					} else {
+						err = c.SwapMatching(ctx, nextMatching)
+					}
+					if err != nil {
+						return err
+					}
+					after := c.PIDs()
+					for role, pid := range pids {
+						if after[role] == 0 || (role == service) != (after[role] != pid) {
+							return fmt.Errorf("unexpected process change: %v -> %v", pids, after)
+						}
+					}
+					pids[service] = after[service]
+					if service == "history" {
+						history = next
+					}
+					return verify()
+				}
+				swap := func(midpoint func() error) error {
+					if err := replace(first); err != nil {
+						return err
+					}
+					if !both {
+						return nil
+					}
+					if err := midpoint(); err != nil {
+						return fmt.Errorf("after %s replacement: %w", first, err)
+					}
+					return replace(second)
+				}
+				if err := gapRestart(ctx, c, ns, matching, nextMatching, api, wf.NewWorkflowServiceClient(rustConn), swap); err != nil {
+					return fmt.Errorf("History %s to %s: %w", previous, next, err)
+				}
+				if c.PIDs()["matching"] != pids["matching"] {
+					return fmt.Errorf("Matching changed during History handoff")
+				}
+				if both {
+					fmt.Printf("Gap both first=%s history=%s->%s matching=%s->%s rustCompletion=%s\n", first, previous, next, matching, nextMatching, os.Getenv("CHASM_RUST_HISTORY"))
+					matching = nextMatching
+				} else {
+					fmt.Printf("Gap History %s to %s matching=%s pid=%d rustCompletion=%s\n", previous, next, matching, pids["matching"], os.Getenv("CHASM_RUST_HISTORY"))
+				}
+			}
+			return verify()
+		}
 		if err := describeQueueModes(ctx, ns, api, c); err != nil {
 			return err
 		}
