@@ -1,8 +1,6 @@
 name: Worker claims outage during planned handoff
 on:
-  push:
-    branches: [wip/jan01-claims-02bd572ea]
-    paths: [.github/workflows/worker-claims-handoff.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
