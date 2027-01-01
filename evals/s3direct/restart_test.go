@@ -42,7 +42,8 @@ func TestS3DirectRestart(t *testing.T) {
 	outage := os.Getenv("ARCHIVE_MODE") == "outage"
 	transient := os.Getenv("ARCHIVE_MODE") == "transient"
 	verification := os.Getenv("ARCHIVE_MODE") == "verify"
-	conflict := os.Getenv("ARCHIVE_MODE") == "conflict"
+	handoff := os.Getenv("ARCHIVE_MODE") == "handoff"
+	conflict := os.Getenv("ARCHIVE_MODE") == "conflict" || handoff
 	final := os.Getenv("ARCHIVE_MODE") == "final" || outage || transient || verification || conflict
 	failback := os.Getenv("ARCHIVE_MODE") == "failback" || final
 	global := os.Getenv("ARCHIVE_MODE") == "global" || failback
@@ -589,6 +590,63 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		}
 		objects[finalKey] = bytes.Clone(committed[2])
 	}
+	switchReader := func(next string) {
+		t.Helper()
+		old := servers.PIDs()["frontend"]
+		check(servers.StopService("frontend"))
+		impl["frontend"] = next
+		check(servers.StartService(ctx, "frontend"))
+		if servers.PIDs()["frontend"] == old {
+			t.Fatal("frontend process was not replaced")
+		}
+		fresh, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		check(err)
+		t.Cleanup(func() { _ = fresh.Close() })
+		service = wf.NewWorkflowServiceClient(fresh)
+	}
+	checkReaders := func() {
+		t.Helper()
+		for _, reader := range []string{cluster.Rust, cluster.Go} {
+			switchReader(reader)
+			wait(reader+" original live history", func() bool {
+				primary, archived, err := read(true)
+				return err == nil && !archived && proto.Equal(primary, live)
+			})
+			t.Logf("%s frontend read original seven live events before repair", reader)
+		}
+	}
+	const rustPass = "HEAD0 GET0 HEAD1 GET1 HEAD2 GET2"
+	waitForRejection := func() {
+		t.Helper()
+		wait("second verification of conflicting content", func() bool {
+			_, requests := snapshot(3)
+			return strings.Count(strings.TrimPrefix(requests, boundary), rustPass) >= 2
+		})
+	}
+	rowQuery := strings.Replace(pending, "SELECT t.task_id", "SELECT row_to_json(t)::text", 1)
+	var originalRow string
+	if handoff {
+		originalRow = sql(rowQuery)
+		if originalRow == "" || first != cluster.Rust {
+			t.Fatal("expected a pending task from Rust")
+		}
+		check(servers.StartService(ctx, "history"))
+		detector := servers.PIDs()["history"]
+		if detector == firstPID {
+			t.Fatal("expected fresh Rust detector")
+		}
+		waitForRejection()
+		checkReaders()
+		check(servers.StopService("history"))
+		if sql(rowQuery) != originalRow || sql("SELECT is_called FROM attempts") != "f" {
+			t.Fatal("durable task changed or retention attempted before graceful handoff")
+		}
+		stored, stopped := snapshot(3)
+		verify(stored, altered)
+		boundary = stopped
+		firstPID = detector
+		t.Logf("Rust detector PID %d stopped gracefully, task %s row unchanged without retention", detector, task)
+	}
 	mu.Lock()
 	measuring = outage
 	verifying = verification
@@ -600,10 +658,13 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	t.Logf("verified %d %s parts before %s recovery PID %d", len(committed), first, second, servers.PIDs()["history"])
 	if conflict && second == cluster.Rust {
-		wait("second verification of conflicting content", func() bool {
-			_, requests := snapshot(3)
-			return strings.Count(requests, "HEAD0 GET0 HEAD1 GET1 HEAD2 GET2") >= 2
-		})
+		waitForRejection()
+		if handoff {
+			checkReaders()
+			if sql(rowQuery) != originalRow {
+				t.Fatal("Rust replacement changed the conflicting task")
+			}
+		}
 		primary, archived, err := read(true)
 		check(err)
 		if archived || !proto.Equal(primary, live) || sql(pending) != task || sql("SELECT is_called FROM attempts") != "f" {
@@ -660,6 +721,12 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	wait("replacement retention transaction", func() bool { return sql("SELECT is_called FROM attempts") == "t" })
 	if sql(pending) != task {
 		t.Fatal("execution or task lost before retention transaction could commit")
+	}
+	if handoff {
+		if sql(rowQuery) != originalRow {
+			t.Fatal("scheduled task changed at retention barrier")
+		}
+		t.Logf("%s replacement reached retention barrier with unchanged task %s", second, task)
 	}
 	parts, retry := snapshot(3)
 	goConflict := conflict && second == cluster.Go
@@ -724,7 +791,7 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 	}
 	expected := live
 	if goConflict {
-		if strings.Contains(retry, "GET") {
+		if strings.Contains(strings.TrimPrefix(retry, boundary), "GET") {
 			t.Fatal("Go verification now reads content, revisit conflict control")
 		}
 		expected = altered
@@ -737,21 +804,14 @@ WHERE e.run_id=uuid_send('%s'::uuid) AND position(convert_to('%s','UTF8') in t.d
 		_, _, err := read(true)
 		return status.Code(err) == codes.NotFound && sql(fmt.Sprintf("SELECT count(*) FROM executions WHERE run_id=uuid_send('%s'::uuid)", run)) == "0"
 	})
+	if handoff {
+		remaining := sql(fmt.Sprintf(`SELECT count(*) FROM history_scheduled_tasks WHERE category_id=5 AND task_id=%s AND position(convert_to('%s','UTF8') in data)>0`, task, run))
+		t.Logf("task %s physical rows immediately after execution deletion %s", task, remaining)
+	}
 	// Reconnect after each replacement. Keep the original cursor bytes from
 	// both page boundaries and exercise each independently on the next reader.
 	replace := func(next string) {
-		t.Helper()
-		old := servers.PIDs()["frontend"]
-		check(servers.StopService("frontend"))
-		impl["frontend"] = next
-		check(servers.StartService(ctx, "frontend"))
-		if servers.PIDs()["frontend"] == old {
-			t.Fatal("frontend process was not replaced")
-		}
-		fresh, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
-		check(err)
-		t.Cleanup(func() { _ = fresh.Close() })
-		service = wf.NewWorkflowServiceClient(fresh)
+		switchReader(next)
 		wait(next+" live history absent", func() bool {
 			_, _, err := read(true)
 			return status.Code(err) == codes.NotFound

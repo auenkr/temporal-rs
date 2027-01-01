@@ -73,7 +73,8 @@ jobs:
                       go_go_outage go_rust_outage rust_go_outage rust_rust_outage \
                       go_go_transient rust_rust_transient \
                       go_go_verify go_rust_verify rust_go_verify rust_rust_verify \
-                      go_go_conflict go_rust_conflict rust_go_conflict rust_rust_conflict; do
+                      go_go_conflict go_rust_conflict rust_go_conflict rust_rust_conflict \
+                      rust_go_handoff rust_rust_handoff; do
             cp archival/restart.yaml "$DYNAMIC_CONFIG"
             printf '\nsystem.namespaceMinRetentionGlobal:\n  - value: 1s\n' >> "$DYNAMIC_CONFIG"
             writers=${pair%_global}
@@ -83,7 +84,8 @@ jobs:
             writers=${writers%_transient}
             writers=${writers%_verify}
             writers=${writers%_conflict}
-            if [[ "$pair" == *_failback || "$pair" == *_final || "$pair" == *_outage || "$pair" == *_transient || "$pair" == *_verify || "$pair" == *_conflict ]]; then
+            writers=${writers%_handoff}
+            if [[ "$pair" == *_failback || "$pair" == *_final || "$pair" == *_outage || "$pair" == *_transient || "$pair" == *_verify || "$pair" == *_conflict || "$pair" == *_handoff ]]; then
               bash scripts/setup-postgres.sh global_standby visibility_standby > "$RUNNER_TEMP/standby-schema.log"
               printf '\nsystem.clusterMetadataRefreshInterval:\n  - value: 1s\nsystem.namespaceCacheRefreshInterval:\n  - value: 1s\nhistory.ReplicationStreamSendEmptyTaskDuration:\n  - value: 5s\n' >> "$DYNAMIC_CONFIG"
             fi
@@ -94,7 +96,7 @@ jobs:
             bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME" > "$RUNNER_TEMP/schema-$pair.log"
             "$RUNNER_TEMP/direct" -test.v -test.timeout 9m -test.run '^TestS3DirectRestart$' | tee "$RUNNER_TEMP/$pair.log" || failed=1
             grep -F -- '--- PASS: TestS3DirectRestart' "$RUNNER_TEMP/$pair.log" || failed=1
-            if [[ "$pair" == *_failback || "$pair" == *_final || "$pair" == *_outage || "$pair" == *_transient || "$pair" == *_verify || "$pair" == *_conflict ]]; then
+            if [[ "$pair" == *_failback || "$pair" == *_final || "$pair" == *_outage || "$pair" == *_transient || "$pair" == *_verify || "$pair" == *_conflict || "$pair" == *_handoff ]]; then
               # The standby launcher expects fixed names. Preserve each stopped
               # cluster's databases and create a fresh pair for the next run.
               for db in global_standby visibility_standby; do
