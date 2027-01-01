@@ -73,3 +73,45 @@ three, two exclusions and SQL totals of 11 canceled and three completed.
 See `claims.log`, `summary.txt` and `sql-*.txt` in each `dual-*` artifact.
 This covers a suspended process. A source still dispatching work or an
 untrusted launcher remains outside the evidence. No runtime changes were made.
+
+## Live cancellation during dual-store loss
+
+Select `inflight=true` in the manual workflow. It implies delayed exit. Both
+inputs default to false. The [Frontend overlay](../../evals/worker/testdata/inflight_overlay.py)
+is applied only to the disposable Go build in this mode. The Workers retain
+their original cancellation logic. The fixture admits requests four and eight
+one at a time, closes admission for further cancellations and waits before
+forwarding the admitted request to real History. Both databases are stopped
+before forwarding. The source stays alive and unsuspended while History
+accepts the request. The overlay withholds the successful reply until both
+stores return and attempted takeover is denied. Any extra attempt before
+launch permission is rejected and fails the trial.
+
+[Run 53090276860](https://github.com/auenkr/temporal-rs/actions/runs/53090276860)
+passed all four jobs at `f511485d418526d0e65cb35f9619c8306f94f249` with the
+mode forced on. The final change restores manual dispatch. Both restoration
+orders ran Go → Rust → Go and Rust → Go → Rust. Across eight outages:
+
+* The target pair and deterministic request ID matched the admitted request
+  and History acceptance. Rust had a matching unconfirmed intent before the
+  outage and through restart. After reply its confirmed winner matched that
+  ID. Go had no Rust intent for the target. The full guard checked the stored
+  History cancellation IDs and stopped ledger before admitting a successor.
+* The launcher suspended the source only after the exact checkpoint. Exit,
+  pending PID resolution, release replay and fresh admission checks remained
+  mandatory. All eight old releases replayed as `already-released`.
+* Each job recorded 11 distinct dispatch pairs and request IDs, no extra
+  attempts, checkpoints four and eight, 11/11 on attempt three and two
+  exclusions. SQL reported 14 executions, 11 canceled and three completed.
+  Inspect `claims.log`, `dispatch-*`, `admitted`, `committed`, `summary.txt`
+  and `sql-*.txt` in each `dual-*` artifact.
+
+[Earlier Rust-first claims-first job](https://github.com/auenkr/temporal-rs/actions/runs/53089069903/job/164396149251)
+at 0.125 operations per second attempted target five before the launcher
+observed the fourth checkpoint. The gate denied it before History. The
+fixture failed closed at four saved and visible without launching a successor.
+The passing mode uses 0.072 operations per second to allow heartbeat delivery.
+Pacing alone cannot fence a live source. The external admission gate and
+cooperating launcher are assumptions. This test covers a delayed successful
+reply with durable attribution. It does not establish safety for discarded
+replies, missing durable data or unfenced production traffic.
