@@ -16,7 +16,8 @@ image = "mysql:8.4" if mysql else "postgres:17.5"
 port = "33306" if mysql else "5432"
 state_file = Path(env["RUNNER_TEMP"]) / "migration-sql-members.json"
 if not (
-    all(env.get(k) == "true" for k in ("GITHUB_ACTIONS", "MIGRATION_SQL_RESTART", "MIGRATION_CRASH", "MIGRATION_LOSS"))
+    all(env.get(k) == "true" for k in ("GITHUB_ACTIONS", "MIGRATION_SQL_RESTART", "MIGRATION_LOSS"))
+    and (env.get("MIGRATION_CRASH") == "true" or env.get("MIGRATION_LIVE_SQL") == "true")
     and env["SQL_HOST"] == "127.0.0.1"
     and env["SQL_PORT"] == port
     and env["DBNAME"] == "temporal_business_ids"

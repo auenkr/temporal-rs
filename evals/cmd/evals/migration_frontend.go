@@ -125,7 +125,7 @@ func migrationFrontend(ctx context.Context, c *cluster.Cluster) error {
 			if err := conn.Close(); err != nil {
 				return err
 			}
-			if os.Getenv("MIGRATION_CRASH") == "true" {
+			if os.Getenv("MIGRATION_CRASH") == "true" || os.Getenv("MIGRATION_LIVE_SQL") == "true" {
 				return inflightMigrationPhase(ctx, c, ns, impl, phase, &held)
 			}
 			if err := inflightMigrationPhase(ctx, c, ns, impl, phase, &held); err != nil {
@@ -629,7 +629,26 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 	if crash {
 		stages[0] = append(stages[0], "finish-go-rust", "pause-rust-go", "finish-rust-go")
 	}
+	live := os.Getenv("MIGRATION_LIVE_SQL") == "true"
+	if live {
+		stages[0] = []string{"pause-control", "finish-control", "fresh-go", "pause-rust", "finish-rust", "fresh-rust"}
+	}
+	var historyStart string
 	for _, stage := range stages[phase] {
+		if live && strings.HasPrefix(stage, "pause-") {
+			if stage == "pause-rust" {
+				if err := c.SwapHistory(ctx, cluster.Rust); err != nil {
+					return err
+				}
+				impl = cluster.Rust
+				pids["history"] = c.PIDs()["history"]
+			}
+			var err error
+			historyStart, err = historyProcessStart(pids["history"])
+			if err != nil {
+				return err
+			}
+		}
 		cmd := exec.CommandContext(ctx, os.Getenv("LIST_ACTIVITY_BIN"), "-test.run=^TestCompletedMigrationSeeds$", "-test.v", "-test.timeout=90s")
 		cmd.Env = append(os.Environ(), "LIST_CAPTURE_DIR="+dir, "SEED_NAMESPACE="+ns, "SEED_WRITER="+impl, "SEED_STAGE="+stage)
 		out, err := cmd.CombinedOutput()
@@ -639,6 +658,11 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 				return fmt.Errorf("expected worker loss at %s: %v", stage, err)
 			}
 			fmt.Printf("Migration worker lost stage=%s pid=%d\n", stage, cmd.Process.Pid)
+			if live {
+				if err := migrationSQLStep(ctx, "restart"); err != nil {
+					return err
+				}
+			}
 			if crash {
 				next := cluster.Go
 				if stage == "pause-go-rust" {
@@ -653,6 +677,16 @@ func inflightMigrationPhase(ctx context.Context, c *cluster.Cluster, ns, impl st
 		}
 		if err != nil {
 			return fmt.Errorf("inflight %s: %w", stage, err)
+		}
+		if live {
+			start, err := historyProcessStart(pids["history"])
+			if err != nil || start != historyStart || !maps.Equal(pids, c.PIDs()) {
+				return fmt.Errorf("service continuity failed: %v -> %v, History start %s -> %s: %v", pids, c.PIDs(), historyStart, start, err)
+			}
+			if !strings.HasPrefix(stage, "fresh-") {
+				continue
+			}
+			fmt.Printf("Migration live History verified impl=%s pid=%d start_ticks=%s services=%v\n", impl, pids["history"], start, pids)
 		}
 		if os.Getenv("MIGRATION_SQL_RESTART") == "true" {
 			if err := migrationSQLStep(ctx, "verify"); err != nil {
@@ -762,4 +796,17 @@ func migrationSQLStep(ctx context.Context, action string) error {
 	cmd := exec.CommandContext(ctx, "python3", "scripts/migration-sql-restart.py", action)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
+}
+
+// Linux /proc stat field 22 distinguishes PID reuse from process continuity.
+func historyProcessStart(pid int) (string, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return "", err
+	}
+	fields := strings.Fields(string(data[bytes.LastIndexByte(data, ')')+1:]))
+	if len(fields) < 20 || fields[0] == "Z" {
+		return "", fmt.Errorf("invalid live History process %d", pid)
+	}
+	return fields[19], nil
 }

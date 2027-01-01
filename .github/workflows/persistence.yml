@@ -106,7 +106,7 @@ on:
       reset_fences:
         description: Select a focused SQL persistence or live migration Frontend comparison
         type: choice
-        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback, migration_frontend, migration_mysql, migration_postgres_ties, migration_mysql_ties, migration_mysql_history_ties, migration_postgres_history_ties, migration_mysql_reverse_history_ties, migration_postgres_reverse_history_ties, migration_mysql_completed_history_ties, migration_postgres_completed_history_ties, migration_mysql_matching_completed_history_ties, migration_postgres_matching_completed_history_ties, migration_mysql_inflight, migration_postgres_inflight, migration_mysql_heartbeat_inflight, migration_postgres_heartbeat_inflight, migration_mysql_loss_heartbeat_inflight, migration_postgres_loss_heartbeat_inflight, migration_mysql_crash_loss_heartbeat_inflight, migration_postgres_crash_loss_heartbeat_inflight, migration_mysql_restart_crash_loss_heartbeat_inflight, migration_postgres_restart_crash_loss_heartbeat_inflight]
+        options: ["false", "true", mysql_continue, postgres_creation, sql_stale, sql_rollback, migration_frontend, migration_mysql, migration_postgres_ties, migration_mysql_ties, migration_mysql_history_ties, migration_postgres_history_ties, migration_mysql_reverse_history_ties, migration_postgres_reverse_history_ties, migration_mysql_completed_history_ties, migration_postgres_completed_history_ties, migration_mysql_matching_completed_history_ties, migration_postgres_matching_completed_history_ties, migration_mysql_inflight, migration_postgres_inflight, migration_mysql_heartbeat_inflight, migration_postgres_heartbeat_inflight, migration_mysql_loss_heartbeat_inflight, migration_postgres_loss_heartbeat_inflight, migration_mysql_crash_loss_heartbeat_inflight, migration_postgres_crash_loss_heartbeat_inflight, migration_mysql_restart_crash_loss_heartbeat_inflight, migration_postgres_restart_crash_loss_heartbeat_inflight, migration_mysql_live_loss_heartbeat_inflight, migration_postgres_live_loss_heartbeat_inflight]
         default: "false"
   workflow_call:
     inputs:
@@ -152,7 +152,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       SQL_HOST: 127.0.0.1
-      MIGRATION_SQL_RESTART: ${{ endsWith(inputs.reset_fences, '_restart_crash_loss_heartbeat_inflight') }}
+      MIGRATION_LIVE_SQL: ${{ endsWith(inputs.reset_fences, '_live_loss_heartbeat_inflight') }}
+      MIGRATION_SQL_RESTART: ${{ endsWith(inputs.reset_fences, '_restart_crash_loss_heartbeat_inflight') || endsWith(inputs.reset_fences, '_live_loss_heartbeat_inflight') }}
       MIGRATION_CRASH: ${{ endsWith(inputs.reset_fences, '_crash_loss_heartbeat_inflight') }}
       MIGRATION_LOSS: ${{ endsWith(inputs.reset_fences, '_loss_heartbeat_inflight') }}
       MIGRATION_HEARTBEAT: ${{ endsWith(inputs.reset_fences, '_heartbeat_inflight') }}
@@ -239,6 +240,13 @@ jobs:
           if [[ "$MIGRATION_FRONTEND" == true ]]; then
             cp "$RUNNER_TEMP/business-ids.log" "$RESULTS/migration-frontend.log"
             if [[ "$MIGRATION_INFLIGHT" == true ]]; then
+              if [[ "$MIGRATION_LIVE_SQL" == true ]]; then
+                for marker in 'worker lost' 'SQL restarted' 'recovered heartbeat' 'heartbeat retry verified' 'companions reconnected' 'live History verified' 'fresh workflow verified'; do
+                  test "$(grep -Fc "Migration $marker" "$RUNNER_TEMP/business-ids.log")" -eq 2
+                done
+                test "$(grep -Fc 'Migration deliveries verified' "$RUNNER_TEMP/business-ids.log")" -eq 4
+                exit 0
+              fi
               if [[ "$MIGRATION_LOSS" == true ]]; then
                 test "$(grep -Fc 'Migration worker lost' "$RUNNER_TEMP/business-ids.log")" -eq 3
                 test "$(grep -Fc 'Migration heartbeat retry verified' "$RUNNER_TEMP/business-ids.log")" -eq 3

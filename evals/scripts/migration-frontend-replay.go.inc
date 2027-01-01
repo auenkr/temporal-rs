@@ -401,15 +401,17 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 	}
 	queue := ns + "-completed-" + writer
 	stage := os.Getenv("SEED_STAGE")
-	loss := os.Getenv("MIGRATION_LOSS") == "true"
-	heartbeat := os.Getenv("MIGRATION_HEARTBEAT") == "true"
+	live := os.Getenv("MIGRATION_LIVE_SQL") == "true"
+	fresh := live && strings.HasPrefix(stage, "fresh-")
+	loss := !fresh && os.Getenv("MIGRATION_LOSS") == "true"
+	heartbeat := !fresh && os.Getenv("MIGRATION_HEARTBEAT") == "true"
 	pause, finish := false, false
 	if inflight {
-		require.Contains(t, []string{"pause-control", "finish-control", "control", "go-rust", "rust-go", "pause-go-rust", "finish-go-rust", "pause-rust-go", "finish-rust-go"}, stage)
+		require.Contains(t, []string{"pause-rust", "finish-rust", "fresh-go", "fresh-rust", "pause-control", "finish-control", "control", "go-rust", "rust-go", "pause-go-rust", "finish-go-rust", "pause-rust-go", "finish-rust-go"}, stage)
 		pause, finish = strings.HasPrefix(stage, "pause-"), strings.HasPrefix(stage, "finish-")
 		direction := strings.TrimPrefix(strings.TrimPrefix(stage, "pause-"), "finish-")
 		queue = ns + "-" + direction
-		kind, ids = "MigrationSeed", []int{map[string]int{"control": 6, "go-rust": 0, "rust-go": 1}[direction]}
+		kind, ids = "MigrationSeed", []int{map[string]int{"control": 6, "go-rust": 0, "rust-go": 1, "rust": 2, "fresh-go": 3, "fresh-rust": 4}[direction]}
 		worker.SetStickyWorkflowCacheSize(0)
 	}
 	prefix := filepath.Join(dir, queue)
@@ -488,7 +490,7 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, proto.Equal(want, p.GetHeartbeatDetails()))
 		require.NotNil(t, p.GetLastHeartbeatTime())
-		if os.Getenv("MIGRATION_CRASH") == "true" {
+		if live || os.Getenv("MIGRATION_CRASH") == "true" {
 			data, err := os.ReadFile(prefix + ".pending.pb")
 			require.NoError(t, err)
 			var prior workflowpb.PendingActivityInfo
@@ -595,7 +597,7 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 			}
 			require.Contains(t, []int{5, 6}, len(prefixEvents))
 			if loss {
-				if os.Getenv("MIGRATION_CRASH") == "true" {
+				if live || os.Getenv("MIGRATION_CRASH") == "true" {
 					data, err := proto.Marshal(before)
 					require.NoError(t, err)
 					require.NoError(t, os.WriteFile(prefix+".pending.pb", data, 0600))
@@ -727,6 +729,9 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 		data, err := json.Marshal(semantic)
 		require.NoError(t, err)
 		path := filepath.Join(dir, "go-completed-control.json")
+		if fresh {
+			path = filepath.Join(dir, "fresh-control.json")
+		}
 		if stage == "finish-control" || (writer == "go" && !finish && (!heartbeat || stage == "control")) {
 			require.NoError(t, os.WriteFile(path, data, 0600))
 		} else {
@@ -740,6 +745,29 @@ func TestCompletedMigrationSeeds(t *testing.T) {
 				file = prefix + ".after.pb"
 			}
 			require.NoError(t, os.WriteFile(file, raw, 0600))
+		}
+		if fresh {
+			prior := "control"
+			if writer == "rust" {
+				prior = "rust"
+			}
+			base := filepath.Join(dir, ns+"-"+prior)
+			oldRun, err := os.ReadFile(base+".run")
+			require.NoError(t, err)
+			require.NotEqual(t, string(oldRun), run.GetRunID())
+			oldData, err := os.ReadFile(base+".history.pb")
+			require.NoError(t, err)
+			var original, reread historypb.History
+			require.NoError(t, proto.Unmarshal(oldData, &original))
+			oldID := original.Events[0].GetWorkflowExecutionStartedEventAttributes().GetWorkflowId()
+			it := cli.GetWorkflowHistory(ctx, oldID, string(oldRun), false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			for it.HasNext() {
+				event, err := it.Next()
+				require.NoError(t, err)
+				reread.Events = append(reread.Events, event)
+			}
+			require.True(t, proto.Equal(&original, &reread), "completed retry history changed")
+			t.Logf("Migration fresh workflow verified history=%s new=%s recovered=%s events=%d", writer, run.GetRunID(), oldRun, len(reread.Events))
 		}
 		t.Logf("Migration completed writer verified writer=%s id=%s run=%s events=%d", writer, id, run.GetRunID(), len(e))
 	}
