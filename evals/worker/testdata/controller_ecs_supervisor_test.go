@@ -23,12 +23,12 @@ type supervisor struct {
 	out *bufio.Scanner
 }
 
-func newSupervisor(t *testing.T, ctx context.Context, addr string,env ...string) *supervisor {
+func newSupervisor(t *testing.T, ctx context.Context, addr string, env ...string) *supervisor {
 	cmd := exec.CommandContext(ctx, os.Getenv("RUST_PROBE"), "--ignored", "--exact", "deployment::ecs_loopback::supervise_cutover", "--nocapture")
 	cmd.Dir = t.TempDir()
 	lock := cmd.Dir + "/dispatch.lock"
 	require.NoError(t, os.WriteFile(lock, nil, 0600))
-	cmd.Env = append([]string{"PG_CLAIMS=" + addr, "CUTOVER_LOCK=" + lock},env...)
+	cmd.Env = append([]string{"PG_CLAIMS=" + addr, "CUTOVER_LOCK=" + lock}, env...)
 	in, err := cmd.StdinPipe()
 	require.NoError(t, err)
 	out, err := cmd.StdoutPipe()
