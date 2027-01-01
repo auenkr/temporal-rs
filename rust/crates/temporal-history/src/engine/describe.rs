@@ -19,7 +19,7 @@ impl WorkflowApi {
         req: DescribeMutableStateRequest,
     ) -> Result<DescribeMutableStateResponse> {
         validate_namespace(&req.namespace_id)?;
-        let scheduler=req.archetype_id==temporal_chasm::scheduler::archetype();
+        let scheduler = req.archetype_id == temporal_chasm::scheduler::archetype();
         if !scheduler && ![0, workflow_archetype_id()].contains(&req.archetype_id) {
             return Err(Error::NotPorted("mutable state of standalone components"));
         }
@@ -28,9 +28,13 @@ impl WorkflowApi {
         let settings = (self.settings)(&key.namespace_id);
         // Go's lease loads the state too, so the cached state is never missing.
         let mut lease = if scheduler {
-            if key.run_id.is_empty() || key.workflow_id.is_empty(){return Err(Error::invalid_argument("missing scheduler execution"))}
-            self.any_run(&shard,&key,req.archetype_id).await?
-        }else{self.located(&shard, key, None).await?};
+            if key.run_id.is_empty() || key.workflow_id.is_empty() {
+                return Err(Error::invalid_argument("missing scheduler execution"));
+            }
+            self.any_run(&shard, &key, req.archetype_id).await?
+        } else {
+            self.located(&shard, key, None).await?
+        };
         let cached = record_to_proto(lease.state().expect("loaded").to_record());
         if !req.skip_force_reload {
             lease.clear();

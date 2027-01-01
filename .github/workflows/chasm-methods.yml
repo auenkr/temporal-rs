@@ -93,6 +93,7 @@ jobs:
           python3 core-parity/check_cross.py ../results || failed=1
           python3 core-parity/check_manual.py ../results || failed=1
           python3 core-parity/check_tracked.py ../results || failed=1
+          python3 core-parity/check_interval.py ../results || failed=1
           exit "$failed"
       - name: Check standalone retry timers
         working-directory: rust
