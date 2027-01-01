@@ -35,13 +35,19 @@ import (
 func TestPlannedTransition(t *testing.T) {
 	kind := os.Getenv("GLOBAL_KIND")
 	require.Contains(t, []string{"go", "rust"}, kind)
-	swapHistory := os.Getenv("TRANSITION_SCOPE") == "heartbeat-history-swap"
+	combined := os.Getenv("TRANSITION_SCOPE") == "heartbeat-history-combined"
+	controlArm := combined && os.Getenv("PLANNED_CONTROL") == "true"
+	swapHistory := combined || os.Getenv("TRANSITION_SCOPE") == "heartbeat-history-swap"
 	historyMatrix := swapHistory || os.Getenv("TRANSITION_SCOPE") == "heartbeat-history"
 	historyKind, dbSuffix := "go", kind
 	if historyMatrix {
 		historyKind = os.Getenv("PLANNED_HISTORY")
 		require.Contains(t, []string{"go", "rust"}, historyKind)
 		dbSuffix = historyKind + "_" + kind
+		if controlArm {
+			require.Equal(t, "go_go", dbSuffix)
+			dbSuffix = "control"
+		}
 	}
 	for k, want := range map[string]string{"GITHUB_ACTIONS": "true", "SQL_HOST": "127.0.0.1", "SQL_PORT": "5432", "DBNAME": "temporal_planned_" + dbSuffix, "VISIBILITY_DBNAME": "temporal_visibility_planned_" + dbSuffix} {
 		require.Equal(t, want, os.Getenv(k))
@@ -55,6 +61,9 @@ func TestPlannedTransition(t *testing.T) {
 	heartbeatLimit := 20 * time.Second
 	if swapHistory {
 		heartbeatLimit = 45 * time.Second
+	}
+	if combined {
+		heartbeatLimit = 55 * time.Second
 	}
 	prior := enums.TIMEOUT_TYPE_START_TO_CLOSE
 	if heartbeat {
@@ -81,6 +90,7 @@ func TestPlannedTransition(t *testing.T) {
 	defer c.Kill()
 	historyPID := c.PIDs()["history"]
 	matchingPID := c.PIDs()["matching"]
+	matchingKind := kind
 	verifyHistory := func() {
 		if !historyMatrix {
 			return
@@ -89,10 +99,14 @@ func TestPlannedTransition(t *testing.T) {
 			require.Equal(t, matchingPID, c.PIDs()["matching"])
 			actual, e := os.Stat(fmt.Sprintf("/proc/%d/exe", matchingPID))
 			require.NoError(t, e)
-			expected, e := os.Stat(os.Getenv(strings.ToUpper(kind) + "_SERVER"))
+			expected, e := os.Stat(os.Getenv(strings.ToUpper(matchingKind) + "_SERVER"))
 			require.NoError(t, e)
 			require.True(t, os.SameFile(actual, expected))
-			t.Logf("fixed matching=%s pid=%d", kind, matchingPID)
+			if combined {
+				t.Logf("verified matching=%s pid=%d", matchingKind, matchingPID)
+			} else {
+				t.Logf("fixed matching=%s pid=%d", kind, matchingPID)
+			}
 		}
 		require.Positive(t, historyPID)
 		require.Equal(t, historyPID, c.PIDs()["history"])
@@ -513,31 +527,67 @@ func TestPlannedTransition(t *testing.T) {
 						return firstStart.Equal(a.GetLastStartedTime().AsTime()) && time.Now().Before(firstStart.Add(executionLimit))
 					}
 					require.Eventually(t, running, 15*time.Second, 100*time.Millisecond, "green attempt one picked up")
+					services := []string{"matching"}
 					if swapHistory {
-						oldPID := historyPID
-						require.NoError(t, c.StopService("history"))
-						_, exitErr := os.Stat(fmt.Sprintf("/proc/%d", oldPID))
-						require.True(t, os.IsNotExist(exitErr), "old History PID %d still present", oldPID)
-						t.Logf("phase=%d clean History exit impl=%s pid=%d checkpoint=%s", phase, historyKind, oldPID, checkpoint(run.GetRunID()))
-						historyKind = map[string]string{"go": "rust", "rust": "go"}[historyKind]
-						require.NoError(t, c.StartStoppedHistory(ctx, historyKind))
-						historyPID = c.PIDs()["history"]
-						require.NotEqual(t, oldPID, historyPID)
-					} else {
-						owner = map[string]string{"go": "rust", "rust": "go"}[owner]
-						require.NoError(t, c.SwapMatching(ctx, owner))
+						services = []string{"history"}
 					}
-					verifyRoute(target, 0)
-					verifyHistory()
-					if swapHistory {
-						require.Eventually(t, running, 10*time.Second, 100*time.Millisecond, "same checkpoint before heartbeat deadline")
-						t.Logf("phase=%d restored live checkpoint=%s history=%s heartbeat=%s", phase, checkpoint(run.GetRunID()), historyKind, lastBeat)
-					} else {
-						require.True(t, running())
+					if combined {
+						services = []string{"history", "matching"}
+						if (historyKind == matchingKind) == (phase == 1) {
+							services[0], services[1] = services[1], services[0]
+						}
+					}
+					for index, service := range services {
+						if swapHistory {
+							oldPID := c.PIDs()[service]
+							previous := map[string]string{"history": historyKind, "matching": matchingKind}[service]
+							next := map[string]string{"go": "rust", "rust": "go"}[previous]
+							if controlArm {
+								next = "go"
+							}
+							require.NoError(t, c.StopService(service))
+							_, exitErr := os.Stat(fmt.Sprintf("/proc/%d", oldPID))
+							require.True(t, os.IsNotExist(exitErr), "old %s PID %d still present", service, oldPID)
+							if service == "history" {
+								t.Logf("phase=%d clean History exit impl=%s pid=%d checkpoint=%s", phase, historyKind, oldPID, checkpoint(run.GetRunID()))
+								historyKind = next
+								require.NoError(t, c.StartStoppedHistory(ctx, historyKind))
+								historyPID = c.PIDs()[service]
+							} else {
+								t.Logf("phase=%d clean Matching exit impl=%s pid=%d", phase, matchingKind, oldPID)
+								matchingKind = next
+								owner = next
+								require.NoError(t, c.StartMatchingReplacement(ctx, next, oldPID))
+								matchingPID = c.PIDs()[service]
+							}
+							require.NotEqual(t, oldPID, c.PIDs()[service])
+							t.Logf("phase=%d step=%d service=%s from=%s to=%s old=%d new=%d", phase, index, service, previous, next, oldPID, c.PIDs()[service])
+						} else {
+							owner = map[string]string{"go": "rust", "rust": "go"}[owner]
+							require.NoError(t, c.SwapMatching(ctx, owner))
+						}
+						verifyRoute(target, 0)
+						verifyHistory()
+						if swapHistory {
+							require.Eventually(t, running, 10*time.Second, 100*time.Millisecond, "same checkpoint before heartbeat deadline")
+							t.Logf("phase=%d restored live checkpoint=%s history=%s heartbeat=%s", phase, checkpoint(run.GetRunID()), historyKind, lastBeat)
+						} else {
+							require.True(t, running())
+						}
+						if combined && index == 0 {
+							probe := start("NewUnpinned", selectID(fmt.Sprintf("blue-between-%d", phase), 0, 75))
+							expected[probe.GetRunID()] = []string{"private-blue/1"}
+							record(phase*3, 0, probe, "blue", false)
+							require.True(t, running())
+						}
 					}
 					blue := start("NewUnpinned", selectID(fmt.Sprintf("blue-running-%d", phase), 0, 75))
 					expected[blue.GetRunID()] = []string{"private-blue/1"}
-					record(phase*2+1, 0, blue, "blue", false)
+					stage := phase*2 + 1
+					if combined {
+						stage = phase*3 + 1
+					}
+					record(stage, 0, blue, "blue", false)
 					require.True(t, running())
 					t.Logf("phase=%d owner=%s target=%q green started=%s blue completed during attempt one", phase, owner, target, firstStart)
 				}
@@ -617,7 +667,11 @@ func TestPlannedTransition(t *testing.T) {
 					check(run, "green", enums.VERSIONING_BEHAVIOR_PINNED, enums.WORKFLOW_EXECUTION_STATUS_RUNNING)
 					blue := start("NewUnpinned", selectID(fmt.Sprintf("blue-after-timeout-%d", phase), 0, 75))
 					expected[blue.GetRunID()] = []string{"private-blue/1"}
-					record(phase*2+2, 0, blue, "blue", false)
+					stage := phase*2 + 2
+					if combined {
+						stage = phase*3 + 2
+					}
+					record(stage, 0, blue, "blue", false)
 					require.True(t, pending(false))
 					require.Len(t, rows(), 1)
 					greenWorker = launch("green", false)
@@ -860,7 +914,7 @@ func TestPlannedTransition(t *testing.T) {
 			verifyHistory()
 			mu.Lock()
 			defer mu.Unlock()
-			if paired {
+			if paired || combined {
 				require.Len(t, expected, 8)
 			} else {
 				require.Len(t, expected, 6)

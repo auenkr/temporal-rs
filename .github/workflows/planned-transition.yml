@@ -4,7 +4,7 @@ on:
     inputs:
       scope:
         type: choice
-        options: [heartbeat-history-swap, heartbeat-history, heartbeat, start-to-close, queued-start-timeout, queued-expiry, queued-cancel, cancel-retry, retry, outage, rollback, ramp, promotion]
+        options: [heartbeat-history-combined, heartbeat-history-swap, heartbeat-history, heartbeat, start-to-close, queued-start-timeout, queued-expiry, queued-cancel, cancel-retry, retry, outage, rollback, ramp, promotion]
         default: ramp
 permissions:
   contents: read
@@ -69,13 +69,36 @@ jobs:
           if [[ "$TRANSITION_SCOPE" == heartbeat-history* ]]; then
             cases=(rust_go rust_rust go_go go_rust)
           fi
+          if [[ "$TRANSITION_SCOPE" == heartbeat-history-combined ]]; then
+            cases+=(control)
+          fi
           for arm in "${cases[@]}"; do
+            export PLANNED_CONTROL=false
             export PLANNED_HISTORY="${arm%%_*}" GLOBAL_KIND="${arm##*_}" RESULTS="$root/$arm"
+            if [[ "$arm" == control ]]; then
+              export PLANNED_CONTROL=true PLANNED_HISTORY=go GLOBAL_KIND=go
+            fi
             export DBNAME="temporal_planned_$arm" VISIBILITY_DBNAME="temporal_visibility_planned_$arm"
             mkdir "$RESULTS"
             scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
             ../bin/planned.test -test.v -test.timeout=7m -test.run '^TestPlannedTransition$' 2>&1 | tee "$RESULTS/live.log"
-            if [[ "$TRANSITION_SCOPE" == heartbeat-history* || "$TRANSITION_SCOPE" == heartbeat || "$TRANSITION_SCOPE" == start-to-close ]]; then
+            if [[ "$TRANSITION_SCOPE" == heartbeat-history-combined ]]; then
+              test "$(wc -l < "$RESULTS/trace")" = 8
+              test "$(grep -c 'pinned=false .*worker=private-blue' "$RESULTS/trace")" = 6
+              test "$(grep -c 'worker=private-green calls=2 prior=HEARTBEAT restored=chunk-17 drained=1' "$RESULTS/trace")" = 2
+              test "$(grep -c 'restored live checkpoint=' "$RESULTS/live.log")" = 4
+              for service in history matching; do
+                for step in 0 1; do
+                  test "$(grep -c "step=$step service=$service " "$RESULTS/live.log")" = 1
+                done
+                if [[ "$arm" == control ]]; then
+                  test "$(grep -c "service=$service from=go to=go " "$RESULTS/live.log")" = 2
+                else
+                  test "$(grep -c "service=$service from=go to=rust " "$RESULTS/live.log")" = 1
+                  test "$(grep -c "service=$service from=rust to=go " "$RESULTS/live.log")" = 1
+                fi
+              done
+            elif [[ "$TRANSITION_SCOPE" == heartbeat-history* || "$TRANSITION_SCOPE" == heartbeat || "$TRANSITION_SCOPE" == start-to-close ]]; then
               test "$(wc -l < "$RESULTS/trace")" = 6
               test "$(grep -c 'blue completed during attempt one' "$RESULTS/live.log")" = 2
               if [[ "$TRANSITION_SCOPE" == heartbeat-history-swap ]]; then
@@ -143,7 +166,11 @@ jobs:
               test "$(wc -l < "$RESULTS/trace")" = 3
             fi
           done
-          if [[ "$TRANSITION_SCOPE" == heartbeat-history* ]]; then
+          if [[ "$TRANSITION_SCOPE" == heartbeat-history-combined ]]; then
+            for arm in go_go go_rust rust_go rust_rust; do
+              diff -u "$root/control/trace" "$root/$arm/trace"
+            done
+          elif [[ "$TRANSITION_SCOPE" == heartbeat-history* ]]; then
             for arm in go_rust rust_go rust_rust; do
               diff -u "$root/go_go/trace" "$root/$arm/trace"
             done
