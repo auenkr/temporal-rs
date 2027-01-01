@@ -101,7 +101,11 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 		if err := plannedMatchingHandoff(ctx, ns, api, c); err != nil {
 			return err
 		}
-		return verify()
+		if err := verify(); err != nil {
+			return err
+		}
+		fmt.Printf("Handoff History %s unchanged pid=%d\n", history, pids["history"])
+		return nil
 	}
 	if held && os.Getenv("EVALS_FRONTEND_MEMBERS") == "true" {
 		if err := pairedFrontendMembers(ctx, conn); err != nil {
