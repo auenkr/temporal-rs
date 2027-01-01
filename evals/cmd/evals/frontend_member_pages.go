@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"slices"
@@ -30,35 +29,12 @@ const memberIP = "127.0.0.77"
 // Stale heartbeats keep these rows out of ring bootstrap. The database is
 // discarded with the Actions job and the fixture never contacts these hosts.
 func seedFrontendMembers(ctx context.Context) (map[int]*clusters.ClusterMember, error) {
-	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("DBNAME") != "temporal_business_ids" || os.Getenv("VISIBILITY_DBNAME") != "temporal_visibility_business_ids" {
-		return nil, fmt.Errorf("synthetic membership requires disposable Actions stores")
+	db, err := memberFixtureDB()
+	if err != nil {
+		return nil, err
 	}
-	const insert = "INSERT INTO cluster_membership (membership_partition,host_id,rpc_address,rpc_port,role,session_start,last_heartbeat,record_expiry) VALUES "
-	var add func(...any) error
-	if os.Getenv("MIGRATION_MYSQL") == "true" {
-		if os.Getenv("SQL_PORT") != "33306" || os.Getenv("SQL_USER") != "root" {
-			return nil, fmt.Errorf("unexpected MySQL fixture")
-		}
-		db, err := sql.Open("mysql", "root:"+os.Getenv("SQL_PASSWORD")+"@tcp(127.0.0.1:33306)/temporal_business_ids")
-		if err != nil {
-			return nil, err
-		}
-		defer db.Close()
-		add = func(args ...any) error {
-			_, err := db.ExecContext(ctx, insert+"(0,?,?,?,?,?,?,?)", args...)
-			return err
-		}
-	} else {
-		db, err := workflowEvalDB(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer db.Close(ctx)
-		add = func(args ...any) error {
-			_, err := db.Exec(ctx, insert+"(0,$1,$2,$3,$4,$5,$6,$7)", args...)
-			return err
-		}
-	}
+	defer db.Close()
+	const insert = "INSERT INTO cluster_membership (membership_partition,host_id,rpc_address,rpc_port,role,session_start,last_heartbeat,record_expiry) VALUES (0,?,?,?,?,?,?,?)"
 	now := time.Now().UTC().Truncate(time.Second)
 	want := map[int]*clusters.ClusterMember{}
 	for _, i := range []int{5, 2, 6, 1, 3, 4} {
@@ -75,7 +51,7 @@ func seedFrontendMembers(ctx context.Context) (map[int]*clusters.ClusterMember, 
 		if i == 4 {
 			role = enums.CLUSTER_MEMBER_ROLE_MATCHING
 		}
-		if err := add(id[:], memberIP, 18000+i, int32(role), start, beat, expiry); err != nil {
+		if _, err := db.ExecContext(ctx, memberSQL(insert), id[:], memberIP, 18000+i, int32(role), start, beat, expiry); err != nil {
 			return nil, err
 		}
 		want[i] = &clusters.ClusterMember{HostId: id.String(), RpcAddress: memberIP, RpcPort: int32(18000 + i), Role: role, SessionStartTime: timestamppb.New(start), LastHeartbitTime: timestamppb.New(beat), RecordExpiryTime: timestamppb.New(expiry)}
@@ -83,7 +59,7 @@ func seedFrontendMembers(ctx context.Context) (map[int]*clusters.ClusterMember, 
 	return want, nil
 }
 
-func frontendMemberPages(ctx context.Context, ns string, restart func() error) error {
+func frontendMemberPages(ctx context.Context, ns string, restart func(func(int) error) error) error {
 	want, err := seedFrontendMembers(ctx)
 	if err != nil {
 		return err
@@ -123,7 +99,7 @@ func frontendMemberPages(ctx context.Context, ns string, restart func() error) e
 	var saved [2][]byte
 	for pass := range 2 {
 		if pass == 1 {
-			if err := restart(); err != nil {
+			if err := restart(nil); err != nil {
 				return err
 			}
 		}
@@ -174,6 +150,9 @@ func frontendMemberPages(ctx context.Context, ns string, restart func() error) e
 			}
 		}
 		fmt.Printf("Synthetic membership pass=%d verified both cursor directions and host reads\n", pass)
+	}
+	if os.Getenv("EVALS_MEMBER_CHANGE") == "true" {
+		return changingMemberPages(ctx, ns, clients, want, restart)
 	}
 	return nil
 }

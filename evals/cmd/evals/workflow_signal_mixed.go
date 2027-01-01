@@ -102,10 +102,16 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 			return err
 		}
 		if os.Getenv("EVALS_MEMBER_PAGES") == "true" {
-			restart := func() error {
+			restart := func(survivor func(int) error) error {
 				old := cmd.Process.Pid
 				if err := stopRestoreServer(cmd); err != nil {
 					return err
+				}
+				cmd = nil
+				if survivor != nil {
+					if err := survivor(0); err != nil {
+						return err
+					}
 				}
 				replacement, err := second.launch(ctx, os.Getenv("NAMESPACE_FRONTEND"), "rust-restart", "frontend")
 				cmd = replacement
@@ -123,6 +129,11 @@ func mixedWorkflowFrontends(ctx context.Context, c *cluster.Cluster, env []strin
 				}
 				if err := c.StopService("frontend"); err != nil {
 					return err
+				}
+				if survivor != nil {
+					if err := survivor(1); err != nil {
+						return err
+					}
 				}
 				if err := c.StartService(ctx, "frontend"); err != nil {
 					return err
