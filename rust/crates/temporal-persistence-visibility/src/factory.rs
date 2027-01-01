@@ -65,37 +65,24 @@ pub async fn new_manager_with_dynamic_config(
     dynamic: &Arc<Collection>,
 ) -> Result<Arc<dyn VisibilityManager>> {
     let primary_store = persistence.visibility_store_config();
-    if let Some(es) = &primary_store.elasticsearch {
-        if !persistence.secondary_visibility_store.is_empty()
-            || !es.secondary_visibility_index().is_empty()
-            || primary_store.sql.is_some()
-            || primary_store.cassandra.is_some()
-            || primary_store.custom_data_store_config.is_some()
-        {
-            return Err(PersistenceError::Unimplemented(
-                "Elasticsearch requires a single visibility store".into(),
-            ));
-        }
-        return elasticsearch_manager(es, dynamic, params, config)
-            .await
-            .map_err(PersistenceError::Internal);
-    }
-    let Some(primary) = manager_for(&primary_store, params, config).await? else {
+    let Some(primary) = manager_for(&primary_store, params, config, dynamic).await? else {
         return Err(PersistenceError::Internal(
             "invalid config: visibility store must be configured".into(),
         ));
     };
     let secondary = persistence.secondary_visibility_store_config();
-    Ok(match manager_for(&secondary, params, config).await? {
-        Some(secondary) => Arc::new(DualManager::new(
-            primary,
-            secondary,
-            config.read_from_secondary.clone(),
-            config.secondary_writing_mode.clone(),
-            config.shadow_read.clone(),
-        )),
-        None => primary,
-    })
+    Ok(
+        match manager_for(&secondary, params, config, dynamic).await? {
+            Some(secondary) => Arc::new(DualManager::new(
+                primary,
+                secondary,
+                config.read_from_secondary.clone(),
+                config.secondary_writing_mode.clone(),
+                config.shadow_read.clone(),
+            )),
+            None => primary,
+        },
+    )
 }
 
 // Reject unsupported transport settings before opening connections.
@@ -257,15 +244,26 @@ async fn manager_for(
     store: &DataStore,
     params: &ManagerParams,
     config: &ManagerConfig,
+    dynamic: &Arc<Collection>,
 ) -> Result<Option<Arc<dyn VisibilityManager>>> {
+    if let Some(es) = &store.elasticsearch {
+        if store.sql.is_some()
+            || store.cassandra.is_some()
+            || store.custom_data_store_config.is_some()
+        {
+            return Err(PersistenceError::Internal(
+                "ambiguous Elasticsearch visibility datastore".into(),
+            ));
+        }
+        return elasticsearch_manager(es, dynamic, params, config)
+            .await
+            .map(Some)
+            .map_err(PersistenceError::Internal);
+    }
     let (attributes, metrics) = (params.attributes.clone(), params.metrics.clone());
     let store: Arc<dyn Store> = if let Some(sql) = &store.sql {
         let db = sql::connect_with_metrics(DbKind::Visibility, sql, &metrics).await?;
         Arc::new(SqlStore::new(db, attributes, metrics))
-    } else if store.elasticsearch.is_some() {
-        return Err(PersistenceError::Unimplemented(
-            "secondary Elasticsearch visibility requires explicit wiring".into(),
-        ));
     } else if let Some(custom) = &store.custom_data_store_config {
         let Some(factory) = &params.custom_store else {
             return Err(PersistenceError::Internal(

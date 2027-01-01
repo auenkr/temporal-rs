@@ -57,6 +57,10 @@ struct Hit {
 }
 
 impl WorkflowList {
+    pub(super) async fn put_mapping(&self, index: &str, fields: &sa::TypeMap) -> Result<()> {
+        self.http.put_mapping(index, fields).await
+    }
+
     async fn search(&self, index: &str, body: &Value) -> Result<Vec<u8>> {
         self.http.read(index, &["_search"], Some(body)).await
     }
