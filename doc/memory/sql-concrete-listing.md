@@ -544,3 +544,39 @@ The status difference is client-visible. One timed outage per case cannot
 establish a server error mapping defect, latency distribution or whether an
 ambiguous call committed before retry. The restart window includes container
 startup and races readiness. No durable mismatch justified a Rust change.
+
+## Where the outage deadline expires
+
+Focused [MySQL](https://github.com/auenkr/temporal-rs/actions/runs/53076341092)
+and [PostgreSQL](https://github.com/auenkr/temporal-rs/actions/runs/53077034389)
+passed at `1294f7a0a`. Select `migration_mysql_trace_starts_live_loss_heartbeat_inflight`
+or `migration_postgres_trace_starts_live_loss_heartbeat_inflight`. The private
+Go server build overlay logs each generated History client Invoke in Go
+Frontend. Join `sql-history-trace.log` to `migration-frontend.log` by request
+ID and start_us within the down call window, since recovery reuses IDs.
+Both calls ran sequentially before container start. One sample per cell.
+
+| Database | History | 800 ms budget | 5000 ms budget | Frontend calls per request |
+| --- | --- | --- | --- | --- |
+| MySQL | Go | Unavailable 494 ms | Unavailable 519 ms | 4 |
+| PostgreSQL | Go | Unavailable 505 ms | Unavailable 497 ms | 4 |
+| MySQL | Rust | DeadlineExceeded 800 ms | DeadlineExceeded 5001 ms | 1 |
+| PostgreSQL | Rust | DeadlineExceeded 800 ms | DeadlineExceeded 5000 ms | 1 |
+
+Go History returned `shard status unknown` on each invocation in 43–98 ms.
+Pinned `service/history/shard/context_impl.go` defines that as Unavailable
+for initialized or acquiring shards. Frontend retried three times per start
+and returned while client contexts remained live. `status.Code` on the
+already converted internal errors prints Unknown, so use the error message
+and client status for interpretation, not that field as a wire status.
+
+Against Rust each single Frontend invocation ended with `context canceled`
+after 799.4/5000.4 ms on MySQL and 799.2/5000.5 ms on PostgreSQL. Three
+outer contexts reported deadline expiry. The PostgreSQL 5 s outer context
+still read nil at return, so which timer fired first there is unresolved.
+The delay tracks the propagated deadline without an earlier History error
+or Frontend retries. This isolates a pending RPC, without identifying its
+internal wait or proving a Rust status conversion bug. Rust already maps
+initialized/acquiring shards to Unavailable in `shard/context.rs`. Avoid
+changing pool or RPC defaults on this evidence. All 12 stable-ID requests
+again had one SQL run each, exact histories and subsequent fresh progress.

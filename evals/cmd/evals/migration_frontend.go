@@ -834,7 +834,7 @@ func (o *sqlStartObservation) attempt(ctx context.Context, client wf.WorkflowSer
 	defer cancel()
 	start := time.Now()
 	resp, err := client.StartWorkflowExecution(call, o.request)
-	fmt.Printf("SQL start RPC impl=%s phase=%s workflow=%s request=%s code=%s ms=%d run=%s\n", impl, phase, o.request.WorkflowId, o.request.RequestId, status.Code(err), time.Since(start).Milliseconds(), resp.GetRunId())
+	fmt.Printf("SQL start RPC impl=%s phase=%s workflow=%s request=%s code=%s ms=%d run=%s start_us=%d budget_ms=%d ctx=%v\n", impl, phase, o.request.WorkflowId, o.request.RequestId, status.Code(err), time.Since(start).Milliseconds(), resp.GetRunId(), start.UnixMicro(), budget.Milliseconds(), call.Err())
 	if err == nil {
 		o.runs = append(o.runs, resp.GetRunId())
 	}
@@ -861,7 +861,11 @@ func measureSQLStarts(ctx context.Context, ns, impl string) ([]sqlStartObservati
 	}
 	// Every outage result, including a deadline, must be reconciled after recovery.
 	for i := range observations[:2] {
-		observations[i].attempt(ctx, wf.NewWorkflowServiceClient(conn), impl, "down", 800*time.Millisecond)
+		budget := 800 * time.Millisecond
+		if i == 1 && os.Getenv("MIGRATION_SQL_TRACE") == "true" {
+			budget = 5 * time.Second
+		}
+		observations[i].attempt(ctx, wf.NewWorkflowServiceClient(conn), impl, "down", budget)
 	}
 	restarted := make(chan error, 1)
 	go func() { restarted <- migrationSQLStep(ctx, "start") }()
