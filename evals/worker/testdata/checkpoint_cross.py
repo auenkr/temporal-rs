@@ -36,6 +36,14 @@ if os.Getenv("GO_READER")!="true" {
     if err:=resumeOriginal(ctx,c,ns,dir,fixture,"go","rust");err!=nil{return err}
 }
 '''
+lost_page = os.environ.get('LOST_HISTORY_PAGE') == 'true'
+if lost_page:
+    assert os.environ['SWAP_HISTORY'] == 'true'
+    edit(main, 'if blocked.Load() && id==fixture["original"] && len(r.NextPageToken)>0 {hit.Store(true);return status.Error(codes.Unavailable,"synthetic target history outage")}',
+         Path(__file__).with_name('checkpoint_lost_page.go.inc').read_text())
+    producer = producer.replace('if page==2 {', 'if page==4 {').replace(
+        'len(ends)!=1', 'len(ends)!=3').replace('missing interrupted first page','missing three-page prefix').replace(
+        '        blocked.Store(false)', '        if err:=write(out,"prefix-ends.json",ends);err!=nil{return err}\n        blocked.Store(false)')
 edit(main, pages, producer)
 helper = '''
 func resumeOriginal(ctx context.Context,c client.Client,ns,dir string,fixture map[string]string,source,destination string)error{
@@ -56,6 +64,11 @@ func resumeOriginal(ctx context.Context,c client.Client,ns,dir string,fixture ma
     return nil
 }
 '''
+if lost_page:
+    helper = helper.replace('ends=append(ends,len(full.Events))\n    req.NextPageToken=token', '''bounds,err:=os.ReadFile(filepath.Join(out,"prefix-ends.json"));if err!=nil{return err}
+    if err:=json.Unmarshal(bounds,&ends);err!=nil{return err}
+    if len(ends)!=3 || ends[2]!=len(full.Events){return fmt.Errorf("invalid saved prefix")}
+    req.NextPageToken=token''').replace('for page:=2;', 'for page:=4;')
 with (Path('producer/evals') / main).open('a') as target:
     target.write(helper)
 

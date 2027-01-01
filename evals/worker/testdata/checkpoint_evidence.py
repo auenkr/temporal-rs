@@ -62,12 +62,22 @@ for frontend in ('go','rust'):
         ends = load('ends')
         original = read(old)['events']
         assert len(ends) >= 2 and ends == sorted(ends) and ends[-1] == len(original)
-        assert 0 < ends[0] < len(original) and prefix['events'] == original[:ends[0]]
+        interrupted = 4 if os.environ.get('LOST_HISTORY_PAGE') == 'true' else 2
+        assert len(ends) >= interrupted
+        boundary = ends[interrupted-2]
+        assert 0 < boundary < len(original) and prefix['events'] == original[:boundary]
         cancel, = [i for i,event in enumerate(original) if 'workflowExecutionCancelRequestedEventAttributes' in event]
-        assert cancel >= ends[0]
+        assert cancel >= boundary
+        if interrupted == 4:
+            lost = load('lost')
+            assert lost['run'] == old and lost['input'] == load('issued') and lost['hasMore']
+            assert load('prefix-ends') == ends[:3]
+            assert boundary <= cancel < ends[3]
+            assert lost['history']['events'] == original[boundary:ends[3]]
+            print(frontend, 'lost successful page matched replay', boundary+1, 'through', ends[3])
         assert classify(old,prefix,{},complete=False) == 'unknown'
         histories[old] = prefix
-        print(frontend, 'page ends', ends, 'cancel event', cancel+1, 'interrupted page 2')
+        print(frontend, 'page ends', ends, 'cancel event', cancel+1, 'interrupted page', interrupted)
     reports = []
     for recovered in (False,True):
         if recovered:
