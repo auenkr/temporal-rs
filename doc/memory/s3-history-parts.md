@@ -394,3 +394,38 @@ archived events after deletion. Both Frontends resumed both version 11
 cursors in each case. This covers loopback fake S3 and graceful sequential
 History replacements after Go replication. It does not characterize other
 operations, throttling responses or live cloud behavior.
+
+## Operation-scoped retry regression and transient PUT / archived GET
+
+[Baseline 539da02be](https://github.com/auenkr/temporal-rs/actions/runs/53074391710)
+and [verification 668a98e23](https://github.com/auenkr/temporal-rs/actions/runs/53076450626)
+used the same pinned Go and loopback S3. The latter passed the exact Rust
+unit test and all 19 sequential cases. The two transient cases reject two
+PUTs per part before storing the third, checking equal request bodies. Only
+after SQL cleanup, reject two archived GETs per page during the selected
+Frontend traversal. Each method saw six 503s and three successes per case.
+All three stored parts survived replacement with zero recovery PUTs. Both
+readers returned seven events and resumed both version 11 cursors.
+
+| Six retry intervals per method | Baseline range | Verified range |
+| --- | --- | --- |
+| Go PUT | 287–3872 ms | 255–2301 ms |
+| Rust PUT | 16–112 ms | 596–3432 ms |
+| Go archived GET | 674–3609 ms | 314–3793 ms |
+| Rust archived GET | 15–46 ms | 121–1760 ms |
+
+History HEAD, upload PUT and archived page GET now share an operation
+override. Writer verification GET, visibility, listing and shared client
+defaults stay unchanged. The transient cases cover pre-commit errors and
+HTTP response failures, not mid-stream interruption or throttling.
+
+On SDK upgrades run the focused direct S3 workflow. Require exactly one
+`archival::s3::history_retry_is_operation_scoped` test to run. It constructs
+a client without network calls and checks no shared retry override before
+or after building a HEAD request, three attempts, a v2.1 spec with 2s
+non-throttling base, and unchanged standard throttling base. Check Smithy's
+internal RetrySpec merge behavior, attempt numbering and Go's pinned jitter
+windows again. Inspect actual HEAD, PUT and GET traces too. A passing config
+test alone cannot establish effective SDK behavior. The wire check flags
+six consecutive gaps at or below 250ms per PUT or GET series. Its jittered
+samples are observations, not a deterministic schedule.
