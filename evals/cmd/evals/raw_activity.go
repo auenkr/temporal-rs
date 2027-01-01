@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/google/uuid"
 	command "go.temporal.io/api/command/v1"
 	common "go.temporal.io/api/common/v1"
 	api "go.temporal.io/api/enums/v1"
@@ -129,6 +130,9 @@ func rawActivityRoot(ctx context.Context, source, receiver *restoreCluster, name
 
 func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster, name, ns string, run *common.WorkflowExecution, req *wf.StartWorkflowExecutionRequest, respond func(...*command.Command) error, payload func(byte) *common.Payloads) (*rawBootstrap, error) {
 	ids := []string{"first", "second"}
+	buffered := os.Getenv("RAW_ACTIVITY_BUFFERED") == "true"
+	var held *wf.PollWorkflowTaskQueueResponse
+	var err error
 	interleaved := os.Getenv("RAW_ACTIVITY_INTERLEAVED") == "true"
 	if interleaved {
 		ids = append(ids, "third")
@@ -168,7 +172,12 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 			return nil, fmt.Errorf("complete %s: %w", ids[i], err)
 		}
 		if interleaved && i == len(ids)-1 {
-			if err := respond(); err != nil {
+			if buffered {
+				held, err = client.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity})
+				if err != nil || !proto.Equal(held.GetWorkflowExecution(), run) || len(held.GetTaskToken()) == 0 {
+					return nil, fmt.Errorf("hold workflow task: %v", err)
+				}
+			} else if err := respond(); err != nil {
 				return nil, fmt.Errorf("intermediate workflow task: %w", err)
 			}
 			desc, err := client.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: name, Execution: run})
@@ -184,6 +193,48 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 			}
 			fmt.Printf("bootstrap intermediate started=%v\n", remaining)
 		}
+	}
+	if buffered {
+		before, err := fullLocalHistory(ctx, client, name, run)
+		if err != nil || len(before.GetEvents()) == 0 || before.Events[len(before.Events)-1].EventId != held.StartedEventId {
+			return nil, fmt.Errorf("history advanced during held task: %v", err)
+		}
+		schedules := map[string]int64{}
+		for _, event := range before.Events {
+			if a := event.GetActivityTaskScheduledEventAttributes(); a != nil {
+				schedules[a.ActivityId] = event.EventId
+			}
+		}
+		db := &workerCluster{restoreCluster: source}
+		id := uuid.MustParse(run.RunId)
+		query := fmt.Sprintf("SELECT encode(data,'hex') FROM buffered_events WHERE run_id=decode('%x','hex') ORDER BY id", id[:])
+		rows, err := db.sql(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		events, err := bufferedBatches(rows)
+		if err != nil || len(events) != 4 {
+			return nil, fmt.Errorf("buffered activity events=%d: %v", len(events), err)
+		}
+		for j, i := range []int{1, 0} {
+			start, done := events[2*j], events[2*j+1]
+			a := done.GetActivityTaskCompletedEventAttributes()
+			schedule := schedules[ids[i]]
+			if schedule == 0 || start.EventId >= 0 || done.EventId >= 0 || start.GetActivityTaskStartedEventAttributes().GetScheduledEventId() != schedule || a.GetScheduledEventId() != schedule || !proto.Equal(a.GetResult(), results[i]) {
+				return nil, fmt.Errorf("wrong buffered activity %s", ids[i])
+			}
+		}
+		desc, err := client.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: name, Execution: run})
+		if err != nil || len(desc.GetPendingActivities()) != 0 {
+			return nil, fmt.Errorf("pending during buffer=%d: %v", len(desc.GetPendingActivities()), err)
+		}
+		if _, err := client.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: held.TaskToken, Identity: req.Identity}); err != nil {
+			return nil, fmt.Errorf("flush activities: %w", err)
+		}
+		if rows, err := db.sql(ctx, query); err != nil || rows != "" {
+			return nil, fmt.Errorf("activity buffer remains after flush: %v", err)
+		}
+		fmt.Printf("bootstrap held task=%d buffered=%d pending=0 flushed=true\n", held.StartedEventId, len(events))
 	}
 	close := &command.CompleteWorkflowExecutionCommandAttributes{Result: output}
 	if err := respond(&command.Command{CommandType: api.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &command.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: close}}); err != nil {
@@ -217,6 +268,9 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 				if !interleaved || len(completed) != 1 || intermediate != 0 {
 					return nil, fmt.Errorf("unexpected intermediate workflow task %d", task)
 				}
+				if buffered && started != held.StartedEventId {
+					return nil, fmt.Errorf("wrong held workflow start %d", started)
+				}
 				intermediate = task
 			}
 		}
@@ -230,6 +284,9 @@ func parallelActivityRoot(ctx context.Context, source, receiver *restoreCluster,
 		if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
 			if len(scheduled) != len(ids) || !slices.Contains(scheduled, a.ScheduledEventId) || starts[a.ScheduledEventId] != 0 || a.Attempt != 1 || a.LastFailure != nil {
 				return nil, fmt.Errorf("wrong parallel start %d", event.EventId)
+			}
+			if buffered && len(starts) > 0 && (intermediate == 0 || event.EventId <= intermediate) {
+				return nil, fmt.Errorf("activity start escaped buffer %d", event.EventId)
 			}
 			starts[a.ScheduledEventId] = event.EventId
 		}

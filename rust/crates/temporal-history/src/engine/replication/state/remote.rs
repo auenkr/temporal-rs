@@ -218,6 +218,38 @@ impl RootBatch {
                 }
                 Ok(Self::ParallelTask(task))
             }
+            (Self::ParallelTask(task), [done, events @ .., next])
+                if done.event_type() == EventType::WorkflowTaskCompleted
+                    && next.event_type() == EventType::WorkflowTaskScheduled =>
+            {
+                Self::InputCompletion(task).check_completion(done)?;
+                WorkflowTaskScheduledEventAttributes::of(next)?;
+                // The history builder moves completions behind starts on flush.
+                // Match by schedule and assigned start ID, independent of order.
+                if events.is_empty() || events.len() % 2 != 0 {
+                    return Err(invalid());
+                }
+                let (starts, results) = events.split_at(events.len() / 2);
+                let mut picked = std::collections::BTreeMap::new();
+                for start in starts {
+                    let id = ActivityTaskStartedEventAttributes::of(start)?.scheduled_event_id;
+                    if !outstanding.contains(&id) || picked.insert(id, start).is_some() {
+                        return Err(invalid());
+                    }
+                }
+                for result in results {
+                    let id = ActivityTaskCompletedEventAttributes::of(result)?.scheduled_event_id;
+                    let start = picked.remove(&id).ok_or_else(invalid)?;
+                    Self::parallel_result(start, result)?;
+                    outstanding.remove(&id);
+                    *completed += 1;
+                }
+                if outstanding.is_empty() {
+                    Ok(Self::InputReceived(next.event_id))
+                } else {
+                    Ok(Self::Parallel(Some(next.event_id)))
+                }
+            }
             (Self::ParallelTask(task), [done])
                 if done.event_type() == EventType::WorkflowTaskCompleted =>
             {
