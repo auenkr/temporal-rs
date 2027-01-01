@@ -69,6 +69,9 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 		if len(info.Subqueues) == 0 || info.Subqueues[0].AckLevel != info.AckLevel || info.AckLevel < ack || current < lease || stage == "reloaded" && current <= lease || gap && (info.AckLevel >= ids[0] || rows != 2) {
 			return fmt.Errorf("unexpected child checkpoint at %s", stage)
 		}
+		if stage == "flushed" && (current != lease || info.AckLevel < ids[1] || info.ApproximateBacklogCount != 0 || info.Subqueues[0].ApproximateBacklogCount != 0) {
+			return fmt.Errorf("final durable checkpoint does not cover both tasks")
+		}
 		lease, ack = current, info.AckLevel
 		return nil
 	}
@@ -144,6 +147,22 @@ func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string,
 				}
 			}
 			first = res
+		}
+	}
+	// Read after graceful exit, before another process can acquire the lease.
+	pid := c.PIDs()["matching"]
+	if err := c.StopService("matching"); err != nil {
+		return err
+	}
+	if err := durable("flushed", false); err != nil {
+		return err
+	}
+	if err := c.StartMatchingReplacement(ctx, next, pid); err != nil {
+		return err
+	}
+	for _, api := range apis {
+		if err := waitForQueuePeer(ctx, ns, api); err != nil {
+			return err
 		}
 	}
 	fmt.Printf("Gap verified %s to %s ids=%v\n", owner, next, ids)
