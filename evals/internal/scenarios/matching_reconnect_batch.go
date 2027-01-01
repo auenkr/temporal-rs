@@ -36,6 +36,7 @@ func (p *reconnectProbe) queueBatch(ctx context.Context) (*reconnectBatch, error
 	if os.Getenv("MATCHING_FAIR_CLEANUP") == "true" {
 		b.fair = &fairCleanup{keys: make(map[string]string), levels: make(map[string]cleanupLevel)}
 		b.fair.weighted = os.Getenv("MATCHING_WEIGHTED_CLEANUP") == "true"
+		b.fair.restore = os.Getenv("MATCHING_COUNTER_RESTORE") == "true"
 	}
 	if err := b.appendRuns(ctx, batchTasks); err != nil {
 		return nil, err
@@ -79,6 +80,15 @@ func (b *reconnectBatch) appendRuns(ctx context.Context, count int) error {
 	for range count {
 		id := uuid.NewString()
 		if b.fair != nil {
+			if b.fair.restore && len(b.runs) == batchTasks-1 {
+				// The writer samples top keys after a write, once the normal
+				// one-minute timer (10% jitter) has fired. Leave one write.
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(68 * time.Second):
+				}
+			}
 			if err := b.startFair(ctx, id); err != nil {
 				return err
 			}
