@@ -8,10 +8,9 @@ cannot establish that an arbitrary mixed deployment is safe.
 
 ## Reproduction and scope
 
-The production tree is batch 11 `52050a59d6000f02494306739e541dd0c78eb695`.
+The original production tree was batch 11 `52050a59d6000f02494306739e541dd0c78eb695`.
 The [pins](core-parity/pins.json) include Go `6f1263af4e13f70502187053004d4680d582e043`,
-its public module version and the Rust API submodule. No later production
-changes are included. [Baseline run 53146178546](https://github.com/auenkr/temporal-rs/actions/runs/53146178546)
+its public module version and the Rust API submodule. The current ledger also includes the CHASM fixes described below. [Baseline run 53146178546](https://github.com/auenkr/temporal-rs/actions/runs/53146178546)
 at `f40adcce9748e36b1a18e969c578411e8be95a4d` generated the tables.
 [Run 53146344818](https://github.com/auenkr/temporal-rs/actions/runs/53146344818)
 at `302d82894c1037efcd682a442d27e06224ff9c2f` reproduced all six tables
@@ -81,7 +80,10 @@ varying strength and seven CHASM fixture references. The
 remaining nine Activity, two Concurrency, four NexusOperation and seven
 Scheduler methods. It found 17 direct successes and five confirmed
 divergences, including a feature-gated PatchSchedule dispatch site.
-All 342 rows now have citations. This does not establish combined parity.
+[Strict comparison 53150187400](chasm-method-evidence.md) subsequently
+passed the 22 cases on both owners after the five fixes. The ledger retains
+both revisions and distinguishes static handler locations from observed
+behavior. All 342 rows now have citations. This does not establish combined parity.
 
 ## Worker subsystem matrix
 
@@ -153,8 +155,8 @@ or binding path is a review destination, never evidence of a live queue.
    Go-limited Frontend results, including TriggerWorkflowRule and
    ResendReplicationTasks. They are not missing Rust implementations.
 5. **Evidence gaps.** Recheck positive, negative, persisted-state and owner
-   identity assertions on one integrated revision. Start with the five confirmed CHASM
-   divergences, three History rejection-only entries and shared queue dependencies.
+   identity assertions on one integrated revision. Retest CHASM beyond the 22 scoped cases,
+   three History rejection-only entries and shared queue dependencies.
    Retain independent internal-listener, HTTP, archival, Matching partition
    and failover tests. No aggregate migration percentage follows from these
    heterogeneous results.

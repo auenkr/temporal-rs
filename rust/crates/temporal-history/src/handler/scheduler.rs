@@ -53,8 +53,12 @@ impl SchedulerService for HistoryHandler {
             .frontend_request
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing schedule request"))?;
-        self.scheduler_reservation(&req.namespace_id, &f.schedule_id, Operation::Update(Change::Replace(f)))
-            .await?;
+        self.scheduler_reservation(
+            &req.namespace_id,
+            &f.schedule_id,
+            Operation::Update(Change::Replace(f)),
+        )
+        .await?;
         Ok(Response::new(pb::UpdateScheduleResponse {
             frontend_response: Some(Default::default()),
         }))
@@ -190,26 +194,45 @@ impl SchedulerService for HistoryHandler {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing patch"))?;
         let op = if !patch.pause.is_empty()
-            && *patch == (SchedulePatch { pause: patch.pause.clone(), ..Default::default() })
-        {
-            Operation::Update(Change::Pause { request_id: &f.request_id, notes: &patch.pause })
+            && *patch
+                == (SchedulePatch {
+                    pause: patch.pause.clone(),
+                    ..Default::default()
+                }) {
+            Operation::Update(Change::Pause {
+                request_id: &f.request_id,
+                notes: &patch.pause,
+            })
         } else {
             #[cfg(not(feature = "eval-scheduler-chain"))]
-            return Err(Status::unimplemented("only isolated pause patches are supported"));
+            return Err(Status::unimplemented(
+                "only isolated pause patches are supported",
+            ));
             #[cfg(feature = "eval-scheduler-chain")]
             {
-                let trigger = patch.trigger_immediately.as_ref()
+                let trigger = patch
+                    .trigger_immediately
+                    .as_ref()
                     .ok_or_else(|| Status::unimplemented("requires an immediate trigger"))?;
-                if f.request_id.is_empty() || *patch != (SchedulePatch {
-                    trigger_immediately: Some(trigger.clone()), ..Default::default()
-                }) {
-                    return Err(Status::unimplemented("only isolated immediate triggers are supported"));
+                if f.request_id.is_empty()
+                    || *patch
+                        != (SchedulePatch {
+                            trigger_immediately: Some(trigger.clone()),
+                            ..Default::default()
+                        })
+                {
+                    return Err(Status::unimplemented(
+                        "only isolated immediate triggers are supported",
+                    ));
                 }
                 Operation::Trigger(&f.request_id, trigger.overlap_policy)
             }
         };
-        self.scheduler_reservation(&req.namespace_id, &f.schedule_id, op).await?;
-        Ok(Response::new(pb::PatchScheduleResponse { frontend_response: Some(Default::default()) }))
+        self.scheduler_reservation(&req.namespace_id, &f.schedule_id, op)
+            .await?;
+        Ok(Response::new(pb::PatchScheduleResponse {
+            frontend_response: Some(Default::default()),
+        }))
     }
 
     async fn delete_schedule(

@@ -872,7 +872,10 @@ impl WorkflowApi {
         if !start.completion_callbacks.is_empty() || !start.links.is_empty() {
             return Err(Error::NotPorted("standalone activity callbacks or links"));
         }
-        if start.start_delay.is_some_and(|d| d.seconds < 0 || !(0..1_000_000_000).contains(&d.nanos)) {
+        if start
+            .start_delay
+            .is_some_and(|d| d.seconds < 0 || !(0..1_000_000_000).contains(&d.nanos))
+        {
             return Err(Error::invalid_argument("invalid StartDelay"));
         }
         let pointer = self

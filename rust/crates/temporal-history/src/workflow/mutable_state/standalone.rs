@@ -646,9 +646,12 @@ impl MutableState {
                 .and_then(|details| details.failure),
             last_started_time: attempt.started_time,
             schedule_time: root.schedule_time,
-            execution_time: root.schedule_time.map(|t| to_proto_timestamp(crate::time::add(
-                time_value(Some(&t)), crate::time::from_proto_duration(root.start_delay.as_ref()),
-            ))),
+            execution_time: root.schedule_time.map(|t| {
+                to_proto_timestamp(crate::time::add(
+                    time_value(Some(&t)),
+                    crate::time::from_proto_duration(root.start_delay.as_ref()),
+                ))
+            }),
             start_delay: root.start_delay,
             eager_execution_accepted: root.eager_execution_accepted,
             schedule_to_close_timeout: root.schedule_to_close_timeout,
@@ -976,7 +979,9 @@ impl MutableState {
             }
             Update::Pause(req) => {
                 if root.status() != Phase::Scheduled {
-                    return Err(Error::NotPorted("pause outside scheduled standalone activity"));
+                    return Err(Error::NotPorted(
+                        "pause outside scheduled standalone activity",
+                    ));
                 }
                 root.last_pause_state = Some(a::ActivityPauseState {
                     pause_time: now,
@@ -1017,7 +1022,12 @@ impl MutableState {
                 self.activity_node("", Some(archetype()), &root);
                 self.activity_node("LastAttempt", None, &attempt);
                 self.enqueue_activity_visibility()?;
-                self.schedule_standalone_timer(pickup_timer(), due.max(resume), root.schedule_to_start_timeout, attempt.stamp)?;
+                self.schedule_standalone_timer(
+                    pickup_timer(),
+                    due.max(resume),
+                    root.schedule_to_start_timeout,
+                    attempt.stamp,
+                )?;
                 if due > resume {
                     self.persist_standalone_dispatch(attempt.stamp, retry, due)?;
                 } else {

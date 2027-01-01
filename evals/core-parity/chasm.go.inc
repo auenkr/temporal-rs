@@ -126,31 +126,43 @@ func (p *methodProbe) activities(ctx context.Context) error {
 	start := &a.StartActivityExecutionRequest{NamespaceId: p.ns, FrontendRequest: &wf.StartActivityExecutionRequest{
 		Namespace: ns, ActivityId: id, RequestId: uuid.NewString(), Identity: "probe", ActivityType: &common.ActivityType{Name: "probe"}, TaskQueue: &tq.TaskQueue{Name: id}, StartDelay: durationpb.New(time.Hour), StartToCloseTimeout: durationpb.New(time.Minute), ScheduleToCloseTimeout: durationpb.New(2 * time.Hour), RetryPolicy: &common.RetryPolicy{MaximumAttempts: 1}, IdReusePolicy: e.ACTIVITY_ID_REUSE_POLICY_ALLOW_DUPLICATE, IdConflictPolicy: e.ACTIVITY_ID_CONFLICT_POLICY_FAIL}}
 	delayed, err := c.StartActivityExecution(ctx, start)
-	if err!=nil||!delayed.GetFrontendResponse().GetStarted()||delayed.GetFrontendResponse().GetRunId()==""{return fmt.Errorf("delayed start %v %v",delayed,err)}
-	delayedDesc:=&a.DescribeActivityExecutionRequest{NamespaceId:p.ns,FrontendRequest:&wf.DescribeActivityExecutionRequest{Namespace:ns,ActivityId:id,RunId:delayed.GetFrontendResponse().GetRunId()}}
-	checkDelay:=func(ctx context.Context)error{
-		d,err:=a.NewActivityServiceClient(p.conn).DescribeActivityExecution(ctx,delayedDesc)
-		info:=d.GetFrontendResponse().GetInfo()
-		due:=info.GetScheduleTime().AsTime().Add(time.Hour)
-		if err!=nil||info.GetStartDelay().AsDuration()!=time.Hour||!info.GetExecutionTime().AsTime().Equal(due)||!info.GetNextAttemptScheduleTime().AsTime().Equal(due)||info.GetAttempt()!=1||info.GetCurrentRetryInterval()!=nil{return fmt.Errorf("delayed state %v %v",info,err)}
+	if err != nil || !delayed.GetFrontendResponse().GetStarted() || delayed.GetFrontendResponse().GetRunId() == "" {
+		return fmt.Errorf("delayed start %v %v", delayed, err)
+	}
+	delayedDesc := &a.DescribeActivityExecutionRequest{NamespaceId: p.ns, FrontendRequest: &wf.DescribeActivityExecutionRequest{Namespace: ns, ActivityId: id, RunId: delayed.GetFrontendResponse().GetRunId()}}
+	checkDelay := func(ctx context.Context) error {
+		d, err := a.NewActivityServiceClient(p.conn).DescribeActivityExecution(ctx, delayedDesc)
+		info := d.GetFrontendResponse().GetInfo()
+		due := info.GetScheduleTime().AsTime().Add(time.Hour)
+		if err != nil || info.GetStartDelay().AsDuration() != time.Hour || !info.GetExecutionTime().AsTime().Equal(due) || !info.GetNextAttemptScheduleTime().AsTime().Equal(due) || info.GetAttempt() != 1 || info.GetCurrentRetryInterval() != nil {
+			return fmt.Errorf("delayed state %v %v", info, err)
+		}
 		return nil
 	}
-	if err:=checkDelay(ctx);err!=nil{return err}
-	p.recoveries=append(p.recoveries,checkDelay)
+	if err := checkDelay(ctx); err != nil {
+		return err
+	}
+	p.recoveries = append(p.recoveries, checkDelay)
 	// Verify actual delayed delivery without waiting for the long recovery control.
-	shortID:=uuid.NewString()
-	start.FrontendRequest.ActivityId=shortID
-	start.FrontendRequest.TaskQueue.Name=shortID
-	start.FrontendRequest.RequestId=uuid.NewString()
-	start.FrontendRequest.StartDelay=durationpb.New(3*time.Second)
-	before:=time.Now()
-	short,err:=c.StartActivityExecution(ctx,start)
-	if err!=nil||!short.GetFrontendResponse().GetStarted(){return fmt.Errorf("short delay %v %v",short,err)}
-	call,cancel:=context.WithTimeout(ctx,25*time.Second)
+	shortID := uuid.NewString()
+	start.FrontendRequest.ActivityId = shortID
+	start.FrontendRequest.TaskQueue.Name = shortID
+	start.FrontendRequest.RequestId = uuid.NewString()
+	start.FrontendRequest.StartDelay = durationpb.New(3 * time.Second)
+	before := time.Now()
+	short, err := c.StartActivityExecution(ctx, start)
+	if err != nil || !short.GetFrontendResponse().GetStarted() {
+		return fmt.Errorf("short delay %v %v", short, err)
+	}
+	call, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	picked,err:=p.env.Client.WorkflowService().PollActivityTaskQueue(call,&wf.PollActivityTaskQueueRequest{Namespace:ns,TaskQueue:&tq.TaskQueue{Name:shortID},Identity:"probe"})
-	if err!=nil||picked.GetActivityRunId()!=short.GetFrontendResponse().GetRunId()||time.Since(before)<3*time.Second||picked.GetAttempt()!=1{return fmt.Errorf("delayed delivery %v %v",picked,err)}
-	if _,err:=p.env.Client.WorkflowService().RespondActivityTaskCompleted(ctx,&wf.RespondActivityTaskCompletedRequest{Namespace:ns,TaskToken:picked.TaskToken,Identity:"probe"});err!=nil{return err}
+	picked, err := p.env.Client.WorkflowService().PollActivityTaskQueue(call, &wf.PollActivityTaskQueueRequest{Namespace: ns, TaskQueue: &tq.TaskQueue{Name: shortID}, Identity: "probe"})
+	if err != nil || picked.GetActivityRunId() != short.GetFrontendResponse().GetRunId() || time.Since(before) < 3*time.Second || picked.GetAttempt() != 1 {
+		return fmt.Errorf("delayed delivery %v %v", picked, err)
+	}
+	if _, err := p.env.Client.WorkflowService().RespondActivityTaskCompleted(ctx, &wf.RespondActivityTaskCompletedRequest{Namespace: ns, TaskToken: picked.TaskToken, Identity: "probe"}); err != nil {
+		return err
+	}
 	id = uuid.NewString()
 	start.FrontendRequest.ActivityId = id
 	start.FrontendRequest.TaskQueue.Name = id
@@ -170,16 +182,22 @@ func (p *methodProbe) activities(ctx context.Context) error {
 		return err
 	}
 	err = pause()
-	if err!=nil{return fmt.Errorf("first dispatch pause %w",err)}
-	pausedDesc:=&a.DescribeActivityExecutionRequest{NamespaceId:p.ns,FrontendRequest:&wf.DescribeActivityExecutionRequest{Namespace:ns,ActivityId:id,RunId:run}}
-	checkFirst:=func(ctx context.Context)error{
-		d,err:=a.NewActivityServiceClient(p.conn).DescribeActivityExecution(ctx,pausedDesc)
-		info:=d.GetFrontendResponse().GetInfo()
-		if err!=nil||info.GetStatus()!=e.ACTIVITY_EXECUTION_STATUS_PAUSED||info.GetAttempt()!=1||info.GetNextAttemptScheduleTime()!=nil{return fmt.Errorf("first pause %v %v",info,err)}
+	if err != nil {
+		return fmt.Errorf("first dispatch pause %w", err)
+	}
+	pausedDesc := &a.DescribeActivityExecutionRequest{NamespaceId: p.ns, FrontendRequest: &wf.DescribeActivityExecutionRequest{Namespace: ns, ActivityId: id, RunId: run}}
+	checkFirst := func(ctx context.Context) error {
+		d, err := a.NewActivityServiceClient(p.conn).DescribeActivityExecution(ctx, pausedDesc)
+		info := d.GetFrontendResponse().GetInfo()
+		if err != nil || info.GetStatus() != e.ACTIVITY_EXECUTION_STATUS_PAUSED || info.GetAttempt() != 1 || info.GetNextAttemptScheduleTime() != nil {
+			return fmt.Errorf("first pause %v %v", info, err)
+		}
 		return nil
 	}
-	if err:=checkFirst(ctx);err!=nil{return err}
-	p.recoveries=append(p.recoveries,checkFirst)
+	if err := checkFirst(ctx); err != nil {
+		return err
+	}
+	p.recoveries = append(p.recoveries, checkFirst)
 
 	// Establish the same retry state on both owners, independent of first-dispatch pause.
 	id = uuid.NewString()
@@ -214,7 +232,7 @@ func (p *methodProbe) activities(ctx context.Context) error {
 		return fmt.Errorf("queue update %v %v", changed, err)
 	}
 	up, err := c.UpdateActivityExecutionOptions(ctx, &a.UpdateActivityExecutionOptionsRequest{NamespaceId: p.ns, FrontendRequest: &wf.UpdateActivityExecutionOptionsRequest{Namespace: ns, ActivityId: id, RunId: run, Identity: "probe", ActivityOptions: &activity.ActivityOptions{HeartbeatTimeout: durationpb.New(20 * time.Second)}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout"}}}})
-	if err!=nil || up.GetFrontendResponse().GetActivityOptions().GetHeartbeatTimeout().AsDuration()!=20*time.Second {
+	if err != nil || up.GetFrontendResponse().GetActivityOptions().GetHeartbeatTimeout().AsDuration() != 20*time.Second {
 		return fmt.Errorf("update %v %v", up, err)
 	}
 	_, err = c.ResetActivityExecution(ctx, &a.ResetActivityExecutionRequest{NamespaceId: p.ns, FrontendRequest: &wf.ResetActivityExecutionRequest{Namespace: ns, ActivityId: id, RunId: run, KeepPaused: true, Identity: "probe"}})
@@ -224,7 +242,7 @@ func (p *methodProbe) activities(ctx context.Context) error {
 	check := func(ctx context.Context) error {
 		c := a.NewActivityServiceClient(p.conn)
 		state, err := c.DescribeActivityExecution(ctx, desc)
-		if err != nil || state.GetFrontendResponse().GetInfo().GetStatus() != e.ACTIVITY_EXECUTION_STATUS_PAUSED || state.GetFrontendResponse().GetInfo().GetAttempt() != 1 || state.GetFrontendResponse().GetInfo().GetHeartbeatTimeout().AsDuration()!=20*time.Second {
+		if err != nil || state.GetFrontendResponse().GetInfo().GetStatus() != e.ACTIVITY_EXECUTION_STATUS_PAUSED || state.GetFrontendResponse().GetInfo().GetAttempt() != 1 || state.GetFrontendResponse().GetInfo().GetHeartbeatTimeout().AsDuration() != 20*time.Second {
 			return fmt.Errorf("paused reset %v %v", state, err)
 		}
 		return nil
@@ -344,7 +362,7 @@ func (p *methodProbe) schedules(ctx context.Context) error {
 		sch := d.GetFrontendResponse().GetSchedule()
 		run, root, sqlErr := migrationRows(ctx, p.ns, id)
 		state := root.GetSchedule().GetState()
-		if err != nil || sqlErr != nil || run == "" || root.GetClosed() || sch.GetAction().GetStartWorkflow().GetWorkflowId() != id+"-target" || sch.GetState().GetPaused() != paused || state.GetPaused() != paused || paused && (state.GetNotes() != "audit pause" || sch.GetState().GetNotes()!="audit pause" || root.GetConflictToken()!=2 || root.GetInfo().GetUpdateTime()==nil) {
+		if err != nil || sqlErr != nil || run == "" || root.GetClosed() || sch.GetAction().GetStartWorkflow().GetWorkflowId() != id+"-target" || sch.GetState().GetPaused() != paused || state.GetPaused() != paused || paused && (state.GetNotes() != "audit pause" || sch.GetState().GetNotes() != "audit pause" || root.GetConflictToken() != 2 || root.GetInfo().GetUpdateTime() == nil) {
 			return fmt.Errorf("schedule %v %v %v %v", sch, state, err, sqlErr)
 		}
 		return nil
@@ -352,10 +370,14 @@ func (p *methodProbe) schedules(ctx context.Context) error {
 	if err := check(ctx, false); err != nil {
 		return err
 	}
-	patch:=&s.PatchScheduleRequest{NamespaceId:p.ns,FrontendRequest:&wf.PatchScheduleRequest{Namespace:ns,ScheduleId:id,RequestId:uuid.NewString(),Patch:&schedule.SchedulePatch{Pause:"audit pause"}}}
-	for range 2{
-		if _,err:=c.PatchSchedule(ctx,patch);err!=nil{return fmt.Errorf("pause patch %w",err)}
-		if err:=check(ctx,true);err!=nil{return err}
+	patch := &s.PatchScheduleRequest{NamespaceId: p.ns, FrontendRequest: &wf.PatchScheduleRequest{Namespace: ns, ScheduleId: id, RequestId: uuid.NewString(), Patch: &schedule.SchedulePatch{Pause: "audit pause"}}}
+	for range 2 {
+		if _, err := c.PatchSchedule(ctx, patch); err != nil {
+			return fmt.Errorf("pause patch %w", err)
+		}
+		if err := check(ctx, true); err != nil {
+			return err
+		}
 	}
 	p.recoveries = append(p.recoveries, func(ctx context.Context) error {
 		if err := check(ctx, true); err != nil {

@@ -428,3 +428,44 @@ fn standalone_visibility_fences_open_task_after_close() {
         r#""Terminated""#
     );
 }
+
+#[test]
+fn paused_delayed_start_fences_old_dispatch_and_anchors_pickup_to_resume() {
+    for resume in [30, 90] {
+        let (mut state, shard) = activity_state();
+        let request = StartActivityExecutionRequest {
+            request_id: "delayed".into(),
+            request_eager_execution: true,
+            start_delay: Some(to_proto_duration(Duration::MINUTE)),
+            schedule_to_start_timeout: Some(to_proto_duration(Duration::from_secs(5))),
+            ..Default::default()
+        };
+        assert!(state.create_standalone(request).unwrap().is_none());
+        assert!(!state.insert_tasks().contains_key(&Category::TRANSFER));
+        let due = NOW + chrono::Duration::minutes(1);
+        assert!(state.standalone_dispatch_due(due).is_err());
+        let token = Token::default();
+        state
+            .apply_standalone(&token, Update::Pause(Default::default()))
+            .unwrap();
+        assert!(!state.standalone_valid(1).unwrap());
+        shard.seconds.store(resume, Ordering::SeqCst);
+        assert!(!state.standalone_dispatch_due(due).unwrap());
+        state
+            .apply_standalone(&token, Update::Unpause(Default::default()))
+            .unwrap();
+        assert!(!state.standalone_valid(1).unwrap());
+        assert!(state.standalone_valid(3).unwrap());
+        assert_eq!(
+            state.insert_tasks().contains_key(&Category::TRANSFER),
+            resume > 60
+        );
+        let dispatch = resume.max(60);
+        shard.seconds.store(dispatch, Ordering::SeqCst);
+        assert_eq!(state.standalone_dispatch_due(due).unwrap(), resume < 60);
+        assert!(!state.expire_standalone(state.now()).unwrap());
+        shard.seconds.store(dispatch + 5, Ordering::SeqCst);
+        assert!(state.expire_standalone(state.now()).unwrap());
+        assert!(!state.standalone_valid(3).unwrap());
+    }
+}

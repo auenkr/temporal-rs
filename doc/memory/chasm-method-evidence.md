@@ -1,11 +1,37 @@
 # Direct CHASM method evidence
 
-This follow-up covers the 22 rows without a prior citation in the
-[core service audit](core-parity.md). The production baseline remains
+The original follow-up covers the 22 rows without a prior citation in the
+[core service audit](core-parity.md). The original production baseline was
 `52050a59d6000f02494306739e541dd0c78eb695` and the Go submodule is
 `6f1263af4e13f70502187053004d4680d582e043`.
 
-## Results
+## Strict parity after the fixes
+
+[53150187400](https://github.com/auenkr/temporal-rs/actions/runs/53150187400)
+on `281eb73cf39b3fe5a59ac47116d789bb0d5667a7` passed all **22 direct
+successes**, including the prior 17 controls. There were no rejection-only,
+blocked or divergent methods in this fixture. Each owner passed seven recovery
+checks. The 13 existing standalone retry tests passed. The [artifact](https://github.com/auenkr/temporal-rs/actions/runs/53150187400/artifacts/18405554262)
+supplied the [Go trace](core-parity/chasm-fixed/go.jsonl),
+[Rust trace](core-parity/chasm-fixed/rust.jsonl) and [status sets](core-parity/chasm-fixed/methods.tsv).
+The current comparator requires OK for every method and identical expected
+error sets for both owners. The previous traces remain under `core-parity/chasm`.
+
+| Former difference | Checks now required from both owners |
+|---|---|
+| StartActivityExecution | One-hour delay, execution time, next delivery and no retry interval across restart. A second three-second delay reaches a real queue poll no earlier than requested and completes. |
+| PauseActivityExecution | Pause the unpolled first dispatch, observe paused attempt one and no next delivery before and after restart. Preserve retry pause coverage. |
+| UpdateActivityExecutionOptions | Change the queue and then set a 20-second heartbeat timeout on a paused retry. Verify the returned timeout and persisted value after reset and restart. |
+| PatchSchedule | Replay the same pause request. Verify notes, paused state, update time and conflict token 2 in SQL, including after restart. |
+| DescribeSchedule | Read an independent active schedule, delete it, then require FailedPrecondition and exactly `schedule closed`. |
+
+The new patch path supports isolated pause. Immediate triggers retain the
+existing feature guard. This evidence does not cover arbitrary patches,
+running-attempt option edits, or mixed-owner recovery. The runtime changes
+are limited to the CHASM scheduler and standalone activity paths. The public
+Frontend and classic scheduler are unchanged.
+
+## Original results before fixes
 
 [Run 53149038829](https://github.com/auenkr/temporal-rs/actions/runs/53149038829)
 at `94e86f37adc1b90de5f58c2c7f9503067c9a276a` passed the differential gate.
@@ -31,7 +57,7 @@ with digest `sha256:1fd0f9b571b219829dd90eef38cb2fa6da85662a99bda1dced962c12d490
 
 ## Reproduction
 
-Run [CHASM method evidence](../../.github/workflows/chasm-methods.yml)
+For the original divergence gate use revision `3a963264f`. For strict parity run [CHASM method evidence](../../.github/workflows/chasm-methods.yml)
 on the tested branch in GitHub Actions. Manual dispatch requires the workflow
 to be registered on the default branch. The runner adds the
 [scenario](../../evals/core-parity/chasm.go.inc) to the eval harness and
@@ -81,8 +107,8 @@ ID and the corresponding public request where applicable.
 
 Inspect Rust History `src/engine/standalone.rs` for start restrictions,
 `src/workflow/mutable_state/standalone.rs` for retry-only pause and
-`src/engine/scheduler.rs` for closed schedule lookup. The static dispatch
-entry for PatchSchedule is behind `eval-scheduler-chain` in
+`src/engine/scheduler.rs` for closed schedule lookup. The original static dispatch
+entry for PatchSchedule was behind `eval-scheduler-chain` in
 `src/handler/scheduler.rs`. The default-build response is the relevant
 result here. The fixture does not enable that feature.
 

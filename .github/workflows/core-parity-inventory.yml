@@ -1,6 +1,8 @@
 name: Core parity inventory
 on:
   workflow_dispatch:
+  push:
+    branches: [t3/chasm-method-parity]
 permissions:
   contents: read
 jobs:
@@ -19,9 +21,9 @@ jobs:
       - run: python3 evals/core-parity/audit.py inventory
       - run: |
           cmp inventory/rpc.tsv doc/memory/core-parity/rpc.tsv
-          cp doc/memory/core-parity/chasm/*.jsonl inventory/
+          cp doc/memory/core-parity/chasm-fixed/*.jsonl inventory/
           python3 evals/core-parity/check_chasm.py inventory
-          cmp inventory/methods.tsv doc/memory/core-parity/chasm/methods.tsv
+          cmp inventory/methods.tsv doc/memory/core-parity/chasm-fixed/methods.tsv
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -29,3 +31,24 @@ jobs:
           path: inventory
           if-no-files-found: error
           retention-days: 30
+
+  delayed-start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test --locked -p temporal-history --lib paused_delayed_start_fences_old_dispatch_and_anchors_pickup_to_resume | tee "$RUNNER_TEMP/delayed"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/delayed"

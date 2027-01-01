@@ -123,8 +123,12 @@ impl WorkflowApi {
                     return pointer.release();
                 }
                 if let Operation::Update(request) = op {
-                    if sentinel && matches!(request, temporal_chasm::scheduler::Change::Pause { .. }) {
-                        return Err(Error::unavailable("schedule is a sentinel; please retry after sentinel expires"));
+                    if sentinel
+                        && matches!(request, temporal_chasm::scheduler::Change::Pause { .. })
+                    {
+                        return Err(Error::unavailable(
+                            "schedule is a sentinel; please retry after sentinel expires",
+                        ));
                     }
                     if sentinel {
                         return Err(Error::not_found(format!(
