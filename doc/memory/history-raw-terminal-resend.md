@@ -475,3 +475,46 @@ uses the existing task-history validation and the same forced delivery,
 previous owner, namespace membership, no-current-owner and passive creation
 guards as the terminated root. Longer histories and linked runs remain
 outside this exception. No shared reader checkpoint code changed.
+
+## Delayed completed activity history and binary results
+
+[Focused run 53067140253](https://github.com/auenkr/temporal-rs/actions/runs/53067140253)
+at `6047d8c18` passed all eight combinations. Under `unequal_readiness`,
+select `low-bootstrap-completed-activity-2to4` for Go → Go and Rust → Go,
+`low-bootstrap-rust-completed-activity-2to4` for Go → Rust or
+`low-bootstrap-rust-pair-completed-activity-2to4` for Rust → Rust. Replace
+`2to4` with `4to2` for contraction.
+
+A real worker schedules an activity, polls it, responds with a binary result,
+then completes the next workflow task with a distinct binary result. Each
+payload carries binary/plain metadata, NUL, non-UTF-8 bytes and the run ID.
+All jobs observed schedule 5, activity start 6, result 7 and workflow close
+11. The relay checks contiguous withheld HIGH events through the LOW tip
+without assuming a batch count. It also suppresses activity sync for this
+fixture workflow. The receiver is absent before release even while the
+independent HIGH marker and three sibling readers have progressed.
+
+Rust validates workflow-task completion → activity schedule → activity
+start → activity completion → new workflow-task schedule using the recorded
+IDs. The activity start may share its completion batch. Require the number
+of closed activities to match the snapshot counter. Existing version,
+source, ownership, branch, and unlinked root checks still apply. Live
+coverage uses one successful first-attempt activity, with no pending work,
+retry, parallel activity, child, timer or continuation.
+
+| Mapping | Sender → receiver | LOW target | Durable minimum | Reconnected |
+| --- | --- | ---: | ---: | ---: |
+| 2→4 | Go → Go | 3145877 | 3145894 | 3145894 |
+| 2→4 | Rust → Go | 3145857 | 3145874 | 3145874 |
+| 2→4 | Go → Rust | 4194351 | 4194368 | 4194368 |
+| 2→4 | Rust → Rust | 3145837 | 3145854 | 3145854 |
+| 4→2 | Go → Go | 3145853 | 3145862 | 3145866 |
+| 4→2 | Rust → Go | 3145787 | 3145796 | 3145796 |
+| 4→2 | Go → Rust | 4194351 | 4194360 | 4194364 |
+| 4→2 | Rust → Rust | 3145787 | 3145796 | 3145796 |
+
+Every receiver returned exact source history, Completed status, next event
+12 and the original version tip. There were no pending activity rows.
+Two direct duplicate deliveries left persisted rows unchanged, including
+after reuse of the workflow ID by a newer current run. Stale coverage was
+rejected and all four mapped readers covered their targets on reconnect.
