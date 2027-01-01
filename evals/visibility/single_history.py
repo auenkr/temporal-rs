@@ -122,10 +122,12 @@ def go_config(db, index, phase):
 
 
 @contextmanager
-def services(config, log, *names):
+def services(config, log, *names, gate=None):
     args = [arg for name in names for arg in ('--service', name)]
-    proc = subprocess.Popen([tmp / 'visibility-go-server', '--config-file', config, '--allow-no-auth',
-                             'start', *args], stdout=log, stderr=subprocess.STDOUT)
+    binary = 'visibility-companions' if gate else 'visibility-go-server'
+    env = dict(os.environ, VISIBILITY_GATE=str(gate)) if gate else None
+    proc = subprocess.Popen([tmp / binary, '--config-file', config, '--allow-no-auth',
+                             'start', *args], env=env, stdout=log, stderr=subprocess.STDOUT)
     try:
         yield proc
     finally:
@@ -145,13 +147,15 @@ def merge_env(db, phase):
     if db.startswith('partial_'):
         env.update(PARTIAL_PATH=str(results / db), PARTIAL_TASKS=json.dumps(failures),
                    PARTIAL_START='0' if phase == 'redrive' else '1')
+    if db.startswith('partial_active_'):
+        env['ACTIVE_JOB'] = '1'
     return env
 
 
 def go_owner(db, index, phase, log, previous, expected):
     config = go_config(db, index, phase)
     admin = phase in ('redrive', 'remaining') and db.startswith(('admin_', 'partial_'))
-    names = ['history', 'matching', 'frontend', 'worker'] if admin else ['history']
+    names = ['history', 'matching', 'frontend', 'worker'] if admin and not db.startswith('partial_active_') else ['history']
     with services(config, log, *names) as proc:
         redriven = False
         deadline = time.monotonic() + 125
@@ -201,7 +205,8 @@ def run(language, index, phase, expected, handoff=None):
             companion = nullcontext()
             if phase in ('redrive', 'remaining') and db.startswith(('admin_', 'partial_')):
                 env.update(merge_env(db, phase))
-                companion = services(go_config(db, index, phase), log, 'matching', 'frontend', 'worker')
+                if not db.startswith('partial_active_'):
+                    companion = services(go_config(db, index, phase), log, 'matching', 'frontend', 'worker')
             with companion:
                 subprocess.run(['cargo', 'test', '--locked', '-p', 'temporal-server', '--test', 'startup',
                             'elasticsearch_service::' + test, '--', '--exact', '--nocapture'],
@@ -285,8 +290,21 @@ def replace_owner(first, second, prefix='handoff'):
     return trace
 
 
-def partial_merge(first, second):
-    db = f'partial_{first}_{second}'
+@contextmanager
+def active_companions(db, index):
+    # Keep the worker and its activity alive on separate diagnostics ports.
+    config = tmp / 'companions.yaml'
+    template = go_config(db, index, 'redrive').read_text()
+    config.write_text(template.replace('7936', '7937').replace('127.0.0.1:8000', '127.0.0.1:8001'))
+    with (results / f'{db}-companions.log').open('w') as log:
+        with services(config, log, 'matching', 'frontend', 'worker', gate=results / db) as proc:
+            yield
+            assert proc.poll() is None
+
+
+def partial_merge(first, second, active=False):
+    prefix = 'partial_active' if active else 'partial'
+    db = f'{prefix}_{first}_{second}'
     index = 'temporal_visibility_v1_eval_' + db
     clone('partial_seed', db)
     sql(db, 'TRUNCATE cluster_membership')
@@ -296,18 +314,19 @@ def partial_merge(first, second):
     assert peer['_version'] == seed[neighbor]
     es('/' + index + '/_mapping', mapping(True))
     repaired = {}
-    for owner, phase, depth in [(first, 'redrive', 1), (second, 'remaining', 0)]:
-        trace.append(run(owner, index, phase, (0, depth), db))
-        order = json.loads((results / f'{db}.json').read_text())
-        doc = order[1-depth]
-        hit = es(f'/{index}/_doc/{doc}')
-        assert hit['_version'] > failures[doc]
-        assert hit['_source']['VisibilityTaskKey'] == f"1~{hit['_version']}"
-        assert hit['_source']['WorkflowId'] == doc.split('~')[0]
-        repaired[doc] = hit
-        assert es(f'/{index}/_doc/{neighbor}') == peer
-        if depth:
-            assert not es(f'/{index}/_doc/{order[1]}', missing=True)['found']
+    with active_companions(db, index) if active else nullcontext():
+        for owner, phase, depth in [(first, 'redrive', 1), (second, 'remaining', 0)]:
+            trace.append(run(owner, index, phase, (0, depth), db))
+            order = json.loads((results / f'{db}.json').read_text())
+            doc = order[1-depth]
+            hit = es(f'/{index}/_doc/{doc}')
+            assert hit['_version'] > failures[doc]
+            assert hit['_source']['VisibilityTaskKey'] == f"1~{hit['_version']}"
+            assert hit['_source']['WorkflowId'] == doc.split('~')[0]
+            repaired[doc] = hit
+            assert es(f'/{index}/_doc/{neighbor}') == peer
+            if depth:
+                assert not es(f'/{index}/_doc/{order[1]}', missing=True)['found']
     trace.append(run(first, index, 'settled', (0, 0), db))
     for doc, hit in {neighbor: peer, **repaired}.items():
         assert es(f'/{index}/_doc/{doc}') == hit
@@ -339,5 +358,9 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder
         for first, second in [('go', 'rust'), ('rust', 'go')]:
             assert partial_merge(first, second) == baseline
         print('Bounded AdminService merge handoff parity', baseline)
+        baseline = partial_merge('go', 'go', active=True)
+        for first, second in [('go', 'rust'), ('rust', 'go')]:
+            assert partial_merge(first, second, active=True) == baseline
+        print('Active multi-batch AdminService handoff parity', baseline)
     finally:
         recorder.shutdown()
