@@ -251,3 +251,43 @@ proving their precise cause. Across both runs all 432 task deliveries and
 144 final histories passed the original exact checks. No runtime change was
 indicated. These measurements cover private PostgreSQL FIFO queues and a
 bounded pause, without a restart during the hold or a claim of permanent lag.
+
+## Controlled FIFO gap across graceful replacement
+
+[Run 53078568853](https://github.com/auenkr/temporal-rs/actions/runs/53078568853)
+passed `189dd4859` with driver `f53a408e7` on `wip/jan01-check-gap-restart`.
+Use EVALS_GAP_RESTART in the mixed description fixture with the two-partition
+config. The runner-only Go client overlay limits routing changes to fresh
+`gap-restart-` queues. Go History writes both workflows to child 1. Go
+Frontend polls the child once, then the root. Both Frontends read counts
+and histories. Neither Matching service has instrumentation. Each process
+exits before its replacement starts.
+
+The two stored task IDs were 1 and 2 with distinct runs. Require task 2
+first, leaving task 1 pending, and keep the original token through takeover.
+Go → Go, Go → Rust, Rust → Rust and Rust → Go all produced the following
+PostgreSQL snapshots. Queue and subqueue zero ack levels matched throughout.
+
+| Stage | Lease | Durable ack | Stored count | Task rows | Both Frontends, legacy and enhanced |
+| --- | --- | --- | --- | --- | --- |
+| After task 2, before stop | 1 | 0 | 0 | 2 | 2 |
+| After replacement loads child | 2 | 0 | 2 | 2 | 2 |
+| Immediately after task 1 | 2 | 0 | 2 | 2 | Unsampled |
+| After duplicate probe and public drain | 2 | 0 | 2 | 0 | 0 |
+| Receiver stopped, before reacquisition | 2 | 100000 | 0 | 0 | Offline |
+
+Root/child hints were 0/2 before and after replacement and 0/0 after drain.
+Only the child poller appeared before shutdown. The replacement initially
+had none and the final view showed only the root poller. An eight-second
+root poll while both tokens were live returned no duplicate. Both workflows
+completed using the original tokens through opposite Frontends. All eight
+runs had first-attempt deliveries and matching five-event histories through
+both listeners with exactly one task start, task completion and workflow close.
+
+[Run 53077492749](https://github.com/auenkr/temporal-rs/actions/runs/53077492749)
+ended at public drain. The follow-up added an explicit stopped-process read
+because deletion and public convergence can precede the durable metadata
+flush. Require the flushed watermark to cover both IDs and both stored
+counts to be zero. The exact range boundary and GC timing are observations.
+This exercise covers controlled workflow routing, Go History and graceful
+sequential owners, without crash recovery or an unbounded duplicate watch.
