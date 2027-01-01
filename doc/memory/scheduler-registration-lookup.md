@@ -244,6 +244,37 @@ were rejected. This covers a paused schedule whose transfer stays live
 across the write. The interim Go process never claimed or created the
 target. The single-host limits above and disabled production guards remain.
 
+## Terminal timeout exhaustion and fenced source publication
+
+[Focused scheduler_claim_timeout_exhaustion](https://github.com/auenkr/temporal-rs/actions/runs/53162881347)
+passed both comparisons at `6b30aaea0483618daa0befc76de9099071373f13`.
+Pinned Go and the two mixed candidates followed 65 + 5 + 5 + 3 events.
+Go/Rust/Go and Rust/Go/Rust authored the first run timeout retry, workflow
+continuation and application retry. Rust handled the last timeout in both
+candidates. The continuation selected a 45-second run timeout. Attempts
+were 1 → 2 → 1 → 2; the last run scheduled its task after one second of
+backoff, never started it, and timed out at maximum attempts without a
+successor. No intermediate callback fired. One exact timeout outcome on
+the original action survived duplicate delivery, restart and Go handback.
+Missing/stale links, altered input/policy and one-page reads were rejected.
+
+The opt-in PostgreSQL fixture now locks the shard range, current scheduler
+pointer and matching execution version with FOR SHARE in the same transaction
+as initial grant insertion or rearm. The range is captured before reconstructing
+the request. Rearm checks the fresh source version, not the original grant's
+lower bound. Both scheduler-publication.txt artifacts showed shard 1 advancing
+from range 3 to 5, source versions 8 → 11 and 9 → 12, with each generation
+unchanged. Wrong range, prior record version and unrelated run probes had
+to miss before either write. These checks are not a concurrent takeover test.
+
+The locks end at publication, not target creation. Production still requires
+authenticated owner routing and restricted roles, a shared Go/Rust protocol
+and multi-generation decision keys, atomic target commit or reconciliation
+after ownership loss, deletion and ID reuse retention, and complete request
+normalization. This is a single-slot loopback Actions fixture only. No
+production registration, default behavior or lookup budget was enabled or
+expanded.
+
 ## Timeout retry receipts and original grant binding
 
 [Focused timeout traversal](https://github.com/auenkr/temporal-rs/actions/runs/53153348373)
