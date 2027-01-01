@@ -741,3 +741,40 @@ and ambiguous transactions need a branch-aware verifier before use. No
 claim is made for evidence absent from both scans, changes reverted between
 observations or writes after the last scan. Keep ownership and storage
 quiescent. Stock Go supplies no fence or enforcement of this decision.
+
+## Live preflight with forked exact-run histories
+
+[Focused Actions run 53153370370](https://github.com/auenkr/temporal-rs/actions/runs/53153370370)
+passed at `5e2614606c5cd4d25e394607876f58b0922b3ade` against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043`. The runner formatted live.rs
+before building it. The follow-up copies the tested file (Git blob
+`ed8f53e1e01267f69231ba03888733edd8be1714`). This supersedes the previous
+unbranched-only limitation of --live. The invocation and export mode are unchanged.
+
+Select the exact execution's current version-history token. For a fork its
+tree UUID can differ from the run UUID. Verify each referenced branch's
+history_tree record, including agreement with the ancestor prefix and any
+legacy token. Require distinct branch IDs and contiguous, ordered half-open
+ranges starting at 1. Read only nodes belonging to each range, rejecting
+duplicate node transactions, gaps and batches spanning boundaries. Exclude
+parent tails. Compare the resulting events to all version ranges and the
+archive, and compare the raw lineage records across both SQL observations.
+
+With active History stopped, the fixture copied nodes into a synthetic tree
+with root [1,5), intermediate [5,7) and two leaves [7,8). Parent tails
+remained in storage. Go ReadHistoryBranch with page size one returned all
+seven events in nine pages for each sibling, differing only in termination
+reason. Rust verified each matching three-part archive alongside the
+one-part companion. It refused the wrong sibling's archive, missing ancestor
+metadata, a repeated branch, a range gap, conflicting lineage, a missing
+ancestor node and a stale ancestor version. After fixture restoration the
+original export check passed, both Frontends read the companion and exchanged
+both version 11 cursors, and no recovery PUT occurred.
+
+This exercises persisted synthetic branches, not a live reset operation.
+The verifier conservatively rejects legacy omissions of begin IDs, absent
+branch info, inconsistent metadata or multiple candidate node transactions.
+It does not choose a winner or repair history. The owner must remain stopped
+and storage quiescent. Two snapshots cannot fence concurrent writers or
+guarantee an atomic handoff. The fixture alone creates and removes synthetic
+rows in disposable PostgreSQL. Scanner deletion and stock Go are unchanged.

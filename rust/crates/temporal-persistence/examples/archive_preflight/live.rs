@@ -9,7 +9,8 @@ use temporal_proto::temporal::api::{enums::v1::WorkflowExecutionStatus, history:
 use temporal_proto::temporal::server::api::{
     enums::v1::WorkflowExecutionState as State,
     persistence::v1::{
-        ArchivalTaskInfo, HistoryBranch, HistoryTreeInfo, WorkflowExecutionInfo, WorkflowExecutionState,
+        ArchivalTaskInfo, HistoryBranch, HistoryTreeInfo, WorkflowExecutionInfo,
+        WorkflowExecutionState,
     },
 };
 use uuid::Uuid;
@@ -51,13 +52,19 @@ async fn reconstruct(
         let bytes = sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT data FROM history_tree WHERE shard_id=$1 AND tree_id=$2 AND branch_id=$3
              AND lower(data_encoding)='proto3'",
-        ).bind(shard).bind(tree.as_bytes().as_slice()).bind(bid.as_bytes().as_slice())
-            .fetch_optional(&mut *db).await?.ok_or("missing branch metadata")?;
+        )
+        .bind(shard)
+        .bind(tree.as_bytes().as_slice())
+        .bind(bid.as_bytes().as_slice())
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or("missing branch metadata")?;
         let meta = HistoryTreeInfo::decode(bytes.as_slice())?;
         let stored = meta.branch_info.ok_or("missing branch info")?;
         #[allow(deprecated)]
         let legacy = meta.branch_token;
-        if stored.tree_id != branch.tree_id || &stored.branch_id != id
+        if stored.tree_id != branch.tree_id
+            || &stored.branch_id != id
             || stored.ancestors != branch.ancestors[..index]
             || (!legacy.is_empty() && HistoryBranch::decode(&legacy[..])? != stored)
         {
@@ -70,14 +77,30 @@ async fn reconstruct(
                 "SELECT node_id,data_encoding,data,count(*) OVER (PARTITION BY node_id)
                  FROM history_node WHERE shard_id=$1 AND tree_id=$2 AND branch_id=$3
                  AND node_id>$4 AND node_id<$5 ORDER BY node_id,txn_id LIMIT 1",
-            ).bind(shard).bind(tree.as_bytes().as_slice()).bind(bid.as_bytes().as_slice())
-                .bind(previous).bind(end).fetch_optional(&mut *db).await?;
-            let Some((node, encoding, data, copies)) = page else { break };
-            if node != history.events.len() as i64 + 1 || copies != 1 || !encoding.eq_ignore_ascii_case("proto3") {
+            )
+            .bind(shard)
+            .bind(tree.as_bytes().as_slice())
+            .bind(bid.as_bytes().as_slice())
+            .bind(previous)
+            .bind(end)
+            .fetch_optional(&mut *db)
+            .await?;
+            let Some((node, encoding, data, copies)) = page else {
+                break;
+            };
+            if node != history.events.len() as i64 + 1
+                || copies != 1
+                || !encoding.eq_ignore_ascii_case("proto3")
+            {
                 return Err("missing or ambiguous history node".into());
             }
             let batch = deserialize_events(&DataBlob::proto3(data))?;
-            if batch.is_empty() || batch.iter().enumerate().any(|(i,e)| e.event_id != node + i as i64 || e.event_id >= end) {
+            if batch.is_empty()
+                || batch
+                    .iter()
+                    .enumerate()
+                    .any(|(i, e)| e.event_id != node + i as i64 || e.event_id >= end)
+            {
                 return Err("batch crosses branch boundary or has a gap".into());
             }
             history.events.extend(batch);
