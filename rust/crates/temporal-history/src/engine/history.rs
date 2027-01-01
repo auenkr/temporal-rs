@@ -216,11 +216,17 @@ impl WorkflowApi {
                 page_size: req.maximum_page_size.clamp(1, 1000),
                 next_page_token: Vec::new(),
             };
+            // Pinned Go fetchGapEvents appends one full page when a run closes
+            // during ordinary pagination. A fresh read can see the later close.
+            let closed_during_paging = !req.wait_new_event
+                && !req.next_page_token.is_empty()
+                && token.is_workflow_running
+                && !running;
+            let manager = &shard.services().execution_manager;
             loop {
-                let manager = &shard.services().execution_manager;
-                let page = manager.read_history_branch(&read).await?;
+                let page = manager.read_full_page_events(&mut read).await?;
                 events.extend(page.history_events);
-                if page.next_page_token.is_empty() {
+                if closed_during_paging || page.next_page_token.is_empty() {
                     break;
                 }
                 read.next_page_token = page.next_page_token;

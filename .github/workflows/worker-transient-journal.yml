@@ -2,6 +2,30 @@ name: Transient Worker journal recovery
 on:
   workflow_dispatch:
     inputs:
+      growing_history:
+        type: boolean
+        description: Compare running snapshots and fresh reads after cancellation during History and Frontend handoff
+        default: false
+      lost_history_page:
+        type: boolean
+        description: Lose a successful cancellation page and retry after History and Frontend swaps
+        default: false
+      swap_history:
+        type: boolean
+        description: Gracefully replace History before each Frontend handoff, starting on Go unless rust_history is enabled
+        default: false
+      rust_history:
+        type: boolean
+        description: Start on Rust History for both oversized cross-Frontend handoffs
+        default: false
+      cross_frontend_history:
+        type: boolean
+        description: Resume each interrupted original-run History token on the other Frontend
+        default: false
+      paged_history:
+        type: boolean
+        description: Interrupt a continuation read on both Frontends with ambiguous evidence
+        default: false
       ambiguous_evidence:
         type: boolean
         description: Compare both Frontends with competing cancellation, ID reuse and a synthetic History outage
@@ -44,8 +68,14 @@ jobs:
       RUNTIME_JOURNAL: 'true'
       JOURNAL_CASE: disabled
       RECOVERY: ${{ matrix.recovery }}
-      AMBIGUOUS: ${{ inputs.ambiguous_evidence && matrix.bytes == 1048577 }}
-      COMPARE_FRONTENDS: ${{ (inputs.compare_frontends || inputs.ambiguous_evidence) && matrix.bytes == 1048577 }}
+      GROWING_HISTORY: ${{ inputs.growing_history && matrix.bytes == 1048577 }}
+      LOST_HISTORY_PAGE: ${{ (inputs.lost_history_page || inputs.growing_history) && matrix.bytes == 1048577 }}
+      SWAP_HISTORY: ${{ (inputs.swap_history || inputs.lost_history_page || inputs.growing_history) && matrix.bytes == 1048577 }}
+      HISTORY_ARM: ${{ inputs.rust_history && matrix.bytes == 1048577 && 'grgr' || 'gggr' }}
+      CROSS_FRONTEND: ${{ (inputs.cross_frontend_history || inputs.rust_history || inputs.swap_history || inputs.lost_history_page || inputs.growing_history) && matrix.bytes == 1048577 }}
+      PAGED_HISTORY: ${{ (inputs.paged_history || inputs.cross_frontend_history || inputs.rust_history || inputs.swap_history || inputs.lost_history_page || inputs.growing_history) && matrix.bytes == 1048577 }}
+      AMBIGUOUS: ${{ (inputs.ambiguous_evidence || inputs.paged_history || inputs.cross_frontend_history || inputs.rust_history || inputs.swap_history || inputs.lost_history_page || inputs.growing_history) && matrix.bytes == 1048577 }}
+      COMPARE_FRONTENDS: ${{ (inputs.compare_frontends || inputs.ambiguous_evidence || inputs.paged_history || inputs.cross_frontend_history || inputs.rust_history || inputs.swap_history || inputs.lost_history_page || inputs.growing_history) && matrix.bytes == 1048577 }}
       CHECKPOINT_BYTES: ${{ matrix.bytes }}
       OUTAGE: ${{ matrix.scenario }}
       CANARY_BATCH_MEMBERSHIP: 'true'
@@ -80,7 +110,11 @@ jobs:
           persist-credentials: false
       - name: Configure page and target outages with strict SDK assertions
         run: |
-          if [[ "$AMBIGUOUS" == true ]]; then
+          if [[ "$GROWING_HISTORY" == true ]]; then
+            python3 evals/worker/testdata/checkpoint_growth.py
+          elif [[ "$CROSS_FRONTEND" == true ]]; then
+            python3 evals/worker/testdata/checkpoint_cross.py
+          elif [[ "$AMBIGUOUS" == true ]]; then
             python3 evals/worker/testdata/checkpoint_ambiguity.py
           elif [[ "$COMPARE_FRONTENDS" == true ]]; then
             python3 evals/worker/testdata/checkpoint_status.py
@@ -124,6 +158,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           git diff --exit-code -- .
+          if [[ "$GROWING_HISTORY" == true ]]; then rustfmt --check --edition 2024 crates/temporal-history/src/engine/history.rs; fi
           rustfmt --check --edition 2024 crates/temporal-worker/src/batcher/activity.rs
           if [[ -n "$CHECKPOINT_BYTES" ]]; then
             (cd .. && python3 "$RUNNER_TEMP/current-evals/worker/testdata/checkpoint_probe.py")
@@ -140,7 +175,7 @@ jobs:
         run: |
           hostname > "$RESULTS/hostname.txt"
           failed=0
-          for arm in gggr; do
+          for arm in "$HISTORY_ARM"; do
             echo "::group::batch $arm"
             sha256sum -c results/binaries.sha256
             bash evals/scripts/setup-postgres.sh "canary_$arm" "canary_visibility_$arm"
@@ -176,6 +211,8 @@ jobs:
           if [[ "$COMPARE_FRONTENDS" == true ]]; then
             checker=checkpoint_reconcile.py
             if [[ "$AMBIGUOUS" == true ]]; then checker=checkpoint_evidence.py; fi
+            if [[ "$CROSS_FRONTEND" == true ]]; then checker=checkpoint_cross_checks.py; fi
+            if [[ "$GROWING_HISTORY" == true ]]; then checker=checkpoint_growth_checks.py; fi
             python3 "$RUNNER_TEMP/current-evals/worker/testdata/$checker" | tee results/size.txt
             test ! -s results/format.patch
             exit 0
@@ -187,7 +224,7 @@ jobs:
           fi
           python3 evals/scripts/check-batch-cancel.py "$RESULTS" | tee "$RESULTS/summary.txt" || failed=1
           counts='executions=14 current=14 histories=14 visibility=14 canceled=11 completed=3'
-          for arm in gggr; do
+          for arm in "$HISTORY_ARM"; do
             grep -Fx "$arm SQL verified $counts" "$RESULTS/sql-$arm.txt" || failed=1
           done
           test ! -s "$RESULTS/format.patch"

@@ -6,7 +6,9 @@ import re
 import uuid
 
 root = Path(os.environ['RESULTS'])
-arm = root / 'gggr'
+history_arm = os.environ.get('HISTORY_ARM', 'gggr')
+assert history_arm in ('gggr', 'grgr')
+arm = root / history_arm
 size = int(os.environ['CHECKPOINT_BYTES'])
 phase = os.environ['OUTAGE']
 log, = arm.glob('*-worker-rust.log')
