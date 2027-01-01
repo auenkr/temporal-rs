@@ -161,6 +161,8 @@ def merge_env(db, phase):
         env['LIVE_UPSERT'] = '1'
     if db.startswith(('partial_active_delete_lost_close_', 'partial_active_delete_lost_live_')):
         env['UPDATE_INDEX'] = 'temporal_visibility_v1_eval_' + db
+    if db.startswith('partial_active_delete_lost_live_remove_'):
+        env['REMOVE_FIELD'] = '1'
     return env
 
 
@@ -242,6 +244,8 @@ def run(language, index, phase, expected, handoff=None):
                 expected_items.append((order[0], 200, None))
                 if db.startswith('partial_active_delete_lost_live_'):
                     expected_items.append((order[0], 200, None))
+                if db.startswith('partial_active_delete_lost_live_remove_'):
+                    expected_items.append((order[0], 200, None))
             assert sorted(fixture_items()) == sorted(expected_items), fixture_items()
         return phase, pending, dlq
     if phase.endswith('settled'):
@@ -308,6 +312,29 @@ def replace_owner(first, second, prefix='handoff'):
 
 
 @contextmanager
+def rust_frontend(index):
+    # The read-only Rust gRPC handler uses the same namespace ID and isolated index.
+    directory = results / index
+    directory.mkdir()
+    env = dict(os.environ, NODE_RESULTS=str(directory), REMOVAL_INDEX=index,
+               HISTORY_FRONTEND='1', RUST_MIN_STACK='16777216')
+    with (directory / 'frontend.log').open('w') as log:
+        proc = subprocess.Popen(['cargo', 'test', '--locked', '-p', 'temporal-frontend', '--lib',
+                                 'workflow_handler::tests::elasticsearch_frontend::serve_visibility',
+                                 '--', '--exact', '--nocapture'], cwd='rust', env=env,
+                                stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 90
+            while not (directory / 'frontend.addr').exists():
+                assert proc.poll() is None and time.monotonic() < deadline, log.name
+                time.sleep(.2)
+            yield
+        finally:
+            (directory / 'frontend.stop').touch()
+            assert proc.wait(30) == 0, log.name
+
+
+@contextmanager
 def active_companions(db, index):
     # Keep the worker and its activity alive on separate diagnostics ports.
     config = tmp / 'companions.yaml'
@@ -335,9 +362,12 @@ def audit_inserts(db, repaired, prior):
                 WHERE position(convert_to('{run_id}', 'UTF8') IN data)>0 ORDER BY task_id""").splitlines()
             types = [int(subprocess.check_output([tmp / 'visibility-redrive', 'task-type', blob])) for blob in blobs]
             if live:
-                assert types == [19, 20, 19], types
-                upsert = json.loads((results / f'{db}.upsert.json').read_text())
-                assert rows == [expected[0], str(upsert['_version']), expected[1]], rows
+                stages = ['upsert']
+                if db.startswith('partial_active_delete_lost_live_remove_'):
+                    stages.append('removed')
+                assert types == [19] + [20] * len(stages) + [19], types
+                versions = [str(json.loads((results / f'{db}.{stage}.json').read_text())['_version']) for stage in stages]
+                assert rows == [expected[0], *versions, expected[1]], rows
             else:
                 assert types == [19, 21, 19], types
                 assert rows[:2] == expected and int(rows[2]) > int(rows[1]), rows
@@ -347,7 +377,7 @@ def audit_inserts(db, repaired, prior):
     print(db, 'committed repairs', {doc: hit['_version'] for doc, hit in repaired.items()})
 
 
-def partial_merge(first, second, active=False, before_delete=False, lose_add=False, close=False, live=False):
+def partial_merge(first, second, active=False, before_delete=False, lose_add=False, close=False, live=False, remove=False):
     prefix = 'partial_active' if active else 'partial'
     if before_delete:
         assert active
@@ -361,6 +391,9 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
     if live:
         assert lose_add and not close
         prefix += '_live'
+    if remove:
+        assert live
+        prefix += '_remove'
     db = f'{prefix}_{first}_{second}'
     index = 'temporal_visibility_v1_eval_' + db
     clone('partial_seed', db)
@@ -382,7 +415,8 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
     es('/' + index + '/_mapping', mapping(True))
     repaired = {}
     prior = {}
-    with active_companions(db, index):
+    reader = rust_frontend(index) if remove else nullcontext()
+    with reader, active_companions(db, index):
         for owner, phase, depth in [(first, 'redrive', 1), (second, 'remaining', 0)]:
             expected_depth = 2 if before_delete and phase == 'redrive' else depth
             trace.append(run(owner, index, phase, (0, expected_depth), db))
@@ -412,7 +446,16 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
                     assert original['_version'] < upsert['_version'] < updated['_version']
                     assert upsert['_source']['VisibilityTaskKey'] == f"1~{upsert['_version']}"
                     assert 'TemporalChangeVersion' not in original['_source']
-                    for snapshot in (upsert, updated):
+                    snapshots = [upsert, updated]
+                    if remove:
+                        cleared = json.loads((results / f'{db}.removed.json').read_text())
+                        assert upsert['_version'] < cleared['_version'] < updated['_version']
+                        assert cleared['_source']['VisibilityTaskKey'] == f"1~{cleared['_version']}"
+                        assert upsert['_source']['TemporalScheduledById'] == 'previous-schedule'
+                        for snapshot in (cleared, updated):
+                            assert 'TemporalScheduledById' not in snapshot['_source']
+                        snapshots.append(cleared)
+                    for snapshot in snapshots:
                         assert snapshot['_source']['ExecutionStatus'] == 'Running'
                         assert snapshot['_source']['TemporalChangeVersion'] == ['handoff-2', 'routing-7']
                     subprocess.run([tmp / 'visibility-redrive', 'query', index, replay], check=True)
@@ -498,5 +541,10 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 19201), Recorder) as recorder
         for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
             assert partial_merge(first, second, **live_case) == baseline
         print('Live upsert before lost AddTasks retry parity', baseline)
+        removal_case = dict(live_case, remove=True)
+        baseline = partial_merge('go', 'go', **removal_case)
+        for first, second in [('go', 'rust'), ('rust', 'go'), ('rust', 'rust')]:
+            assert partial_merge(first, second, **removal_case) == baseline
+        print('Search attribute removal before lost AddTasks retry parity', baseline)
     finally:
         recorder.shutdown()
