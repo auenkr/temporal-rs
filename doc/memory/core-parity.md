@@ -20,7 +20,7 @@ The [full artifact](https://github.com/auenkr/temporal-rs/actions/runs/531463448
 has digest `sha256:c1a8a7821d84aaa84803af1b0e3f8f8648eb9be9c9634aecaa43e97cc833f054`
 and 30-day retention. The checked-in tables survive artifact expiry.
 These are static jobs. They start no processes from the project and run no
-mixed-service tests. All behavior below comes from earlier named revisions.
+mixed-service tests. The CHASM follow-up below adds runtime evidence to the original ledger.
 
 Use the manual [Core parity inventory workflow](../../.github/workflows/core-parity-inventory.yml)
 on a ref containing the workflow once GitHub has registered it on the
@@ -74,12 +74,14 @@ History-hosted CHASM RPC**, independent of starting the Worker process.
 | SchedulerService | 9 methods, `handler/scheduler.rs` | [52278187811 and 52278192097](history-seven-routes-212820d07.md) update and matching times. |
 | WorkerService | 1 method, `handler/worker_group.rs` | [52278145539](history-seven-routes-212820d07.md) durable heartbeat on both History owners. |
 
-The ledger maps 320 methods to historical reports. The 22 unmapped rows
-are nine Activity, two Concurrency, four NexusOperation and seven Scheduler
-methods. This is a backlog for reviewing evidence, not a count of failed
-tests. The 320 include 44 Matching status references, 190 Frontend outcomes,
-79 History rows of varying strength and seven CHASM fixture references.
-No combined behavioral pass on this base is claimed.
+The original ledger mapped 320 methods to historical reports, including
+44 Matching status references, 190 Frontend outcomes, 79 History rows of
+varying strength and seven CHASM fixture references. The
+[CHASM follow-up](chasm-method-evidence.md) in run 53149038829 covers the
+remaining nine Activity, two Concurrency, four NexusOperation and seven
+Scheduler methods. It found 17 direct successes and five confirmed
+divergences, including a feature-gated PatchSchedule dispatch site.
+All 342 rows now have citations. This does not establish combined parity.
 
 ## Worker subsystem matrix
 
@@ -151,8 +153,8 @@ or binding path is a review destination, never evidence of a live queue.
    Go-limited Frontend results, including TriggerWorkflowRule and
    ResendReplicationTasks. They are not missing Rust implementations.
 5. **Evidence gaps.** Recheck positive, negative, persisted-state and owner
-   identity assertions on one integrated revision. Start with the 22 unmapped
-   rows, three History rejection-only entries and shared queue dependencies.
+   identity assertions on one integrated revision. Start with the five confirmed CHASM
+   divergences, three History rejection-only entries and shared queue dependencies.
    Retain independent internal-listener, HTTP, archival, Matching partition
    and failover tests. No aggregate migration percentage follows from these
    heterogeneous results.

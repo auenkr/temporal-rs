@@ -35,12 +35,12 @@ import (
 )
 
 type methodProbe struct {
-	env           *Env
-	owner, ns string
-	conn          *grpc.ClientConn
-	trace         *json.Encoder
-	phase         string
-	recoveries    []func(context.Context) error
+	env        *Env
+	owner, ns  string
+	conn       *grpc.ClientConn
+	trace      *json.Encoder
+	phase      string
+	recoveries []func(context.Context) error
 }
 
 func CHASMMethods(owner string) Scenario {
@@ -162,24 +162,34 @@ func (p *methodProbe) activities(ctx context.Context) error {
 	start.FrontendRequest.TaskQueue.Name = id
 	start.FrontendRequest.RequestId = uuid.NewString()
 	start.FrontendRequest.RequestEagerExecution = true
-	start.FrontendRequest.RetryPolicy = &common.RetryPolicy{InitialInterval:durationpb.New(time.Minute),MaximumInterval:durationpb.New(time.Minute),BackoffCoefficient:2,MaximumAttempts:2}
-	retry,err:=c.StartActivityExecution(ctx,start)
-	run=retry.GetFrontendResponse().GetRunId()
-	task:=retry.GetFrontendResponse().GetEagerActivityTask()
-	if err!=nil||run==""||len(task.GetTaskToken())==0||task.GetAttempt()!=1{return fmt.Errorf("eager start %v %v",retry,err)}
-	cause:=&failure.Failure{Message:"retry me",FailureInfo:&failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo:&failure.ApplicationFailureInfo{Type:"Transient"}}}
-	_,err=p.env.Client.WorkflowService().RespondActivityTaskFailed(ctx,&wf.RespondActivityTaskFailedRequest{Namespace:ns,TaskToken:task.TaskToken,Identity:"probe",Failure:cause})
-	if err!=nil{return fmt.Errorf("retry failure %w",err)}
+	start.FrontendRequest.RetryPolicy = &common.RetryPolicy{InitialInterval: durationpb.New(time.Minute), MaximumInterval: durationpb.New(time.Minute), BackoffCoefficient: 2, MaximumAttempts: 2}
+	retry, err := c.StartActivityExecution(ctx, start)
+	run = retry.GetFrontendResponse().GetRunId()
+	task := retry.GetFrontendResponse().GetEagerActivityTask()
+	if err != nil || run == "" || len(task.GetTaskToken()) == 0 || task.GetAttempt() != 1 {
+		return fmt.Errorf("eager start %v %v", retry, err)
+	}
+	cause := &failure.Failure{Message: "retry me", FailureInfo: &failure.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failure.ApplicationFailureInfo{Type: "Transient"}}}
+	_, err = p.env.Client.WorkflowService().RespondActivityTaskFailed(ctx, &wf.RespondActivityTaskFailedRequest{Namespace: ns, TaskToken: task.TaskToken, Identity: "probe", Failure: cause})
+	if err != nil {
+		return fmt.Errorf("retry failure %w", err)
+	}
 	desc := &a.DescribeActivityExecutionRequest{NamespaceId: p.ns, FrontendRequest: &wf.DescribeActivityExecutionRequest{Namespace: ns, ActivityId: id, RunId: run, IncludeOutcome: true}}
-	retrying,err:=c.DescribeActivityExecution(ctx,desc)
-	info:=retrying.GetFrontendResponse().GetInfo()
-	if err!=nil||info.GetAttempt()!=2||info.GetCurrentRetryInterval().AsDuration()!=time.Minute{return fmt.Errorf("retry %v %v",info,err)}
-	if err:=pause();err!=nil{return fmt.Errorf("pause retry %w",err)}
-	queue:=uuid.NewString()
-	changed,err:=c.UpdateActivityExecutionOptions(ctx,&a.UpdateActivityExecutionOptionsRequest{NamespaceId:p.ns,FrontendRequest:&wf.UpdateActivityExecutionOptionsRequest{Namespace:ns,ActivityId:id,RunId:run,Identity:"probe",RequestId:uuid.NewString(),ActivityOptions:&activity.ActivityOptions{TaskQueue:&tq.TaskQueue{Name:queue}},UpdateMask:&fieldmaskpb.FieldMask{Paths:[]string{"task_queue.name"}}}})
-	if err!=nil||changed.GetFrontendResponse().GetActivityOptions().GetTaskQueue().GetName()!=queue{return fmt.Errorf("queue update %v %v",changed,err)}
+	retrying, err := c.DescribeActivityExecution(ctx, desc)
+	info := retrying.GetFrontendResponse().GetInfo()
+	if err != nil || info.GetAttempt() != 2 || info.GetCurrentRetryInterval().AsDuration() != time.Minute {
+		return fmt.Errorf("retry %v %v", info, err)
+	}
+	if err := pause(); err != nil {
+		return fmt.Errorf("pause retry %w", err)
+	}
+	queue := uuid.NewString()
+	changed, err := c.UpdateActivityExecutionOptions(ctx, &a.UpdateActivityExecutionOptionsRequest{NamespaceId: p.ns, FrontendRequest: &wf.UpdateActivityExecutionOptionsRequest{Namespace: ns, ActivityId: id, RunId: run, Identity: "probe", RequestId: uuid.NewString(), ActivityOptions: &activity.ActivityOptions{TaskQueue: &tq.TaskQueue{Name: queue}}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"task_queue.name"}}}})
+	if err != nil || changed.GetFrontendResponse().GetActivityOptions().GetTaskQueue().GetName() != queue {
+		return fmt.Errorf("queue update %v %v", changed, err)
+	}
 	up, err := c.UpdateActivityExecutionOptions(ctx, &a.UpdateActivityExecutionOptionsRequest{NamespaceId: p.ns, FrontendRequest: &wf.UpdateActivityExecutionOptionsRequest{Namespace: ns, ActivityId: id, RunId: run, Identity: "probe", ActivityOptions: &activity.ActivityOptions{HeartbeatTimeout: durationpb.New(20 * time.Second)}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout"}}}})
-	if p.owner=="go" && (err != nil || up.GetFrontendResponse().GetActivityOptions().GetHeartbeatTimeout().AsDuration() != 20*time.Second) || p.owner=="rust" && (status.Code(err)!=codes.Unimplemented || status.Convert(err).Message()!="standalone timer or policy update") {
+	if p.owner == "go" && (err != nil || up.GetFrontendResponse().GetActivityOptions().GetHeartbeatTimeout().AsDuration() != 20*time.Second) || p.owner == "rust" && (status.Code(err) != codes.Unimplemented || status.Convert(err).Message() != "standalone timer or policy update") {
 		return fmt.Errorf("update %v %v", up, err)
 	}
 	_, err = c.ResetActivityExecution(ctx, &a.ResetActivityExecutionRequest{NamespaceId: p.ns, FrontendRequest: &wf.ResetActivityExecutionRequest{Namespace: ns, ActivityId: id, RunId: run, KeepPaused: true, Identity: "probe"}})
@@ -189,7 +199,7 @@ func (p *methodProbe) activities(ctx context.Context) error {
 	check := func(ctx context.Context) error {
 		c := a.NewActivityServiceClient(p.conn)
 		state, err := c.DescribeActivityExecution(ctx, desc)
-		if err != nil || state.GetFrontendResponse().GetInfo().GetStatus() != e.ACTIVITY_EXECUTION_STATUS_PAUSED || state.GetFrontendResponse().GetInfo().GetAttempt()!=1 {
+		if err != nil || state.GetFrontendResponse().GetInfo().GetStatus() != e.ACTIVITY_EXECUTION_STATUS_PAUSED || state.GetFrontendResponse().GetInfo().GetAttempt() != 1 {
 			return fmt.Errorf("paused reset %v %v", state, err)
 		}
 		return nil
@@ -332,17 +342,23 @@ func (p *methodProbe) schedules(ctx context.Context) error {
 		c := s.NewSchedulerServiceClient(p.conn)
 		// Delete a fresh active schedule so PatchSchedule cannot affect the comparison.
 		active := uuid.NewString()
-		if _, err := c.CreateSchedule(ctx, &s.CreateScheduleRequest{NamespaceId:p.ns,FrontendRequest:&wf.CreateScheduleRequest{Namespace:ns,ScheduleId:active,Schedule:probeSchedule(active),RequestId:uuid.NewString(),Identity:"probe"}});err!=nil{return err}
-		activeDesc:=&s.DescribeScheduleRequest{NamespaceId:p.ns,FrontendRequest:&wf.DescribeScheduleRequest{Namespace:ns,ScheduleId:active}}
-		d,err:=c.DescribeSchedule(ctx,activeDesc)
-		if err!=nil||d.GetFrontendResponse().GetSchedule().GetState().GetPaused()||d.GetFrontendResponse().GetSchedule().GetAction().GetStartWorkflow().GetWorkflowId()!=active+"-target"{return fmt.Errorf("active control %v %v",d,err)}
+		if _, err := c.CreateSchedule(ctx, &s.CreateScheduleRequest{NamespaceId: p.ns, FrontendRequest: &wf.CreateScheduleRequest{Namespace: ns, ScheduleId: active, Schedule: probeSchedule(active), RequestId: uuid.NewString(), Identity: "probe"}}); err != nil {
+			return err
+		}
+		activeDesc := &s.DescribeScheduleRequest{NamespaceId: p.ns, FrontendRequest: &wf.DescribeScheduleRequest{Namespace: ns, ScheduleId: active}}
+		d, err := c.DescribeSchedule(ctx, activeDesc)
+		if err != nil || d.GetFrontendResponse().GetSchedule().GetState().GetPaused() || d.GetFrontendResponse().GetSchedule().GetAction().GetStartWorkflow().GetWorkflowId() != active+"-target" {
+			return fmt.Errorf("active control %v %v", d, err)
+		}
 		if _, err := c.DeleteSchedule(ctx, &s.DeleteScheduleRequest{NamespaceId: p.ns, FrontendRequest: &wf.DeleteScheduleRequest{Namespace: ns, ScheduleId: active}}); err != nil {
 			return err
 		}
 		_, err = c.DescribeSchedule(ctx, activeDesc)
-		want, message := codes.FailedPrecondition,"schedule closed"
-		if p.owner=="rust"{want,message=codes.NotFound,"scheduler not found for ID: "+active}
-		if status.Code(err) != want || status.Convert(err).Message()!=message {
+		want, message := codes.FailedPrecondition, "schedule closed"
+		if p.owner == "rust" {
+			want, message = codes.NotFound, "scheduler not found for ID: "+active
+		}
+		if status.Code(err) != want || status.Convert(err).Message() != message {
 			return fmt.Errorf("deleted schedule %v", err)
 		}
 		return nil

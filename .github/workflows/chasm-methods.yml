@@ -1,9 +1,6 @@
 name: CHASM method evidence
 on:
   workflow_dispatch:
-  push:
-    branches: [t3/chasm-method-evidence]
-    paths: ['evals/core-parity/**', '.github/workflows/chasm-methods.yml']
 permissions:
   contents: read
 jobs:
