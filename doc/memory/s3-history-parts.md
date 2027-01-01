@@ -563,3 +563,37 @@ uncertainty or interruption and repeat the entire comparison against trusted
 live data. The fixture knows its exact part layout and generation. It does
 not discover arbitrary runs, secure a real bucket or provide an operational
 repair tool. Never treat stock Go startup as proof that this check ran.
+
+## Multi-workflow preflight under one namespace prefix
+
+[Focused Actions run 53089394934](https://github.com/auenkr/temporal-rs/actions/runs/53089394934)
+at 56ccc1aa2 passed 31 sequential cases and the isolated Rust policy test.
+`rust_go_inventory` opts into the read-only comparison while active History
+is stopped. Two closed runs share `archive/<namespace-id>/history/`. The
+earlier workflow has three version 11 events in one part. The later workflow
+has seven events in three parts at versions 1, 2 and 11. An unrelated
+`history-neighbor/0` sentinel tests the trailing slash boundary. The fixture
+holds companion retention separately so the clean run remains pending.
+
+The loopback ListObjectsV2 fixture returns one sorted key per page. Follow
+opaque continuation tokens and require the four keys in order against an
+independent manifest derived from trusted run IDs and expected layouts.
+Reject missing or repeated continuations, premature completion, unexpected
+keys or inconsistent page shape. The run exercised a missing token and an
+early terminal page after two keys. Neither allowed Go startup.
+
+After verifying the first run, the later run blocked the entire handoff on
+an altered event, 404, 503, malformed body or partial comparison. All seven
+refusals preserved both scheduled tasks joined to live executions, both
+history node snapshots, stored bytes and the unrelated neighbor. Only the
+fixture restored the original bytes after the first refusal. A fresh complete
+four-page scan and comparison of all ten events preceded Go startup. After
+cleanup both Frontends returned both original histories and exchanged both
+multipart cursors. Each part was stored once. The sentinel remained intact.
+
+Scope is limited to a known manifest, one generation per run, one-key pages
+and an isolated namespace. This does not infer completeness from LIST alone,
+cover arbitrary layouts or create a consistent snapshot. A concurrent change
+between pages, GETs or owner startup can invalidate the result. Keep ownership
+and writes quiescent, discard partial results and repeat from the first page
+after any change. Stock Go does not enforce this eval or its refusal decision.
