@@ -287,3 +287,37 @@ Rust History and both token directions for the two oversized cases. For
 the Go control enable only `cross_frontend_history`. Other scenarios keep
 their original topology. The synthetic outage and external fence described
 above still apply. This does not exercise History replacement mid-read.
+
+## Graceful History replacement during continuation handoff
+
+The manual `swap_history` input defaults off and selects the interrupted
+cross-Frontend fixture for both oversized cuts. With `rust_history` off,
+History starts on Go, moves to Rust and returns to Go. With `rust_history`
+on, it starts on Rust, moves to Go and returns to Rust. Frontend always
+runs Go → Rust → Go. This covers both History directions with each token
+source. Leave `swap_history` off for stable History controls.
+
+For each transition, the source reader exits with a nonempty pending cursor.
+The launcher checks for that cursor before sending SIGTERM to History. The
+pinned cluster helper waits for exit code zero and fails on timeout or forced
+kill. The launcher verifies the old PID has disappeared from `/proc` before
+calling `StartStoppedHistory`, which waits for membership removal before
+starting the replacement. `go-takeover.json` and `rust-takeover.json` record
+the replacement History with the original Frontend still present. Only then
+does the launcher swap Frontend and resume. Three distinct PIDs per replaced
+service, expected executables and stable Worker and Matching are required.
+The same journal, databases, external fence and client read allowlist apply.
+This covers sequential graceful replacement on a closed original run. It
+does not cover overlapping owners, a crash or replacement during an RPC.
+
+[Focused run 53090119817](https://github.com/auenkr/temporal-rs/actions/runs/53090119817)
+passed four jobs at `56a23682c51ca9f9fef069d2470a2a96b0532fc9`. Both rollback
+and lost acknowledgement exercised all four combinations of History and
+Frontend direction. Eight clean prior exits were recorded before launch.
+Every read resumed from event two with page ends `[2, 3, 4, 6, 7, 9, 9]`
+and cancellation event five. Each prefix yielded three confirmed and one
+unknown. Complete evidence restored four confirmed and zero unknown, with
+six remaining and one external throughout. All fifteen histories matched
+within each job, including the separately identified replacement run.
+No mutating reader calls or additional Worker dispatches occurred. No Rust
+change was needed. The temporary push trigger was removed after verification.
