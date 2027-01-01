@@ -72,3 +72,8 @@ Coverage is for unlimited, whole-second fixed intervals. Limited tracked
 budgets, arbitrary calendar specs, dispatch crashes, callbacks racing start
 acknowledgement, workflow retries, timeout-derived expiration, overdue
 deferred actions and idle retention expiry remain outside these checks.
+
+[Inventory 53169032947](https://github.com/auenkr/temporal-rs/actions/runs/53169032947)
+passed on `f2d775659820b7106f40860e25135fbbe86d9468`. It reproduced
+the 342-row RPC inventory and rechecked the manual, tracked and interval
+archives. Both focused workflows returned to manual dispatch.
