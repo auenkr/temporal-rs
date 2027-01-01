@@ -887,3 +887,40 @@ until ID reuse. Replaying both snapshots before and after reuse preserved
 row versions and current history. Pending work drained and reconnect passed
 in all cases. This covers two runs and separate ordered LOW frames. Concurrent
 installation and longer chains remain unverified.
+
+## Three retry runs delivered newest, oldest, middle
+
+The opt-in `-propagate-chain-tail-first-three-` choices extend `561c78737`.
+[Go receivers](https://github.com/auenkr/temporal-rs/actions/runs/53083878093)
+ran `efbc730d4` and [Rust receivers](https://github.com/auenkr/temporal-rs/actions/runs/53084112617)
+ran `85894bbc9`. All eight isolated jobs passed. The final LOW task is the
+middle snapshot. Use its ID for readiness even though the marker identifies
+the workflow by its oldest run.
+
+| Sender → receiver | 2→4 target / reconnect LOW | 4→2 target / reconnect LOW |
+| --- | --- | --- |
+| Go → Go | 3145863 / 3145879 | 3145885 / 3145898 |
+| Rust → Go | 3145839 / 3145866 | 3145859 / 3145868 |
+| Go → Rust | 4194403 / 4194420 | 4194403 / 4194426 |
+| Rust → Rust | 3145859 / 3145876 | 3145876 / 3145895 |
+
+The first failure propagates the exhausted activity. The second carries a
+retryable application failure with binary details and the first failure as
+its cause. Attempt three succeeds. Each LOW frame is generated after capture
+of its predecessor in delivery order, then released separately. The receiver
+held only the completed run first, then also the exact noncurrent oldest
+history while the middle was absent. After the final release the histories
+matched all 11, 5 and 5 events, including both continued failures and forward
+links. The completed run stayed current until ID reuse. Replaying each snapshot
+before and after reuse preserved storage row versions and current history.
+Pending work drained, the disconnected stream failed readiness and the fresh
+stream covered the target on both priorities.
+
+Rust previously required a direct link from the oldest failure to attempt two
+as owner. The three-attempt path reads bounded, same-version source histories
+before accepting the terminal snapshot. For the late oldest run it checks the
+actual completed owner's start and proves the missing middle against both
+adjacent failures and policies. The late middle requires the stored root and
+its named completed owner. Both late writes bypass current. These results
+require readable source histories, a single owner and the tested delivery
+order. Concurrent owners and longer chains remain outside this coverage.
