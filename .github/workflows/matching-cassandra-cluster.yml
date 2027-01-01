@@ -18,7 +18,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
-      HISTORY_RF3: ${{ inputs.shards && github.ref_name == 't3/appointy-cassandra-history-rf3' }}
+      HISTORY_RF3: ${{ inputs.shards && startsWith(github.ref_name, 't3/appointy-cassandra-history-rf3') }}
+      HISTORY_LIVE_RF3: ${{ inputs.shards && github.ref_name == 't3/appointy-cassandra-history-rf3-live' }}
       SEED: 172.29.48.11
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -29,7 +30,7 @@ jobs:
         env: {POSTGRES_USER: temporal, POSTGRES_PASSWORD: temporal}
         options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-retries 20
       cassandra:
-        image: ${{ (!inputs.shards || github.ref_name != 't3/appointy-cassandra-history-rf3') && 'cassandra:4.1' || '' }}
+        image: ${{ (!inputs.shards || !startsWith(github.ref_name, 't3/appointy-cassandra-history-rf3')) && 'cassandra:4.1' || '' }}
         ports: ["9042:9042"]
         env:
           MAX_HEAP_SIZE: 1G
@@ -153,7 +154,7 @@ jobs:
           bin/sql --db visibility_active setup-schema -v 0.0
           bin/sql --db visibility_active update-schema -d "$PWD/go/schema/postgresql/v12/visibility/versioned"
           (cd rust && cargo build --locked -p temporal-server --bin temporal-server --features cassandra-certification)
-          gofmt -d evals/cmd/evals/cassandra_history_test.go
+          gofmt -d evals/cmd/evals/cassandra_{history,live}_test.go
           cd evals
           go test -count=1 -v -run '^TestCassandraHistoryCertification$' ./cmd/evals
       - if: failure()

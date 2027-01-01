@@ -110,9 +110,19 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	token := poll()
 	before := history(3)
 	t.Log("Rust History and Matching issued first task")
-	check(stopRestoreServer(c.peers[1]))
-	c.peers[1] = nil
-	if os.Getenv("HISTORY_RF3") == "true" {
+	live := os.Getenv("HISTORY_LIVE_RF3") == "true"
+	resume := &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: ex, SignalName: "resume", RequestId: "8c4e8fa1-61b7-4078-b8e8-840ce006af02"}
+	finish := &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: ex, SignalName: "finish", RequestId: "8c4e8fa1-61b7-4078-b8e8-840ce006af03"}
+	cut := func(signal *wf.SignalWorkflowExecutionRequest) func() {
+		if live {
+			return cassandraLiveCut(t, ctx, &c, signal)
+		}
+		check(stopRestoreServer(c.peers[1]))
+		c.peers[1] = nil
+		return func() {}
+	}
+	replay := cut(resume)
+	if !live && os.Getenv("HISTORY_RF3") == "true" {
 		// Keep the original task token and history across a real loss of two
 		// replicas. The old History has exited and no replacement is polling.
 		for _, phase := range []string{"outage", "restore"} {
@@ -123,28 +133,33 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	}
 	c.peers[1] = launch(goBin, "history-go", "history")
 	check(c.swap(ctx, rust, "frontend-rust"))
+	replay()
 	if !proto.Equal(before, history(3)) {
 		t.Fatal("Rust to Go history changed")
 	}
 	_, err = c.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Identity: "cert"})
 	check(err)
-	_, err = c.workflow.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: ex, SignalName: "resume", RequestId: "8c4e8fa1-61b7-4078-b8e8-840ce006af02"})
-	check(err)
+	if !live {
+		_, err = c.workflow.SignalWorkflowExecution(ctx, resume)
+		check(err)
+	}
 	token = poll()
 	before = history(7)
-	check(stopRestoreServer(c.peers[1]))
-	c.peers[1] = nil
+	replay = cut(finish)
 	check(stopRestoreServer(c.peers[0]))
 	c.peers[0] = nil
 	c.peers[0] = launch(goBin, "matching-go", "matching")
 	c.peers[1] = launch(rust, "history-return", "history")
+	replay()
 	if !proto.Equal(before, history(7)) {
 		t.Fatal("Go to Rust history changed")
 	}
 	_, err = c.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Identity: "cert"})
 	check(err)
-	_, err = c.workflow.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: ex, SignalName: "finish", RequestId: "8c4e8fa1-61b7-4078-b8e8-840ce006af03"})
-	check(err)
+	if !live {
+		_, err = c.workflow.SignalWorkflowExecution(ctx, finish)
+		check(err)
+	}
 	token = poll()
 	t.Log("returned Rust History dispatched through Go Matching")
 	payload := &common.Payloads{Payloads: []*common.Payload{{Data: []byte("done")}}}
@@ -162,6 +177,12 @@ func TestCassandraHistoryCertification(t *testing.T) {
 	for i, event := range closed.Events {
 		if event.EventType != want[i] {
 			t.Fatal(event, want[i])
+		}
+	}
+	for i, expected := range []*wf.SignalWorkflowExecutionRequest{resume, finish} {
+		got := closed.Events[4+i*4].GetWorkflowExecutionSignaledEventAttributes()
+		if got.GetSignalName() != expected.SignalName {
+			t.Fatal("incorrect signal", got)
 		}
 	}
 	if !proto.Equal(payload, closed.Events[12].GetWorkflowExecutionCompletedEventAttributes().GetResult()) {
