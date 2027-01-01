@@ -194,8 +194,11 @@ impl Global {
         if remote.is_empty() || remote.trim() != remote {
             return Err("migration waits require an explicit cluster filter".into());
         }
-        binding.wait_cluster=Some(remote.into());
-        binding.handover=Some(Arc::new(migration::wait_handover::Wait(history.clone(),Some(remote.into()))));
+        binding.wait_cluster = Some(remote.into());
+        binding.handover = Some(Arc::new(migration::wait_handover::Wait(
+            history.clone(),
+            Some(remote.into()),
+        )));
         binding.waits = Some(Arc::new(migration::wait_replication::Wait(
             history,
             Some(remote.into()),
@@ -204,13 +207,28 @@ impl Global {
     }
 
     /// Pin the reference cluster separately from the cluster catching up.
-    pub fn with_migration_catchup(mut self, target: &str, reader: migration::Catchup) -> Result<Self,String> {
-        let binding = self.migration.as_mut().filter(|b|b.catchup.is_none()).ok_or("catchup requires one scoped wait group")?;
-        let cluster = binding.wait_cluster.as_ref().ok_or("catchup requires a scoped wait cluster")?;
-        if target.is_empty() || target.trim()!=target || target==cluster.as_str() {
+    pub fn with_migration_catchup(
+        mut self,
+        target: &str,
+        reader: migration::Catchup,
+    ) -> Result<Self, String> {
+        let binding = self
+            .migration
+            .as_mut()
+            .filter(|b| b.catchup.is_none())
+            .ok_or("catchup requires one scoped wait group")?;
+        let cluster = binding
+            .wait_cluster
+            .as_ref()
+            .ok_or("catchup requires a scoped wait cluster")?;
+        if target.is_empty() || target.trim() != target || target == cluster.as_str() {
             return Err("catchup requires a distinct explicit target".into());
         }
-        binding.catchup=Some(Arc::new(migration::ScopedCatchup{reader,cluster:cluster.clone(),target:target.into()}));
+        binding.catchup = Some(Arc::new(migration::ScopedCatchup {
+            reader,
+            cluster: cluster.clone(),
+            target: target.into(),
+        }));
         Ok(self)
     }
 

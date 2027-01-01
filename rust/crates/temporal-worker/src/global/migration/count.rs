@@ -56,13 +56,17 @@ impl Bindings {
                 self.activity(default, name, provider);
                 self.activity(&mut registry, name, provider);
             }
-            for (provider,classic,sharded) in [
-                (&self.waits,"WaitReplication","ShardedWaitReplication"),
-                (&self.handover,"WaitHandover","ShardedWaitHandover"),
-                (&self.catchup,"WaitCatchup","ShardedWaitCatchup"),
+            for (provider, classic, sharded) in [
+                (&self.waits, "WaitReplication", "ShardedWaitReplication"),
+                (&self.handover, "WaitHandover", "ShardedWaitHandover"),
+                (&self.catchup, "WaitCatchup", "ShardedWaitCatchup"),
             ] {
-                let Some(provider)=provider else {continue};
-                let name = if queue == MIGRATION_ACTIVITY_TASK_QUEUE {classic} else {sharded};
+                let Some(provider) = provider else { continue };
+                let name = if queue == MIGRATION_ACTIVITY_TASK_QUEUE {
+                    classic
+                } else {
+                    sharded
+                };
                 self.activity(default, name, provider);
                 self.activity(&mut registry, name, provider);
             }

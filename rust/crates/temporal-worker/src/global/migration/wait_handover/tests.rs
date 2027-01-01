@@ -119,7 +119,7 @@ fn input(mode: &str) -> Option<Payloads> {
 #[tokio::test(start_paused = true)]
 async fn routes() {
     let history = Arc::new(History::default());
-    let queues = crate::global::isolation::wait_queues(NS,history.clone());
+    let queues = crate::global::isolation::wait_queues(NS, history.clone());
     let mut rows = Vec::new();
     for (index, name) in [(0, CLASSIC), (0, SHARDED), (1, CLASSIC), (2, SHARDED)] {
         let (queue, registry) = &queues[index];
