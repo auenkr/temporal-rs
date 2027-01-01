@@ -61,3 +61,30 @@ partition errors matched exactly. Runner-only handler traces on each peer
 showed two calls each for (mode, type) (0, 99), (99, 99), (-1, 2) and four
 for (1, 1), including enhanced input type 99 forced to Workflow. No trace
 code ships in either service. Pre-1.24 responses remain outside this test.
+
+## Populated private queues
+
+[Focused run 53064789606](https://github.com/auenkr/temporal-rs/actions/runs/53064789606)
+passed candidate `80a529620` with driver `3724d83f1` on
+`wip/jan01-check-populated-queue`. Enable `EVALS_POPULATED_QUEUE=true`
+inside the mixed DescribeTaskQueue fixture with `config/describe-populated.yaml`.
+This fixture uses one read and write partition so the legacy root status hint
+and aggregate count observe the same backlog. Production defaults are unchanged.
+
+Pinned Go History supplied real tasks in an isolated namespace. Each Matching
+owner got a fresh UUID queue and run. Rust Frontend polled workflow tasks and
+Go Frontend polled the activity. Both listeners read both types. Check the run
+on pickup, first activity attempt and ID, and advancing workflow started event.
+The workflow backlog went 1 → 0 → 1 → 0 across scheduling and completion of
+the activity. Activity backlog went 1 → 0 after pickup, before completion.
+Each type initially had no poller and then exactly its own recent identity.
+Both implementations matched these expectations in all 48 populated checks
+(six phases × two modes × two Frontends × two Matching owners), in addition
+to the 24 paired empty-queue cases. No service change was needed.
+
+Allow 30 seconds per phase shared by both listeners and modes, sampling every
+500 ms because the default describe cache can retain a previous result for
+five seconds. Require legacy status hint and approximate count, and enhanced
+unversioned per-type count, along with exact poller identity. This tests
+convergence only. Rates, ages, poller expiry, multiple partitions, populated
+queue takeover and simultaneous workers remain outside this fixture.
