@@ -1,0 +1,151 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	cmd "go.temporal.io/api/command/v1"
+	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	pb "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+// The isolated runner routes writes and the first public poll to child 1.
+// Subsequent polls go to the root to receive the forwarded head of the FIFO.
+func gapRestart(ctx context.Context, c *cluster.Cluster, ns, owner, next string, goAPI, rustAPI wf.WorkflowServiceClient) error {
+	db, err := workflowEvalDB(ctx)
+	if err != nil {
+		return err
+	}
+	defer db.Close(ctx)
+	q := smokeStartRequest(ns).TaskQueue
+	q.Name = "gap-restart-" + q.Name
+	child := "/_sys/" + q.Name + "/1"
+	apis := []wf.WorkflowServiceClient{goAPI, rustAPI}
+	const kind = enums.TASK_QUEUE_TYPE_WORKFLOW
+	var runs [2]*common.WorkflowExecution
+	var ids [2]int64
+	for i := range runs {
+		r := smokeStartRequest(ns)
+		r.TaskQueue = q
+		r.WorkflowTaskTimeout = durationpb.New(2 * time.Minute)
+		r.WorkflowExecutionTimeout = durationpb.New(4 * time.Minute)
+		res, err := goAPI.StartWorkflowExecution(ctx, r)
+		if err != nil {
+			return err
+		}
+		runs[i] = &common.WorkflowExecution{WorkflowId: r.WorkflowId, RunId: res.RunId}
+		if _, err := awaitMultipart(ctx, ns, owner, q.Name, apis, kind, int64(i+1), map[string]bool{}, false); err != nil {
+			return err
+		}
+		var data []byte
+		if err := db.QueryRow(ctx, `SELECT task_id,data FROM tasks WHERE position(convert_to($1::text,'UTF8') IN task_queue_id)>0 ORDER BY task_id DESC LIMIT 1`, child).Scan(&ids[i], &data); err != nil {
+			return err
+		}
+		var task pb.AllocatedTaskInfo
+		if err := proto.Unmarshal(data, &task); err != nil || task.GetData().GetRunId() != res.RunId || task.GetData().GetScheduledEventId() != 2 || ids[i] <= 0 || i == 1 && ids[1] <= ids[0] {
+			return fmt.Errorf("unexpected stored task ids=%v run=%s: %v", ids, task.GetData().GetRunId(), err)
+		}
+	}
+	var lease, ack int64
+	durable := func(stage string, gap bool) error {
+		var data []byte
+		var rows, current int64
+		if err := db.QueryRow(ctx, `SELECT range_id,data,(SELECT count(*) FROM tasks t WHERE t.task_queue_id=q.task_queue_id) FROM task_queues q WHERE substring(task_queue_id FROM 17)=convert_to($1::text,'UTF8') || decode('01','hex')`, child).Scan(&current, &data, &rows); err != nil {
+			return err
+		}
+		var info pb.TaskQueueInfo
+		if err := proto.Unmarshal(data, &info); err != nil {
+			return err
+		}
+		fmt.Printf("Gap durable %s to %s stage=%s ids=%v lease=%d ack=%d count=%d rows=%d\n", owner, next, stage, ids, current, info.AckLevel, info.ApproximateBacklogCount, rows)
+		if len(info.Subqueues) == 0 || info.Subqueues[0].AckLevel != info.AckLevel || info.AckLevel < ack || current < lease || stage == "reloaded" && current <= lease || gap && (info.AckLevel >= ids[0] || rows != 2) {
+			return fmt.Errorf("unexpected child checkpoint at %s", stage)
+		}
+		lease, ack = current, info.AckLevel
+		return nil
+	}
+	poll := func(index int, identity string) ([]byte, error) {
+		limit, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		t, err := goAPI.PollWorkflowTaskQueue(limit, &wf.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: q, Identity: identity})
+		if err != nil || !proto.Equal(t.GetWorkflowExecution(), runs[index]) || t.GetAttempt() != 1 || t.GetStartedEventId() != 3 || len(t.GetTaskToken()) == 0 {
+			return nil, fmt.Errorf("expected task %d for %v got %v: %v", ids[index], runs[index], t.GetWorkflowExecution(), err)
+		}
+		return t.TaskToken, nil
+	}
+	later, err := poll(1, "local")
+	if err != nil {
+		return err
+	}
+	for _, stage := range []string{"before", "reloaded"} {
+		impl, identities := owner, map[string]bool{"local": true}
+		if stage == "reloaded" {
+			impl, identities = next, map[string]bool{}
+			if err := c.SwapMatching(ctx, next); err != nil {
+				return err
+			}
+			for _, api := range apis {
+				if err := waitForQueuePeer(ctx, ns, api); err != nil {
+					return err
+				}
+			}
+		}
+		hints, err := awaitMultipart(ctx, ns, impl, q.Name, apis, kind, 2, identities, false)
+		if err != nil || hints != [2]int64{0, 2} {
+			return fmt.Errorf("%s gap hints=%v: %v", stage, hints, err)
+		}
+		if err := durable(stage, true); err != nil {
+			return err
+		}
+	}
+	head, err := poll(0, "root")
+	if err != nil {
+		return err
+	}
+	if err := durable("head", false); err != nil {
+		return err
+	}
+	// Give a reloaded copy of the later task a poller while its token is live.
+	limit, cancel := context.WithTimeout(ctx, 8*time.Second)
+	dup, err := goAPI.PollWorkflowTaskQueue(limit, &wf.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: q, Identity: "root"})
+	cancel()
+	if err != nil && status.Code(err) != codes.DeadlineExceeded || len(dup.GetTaskToken()) != 0 || dup.GetWorkflowExecution() != nil {
+		return fmt.Errorf("duplicate poll execution=%v err=%v", dup.GetWorkflowExecution(), err)
+	}
+	if _, err := awaitMultipart(ctx, ns, next, q.Name, apis, kind, 0, map[string]bool{"root": true}, false); err != nil {
+		return err
+	}
+	if err := durable("drained", false); err != nil {
+		return err
+	}
+	for i, token := range [][]byte{head, later} {
+		command := &cmd.Command{CommandType: enums.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &cmd.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &cmd.CompleteWorkflowExecutionCommandAttributes{}}}
+		if _, err := apis[i].RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: token, Commands: []*cmd.Command{command}}); err != nil {
+			return err
+		}
+		var first *wf.GetWorkflowExecutionHistoryResponse
+		for _, api := range apis {
+			res, err := api.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: runs[i]})
+			events := res.GetHistory().GetEvents()
+			if err != nil || len(events) != 5 || len(res.NextPageToken) != 0 || first != nil && !proto.Equal(first.History, res.History) {
+				return fmt.Errorf("history mismatch for %v: %v", runs[i], err)
+			}
+			for j, typ := range []enums.EventType{enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enums.EVENT_TYPE_WORKFLOW_TASK_STARTED, enums.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, enums.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED} {
+				if events[j].EventId != int64(j+1) || events[j].EventType != typ {
+					return fmt.Errorf("unexpected event %v", events[j])
+				}
+			}
+			first = res
+		}
+	}
+	fmt.Printf("Gap verified %s to %s ids=%v\n", owner, next, ids)
+	return nil
+}
