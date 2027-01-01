@@ -16,6 +16,7 @@ if os.environ.get('GITHUB_ACTIONS') != 'true':
 results = Path(os.environ['NODE_RESULTS'])
 tmp = Path(os.environ['RUNNER_TEMP'])
 items = []
+routes = {}
 
 
 class Recorder(http.server.BaseHTTPRequestHandler):
@@ -33,6 +34,16 @@ class Recorder(http.server.BaseHTTPRequestHandler):
             body = b''.join(chunks)
         else:
             body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        port = self.server.server_port
+        route = routes.get(port)
+        operation = self.path.split('?')[0].split('/')[-1]
+        if route and operation in ('_search', '_count'):
+            if route['target'] == operation and not route['down']:
+                route['down'] = port
+            if port == route['down']:
+                route['events'].append((operation, port, 'disconnect'))
+                self.close_connection = True
+                return
         omit = {'connection', 'transfer-encoding', 'content-length', 'host'}
         headers = {k: v for k, v in self.headers.items() if k.lower() not in omit}
         conn = http.client.HTTPConnection('127.0.0.1', 19200, timeout=15)
@@ -40,6 +51,8 @@ class Recorder(http.server.BaseHTTPRequestHandler):
             conn.request(self.command, self.path, body, headers)
             res = conn.getresponse()
             payload = res.read()
+            if route and operation in ('_search', '_count'):
+                route['events'].append((operation, port, res.status))
             if '_bulk' in self.path:
                 decoded = gzip.decompress(payload) if res.getheader('Content-Encoding') == 'gzip' else payload
                 for op in json.loads(decoded)['items']:
@@ -56,6 +69,40 @@ class Recorder(http.server.BaseHTTPRequestHandler):
             conn.close()
 
     do_HEAD = do_GET = do_POST = do_PUT = forward
+
+
+def endpoints(template, first):
+    # The single URL must be ignored when the list is present.
+    return template.replace('        url:\n', f'''        urls:
+          - scheme: "http"
+            host: "127.0.0.1:{first}"
+          - scheme: "http"
+            host: "127.0.0.1:{first+1}"
+        url:
+''').replace('127.0.0.1:19201', '127.0.0.1:19299')
+
+
+@contextmanager
+def frontend_routes():
+    with ExitStack() as stack:
+        for first in (19210, 19212):
+            route = dict(target=None, down=None, events=[])
+            for port in (first, first+1):
+                routes[port] = route
+                server = stack.enter_context(http.server.ThreadingHTTPServer(('127.0.0.1', port), Recorder))
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                stack.callback(server.shutdown)
+        yield
+
+
+def verify_failover(language, first, operation):
+    route = routes[first]
+    events = route['events']
+    print('Frontend failover', language, operation, events)
+    assert {port for _, port, status in events if status == 200} == {first, first+1}
+    cut = events.index((operation, route['down'], 'disconnect'))
+    assert events[cut+1] == (operation, 2*first+1-route['down'], 200)
+    return [(op, port-first, status) for op, port, status in events]
 
 
 def sql(db, statement):
@@ -316,7 +363,7 @@ def rust_frontend(db, index):
     # Use the production binary, namespace registry, public interceptors and
     # PostgreSQL cluster metadata. Only the process's own listener ports differ.
     config = tmp / 'rust-frontend.yaml'
-    template = go_config(db, index, 'remaining').read_text()
+    template = endpoints(go_config(db, index, 'remaining').read_text(), 19212)
     config.write_text(template.replace('grpcPort: 7233', 'grpcPort: 17233')
                       .replace('membershipPort: 6933', 'membershipPort: 16933')
                       .replace('httpPort: 7243', 'httpPort: 17243')
@@ -343,6 +390,8 @@ def active_companions(db, index):
     # Keep the worker and its activity alive on separate diagnostics ports.
     config = tmp / 'companions.yaml'
     template = go_config(db, index, 'redrive').read_text()
+    if db.startswith('partial_active_delete_lost_live_remove_'):
+        template = endpoints(template, 19210)
     config.write_text(template.replace('7936', '7937').replace('127.0.0.1:8000', '127.0.0.1:8001'))
     with (results / f'{db}-companions.log').open('w') as log:
         gate = results / db if db.startswith('partial_active_') else None
@@ -419,7 +468,7 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
     es('/' + index + '/_mapping', mapping(True))
     repaired = {}
     prior = {}
-    with active_companions(db, index), ExitStack() as readers:
+    with (frontend_routes() if remove else nullcontext()), active_companions(db, index), ExitStack() as readers:
         for owner, phase, depth in [(first, 'redrive', 1), (second, 'remaining', 0)]:
             if remove and phase == 'remaining':
                 readers.enter_context(rust_frontend(db, index))
@@ -477,7 +526,14 @@ def partial_merge(first, second, active=False, before_delete=False, lose_add=Fal
         # Keep bootstrap members reachable through the final ownership check.
         trace.append(run(first, index, 'settled', (0, 0), db))
         if live:
+            if remove:
+                operation = '_search' if first == 'go' else '_count'
+                for port in (19210, 19212):
+                    routes[port]['target'] = operation
             subprocess.run([tmp / 'visibility-redrive', 'query', index, order[0]], check=True)
+            if remove:
+                control = verify_failover('go', 19210, operation)
+                assert verify_failover('rust', 19212, operation) == control
     if before_delete:
         audit_inserts(db, repaired, prior)
         log = (results / f'{db}-companions.log').read_text().splitlines()

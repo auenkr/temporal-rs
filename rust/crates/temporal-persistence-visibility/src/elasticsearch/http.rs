@@ -1,6 +1,13 @@
 //! Elasticsearch v7 bulk wire format and whole-call retries.
 
-use std::{io::Write, time::Duration};
+use std::{
+    io::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use flate2::{Compression, write::GzEncoder};
@@ -40,27 +47,55 @@ impl BulkRequest {
     }
 }
 
-/// A single configured Elasticsearch endpoint. The supplied HTTP client owns
+/// A pool of configured Elasticsearch endpoints. The supplied HTTP client owns
 /// connection pooling, TLS and timeouts. Use a client with redirects disabled.
 #[derive(Clone)]
 pub struct HttpBulkTransport {
     client: Client,
-    endpoint: Url,
+    endpoints: Arc<[Url]>,
+    cursor: Arc<AtomicUsize>,
     gzip: bool,
     auth: Option<(String, String)>,
 }
 
 impl HttpBulkTransport {
-    pub fn new(client: Client, mut base: Url, gzip: bool) -> Self {
-        let path = format!("{}/_bulk", base.path().trim_end_matches('/'));
-        base.set_path(&path);
-        base.set_query(None);
-        base.set_fragment(None);
+    pub fn new(client: Client, base: Url, gzip: bool) -> Self {
+        Self::with_endpoints(client, base, std::iter::empty(), gzip)
+    }
+
+    pub fn with_endpoints(
+        client: Client,
+        first: Url,
+        others: impl IntoIterator<Item = Url>,
+        gzip: bool,
+    ) -> Self {
+        let endpoints = std::iter::once(first)
+            .chain(others)
+            .map(|mut base| {
+                let path = format!("{}/_bulk", base.path().trim_end_matches('/'));
+                base.set_path(&path);
+                base.set_query(None);
+                base.set_fragment(None);
+                base
+            })
+            .collect();
         Self {
             client,
-            endpoint: base,
+            endpoints,
+            cursor: Arc::default(),
             gzip,
             auth: None,
+        }
+    }
+
+    fn endpoint(&self, previous: Option<usize>) -> usize {
+        // Count retries in the shared rotation, but don't retry a failed
+        // endpoint if another request consumed the next slot while we slept.
+        let next = self.cursor.fetch_add(1, Ordering::Relaxed) % self.endpoints.len();
+        if previous == Some(next) && self.endpoints.len() > 1 {
+            (next + 1) % self.endpoints.len()
+        } else {
+            next
         }
     }
 
@@ -71,10 +106,13 @@ impl HttpBulkTransport {
 
     async fn call(&self, body: &[u8]) -> Option<BulkResponse> {
         let mut attempt = 1;
+        let mut previous = None;
         loop {
+            let endpoint = self.endpoint(previous);
+            previous = Some(endpoint);
             let mut request = self
                 .client
-                .post(self.endpoint.clone())
+                .post(self.endpoints[endpoint].clone())
                 .header(header::CONTENT_TYPE, "application/x-ndjson")
                 .body(body.to_vec());
             if let Some((user, password)) = &self.auth {
@@ -151,32 +189,54 @@ impl HttpBulkTransport {
         use temporal_proto::temporal::api::enums::v1::{
             ResourceExhaustedCause, ResourceExhaustedScope,
         };
-        let mut url = self.endpoint.clone();
-        url.path_segments_mut()
-            .map_err(|_| E::InvalidArgument("invalid Elasticsearch endpoint".into()))?
-            .pop()
-            .push(index)
-            .extend(path.iter().copied());
-        if path == ["_search"] {
-            url.set_query(Some("allow_partial_search_results=false"));
-        }
-        let mut request = if let Some(body) = body {
-            self.client
-                .post(url)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(go::json::to_vec(body).map_err(|e| E::Internal(e.to_string()))?)
-        } else {
-            self.client.get(url)
+        let mut previous = None;
+        let mut offset = 0;
+        let response = loop {
+            let endpoint = self.endpoint(previous);
+            previous = Some(endpoint);
+            let mut url = self.endpoints[endpoint].clone();
+            url.path_segments_mut()
+                .map_err(|_| E::InvalidArgument("invalid Elasticsearch endpoint".into()))?
+                .pop()
+                .push(index)
+                .extend(path.iter().copied());
+            if path == ["_search"] {
+                url.set_query(Some("allow_partial_search_results=false"));
+            }
+            let mut request = if let Some(body) = body {
+                self.client
+                    .post(url)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(go::json::to_vec(body).map_err(|e| E::Internal(e.to_string()))?)
+            } else {
+                self.client.get(url)
+            };
+            if let Some((user, password)) = &self.auth {
+                request = request.basic_auth(user, Some(password));
+            }
+            match request.send().await {
+                Ok(response) => break response,
+                Err(e)
+                    if !e.is_builder() && !e.is_timeout() && offset + 1 < self.endpoints.len() =>
+                {
+                    offset += 1;
+                    let delay = backoff(128, 513, offset as u32).ok_or_else(|| {
+                        E::Unavailable(format!("Elasticsearch search failed: {}", e.without_url()))
+                    })?;
+                    tokio::time::sleep(delay).await;
+                }
+                Err(e) => {
+                    return Err(E::Unavailable(format!(
+                        "Elasticsearch search failed: {}",
+                        e.without_url()
+                    )));
+                }
+            }
         };
-        if let Some((user, password)) = &self.auth {
-            request = request.basic_auth(user, Some(password));
-        }
-        let failed = |e: reqwest::Error| {
-            E::Unavailable(format!("Elasticsearch search failed: {}", e.without_url()))
-        };
-        let response = request.send().await.map_err(failed)?;
         let status = response.status();
-        let bytes = response.bytes().await.map_err(failed)?;
+        let bytes = response.bytes().await.map_err(|e| {
+            E::Unavailable(format!("Elasticsearch search failed: {}", e.without_url()))
+        })?;
         if body.is_none()
             && status.as_u16() == 404
             && serde_json::from_slice::<serde_json::Value>(&bytes)

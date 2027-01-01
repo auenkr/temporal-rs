@@ -146,37 +146,42 @@ async fn elasticsearch_manager(
         BulkProcessor, HttpBulkTransport, ProcessorConfig, new_workflow_manager,
     };
     es.validate().map_err(|e| e.to_string())?;
-    if !es.urls.is_empty()
-        || es.aws_request_signing.enabled
+    if es.aws_request_signing.enabled
         || es.tls.is_some()
         || es.enable_sniff
         || es.enable_healthcheck
     {
         return Err("unsupported Elasticsearch transport settings for Frontend".into());
     }
-    let url = &es.url;
-    if !matches!(url.scheme.as_str(), "http" | "https")
-        || url.host.is_empty()
-        || url.host.contains(['/', '@', '?', '#', '\\'])
-        || url.user.is_some()
-        || !url.opaque.is_empty()
-        || !url.raw_path.is_empty()
-        || !url.raw_query.is_empty()
-        || !url.fragment.is_empty()
-        || !url.raw_fragment.is_empty()
-        || url.force_query
-        || url.omit_host
-    {
-        return Err("invalid Frontend Elasticsearch endpoint".into());
-    }
-    let mut endpoint = reqwest::Url::parse(&format!("{}://{}", url.scheme, url.host))
-        .map_err(|_| "invalid Frontend Elasticsearch host")?;
-    endpoint.set_path(&url.path);
+    // The Go client uses url only when urls is empty.
+    let (first, rest) = es.urls.split_first().unwrap_or((&es.url, &[]));
+    let parse = |url: &temporal_config::elasticsearch::Url| -> Result<reqwest::Url, String> {
+        if !matches!(url.scheme.as_str(), "http" | "https")
+            || url.host.is_empty()
+            || url.host.contains(['/', '@', '?', '#', '\\'])
+            || url.user.is_some()
+            || !url.opaque.is_empty()
+            || !url.raw_path.is_empty()
+            || !url.raw_query.is_empty()
+            || !url.fragment.is_empty()
+            || !url.raw_fragment.is_empty()
+            || url.force_query
+            || url.omit_host
+        {
+            return Err("invalid Frontend Elasticsearch endpoint".into());
+        }
+        let mut endpoint = reqwest::Url::parse(&format!("{}://{}", url.scheme, url.host))
+            .map_err(|_| "invalid Frontend Elasticsearch host")?;
+        endpoint.set_path(&url.path);
+        Ok(endpoint)
+    };
+    let endpoint = parse(first)?;
+    let others = rest.iter().map(parse).collect::<Result<Vec<_>, _>>()?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
-    let http = HttpBulkTransport::new(client, endpoint, !es.disable_gzip)
+    let http = HttpBulkTransport::with_endpoints(client, endpoint, others, !es.disable_gzip)
         .basic_auth(es.username.clone(), es.password.clone());
     let positive = |value: i64| usize::try_from(value).ok().and_then(NonZeroUsize::new);
     let processor = BulkProcessor::new(
