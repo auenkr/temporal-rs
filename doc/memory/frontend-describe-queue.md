@@ -31,3 +31,33 @@ Scope is enum handling at the Frontend boundary. Unknown queue types were
 checked with a recording Matching client only. Live Rust Matching and
 pre-1.24 Matching responses using reserved legacy fields were outside this
 run. The existing legacy response limitation remains in `protobuf.md`.
+
+## Live Matching replacement
+
+[Run 53061348198](https://github.com/auenkr/temporal-rs/actions/runs/53061348198)
+reproduced a second gap on `c70195139`. Both Frontends returned legacy
+status for type 99 on Go Matching. Both received InvalidArgument `invalid task type` on Rust Matching. Engine construction rejected the number just
+for typed dynamic configuration. `862ee95c5` uses QueueConfig's existing
+Unspecified fallback for initial settings and subscriptions. The partition
+and backlog database key still carry the raw number. This affects shared
+manager construction. The fixture covers descriptions of empty queues only,
+without testing dispatch or overrides specific to a future type.
+
+[Run 53062116406](https://github.com/auenkr/temporal-rs/actions/runs/53062116406)
+saw a transient Go Frontend connection refusal after the replacement.
+SwapMatching verifies the executable, but Frontend connections may still be
+recovering. Probe each listener on a separate fresh queue for up to 30 seconds,
+retrying only Unavailable. Keep measured requests single-shot.
+
+[Run 53063358262](https://github.com/auenkr/temporal-rs/actions/runs/53063358262)
+passed `fae9a9fa4` with isolated driver `9cb821e11` on
+`wip/jan01-check-describe-matching` using persistence.yml live_business_ids.
+Three Matching and seven Frontend tests passed. Both live Frontends stayed
+up across Go to Rust Matching replacement on disposable PostgreSQL. Each
+owner used a fresh root for 12 paired cases, 48 public calls overall.
+Successful protobufs matched across all four combinations, including legacy
+status and enhanced unversioned workflow and activity stats. Reserved
+partition errors matched exactly. Runner-only handler traces on each peer
+showed two calls each for (mode, type) (0, 99), (99, 99), (-1, 2) and four
+for (1, 1), including enhanced input type 99 forced to Workflow. No trace
+code ships in either service. Pre-1.24 responses remain outside this test.
