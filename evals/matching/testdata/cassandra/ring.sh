@@ -19,7 +19,9 @@ case "$1" in
   healthy)
     docker network create --subnet 172.29.48.0/24 m1-ring
     for n in 1 2 3; do
-      docker run -d --name "m1-db$n" --network m1-ring --ip "172.29.48.1$n" \
+      publish=()
+      if [[ ${HISTORY_RF3:-} == true && $n == 1 ]]; then publish=(-p 127.0.0.1:9042:9042); fi
+      docker run -d "${publish[@]}" --name "m1-db$n" --network m1-ring --ip "172.29.48.1$n" \
         -e CASSANDRA_SEEDS="$SEED" -e MAX_HEAP_SIZE=768M -e HEAP_NEWSIZE=128M \
         -e CASSANDRA_NUM_TOKENS=16 -e JVM_EXTRA_OPTS=-Dcassandra.ring_delay_ms=3000 cassandra:4.1
       wait_ring "$n" 0

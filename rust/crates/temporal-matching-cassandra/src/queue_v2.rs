@@ -120,6 +120,22 @@ impl QueueV2 for Queues {
         // These are different partitions. A failed metadata CAS can follow
         // a committed range tombstone. Retrying the same range is safe.
         self.0.query_unpaged("DELETE FROM queue_messages WHERE queue_type=? AND queue_name=? AND queue_partition=0 AND message_id>=? AND message_id<=?",(kind,name,range.min_message_id,range.max_message_id)).await.map_err(unavailable)?;
+        #[cfg(feature = "eval-queue-interrupt")]
+        if kind == 3
+            && name == "race"
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && let Some(dir) = std::env::var_os("QUEUE_CAS_GATE")
+        {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::write(dir.join("deleted"), []).map_err(unavailable)?;
+            let start = std::time::Instant::now();
+            while !dir.join("resume").exists() {
+                if start.elapsed().as_secs() >= 90 {
+                    return Err(unavailable("fixture gate timed out"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         let result=self.0.query_unpaged("UPDATE queues SET metadata_payload=?,metadata_encoding='Proto3',version=? WHERE queue_type=? AND queue_name=? IF version=?",(util::encode_queue(range.new_min_message_id),version.wrapping_add(1),kind,name,version)).await.map_err(unavailable)?;
         if !applied(result)? {
             return Err(PersistenceError::ConditionFailed(
